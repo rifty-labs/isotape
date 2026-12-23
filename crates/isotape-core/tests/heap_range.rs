@@ -229,15 +229,21 @@ scenes! {
         assert_eq!(program.end(), ended("900000"));
     }
 
-    /// V8 has collected no garbage yet when the text is made, so nothing but the start tells what is there.
+    /// V8 has collected no garbage yet, so we have to ask what the start takes: 118 MiB in 225 MiB of addresses.
     fn what_a_program_starts_from_counts() {
         let state = "globalThis.all = [];
-            for (let i = 0; i < 30; i++) all.push(new Array(1 << 20).fill(1.5));";
+            for (let i = 0; i < 900; i++) all.push(new Array(16_800).fill(1.5));";
         let state = Snapshot::build(state).unwrap();
-        let text = "const text = 'a'.repeat(200 << 20); return text.indexOf('b')";
-        let run = |heap| Actor::of(program(heap, text).snapshot(&state)).end();
-        assert_eq!(run(300 * MIB).outcome, "memory");
-        assert_eq!(run(600 * MIB), ended("-1"));
+        let run = || Actor::of(program(160 * MIB, "return all.length").snapshot(&state)).end();
+        assert_eq!(run(), ended("900"));
+        // With these two no address is left beyond the shares.
+        let others = [2048, 1232].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        assert_eq!(run(), ended("memory"));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
     }
 
     /// V8 lets one object through whatever the limit is.
