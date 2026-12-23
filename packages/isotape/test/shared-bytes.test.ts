@@ -4,7 +4,7 @@ import { createHook } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Isotape, type IsotapeError, type IsotapeOptions, type RunResult, SharedBytes } from "isotape";
+import { Isotape, IsotapeError, type IsotapeOptions, type RunResult, SharedBytes } from "isotape";
 import { WorkerProcess } from "../src/process.ts";
 import type { Run } from "../src/run.ts";
 import { sharedOf } from "../src/shared-bytes.ts";
@@ -233,6 +233,23 @@ test("an answer that cannot cross leaves the bytes it named to nobody", time, as
   assert.equal(valueOf(await run("a", { code, input: own, host })), 5);
   assert.deepEqual(seen, [0, false, { users: 1, isReleased: true, isHeld: true }]);
   assert.equal(sharedOf(own)!.state.isHeld, false);
+});
+
+test("an answer whose reading fails with an error nobody can read is a failed answer", time, async (t) => {
+  const { isotape, run } = open(t);
+  const thrown = [
+    Object.defineProperty(new IsotapeError("ISOTAPE_CLOSED", ""), "message", { get: () => assert.fail("read") }),
+    new Proxy({}, { getPrototypeOf: () => assert.fail("looked at") }),
+  ];
+  for (const error of thrown) {
+    const bytes = await isotape.shareBytes(new Uint8Array([5]));
+    const get = () => Object.defineProperty([bytes, 0], 1, { get: () => { throw error; } });
+    const result = await run("a", { code: "export default (_, host) => host.get().catch((error) => error.code)", host: { get } });
+    assert.equal(valueOf(result), "HOST_FUNCTION_FAILED");
+    assert.equal(result.hostErrors.length, 1);
+    assert.equal((result.hostErrors[0]!.error as Error).cause, error);
+    assert.equal(sharedOf(bytes)!.state.users, 0);
+  }
 });
 
 test("an answer that comes while the process is being ended leaves its bytes to nobody", time, async (t) => {
