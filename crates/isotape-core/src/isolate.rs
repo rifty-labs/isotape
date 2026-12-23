@@ -208,3 +208,59 @@ pub(crate) fn lose_this_thread(why: &str) -> ! {
         thread::park();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Collections {
+        began_beside_the_program: Cell<u32>,
+        full: Cell<u32>,
+    }
+
+    unsafe extern "C" fn begins(
+        _: v8::UnsafeRawIsolatePtr,
+        kind: v8::GCType,
+        _: v8::GCCallbackFlags,
+        data: *mut c_void,
+    ) {
+        // SAFETY: the test keeps it until its isolate is gone, and only its thread uses it.
+        let collections = unsafe { &*data.cast::<Collections>() };
+        let count = match kind {
+            v8::GCType::kGCTypeIncrementalMarking => &collections.began_beside_the_program,
+            v8::GCType::kGCTypeMarkSweepCompact => &collections.full,
+            _ => return,
+        };
+        count.set(count.get() + 1);
+    }
+
+    /// What dies after V8 has looked at it stays until the next collection, and counts for the heap
+    /// limit. If V8 looks while the program runs, chance decides how much that is.
+    #[test]
+    fn a_full_collection_never_begins_beside_the_program() {
+        engine::start(engine::abort);
+        let collections = Collections::default();
+        let params = v8::CreateParams::default().heap_limits(0, 64 << 20);
+        let mut isolate = v8::Isolate::new(params);
+        let data = ptr::from_ref(&collections).cast_mut().cast();
+        isolate.add_gc_prologue_callback(begins, data, v8::GCType::kGCTypeAll);
+        {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let source = "for (let round = 0; round < 20; round++) {
+                 const kept = [];
+                 for (let i = 0; i < 500000; i++) kept.push({ i });
+               }";
+            let source = v8::String::new(scope, source).unwrap();
+            let script = v8::Script::compile(scope, source, None).unwrap();
+            script.run(scope).unwrap();
+        }
+        drop(isolate);
+        assert_ne!(collections.full.get(), 0, "it has to be tried");
+        assert_eq!(collections.began_beside_the_program.get(), 0);
+    }
+}

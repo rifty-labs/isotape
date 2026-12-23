@@ -22,7 +22,9 @@ impl Outlet for End {
         unreachable!("no scenario has host functions");
     }
     fn leaving(&self) {
-        panic!("a program does not stop");
+        // A panic would end only the thread that reports, and `run` would wait for ever.
+        eprintln!("a program did not stop, or V8 could not go on with it");
+        std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
         self.0.send(body).expect("`run` waits");
@@ -53,13 +55,8 @@ impl Side for IsotapeCore {
         }
     }
 
-    /// A program is a module here. Its result leaves as JSON text, like that of the baseline.
     fn program(&self, scenario: &Scenario, source: &str) -> Program {
-        let module = match source {
-            "" => "export default undefined".into(),
-            expression => format!("export default JSON.stringify({expression})"),
-        };
-        let mut program = Program::new(module).limits(Limits {
+        let mut program = Program::new(source).limits(Limits {
             heap_bytes: scenario.heap_bytes,
             // The limits are on, and far enough away for a debug build on a busy machine.
             wall_time: Duration::from_secs(60),

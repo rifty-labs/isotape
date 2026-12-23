@@ -6,7 +6,7 @@ import type { TestContext } from "node:test";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { Kind } from "../src/protocol/messages.ts";
+import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
@@ -87,7 +87,7 @@ export function broken(pool: Pool): string[] {
   const now = performance.now();
   for (const process of processes) {
     const { heapMiB, isReady, leavingSince } = process;
-    const { runs, texts, textBytes, wasEnded, inSession, outbox } = process.state;
+    const { runs, texts, textBytes, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
     const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
     must(heap === heapMiB && heap <= HEAP_MIB, `the runs of a process have ${heap} MiB, and ${heapMiB} are counted`);
@@ -103,11 +103,35 @@ export function broken(pool: Pool): string[] {
       // One that is settled and stays has an answer that the worker has not taken.
       must(!run.settled || run.unsent > 0, "a settled run keeps its place for nothing");
       if (!isReady) continue;
-      const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + SEND_MS;
+      const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
       must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
     }
     const owed = own.filter(({ settled }) => !settled).map(({ id }) => id);
-    must(inSession.length === owed.length && owed.every((id) => inSession.includes(id)), "the session has other runs");
+    must(session.runs.length === owed.length, "the session has other runs");
+    // What a worker can make the service hold: no more than the limits of the runs it still has.
+    for (const { id, calls, callsSize } of session.runs) {
+      const run = runs.get(id);
+      if (run === undefined || run.settled) {
+        must(false, "the session has other runs");
+        continue;
+      }
+      const { hostCalls, valueBytes } = run.request.limits;
+      must(calls + run.unsent <= hostCalls, "more calls are open than `hostCalls`");
+      must(callsSize <= valueBytes, "the arguments of open calls are larger than `valueBytes`");
+    }
+    for (const { kind, id, bytes } of session.partial) {
+      if (kind !== Kind.call && kind !== Kind.ended) {
+        // `hello`, `unavailable` and `leaving` are about no run.
+        must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
+        continue;
+      }
+      must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
+      must(session.partial.every((other) => other.id !== id || other.kind === kind), "a call and the end of a run arrive in pieces at once");
+      const limits = runs.get(id)?.request.limits;
+      if (limits === undefined) continue;
+      const most = limits.valueBytes + (kind === Kind.call ? CALL_ROOM : limits.outputBytes + ENDED_ROOM);
+      must(bytes <= most, "a message that arrives in pieces has more room than the limits of its run");
+    }
     let bytes = 0;
     const named = new Map(own.flatMap(({ texts }) => texts).map((text) => [text, 0]));
     for (const { texts } of own) for (const text of texts) named.set(text, named.get(text)! + 1);
@@ -122,6 +146,7 @@ export function broken(pool: Pool): string[] {
     must(bytes <= TEXT_BYTES || own.some(({ texts }) => texts.length > 0), "texts stay beyond the store");
     const ids = new Set([...texts.values()].map(({ id }) => id));
     let left = 0;
+    const answers = new Map<number, number>();
     for (const { frames, next } of outbox) {
       const header = frames[0]![0] as Buffer;
       const [kind, id] = [header.readUInt16LE(0), header.readUInt32LE(4)];
@@ -133,8 +158,10 @@ export function broken(pool: Pool): string[] {
       if (kind === Kind.start || kind === Kind.answer) {
         must(runs.has(id), "a message of a run waits to be sent, and the run has no place");
       }
+      if (kind === Kind.answer) answers.set(id, (answers.get(id) ?? 0) + 1);
       if (kind === Kind.start) must(runs.get(id)?.settled !== true, "a settled run waits to be sent");
     }
+    must(own.every(({ id, unsent }) => unsent === (answers.get(id) ?? 0)), "a run has other answers on their way");
     // The store let go of them when the pipe had a part. Few runs do that: a cancelled one, whose text began to go
     // out later, and one that is refused. Those keep no place, so many refused in a row could leave more than this for
     // a moment; it takes messages of 4 GiB, and the rounds do not refuse so many.

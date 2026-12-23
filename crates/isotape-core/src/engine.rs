@@ -32,12 +32,38 @@ pub const V8_FLAGS: &[&str] = &[
     // V8's own functions, it may lose its thread there, as `Outlet::leaving` says.
     // https://github.com/rifty-labs/isotape/issues/24
     "--no-detect-ineffective-gcs-near-heap-limit",
+    // By default V8 begins a full collection on other threads while the program runs. What dies
+    // after they have looked at it still counts, and right after such a collection V8 compares
+    // with the limit: how fast those threads were decided whether a program that fits was ended.
+    // Without it the program waits while V8 looks at the whole heap, still on several threads.
+    // https://github.com/rifty-labs/isotape/issues/45
+    // Cost: memory. V8 no longer begins a full collection because what survives the young ones, or
+    // the `ArrayBuffer`s, have grown. What died among them often stays until a limit is near, so a
+    // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
+    // Some programs also take more processor time: `bench/README.md` has a hint of how much.
+    "--no-incremental-marking",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
     // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
     "--intl-date-time-pattern-generator-cache-eviction",
 ];
 
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
+
+/// How V8 is configured, once per process, and nothing that isotape adds to V8: that belongs into
+/// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
+#[doc(hidden)]
+pub fn set_up(flags: &[&str]) {
+    // By default V8 opens a file for each isolate, and takes the clock if it cannot.
+    v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
+    v8::icu::set_default_locale("en-US");
+    for flag in flags {
+        v8::V8::set_flags_from_string(flag);
+    }
+    // 0 threads means V8 picks a number that suits the machine.
+    let platform = v8::new_default_platform(0, false).make_shared();
+    v8::V8::initialize_platform(platform);
+    v8::V8::initialize();
+}
 
 /// Starts V8 if this process has not done so yet. The first run does it by itself; call this if
 /// V8 has to be up before that, such as before a process gives up its access to files.
@@ -56,16 +82,7 @@ pub fn start(die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
         DIE.set(die).expect("only this sets it");
-        // By default V8 opens a file for each isolate, and takes the clock if it cannot.
-        v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
-        v8::icu::set_default_locale("en-US");
-        for flag in V8_FLAGS {
-            v8::V8::set_flags_from_string(flag);
-        }
-        // 0 threads means V8 picks a number that suits the machine.
-        let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::initialize_platform(platform);
-        v8::V8::initialize();
+        set_up(V8_FLAGS);
         v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(
