@@ -15,25 +15,25 @@ pub fn facts() -> Result<Machine, String> {
     Ok(Machine {
         processor: models.next().unwrap_or_else(|| "unknown".into()),
         processors: thread::available_parallelism().map_or(1, usize::from),
-        power: power(),
+        power: power(|file| fs::read_to_string(format!("/sys/devices/system/cpu/{file}")).ok()),
         system: format!("Linux {}", read("/proc/sys/kernel/osrelease")?.trim()),
     })
 }
 
-/// How the first processor is set. The governor alone does not say: `powersave` is the lowest speed
-/// with one driver and the usual way to run with another.
-fn power() -> String {
+/// How the processors are set, going by the first. The governor alone does not say: `powersave` is
+/// the lowest speed with one driver and the usual way to run with another.
+fn power(read: impl Fn(&str) -> Option<String>) -> String {
     let settings = [
-        ("driver", "scaling_driver"),
-        ("governor", "scaling_governor"),
-        ("preference", "energy_performance_preference"),
-        ("boost", "boost"),
+        ("driver", "cpu0/cpufreq/scaling_driver"),
+        ("governor", "cpu0/cpufreq/scaling_governor"),
+        ("preference", "cpu0/cpufreq/energy_performance_preference"),
+        ("boost", "cpufreq/boost"),
+        // Intel's own driver has this instead, the other way round.
+        ("no_turbo", "intel_pstate/no_turbo"),
     ];
-    let told = settings.iter().filter_map(|(name, file)| {
-        let path = format!("/sys/devices/system/cpu/cpu0/cpufreq/{file}");
-        let value = fs::read_to_string(path).ok()?;
-        Some(format!("{name} {}", value.trim()))
-    });
+    let told = settings
+        .iter()
+        .filter_map(|(name, file)| Some(format!("{name} {}", read(file)?.trim())));
     let told: Vec<String> = told.collect();
     if told.is_empty() {
         // Virtual machines often have none.
@@ -131,6 +131,14 @@ impl SharedBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_says_whether_boost_was_on() {
+        let with = |file: &'static str| power(move |asked| (asked == file).then(|| "1\n".into()));
+        assert_eq!(with("cpufreq/boost"), "boost 1");
+        assert_eq!(with("intel_pstate/no_turbo"), "no_turbo 1");
+        assert_eq!(with("nothing"), "unknown");
+    }
 
     #[test]
     fn work_of_others_is_what_is_busy_and_not_ours() {

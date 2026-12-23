@@ -4,7 +4,7 @@ The harness runs the same program twice: with the least code around V8 that give
 isotape. What isotape takes longer is its **overhead**. That is the figure to look at. The milliseconds
 themselves say something about one machine only.
 
-It is not part of the test suite. CI measures nothing: it checks that the harness compiles, that every scenario
+It is not part of the test suite. CI judges no times: it checks that the harness compiles, that every scenario
 runs, and that a virtual Mac is refused.
 
 ## Run it
@@ -121,7 +121,7 @@ What the baseline does:
   says so at once, before it builds anything, and looks again after every start. If the system says after a
   start that it slows the machine down because of heat, that start is thrown away, and the harness waits until
   the machine has cooled down. On Linux it only writes down how the processors are set: driver, governor,
-  preference and boost, as far as the system says.
+  preference and boost (`no_turbo` with Intel's driver), as far as the system says.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in

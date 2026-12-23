@@ -156,7 +156,7 @@ fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
 /// A strict run writes a valid result or none. The other kind always says why it is not valid.
 fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), String> {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    let started = ask("date", &["-u", "+%Y-%m-%dT%H%MZ"])?;
+    let started = ask("date", &["-u", "+%Y-%m-%dT%H:%MZ"])?;
     let commit = ask("git", &["rev-parse", "HEAD"])?;
     let mut complaints = Vec::new();
     if let Some(complaint) = changed_files()? {
@@ -297,7 +297,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         target_directory()
     };
     let name = if strict {
-        format!("{started}-{platform}-{}", &commit[..8])
+        // Not every system takes a colon in the name of a file.
+        format!("{}-{platform}-{}", started.replace(':', ""), &commit[..8])
     } else {
         "trial".into()
     };
