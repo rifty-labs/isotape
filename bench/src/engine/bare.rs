@@ -1,6 +1,6 @@
 //! The baseline: the least code around the `v8` crate that gives the same results. V8 is set
-//! up as `isotape-core` sets it up, because V8's own settings are part of the work: the flags,
-//! the platform, the sizes of the heap. Everything else isotape does is what we measure.
+//! up by `isotape-core`, because V8's own settings are part of the work: the flags, the platform,
+//! the sizes of the heap. Everything else isotape does is what we measure.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -30,6 +30,10 @@ impl Side for Bare {
     }
 
     fn program(&self, _: &Scenario, program: &Program) -> Program {
+        assert!(
+            program.source.is_ascii(),
+            "the baseline knows one kind of string"
+        );
         program.clone()
     }
 
@@ -47,18 +51,52 @@ impl Side for Bare {
         if self.has_clock {
             install_clock(scope);
         }
-        if let Some(shared) = SHARED.get() {
-            install_shared(scope, shared, program.shared);
-        }
 
-        let source = v8::String::new(scope, &program.source).expect("the source fits a string");
-        let script = v8::Script::compile(scope, source, None).expect("the program compiles");
-        let value = script.run(scope).expect("the program runs");
-        if value.is_undefined() {
+        // ASCII needs no decoding, neither here nor in isotape.
+        let text = v8::NewStringType::Normal;
+        let source = v8::String::new_from_one_byte(scope, program.source.as_bytes(), text)
+            .expect("the source fits a string");
+        let name = v8::String::new(scope, "main.js").expect("a short string");
+        let origin = v8::ScriptOrigin::new(
+            scope,
+            name.into(),
+            0,
+            0,
+            false,
+            0,
+            None,
+            false,
+            false,
+            true, // a module
+            None,
+        );
+        let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+        let module =
+            v8::script_compiler::compile_module(scope, &mut source).expect("the program compiles");
+        module
+            .instantiate_module(scope, |_, _, _, _| None)
+            .expect("the program imports nothing");
+        let evaluated = module.evaluate(scope).expect("V8 gives a promise");
+        assert!(
+            evaluated.cast::<v8::Promise>().state() == v8::PromiseState::Fulfilled,
+            "the program did not run to its end"
+        );
+        let exports = module.get_module_namespace().cast::<v8::Object>();
+        let key = v8::String::new(scope, "default").expect("a short string");
+        let mut result = exports
+            .get(scope, key.into())
+            .expect("reading an export runs no code");
+        if let Some(shared) = SHARED.get() {
+            let arrays = map_all(scope, shared, program.shared);
+            let function = result.cast::<v8::Function>();
+            let this = v8::undefined(scope).into();
+            result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
+        }
+        if result.is_undefined() {
             return None;
         }
-        let json = v8::json::stringify(scope, value).expect("the result can be JSON");
-        Some(json.to_rust_string_lossy(scope))
+        assert!(result.is_string(), "a program gives JSON or nothing");
+        Some(result.to_rust_string_lossy(scope))
     }
 }
 
@@ -88,13 +126,7 @@ impl Side for DefaultFlags {
 
 impl Bare {
     fn with_flags(scenario: &Scenario, flags: &[&str]) -> Self {
-        for flag in flags {
-            v8::V8::set_flags_from_string(flag);
-        }
-        let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::initialize_platform(platform);
-        v8::V8::initialize();
-
+        isotape_core::set_up_v8(flags);
         STARTED.get_or_init(Instant::now);
         if let Some(shared) = &scenario.shared_bytes {
             SHARED.get_or_init(|| SharedBytes::new(&vec![1; shared.len]));
@@ -137,13 +169,9 @@ fn install_clock(scope: &mut v8::PinScope<'_, '_>) {
     let now = v8::Function::new(scope, now).expect("V8 makes a function");
     let key = v8::String::new(scope, "now").expect("a short string");
     performance.set(scope, key.into(), now.into());
-    set_global(scope, "performance", performance.into());
-}
-
-fn set_global(scope: &mut v8::PinScope<'_, '_>, name: &str, value: v8::Local<v8::Value>) {
-    let key = v8::String::new(scope, name).expect("a short string");
+    let key = v8::String::new(scope, "performance").expect("a short string");
     let global = scope.get_current_context().global(scope);
-    global.set(scope, key.into(), value);
+    global.set(scope, key.into(), performance.into());
 }
 
 fn now(
@@ -155,13 +183,17 @@ fn now(
     result.set_double(started.elapsed().as_secs_f64() * 1000.0);
 }
 
-fn install_shared(scope: &mut v8::PinScope<'_, '_>, shared: &SharedBytes, count: u32) {
+fn map_all<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    shared: &SharedBytes,
+    count: u32,
+) -> v8::Local<'s, v8::Array> {
     let arrays = v8::Array::new(scope, 0);
     for index in 0..count {
         let array = map(scope, shared);
         arrays.set_index(scope, index, array.into());
     }
-    set_global(scope, "shared", arrays.into());
+    arrays
 }
 
 fn map<'s>(
@@ -186,15 +218,43 @@ fn map<'s>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
     use super::*;
 
+    /// V8 starts once per process, and all tests here share one.
+    static SIDE: LazyLock<Mutex<Bare>> =
+        LazyLock::new(|| Mutex::new(Bare::start(&crate::scenarios::all()[0])));
+
+    fn run(source: &str) -> Option<String> {
+        let mut side = SIDE.lock().unwrap_or_else(PoisonError::into_inner);
+        side.run(&Program {
+            source: source.into(),
+            ..crate::scenarios::all()[0].program.clone()
+        })
+    }
+
     #[test]
-    #[should_panic(expected = "the program runs")]
+    #[should_panic(expected = "the program did not run to its end")]
     fn a_program_that_throws_is_not_taken_for_one_without_a_result() {
-        let scenario = &crate::scenarios::all()[0];
-        Bare::start(scenario).run(&Program {
-            source: "throw 1".into(),
-            ..scenario.program.clone()
-        });
+        run("throw 1; export default undefined");
+    }
+
+    /// isotape reads none. A file the baseline reads for each isolate would hide overhead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_reads_no_file() {
+        /// What this thread has read so far, in calls.
+        fn reads() -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let calls = io.lines().find_map(|line| line.strip_prefix("syscr: "));
+            calls.unwrap().parse().unwrap()
+        }
+        run("export default undefined");
+        let start = reads();
+        let looking = reads() - start;
+        let start = reads();
+        run("export default undefined");
+        assert_eq!(reads() - start - looking, 0);
     }
 }
