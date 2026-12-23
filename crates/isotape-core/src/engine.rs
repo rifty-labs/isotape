@@ -6,34 +6,44 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::Error;
 use crate::limits::HEAP_CUSHION;
 
+/// The flags isotape starts V8 with. They hold for the whole process.
+///
+/// ```
+/// println!("V8 runs with {}", isotape_core::V8_FLAGS.join(" "));
+/// ```
+pub const V8_FLAGS: &[&str] = &[
+    // Isolates in one process share V8's read-only heap, which the first of them fills. By
+    // default a snapshot may bring its own; V8 then does not notice when the next isolate needs
+    // another one, and corrupts memory. Without this, a process could not use two snapshots, or
+    // one snapshot and none.
+    "--no-extensible-ro-snapshot",
+    // V8 compiles hot functions on threads of its own, and puts the code on the program's heap.
+    // If that is full, such a thread can neither stop the program nor ask us for room, and V8
+    // ends the process. On the thread of the run both work. Cost: the program waits for its
+    // compiler. https://github.com/rifty-labs/isotape/issues/15
+    "--no-concurrent-recompilation",
+    "--no-concurrent-sparkplug",
+    // By default V8 also goes by time. From 95% of the limit on it looks whether the program got
+    // less than 40% of the time around a collection. After one such collection it gives up sooner
+    // on an allocation that finds no room, after four in a row it calls the heap full. That ends
+    // programs that fit, the more so on a busy machine. Without it V8 goes by size. Cost: up to
+    // two more collections before such an allocation gives up, and a program that stays just below
+    // its limit goes on collecting garbage until its wall time. If it makes that garbage in V8's
+    // own functions, it may lose its thread there, as `Report::leaked` says.
+    // https://github.com/rifty-labs/isotape/issues/24
+    "--no-detect-ineffective-gcs-near-heap-limit",
+    // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
+    // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
+    "--intl-date-time-pattern-generator-cache-eviction",
+];
+
 /// Starts V8 if this process has not done so yet.
 pub(crate) fn start() {
     static START: Once = Once::new();
     START.call_once(|| {
-        // Isolates in one process share V8's read-only heap, which the first of them fills. By
-        // default a snapshot may bring its own; V8 then does not notice when the next isolate
-        // needs another one, and corrupts memory. Without this, a process could not use two
-        // snapshots, or one snapshot and none.
-        v8::V8::set_flags_from_string("--no-extensible-ro-snapshot");
-        // V8 compiles hot functions on threads of its own, and puts the code on the program's
-        // heap. If that is full, such a thread can neither stop the program nor ask us for
-        // room, and V8 ends the process. On the thread of the run both work. Cost: the
-        // program waits for its compiler. https://github.com/rifty-labs/isotape/issues/15
-        v8::V8::set_flags_from_string("--no-concurrent-recompilation");
-        v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
-        // By default V8 also goes by time. From 95% of the limit on it looks whether the program
-        // got less than 40% of the time around a collection. After one such collection it gives
-        // up sooner on an allocation that finds no room, after four in a row it calls the heap
-        // full. That ends programs that fit, the more so on a busy machine. Without it V8
-        // goes by size. Cost: up to two more collections before such an allocation gives up, and
-        // a program that stays just below its limit goes on collecting garbage until its wall
-        // time. If it makes that garbage in V8's own functions, it may lose its thread there, as
-        // `Report::leaked` says.
-        // https://github.com/rifty-labs/isotape/issues/24
-        v8::V8::set_flags_from_string("--no-detect-ineffective-gcs-near-heap-limit");
-        // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
-        // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
-        v8::V8::set_flags_from_string("--intl-date-time-pattern-generator-cache-eviction");
+        for flag in V8_FLAGS {
+            v8::V8::set_flags_from_string(flag);
+        }
         // 0 threads means V8 picks a number that suits the machine.
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);

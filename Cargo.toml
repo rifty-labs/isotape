@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "bench"]
+# `cargo test` and `cargo run` in the root are about the product. The bench is asked for by name.
+default-members = ["crates/*"]
 exclude = ["prototype"]
 resolver = "3"
 

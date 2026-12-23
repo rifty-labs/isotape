@@ -1,0 +1,10 @@
+{
+  "id": "order-1",
+  "total": 674906,
+  "top": [
+    { "sku": "SKU-043", "cents": 55795 },
+    { "sku": "SKU-033", "cents": 47948 },
+    { "sku": "SKU-060", "cents": 45509 }
+  ],
+  "text": "36 items, 6749.06 EUR, to DE"
+}
