@@ -100,8 +100,8 @@
 //!
 //! # What it costs
 //!
-//! One lock is 14 system calls when the process starts, and one more for each descriptor it
-//! closes: 3 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the
+//! One lock is 13 system calls when the process starts, and one more for each descriptor it
+//! closes: 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the
 //! filter, 4 to find the descriptors (more only if there are places for over 256). After that
 //! the kernel runs the filter before each system call. Calling JavaScript makes none.
 

@@ -51,6 +51,7 @@ pub fn main() -> ExitCode {
             it_cannot_reach_inherited_descriptors,
             the_environment_is_gone_from_memory,
             others_cannot_read_it,
+            it_leaves_no_core_dump,
             it_ends_with_its_parent,
             threads_may_read_files_during_the_lock,
             threads_from_before_and_after_are_locked,
@@ -556,24 +557,14 @@ fn others_cannot_read_it() {
         let process = child.id();
         let memory = read_memory(process as c_int, address).ok();
         let environment = std::fs::read(format!("/proc/{process}/environ")).is_ok();
-        let limits = std::fs::read_to_string(format!("/proc/{process}/limits")).unwrap();
-        let core = limits.lines().find(|line| line.contains("core")).unwrap();
-        let no_core = core
-            .split_whitespace()
-            .skip(4)
-            .take(2)
-            .all(|limit| limit == "0");
         drop(child.stdin.take());
         end(child).assert_ok("");
-        (memory, environment, no_core)
+        (memory, environment)
     };
-    let (memory, environment, _) = look("free");
-    assert_eq!((memory, environment), (Some(SECRET), true));
-    if process_is_root() {
-        // Root may read everything.
-        assert!(look("locked").2);
-    } else {
-        assert_eq!(look("locked"), (None, false, true));
+    assert_eq!(look("free"), (Some(SECRET), true));
+    // Root may read everything, if its container does not forbid it.
+    if !process_is_root() {
+        assert_eq!(look("locked"), (None, false));
     }
 }
 
@@ -1166,6 +1157,25 @@ fn an_abort_still_looks_like_one() {
     assert_eq!((end.signal, &end.stderr[..]), (Some(libc::SIGABRT), ""));
 }
 
+fn it_leaves_no_core_dump() {
+    let mut command = command("aborts", &[]);
+    // SAFETY: both functions may be called between fork and exec, and `limit` is alive.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_CORE, &mut limit);
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_CORE, &limit);
+            Ok(())
+        })
+    };
+    let status = command.spawn().unwrap().wait().unwrap();
+    assert_eq!(
+        (status.signal(), status.core_dumped()),
+        (Some(libc::SIGABRT), false)
+    );
+}
+
 fn what_libraries_do_without_ends_nothing() {
     run("libraries", &[]).assert_ok("went on\n");
 }
@@ -1214,7 +1224,7 @@ fn clocks_work_without_the_fast_path() {
 // Failing loudly.
 
 /// Makes the system answer `call` with `errno`, as a container or an old kernel would.
-fn forbid(forbidden: c_long, errno: c_int, all_threads: bool) {
+fn forbid(forbidden: c_long, errno: c_int) {
     let step = |code: u32, jf: u8, k: u32| libc::sock_filter {
         code: code as u16,
         jt: 0,
@@ -1240,24 +1250,22 @@ fn forbid(forbidden: c_long, errno: c_int, all_threads: bool) {
         [libc::PR_SET_NO_NEW_PRIVS as u64, 1, 0, 0, 0, 0],
     )
     .unwrap();
-    let flags = u64::from(all_threads);
     call(
         libc::SYS_seccomp,
-        [1, flags, &raw const program as u64, 0, 0, 0],
+        [1, 0, &raw const program as u64, 0, 0, 0],
     )
     .unwrap();
 }
 
 fn cannot_lock(args: &[String]) {
     match &args[0][..] {
-        "seccomp" => forbid(libc::SYS_seccomp, libc::EPERM, false),
-        "prctl" => forbid(libc::SYS_prctl, libc::EPERM, false),
-        "limit" => forbid(libc::SYS_prlimit64, libc::EPERM, false),
-        "proc" => forbid(libc::SYS_openat, libc::ENOENT, false),
+        "seccomp" => forbid(libc::SYS_seccomp, libc::EPERM),
+        "prctl" => forbid(libc::SYS_prctl, libc::EPERM),
+        "proc" => forbid(libc::SYS_openat, libc::ENOENT),
         "thread" => {
             let (ready, wait) = mpsc::channel();
             thread::spawn(move || {
-                forbid(libc::SYS_ptrace, libc::EPERM, false);
+                forbid(libc::SYS_ptrace, libc::EPERM);
                 ready.send(()).unwrap();
                 loop {
                     thread::park();
@@ -1289,7 +1297,6 @@ fn what_the_system_lacks_is_said() {
             "Setting {",
             "PR_SET_DUMPABLE (Operation not permitted",
         ),
-        ("limit", "Setting {", "RLIMIT_CORE (Operation not permitted"),
         (
             "proc",
             "Proc(",

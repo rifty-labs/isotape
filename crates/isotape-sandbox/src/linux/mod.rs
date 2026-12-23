@@ -16,15 +16,16 @@ use crate::Unavailable;
 pub(crate) unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
     let failed = |what| move |error| Unavailable::Setting { what, error };
 
+    // Through the thread that asks for it the kernel ties the process to its parent, below.
+    // Only the main thread stays until the process ends, even if it is made to stop running.
     // SAFETY: neither call has a requirement.
     let (process, thread) = unsafe { (libc::getpid(), libc::gettid()) };
     if process != thread {
         return Err(Unavailable::NotMainThread);
     }
 
-    // Closed to other processes first, so that they see as little as possible.
+    // No core dump, and nothing to read for other processes of the same user.
     set(libc::PR_SET_DUMPABLE, 0).map_err(failed("PR_SET_DUMPABLE"))?;
-    no_core_dumps().map_err(failed("RLIMIT_CORE"))?;
     set(libc::PR_SET_PDEATHSIG, libc::SIGKILL).map_err(failed("PR_SET_PDEATHSIG"))?;
 
     // What needs files is read before the filter, and used after it.
@@ -43,7 +44,7 @@ pub(crate) unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailabl
 
 fn set(option: c_int, value: c_int) -> io::Result<()> {
     // SAFETY: the options used here take a number and three zeros, no pointers.
-    check(unsafe {
+    let result = unsafe {
         libc::prctl(
             option,
             c_long::from(value),
@@ -51,26 +52,11 @@ fn set(option: c_int, value: c_int) -> io::Result<()> {
             0 as c_long,
             0 as c_long,
         )
-    })
-}
-
-fn check(result: c_int) -> io::Result<()> {
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// `PR_SET_DUMPABLE` prevents them as well. This one also holds should V8 or a library ever
-/// turn that back on.
-fn no_core_dumps() -> io::Result<()> {
-    let none = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
     };
-    // SAFETY: `none` is alive during the call.
-    check(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) })
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Has to run under the filter. V8's threads look into a few files when they start, which may
