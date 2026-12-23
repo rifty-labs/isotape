@@ -82,6 +82,9 @@ export class WorkerProcess implements ChildOwner, Place {
   successor: WorkerProcess | undefined;
   predecessor: WorkerProcess | undefined;
 
+  /** Whether its first runs, those that came before it was idle for the first time, still go on. */
+  isNew = true;
+
   readonly #owner: Owner;
   readonly #child: Child;
   /** Runs that have a place here: also ended ones whose answers are still being written. */
@@ -469,7 +472,10 @@ export class WorkerProcess implements ChildOwner, Place {
   #free(run: Run): void {
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
-    if (this.idle) this.idleSince = performance.now();
+    if (this.idle) {
+      this.idleSince = performance.now();
+      this.isNew = false;
+    }
     if (!run.settled) this.#owner.handBack(run);
     this.#owner.freed(this, run);
     if (this.idle && this.isLeaving) this.end();
