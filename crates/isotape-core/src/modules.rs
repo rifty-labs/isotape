@@ -7,6 +7,7 @@ use isotape_protocol::Str;
 
 use crate::codec;
 use crate::guest_error;
+use crate::malloc;
 use crate::outcome::GuestError;
 use crate::run::{End, RunState, why};
 use crate::text::Text;
@@ -36,10 +37,13 @@ fn name_of(text: Str<'_>) -> Name {
 
 impl Modules {
     pub(crate) fn new(texts: &[(Text, Text)]) -> Self {
-        let texts: HashMap<Name, Text> = texts
-            .iter()
-            .map(|(name, text)| (name_of(name.as_str()), text.clone()))
-            .collect();
+        // Like the message they came in: no work of the program.
+        let texts: HashMap<Name, Text> = malloc::uncounted(|| {
+            texts
+                .iter()
+                .map(|(name, text)| (name_of(name.as_str()), text.clone()))
+                .collect()
+        });
         Self {
             longest: texts.keys().map(|name| name.len()).max().unwrap_or(0),
             texts,

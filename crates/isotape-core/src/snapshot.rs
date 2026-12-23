@@ -180,6 +180,9 @@ fn build(source: &str) -> Result<Snapshot, Error> {
     drop(room);
     isolate::configure(&mut isolate);
     isolate.set_slot(Rejected::default());
+    // V8 ends the process if there is no room for a buffer of the snapshot later. So the source gets no more
+    // resizable buffers, and no more addresses for them, than a program.
+    let _pages = pages::Owner::enter(Budget::new(usize::MAX));
 
     let (ran, names_are_free) = {
         v8::scope!(let scope, &mut isolate);

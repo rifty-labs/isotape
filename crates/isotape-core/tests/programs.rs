@@ -2,11 +2,12 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::model::{Model, object};
 use common::{Outcome, input, program, run, small, string, try_run};
-use isotape_core::{Error, Limits, Program};
+use isotape_core::{Error, Input, Limits, Program};
 
 #[test]
 fn the_default_export_is_the_result_or_gives_it() {
@@ -34,6 +35,33 @@ fn the_default_export_is_the_result_or_gives_it() {
 #[test]
 fn a_program_without_a_default_export_says_so() {
     run("export const a = 1").assert_error("SyntaxError: The program has no default export.");
+}
+
+/// V8 gives a resizable buffer whole pages, and we do not hear of it when it takes them back.
+#[test]
+fn a_resizable_buffer_counts_in_pages_and_for_the_most_it_held() {
+    // More than a page on any machine we run on.
+    const LIMIT: usize = 64 * 1024;
+    let tries = |code: &str| {
+        let code = format!(
+            "const fits = (len) => {{ try {{ new ArrayBuffer(len); return true }} catch {{ return false }} }};
+             const max = {{ maxByteLength: {LIMIT} }};
+             export default (() => {{ {code} }})()"
+        );
+        let limits = Limits {
+            array_buffer_bytes: LIMIT,
+            ..small()
+        };
+        try_run(program(&code).limits(limits)).unwrap()
+    };
+    tries(&format!(
+        "const small = new ArrayBuffer(1, max); return [fits({LIMIT} - 1), fits(1000), small.byteLength]"
+    ))
+    .assert_value("[false,true,1]");
+    tries(&format!(
+        "const large = new ArrayBuffer({LIMIT}, max); large.resize(0); return [fits(1), large.byteLength]"
+    ))
+    .assert_value("[false,0]");
 }
 
 #[test]
@@ -87,6 +115,40 @@ fn an_input_without_room_is_not_the_programs_fault() {
             .input(input(&value))
             .limits(limits.clone());
         assert_eq!(try_run(runs).unwrap().outcome, Outcome::InputTooLarge);
+    }
+}
+
+/// The heap has room for these lists, but not we for what we need to fill them. The longest one took the
+/// process with it. The first is too much only when V8 makes the array of it, and the program must not
+/// start then. It comes three times, because without that rule the watchdog hides the fault in some runs.
+#[test]
+fn a_list_too_long_is_not_the_programs_fault() {
+    const NULL: &[u8] = &[1];
+    const ONE: &[u8] = &[4, 2];
+    let first = (32u32 << 20, NULL);
+    let lists = [
+        first,
+        first,
+        first,
+        (100_000_000, NULL),
+        (25_000_000, ONE),
+        (32 << 20, ONE),
+    ];
+    for (length, element) in lists {
+        // The tag of a list, its length in groups of 7 bits, and the elements.
+        let mut list = vec![10];
+        list.extend((0..4).map(|group| (length >> (7 * group)) as u8 | 0x80));
+        // The last group has no mark that more follow.
+        *list.last_mut().unwrap() &= 0x7f;
+        list.extend(element.repeat(length as usize));
+        let runs = program("export default (list) => list.length")
+            .input(Input::in_message(&Arc::new(list), 0))
+            .limits(Limits {
+                heap_bytes: 1 << 30,
+                ..small()
+            });
+        let outcome = try_run(runs).unwrap().outcome;
+        assert_eq!(outcome, Outcome::InputTooLarge, "{length} of {element:?}");
     }
 }
 

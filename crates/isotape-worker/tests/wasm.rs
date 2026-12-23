@@ -143,6 +143,28 @@ fn growing_past_the_limit_is_refused_and_growing_up_to_it_is_not() {
     }
 }
 
+/// V8 asks once for a buffer that grows, and again and again for one it makes. If we took the first for the
+/// second, V8's next word about a full heap would not stop the program, and its process would be lost.
+#[test]
+fn a_refused_buffer_does_not_hide_a_full_heap() {
+    for refused in [
+        "new ArrayBuffer(0, { maxByteLength: 1 << 30 }).resize(1 << 30)",
+        "new SharedArrayBuffer(0, { maxByteLength: 1 << 30 }).grow(1 << 30)",
+        "new WebAssembly.Memory({ initial: 0 }).grow(16384)",
+        "new ArrayBuffer(1 << 30, { maxByteLength: 1 << 30 })",
+        "new ArrayBuffer(1 << 30)",
+    ] {
+        run(&format!(
+            "for (let i = 0; i < 3; i++) {{
+               if (!String(attempt(() => {refused})).startsWith('RangeError')) throw 'not refused';
+             }}
+             const kept = [];
+             for (;;) kept.push([kept.length])"
+        ))
+        .assert_limit("memory");
+    }
+}
+
 #[test]
 fn two_programs_are_charged_each_for_its_own() {
     let mut service = Service::new();
@@ -224,6 +246,28 @@ fn web_assembly_works() {
              new WebAssembly.Tag({ parameters: ['i32'] }) instanceof WebAssembly.Tag];
          })()")
     .assert_value(r#"[3,true,true,5,7,true,false,"CompileError","TypeError","TypeError",true]"#);
+}
+
+/// The order of V8's own `instantiate`: is it a module, are the imports an object, and only then the bytes.
+#[test]
+fn instantiate_takes_what_v8s_own_takes() {
+    run("(async () => {
+           // A section without a name: V8 gives a copy of it to who asks for that name.
+           const module = new WebAssembly.Module(cat(empty, section(0, [0], Array(1000).fill(7))));
+           const fails = (...args) => WebAssembly.instantiate(...args).then(() => 'fine', (error) => error.name);
+           let asked = 0;
+           const options = { get builtins() { asked++ } };
+           const bad = [];
+           for (const imports of [null, 1, 'x']) {
+             bad.push(await fails(new Uint8Array(3), imports, options), await fails(module, imports));
+           }
+           const good = [await fails(empty, () => 0), await fails(empty, {}), await fails(empty)];
+           const kept = [];
+           count(() => kept.push(new ArrayBuffer(1 << 20)));
+           count(() => kept.push(new ArrayBuffer(100)));
+           return [new Set(bad).size, bad[0], asked, good, await fails(module)];
+         })()")
+    .assert_value(r#"[1,"TypeError",0,["fine","fine","fine"],"fine"]"#);
 }
 
 #[test]
@@ -382,7 +426,7 @@ fn many_types_are_refused_before_v8_reads_them() {
     ] {
         service
             .run(&job(&format!("attempt(() => {make})")))
-            .assert_value("\"RangeError: too many WebAssembly types: V8 keeps them for the whole process, so a program can define about 26,000\"");
+            .assert_value("\"RangeError: too many WebAssembly types: V8 keeps them for the whole process, so a program can define about 26,000, or 1,008 tags\"");
     }
     let tags = "const [made, error] = count(() => new WebAssembly.Tag({ parameters: ['i32'] }));
          [made, error.startsWith('RangeError: too many WebAssembly types')]";
@@ -483,6 +527,71 @@ fn machine_code_counts() {
          }
          kept.length")
     .assert_limit("memory");
+}
+
+/// A program that needs memory makes V8 collect all it can. That must not take the code of a neighbour, who
+/// would compile it again and pay for it again: here 5 MB each time.
+#[test]
+fn nobody_pays_twice_for_code_because_of_a_neighbour() {
+    let mut service = Service::new();
+    let holds = script(
+        "const body = cat([0], [0x20, 0, 0x45, 4, 0x40, 0x0f, 0x0b], times(400, [0x20, 0, 0x11, 0, 0]), [0x0b]);
+         const all = cat([0], ...Array.from({ length: 100 }, (_, i) => [0x41, 0, 0x10, ...leb(i + 1)]), [0x0b]);
+         new WebAssembly.Instance(new WebAssembly.Module(wasm(section(1, [2, 0x60, 0, 0, 0x60, 1, 0x7f, 0]),
+           section(3, [101, 0], times(100, [1])), section(4, [1, 0x70, 0, 1]), E0,
+           section(10, [101], leb(all.length), all, ...Array(100).fill(cat(leb(body.length), body)))))).exports.f",
+    );
+    let beside = service.start(&Job {
+        tenant: 1,
+        host: &["wait"],
+        host_calls: 100,
+        input: string(&holds),
+        ..Job::new(
+            "export default async (script, host) => {
+               const f = (0, eval)(script);
+               for (let i = 0; i < 80; i++) { f(); await host.wait() }
+               return 'done';
+             }",
+        )
+    });
+    for _ in 0..80 {
+        let call = service.call_of(beside);
+        service
+            .run(&Job {
+                tenant: 2,
+                ..job("attempt(() => new ArrayBuffer(65 << 20)).split(':')[0]")
+            })
+            .assert_value("\"RangeError\"");
+        service.answer(&call, &Model::Undefined);
+    }
+    service.end_of(beside).assert_value("\"done\"");
+    service.close().assert_quiet();
+}
+
+/// From outside a struct looks like an object without properties. What is in it must not be lost in silence.
+#[test]
+fn an_object_of_web_assembly_is_no_value() {
+    for (kind, make) in [
+        ("0x5f, 1, 0x7f, 1", "0x41, 7, 0xfb, 0, 0"),
+        ("0x5e, 0x7f, 1", "0x41, 7, 0x41, 1, 0xfb, 6, 0"),
+    ] {
+        let code = format!(
+            "const code = [0, {make}, 0x0b];
+             const module = new WebAssembly.Module(wasm(section(1, [2, {kind}, 0x60, 0, 1, 0x6e]),
+               section(3, [1, 1]), E0, section(10, [1, code.length], code)));
+             ({{ inside: [Object.create(null), new WebAssembly.Instance(module).exports.f()] }})"
+        );
+        let ended = run(&code);
+        let Outcome::Error(failure) = &ended.outcome else {
+            panic!("{ended:?}");
+        };
+        assert!(
+            failure.message.contains("a WebAssembly object"),
+            "{failure:?}"
+        );
+    }
+    run("[Object.create(null), Object.freeze({ __proto__: null, a: 1 })]")
+        .assert_value("[{},{\"a\":1}]");
 }
 
 /// The optimizing compiler runs on the program's thread too. For this function of 30 KB it wants to

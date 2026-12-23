@@ -34,15 +34,15 @@ pub struct Limits {
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
-    /// and their machine code, `Intl` and
-    /// `Temporal` objects, what `String.prototype.normalize` works with, waiters of
-    /// `Atomics.waitAsync`, what is kept for each promise that was rejected and not handled, and
+    /// and their machine code (also of modules that are gone), `Intl` and `Temporal` objects, what
+    /// `String.prototype.normalize` and `JSON.stringify` work with, waiters of `Atomics.waitAsync`, what is
+    /// kept for each promise that was rejected and not handled, and
     /// about 100 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
     /// 256 MiB of it is stopped, as if it had reached this limit. If V8 does not stop it before it
     /// asks for more than 512 MiB, or 576 in blocks of less than 8 KiB, the program is lost: see
     /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
     /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
-    /// the largest first, until the others fit.
+    /// the largest first, until the others fit. One of those that asks for more past 3 GiB in all is lost.
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: V8 takes about as much again as the
     /// snapshot's heap for it, and gives it back before the program starts.
@@ -58,7 +58,8 @@ pub struct Limits {
     /// buffer of more than 2032 MiB, whatever the limit, unless it is resizable or a memory.
     /// Default: 128 MiB.
     ///
-    /// A buffer that shrinks counts for the most it has held. A program can have 128 memories and resizable
+    /// A resizable buffer counts in whole pages of memory, 4 KiB on most machines, however few bytes it has.
+    /// One that shrinks counts for the most it has held, until the program lets go of it. A program can have 128 memories and resizable
     /// buffers at a time, and they can take 1 TiB of addresses together: 4 GiB for a memory without a
     /// maximum.
     pub array_buffer_bytes: usize,

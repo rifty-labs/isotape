@@ -96,7 +96,7 @@ more may be under way to it; but 10 seconds after it lost the program it ends in
 finished is lost.
 
 There is one more reason for `leaving`: programs have used up something that V8 has once for the whole process, so
-far the types that WebAssembly modules define. Then no program is lost, and there is no deadline: the runs
+far the types that WebAssembly modules define and the code V8 makes for calls from WebAssembly to JavaScript. Then no program is lost, and there is no deadline: the runs
 that have begun end by themselves, however long they take. If a program is lost later, the 10 seconds begin
 then, without a second `leaving`.
 
@@ -261,8 +261,9 @@ On top of that:
 
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
-writing a value, a `call` or an `ended` into a buffer with room allocates nothing, and neither does
-reading a value, except for bigints. Reading `start` and `prepare` makes their lists.
+writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
+32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
+Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.
@@ -271,8 +272,9 @@ process adds one there, with nothing to wait for.
 
 `isotape-protocol` does not know V8. The core gives it two traits. `Source` tells the shape of a
 handle, fills byte slices inside the message, and hands out elements and properties. `Sink` makes
-handles from slices of the message. The codec does the walking, depth, limits and the place in a
-refusal. No tree is built in between. The tests implement both over a plain Rust enum.
+handles from slices of the message. It asks for the parts of an array or object one by one, so that their
+handles can go with it: they are memory of the program. The codec does the walking, depth, limits and the
+place in a refusal. No tree is built in between. The tests implement both over a plain Rust enum.
 
 ## Testing
 

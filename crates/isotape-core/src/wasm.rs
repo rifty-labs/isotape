@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::outcome::GuestError;
 use crate::run::{self, Running};
-use crate::{malloc, wasm_size};
+use crate::{malloc, pages, wasm_size};
 
 /// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
 ///
@@ -41,17 +41,19 @@ const OPENER: &str = r#"
 (() => {
   "use strict";
   const global = globalThis;
+  const { Error, Object, Proxy, TypeError } = global;
   const { construct, defineProperty } = Reflect;
   const { freeze } = Object;
-  const { Error, Proxy } = global;
   let Module, Instance, CompileError, customSections;
 
+  // V8 looks whether it has a module before it asks for the text of a name. So it never comes to copying
+  // sections, for which there may be no room.
+  const name = { __proto__: null, toString() { throw name; } };
   const isModule = (value) => {
     try {
-      customSections(value, "");
-      return true;
-    } catch {
-      return false;
+      customSections(value, name);
+    } catch (error) {
+      return error === name;
     }
   };
   const functions = {
@@ -59,6 +61,9 @@ const OPENER: &str = r#"
       return new Module(bytes, options);
     },
     async instantiate(source, imports = undefined, options = undefined) {
+      if (imports !== undefined && Object(imports) !== imports) {
+        throw new TypeError("WebAssembly.instantiate(): Argument 1 must be an object");
+      }
       if (isModule(source)) return new Instance(source, imports);
       const module = new Module(source, options);
       await undefined;
@@ -185,7 +190,8 @@ const _: () = assert!(
         && (MAX_PROGRAMS + 1) * (crate::Limits::MIN_HEAP_BYTES + crate::HEAP_CUSHION) > 3584 << 20
 );
 
-/// What a tag counts for: a type with the most parameters V8 allows, a byte for each.
+/// What a tag counts for: a type with the most parameters V8 allows, a byte for each. So a program can make
+/// 1,008.
 const TAG: usize = wasm_size::type_weight(1, 1000);
 
 /// What one program did here. Lives in a slot of the isolate.
@@ -210,6 +216,9 @@ pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
         fn set_wasm_module_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
         #[link_name = "_ZN2v87Isolate23SetWasmInstanceCallbackEPFbPS0_NS_5LocalINS_5ValueEEEE"]
         fn set_wasm_instance_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
+    }
+    if pages::too_much_code_left() {
+        running.wear_out();
     }
     let context = scope.get_current_context();
     let context = v8::Global::new(scope, context);
@@ -331,7 +340,8 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
         if !malloc::would_fit(size.kept) {
             return Err(
                 "the WebAssembly module is too large: with it the program would hold more memory \
-                 outside the heap than it may"
+                 outside the heap than it may. Machine code counts there until the program ends, also of \
+                 modules that are gone"
                     .into(),
             );
         }
@@ -391,7 +401,7 @@ impl Gate {
         if types > MAX_TYPES {
             return Err(
                 "too many WebAssembly types: V8 keeps them for the whole process, so a program can \
-                 define about 26,000"
+                 define about 26,000, or 1,008 tags"
                     .into(),
             );
         }

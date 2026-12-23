@@ -118,6 +118,25 @@ fn resizable_buffers_of_a_snapshot_count() {
     );
 }
 
+/// V8 ends the process if there is no room for a buffer of a snapshot. So setup code gets no more of them than a
+/// program can have.
+#[test]
+fn a_snapshot_has_no_more_resizable_buffers_than_a_program_can() {
+    let with = |buffers: u32| {
+        Snapshot::build(&format!(
+            "globalThis.kept = [];
+             for (let i = 0; i < {buffers}; i++) kept.push(new ArrayBuffer(1, {{ maxByteLength: 2 }}))"
+        ))
+    };
+    let program = "export default [kept.length, kept.at(-1).byteLength]";
+    let program = Program::new(program).snapshot(&with(128).unwrap());
+    assert_value(&program, "[128,1]");
+    let Err(Error::SnapshotSource(error)) = with(129) else {
+        panic!("129 buffers are too many");
+    };
+    assert!(format!("{error:?}").contains("RangeError"), "{error:?}");
+}
+
 #[test]
 fn a_stack_tells_the_setup_from_the_program() {
     let snapshot =

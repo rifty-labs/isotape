@@ -360,7 +360,9 @@ unsafe extern "C" fn collecting(
     share: *mut c_void,
 ) {
     // SAFETY: `Inside` keeps the share until the isolate is gone, and V8 calls this on its thread.
-    unsafe { &*share.cast::<Share>() }.is_collecting.set(true);
+    let share = unsafe { &*share.cast::<Share>() };
+    share.is_collecting.set(true);
+    share.refusal.collecting();
 }
 
 unsafe extern "C" fn collected(

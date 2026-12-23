@@ -10,8 +10,8 @@ use std::{
 
 use common::{Model, ModelSource, encode, encode_into, source};
 use isotape_protocol::{
-    EncodeError, EncodedValue, Ended, FrameReader, Header, Kind, Limit, MAX_PAYLOAD, Outcome, Sink,
-    Str, Usage, frames, write_call,
+    DecodeError, Elements, EncodeError, EncodedValue, Ended, FrameReader, Header, Kind, Limit,
+    MAX_PAYLOAD, Members, Outcome, Sink, Str, Usage, frames, write_call,
 };
 
 struct Counting;
@@ -61,8 +61,6 @@ struct Nowhere;
 
 impl Sink for Nowhere {
     type Value = ();
-    type Array = ();
-    type Object = ();
     type Error = ();
 
     fn undefined(&mut self) {}
@@ -85,22 +83,12 @@ impl Sink for Nowhere {
     fn shared_bytes(&mut self, _: u32) -> Result<(), ()> {
         Ok(())
     }
-    fn array(&mut self, _: u32) -> Result<(), ()> {
+    fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<(), DecodeError<()>> {
+        while elements.next(self)?.is_some() {}
         Ok(())
     }
-    fn push(&mut self, _: &mut (), _: ()) -> Result<(), ()> {
-        Ok(())
-    }
-    fn end_array(&mut self, _: ()) -> Result<(), ()> {
-        Ok(())
-    }
-    fn object(&mut self, _: u32) -> Result<(), ()> {
-        Ok(())
-    }
-    fn set(&mut self, _: &mut (), _: Str<'_>, _: ()) -> Result<(), ()> {
-        Ok(())
-    }
-    fn end_object(&mut self, _: ()) -> Result<(), ()> {
+    fn object(&mut self, members: &mut Members<'_, '_>) -> Result<(), DecodeError<()>> {
+        while members.next(self)?.is_some() {}
         Ok(())
     }
 }
@@ -139,6 +127,17 @@ fn the_hot_path_allocates_only_the_message() {
         ended.finish(b"out", b"", false, usage);
     });
     assert_eq!(calls, 0, "writing messages into a buffer with room");
+
+    let mut whole = Vec::new();
+    let end = |body: &mut Vec<u8>, printed: &[u8]| {
+        Ended::other(body, Outcome::Cancelled).finish(printed, b"", false, usage);
+    };
+    for printed in [&[b'x'; 200][..], b""] {
+        end(&mut whole, printed);
+        let mut body = Vec::with_capacity(whole.len());
+        let (_, calls, _) = count(|| end(&mut body, printed));
+        assert_eq!(calls, 0, "writing a message into a buffer of its size");
+    }
 
     let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
     assert_eq!(calls, 0, "reading");
