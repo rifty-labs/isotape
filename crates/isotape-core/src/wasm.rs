@@ -217,7 +217,7 @@ pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
         #[link_name = "_ZN2v87Isolate23SetWasmInstanceCallbackEPFbPS0_NS_5LocalINS_5ValueEEEE"]
         fn set_wasm_instance_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
     }
-    if pages::too_much_code_left() {
+    if malloc::too_much_left() || pages::too_much_code_left() {
         running.wear_out();
     }
     let context = scope.get_current_context();

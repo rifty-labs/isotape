@@ -95,8 +95,9 @@ notices. The service ends the process as soon as nothing is left in it. The work
 more may be under way to it; but 10 seconds after it lost the program it ends in any case, and what has not
 finished is lost.
 
-There is one more reason for `leaving`: programs have used up something that V8 has once for the whole process, so
-far the types that WebAssembly modules define and the code V8 makes for calls from WebAssembly to JavaScript. Then no program is lost, and there is no deadline: the runs
+There is one more reason for `leaving`: programs that are gone have left too much in V8 that it never gives back.
+So far that is the types that WebAssembly modules define, the code V8 makes for calls from WebAssembly to
+JavaScript, and working memory. Then no program is lost, and there is no deadline: the runs
 that have begun end by themselves, however long they take. If a program is lost later, the 10 seconds begin
 then, without a second `leaving`.
 

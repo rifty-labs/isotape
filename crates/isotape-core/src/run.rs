@@ -74,7 +74,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// [outside the heap](crate::Limits::heap_bytes) in such a call. One asks for an array that is too
     /// long for V8. And one is busy in such calls for longer than [`STOP_GRACE`](crate::STOP_GRACE): a
     /// long one, such as `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
-    /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop.
+    /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop. In
+    /// WebAssembly it is `memory.fill` of many megabytes, or `memory.grow` that is refused each time.
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
@@ -83,11 +84,12 @@ pub trait Outlet: Send + Sync + 'static {
     /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
     fn leaving(&self);
 
-    /// The process has used up something that V8 has for the whole process and never gives back, so it
+    /// Programs that are gone have left too much in V8 that it never gives back, so the process
     /// has to be replaced. No program is lost: those that run go on for as long as they need, also the one
     /// this comes for, and those that start end as "not begun". Without a deadline, unlike
     /// [`leaving`](Self::leaving), which can still come after it. What there is of this kind: the types that
-    /// WebAssembly modules define, and the code V8 makes for calls from WebAssembly to JavaScript.
+    /// WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and tables
+    /// in its working memory, such as those of `Intl` and of the functions that modules import.
     ///
     /// By default this is the same as `leaving`.
     fn worn_out(&self) {
@@ -556,7 +558,8 @@ pub(crate) mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::{Limits, sys};
+    use crate::allocator::Budget;
+    use crate::{Limits, pages, sys};
 
     struct Line(mpsc::Sender<&'static str>);
 
@@ -568,6 +571,9 @@ pub(crate) mod tests {
             // The stack can be full once more after the report. Then this comes again, and the test
             // has gone on.
             _ = self.0.send("leaving");
+        }
+        fn worn_out(&self) {
+            self.0.send("worn out").unwrap();
         }
         fn ended(&self, _: Vec<u8>) {
             self.0.send("ended").unwrap();
@@ -692,6 +698,23 @@ pub(crate) mod tests {
             scope.set_slot(Modules::new(&modules));
             !control.memory.is_over()
         }));
+    }
+
+    /// What `pages` counts is tested there; here, that each program looks at it.
+    #[test]
+    fn code_that_stays_wears_the_process_out() {
+        if !is_alone("code_that_stays_wears_the_process_out") {
+            return;
+        }
+        let filled = on_a_thread(|_| {
+            let _pages = pages::Owner::enter(Budget::new(0));
+            pages::reserved_for_code(0x50 << 36, 65 << 20);
+        });
+        // Until its thread has let go of everything.
+        assert_eq!(filled.iter().count(), 0);
+        let (said, hears) = mpsc::channel();
+        start(Program::new("export default 1"), Line(said)).unwrap();
+        assert_eq!(hears.iter().collect::<Vec<_>>(), ["worn out", "ended"]);
     }
 
     /// Whether this is a process for the test `name` alone. If not, runs it in one: nothing begins any

@@ -449,6 +449,33 @@ fn types(seed: u32) -> String {
     )
 }
 
+/// Inside WebAssembly V8 looks for the stop only after many instructions, however long each of them takes. So
+/// the limit holds, but the process has to go. If one of these stops in time after an update of V8, say so in
+/// `docs/api.md`.
+#[test]
+fn a_loop_of_long_instructions_costs_the_process() {
+    for (name, body) in [
+        // 32 MiB each time.
+        (
+            "fill",
+            "0x41, 0, 0x41, 1, 0x41, 0x80, 0x80, 0x80, 0x10, 0xfc, 0x0b, 0",
+        ),
+        // One page more. V8 collects garbage each time before it gives up.
+        ("grow", "0x41, 1, 0x40, 0, 0x1a"),
+    ] {
+        let ended = lost_job(&Job {
+            wall_ms: 1000,
+            ..job(&format!(
+                "const code = [0, 3, 0x40, {body}, 0x0c, 0, 0x0b, 0x0b];
+                 new WebAssembly.Instance(new WebAssembly.Module(wasm(section(1, [1, 0x60, 0, 0]), section(3, [1, 0]),
+                   section(5, [1, 0, 0x80, 4]), section(7, [1, 1, 102, 0, 0]),
+                   section(10, [1], leb(code.length), code)))).exports.f()"
+            ))
+        });
+        assert_eq!(ended.outcome, Outcome::Limit("wall"), "{name}");
+    }
+}
+
 /// V8 has room for two million types and never forgets one. No program is blamed for what those before
 /// it used up: the process takes nothing new, and what runs in it goes on. It does not say that it lost
 /// a program, so it does not end by itself after some seconds either.

@@ -20,6 +20,9 @@
 //! the hook never returns: see [`isolate::lose_in_malloc`]. It cannot refuse instead, V8 would end
 //! the process: `operator new` must not return null.
 //!
+//! **What stays when a program is gone** are tables of V8 for the whole process. No other program is stopped
+//! for them, so they add up, and when it is too much the process is replaced: see [`too_much_left`].
+//!
 //! What V8 allocates on its own threads belongs to nobody and is not counted. Nor is what it takes to
 //! make an isolate and load its snapshot: that is before the program, and for a very large snapshot
 //! more than a program may hold.
@@ -33,7 +36,7 @@ use std::ffi::c_void;
 use std::hint::black_box;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
@@ -81,6 +84,19 @@ const PROCESS_LOSE_AT: usize = 3072 * MIB;
 /// What all open accounts hold together.
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
+/// What closed accounts still hold. Signed: a block can be taken off just before its account is added.
+static LEFT: AtomicIsize = AtomicIsize::new(0);
+
+/// As much as one program may hold. V8 remembers which wrapper it made for an import, and never forgets it: a
+/// program can leave 170 MiB of that in two seconds.
+const MOST_LEFT: isize = STOP_AT as isize;
+
+/// Whether the process has to be replaced for what programs left. Says so once.
+pub(crate) fn too_much_left() -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    LEFT.load(Ordering::Relaxed) > MOST_LEFT && !SAID.swap(true, Ordering::Relaxed)
+}
+
 /// What one program holds.
 #[derive(Default)]
 pub(crate) struct Account {
@@ -88,6 +104,8 @@ pub(crate) struct Account {
     /// Bytes times 2, plus 1 once the account is closed. One number, so that a block is taken off
     /// `TOTAL` exactly once: when it is freed or when the account is closed.
     held: AtomicUsize,
+    /// The part of `held` that is machine code. Only the thread of the program uses it.
+    code: AtomicUsize,
     /// It has passed `STOP_AT`, maybe only for a moment, or was among those that hold the most when
     /// all together had too much.
     over: AtomicBool,
@@ -133,14 +151,19 @@ impl Account {
         let before = self.held.fetch_sub(bytes * 2, Ordering::Relaxed);
         if before.is_multiple_of(2) {
             TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+        } else {
+            LEFT.fetch_sub(bytes.cast_signed(), Ordering::Relaxed);
         }
     }
 
     /// The program is gone. What is left are tables of V8 that it was the first to fill, such as
-    /// those of `Intl`. No other program should be stopped for them.
+    /// those of `Intl`. No other program should be stopped for them. Machine code is not among them: most of it is
+    /// gone, and `pages` counts the rest.
     fn close(&self) {
         let before = self.held.fetch_or(1, Ordering::Relaxed);
         TOTAL.fetch_sub(before / 2, Ordering::Relaxed);
+        let left = before / 2 - self.code.load(Ordering::Relaxed);
+        LEFT.fetch_add(left.cast_signed(), Ordering::Relaxed);
     }
 
     /// Whether the program may have a block of `size` bytes more.
@@ -442,6 +465,7 @@ pub(crate) fn code_taken(bytes: usize) {
     if !account.has_room(bytes) {
         isolate::lose_in_malloc();
     }
+    account.code.fetch_add(bytes, Ordering::Relaxed);
     account.add(bytes);
 }
 
@@ -589,16 +613,38 @@ mod tests {
         assert!(accounts[2].has_room(LOSE_AT - 256 * MIB));
         assert!(!accounts[2].has_room(LOSE_AT - 256 * MIB + 1));
 
-        // A block that outlives its program is taken off once.
+        // A block that outlives its program is taken off once. Until then it is what the program left.
         let total = TOTAL.load(Ordering::Relaxed);
+        let left = LEFT.load(Ordering::Relaxed);
+        let has_left = |mib: usize| {
+            let more = LEFT.load(Ordering::Relaxed) - left;
+            let expected = (mib * MIB).cast_signed();
+            assert!(more.abs_diff(expected) < 50 * MIB, "{more} for {mib}");
+        };
         accounts[2].take_off(56 * MIB);
+        has_left(0);
         accounts[2].close();
+        has_left(200);
         accounts[2].take_off(200 * MIB);
+        has_left(0);
         assert_eq!(accounts[2].held(), 0);
         let less = total - TOTAL.load(Ordering::Relaxed);
         assert!(less.abs_diff(256 * MIB) < 50 * MIB, "{less}");
         assert!(!stop_largest(&running));
-        running.iter().for_each(|account| account.close());
+
+        // Machine code is not left on the account.
+        let account = Arc::new(Account::default());
+        let owner = Owner::enter(account.clone());
+        code_taken(150 * MIB);
+        drop(owner);
+        assert_eq!(account.held(), 150 * MIB);
+        has_left(0);
+
+        // Nothing of all this stays: the programs of other tests would find the process worn out.
+        for account in &running {
+            account.take_off(account.held());
+            account.close();
+        }
     }
 
     #[test]
