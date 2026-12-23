@@ -36,6 +36,8 @@ pub struct Report {
 pub struct Build {
     /// Features of the `v8` crate.
     pub v8_features: Vec<String>,
+    /// Of the prebuilt library as it was downloaded. The build checks it.
+    pub v8_archive_sha256: String,
     /// The V8 of each side, in the order of the sides in every scenario.
     pub v8: Vec<Identity>,
     pub scenarios: Vec<Measured>,
@@ -59,6 +61,30 @@ pub struct Side {
 
 pub const FORMAT: u32 = 1;
 
+impl Report {
+    /// Reads a file that was written before, or says why it cannot be shown.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let report: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        if report.format != FORMAT {
+            return Err(format!("it has format {}, not {FORMAT}", report.format));
+        }
+        for build in &report.builds {
+            for scenario in &build.scenarios {
+                let sides = &scenario.sides;
+                let launches = sides.first().map_or(0, |side| side.launches.len());
+                let whole = sides.len() >= 2
+                    && sides.len() == build.v8.len()
+                    && launches > 0
+                    && sides.iter().all(|side| side.launches.len() == launches);
+                if !whole {
+                    return Err(format!("\"{}\" is not complete", scenario.title));
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Machine {
@@ -70,7 +96,7 @@ impl fmt::Display for Report {
         writeln!(f, "isotape bench, commit {}, {}", self.commit, self.started)?;
         writeln!(
             f,
-            "figures for {} only: {processor}, {processors} processors, {power}, {system}, {}",
+            "figures for {} only: {processor}, {processors} processors to use, {power}, {system}, {}",
             self.platform, self.rustc
         )?;
         writeln!(
@@ -83,19 +109,18 @@ impl fmt::Display for Report {
             writeln!(f, "NOT VALID: {reason}")?;
         }
         for build in &self.builds {
-            let features = match &build.v8_features[..] {
-                [] => "no features".into(),
-                features => features.join(", "),
-            };
             let Some(baseline) = build.v8.first() else {
                 return writeln!(f, "\nno V8 in this file");
             };
             writeln!(
                 f,
-                "\nV8 {} with {features}, {}, heap ceiling {:.1} GiB",
+                "\nV8 {}, heap ceiling {:.1} GiB\nfeatures of the v8 crate: {}\nflags: {}\narchive: \
+                 sha256 {}",
                 baseline.version,
+                baseline.heap_ceiling as f64 / f64::from(1 << 30),
+                build.v8_features.join(", "),
                 baseline.flags.join(" "),
-                baseline.heap_ceiling as f64 / f64::from(1 << 30)
+                build.v8_archive_sha256
             )?;
             let same_flags: Vec<bool> = build
                 .v8
@@ -230,6 +255,36 @@ mod tests {
     }
 
     const SAME: [f64; 3] = [2.01e6, 2.09e6, 1.9e6];
+
+    #[test]
+    fn a_damaged_file_is_refused_with_a_reason() {
+        let v8 = r#"{"version": "1", "flags": [], "cache_tag": 1, "heap_ceiling": 1}"#;
+        let file = |sides: &str| {
+            let none = r#"{"busy": 0, "stolen": 0}"#;
+            let text = format!(
+                r#"{{"format": {FORMAT}, "not_valid_because": [], "started": "", "commit": "",
+                "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
+                "machine": {{"processor": "", "processors": 1, "power": "", "system": ""}},
+                "load": {{"average": 0, "others": {none}, "trouble": null}},
+                "builds": [{{"v8_features": [], "v8_archive_sha256": "", "v8": [{v8}, {v8}],
+                "scenarios": [{{"id": "x", "title": "some title", "sides": [{sides}]}}]}}]}}"#
+            );
+            Report::parse(&text).map(|report| report.to_string())
+        };
+        let side = |launches: &str| format!(r#"{{"name": "a", "launches": [{launches}]}}"#);
+        assert!(file(&[side("1, 2"), side("1, 2")].join(",")).is_ok());
+        for sides in [
+            vec![],
+            vec![side("1")],
+            vec![side(""), side("")],
+            vec![side("1, 2"), side("1")],
+            vec![side("1"), side("1"), side("1")],
+        ] {
+            let error = file(&sides.join(",")).unwrap_err();
+            assert!(error.contains("some title"), "{error}");
+        }
+        assert!(Report::parse("{").is_err());
+    }
 
     #[test]
     fn a_difference_is_printed_with_its_spread() {

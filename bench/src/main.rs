@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use driver::{Engine, Plan, SIDES};
-use machine::{Load, Others, ask, command};
+use machine::{Load, Others, ask, ask_all, command, hand_on};
 use report::{Build, FORMAT, Measured, Report, Side};
 use scenarios::Scenario;
 
@@ -25,8 +25,75 @@ usage: cargo run -p isotape-bench                       measure everything and w
        cargo run -p isotape-bench -- show FILE          print a result again
        cargo run -p isotape-bench -- check              run every scenario once, no times";
 
-/// The features V8 is built with: with pointer compression, and without.
-const BUILDS: [&[&str]; 2] = [&["ptrcomp"], &[]];
+/// The V8 a result is about. All of them are measured.
+struct V8 {
+    /// Of the directory it is built into.
+    name: &'static str,
+    /// Of this crate.
+    features: &'static [&'static str],
+    /// What these mean for the `v8` crate.
+    v8_features: &'static [&'static str],
+    /// SHA-256 of the prebuilt library, by platform. The build fails if it finds another one and
+    /// prints the new hash; so it does after every new version of the `v8` crate.
+    archives: [(&'static str, &'static str); 2],
+}
+
+const BUILDS: [V8; 2] = [
+    V8 {
+        name: "ptrcomp",
+        features: &["ptrcomp"],
+        v8_features: &["default", "v8_enable_pointer_compression"],
+        archives: [
+            (
+                "linux-x86_64",
+                "9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375",
+            ),
+            (
+                "macos-aarch64",
+                "b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab",
+            ),
+        ],
+    },
+    V8 {
+        name: "none",
+        features: &[],
+        v8_features: &["default"],
+        archives: [
+            (
+                "linux-x86_64",
+                "c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894",
+            ),
+            (
+                "macos-aarch64",
+                "f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985",
+            ),
+        ],
+    },
+];
+
+impl V8 {
+    fn archive(&self, platform: &str) -> Result<&'static str, String> {
+        let archive = self.archives.iter().find(|(name, _)| *name == platform);
+        archive.map(|(_, hash)| *hash).ok_or_else(|| {
+            format!(
+                "the harness does not run on {platform}: it does not know the prebuilt V8 for \
+                 it. Add its hash to BUILDS in bench/src/main.rs"
+            )
+        })
+    }
+}
+
+/// Where the `v8` crate downloads through. No other program needs them.
+const PROXIES: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
 
 const FULL: Plan = Plan {
     launches: 12,
@@ -77,6 +144,7 @@ fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
 
 /// A strict run writes a valid result or none. The other kind always says why it is not valid.
 fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), String> {
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let started = ask("date", &["-u", "+%Y-%m-%dT%H%MZ"])?;
     let commit = ask("git", &["rev-parse", "HEAD"])?;
     let mut complaints = Vec::new();
@@ -96,7 +164,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
 
     let programs: Vec<PathBuf> = BUILDS
         .iter()
-        .map(|features| build(features))
+        .map(|v8| build(v8, v8.archive(&platform)?))
         .collect::<Result<_, _>>()?;
     let load = if strict {
         machine::wait_for_quiet()?
@@ -108,11 +176,11 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     let mut thrown_away = 0;
     let mut others_at_most = Others::default();
     let mut builds = Vec::new();
-    for (features, program) in BUILDS.iter().zip(&programs) {
+    for (v8, program) in BUILDS.iter().zip(&programs) {
         let mut identities = None;
         let mut measured = Vec::new();
         for scenario in &scenarios {
-            eprintln!("measuring {} with {features:?}", scenario.id);
+            eprintln!("measuring {} with {}", scenario.id, v8.name);
             let mut sides: Vec<Side> = SIDES
                 .iter()
                 .map(|(name, _)| Side {
@@ -127,7 +195,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                 let others = sys::ticks()?.others_since(&before);
                 let trouble = sys::trouble()?;
                 for identity in &launch.identities {
-                    driver::verify(identity, features.contains(&"ptrcomp"))?;
+                    driver::verify(identity, v8.features.contains(&"ptrcomp"))?;
                 }
                 if *identities.get_or_insert_with(|| launch.identities.clone()) != launch.identities
                 {
@@ -167,7 +235,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             });
         }
         builds.push(Build {
-            v8_features: features.iter().map(|&name| name.into()).collect(),
+            v8_features: v8.v8_features.iter().map(|&name| name.into()).collect(),
+            v8_archive_sha256: v8.archive(&platform)?.into(),
             v8: identities.ok_or("nothing was measured")?,
             scenarios: measured,
         });
@@ -186,7 +255,6 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             plan.launches
         ));
     }
-    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let report = Report {
         format: FORMAT,
         not_valid_because: complaints,
@@ -236,7 +304,28 @@ const CHANGES: &[&str] = &[
 /// A result names a commit, so the commit must be what was measured.
 fn changed_files() -> Result<Option<String>, String> {
     let first = ask("git", CHANGES)?;
-    Ok((!first.is_empty()).then(|| format!("there are changes that are not committed: {first}")))
+    if !first.is_empty() {
+        return Ok(Some(format!(
+            "there are changes that are not committed: {first}"
+        )));
+    }
+    let files = ask_all("git", FILES)?;
+    Ok(hidden_from_git(&files).map(|file| {
+        format!(
+            "git is told not to look for changes in {file}. `git update-index --really-refresh` \
+             and `git sparse-checkout disable` undo that; core.ignoreStat must be off"
+        )
+    }))
+}
+
+/// Lists all files with a letter in front that says how git treats them.
+const FILES: &[&str] = &["ls-files", "-v", "--", ":/"];
+
+/// The first file whose changes git does not report. `core.ignoreStat` marks files that way, and
+/// so do `git update-index --assume-unchanged` and `--skip-worktree`.
+fn hidden_from_git(files: &str) -> Option<&str> {
+    let mut marked = files.lines().filter_map(|line| line.split_once(' '));
+    marked.find(|(mark, _)| *mark != "H").map(|(_, file)| file)
 }
 
 fn target_directory() -> PathBuf {
@@ -245,27 +334,25 @@ fn target_directory() -> PathBuf {
         .join("target/bench")
 }
 
-/// Builds the engines as isotape is released, with these features, and gives the program.
-/// Each feature set has a target directory of its own, see [`driver::verify`].
-fn build(features: &[&str]) -> Result<PathBuf, String> {
-    let name = if features.is_empty() {
-        "none".into()
-    } else {
-        features.join("-")
-    };
-    let directory = target_directory().join(name);
+/// Builds the engines as isotape is released, with this V8, and gives the program. Each V8 has
+/// a target directory of its own, see [`driver::verify`].
+fn build(v8: &V8, archive: &str) -> Result<PathBuf, String> {
+    let directory = target_directory().join(v8.name);
     eprintln!("building into {}", directory.display());
-    let output = command(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let mut cargo = command(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    hand_on(&mut cargo, &PROXIES);
+    let output = cargo
         .args(["build", "--locked", "--release", "--no-default-features"])
         .args([
             "-p",
             env!("CARGO_PKG_NAME"),
             "--features",
-            &features.join(","),
+            &v8.features.join(","),
         ])
         // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
         .arg("--message-format=json-render-diagnostics")
         .env("CARGO_TARGET_DIR", &directory)
+        .env("RUSTY_V8_ARCHIVE_SHA256", archive)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stderr(Stdio::inherit())
         .output()
@@ -300,11 +387,8 @@ fn cargo_settings(directories: impl IntoIterator<Item = PathBuf>) -> Option<Path
 
 fn show(file: &str) -> Result<(), String> {
     let text = fs::read_to_string(file).map_err(|error| format!("cannot read {file}: {error}"))?;
-    let report: Report = serde_json::from_str(&text)
+    let report = Report::parse(&text)
         .map_err(|error| format!("{file} is not a result of this harness: {error}"))?;
-    if report.format != FORMAT {
-        return Err(format!("{file} has format {}, not {FORMAT}", report.format));
-    }
     print!("{report}");
     Ok(())
 }
@@ -352,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_is_a_change_even_if_git_is_set_to_hide_it() {
+    fn a_change_is_found_even_if_git_is_set_to_hide_it() {
         let repository = Scratch::new("git");
         let git = |args: &[&str]| {
             let mut git = command("git");
@@ -364,6 +448,36 @@ mod tests {
         git(&["config", "status.showUntrackedFiles", "no"]);
         fs::write(repository.0.join("build.rs"), "").unwrap();
         assert_eq!(git(CHANGES), "?? build.rs\n");
+
+        // Set like this, git does not notice when a file changes that it knows.
+        git(&["config", "core.ignoreStat", "true"]);
+        git(&["add", "build.rs"]);
+        git(&[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a",
+            "commit",
+            "-qm",
+            "a",
+        ]);
+        fs::write(repository.0.join("build.rs"), "changed").unwrap();
+        assert_eq!(git(CHANGES), "");
+        assert_eq!(hidden_from_git(&git(FILES)), Some("build.rs"));
+
+        // The advice we give brings it back.
+        git(&["config", "core.ignoreStat", "false"]);
+        let mut refresh = command("git");
+        refresh.args(["update-index", "--really-refresh"]);
+        refresh.current_dir(&repository.0).output().unwrap();
+        assert_eq!(hidden_from_git(&git(FILES)), None);
+        assert_eq!(git(CHANGES), " M build.rs\n");
+    }
+
+    #[test]
+    fn a_platform_without_a_known_v8_is_refused() {
+        assert!(BUILDS[0].archive("linux-x86_64").is_ok());
+        assert!(BUILDS[1].archive("plan9-mips").is_err());
     }
 
     #[test]

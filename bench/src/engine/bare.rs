@@ -11,8 +11,7 @@ use crate::scenarios::Scenario;
 use crate::sys::SharedBytes;
 
 pub struct Bare {
-    heap_bytes: usize,
-    young_heap_bytes: usize,
+    limits: isotape_core::Limits,
     operations: Vec<String>,
     snapshot: Option<&'static [u8]>,
 }
@@ -36,8 +35,8 @@ impl Side for Bare {
 
     fn run(&mut self, source: &String) -> Option<String> {
         let mut params = v8::CreateParams::default()
-            .set_max_young_generation_size_in_bytes(self.young_heap_bytes)
-            .set_max_old_generation_size_in_bytes(self.heap_bytes - self.young_heap_bytes);
+            .set_max_young_generation_size_in_bytes(self.limits.young_heap_bytes())
+            .set_max_old_generation_size_in_bytes(self.limits.old_heap_bytes());
         if let Some(snapshot) = self.snapshot {
             params = params.snapshot_blob(snapshot.into());
         }
@@ -102,12 +101,10 @@ impl Bare {
             "the baseline cannot put operations into a snapshot yet"
         );
         Self {
-            heap_bytes: scenario.heap_bytes,
-            young_heap_bytes: isotape_core::Limits {
+            limits: isotape_core::Limits {
                 heap_bytes: scenario.heap_bytes,
                 ..Default::default()
-            }
-            .young_heap_bytes(),
+            },
             operations: scenario.operations.clone(),
             snapshot: scenario.snapshot.as_deref().map(build_snapshot),
         }

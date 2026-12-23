@@ -102,22 +102,26 @@ What the baseline does:
 ## Why a result can be trusted
 
 - **Same conditions.** Each of the 12 starts runs every side in a process of its own. The sides take turns, 10
-  runs each, first in one order and then in the other. Only one is at work at a time; the others wait. All warm up
-  with the same number of runs.
-- **A quiet machine.** Before the run the load average must be at most 1, and others may take at most a quarter of
-  one processor. Others are all other processes and, on a virtual machine, the time its host gave to somebody
-  else ("stolen"). The harness waits up to 5 minutes for that, then gives up. What others take is checked again for
-  every start. A disturbed one is thrown away and repeated; after 20 of them the run ends without a result.
+  runs each (in `first-run`: 2 processes each), first in one order and then in the other. Only one is at work
+  at a time; the others wait. All warm up with the same number of runs.
+- **A quiet machine.** Before the run the load average must be at most 1, and others may take at most a
+  quarter of one processor. Others are all other processes and, on a virtual machine, the time its host gave
+  to somebody else ("stolen"). The harness waits up to 5 minutes for that, then gives up. What others take is
+  checked again for every start. A disturbed one is thrown away and repeated; the 21st ends the run without a
+  result. A virtual machine has to report stolen time for this. WSL2 is said not to, and a virtual Mac does
+  not. The harness cannot tell, so do not measure there.
 - **A machine at full speed.** On macOS the harness also refuses to run on battery. If the system says after a
-  start that it slows the machine down because of heat, that start is thrown away, and the harness waits until the
-  machine has cooled down. On Linux it only writes down the governor.
-- **The build it says.** Compilers, git and the measured processes get none of your environment variables but the
-  few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing.
+  start that it slows the machine down because of heat, that start is thrown away, and the harness waits until
+  the machine has cooled down. On Linux it only writes down the governor.
+- **The build it says.** Compilers, git and the measured processes get none of your environment variables but
+  the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
+  gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in
+  `src/main.rs`; the hash is in the result.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
-  version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants about 4. The
-  run stops if two sides with the same flags differ or if the answer does not fit the build. This matters because
-  the `v8` crate keeps the libraries of all feature sets in one file: two builds in one target directory can link
-  the wrong one without a word. Each build here has its own directory.
+  version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
+  about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. This
+  matters because the `v8` crate keeps the libraries of all feature sets in one file: two builds in one target
+  directory can link the wrong one without a word. Each build here has its own directory.
 
 ## Results
 

@@ -106,7 +106,19 @@ impl Limits {
         (self.heap_bytes / 8).clamp(MIB, 16 * MIB)
     }
 
-    pub(crate) fn old_heap_bytes(&self) -> usize {
+    /// The part of [`heap_bytes`](Self::heap_bytes) for objects that survived: all but
+    /// [`young_heap_bytes`](Self::young_heap_bytes).
+    ///
+    /// ```
+    /// use isotape_core::Limits;
+    ///
+    /// let limits = Limits {
+    ///     heap_bytes: 64 * 1024 * 1024,
+    ///     ..Limits::default()
+    /// };
+    /// assert_eq!(limits.old_heap_bytes(), 56 * 1024 * 1024);
+    /// ```
+    pub fn old_heap_bytes(&self) -> usize {
         self.heap_bytes - self.young_heap_bytes()
     }
 

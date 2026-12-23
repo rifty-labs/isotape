@@ -23,6 +23,7 @@ const LOOK: Duration = Duration::from_secs(5);
 #[derive(Serialize, Deserialize)]
 pub struct Machine {
     pub processor: String,
+    /// How many the harness may use. The machine can have more.
     pub processors: usize,
     /// What the system says about how fast it lets the processors run.
     pub power: String,
@@ -176,15 +177,26 @@ const KEPT: [&str; 5] = [
 
 /// How the harness starts every other program.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    let kept = KEPT.iter();
-    let kept = kept.filter_map(|name| Some((name, std::env::var_os(name)?)));
     let mut command = Command::new(program);
-    command.env_clear().envs(kept);
+    command.env_clear();
+    hand_on(&mut command, &KEPT);
     command
+}
+
+/// Gives a program these variables of the caller's environment, too.
+pub fn hand_on(command: &mut Command, names: &[&str]) {
+    let values = names.iter();
+    command.envs(values.filter_map(|name| Some((name, std::env::var_os(name)?))));
 }
 
 /// The first line a program prints.
 pub fn ask(program: &str, args: &[&str]) -> Result<String, String> {
+    let text = ask_all(program, args)?;
+    Ok(text.lines().next().unwrap_or_default().into())
+}
+
+/// Everything a program prints.
+pub fn ask_all(program: &str, args: &[&str]) -> Result<String, String> {
     let output = command(program)
         .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -194,8 +206,7 @@ pub fn ask(program: &str, args: &[&str]) -> Result<String, String> {
         let why = String::from_utf8_lossy(&output.stderr);
         return Err(format!("{program} {} failed: {why}", args.join(" ")));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text.lines().next().unwrap_or_default().into())
+    Ok(String::from_utf8_lossy(&output.stdout).into())
 }
 
 #[cfg(test)]
@@ -223,6 +234,15 @@ mod tests {
             .collect();
         assert!(names.contains(&"PATH"), "{names:?}");
         assert!(names.iter().all(|name| KEPT.contains(name)), "{names:?}");
+    }
+
+    #[test]
+    fn a_program_gets_what_is_handed_on() {
+        let mut env = command("env");
+        hand_on(&mut env, &["CARGO_PKG_NAME", "NOT_SET_ANYWHERE"]);
+        let text = String::from_utf8(env.output().unwrap().stdout).unwrap();
+        assert!(text.contains("CARGO_PKG_NAME=isotape-bench"), "{text}");
+        assert!(!text.contains("NOT_SET_ANYWHERE"), "{text}");
     }
 
     #[test]
