@@ -402,6 +402,15 @@ export interface Limits {
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
   WebAssembly memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until
   the program lets go of it.
+- **One large value needs its whole size at once.** A single string or array that does not fit beside what
+  the program already holds ends the run with `'memory'`, also if the program would drop it at once. With the
+  default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
+  of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
+  at the same time: a `Map` of numbers has room for 4 million entries. If your programs need more, raise
+  `heapMiB`.
+- **Strings and arrays of 128 to 256 KiB each take 256 KiB** of the 4 GiB that the
+  [heaps of a process](#placement) share. A program that holds very many of them can end with `'memory'` below its `heapMiB`
+  if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that
   holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below:
@@ -685,7 +694,10 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
-  than 32 runs at once with the default 128.
+  than 32 runs at once with the default 128. isotape keeps each program to its part, with one gap: programs
+  can use the 4 GiB so that what is free is in many small pieces. A neighbour that then needs one very large piece,
+  such as an array of 100 MiB, ends with `'memory'` within its own limits, and its process ends as after any
+  program that cannot be stopped.
 
 ## Life cycle
 

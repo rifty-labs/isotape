@@ -29,8 +29,11 @@ pub struct Limits {
     /// and cannot catch that. From [`Limits::MIN_HEAP_BYTES`] to [`Limits::MAX_HEAP_BYTES`].
     /// Default: 128 MiB.
     ///
-    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
-    /// string or array that is larger than the whole limit through once, up to 1 GiB.
+    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program. One large string or array needs
+    /// its whole size at once, and what grows, such as a `Map`, the old size and the new one together. A
+    /// program that passes the limit and the cushion with one is stopped too. The object itself is still made, up
+    /// to 1 GiB, if no other program needs the room. Otherwise the program is lost: see
+    /// [`Outlet::leaving`](crate::Outlet::leaving).
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
