@@ -1238,14 +1238,16 @@ fn a_flood_of_output_is_cut_at_its_limit() {
         "isotape.write('stderr', bytes)",
         "isotape.write('stdout', new Uint8Array(bytes.buffer, 1, 7))",
     ] {
+        // Enough for the smallest of them to pass the limit, however slow the machine is. Floods without
+        // an end are in `an_endless_flood_of_output_reaches_the_wall_time`.
         let ended = hostile(
-            SHORT,
+            LONG,
             &format!(
                 "const big = 'x'.repeat(1 << 24), bytes = new Uint8Array(32 << 20).fill(120);
-                 while (true) {write}"
+                 for (let i = 0; i < 200000; i++) {write}; 1"
             ),
         );
-        ended.assert_limit("wall");
+        ended.assert_value("1");
         assert!(ended.truncated, "{write}");
         let kept = ended.stdout.len() + ended.stderr.len();
         // A character that does not fit whole is left out.
