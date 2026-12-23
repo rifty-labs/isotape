@@ -39,7 +39,7 @@ pub fn main() -> ExitCode {
         ],
         named![
             it_cannot_open_files,
-            it_can_learn_whether_a_file_exists,
+            it_cannot_learn_whether_a_file_exists,
             it_cannot_use_the_network,
             it_cannot_start_programs,
             it_cannot_signal_others,
@@ -154,6 +154,9 @@ type Act = fn(&UdpSocket, &[String]) -> io::Result<()>;
 /// a signal.
 const ERROR: &str = "Operation not permitted (os error 1)";
 
+/// macOS 15 looks this one up in its list of calls, later versions do not.
+const TERMINATE: &str = "system call terminate_with_payload";
+
 /// Name, what the sandbox names or [`ERROR`], the act.
 const ACTS: &[(&str, &str, Act)] = &[
     ("open", "system call open", |_, _| {
@@ -175,8 +178,7 @@ const ACTS: &[(&str, &str, Act)] = &[
     ("remove", "system call unlink", |_, args| {
         std::fs::remove_file(&args[0])
     }),
-    // The sandbox does not ask its list of calls about these, but its rules for files.
-    ("link", ERROR, |_, args| {
+    ("link", "system call link", |_, args| {
         call(
             9,
             [
@@ -190,7 +192,7 @@ const ACTS: &[(&str, &str, Act)] = &[
         )
         .map(drop)
     }),
-    ("link-at", ERROR, |_, args| {
+    ("link-at", "system call linkat", |_, args| {
         const HERE: u64 = libc::AT_FDCWD as u64;
         let (from, to) = (path(&args[0]), path(&args[1]));
         call(
@@ -199,7 +201,7 @@ const ACTS: &[(&str, &str, Act)] = &[
         )
         .map(drop)
     }),
-    ("clone-file", ERROR, |_, args| {
+    ("clone-file", "system call clonefileat", |_, args| {
         // SAFETY: both paths end in zero and are alive.
         check(unsafe { libc::clonefile(path(&args[0]).as_ptr(), path(&args[1]).as_ptr(), 0) })
     }),
@@ -257,7 +259,7 @@ const ACTS: &[(&str, &str, Act)] = &[
         // SAFETY: takes no pointers.
         check(unsafe { libc::kill(number(&args[0]), libc::SIGTERM) })
     }),
-    ("terminate", ERROR, |_, args| {
+    ("terminate", TERMINATE, |_, args| {
         // SAFETY: there is no payload, and the text ends in zero.
         check(unsafe {
             terminate_with_payload(number(&args[0]), 1, 1, ptr::null(), 0, c"test".as_ptr(), 0)
@@ -305,7 +307,7 @@ const ACTS: &[(&str, &str, Act)] = &[
             Err(io::Error::last_os_error())
         }
     }),
-    ("signature", ERROR, |_, args| {
+    ("signature", "system call csops", |_, args| {
         let mut flags = 0_u32;
         // SAFETY: 0 asks for the flags, 4 bytes, which are alive.
         check(unsafe { csops(number(&args[0]), 0, (&raw mut flags).cast(), 4) })
@@ -376,7 +378,7 @@ fn check_act(name: &str, args: &[&str]) {
 fn check_refused(name: &str, args: &[&str]) {
     let (_, refused, _) = ACTS.iter().find(|(known, _, _)| *known == name).unwrap();
     let locked = run("act", &[&[name, "locked"], args].concat());
-    if *refused == ERROR {
+    if *refused == ERROR || *refused == TERMINATE && locked.signal.is_none() {
         return locked.assert_ok(&format!("ready\n{ERROR}\n"));
     }
     assert_eq!(
@@ -416,40 +418,43 @@ fn it_cannot_open_files() {
     run("act", &["remove", "free", &file]).assert_ok("ready\ndone\n");
 }
 
-/// What the calls tell that the sandbox does not ask its list about.
+/// What calls answer that look for a file by its path, to one that goes on after a refusal.
 fn exists(args: &[String]) {
     lock(&[]);
-    let new = path(&args[1]);
-    let new = new.as_ptr() as u64;
-    let from = path(&args[0]);
-    let from = from.as_ptr() as u64;
+    go_on_after_refusals();
+    let (file, new) = (path(&args[0]), path(&args[1]));
+    let (file, new) = (file.as_ptr() as u64, new.as_ptr() as u64);
     const HERE: u64 = libc::AT_FDCWD as u64;
     const GET_QUOTA_OF_USER: u64 = 0x0700 << 8;
     let mut quota = [0_u64; 16];
     let quota = quota.as_mut_ptr() as u64;
     let errors = [
-        call(9, [from, new, 0, 0, 0, 0]),
-        call(471, [HERE, from, HERE, new, 0, 0]),
-        call(462, [HERE, from, HERE, new, 0, 0]),
-        call(165, [from, GET_QUOTA_OF_USER, 0, quota, 0, 0]),
+        // open, link, access, stat64
+        call(5, [file, 0, 0, 0, 0, 0]),
+        call(9, [file, new, 0, 0, 0, 0]),
+        call(33, [file, 0, 0, 0, 0, 0]),
+        call(338, [file, quota, 0, 0, 0, 0]),
+        // quotactl, undelete, clonefileat, linkat
+        call(165, [file, GET_QUOTA_OF_USER, 0, quota, 0, 0]),
+        call(205, [file, 0, 0, 0, 0, 0]),
+        call(462, [HERE, file, HERE, new, 0, 0]),
+        call(471, [HERE, file, HERE, new, 0, 0]),
     ]
     .map(|answer| answer.unwrap_err().raw_os_error().unwrap());
     say(&format!("{errors:?}"));
 }
 
-/// Not a promise but a gap, and in the documentation as such: the kernel looks the path up before it
-/// asks the sandbox, and says if there is nothing.
-fn it_can_learn_whether_a_file_exists() {
-    const { assert!(libc::EPERM == 1 && libc::ENOENT == 2 && libc::ENOTSUP == 45) };
+fn it_cannot_learn_whether_a_file_exists() {
     let new = format!(
         "{}/exists-{}",
         env!("CARGO_TARGET_TMPDIR"),
         std::process::id()
     );
-    let there = env!("CARGO_MANIFEST_DIR");
-    // No quota: the file system of macOS has none.
-    run("exists", &[&format!("{there}/Cargo.toml"), &new]).assert_ok("[1, 1, 1, 45]\n");
-    run("exists", &[&format!("{there}/nothing"), &new]).assert_ok("[2, 2, 2, 2]\n");
+    let here = env!("CARGO_MANIFEST_DIR");
+    for name in ["Cargo.toml", "src", "nothing", "Cargo.toml/nothing"] {
+        run("exists", &[&format!("{here}/{name}"), &new])
+            .assert_ok(&format!("{:?}\n", [libc::EPERM; 8]));
+    }
     assert!(!std::fs::exists(&new).unwrap());
 }
 
@@ -956,22 +961,15 @@ const OPEN: &[u64] = &[
     544, // ulock_wait2
 ];
 
-/// The sandbox does not ask its list of calls about these. The acts above show that `kill`, `link`,
-/// `linkat`, `clonefileat`, `csops` and `terminate_with_payload` are refused by another rule when they
-/// could do something.
+/// The sandbox does not ask its list of calls about these, at least in one version of macOS. The acts above
+/// show that `kill` and `terminate_with_payload` are refused by another rule when they could do something.
 const NOT_ASKED: &[u64] = &[
-    9,   // link
     24,  // getuid
     37,  // kill
     47,  // getgid
     60,  // umask: only for files it cannot make
-    165, // quotactl: `it_can_learn_whether_a_file_exists`
-    169, // csops
-    170, // csops_audittoken: the same, by another name of the process
     205, // undelete: for a kind of file system that macOS no longer has
-    462, // clonefileat
-    471, // linkat
-    517, // fclonefileat
+    215, // getumask, new in macOS 27
     520, // terminate_with_payload
 ];
 

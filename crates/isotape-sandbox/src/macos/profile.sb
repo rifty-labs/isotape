@@ -21,6 +21,12 @@
   file-ioctl socket-ioctl socket-option* darwin-notification-post distributed-notification-post
   user-preference* load-unsigned-code)
 
+; Some calls are not looked up in the list below, because there is a rule for what they do. That rule is
+; asked too late or not at all, so an owned process could learn whether a file exists, and the signature
+; of any process. Once the rule refuses by its full name, the call is looked up like the others.
+; "default" and most names with a star are not enough for that.
+(deny file-link file-clone file-test-existence fs-quota* process-info-codesignature)
+
 ; A thread gives itself a name.
 (allow process-info-setcontrol (target self))
 ; `lock_down` asks which descriptors are open.

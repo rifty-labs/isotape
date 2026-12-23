@@ -702,8 +702,6 @@ network, new programs, reading or signalling other processes. It is weaker in th
 - If a program has broken out of V8 *and* your service dies, the worker process may live on. It still
   cannot open files or connections, but it can use processor time and memory until you end it. On Linux the
   kernel ends it.
-- A program that has broken out of V8 can learn whether there is something at a path it names, and whether
-  that is a file or a directory. It cannot read or list it.
 
 As on Linux, such a program can run machine code of its own, use processor time and memory, and learn whether
 a process with a given number exists.

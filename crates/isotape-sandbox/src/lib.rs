@@ -157,8 +157,6 @@
 //! What an owned process can do there and not on Linux:
 //!
 //! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
-//! - **It can learn whether a path exists.** The calls `link`, `linkat`, `clonefileat` and `quotactl` cannot
-//!   be refused by their number. The rules refuse what they do, but the kernel looks the path up first.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
 //!
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
@@ -167,8 +165,8 @@
 //! be wrong about the call: macOS tells the main thread, whichever thread it was. The log of the system
 //! has it right: `log show --last 5m --predicate 'eventMessage CONTAINS "deny("'`. Some acts only get an
 //! error, because the call itself is needed or macOS does not ask about it by its number: a signal to
-//! another process, a link to a file, a question about another process. For a process that does not
-//! exist `kill` answers just that, as on Linux.
+//! another process, a question about another process. For a process that does not exist `kill` answers
+//! just that, as on Linux.
 //!
 //! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
 //! by a call that is forbidden.
