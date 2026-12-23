@@ -34,7 +34,9 @@ pub struct Report {
 /// Everything measured with one V8.
 #[derive(Serialize, Deserialize)]
 pub struct Build {
-    /// Features of the `v8` crate.
+    /// The version of the `v8` crate.
+    pub v8_crate: String,
+    /// Its features.
     pub v8_features: Vec<String>,
     /// Of the prebuilt library as it was downloaded. The build checks it.
     pub v8_archive_sha256: String,
@@ -114,10 +116,11 @@ impl fmt::Display for Report {
             };
             writeln!(
                 f,
-                "\nV8 {}, heap ceiling {:.1} GiB\nfeatures of the v8 crate: {}\nflags: {}\narchive: \
+                "\nV8 {}, heap ceiling {:.1} GiB\nv8 crate {} with {}\nflags: {}\narchive: \
                  sha256 {}",
                 baseline.version,
                 baseline.heap_ceiling as f64 / f64::from(1 << 30),
+                build.v8_crate,
                 build.v8_features.join(", "),
                 baseline.flags.join(" "),
                 build.v8_archive_sha256
@@ -266,7 +269,7 @@ mod tests {
                 "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
                 "machine": {{"processor": "", "processors": 1, "power": "", "system": ""}},
                 "load": {{"average": 0, "others": {none}, "trouble": null}},
-                "builds": [{{"v8_features": [], "v8_archive_sha256": "", "v8": [{v8}, {v8}],
+                "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "", "v8": [{v8}, {v8}],
                 "scenarios": [{{"id": "x", "title": "some title", "sides": [{sides}]}}]}}]}}"#
             );
             Report::parse(&text).map(|report| report.to_string())

@@ -33,9 +33,15 @@ struct V8 {
     features: &'static [&'static str],
     /// What these mean for the `v8` crate.
     v8_features: &'static [&'static str],
-    /// SHA-256 of the prebuilt library, by platform. The build fails if it finds another one and
-    /// prints the new hash; so it does after every new version of the `v8` crate.
-    archives: [(&'static str, &'static str); 2],
+    archives: [Archive; 2],
+}
+
+/// A prebuilt library. The build fails if it finds one with another hash, and prints that hash.
+struct Archive {
+    platform: &'static str,
+    /// The version of the `v8` crate it belongs to. A test compares it with the one in use.
+    version: &'static str,
+    sha256: &'static str,
 }
 
 const BUILDS: [V8; 2] = [
@@ -44,14 +50,16 @@ const BUILDS: [V8; 2] = [
         features: &["ptrcomp"],
         v8_features: &["default", "v8_enable_pointer_compression"],
         archives: [
-            (
-                "linux-x86_64",
-                "9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375",
-            ),
-            (
-                "macos-aarch64",
-                "b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab",
-            ),
+            Archive {
+                platform: "linux-x86_64",
+                version: "158.1.0",
+                sha256: "9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375",
+            },
+            Archive {
+                platform: "macos-aarch64",
+                version: "158.1.0",
+                sha256: "b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab",
+            },
         ],
     },
     V8 {
@@ -59,22 +67,25 @@ const BUILDS: [V8; 2] = [
         features: &[],
         v8_features: &["default"],
         archives: [
-            (
-                "linux-x86_64",
-                "c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894",
-            ),
-            (
-                "macos-aarch64",
-                "f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985",
-            ),
+            Archive {
+                platform: "linux-x86_64",
+                version: "158.1.0",
+                sha256: "c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894",
+            },
+            Archive {
+                platform: "macos-aarch64",
+                version: "158.1.0",
+                sha256: "f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985",
+            },
         ],
     },
 ];
 
 impl V8 {
-    fn archive(&self, platform: &str) -> Result<&'static str, String> {
-        let archive = self.archives.iter().find(|(name, _)| *name == platform);
-        archive.map(|(_, hash)| *hash).ok_or_else(|| {
+    fn archive(&self, platform: &str) -> Result<&Archive, String> {
+        let mut archives = self.archives.iter();
+        let archive = archives.find(|archive| archive.platform == platform);
+        archive.ok_or_else(|| {
             format!(
                 "the harness does not run on {platform}: it does not know the prebuilt V8 for \
                  it. Add its hash to BUILDS in bench/src/main.rs"
@@ -236,7 +247,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         }
         builds.push(Build {
             v8_features: v8.v8_features.iter().map(|&name| name.into()).collect(),
-            v8_archive_sha256: v8.archive(&platform)?.into(),
+            v8_crate: v8.archive(&platform)?.version.into(),
+            v8_archive_sha256: v8.archive(&platform)?.sha256.into(),
             v8: identities.ok_or("nothing was measured")?,
             scenarios: measured,
         });
@@ -336,7 +348,7 @@ fn target_directory() -> PathBuf {
 
 /// Builds the engines as isotape is released, with this V8, and gives the program. Each V8 has
 /// a target directory of its own, see [`driver::verify`].
-fn build(v8: &V8, archive: &str) -> Result<PathBuf, String> {
+fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
     let directory = target_directory().join(v8.name);
     eprintln!("building into {}", directory.display());
     let mut cargo = command(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
@@ -352,7 +364,7 @@ fn build(v8: &V8, archive: &str) -> Result<PathBuf, String> {
         // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
         .arg("--message-format=json-render-diagnostics")
         .env("CARGO_TARGET_DIR", &directory)
-        .env("RUSTY_V8_ARCHIVE_SHA256", archive)
+        .env("RUSTY_V8_ARCHIVE_SHA256", archive.sha256)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stderr(Stdio::inherit())
         .output()
@@ -472,6 +484,31 @@ mod tests {
         refresh.current_dir(&repository.0).output().unwrap();
         assert_eq!(hidden_from_git(&git(FILES)), None);
         assert_eq!(git(CHANGES), " M build.rs\n");
+    }
+
+    /// CI builds with the V8 of its own files only, and checks those hashes by building.
+    #[test]
+    fn a_new_v8_needs_all_hashes_to_change() {
+        let lock = include_str!("../../Cargo.lock");
+        let (_, v8) = lock.split_once("name = \"v8\"\nversion = \"").unwrap();
+        let (used, _) = v8.split_once('"').unwrap();
+        for v8 in &BUILDS {
+            for archive in &v8.archives {
+                assert_eq!(
+                    archive.version, used,
+                    "BUILDS has an old hash: {} for {}",
+                    v8.name, archive.platform
+                );
+            }
+        }
+
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let macos = include_str!("../../.github/workflows/macos.yml");
+        for (file, platform) in [(ci, "linux-x86_64"), (macos, "macos-aarch64")] {
+            let hash = BUILDS[0].archive(platform).unwrap().sha256;
+            let line = format!("RUSTY_V8_ARCHIVE_SHA256: {hash}\n");
+            assert!(file.contains(&line), "CI and BUILDS differ for {platform}");
+        }
     }
 
     #[test]
