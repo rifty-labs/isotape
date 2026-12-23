@@ -10,19 +10,47 @@ use mach2::vm_inherit::VM_INHERIT_NONE;
 use mach2::vm_prot::VM_PROT_NONE;
 use mach2::vm_statistics::VM_FLAGS_ANYWHERE;
 
-use crate::machine::{Machine, Ticks, ask};
+use crate::machine::{Machine, Ticks, ask, ask_all};
 
 pub fn facts() -> Result<Machine, String> {
     Ok(Machine {
         processor: ask("sysctl", &["-n", "machdep.cpu.brand_string"])?,
         processors: thread::available_parallelism().map_or(1, usize::from),
-        power: ask("pmset", &["-g", "ps"])?,
+        power: match power_mode(&ask_all("pmset", &["-g", "live"])?) {
+            Some((name, value)) => format!("{}, {name} {value}", power_source()?),
+            None => power_source()?,
+        },
         system: format!("macOS {}", ask("sw_vers", &["-productVersion"])?),
     })
 }
 
+fn power_source() -> Result<String, String> {
+    ask("pmset", &["-g", "ps"])
+}
+
+/// The setting for low power among those `pmset` lists as in use: `lowpowermode` with 0 or 1,
+/// or `powermode` on a machine that also has a high power mode, which is 2. Not every Mac has it.
+fn power_mode(settings: &str) -> Option<(&str, &str)> {
+    let mut settings = settings.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        Some((words.next()?, words.next()?))
+    });
+    settings.find(|(name, _)| ["lowpowermode", "powermode"].contains(name))
+}
+
 pub fn trouble() -> Result<Option<String>, String> {
-    let source = ask("pmset", &["-g", "ps"])?;
+    if ask("sysctl", &["-n", "kern.hv_vmm_present"])? != "0" {
+        return Ok(Some(
+            "this is a virtual Mac, and macOS does not say what else its host runs".into(),
+        ));
+    }
+    if let Some((_, "1")) = power_mode(&ask_all("pmset", &["-g", "live"])?) {
+        return Ok(Some(
+            "Low Power Mode is on and slows the machine down; turn it off in System Settings"
+                .into(),
+        ));
+    }
+    let source = power_source()?;
     if !source.contains("AC Power") {
         return Ok(Some(format!(
             "the machine is not plugged in: pmset says \"{source}\""
@@ -43,12 +71,18 @@ fn heat() -> Result<u64, String> {
         fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
         fn notify_get_state(token: c_int, state: *mut u64) -> u32;
     }
+    // From <libkern/OSThermalNotification.h>. Written out here, a name that macOS no longer
+    // knows would read as 0 for ever; like this the harness then does not start.
+    #[allow(non_upper_case_globals)]
+    unsafe extern "C" {
+        static kOSThermalNotificationPressureLevelName: *const c_char;
+    }
     static TOKEN: OnceLock<Result<c_int, u32>> = OnceLock::new();
     let token = TOKEN.get_or_init(|| {
         let mut token = 0;
-        let name = c"com.apple.system.thermalpressurelevel";
-        // SAFETY: the name is a valid C string and the pointer is to a local.
-        match unsafe { notify_register_check(name.as_ptr(), &mut token) } {
+        // SAFETY: the name is a constant C string of the system and the pointer is to a local.
+        match unsafe { notify_register_check(kOSThermalNotificationPressureLevelName, &mut token) }
+        {
             0 => Ok(token),
             code => Err(code),
         }
@@ -188,5 +222,36 @@ impl SharedBytes {
         };
         assert_eq!(code, KERN_SUCCESS, "the system maps the bytes");
         address as *mut c_void
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_power_is_found_among_the_settings() {
+        let settings = |mode: &str| {
+            format!(
+                "System-wide power settings:\nCurrently in use:\n standby              1\n \
+                 powernap             1\n{mode} sleep                1 (sleep prevented by x)\n"
+            )
+        };
+        let found =
+            |mode: &str| power_mode(&settings(mode)).map(|(name, value)| format!("{name} {value}"));
+        assert_eq!(
+            found(" lowpowermode         1\n").unwrap(),
+            "lowpowermode 1"
+        );
+        assert_eq!(found(" powermode            2\n").unwrap(), "powermode 2");
+        assert_eq!(found(""), None);
+    }
+
+    #[test]
+    fn the_system_answers_all_we_ask() {
+        facts().unwrap();
+        trouble().unwrap();
+        // On a virtual Mac `trouble` does not get this far.
+        heat().unwrap();
     }
 }

@@ -116,15 +116,21 @@ impl fmt::Display for Report {
             };
             writeln!(
                 f,
-                "\nV8 {}, heap ceiling {:.1} GiB\nv8 crate {} with {}\nflags: {}\narchive: \
-                 sha256 {}",
+                "\nV8 {}, heap ceiling {:.1} GiB\nv8 crate {} with {}\narchive: sha256 {}\n\
+                 flags: {}",
                 baseline.version,
                 baseline.heap_ceiling as f64 / f64::from(1 << 30),
                 build.v8_crate,
                 build.v8_features.join(", "),
-                baseline.flags.join(" "),
-                build.v8_archive_sha256
+                build.v8_archive_sha256,
+                baseline.flags.join(" ")
             )?;
+            let sides = build.scenarios.first().map_or(&[][..], |one| &one.sides);
+            for (side, v8) in sides.iter().zip(&build.v8) {
+                if v8.flags != baseline.flags {
+                    writeln!(f, "flags of {}: {}", side.name, v8.flags.join(" "))?;
+                }
+            }
             let same_flags: Vec<bool> = build
                 .v8
                 .iter()
@@ -259,22 +265,32 @@ mod tests {
 
     const SAME: [f64; 3] = [2.01e6, 2.09e6, 1.9e6];
 
+    /// A file with two sides and one scenario, as it is shown.
+    fn file(flags: [&str; 2], sides: &str) -> Result<String, String> {
+        let v8 = |flag: &str| {
+            format!(r#"{{"version": "1", "flags": ["{flag}"], "cache_tag": 1, "heap_ceiling": 1}}"#)
+        };
+        let v8 = flags.map(v8).join(",");
+        let none = r#"{"busy": 0, "stolen": 0}"#;
+        let text = format!(
+            r#"{{"format": {FORMAT}, "not_valid_because": [], "started": "", "commit": "",
+            "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
+            "machine": {{"processor": "", "processors": 1, "power": "", "system": ""}},
+            "load": {{"average": 0, "others": {none}, "trouble": null}},
+            "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "", "v8": [{v8}],
+            "scenarios": [{{"id": "x", "title": "some title", "sides": [{sides}]}}]}}]}}"#
+        );
+        Report::parse(&text).map(|report| report.to_string())
+    }
+
+    fn side(name: &str, launches: &str) -> String {
+        format!(r#"{{"name": "{name}", "launches": [{launches}]}}"#)
+    }
+
     #[test]
     fn a_damaged_file_is_refused_with_a_reason() {
-        let v8 = r#"{"version": "1", "flags": [], "cache_tag": 1, "heap_ceiling": 1}"#;
-        let file = |sides: &str| {
-            let none = r#"{"busy": 0, "stolen": 0}"#;
-            let text = format!(
-                r#"{{"format": {FORMAT}, "not_valid_because": [], "started": "", "commit": "",
-                "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
-                "machine": {{"processor": "", "processors": 1, "power": "", "system": ""}},
-                "load": {{"average": 0, "others": {none}, "trouble": null}},
-                "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "", "v8": [{v8}, {v8}],
-                "scenarios": [{{"id": "x", "title": "some title", "sides": [{sides}]}}]}}]}}"#
-            );
-            Report::parse(&text).map(|report| report.to_string())
-        };
-        let side = |launches: &str| format!(r#"{{"name": "a", "launches": [{launches}]}}"#);
+        let file = |sides: &str| file(["--a", "--a"], sides);
+        let side = |launches: &str| side("a", launches);
         assert!(file(&[side("1, 2"), side("1, 2")].join(",")).is_ok());
         for sides in [
             vec![],
@@ -287,6 +303,15 @@ mod tests {
             assert!(error.contains("some title"), "{error}");
         }
         assert!(Report::parse("{").is_err());
+    }
+
+    #[test]
+    fn a_side_with_flags_of_its_own_is_named_with_them() {
+        let sides = [side("bare", "1"), side("other", "1")].join(",");
+        let text = file(["--a", "--b"], &sides).unwrap();
+        assert!(text.contains("flags: --a\nflags of other: --b\n"), "{text}");
+        let text = file(["--a", "--a"], &sides).unwrap();
+        assert!(!text.contains("flags of"), "{text}");
     }
 
     #[test]

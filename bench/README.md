@@ -14,7 +14,7 @@ cargo run -p isotape-bench
 
 Needs linux-x64 or macOS-arm64, a commit without local changes, no `config.toml` for cargo
 (`~/.cargo/config.toml`, or `.cargo/config.toml` in the repository or above it), and a quiet machine: close
-everything else first, and plug a laptop in. It builds isotape as it is released, once with pointer compression
+everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once with pointer compression
 in V8 and once without, measures all scenarios for some minutes, prints the table and writes it to `results/`.
 
 ```sh
@@ -62,8 +62,8 @@ Three other endings:
 
 Compare the two sides of one scenario. Do not compare lines of two results: another day, another commit, or
 another machine is another run. Figures for macOS are figures for macOS: they say nothing about Linux, nor the
-other way round. The second line of a table names the platform. For a before and after, run both commits on the same machine, one right after
-the other, and compare their overheads.
+other way round. The second line of a table names the platform. For a before and after, run both commits on
+the same machine, one right after the other, and compare their overheads.
 
 ## The scenarios
 
@@ -90,7 +90,8 @@ What the baseline does:
   functions, for safety. Both sides pay for that, so **the overhead does not show it**.
 - That price is on the line `bare V8, default flags`: the same baseline without isotape's flags. It keeps one of
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
-  process, and without the flag V8 then corrupts memory. What that one flag costs is not measured.
+  process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
+  lists the flags of both.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
@@ -108,9 +109,9 @@ What the baseline does:
   quarter of one processor. Others are all other processes and, on a virtual machine, the time its host gave
   to somebody else ("stolen"). The harness waits up to 5 minutes for that, then gives up. What others take is
   checked again for every start. A disturbed one is thrown away and repeated; the 21st ends the run without a
-  result. A virtual machine has to report stolen time for this. WSL2 is said not to, and a virtual Mac does
-  not. The harness cannot tell, so do not measure there.
-- **A machine at full speed.** On macOS the harness also refuses to run on battery. If the system says after a
+  result. A virtual machine has to report stolen time for this. A virtual Mac does not, and the harness refuses
+  it. WSL2 is said not to either; the harness cannot tell, so do not measure there.
+- **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. If the system says after a
   start that it slows the machine down because of heat, that start is thrown away, and the harness waits until
   the machine has cooled down. On Linux it only writes down the governor.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but

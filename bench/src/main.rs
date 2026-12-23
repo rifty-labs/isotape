@@ -321,6 +321,13 @@ fn changed_files() -> Result<Option<String>, String> {
             "there are changes that are not committed: {first}"
         )));
     }
+    let ignored = ask("git", IGNORED)?;
+    if !ignored.is_empty() {
+        return Ok(Some(format!(
+            "git ignores {ignored}, but cargo can build with it, and it is not in the commit; \
+             move the file away for the run"
+        )));
+    }
     let files = ask_all("git", FILES)?;
     Ok(hidden_from_git(&files).map(|file| {
         format!(
@@ -329,6 +336,19 @@ fn changed_files() -> Result<Option<String>, String> {
         )
     }))
 }
+
+/// Lists the ignored files that cargo would build with. It takes a `build.rs` or a program in
+/// `src/bin` without being told, and so does rustup `rust-toolchain`.
+const IGNORED: &[&str] = &[
+    "ls-files",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--",
+    ":(top,glob)**/*.rs",
+    ":(top)rust-toolchain",
+    ":(exclude,top,glob)**/target/**",
+];
 
 /// Lists all files with a letter in front that says how git treats them.
 const FILES: &[&str] = &["ls-files", "-v", "--", ":/"];
@@ -351,9 +371,25 @@ fn target_directory() -> PathBuf {
 fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
     let directory = target_directory().join(v8.name);
     eprintln!("building into {}", directory.display());
-    let mut cargo = command(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    hand_on(&mut cargo, &PROXIES);
-    let output = cargo
+    let cargo = || {
+        let mut cargo = command(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        hand_on(&mut cargo, &PROXIES);
+        cargo
+            .env("CARGO_TARGET_DIR", &directory)
+            .env("RUSTY_V8_ARCHIVE_SHA256", archive.sha256)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit());
+        cargo
+    };
+    // The `v8` crate checks the library it has downloaded, but cargo runs that check only when
+    // it thinks it must. After this it always must. The download itself stays.
+    let cleaned = cargo()
+        .args(["clean", "--locked", "--release", "-p", "v8"])
+        .status();
+    if !cleaned.is_ok_and(|status| status.success()) {
+        return Err("cargo cannot remove the V8 it built before".into());
+    }
+    let output = cargo()
         .args(["build", "--locked", "--release", "--no-default-features"])
         .args([
             "-p",
@@ -363,10 +399,6 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
         ])
         // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
         .arg("--message-format=json-render-diagnostics")
-        .env("CARGO_TARGET_DIR", &directory)
-        .env("RUSTY_V8_ARCHIVE_SHA256", archive.sha256)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stderr(Stdio::inherit())
         .output()
         .map_err(|error| format!("cannot start cargo: {error}"))?;
     if !output.status.success() {
@@ -486,9 +518,39 @@ mod tests {
         assert_eq!(git(CHANGES), " M build.rs\n");
     }
 
-    /// CI builds with the V8 of its own files only, and checks those hashes by building.
     #[test]
-    fn a_new_v8_needs_all_hashes_to_change() {
+    fn an_ignored_file_that_cargo_builds_with_is_found() {
+        let repository = Scratch::new("ignored");
+        let git = |args: &[&str]| {
+            let mut git = command("git");
+            let output = git.args(args).current_dir(&repository.0).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "--quiet"]);
+        let ignored = "build.rs\nbin/\ntarget/\n.DS_Store\n";
+        fs::write(repository.0.join(".git/info/exclude"), ignored).unwrap();
+        for file in ["target/a.rs", "bench/target/a.rs", "bench/.DS_Store"] {
+            let file = repository.0.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        assert_eq!(git(IGNORED), "");
+        for file in ["bench/build.rs", "bench/src/bin/a.rs"] {
+            let path = repository.0.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+            assert_eq!(git(CHANGES), "");
+            assert_eq!(git(IGNORED), format!("{file}\n"));
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Goes red when the version changes and an entry does not. Whether the hash in it is right
+    /// shows when something is built with it: in CI those with pointer compression, in a run of
+    /// the harness the others, too.
+    #[test]
+    fn a_new_v8_needs_every_entry_to_change() {
         let lock = include_str!("../../Cargo.lock");
         let (_, v8) = lock.split_once("name = \"v8\"\nversion = \"").unwrap();
         let (used, _) = v8.split_once('"').unwrap();
