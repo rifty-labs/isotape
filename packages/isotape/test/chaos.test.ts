@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Isotape, type RunOptions } from "isotape";
 import { workers } from "./processes.ts";
-import { cases } from "./protocol/random.ts";
+import { cases, limit } from "./protocol/random.ts";
 
 const programs = [
   "export default (x) => x",
@@ -17,7 +17,7 @@ const programs = [
 ];
 
 for (const placement of ["process-per-tenant", "shared-process"] as const) {
-  test(`runs, cancels, killed and stopped processes in any order: ${placement}`, { timeout: 60_000 }, async () => {
+  test(`runs, cancels, killed and stopped processes in any order: ${placement}`, limit(60_000), async () => {
     const { count, random } = cases(400);
     const isotape = new Isotape({ placement, maxRuns: 6, maxRunsPerTenant: 3, maxProcesses: 3, idleProcessMs: 20 });
     const large = new Uint8Array(3 << 20);
