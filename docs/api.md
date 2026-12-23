@@ -55,13 +55,17 @@ export interface IsotapeOptions {
 - The constructor starts nothing. The first `run`, `prepare` or `shareBytes` starts a process.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
-- **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait, first come first served; a tenant at
-  its own maximum does not hold back the others. The queue has no maximum length: to give up on a
-  waiting run, pass a `signal`. Waiting never counts against the program's limits.
+- **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait, first come first served; a tenant at its
+  own maximum does not hold back the others. The queue has no maximum length, and each waiting run holds
+  its input: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
+  limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the shared bytes that
   runs write to, up to `byteLength` for each handle in each run, in whole memory pages; and the margin
   by which a program can pass its [limits](#limits).
+- **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
+  send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. What your
+  functions keep after their run has ended comes on top.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When a new tenant needs a process and `maxProcesses` exist, the longest idle one is ended; if none is
   idle, the run waits. If you have more active tenants than `maxProcesses`, many runs pay for starting a
@@ -102,6 +106,9 @@ export interface RunOptions {
 - It **rejects** with an [`IsotapeError`](#errors) only when nothing of the program ran: a wrong
   option, an input that cannot cross or does not fit, no worker process, an instance already closed.
   Trying again is then safe.
+
+`run` reads and copies everything you pass, `input` and the `host` object included, before it returns its
+promise. Changing them afterwards has no effect, also when the run is still waiting.
 
 When `run` settles, the program has stopped: none of its code runs any more.
 
@@ -150,8 +157,9 @@ await isotape.close();
   paths, no lookup rules and no request to your service while the program runs. A name that is not
   there fails: `import` ends the run with status `'error'`, `import()` rejects.
 - **Every run evaluates the module again.** Nothing at its top level survives from an earlier run.
-- **The run ends when the result is there.** Timers and promises still pending are dropped, and so
-  are host calls nobody awaited. A program that needs a call to finish awaits it.
+- **The run ends when the result is there.** Timers and promises still pending are dropped. A host
+  call nobody awaited may have started in your service or not, and its answer is dropped. A program that
+  needs a call to finish awaits it.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
   host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
   It does not wait for the wall limit.
@@ -307,7 +315,7 @@ Where to look first, without reading a message:
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'`, `waitingFor` empty | the program | 422 with `limit` |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one was at work when the time was up | 504, and log `waitingFor` |
-| `'limit'` with another `limit` | the program | 422 with `limit` |
+| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -316,9 +324,9 @@ These are hints, not proof. A program can call your function with an argument it
 call open and wait for the time to run out. Do not bill anybody on them.
 
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
-  crashed it or drove it past its limits, or the operating system ended it. In `'shared-process'` any
-  tenant's program may have done that, also one that had finished. Only `alone: true` says that it was
-  this program or the operating system.
+  crashed it, drove it past its limits or did not stop when told, or the operating system ended it. In
+  `'shared-process'` any tenant's program may have done that, also one that had finished. Only
+  `alone: true` says that it was this program or the operating system.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
   Repeat it only if they can bear a second call, and only once: a program that crashes its process does so
   every time.
@@ -345,7 +353,7 @@ export interface Limits {
   readonly wallMs?: number;
   /** Output kept, `stdout` and `stderr` together. Default 1 048 576. */
   readonly outputBytes?: number;
-  /** The largest value that may leave the isolate at once. Default 1 048 576. */
+  /** The largest value that may leave the isolate at once, by the memory it takes in your service. Default 8 388 608. */
   readonly valueBytes?: number;
   /** Host calls in flight at once. Default 64. */
   readonly hostCalls?: number;
@@ -377,14 +385,15 @@ export interface Limits {
   `'lost'`.
 - `cpuMs` counts the thread the program runs on. V8's own background threads, which compile and
   collect garbage, are not in it.
-- `valueBytes` bounds how long one value can hold up your event loop: a value is decoded there. It counts
-  the encoded size of the value: its text and bytes, and a few bytes for every value and key. The arguments of
-  all host calls in flight together stay under it too; a call that would pass it waits, as with
-  `hostCalls`. **It does not bound the sum:** a program that sends one value after another keeps your
-  event loop busy until it reaches its processor time, and other runs feel it.
-- **A decoded value takes your service's memory,** and many small objects take many times their encoded
-  size. Count that for every run at once before you raise `valueBytes`; for large data, let programs
-  return one `Uint8Array`.
+- **`valueBytes` protects your service:** values are decoded there, in its memory and on its event loop.
+  It counts the memory a value takes there, by a fixed rule that never counts too little. Every value
+  costs 32 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each key of an
+  object costs 128. The bytes of a `Uint8Array`, of a bigint and of text come on top; text takes two bytes
+  a character where a string goes beyond Latin-1. isotape counts before it decodes, so nothing larger is
+  ever built.
+- The arguments of all host calls in flight together stay under `valueBytes` too; a call that would pass it
+  waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
+  another keeps your event loop busy until it reaches its processor time, and other runs feel it.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory. An answer whose bytes do not fit `buffersMiB` makes that call reject with a
   `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
@@ -574,7 +583,7 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 - **Writes stay in the run.** The operating system copies a memory page when a program first writes to
   it. Nobody else sees the change, and the stored bytes never change.
 - **Once per run.** The same handle again in one run, in `input` or from a host function, gives the program
-  the same `Uint8Array`, with whatever it has written there.
+  the same `Uint8Array`, with whatever it has done to it.
 - The bytes do not count toward `buffersMiB`. A program that writes all over them uses up to
   `byteLength` more memory than its limits say, for each handle you give it, in whole memory pages; plan
   for it. Make handles ahead of time, not one per host call.
@@ -756,7 +765,7 @@ Counts, not times. They are the design; tests will assert them once the code exi
 | the first run of a `code` or a module in a process, or the first after it left the store | the same | the source text once more |
 | the first run of a tenant that has no process | the same | a process starts, unless one stood ready; the prepared state goes to it once |
 | each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
-| `shareBytes` | one | the bytes, once |
+| `shareBytes` | one | the bytes: once when you call it, once into the place all runs map |
 | `SharedBytes` in an input | none of its own | none; only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 

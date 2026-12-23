@@ -44,7 +44,8 @@ Four things to know:
 
 Plain values cross in both directions: strings, numbers, booleans, `null`, `undefined`, bigints, dates,
 arrays, plain objects, `Uint8Array`. They are copied. Anything else is refused with an error that names the
-place. A result may take up to 1 MiB unless you raise `limits.valueBytes`.
+place. A result may take up to 8 MiB of your service's memory unless you raise
+`limits.valueBytes`.
 
 ## Run your customers' functions
 
@@ -84,7 +85,7 @@ export async function priceOrder(customerId: string, order: { item: string; quan
 
   switch (result.status) {
     case 'ok': // The program chose this value too.
-      if (typeof result.value !== 'number') return { http: 422, body: 'expected a number' };
+      if (!Number.isFinite(result.value)) return { http: 422, body: 'expected a number' };
       return { http: 200, body: result.value };
     case 'error': // It threw, or did not compile. If a function of ours failed too, look there first.
       if (result.hostErrors.length > 0) return { http: 500, body: 'something failed on our side' };
