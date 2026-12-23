@@ -36,14 +36,17 @@ const pool = open();
 const environment =
   scenario.snapshot === null ? undefined : await pool.prepare(readPrepareOptions({ trustedCode: scenario.snapshot }));
 const { shared_bytes: shared } = scenario;
-const bytes = shared === null ? undefined : pool.shareBytes(() => copyBytes(new Uint8Array(shared.len).fill(1)));
+/** As `each_shared` of `scenarios.rs` has them: all 1, all 2, and so on. */
+const bytes = Array.from({ length: shared === null ? 0 : scenario.program.shared }, (_, i) =>
+  pool.shareBytes(() => copyBytes(new Uint8Array(shared!.len).fill(i + 1))),
+);
 
 function options(program: Program): RunOptions {
   return {
     tenant: "bench",
     code: program.source,
     ...(environment && { environment }),
-    ...(bytes && { input: new Array(program.shared).fill(bytes) }),
+    ...(shared && { input: bytes.slice(0, program.shared) }),
     // The limits are on, and far enough away for a debug build on a busy machine.
     limits: { heapMiB: scenario.heap_bytes / 2 ** 20, wallMs: 60_000, cpuMs: 60_000 },
   };

@@ -49,11 +49,24 @@ pub enum Measure {
     NewProcess,
 }
 
-/// The same `len` bytes, each of them 1, as often as a program wants them. Each time they are a
-/// `Uint8Array` of its own that the program may write to.
+/// Stored once per process, `len` bytes for each `Uint8Array` a program finds: those of the first are
+/// all 1, of the second 2, and so on. The program may write to them, and no other run sees that.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SharedBytes {
     pub len: usize,
+}
+
+impl Scenario {
+    /// What `store` makes of the bytes for each array of the program.
+    pub fn each_shared<T>(&self, store: impl Fn(&[u8]) -> T) -> Vec<T> {
+        let Some(SharedBytes { len }) = self.shared_bytes else {
+            return Vec::new();
+        };
+        let value = |nth| u8::try_from(nth).expect("no scenario has more");
+        (1..=self.program.shared)
+            .map(|nth| store(&vec![value(nth); len]))
+            .collect()
+    }
 }
 
 const NATIVE_CALLS: u32 = 100_000;
@@ -91,11 +104,12 @@ pub fn all() -> Vec<Scenario> {
              }})()"
         )
     };
+    // The sum is another one if an engine makes one array serve for several.
     let read = |shared: u32| Program {
         source: "export default (shared) => \
                  JSON.stringify(shared.reduce((sum, bytes) => sum + bytes[0], 0))"
             .into(),
-        result: shared.into(),
+        result: (1..=shared).sum::<u32>().into(),
         shared,
     };
 

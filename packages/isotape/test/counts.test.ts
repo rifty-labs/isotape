@@ -105,6 +105,11 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     const get = { code: "export default (_, host) => Promise.all([host.get(), host.get()])", host: { get: () => [bytes, more, more] } };
     await run("a", { ...get, limits: { valueBytes: 16 << 20 } });
     assert.deepEqual(take().sent, ["text", "start", "bytes", "answer", "answer"]);
+    // One that cannot cross brings nothing.
+    const unsent = await isotape.shareBytes(new Uint8Array(1 << 20));
+    const code = "export default (_, host) => host.get().catch(() => 1)";
+    assert.equal((await run("a", { code, host: { get: () => [unsent, () => {}] } })).status, "ok");
+    assert.deepEqual(take().sent, ["text", "start", "answer"]);
     // Released once in each.
     bytes.release();
     more.release();

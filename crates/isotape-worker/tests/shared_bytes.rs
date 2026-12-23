@@ -3,7 +3,7 @@
 
 mod service;
 
-use isotape_protocol::frames;
+use isotape_protocol::{MAX_PAYLOAD, frames};
 use service::{BYTES, Job, LONG, Service};
 
 fn echo<'a>(ids: &'a [u32]) -> Job<'a> {
@@ -106,6 +106,31 @@ fn a_wrong_message_of_shared_bytes_ends_the_process_with_the_name_of_the_error()
     wire.pop();
     service.write(&wire);
     service.close().assert_said(1, "truncated");
+}
+
+/// The protocol lets a whole message overtake the parts of one with its kind and id.
+#[test]
+fn a_whole_message_is_not_mixed_with_the_parts_of_another() {
+    let first = [1; 100_000];
+    // The last one is as long as what is missing of the other.
+    for length in [3, 50_000, first.len() - MAX_PAYLOAD] {
+        let mut service = Service::new();
+        let mut parts = frames(BYTES, 100, &first).map(|frame| {
+            let mut wire = Vec::new();
+            frame.write_to(&mut wire).unwrap();
+            wire
+        });
+        service.write(&parts.next().unwrap());
+        service.send(BYTES, 100, &vec![2; length]);
+        let program = Job {
+            shared_bytes: &[100],
+            ..Job::new("export default ([bytes]) => [bytes.length, new Set(bytes).size, bytes[0]]")
+        };
+        let expected = format!("[{length},1,2]");
+        service.run(&program).assert_value(&expected);
+        service.write(&parts.next().unwrap());
+        service.end().assert_said(1, "object-in-use");
+    }
 }
 
 /// Its process keeps the mapping of the lost program, and the others read what the service sent.

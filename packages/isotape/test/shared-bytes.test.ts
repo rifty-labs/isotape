@@ -1,8 +1,6 @@
 /** `shareBytes` and runs that are given what it made, with the real worker. */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Isotape, type IsotapeError, type IsotapeOptions, type RunResult, SharedBytes } from "isotape";
 import { WorkerProcess } from "../src/process.ts";
@@ -212,6 +210,28 @@ test("bytes that a host function gave stay until the run has ended", time, async
   assert.equal(shared.state.isHeld, false);
 });
 
+test("an answer that cannot cross leaves the bytes it named to nobody", time, async (t) => {
+  const { isotape, run } = open(t);
+  const own = await isotape.shareBytes(new Uint8Array([5]));
+  const bytes = await isotape.shareBytes(new Uint8Array(1 << 20));
+  const shared = sharedOf(bytes)!;
+  const seen: unknown[] = [];
+  const host = {
+    // Named twice, and beside bytes the run has.
+    get: () => [own, bytes, bytes, () => {}],
+    look: () => {
+      seen.push(shared.state.users);
+      bytes.release();
+      own.release();
+      seen.push(shared.state.isHeld, sharedOf(own)!.state);
+    },
+  };
+  const code = "export default async ([x], host) => { await host.get().catch(() => {}); await host.look(); return x; }";
+  assert.equal(valueOf(await run("a", { code, input: own, host })), 5);
+  assert.deepEqual(seen, [0, false, { users: 1, isReleased: true, isHeld: true }]);
+  assert.equal(sharedOf(own)!.state.isHeld, false);
+});
+
 test("bytes released while the value that names them is read are not used", time, async (t) => {
   const { isotape, run } = open(t);
   const make = async () => {
@@ -290,14 +310,10 @@ test("a closed Isotape shares nothing", time, async () => {
 
 /** The last one here: its `Isotape` is not closed, and other tests count processes. */
 test("the example of the README reads its files from shared bytes", time, async (t) => {
-  const folder = mkdtempSync(join(tmpdir(), "isotape-"));
   const before = process.cwd();
-  t.after(() => {
-    process.chdir(before);
-    rmSync(folder, { recursive: true });
-  });
-  writeFileSync(join(folder, "cities.json"), JSON.stringify(["Oslo", "Łódź"]));
-  process.chdir(folder);
+  t.after(() => process.chdir(before));
+  // Its file `cities.json` is there.
+  process.chdir(new URL("../examples/", import.meta.url).pathname);
   const { runScript } = await import("../examples/own-runtime.ts");
   const read = (name: string) => runScript("customer-42", `return JSON.parse(readText('${name}'))`);
   assert.deepEqual(valueOf(await read("cities.json")), ["Oslo", "Łódź"]);
