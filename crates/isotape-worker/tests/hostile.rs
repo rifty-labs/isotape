@@ -576,6 +576,22 @@ fn a_large_value_counts_toward_its_own_limit_only() {
     service.close().assert_quiet();
 }
 
+/// The same for output: a text on its way there takes up to three times its length.
+#[test]
+fn large_output_counts_toward_its_own_limit_only() {
+    let mut service = Service::new();
+    let mut ended = service.run(&Job {
+        heap_mib: 512,
+        output_bytes: 300 << 20,
+        ..Job::script("isotape.write(1, 'x'.repeat(95e6)); 'done'")
+    });
+    // First, so that no failure prints it.
+    let written = std::mem::take(&mut ended.stdout);
+    ended.assert_value("\"done\"");
+    assert_eq!(written.len(), 95_000_000);
+    service.close().assert_quiet();
+}
+
 /// A function of 4000 branches takes the optimizing compiler of V8 about 50 MiB. That counts, and fits.
 #[test]
 fn optimizing_a_huge_function_stays_within_bounds() {

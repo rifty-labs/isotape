@@ -679,6 +679,19 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
     service.close().assert_said(1, "truncated");
 }
 
+/// `malloc` ends the process without a word when it is asked for 2 GiB at once.
+#[test]
+fn a_message_too_large_for_malloc_is_refused_by_name() {
+    let mut service = Service::new();
+    let total: u32 = (2032 << 20) + 1;
+    // The first of many frames: kind, length, id, total.
+    let mut frame = [2, 0, 1, 0, 1, 0, 0, 0].to_vec();
+    frame.extend(total.to_le_bytes());
+    frame.push(0);
+    service.write(&frame);
+    service.close().assert_said(1, "too-large");
+}
+
 /// The system refuses the filter: here another filter does, in a container it may be its rules.
 #[test]
 #[cfg(target_os = "linux")]

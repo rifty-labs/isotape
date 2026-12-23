@@ -179,6 +179,10 @@ fn do_not_wait(pipe: &File) -> io::Result<()> {
     }
 }
 
+/// `malloc` here is the one that comes with V8, and that ends the process without a word when it is asked
+/// for about 2 GiB at once. A message is one block.
+const LARGEST_MESSAGE: u32 = 2032 << 20;
+
 /// Reads until the service closes the pipe. Never waits for a program.
 fn read(worker: &'static Worker, input: File) -> ! {
     let mut texts: HashMap<u32, Text> = HashMap::new();
@@ -197,7 +201,7 @@ fn read(worker: &'static Worker, input: File) -> ! {
             Ok(_) => {}
             Err(violation) => end(&violation.to_string()),
         }
-        let body = match reader.body(header, u32::MAX) {
+        let body = match reader.body(header, LARGEST_MESSAGE) {
             Ok(Some(body)) => Arc::new(body),
             Ok(None) => continue,
             Err(error) => end(&error.to_string()),

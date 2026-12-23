@@ -66,9 +66,10 @@ pub trait Outlet: Send + Sync + 'static {
     /// on, and those that start end as "not begun". Comes before the `ended` of such a program. Can
     /// come more than once, and after `ended` if the thread is lost while the isolate is taken down.
     ///
-    /// Three kinds of program do this. One fills the heap or the stack inside a single call of V8's
-    /// own code, such as `JSON.parse` of a very long text. One asks for an array that is too long
-    /// for V8. And one is busy in such calls for longer than [`STOP_GRACE`](crate::STOP_GRACE): a
+    /// Four kinds of program do this. One fills the heap or the stack inside a single call of V8's
+    /// own code, such as `JSON.parse` of a very long text. One takes more than 512 MiB
+    /// [outside the heap](crate::Limits::heap_bytes) in such a call. One asks for an array that is too
+    /// long for V8. And one is busy in such calls for longer than [`STOP_GRACE`](crate::STOP_GRACE): a
     /// long one, such as `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
     /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop.
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:

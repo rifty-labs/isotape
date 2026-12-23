@@ -214,8 +214,9 @@ fn write(
             // V8 would copy a string put together from parts just to write nothing.
             return output.append(stream, &[], text.length() == 0);
         }
-        // A UTF-16 unit is at most 3 bytes of UTF-8.
-        let mut buffer = vec![0; room.min(text.length().saturating_mul(3))];
+        // A UTF-16 unit is at most 3 bytes of UTF-8. Output has a limit of its own, which bounds this.
+        let most = room.min(text.length().saturating_mul(3));
+        let mut buffer = malloc::uncounted(|| vec![0; most]);
         let mut taken = 0;
         let flags = v8::WriteFlags::kReplaceInvalidUtf8;
         let written = text.write_utf8_v2(scope, &mut buffer, flags, Some(&mut taken));
