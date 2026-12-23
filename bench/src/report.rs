@@ -128,17 +128,17 @@ impl fmt::Display for Report {
                 build.v8_archive_sha256,
                 baseline.flags.join(" ")
             )?;
-            if build.uncounted_malloc {
-                writeln!(
-                    f,
-                    "what V8 takes from `malloc` is not counted here; isotape does not run so"
-                )?;
-            }
             let sides = build.scenarios.first().map_or(&[][..], |one| &one.sides);
             for (side, v8) in sides.iter().zip(&build.v8) {
                 if v8.flags != baseline.flags {
                     writeln!(f, "flags of {}: {}", side.name, v8.flags.join(" "))?;
                 }
+            }
+            if build.uncounted_malloc {
+                writeln!(
+                    f,
+                    "what V8 takes from `malloc` is not counted here; isotape does not run so"
+                )?;
             }
             let same_flags: Vec<bool> = build
                 .v8
@@ -286,7 +286,8 @@ mod tests {
             "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
             "machine": {{"processor": "", "processors": 1, "power": "", "system": ""}},
             "load": {{"average": 0, "others": {none}, "trouble": null}},
-            "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "", "v8": [{v8}],
+            "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "",
+            "uncounted_malloc": true, "v8": [{v8}],
             "scenarios": [{{"id": "x", "title": "some title", "sides": [{sides}]}}]}}]}}"#
         );
         Report::parse(&text).map(|report| report.to_string())
@@ -321,6 +322,8 @@ mod tests {
         assert!(text.contains("flags: --a\nflags of other: --b\n"), "{text}");
         let text = file(["--a", "--a"], &sides).unwrap();
         assert!(!text.contains("flags of"), "{text}");
+        // The figure must not pass for one of isotape as it is released.
+        assert!(text.contains("isotape does not run so"), "{text}");
     }
 
     #[test]
