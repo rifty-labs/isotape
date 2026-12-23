@@ -1,7 +1,6 @@
 //! The baseline: the least code around the `v8` crate that gives the same results. V8 is set
-//! up as `isotape-core` sets it up, because V8's own settings are part of the work: the flags,
-//! the platform, the sizes of the heap, where random numbers come from. Everything else isotape
-//! does is what we measure.
+//! up by `isotape-core`, because V8's own settings are part of the work: the flags, the platform,
+//! the sizes of the heap. Everything else isotape does is what we measure.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -118,20 +117,7 @@ impl Side for DefaultFlags {
 
 impl Bare {
     fn with_flags(scenario: &Scenario, flags: &[&str]) -> Self {
-        // By default V8 on Linux reads a file several times for each isolate.
-        v8::V8::set_entropy_source(|bytes| {
-            // SAFETY: the pointer and length describe `bytes`, which we may write to.
-            let failed = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) };
-            assert_eq!(failed, 0, "the system gives random bytes");
-            true
-        });
-        for flag in flags {
-            v8::V8::set_flags_from_string(flag);
-        }
-        let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::initialize_platform(platform);
-        v8::V8::initialize();
-
+        isotape_core::set_up_v8(flags);
         STARTED.get_or_init(Instant::now);
         if let Some(shared) = &scenario.shared_bytes {
             SHARED.get_or_init(|| SharedBytes::new(&vec![1; shared.len]));
