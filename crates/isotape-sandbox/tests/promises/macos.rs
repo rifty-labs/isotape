@@ -12,7 +12,9 @@ use std::{ptr, thread};
 
 use isotape_sandbox::Unavailable;
 
-use crate::common::{End, command, end, lock, named, run, say, try_lock, wait_for_test};
+use crate::common::{
+    End, command, command_of, end, lock, named, run, say, try_lock, wait_for_test,
+};
 
 pub fn main() -> ExitCode {
     crate::common::main(
@@ -741,10 +743,28 @@ fn an_abort_still_looks_like_one() {
     assert_eq!((end.signal, &end.stderr[..]), (Some(libc::SIGABRT), ""));
 }
 
+/// macOS writes a core dump only of a program whose signature says that it may be debugged.
 fn it_leaves_no_core_dump() {
     use std::os::unix::process::ExitStatusExt;
+    let directory = std::env::temp_dir().join(format!("isotape-core-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let program = directory.join("aborts");
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let rights = directory.join("rights.plist");
+    std::fs::write(
+        &rights,
+        "<plist version=\"1.0\"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>",
+    )
+    .unwrap();
+    let signed = std::process::Command::new("/usr/bin/codesign")
+        .args(["--sign", "-", "--force", "--entitlements"])
+        .args([&rights, &program])
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+
     let dumps = |locked| {
-        let mut command = command("aborts", &[locked]);
+        let mut command = command_of(&program, "aborts", &[locked]);
         // SAFETY: both functions may be called between fork and exec, and `limit` is alive.
         unsafe {
             command.pre_exec(|| {
@@ -766,6 +786,7 @@ fn it_leaves_no_core_dump() {
         "this machine writes no core dumps, so nothing was tried"
     );
     assert!(!dumps("locked"));
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 // All threads.

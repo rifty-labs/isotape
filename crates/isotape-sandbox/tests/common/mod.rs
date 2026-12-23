@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 
 /// What a copy does, given the arguments its test passed.
@@ -83,7 +84,12 @@ pub fn wait_for_test() {
 }
 
 pub fn command(inside: &str, args: &[&str]) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    command_of(&std::env::current_exe().unwrap(), inside, args)
+}
+
+/// `program` is a copy of the test.
+pub fn command_of(program: &Path, inside: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
     command
         .args(["--inside", inside])
         .args(args)
