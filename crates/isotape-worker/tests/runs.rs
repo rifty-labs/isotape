@@ -648,15 +648,15 @@ fn a_service_of_another_release_is_refused() {
     }
 }
 
-/// Each is a loud error until it works.
+/// A loud error until it works.
 #[test]
 fn what_does_not_work_yet_says_so() {
-    for (kind, name) in [(5, "prepare"), (7, "bytes"), (8, "environment")] {
-        let mut service = Service::new();
-        service.send(kind, 1, &[0; 10]);
-        let why = format!("not-supported: this version cannot take the message `{name}`");
-        service.end().assert_said(1, &why);
-    }
+    let mut service = Service::new();
+    service.send(7, 1, &[0; 10]);
+    service.end().assert_said(
+        1,
+        "not-supported: this version cannot take the message `bytes`",
+    );
 }
 
 #[test]

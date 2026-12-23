@@ -8,14 +8,17 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violatio
 
 use crate::clock::{self, Clock};
 use crate::codec::{self, Maker, NoRoom};
-use crate::control::{Control, Finish, GivenUp, News, Stop};
+use crate::control::{Control, Finish, GivenUp, Grace, News, Stop};
 use crate::isolate::{self, RunIsolate};
+use crate::limits::Limits;
 use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
 use crate::shared_bytes::Shared;
+use crate::snapshot::Snapshot;
+use crate::text::Text;
 use crate::timers::{Callback, Timers};
 use crate::{Error, engine, guest_error, heap, host, threads, uncounted, watchdog};
 
@@ -28,12 +31,17 @@ pub(crate) struct RunState {
 }
 
 impl RunState {
-    fn new(program: &Program, running: Arc<Running>, started: Instant) -> Self {
+    pub(crate) fn new(
+        limits: &Limits,
+        coarse_clock: bool,
+        running: Arc<Running>,
+        started: Instant,
+    ) -> Self {
         Self {
             running,
-            clock: Clock::new(started, program.coarse_clock),
-            timers: Timers::new(program.limits.timers),
-            max_timers: program.limits.timers,
+            clock: Clock::new(started, coarse_clock),
+            timers: Timers::new(limits.timers),
+            max_timers: limits.timers,
         }
     }
 
@@ -83,7 +91,7 @@ pub trait Outlet: Send + Sync + 'static {
 }
 
 /// A run that was started. Dropping it changes nothing.
-pub struct Run(Arc<Running>);
+pub struct Run(pub(crate) Arc<Running>);
 
 impl Run {
     /// Answers the host call `call`, once. Goes nowhere if the run is over.
@@ -107,24 +115,13 @@ impl Run {
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
-    let control = Control::new(program.limits.wall_time, program.limits.cpu_time);
-    start_with(program, outlet, control)
+    start_with(program, outlet, Grace::USUAL)
 }
 
-fn start_with(program: Program, outlet: impl Outlet, control: Control) -> Result<Run, Error> {
-    program.check()?;
-    engine::start(engine::abort);
-    watchdog::start().map_err(|error| Error::System("a thread", error))?;
-    let limits = &program.limits;
-    let running = Arc::new(Running {
-        control,
-        output: SharedOutput::new(limits.output_bytes),
-        claim: heap::Claim::new(limits.heap_bytes)?,
-        hold: Mutex::default(),
-        outlet: Box::new(outlet),
-    });
+fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run, Error> {
+    let running = Running::accept(&program.limits, outlet, grace)?;
     let run = Run(running.clone());
-    threads::run(Box::new(move || on_thread(program, running)))
+    threads::run(Box::new(move || on_thread(running, program)))
         .map_err(|error| Error::System("a thread", error))?;
     Ok(run)
 }
@@ -133,13 +130,53 @@ fn start_with(program: Program, outlet: impl Outlet, control: Control) -> Result
 pub(crate) struct Running {
     pub(crate) control: Control,
     pub(crate) output: SharedOutput,
-    claim: heap::Claim,
+    pub(crate) claim: heap::Claim,
     /// From when its end is said until its thread is back.
     hold: Mutex<Option<heap::Hold>>,
     pub(crate) outlet: Box<dyn Outlet>,
 }
 
 impl Running {
+    pub(crate) fn accept(
+        limits: &Limits,
+        outlet: impl Outlet,
+        grace: Grace,
+    ) -> Result<Arc<Self>, Error> {
+        limits.check()?;
+        engine::start(engine::abort);
+        watchdog::start().map_err(|error| Error::System("a thread", error))?;
+        Ok(Arc::new(Self {
+            control: Control::new(limits.wall_time, limits.cpu_time).with_grace(grace),
+            output: SharedOutput::new(limits.output_bytes),
+            claim: heap::Claim::new(limits.heap_bytes)?,
+            hold: Mutex::default(),
+            outlet: Box::new(outlet),
+        }))
+    }
+
+    /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
+    /// need begin that was cancelled: that is reported then.
+    pub(crate) fn share(&self) -> Option<heap::Share> {
+        let share = self.claim.take(|| self.control.is_stopped());
+        if share.is_none() {
+            self.end_unstarted(Outcome::NotBegun);
+        }
+        share
+    }
+
+    /// Nothing of it has run, for the reason `outcome`, unless it was stopped before.
+    fn end_unstarted(&self, outcome: Outcome<'_>) {
+        if let Some(finish) = self.control.finish() {
+            let mut body = Vec::with_capacity(SMALL);
+            let outcome = match finish.stopped {
+                Some(_) => no_result(&finish),
+                None => outcome,
+            };
+            self.complete(Ended::other(&mut body, outcome), &finish);
+            self.say_end(body);
+        }
+    }
+
     /// Says the end for a program that was told to stop, though its thread may come back.
     pub(crate) fn say_overdue(&self) {
         // First: whoever hears of the end may start the next run at once.
@@ -152,6 +189,17 @@ impl Running {
 
     fn set_hold(&self, hold: Option<heap::Hold>) {
         *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = hold;
+    }
+
+    /// The program has come to its end, on its own thread. `None` if that has been said.
+    pub(crate) fn finish(self: &Arc<Self>) -> Option<Finish> {
+        let finish = self.control.finish();
+        watchdog::forget(self);
+        if finish.is_none() {
+            // The thread is back, and others may begin.
+            self.set_hold(None);
+        }
+        finish
     }
 
     /// The program did not stop, and its thread is not waited for any more.
@@ -187,7 +235,7 @@ impl Running {
         self.say_end(body);
     }
 
-    fn complete(&self, ended: Ended<'_>, finish: &Finish) {
+    pub(crate) fn complete(&self, ended: Ended<'_>, finish: &Finish) {
         let output = self.output.take();
         let nothing = Usage {
             wall_ms: 0.0,
@@ -201,7 +249,7 @@ impl Running {
         );
     }
 
-    fn say_end(&self, body: Vec<u8>) {
+    pub(crate) fn say_end(&self, body: Vec<u8>) {
         // First: whoever hears of the end may start the next run at once.
         self.claim.release();
         self.outlet.ended(body);
@@ -209,7 +257,7 @@ impl Running {
 }
 
 /// The outcome of a run that did not come to its end, or never got as far as its program.
-fn no_result(finish: &Finish) -> Outcome<'_> {
+pub(crate) fn no_result(finish: &Finish) -> Outcome<'_> {
     if let Some(thrown) = &finish.thrown {
         return Outcome::Error(thrown.as_text());
     }
@@ -223,20 +271,20 @@ fn no_result(finish: &Finish) -> Outcome<'_> {
 }
 
 /// Room for the end of most runs, so that it is written without growing.
-const SMALL: usize = 512;
+pub(crate) const SMALL: usize = 512;
 
-/// The whole life of a run.
-fn on_thread(program: Program, running: Arc<Running>) {
-    let Some(share) = running.claim.take(|| running.control.is_stopped()) else {
-        if let Some(finish) = running.control.finish() {
-            let mut body = Vec::with_capacity(SMALL);
-            let outcome = match finish.stopped {
-                Some(_) => no_result(&finish),
-                None => Outcome::NotBegun,
-            };
-            running.complete(Ended::other(&mut body, outcome), &finish);
-            running.say_end(body);
-        }
+/// The whole life of a run. `program` goes before `running`, and with that the outlet: whoever sees the
+/// outlet go knows that nothing of the program is left.
+fn on_thread(running: Arc<Running>, program: Program) {
+    let least = program.snapshot.as_ref().map(Snapshot::least_limits);
+    if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
+        // V8 ends the process if there is no room for a state, so that must not be tried.
+        return running.end_unstarted(Outcome::LimitsTooSmall {
+            heap_mib: least.heap_mib,
+            buffers_mib: least.buffers_mib,
+        });
+    }
+    let Some(share) = running.share() else {
         return;
     };
     isolate::guarded(&running, || {
@@ -300,7 +348,8 @@ fn in_isolate(
 
     watchdog::add(running, started);
     scope.set_slot(RefCell::new(RunState::new(
-        program,
+        &program.limits,
+        program.coarse_clock,
         running.clone(),
         started,
     )));
@@ -318,17 +367,9 @@ fn in_isolate(
         })
     });
     // Whatever guest code returned, a limit it reached on the way is the outcome.
-    let finish = control.finish();
-    watchdog::forget(running);
-    let Some(finish) = finish else {
-        // The end was said, but the thread is back, and others may begin.
-        running.set_hold(None);
-        return None;
-    };
+    let finish = running.finish()?;
     let ended = match written {
-        _ if finish.stopped.is_some() || finish.thrown.is_some() => {
-            Ended::other(&mut body, no_result(&finish))
-        }
+        _ if finish.is_early() => Ended::other(&mut body, no_result(&finish)),
         Ok(ended) => ended,
         Err(End::Error(error)) => Ended::other(&mut body, Outcome::Error(error.as_text())),
         Err(End::TooLarge) => {
@@ -364,15 +405,7 @@ fn result<'s>(
     arguments: &[v8::Local<'s, v8::Value>],
     control: &Control,
 ) -> Result<v8::Local<'s, v8::Value>, End> {
-    let module = modules::load_program(scope, &program.code)?;
-    modules::instantiate(scope, module)?;
-    let evaluated = {
-        v8::tc_scope!(let caught, scope);
-        match module.evaluate(caught) {
-            Some(evaluated) => evaluated,
-            None => return Err(why(caught)),
-        }
-    };
+    let (module, evaluated) = begin(scope, &program.code, "main.js")?;
     let export = settle(scope, evaluated, control, Some(module))?;
     let result = {
         v8::tc_scope!(let caught, scope);
@@ -390,30 +423,20 @@ fn result<'s>(
     settle(scope, result, control, None)
 }
 
-/// Runs a classic script and waits for its result. `name` stands for it in stack traces.
-pub(crate) fn evaluate<'s>(
+/// Loads the main module and all it imports, and calls it. Also gives what V8 returned, for [`settle`]:
+/// a promise if there is an `await` at the top. `name` stands for the module in stack traces.
+pub(crate) fn begin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    source: &str,
+    code: &Text,
     name: &str,
-    control: &Control,
-) -> Result<v8::Local<'s, v8::Value>, End> {
-    let value = {
-        v8::tc_scope!(let caught, scope);
-        let (Some(source), Some(origin)) = (v8::String::new(caught, source), origin(caught, name))
-        else {
-            return Err(End::error(
-                "RangeError",
-                "the source is longer than V8 can take",
-            ));
-        };
-        let result =
-            v8::Script::compile(caught, source, Some(&origin)).and_then(|it| it.run(caught));
-        match result {
-            Some(value) => value,
-            None => return Err(why(caught)),
-        }
-    };
-    settle(scope, value, control, None)
+) -> Result<(v8::Local<'s, v8::Module>, v8::Local<'s, v8::Value>), End> {
+    let module = modules::load_main(scope, code, name)?;
+    modules::instantiate(scope, module)?;
+    v8::tc_scope!(let caught, scope);
+    match module.evaluate(caught) {
+        Some(evaluated) => Ok((module, evaluated)),
+        None => Err(why(caught)),
+    }
 }
 
 /// What the program exports now.
@@ -437,7 +460,7 @@ fn export<'s>(
 /// Runs the program's jobs, timers and answers until `value`, if it is a promise, is settled, and
 /// returns what it is settled with. If `value` says when the module `program` is evaluated, returns what
 /// the module exports then.
-fn settle<'s>(
+pub(crate) fn settle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     control: &Control,
@@ -478,14 +501,6 @@ fn settle<'s>(
             v8::PromiseState::Pending => next_turn(scope, control)?,
         }
     }
-}
-
-/// The name of a source in stack traces.
-pub(crate) fn origin<'s>(scope: &v8::PinScope<'s, '_>, name: &str) -> Option<v8::ScriptOrigin<'s>> {
-    let name = v8::String::new(scope, name)?.into();
-    Some(v8::ScriptOrigin::new(
-        scope, name, 0, 0, false, 0, None, false, false, false, None,
-    ))
 }
 
 fn state<'a>(scope: &'a v8::PinScope<'_, '_>) -> Option<&'a RefCell<RunState>> {
@@ -627,7 +642,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::control::Grace;
     use crate::sys::ThreadClock;
     use crate::{Limits, sys};
 
@@ -803,8 +817,7 @@ mod tests {
                 when_called,
                 wall_ms,
             };
-            let control = Control::new(program.limits.wall_time, program.limits.cpu_time);
-            let run = start_with(program, outlet, control.with_grace(grace)).unwrap();
+            let run = start_with(program, outlet, grace).unwrap();
             (run, hears_wall_ms)
         }
 

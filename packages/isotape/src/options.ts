@@ -1,9 +1,10 @@
+import { type State, stateOf } from "./environment.ts";
 import { badOption, IsotapeError } from "./errors.ts";
-import { encodeInput, type RunLimits, ValueError } from "./protocol/index.ts";
+import { encodeInput, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
 import { MAX_VALUE_BYTES } from "./protocol/names.ts";
 import { isPlain } from "./protocol/value.ts";
-import { MAX_STRING_UNITS } from "./protocol/wire.ts";
-import type { CloseOptions, HostFunction, IsotapeOptions, Limits, RunOptions } from "./types.ts";
+import { MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
+import type { CloseOptions, HostFunction, IsotapeOptions, Limits, PrepareOptions, RunOptions } from "./types.ts";
 
 /** The longest a timer of Node can wait. */
 const MAX_MS = 2 ** 31 - 1;
@@ -18,11 +19,15 @@ const poolRanges = {
   idleProcessMs: [30_000, 0, MAX_MS],
 } satisfies { readonly [name in keyof IsotapeOptions]?: readonly number[] };
 
-const limitRanges = {
+const setupLimitRanges = {
   heapMiB: [128, 8, 2048],
   buffersMiB: [128, 0, 65_536],
   cpuMs: [1000, 1, MAX_MS],
   wallMs: [10_000, 1, MAX_MS],
+} satisfies { readonly [name in keyof SetupLimits]: readonly number[] };
+
+const limitRanges = {
+  ...setupLimitRanges,
   outputBytes: [1024 * 1024, 0, MAX_STRING_UNITS],
   valueBytes: [8 * 1024 * 1024, 1024, MAX_VALUE_BYTES],
   hostCalls: [64, 1, 1024],
@@ -30,7 +35,9 @@ const limitRanges = {
 
 const poolNames = [...Object.keys(poolRanges), "placement", "cacheDirectory"];
 const runNames = ["tenant", "code", "modules", "input", "host", "limits", "environment", "signal"];
+const prepareNames = ["trustedCode", "modules", "limits"];
 const limitNames = Object.keys(limitRanges);
+const setupLimitNames = Object.keys(setupLimitRanges);
 
 export type PoolOptions = { readonly shared: boolean } & { readonly [name in keyof typeof poolRanges]: number };
 
@@ -39,6 +46,7 @@ export interface RunRequest {
   readonly tenant: string;
   readonly code: string;
   readonly modules: readonly (readonly [name: string, source: string])[];
+  readonly environment: State | undefined;
   readonly hostNames: readonly string[];
   readonly hostFunctions: readonly HostFunction[];
   readonly limits: RunLimits;
@@ -68,14 +76,16 @@ export function readRunOptions(options: RunOptions): RunRequest {
   const { tenant, code, modules, input, host, limits, environment, signal } = options;
   if (typeof tenant !== "string" || tenant === "") throw wrong("tenant", tenant, "a string that is not empty");
   if (typeof code !== "string") throw wrong("code", code, "a string, the source text of an ES module");
-  if (environment !== undefined) throw notYet("`environment`");
+  const state = stateOf(environment);
+  if (environment !== undefined && state === undefined) throw wrong("environment", environment, "what `prepare` resolved with");
   if (signal !== undefined && !isSignal(signal)) throw wrong("signal", signal, "an AbortSignal");
   const functions = readTable(host, "host", "function", "an object with your functions by name");
   return {
     // Kept for as long as the tenant's process, or a function that holds its `context`.
     tenant: copyOf(tenant),
     code,
-    modules: readTable(modules, "modules", "string", "an object with source texts by module name"),
+    modules: readModules(modules),
+    environment: state,
     hostNames: functions.map(([name]) => name),
     hostFunctions: functions.map(([, fn]) => fn),
     limits: limits === undefined ? standardLimits : readLimits(limits),
@@ -95,6 +105,29 @@ function isSignal(value: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+export function readPrepareOptions(options: PrepareOptions): Prepare {
+  checkNames(options, "The options of `prepare`", "", prepareNames);
+  const { trustedCode, modules, limits = {} } = options;
+  if (typeof trustedCode !== "string") {
+    throw wrong("trustedCode", trustedCode, "a string, the source text of an ES module");
+  }
+  checkNames(limits, "`limits`", "limits.", setupLimitNames);
+  const numbers = readNumbers(limits, "limits.", setupLimitRanges);
+  const { heapMiB, buffersMiB } = numbers;
+  // The state is no larger than the two, and has to fit into one message to a worker.
+  if (heapMiB + buffersMiB > MAX_BODY_MIB) {
+    throw badOption(
+      `\`limits.heapMiB\` and \`limits.buffersMiB\` are ${heapMiB + buffersMiB} together. ` +
+        `Allowed for a setup: at most ${MAX_BODY_MIB} together.`,
+    );
+  }
+  return { trustedCode, modules: readModules(modules), limits: numbers };
+}
+
+function readModules(modules: RunOptions["modules"]): (readonly [name: string, source: string])[] {
+  return readTable(modules, "modules", "string", "an object with source texts by module name");
 }
 
 function readLimits(limits: Limits): RunLimits {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Isotape } from "isotape";
+import { Isotape, type PreparedEnvironment } from "isotape";
 import { watchSteps } from "./holds.ts";
 import { until, workers } from "./processes.ts";
 import { cases, limit, Random } from "./protocol/random.ts";
@@ -33,7 +33,32 @@ async function play(seed: number, t: TestContext): Promise<number> {
     idleProcessMs: random.pick([0, 10_000]),
   });
 
+  const hasStates = random.below(2) === 0;
+  const environments: PreparedEnvironment[] = [];
+  const released = new Set<PreparedEnvironment>();
+  let setups = 0;
+  const prepare = () => {
+    const late = closeReturned;
+    setups++;
+    const settle = (end: string) => {
+      setups--;
+      if (late && end !== "ISOTAPE_CLOSED") wrong.push(`a setup after \`close\` was ${end}`);
+      if (end === "ISOTAPE_CLOSED" && !closeBegan) wrong.push("a setup was refused before `close`");
+    };
+    return isotape.prepare({ trustedCode: "globalThis.x = 1" }).then(
+      (environment) => (environments.push(environment), settle("ok")),
+      (error) => settle(error.code ?? error.message),
+    );
+  };
+  const release = () => {
+    if (environments.length === 0) return;
+    const environment = random.pick(environments.slice(-2));
+    released.add(environment);
+    environment.release();
+  };
   const run = () => {
+    const environment = random.pick([undefined, ...environments.slice(-2)]);
+    const wasReleased = environment !== undefined && released.has(environment);
     const call: Call = { controller: new AbortController(), returned: false, cancelledInside: false, began: false, end: undefined };
     const late = closeReturned;
     calls.push(call);
@@ -43,17 +68,22 @@ async function play(seed: number, t: TestContext): Promise<number> {
       if (closed) wrong.push("a program calls after the end of `close`");
     };
     const { signal } = call.controller;
-    const code = "export default (_, host) => host.begin()";
-    const result = isotape.run({ tenant: random.pick(["a", "b", "c"]), code, host: { begin }, signal });
+    const code = `${environment === undefined ? "" : "x;"} export default (_, host) => host.begin()`;
+    const result = isotape.run({ tenant: random.pick(["a", "b", "c"]), code, host: { begin }, signal, environment });
     call.returned = true;
+    const isReleased = environment !== undefined && released.has(environment);
     const settle = (end: string) => {
       if (call.end !== undefined) wrong.push("a run settles twice");
       call.end = end;
       if (late && end !== "ISOTAPE_CLOSED") wrong.push(`a run after \`close\` was ${end}`);
       if (end === "ISOTAPE_CLOSED" && !closeBegan) wrong.push("a run was refused before `close`");
-      if (call.cancelledInside && ["ok", "lost"].includes(end)) {
+      // A state fills the pipe for a moment. A run cancelled then stays with its process, and is lost if that dies.
+      if (call.cancelledInside && (end === "ok" || (end === "lost" && !hasStates))) {
         wrong.push(`a run cancelled before it was sent was ${end}`);
       }
+      if (wasReleased && !["ISOTAPE_RELEASED", "ISOTAPE_CLOSED"].includes(end)) wrong.push(`a run of a released state was ${end}`);
+      if (end === "ISOTAPE_RELEASED" && !isReleased) wrong.push("a run was refused, and its state was not released");
+      if (end === "error") wrong.push("a program did not find what the setup left");
       if (call.began && !["ok", "cancelled", "lost"].includes(end)) wrong.push(`a program ran, and its run was ${end}`);
     };
     result.then(({ status }) => settle(status), (error) => settle(error.code ?? error.message));
@@ -72,7 +102,10 @@ async function play(seed: number, t: TestContext): Promise<number> {
   const kill = () => {
     for (const worker of workers()) process.kill(worker, "SIGKILL");
   };
-  const act = () => random.pick([run, run, run, cancel, cancel, cancel, cancel, cancel, kill, close])();
+  const own = hasStates ? [prepare, release, release] : [];
+  const act = () => void random.pick([run, run, run, cancel, cancel, cancel, cancel, cancel, kill, close, ...own])();
+  // Not always: the first call of all may be one from inside.
+  if (hasStates && random.below(3) > 0) await prepare();
 
   let [inside, left] = [false, 12];
   const often = random.pick([3, 10, 30]);
@@ -100,6 +133,8 @@ async function play(seed: number, t: TestContext): Promise<number> {
     close();
     await until(() => closed);
     await Promise.all(closes);
+    // `prepare` has a few steps after the end of the setup.
+    await until(() => setups === 0);
   } finally {
     hook.disable();
     t.mock.restoreAll();
@@ -110,7 +145,7 @@ async function play(seed: number, t: TestContext): Promise<number> {
   return 12 - left;
 }
 
-test("`run`, `close` and cancel from inside the pool's work", limit(60_000), async (t) => {
+test("`run`, `prepare`, `release`, `close` and cancel from inside the pool's work", limit(60_000), async (t) => {
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(200);
   const seen = watchSteps(t);

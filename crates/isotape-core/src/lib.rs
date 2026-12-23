@@ -40,6 +40,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`prepare`] runs a [`Setup`], trusted code, once and stores the state it leaves, in a process of its
+//! own. Programs start from it as a [`Snapshot`], each with a copy of its own.
+//!
 //! # What a program is
 //!
 //! An ES module. It may import the modules it was given, by their exact names, with `import` or
@@ -98,6 +101,7 @@ mod outcome;
 mod output;
 mod program;
 mod run;
+mod setup;
 mod shared_bytes;
 mod snapshot;
 mod sys;
@@ -116,6 +120,7 @@ pub use limits::{HEAP_CUSHION, Limits};
 pub use outcome::GuestError;
 pub use program::{Answer, Input, Program};
 pub use run::{Outlet, Run, start};
+pub use setup::{Setup, prepare};
 pub use shared_bytes::SharedBytes;
 pub use snapshot::Snapshot;
 pub use text::Text;
