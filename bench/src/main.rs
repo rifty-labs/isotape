@@ -7,6 +7,7 @@ mod report;
 mod scenarios;
 mod stats;
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -202,16 +203,20 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     Ok(())
 }
 
+/// Lists what is not committed, for [`ask`].
+const CHANGES: &[&str] = &[
+    "status",
+    "--porcelain",
+    // Git can be set to leave new files out, and cargo builds with them all the same.
+    "--untracked-files=normal",
+    "--",
+    ":/",
+    ":(exclude,top)bench/results",
+];
+
 /// A result names a commit, so the commit must be what was measured.
 fn changed_files() -> Result<Option<String>, String> {
-    let status = [
-        "status",
-        "--porcelain",
-        "--",
-        ":/",
-        ":(exclude,top)bench/results",
-    ];
-    let first = ask("git", &status)?;
+    let first = ask("git", CHANGES)?;
     Ok((!first.is_empty()).then(|| format!("there are changes that are not committed: {first}")))
 }
 
@@ -231,7 +236,9 @@ fn build(features: &[&str]) -> Result<PathBuf, String> {
     };
     let directory = target_directory().join(name);
     eprintln!("building into {}", directory.display());
-    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    as_released(&mut cargo, std::env::vars_os().map(|(name, _)| name));
+    let output = cargo
         .args(["build", "--locked", "--release", "--no-default-features"])
         .args([
             "-p",
@@ -255,6 +262,18 @@ fn build(features: &[&str]) -> Result<PathBuf, String> {
         Some(PathBuf::from(message["executable"].as_str()?))
     });
     programs.next_back().ok_or("cargo built no program".into())
+}
+
+/// Keeps the caller's own compiler settings out of the build: a result would not show them.
+fn as_released(cargo: &mut Command, environment: impl IntoIterator<Item = OsString>) {
+    // Cargo takes the first source of flags it finds. This is the first, before `RUSTFLAGS` and
+    // the configuration files.
+    cargo.env("CARGO_ENCODED_RUSTFLAGS", "");
+    for name in environment {
+        if name.to_string_lossy().starts_with("CARGO_PROFILE_") {
+            cargo.env_remove(name);
+        }
+    }
 }
 
 fn show(file: &str) -> Result<(), String> {
@@ -287,4 +306,42 @@ fn check() -> Result<(), String> {
         println!("{}: ran", scenario.id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_file_is_a_change_even_if_git_is_set_to_hide_it() {
+        let repository = std::env::temp_dir().join(format!("bench-git-{}", std::process::id()));
+        fs::create_dir_all(&repository).unwrap();
+        let git = |args: &[&str]| {
+            let mut git = Command::new("git");
+            let output = git.args(args).current_dir(&repository).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "status.showUntrackedFiles", "no"]);
+        fs::write(repository.join("build.rs"), "").unwrap();
+        let changes = git(CHANGES);
+        fs::remove_dir_all(&repository).unwrap();
+        assert_eq!(changes, "?? build.rs\n");
+    }
+
+    #[test]
+    fn a_build_takes_no_compiler_settings_from_the_environment() {
+        let mut cargo = Command::new("cargo");
+        let names = ["CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_HOME"];
+        as_released(&mut cargo, names.map(Into::into));
+        let changed: Vec<_> = cargo.get_envs().collect();
+        assert_eq!(
+            changed,
+            [
+                ("CARGO_ENCODED_RUSTFLAGS".as_ref(), Some("".as_ref())),
+                ("CARGO_PROFILE_RELEASE_OPT_LEVEL".as_ref(), None),
+            ]
+        );
+    }
 }

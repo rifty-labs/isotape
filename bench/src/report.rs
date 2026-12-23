@@ -122,7 +122,7 @@ impl Measured {
         if noise.is_larger_than_spread() {
             return writeln!(
                 f,
-                "    no result: {} measured twice differs from itself by {}",
+                "    no result: {} measured twice differs from itself by {}{mark}",
                 baseline.name,
                 unit.show(noise.overhead.abs())
             );
@@ -232,6 +232,13 @@ mod tests {
         let text = text([2.5e6, 2.6e6, 2.4e6], [3e6, 3.2e6, 2.9e6], false);
         assert!(text.contains("no result"), "{text}");
         assert!(!text.contains("isotape-core"), "{text}");
+    }
+
+    #[test]
+    fn no_result_of_a_run_that_is_not_valid_says_so_too() {
+        let text = text([2.5e6, 2.6e6, 2.4e6], [3e6, 3.2e6, 2.9e6], true);
+        let line = text.lines().find(|line| line.contains("no result"));
+        assert!(line.unwrap().ends_with("[NOT VALID]"), "{text}");
     }
 
     #[test]

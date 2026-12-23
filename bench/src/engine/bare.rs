@@ -73,13 +73,13 @@ impl Side for Bare {
             install(scope, &self.operations);
         }
 
-        let source = v8::String::new(scope, source)?;
-        let script = v8::Script::compile(scope, source, None)?;
-        let value = script.run(scope)?;
+        let source = v8::String::new(scope, source).expect("the source fits a string");
+        let script = v8::Script::compile(scope, source, None).expect("the program compiles");
+        let value = script.run(scope).expect("the program runs");
         if value.is_undefined() {
             return None;
         }
-        let json = v8::json::stringify(scope, value)?;
+        let json = v8::json::stringify(scope, value).expect("the result can be JSON");
         Some(json.to_rust_string_lossy(scope))
     }
 }
@@ -172,4 +172,16 @@ fn memory_file(bytes: &[u8]) -> File {
     let mut file = unsafe { File::from_raw_fd(fd) };
     file.write_all(bytes).expect("the bytes fit in memory");
     file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "the program runs")]
+    fn a_program_that_throws_is_not_taken_for_one_without_a_result() {
+        let scenario = &crate::scenarios::all()[0];
+        Bare::start(scenario).run(&"throw 1".into());
+    }
 }

@@ -25,7 +25,7 @@ cargo run -p isotape-bench -- show FILE.json   # print a result again
 A GitHub-hosted runner will not do: a process of the runner's own wakes up whenever isolates or processes are
 made and takes a good part of the machine. The harness refuses such a machine, and it is right to.
 
-Use `try` while you work on the harness. Every line it prints ends in `[NOT VALID]`, and it writes to
+Use `try` while you work on the harness. Every line with a time ends in `[NOT VALID]`, and it writes to
 `target/bench/`, not to `results/`. Do not quote its figures.
 
 ## Read a line
@@ -35,11 +35,13 @@ The numbers here are invented:
 ```text
   fresh isolate, empty program
     bare V8           5.000 ms
-    isotape-core      6.000 ms   overhead +1.000 ms (1.20x), spread 0.100 ms
+    isotape-core      6.000 ms   overhead +1.010 ms (1.20x), spread 0.100 ms
 ```
 
 - **5.000 ms, 6.000 ms**: how long the scenario takes on each side.
-- **overhead +1.000 ms (1.20x)**: isotape takes 1 ms longer than bare V8, which is 1.20 times as long.
+- **overhead +1.010 ms (1.20x)**: isotape takes 1.01 ms longer than bare V8, which is 1.20 times as long. Both
+  numbers are taken within each start first, and then the middle one of all starts is given. So they can differ
+  a little from what the two times above give; the overhead is the one to use.
 - **spread 0.100 ms**: all sides were started 12 times over. In the start that differs most from the others,
   the overhead was 0.1 ms away from the figure given. If bare V8 differed from itself by more than that in any
   start, that larger difference is the spread.
@@ -69,7 +71,7 @@ thread.
 | `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
 | `native-call` | One call of `isotape.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
-| `shared-bytes` | One `isotape.sharedBytes(name)` for 512 KiB and the read of one byte, out of 64; and the unmapping | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
+| `shared-bytes` | One `isotape.sharedBytes(name)` for 512 KiB and the read of one byte, out of 64; and the unmapping | The isolate, as above; storing the bytes, once per process; handing the 64 names to each run, which isotape copies and bare V8 does not have; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1` | The end of the process |
 
 What the baseline does:
