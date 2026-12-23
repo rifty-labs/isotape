@@ -40,6 +40,11 @@ jobs:
       # still for ever where a debug build did not.
       - name: What loses programs, in a release build too
         run: cargo test --locked --release -p isotape-core -p isotape-worker
+      # The step before built without the feature.
+      - name: A build as we ship it has no worker without a sandbox
+        run: |
+          test -x target/release/isotape-worker
+          test ! -e target/release/isotape-worker-unlocked
       - name: The fuzz targets build
         run: cargo check --locked --manifest-path crates/isotape-protocol/fuzz/Cargo.toml
       # Looks at no time: that is measured apart, on a quiet machine.
