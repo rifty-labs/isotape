@@ -242,8 +242,8 @@ fn out_of_memory_ends_the_process_in_the_way_of_v8() {
     );
 }
 
-/// Whoever starts V8 has to give it a source of random numbers, see the crate's
-/// documentation. If that is forgotten, V8 would quietly use the clock.
+/// On Linux whoever starts V8 has to give it a source of random numbers, see the crate's documentation.
+/// If that is forgotten, V8 would quietly use the clock. On macOS it takes them from the C library.
 fn no_entropy(_: &[String]) {
     start_v8();
     lock(&[]);
@@ -254,13 +254,12 @@ fn no_entropy(_: &[String]) {
 
 fn random_numbers_from_the_clock_are_noticed() {
     let end = run("no_entropy", &[]);
-    let End { stdout, stderr, .. } = &end;
-    assert_eq!(stdout, "locked\n");
-    // On Linux the line has the path too.
-    if cfg!(target_os = "linux") {
-        end.assert_forbidden("openat");
-        assert!(stderr.contains("path /dev/urandom;"), "{stderr}");
-    } else {
-        end.assert_forbidden("open");
+    if cfg!(target_os = "macos") {
+        // No clock and no file: `arc4random_buf`, which works under the lock.
+        return end.assert_ok("locked\nnot noticed\n");
     }
+    end.assert_forbidden("openat");
+    let End { stdout, stderr, .. } = end;
+    assert_eq!(stdout, "locked\n");
+    assert!(stderr.contains("path /dev/urandom;"), "{stderr}");
 }

@@ -43,8 +43,9 @@
 //!    that would be reported, or answered with an error, ends the process without a word.
 //!    [`lock_down`] can unblock it for its own thread only.
 //! 2. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
-//!    it, or `getentropy` on macOS. By default V8 opens `/dev/urandom` for every new isolate. The sandbox forbids that,
-//!    and V8 on its own would take the clock instead and say nothing.
+//!    it. By default V8 opens `/dev/urandom` for every new isolate. The sandbox forbids that,
+//!    and V8 on its own would take the clock instead and say nothing. On macOS it asks the C library,
+//!    which works under the lock, and needs no other source.
 //! 3. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
 //!    covers them. Isolates and more threads can be made later.
 //! 4. Read what has to come from disk, such as a stored snapshot.

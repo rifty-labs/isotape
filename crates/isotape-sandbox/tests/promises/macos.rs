@@ -154,7 +154,7 @@ const ACTS: &[(&str, &str, Act)] = &[
     ("create", "system call open", |_, args| {
         File::create(&args[0]).map(drop)
     }),
-    ("list", "system call open", |_, _| {
+    ("list", "system call open_nocancel", |_, _| {
         std::fs::read_dir("/").map(drop)
     }),
     ("look", "system call stat64", |_, _| {
@@ -918,38 +918,38 @@ fn go_on_after_refusals() {
     }
 }
 
-fn is_refused(number: u64, args: [u64; 6]) -> bool {
+/// The answer of a call that the sandbox did not refuse.
+fn went_through(number: u64, args: [u64; 6]) -> Option<io::Result<u64>> {
     let before = REFUSED.load(Ordering::Relaxed);
-    let _ = call(number, args);
-    let refused = REFUSED.load(Ordering::Relaxed) == before + 1;
-    if refused {
-        assert_eq!(LAST_REFUSED.load(Ordering::Relaxed), number);
+    let answer = call(number, args);
+    if REFUSED.load(Ordering::Relaxed) == before {
+        return Some(answer);
     }
-    refused
+    assert_eq!(LAST_REFUSED.load(Ordering::Relaxed), number);
+    None
 }
 
 fn every_call(_: &[String]) {
     const NONSENSE: u64 = !0x24;
     lock(&[]);
     go_on_after_refusals();
-    let mut went_through = Vec::new();
+    let mut open = Vec::new();
     // Far past the last one there is.
     for number in 1..1024 {
         if OPEN.contains(&number) || number == ABORT {
             continue;
         }
-        if !is_refused(number, [NONSENSE; 6]) {
-            went_through.push(number);
-        }
         let mut indirect = [NONSENSE; 6];
         indirect[0] = number;
-        if !is_refused(0, indirect) {
-            went_through.push(number);
+        for answer in [
+            went_through(number, [NONSENSE; 6]),
+            went_through(0, indirect),
+        ] {
+            open.extend(answer.map(|answer| (number, answer)));
         }
     }
-    went_through.dedup();
-    went_through.retain(|number| !NOT_ASKED.contains(number));
-    assert!(went_through.is_empty(), "{went_through:?}");
+    open.retain(|(number, _)| !NOT_ASKED.contains(number));
+    assert!(open.is_empty(), "{open:?}");
 
     // One the sandbox is not asked about and no act above tries: it may ask nothing about a disk.
     let mut quota = [0_u64; 16];
