@@ -124,7 +124,10 @@ test("shared bytes go to each process once, and a run that has them costs no mes
 test("large bytes have one place in the service on their way in, and three on their way out", time, async (t) => {
   const { isotape, run } = open(t);
   const large = 1 << 20;
-  /** What `work` takes for arrays, in times `large`. A copy needs a place, so none goes unseen, however it is made. */
+  /**
+   * What `work` takes for arrays, in times `large`. A copy needs a place, so the usual ways to make one all show. One
+   * made piece by piece, or in memory that is no array's, does not.
+   */
   const places = async (work: () => Promise<unknown>) => {
     // Now, so that none comes while `work` goes on and gives places back. V8 frees them on another thread after a
     // collection, and waits for that before the next one.

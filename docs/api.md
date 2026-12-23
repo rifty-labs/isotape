@@ -888,7 +888,8 @@ Errors a program sees when a host call fails:
 
 ## What a run costs
 
-Counts, not times. Tests hold them as exact numbers, so a change that raises one has to say why.
+Counts, not times. Tests hold the steps in V8, the messages and most of the copies as exact numbers, so a change that
+raises one has to say why.
 
 In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
 nothing of them is used again. It compiles the program and each module it imports. A run without a prepared environment
