@@ -4,6 +4,7 @@ import { Line } from "./line.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { inNoContext, ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { Run } from "./run.ts";
+import { nextStep, type Waiting } from "./schedule.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -19,7 +20,7 @@ interface Tenant {
 }
 
 /** Whose programs may share a process: one tenant's, or everybody's. */
-class Domain {
+class Domain implements Waiting<WorkerProcess> {
   readonly name: string;
   readonly tenants = new Map<string, Tenant>();
   /** Those with a run waiting that are not at their maximum, in the order of that run. */
@@ -35,9 +36,18 @@ class Domain {
   get next(): Run | undefined {
     return this.ready.first?.waiting.first;
   }
+
+  /** Of `next`, while there is one. */
+  get order(): number {
+    return this.next!.order;
+  }
+
+  get fits(): boolean {
+    return this.process === undefined || this.process.fits(this.next!);
+  }
 }
 
-/** Decides which run goes to which process, and when. */
+/** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
 export class Pool implements Owner {
   readonly ids = new ObjectIds();
   readonly #options: PoolOptions;
@@ -194,69 +204,28 @@ export class Pool implements Owner {
     if (this.#runs.size === 0 && this.#processes.size === 0) this.#closing?.resolve();
   }
 
-  /**
-   * Goes through the waiting runs in their order and does the first thing that helps one: starts it, or ends an
-   * idle process to make room for it. Whether it did. All is decided anew each time, so a later run gets
-   * only what those before it leave:
-   * - one that waits for a process that is about to end keeps its place in `maxRuns`: that takes a moment;
-   * - one for which no process is idle is promised one that gets no new runs until it is. Otherwise tenants that
-   *   always have a next run would keep theirs for ever. Its place is free for others meanwhile;
-   * - one that waits for heap holds back the later ones of its process, or it might wait for ever.
-   */
+  /** Whether there was something to do. */
   #advance(): boolean {
-    let places = this.#options.maxRuns - this.#running;
-    const full = this.#processes.size >= this.#options.maxProcesses;
-    const promised = new Set<WorkerProcess>();
-    let room: { ending: number; others: WorkerProcess[] } | undefined;
-    for (const domain of this.#ready) {
-      if (places <= 0) return false;
-      const { process } = domain;
-      const next = domain.next!;
-      if (process === undefined ? !full : !promised.has(process) && process.fits(next)) {
-        this.#start(domain, next);
-        return true;
-      }
-      if (process !== undefined) continue;
-      room ??= this.#room();
-      if (room.ending > 0) {
-        room.ending--;
-        places--;
-        continue;
-      }
-      // A process stays for a run of its own that came before this one.
-      let other = room.others.shift();
-      while (other !== undefined && this.#nextOrder(other) < next.order) other = room.others.shift();
-      // Then every process is promised or stays for an earlier run, and no later run can start.
-      if (other === undefined) return false;
-      if (other.idle) {
-        other.end();
-        return true;
-      }
-      promised.add(other);
-    }
-    return false;
-  }
-
-  /** How many processes are about to end, and the others: first the one to give up first. */
-  #room(): { ending: number; others: WorkerProcess[] } {
-    const others = [...this.#processes].filter((process) => !process.isEnding);
-    const ending = this.#processes.size - others.length;
-    others.sort((a, b) => {
-      if (a.idle !== b.idle) return a.idle ? -1 : 1;
-      // Of the idle ones that whose next run is last or not there, then the longest idle.
-      if (a.idle) return this.#nextOrder(b) - this.#nextOrder(a) || a.idleSince - b.idleSince;
-      return a.busyUntil - b.busyUntil;
+    const step = nextStep<WorkerProcess, Domain>({
+      waiting: this.#ready,
+      processes: this.#processes,
+      places: this.#options.maxRuns - this.#running,
+      full: this.#processes.size >= this.#options.maxProcesses,
+      waitingFor: this.#waitingFor,
     });
-    return { ending, others };
+    if (step === undefined) return false;
+    if ("start" in step) this.#start(step.start);
+    else step.end.end();
+    return true;
   }
 
-  /** The order of the run that waits to go to this process. Above all orders if there is none. */
-  #nextOrder(process: WorkerProcess): number {
+  readonly #waitingFor = (process: WorkerProcess): Domain | undefined => {
     const domain = this.#domains.get(process.domain);
-    return (domain?.process === process ? domain.next?.order : undefined) ?? Number.MAX_SAFE_INTEGER;
-  }
+    return domain?.process === process && domain.next !== undefined ? domain : undefined;
+  };
 
-  #start(domain: Domain, run: Run): void {
+  #start(domain: Domain): void {
+    const run = domain.next!;
     let { process } = domain;
     if (process === undefined) {
       domain.process = process = new WorkerProcess(this.#binary, domain.name, this);
@@ -290,7 +259,7 @@ export class Pool implements Owner {
   /** Not one whose tenant has a run waiting, such as for a place in `maxRuns`. */
   #endIfUnused(process: WorkerProcess, idleMs: number): boolean {
     if (!process.idle || process.isLeaving || performance.now() - process.idleSince < idleMs) return false;
-    if (this.#nextOrder(process) < Number.MAX_SAFE_INTEGER) return false;
+    if (this.#waitingFor(process) !== undefined) return false;
     process.end();
     return true;
   }
