@@ -1,11 +1,11 @@
-//! Counts of the hot path. The only test of its binary: the allocator counts for the process.
+//! Counts of the hot path. Each thread has its own: the test harness allocates on another one meanwhile.
 
 mod common;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     io::Cursor,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
 use common::{Model, encode, encode_into};
@@ -13,12 +13,15 @@ use isotape_protocol::{EncodedValue, FrameReader, MAX_PAYLOAD, Sink, Str, frames
 
 struct Counting;
 
-static CALLS: AtomicUsize = AtomicUsize::new(0);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // `const` and without a destructor: using them never allocates.
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
 
 fn note(size: usize) {
-    CALLS.fetch_add(1, Relaxed);
-    LARGEST.fetch_max(size, Relaxed);
+    CALLS.set(CALLS.get() + 1);
+    LARGEST.set(LARGEST.get().max(size));
 }
 
 // SAFETY: every call goes to `System` unchanged.
@@ -44,10 +47,10 @@ static ALLOCATOR: Counting = Counting;
 
 /// Allocations while `work` runs, and the largest of them.
 fn count<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
-    CALLS.store(0, Relaxed);
-    LARGEST.store(0, Relaxed);
+    CALLS.set(0);
+    LARGEST.set(0);
     let result = work();
-    (result, CALLS.load(Relaxed), LARGEST.load(Relaxed))
+    (result, CALLS.get(), LARGEST.get())
 }
 
 /// Takes a value and makes nothing of it, so that only the codec's own work is counted.
