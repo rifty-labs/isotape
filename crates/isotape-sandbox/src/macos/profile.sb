@@ -7,7 +7,7 @@
 ;
 ; The language is Apple's and not documented. The names after `syscall-number`, `machtrap-number` and
 ; `kernel-mig-routine` are those of the kernel's sources. A name the system does not know makes
-; `sandbox_init` fail, so a name here must exist in every supported version.
+; `sandbox_init` fail, so a name here must exist in every supported version, or be asked for.
 ;
 ; Found by running V8 and the worker's tests under a profile that allows nothing, on macOS 15, 26
 ; and 27, and adding what they cannot do without.
@@ -95,3 +95,5 @@
   mach_exception_raise
   ; `ports.rs` looks whether a right to another process is left.
   mach_port_names mach_port_kobject_from_user))
+; macOS 27 has a routine of its own for `realloc`. Older versions do not know the name.
+(when (defined? 'mach_vm_reallocate) (allow syscall-mig (kernel-mig-routine mach_vm_reallocate)))
