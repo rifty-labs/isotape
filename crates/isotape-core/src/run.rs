@@ -63,6 +63,14 @@ pub trait Outlet: Send + Sync + 'static {
     /// until the process ends, so **the process has to end soon**. Until then the other runs go
     /// on, and those that start end as "not begun". Comes before `ended`, and only then.
     ///
+    /// Three kinds of program do this. One fills the heap or the stack inside a single call of V8's
+    /// own code, such as `JSON.parse` of a very long text. One asks for an array that is too long
+    /// for V8. And one is busy in such calls for longer than [`STOP_GRACE`](crate::STOP_GRACE): a
+    /// long one, such as `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
+    /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop.
+    /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
+    /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
+    ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
     /// anything else here, and on a thread that neither uses V8 nor waits for one that does. It may
     /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
@@ -539,6 +547,22 @@ mod tests {
     /// stack must not decide whether the other programs live.
     #[test]
     fn a_thread_can_be_lost_with_hardly_any_stack_left() {
+        const ALONE: &str = "ISOTAPE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            // In a process of its own: nothing begins any more in one that has lost a thread, and
+            // other tests of this file's process want to run programs.
+            let name = "run::tests::a_thread_can_be_lost_with_hardly_any_stack_left";
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            let ended = alone
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            assert!(ended.status.success(), "{ended:?}");
+            let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
         engine::start(engine::abort);
         for stack_left in (200..8000).step_by(200) {
             let (said, hears) = mpsc::channel();

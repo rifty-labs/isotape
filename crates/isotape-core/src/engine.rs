@@ -23,6 +23,15 @@ pub const V8_FLAGS: &[&str] = &[
     // compiler. https://github.com/rifty-labs/isotape/issues/15
     "--no-concurrent-recompilation",
     "--no-concurrent-sparkplug",
+    // By default V8 also goes by time. From 95% of the limit on it looks whether the program got
+    // less than 40% of the time around its last collections. If so once, it gives up sooner on an
+    // allocation that finds no room; if so four times in a row, it calls the heap full. That ends
+    // programs that fit, the more so on a busy machine. Without it V8 goes by size. Cost: up to
+    // two more collections before such an allocation gives up, and a program that stays just
+    // below its limit goes on collecting garbage until its wall time. If it makes that garbage in
+    // V8's own functions, it may lose its thread there, as `Outlet::leaving` says.
+    // https://github.com/rifty-labs/isotape/issues/24
+    "--no-detect-ineffective-gcs-near-heap-limit",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
     // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
     "--intl-date-time-pattern-generator-cache-eviction",

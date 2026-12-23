@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use common::model::{Model, object};
 use common::{Outcome, input, program, run, small, string, try_run};
-use isotape_core::{Error, Limits};
+use isotape_core::{Error, Limits, Program};
 
 #[test]
 fn the_default_export_is_the_result_or_gives_it() {
@@ -457,6 +457,41 @@ fn what_is_kept_of_the_output_is_its_beginning() {
     });
     let ended = try_run(runs).unwrap();
     assert_eq!((ended.stdout, ended.truncated), (b"a".to_vec(), true));
+}
+
+/// It keeps about 97% of what the limit leaves for objects that stay, and goes on working. V8's
+/// own rule on time spent collecting garbage, which `engine.rs` turns off, ends it in nearly
+/// every run.
+#[test]
+fn a_program_that_just_fits_its_heap_is_not_ended() {
+    // Without pointer compression each object takes twice the room.
+    let groups = if cfg!(feature = "ptrcomp") {
+        114600
+    } else {
+        57100
+    };
+    let source = format!("const groups = {groups};")
+        + "const kept = [];
+         for (let i = 0; i < groups; i++) {
+           const part = [];
+           for (let j = 0; j < 32; j++) part.push({ a: i, b: j, c: null });
+           kept.push(part);
+         }
+         let sum = 0;
+         for (let round = 0; round < 100; round++) {
+           const passing = [];
+           for (let i = 0; i < 20000; i++) passing.push({ value: i });
+           for (const { value } of passing) sum += value;
+         }
+         export default sum";
+    let long = Duration::from_secs(120);
+    let program = Program::new(source).limits(Limits {
+        // It cannot need that much, so a slow machine does not change the outcome.
+        wall_time: long,
+        cpu_time: long,
+        ..Limits::default()
+    });
+    try_run(program).unwrap().assert_value("19999000000");
 }
 
 #[test]
