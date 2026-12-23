@@ -417,8 +417,10 @@ pub(crate) enum NoRoom {
     UnknownBytes,
 }
 
-/// An array V8 can make; it ends the process if asked for a longer one.
-const LONGEST_ARRAY: u32 = 128 * 1024 * 1024;
+/// The handles of its elements take 256 MiB, which count for the run. So a run that is not over its mark
+/// can be given them and is not lost for it: see `malloc.rs`. V8 could make an array four times as long,
+/// and ends the process if asked for more.
+const LONGEST_ARRAY: u32 = 32 * 1024 * 1024;
 
 /// Makes the program's values from a message.
 pub(crate) struct Maker<'a, 's, 'i> {
@@ -427,9 +429,10 @@ pub(crate) struct Maker<'a, 's, 'i> {
 }
 
 impl Maker<'_, '_, '_> {
-    /// V8 goes a little over its limit while it stops, and must not be asked for more then.
+    /// V8 goes a little over its limit while it stops, and must not be asked for more then. Before the
+    /// program starts nobody stops it for what it holds outside the heap, so we look ourselves.
     fn go_on(&self) -> Result<(), NoRoom> {
-        if self.control.is_stopped() {
+        if self.control.is_stopped() || self.control.memory.is_over() {
             Err(NoRoom::Heap)
         } else {
             Ok(())
@@ -533,6 +536,8 @@ impl<'s> Sink for Maker<'_, 's, '_> {
     }
 
     fn push(&mut self, array: &mut Self::Array, value: Self::Value) -> Result<(), NoRoom> {
+        // A number has a handle too.
+        self.go_on()?;
         array.push(value);
         Ok(())
     }

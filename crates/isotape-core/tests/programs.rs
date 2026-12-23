@@ -2,11 +2,12 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::model::{Model, object};
 use common::{Outcome, input, program, run, small, string, try_run};
-use isotape_core::{Error, Limits, Program};
+use isotape_core::{Error, Input, Limits, Program};
 
 #[test]
 fn the_default_export_is_the_result_or_gives_it() {
@@ -85,6 +86,27 @@ fn an_input_without_room_is_not_the_programs_fault() {
         let runs = program("export default 1")
             .input(input(&value))
             .limits(limits.clone());
+        assert_eq!(try_run(runs).unwrap().outcome, Outcome::InputTooLarge);
+    }
+}
+
+/// The heap has room for these lists, but not we for the handles while we fill them. The longer one took
+/// the process with it.
+#[test]
+fn a_list_too_long_for_its_handles_is_not_the_programs_fault() {
+    for length in [40_000_000u32, 100_000_000] {
+        // The tag of a list, its length in groups of 7 bits, and a `null` for each element.
+        let mut list = vec![10];
+        list.extend((0..4).map(|group| (length >> (7 * group)) as u8 | 0x80));
+        // The last group has no mark that more follow.
+        *list.last_mut().unwrap() &= 0x7f;
+        list.resize(list.len() + length as usize, 1);
+        let runs = program("export default (list) => list.length")
+            .input(Input::in_message(&Arc::new(list), 0))
+            .limits(Limits {
+                heap_bytes: 1 << 30,
+                ..small()
+            });
         assert_eq!(try_run(runs).unwrap().outcome, Outcome::InputTooLarge);
     }
 }
