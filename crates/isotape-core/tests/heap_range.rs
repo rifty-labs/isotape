@@ -265,10 +265,12 @@ scenes! {
     }
 
     /// An ordinary mistake in a program: it ends that program and leaves the process to the next one. V8 needs the
-    /// old table and one of twice the size at the same time, which is far more than the limit.
+    /// old table and one of twice the size at the same time, which is far more than the limit. Keys that are texts
+    /// make V8's collections so slow that a busy machine can lose the thread for the time alone, see
+    /// <https://github.com/rifty-labs/isotape/issues/60>, so the object here has numbers.
     fn what_grows_without_end_costs_no_thread() {
         for code in [
-            "const all = {}; for (let i = 0;; i++) all['k' + i] = i",
+            "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i",
             "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
             "const all = []; for (;;) all.push([])",
             "const all = []; for (let i = 0;; i++) all.push(i)",
@@ -280,6 +282,20 @@ scenes! {
             assert_eq!(end, Some(ended("memory")), "{code}");
             assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
         }
+    }
+
+    /// V8's own limit is 12 MiB higher here, and what is garbage does not count.
+    fn the_limit_is_the_one_that_was_set() {
+        let run = |body: &str| {
+            let fill = "const fill = (n) => Array.from({ length: n }, () => new Array(1000).fill(1.5));";
+            Actor::start(64 * MIB, &format!("{fill} {body}; return 1")).end()
+        };
+        // 46 MiB, 62 MiB, and ten times 27 MiB of which nine are garbage. The limit leaves 56 for what survives.
+        let keep = |arrays| run(&format!("const all = fill({arrays}); for (let i = 0; i < 100; i++) fill(100); all.at(0)"));
+        assert_eq!(keep(6000), ended("1"));
+        assert_eq!(keep(8100), ended("memory"));
+        let garbage = "let some; for (let i = 0; i < 10; i++) { some = undefined; some = fill(3500) }";
+        assert_eq!(run(garbage), ended("1"));
     }
 
     /// `JSON.parse` does not stop when told. The 25 million arrays here would take more than 1 GiB.
