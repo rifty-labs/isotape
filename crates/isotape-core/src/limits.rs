@@ -89,8 +89,20 @@ impl Limits {
         }
     }
 
-    /// The part of the heap for new objects; the rest is for those that survived.
-    pub(crate) fn young_heap_bytes(&self) -> usize {
+    /// The part of [`heap_bytes`](Self::heap_bytes) that V8 may use for new objects; the rest is
+    /// for those that survived. The smaller it is, the more often V8 collects garbage. Not a
+    /// setting: it follows from `heap_bytes`.
+    ///
+    /// ```
+    /// use isotape_core::Limits;
+    ///
+    /// let limits = Limits {
+    ///     heap_bytes: 64 * 1024 * 1024,
+    ///     ..Limits::default()
+    /// };
+    /// assert_eq!(limits.young_heap_bytes(), 8 * 1024 * 1024);
+    /// ```
+    pub fn young_heap_bytes(&self) -> usize {
         (self.heap_bytes / 8).clamp(MIB, 16 * MIB)
     }
 

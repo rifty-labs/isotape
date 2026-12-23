@@ -1,0 +1,247 @@
+//! What is kept of a run, and how it is read.
+
+use std::fmt::{self, Write};
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::Identity;
+use crate::machine::{Load, Machine, Others};
+use crate::stats::{Comparison, median};
+
+/// One file in `bench/results`. The overheads are not in it: they follow from the samples.
+#[derive(Serialize, Deserialize)]
+pub struct Report {
+    /// Raised when a field changes its meaning.
+    pub format: u32,
+    /// Empty for a valid run.
+    pub not_valid_because: Vec<String>,
+    /// UTC.
+    pub started: String,
+    pub commit: String,
+    pub rustc: String,
+    pub machine: Machine,
+    /// Right before the first launch.
+    pub load: Load,
+    /// Launches during which other processes were busy. They were done again.
+    pub launches_thrown_away: usize,
+    /// The most that others took during a launch that was kept.
+    pub others_at_most: Others,
+    pub builds: Vec<Build>,
+}
+
+/// Everything measured with one V8.
+#[derive(Serialize, Deserialize)]
+pub struct Build {
+    /// Features of the `v8` crate.
+    pub v8_features: Vec<String>,
+    pub v8_flags: String,
+    pub v8: Identity,
+    pub scenarios: Vec<Measured>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Measured {
+    pub id: String,
+    pub title: String,
+    /// The baseline first, then the baseline a second time, then what is compared with it.
+    pub sides: Vec<Side>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Side {
+    pub name: String,
+    /// The median of each launch, in nanoseconds. The same place in every side is the same
+    /// launch.
+    pub launches: Vec<f64>,
+}
+
+pub const FORMAT: u32 = 1;
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Machine {
+            processor,
+            processors,
+            governor,
+            kernel,
+        } = &self.machine;
+        writeln!(f, "isotape bench, commit {}, {}", self.commit, self.started)?;
+        writeln!(
+            f,
+            "{processor}, {processors} processors, governor {governor}, Linux {kernel}, {}",
+            self.rustc
+        )?;
+        writeln!(
+            f,
+            "before the run: load average {:.2}, others {}\nduring it: others at most {}; launches \
+             thrown away: {}",
+            self.load.average, self.load.others, self.others_at_most, self.launches_thrown_away
+        )?;
+        for reason in &self.not_valid_because {
+            writeln!(f, "NOT VALID: {reason}")?;
+        }
+        for build in &self.builds {
+            let features = match &build.v8_features[..] {
+                [] => "no features".into(),
+                features => features.join(", "),
+            };
+            writeln!(
+                f,
+                "\nV8 {} with {features}, {}, heap ceiling {:.1} GiB",
+                build.v8.version,
+                build.v8_flags,
+                build.v8.heap_ceiling as f64 / f64::from(1 << 30)
+            )?;
+            for scenario in &build.scenarios {
+                scenario.write(f, !self.not_valid_because.is_empty())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Measured {
+    fn write(&self, f: &mut fmt::Formatter<'_>, not_valid: bool) -> fmt::Result {
+        let mark = if not_valid { "  [NOT VALID]" } else { "" };
+        let [baseline, again, others @ ..] = &self.sides[..] else {
+            return writeln!(f, "\n  {}: no baseline in this file", self.title);
+        };
+        let middle = median(&baseline.launches);
+        let unit = Unit::fitting(middle);
+        let line = |name: &str, value: f64, rest: &str| {
+            let mut line = format!("    {name:<14}{:>12}", unit.show(value));
+            if !rest.is_empty() {
+                let _ = write!(line, "   {rest}");
+            }
+            line + mark
+        };
+        writeln!(f, "\n  {}", self.title)?;
+        writeln!(f, "{}", line(&baseline.name, middle, ""))?;
+
+        let noise = Comparison::new(&baseline.launches, &again.launches);
+        if noise.is_larger_than_spread() {
+            return writeln!(
+                f,
+                "    no result: {} measured twice differs from itself by {}",
+                baseline.name,
+                unit.show(noise.overhead.abs())
+            );
+        }
+        for side in others {
+            let mut found = Comparison::new(&baseline.launches, &side.launches);
+            // What the baseline strays from itself is noise in every comparison with it.
+            found.spread = found.spread.max(noise.furthest);
+            let spread = unit.show(found.spread);
+            let rest = if !found.is_larger_than_spread() {
+                format!("no difference found: it is within the spread of {spread}")
+            } else {
+                let sign = if found.overhead < 0.0 { "-" } else { "+" };
+                let overhead = unit.show(found.overhead.abs());
+                let doubt = if found.overhead < 0.0 {
+                    "; faster than its baseline, so they do not do the same work"
+                } else {
+                    ""
+                };
+                format!(
+                    "overhead {sign}{overhead} ({:.2}x), spread {spread}{doubt}",
+                    found.ratio
+                )
+            };
+            writeln!(f, "{}", line(&side.name, median(&side.launches), &rest))?;
+        }
+        Ok(())
+    }
+}
+
+/// One unit for a whole scenario, so that its lines can be compared by eye.
+#[derive(Clone, Copy)]
+struct Unit(f64, &'static str);
+
+impl Unit {
+    fn fitting(nanoseconds: f64) -> Self {
+        match nanoseconds.abs() {
+            n if n >= 1e6 => Self(1e6, "ms"),
+            n if n >= 1e3 => Self(1e3, "µs"),
+            _ => Self(1.0, "ns"),
+        }
+    }
+
+    fn show(self, nanoseconds: f64) -> String {
+        format!("{:.3} {}", nanoseconds / self.0, self.1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(again: [f64; 3], core: [f64; 3], not_valid: bool) -> String {
+        struct Shown(Measured, bool);
+        impl fmt::Display for Shown {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.write(f, self.1)
+            }
+        }
+        let side = |name: &str, launches: [f64; 3]| Side {
+            name: name.into(),
+            launches: launches.into(),
+        };
+        let measured = Measured {
+            id: "x".into(),
+            title: "x".into(),
+            sides: vec![
+                side("bare V8", [2e6, 2.1e6, 1.9e6]),
+                side("bare V8 again", again),
+                side("isotape-core", core),
+            ],
+        };
+        Shown(measured, not_valid).to_string()
+    }
+
+    const SAME: [f64; 3] = [2.01e6, 2.09e6, 1.9e6];
+
+    #[test]
+    fn a_difference_is_printed_with_its_spread() {
+        let text = text(SAME, [3e6, 3.2e6, 2.9e6], false);
+        assert!(
+            text.contains("overhead +1.000 ms (1.52x), spread 0.100 ms"),
+            "{text}"
+        );
+        assert!(!text.contains("NOT VALID"), "{text}");
+    }
+
+    #[test]
+    fn a_difference_within_the_spread_is_not_printed_as_a_result() {
+        let text = text(SAME, [2.1e6, 2.0e6, 2.0e6], false);
+        assert!(text.contains("no difference found"), "{text}");
+        assert!(!text.contains("overhead"), "{text}");
+    }
+
+    #[test]
+    fn a_difference_the_baseline_also_has_from_itself_is_not_a_result() {
+        // All launches agree on +0.1 ms, but in one of them bare V8 was 0.2 ms off itself.
+        let text = text([2e6, 2.3e6, 1.9e6], [2.1e6, 2.2e6, 2.0e6], false);
+        assert!(
+            text.contains("no difference found: it is within the spread of 0.200 ms"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_baseline_that_differs_from_itself_gives_no_result() {
+        let text = text([2.5e6, 2.6e6, 2.4e6], [3e6, 3.2e6, 2.9e6], false);
+        assert!(text.contains("no result"), "{text}");
+        assert!(!text.contains("isotape-core"), "{text}");
+    }
+
+    #[test]
+    fn every_figure_of_a_run_that_is_not_valid_says_so() {
+        let text = text(SAME, [3e6, 3.2e6, 2.9e6], true);
+        let figures: Vec<_> = text.lines().filter(|line| line.contains(" ms")).collect();
+        assert_eq!(figures.len(), 2);
+        assert!(
+            figures.iter().all(|line| line.contains("[NOT VALID]")),
+            "{text}"
+        );
+    }
+}

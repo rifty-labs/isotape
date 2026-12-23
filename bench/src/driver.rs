@@ -1,0 +1,255 @@
+//! Starts engines, gives them turns and collects their samples.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Instant;
+
+use crate::engine::Identity;
+use crate::scenarios::{Measure, Scenario};
+use crate::stats::median;
+
+/// What is compared: a name for the reader and how to start the engine. The baseline comes
+/// first and once more after it: two equal programs must come out equal, or the method is
+/// at fault. A new layer of isotape is one more line here, and an engine that speaks the
+/// same protocol.
+pub const SIDES: [(&str, &str); 3] = [
+    ("bare V8", "bare"),
+    ("bare V8 again", "bare"),
+    ("isotape-core", "isotape-core"),
+];
+
+/// How much is measured. The same for every side.
+#[derive(Clone, Copy)]
+pub struct Plan {
+    /// Times that all sides are started anew. Where a process lands in memory and on which
+    /// processors moves its times more than one run differs from the next.
+    pub launches: usize,
+    /// Samples a new process takes before the first that counts.
+    pub warm_up: usize,
+    /// Samples that count per turn. One more is taken first and dropped: the turn before was
+    /// another side's.
+    pub per_turn: usize,
+    /// The same for [`Measure::NewProcess`], where a sample is a process.
+    pub processes_per_turn: usize,
+}
+
+pub struct Launch {
+    /// The median of each side, in nanoseconds.
+    pub medians: Vec<f64>,
+    pub identity: Identity,
+}
+
+/// One launch: every side in processes of its own, one side at a time, in turns. The other
+/// processes wait for their next command meanwhile. All of them are gone when this returns.
+pub fn launch(
+    program: &Path,
+    scenario: &Scenario,
+    plan: &Plan,
+    number: usize,
+) -> Result<Launch, String> {
+    let mut samples = vec![Vec::new(); SIDES.len()];
+    let mut identities = Vec::new();
+    let turns = turns(SIDES.len(), number);
+
+    if let Measure::NewProcess = scenario.measure {
+        for side in turns {
+            for sample in 0..=plan.processes_per_turn {
+                let started = Instant::now();
+                let mut engine = Engine::start(program, SIDES[side].1, scenario)?;
+                engine.samples(1)?;
+                let elapsed = started.elapsed();
+                identities.push(engine.identity()?);
+                engine.finish()?;
+                if sample > 0 {
+                    samples[side].push(elapsed.as_nanos() as f64);
+                }
+            }
+        }
+    } else {
+        let mut engines: Vec<Option<Engine>> = SIDES.iter().map(|_| None).collect();
+        for &side in &turns[..SIDES.len()] {
+            let mut engine = Engine::start(program, SIDES[side].1, scenario)?;
+            engine.samples(plan.warm_up)?;
+            engines[side] = Some(engine);
+        }
+        let mut engines: Vec<Engine> = engines.into_iter().flatten().collect();
+        for side in turns {
+            let taken = engines[side].samples(plan.per_turn + 1)?;
+            samples[side].extend_from_slice(&taken[1..]);
+        }
+        for mut engine in engines {
+            identities.push(engine.identity()?);
+            engine.finish()?;
+        }
+    }
+
+    let identity = identities.pop().ok_or("no engine was started")?;
+    if let Some(other) = identities.iter().find(|other| **other != identity) {
+        return Err(format!(
+            "the sides do not run the same V8 with the same flags: {} and {}",
+            describe(&identity),
+            describe(other)
+        ));
+    }
+    Ok(Launch {
+        medians: samples.iter().map(|samples| median(samples)).collect(),
+        identity,
+    })
+}
+
+/// The order of the turns in one launch: every round once forwards and once backwards, so each
+/// side is as often in each place, and as often before each other side as after it. Each
+/// launch begins with another side.
+fn turns(sides: usize, launch: usize) -> Vec<usize> {
+    let mut turns = Vec::new();
+    for round in 0..sides {
+        let first = launch + round;
+        let forwards = (0..sides).map(|place| (first + place) % sides);
+        turns.extend(forwards.clone());
+        turns.extend(forwards.rev());
+    }
+    turns
+}
+
+/// Fails if this is not the V8 that was asked for.
+///
+/// The `v8` crate keeps the archives of all feature sets in one file per target directory, so a
+/// build can link another one than its features say. The heap ceiling tells them apart.
+pub fn verify(identity: &Identity, pointer_compression: bool) -> Result<(), String> {
+    const HALFWAY: usize = 8 * 1024 * 1024 * 1024;
+    if (identity.heap_ceiling < HALFWAY) == pointer_compression {
+        return Ok(());
+    }
+    Err(format!(
+        "built {} pointer compression but linked with another V8: {}. Delete the target \
+         directory of this build and try again",
+        if pointer_compression {
+            "with"
+        } else {
+            "without"
+        },
+        describe(identity)
+    ))
+}
+
+fn describe(identity: &Identity) -> String {
+    format!(
+        "V8 {}, cache tag {:08x}, {} MiB of heap granted when asked for 16384",
+        identity.version,
+        identity.cache_tag,
+        identity.heap_ceiling / (1024 * 1024)
+    )
+}
+
+/// A running engine. See `engine/mod.rs` for what it understands.
+pub struct Engine {
+    name: String,
+    process: Child,
+    commands: Option<ChildStdin>,
+    answers: BufReader<ChildStdout>,
+}
+
+impl Engine {
+    pub fn start(program: &Path, side: &str, scenario: &Scenario) -> Result<Self, String> {
+        let mut process = Command::new(program)
+            .args(["engine", side])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("cannot start {}: {error}", program.display()))?;
+        let commands = process.stdin.take();
+        let answers = process.stdout.take().expect("asked for a pipe above");
+        let mut engine = Self {
+            name: format!("{side} in \"{}\"", scenario.title),
+            process,
+            commands,
+            answers: BufReader::new(answers),
+        };
+        let line = serde_json::to_string(scenario).map_err(|error| error.to_string())?;
+        engine.send(&line)?;
+        Ok(engine)
+    }
+
+    pub fn samples(&mut self, count: usize) -> Result<Vec<f64>, String> {
+        let samples: Vec<f64> = self.ask(&count.to_string())?;
+        if samples.len() == count {
+            Ok(samples)
+        } else {
+            Err(format!("{} gave a wrong number of samples", self.name))
+        }
+    }
+
+    pub fn identity(&mut self) -> Result<Identity, String> {
+        self.ask("identity")
+    }
+
+    /// Waits until the process is gone, so that it takes no time from the next one.
+    pub fn finish(mut self) -> Result<(), String> {
+        self.commands = None;
+        match self.process.wait() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("{} ended with {status}", self.name)),
+            Err(error) => Err(format!("lost {}: {error}", self.name)),
+        }
+    }
+
+    fn ask<T: serde::de::DeserializeOwned>(&mut self, command: &str) -> Result<T, String> {
+        self.send(command)?;
+        let mut line = String::new();
+        let read = self.answers.read_line(&mut line);
+        if !matches!(read, Ok(1..)) {
+            return Err(format!("{} ended without an answer", self.name));
+        }
+        serde_json::from_str(&line)
+            .map_err(|error| format!("{} answered {line}: {error}", self.name))
+    }
+
+    fn send(&mut self, line: &str) -> Result<(), String> {
+        let commands = self.commands.as_mut().expect("open until `finish`");
+        commands
+            .write_all(format!("{line}\n").as_bytes())
+            .map_err(|error| format!("{} takes no commands: {error}", self.name))
+    }
+}
+
+impl Drop for Engine {
+    /// After an error the process may still be there.
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_side_has_a_better_place_in_the_order() {
+        for launch in 0..4 {
+            let turns = turns(3, launch);
+            for side in 0..3 {
+                for place in 0..3 {
+                    let rounds = turns.chunks(3);
+                    let count = rounds.filter(|round| round[place] == side).count();
+                    assert_eq!(count, 2, "side {side} in place {place}");
+                }
+            }
+        }
+        assert_eq!([turns(3, 0)[0], turns(3, 1)[0], turns(3, 2)[0]], [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_v8_other_than_the_one_asked_for_is_refused() {
+        let granted = |gib: usize| Identity {
+            version: "1".into(),
+            cache_tag: 1,
+            heap_ceiling: gib << 30,
+        };
+        assert!(verify(&granted(4), true).is_ok());
+        assert!(verify(&granted(16), false).is_ok());
+        assert!(verify(&granted(16), true).is_err());
+        assert!(verify(&granted(4), false).is_err());
+    }
+}

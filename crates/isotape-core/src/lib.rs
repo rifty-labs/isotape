@@ -56,7 +56,7 @@ mod timers;
 mod uncounted;
 mod worker;
 
-pub use engine::v8_version;
+pub use engine::{V8_FLAGS, v8_version};
 pub use error::Error;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use outcome::{GuestError, GuestErrorKind, Limit, Outcome, Output, Report};

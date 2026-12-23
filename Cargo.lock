@@ -270,6 +270,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "isotape-bench"
+version = "0.0.0"
+dependencies = [
+ "isotape-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "v8",
+]
+
+[[package]]
 name = "isotape-core"
 version = "0.0.0"
 dependencies = [
