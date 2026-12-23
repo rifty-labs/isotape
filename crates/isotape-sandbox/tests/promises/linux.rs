@@ -1424,9 +1424,10 @@ fn cannot_lock(args: &[String]) {
 }
 
 fn wrong_thread(_: &[String]) {
+    // First: a thread that has ended still counts for a moment.
+    let closed = close(&[]);
     let result = thread::spawn(|| try_close(&[])).join().unwrap();
     assert!(matches!(result, Err(Unavailable::NotAlone)));
-    let closed = close(&[]);
     // SAFETY: nothing here uses the environment.
     let lock = move || unsafe { isotape_sandbox::lock_down(closed) };
     let result = thread::spawn(lock).join().unwrap();
