@@ -1,33 +1,61 @@
-//! Who stopped a run, and why. One [`Control`] per run, never reused.
+//! What reaches a run from outside while it goes on: answers, and the order to stop. One
+//! [`Control`] per run, never reused.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::outcome::Limit;
+use isotape_protocol::Usage;
 
-/// The first limit that stops a run wins, and nothing can stop it once it has finished.
+use crate::outcome::Limit;
+use crate::program::Answer;
+use crate::sys::ThreadClock;
+use crate::watchdog;
+
+/// How long a program may take to stop once it was told to. V8 stops JavaScript at once, but a few
+/// of its own functions, such as `indexOf` on an object that claims a length of 2^53, loop without
+/// ever looking.
+pub const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// The first reason to stop a run wins, nothing can stop it once it has finished, and it ends
+/// once: [`finish`](Self::finish) and [`give_up`](Self::give_up) exclude each other.
 ///
-/// Both rules hold because deciding and calling V8's `terminate_execution` happen under one
-/// lock: when `finish` returns, no thread is about to terminate this isolate any more.
+/// These hold because deciding and calling V8's `terminate_execution` happen under one lock: when
+/// `finish` returns, no thread is about to terminate this isolate any more.
 pub(crate) struct Control {
-    /// How long guest code may take, from [`attach`](Self::attach) on.
     wall_time: Duration,
+    cpu_time: Duration,
     state: Mutex<State>,
-    stopped: Condvar,
+    /// An answer came, or the order to stop.
+    news: Condvar,
+    /// The same as in `state`, for loops that ask often.
+    is_stopped: AtomicBool,
 }
 
 #[derive(Default)]
 struct State {
     phase: Phase,
     isolate: Option<v8::IsolateHandle>,
-    /// When guest code began to run.
-    started: Option<Instant>,
+    started: Option<Started>,
+    answers: VecDeque<(u32, Answer)>,
 }
 
-impl State {
-    fn time_left(&self, wall_time: Duration) -> Duration {
-        let used = self.started.map_or(Duration::ZERO, |at| at.elapsed());
-        wall_time.saturating_sub(used)
+/// When guest code began to run, by both clocks.
+#[derive(Clone, Copy)]
+struct Started {
+    at: Instant,
+    clock: ThreadClock,
+    cpu: Duration,
+}
+
+impl Started {
+    fn wall(&self) -> Duration {
+        self.at.elapsed()
+    }
+
+    fn cpu(&self) -> Duration {
+        self.clock.now().saturating_sub(self.cpu)
     }
 }
 
@@ -35,16 +63,55 @@ impl State {
 enum Phase {
     #[default]
     Running,
-    Stopped(Limit),
+    Stopped {
+        why: Stop,
+        at: Instant,
+    },
     Finished,
 }
 
+/// Why a run was stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Limit(Limit),
+    Cancelled,
+}
+
+/// What the end of a run says beside its result.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Finish {
+    pub(crate) stopped: Option<Stop>,
+    /// `None` if no guest code has run.
+    pub(crate) usage: Option<Usage>,
+}
+
+/// What [`Control::look`] found.
+pub(crate) enum Look {
+    /// Look again then.
+    Later(Instant),
+    /// It does not stop.
+    Stuck,
+    Finished,
+}
+
+/// Why [`Control::wait`] returned.
+pub(crate) enum News {
+    Answers(VecDeque<(u32, Answer)>),
+    /// The time it was given has come.
+    Due,
+    Stopped,
+}
+
 impl Control {
-    pub(crate) fn new(wall_time: Duration) -> Self {
+    pub(crate) fn new(wall_time: Duration, cpu_time: Duration) -> Self {
+        /// About 136 years. The clock can count that far from now.
+        const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
         Self {
-            wall_time,
+            wall_time: wall_time.min(NEVER),
+            cpu_time: cpu_time.min(NEVER),
             state: Mutex::default(),
-            stopped: Condvar::new(),
+            news: Condvar::new(),
+            is_stopped: AtomicBool::new(false),
         }
     }
 
@@ -52,74 +119,161 @@ impl Control {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Guest code is about to run in `isolate`; its wall time starts. A run stopped before this
-    /// point is terminated at once. Returns the time of the start.
-    pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Instant {
+    /// Guest code is about to run in `isolate`, on this thread; its time starts. Returns the start,
+    /// or `None` if the run was stopped before: then nothing of it may run.
+    pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Option<Instant> {
+        let clock = ThreadClock::of_this_thread();
         let mut state = self.lock();
-        if let Phase::Stopped(_) = state.phase {
-            isolate.terminate_execution();
+        if !matches!(state.phase, Phase::Running) {
+            return None;
         }
         state.isolate = Some(isolate);
-        *state.started.insert(Instant::now())
+        let started = state.started.insert(Started {
+            at: Instant::now(),
+            clock,
+            cpu: clock.now(),
+        });
+        Some(started.at)
     }
 
-    /// What is left of the wall time. All of it if guest code does not run yet.
-    pub(crate) fn time_left(&self) -> Duration {
-        self.lock().time_left(self.wall_time)
-    }
-
-    /// Stops the run because of `limit`, unless it was stopped before or has finished.
-    pub(crate) fn stop(&self, limit: Limit) {
-        let mut state = self.lock();
-        if let Phase::Running = state.phase {
-            state.phase = Phase::Stopped(limit);
-            if let Some(isolate) = &state.isolate {
-                isolate.terminate_execution();
-            }
-            self.stopped.notify_all();
+    /// Stops the run, unless it was stopped before or has finished.
+    pub(crate) fn stop(&self, why: Stop) {
+        let now = Instant::now();
+        if self.stop_in(&mut self.lock(), why, now) {
+            // Without the lock: the watchdog takes ours while it holds its own.
+            watchdog::look_by(now + STOP_GRACE);
         }
     }
 
-    /// The limit that stopped the run, if one did.
-    pub(crate) fn stopped(&self) -> Option<Limit> {
-        match self.lock().phase {
-            Phase::Stopped(limit) => Some(limit),
-            Phase::Running | Phase::Finished => None,
+    fn stop_in(&self, state: &mut State, why: Stop, at: Instant) -> bool {
+        if !matches!(state.phase, Phase::Running) {
+            return false;
         }
+        state.phase = Phase::Stopped { why, at };
+        self.is_stopped.store(true, Ordering::Relaxed);
+        if let Some(isolate) = &state.isolate {
+            isolate.terminate_execution();
+        }
+        self.news.notify_all();
+        true
     }
 
-    /// Ends the run. From here on no limit can stop it. Returns the limit that did before, or
-    /// the wall time if it is over and the thread that watches it was not quick enough.
-    pub(crate) fn finish(&self) -> Option<Limit> {
+    /// Whether the run was told to stop.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.is_stopped.load(Ordering::Relaxed)
+    }
+
+    /// For the watchdog: stops the run if one of its times is over.
+    pub(crate) fn look(&self, now: Instant) -> Look {
+        /// Near the end of its processor time a program that waits would be looked at again and
+        /// again.
+        const OFTEN: Duration = Duration::from_millis(5);
         let mut state = self.lock();
+        let Some(started) = state.started else {
+            return Look::Finished;
+        };
         match state.phase {
-            Phase::Stopped(limit) => Some(limit),
-            Phase::Running if state.time_left(self.wall_time).is_zero() => {
-                state.phase = Phase::Stopped(Limit::WallTime);
-                Some(Limit::WallTime)
+            Phase::Finished => return Look::Finished,
+            Phase::Stopped { at, .. } if now >= at + STOP_GRACE => return Look::Stuck,
+            Phase::Stopped { at, .. } => return Look::Later(at + STOP_GRACE),
+            Phase::Running => {}
+        }
+        let over = started.at + self.wall_time;
+        // One thread cannot use more processor time than time passes.
+        let cpu_left = self.cpu_time.saturating_sub(started.cpu());
+        let limit = if now >= over {
+            Limit::Wall
+        } else if cpu_left.is_zero() {
+            Limit::Cpu
+        } else {
+            return Look::Later(over.min(now + cpu_left.max(OFTEN)));
+        };
+        self.stop_in(&mut state, Stop::Limit(limit), now);
+        Look::Later(now + STOP_GRACE)
+    }
+
+    /// Ends the run, on its own thread. From here on nothing can stop it. `None` if it was given up:
+    /// its end has been reported then.
+    pub(crate) fn finish(&self) -> Option<Finish> {
+        let mut state = self.lock();
+        let usage = state.started.map(|started| (started.wall(), started.cpu()));
+        let stopped = match (state.phase, usage) {
+            (Phase::Finished, _) => return None,
+            (Phase::Stopped { why, .. }, _) => Some(why),
+            // The watchdog was not quick enough.
+            (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
+                Some(Stop::Limit(Limit::Wall))
             }
-            Phase::Running | Phase::Finished => {
-                state.phase = Phase::Finished;
-                None
+            (Phase::Running, Some((_, cpu))) if cpu >= self.cpu_time => {
+                Some(Stop::Limit(Limit::Cpu))
             }
+            (Phase::Running, _) => None,
+        };
+        Some(state.finish(stopped, usage))
+    }
+
+    /// Ends a run whose thread will not. `None` if it has ended.
+    pub(crate) fn give_up(&self) -> Option<Finish> {
+        let mut state = self.lock();
+        let usage = state.started.map(|started| (started.wall(), started.cpu()));
+        let stopped = match state.phase {
+            Phase::Finished => return None,
+            Phase::Stopped { why, .. } => why,
+            Phase::Running => Stop::Limit(Limit::Memory),
+        };
+        self.is_stopped.store(true, Ordering::Relaxed);
+        Some(state.finish(Some(stopped), usage))
+    }
+
+    /// Gives the program what a host function answered. Dropped if the run is over.
+    pub(crate) fn answer(&self, call: u32, answer: Answer) {
+        let mut state = self.lock();
+        if matches!(state.phase, Phase::Running) {
+            state.answers.push_back((call, answer));
+            self.news.notify_all();
         }
     }
 
-    /// Sleeps until `due` or until the run is stopped, whichever comes first.
-    pub(crate) fn sleep_until(&self, due: Instant) {
+    /// Sleeps until answers are there, until `due`, or until the run is stopped. Answers go first,
+    /// so whoever waits for `due` asks again after them.
+    pub(crate) fn wait(&self, due: Option<Instant>) -> News {
         let mut state = self.lock();
-        while let Phase::Running = state.phase {
-            let Some(left) = due.checked_duration_since(Instant::now()) else {
-                return;
-            };
-            if left.is_zero() {
-                return;
+        loop {
+            if !matches!(state.phase, Phase::Running) {
+                return News::Stopped;
             }
-            state = self
-                .stopped
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            if !state.answers.is_empty() {
+                return News::Answers(std::mem::take(&mut state.answers));
+            }
+            state = match due.map(|due| due.saturating_duration_since(Instant::now())) {
+                None => self
+                    .news
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(Duration::ZERO) => return News::Due,
+                Some(left) => {
+                    self.news
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+    }
+}
+
+impl State {
+    fn finish(&mut self, stopped: Option<Stop>, usage: Option<(Duration, Duration)>) -> Finish {
+        self.phase = Phase::Finished;
+        // They may be large, and nobody takes them any more.
+        self.answers = VecDeque::new();
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        Finish {
+            stopped,
+            usage: usage.map(|(wall, cpu)| Usage {
+                wall_ms: ms(wall),
+                cpu_ms: ms(cpu),
+            }),
         }
     }
 }
@@ -128,38 +282,46 @@ impl Control {
 mod tests {
     use super::*;
 
+    fn endless() -> Control {
+        Control::new(Duration::MAX, Duration::MAX)
+    }
+
     #[test]
-    fn the_first_limit_wins() {
-        let control = Control::new(Duration::MAX);
-        control.stop(Limit::Heap);
-        control.stop(Limit::WallTime);
-        assert_eq!(control.stopped(), Some(Limit::Heap));
-        assert_eq!(control.finish(), Some(Limit::Heap));
+    fn the_first_reason_wins() {
+        let control = endless();
+        control.stop(Stop::Limit(Limit::Memory));
+        control.stop(Stop::Cancelled);
+        let finish = control.finish().unwrap();
+        assert_eq!(finish.stopped, Some(Stop::Limit(Limit::Memory)));
     }
 
     #[test]
     fn a_finished_run_cannot_be_stopped() {
-        let control = Control::new(Duration::MAX);
-        assert_eq!(control.finish(), None);
-        control.stop(Limit::WallTime);
-        assert_eq!(control.stopped(), None);
+        let control = endless();
+        assert_eq!(control.finish().unwrap().stopped, None);
+        control.stop(Stop::Cancelled);
+        assert!(!control.is_stopped());
     }
 
     #[test]
-    fn a_run_that_finishes_too_late_has_not_finished() {
-        let control = Control::new(Duration::ZERO);
-        assert_eq!(control.finish(), Some(Limit::WallTime));
-        assert_eq!(control.stopped(), Some(Limit::WallTime));
+    fn a_run_ends_once() {
+        let control = endless();
+        assert!(control.give_up().is_some());
+        assert!(control.finish().is_none());
+        assert!(control.give_up().is_none());
     }
 
     #[test]
-    fn stopping_ends_a_sleep() {
-        let control = Control::new(Duration::MAX);
+    fn stopping_and_answers_end_a_wait() {
+        let control = endless();
         std::thread::scope(|threads| {
-            threads.spawn(|| control.stop(Limit::WallTime));
-            // Returns only because of the stop: the due time is a day away.
-            control.sleep_until(Instant::now() + Duration::from_secs(86_400));
+            threads.spawn(|| control.answer(7, Answer::Failed));
+            let News::Answers(answers) = control.wait(None) else {
+                panic!("no answers");
+            };
+            assert_eq!(answers[0].0, 7);
+            threads.spawn(|| control.stop(Stop::Cancelled));
+            assert!(matches!(control.wait(None), News::Stopped));
         });
-        assert_eq!(control.stopped(), Some(Limit::WallTime));
     }
 }

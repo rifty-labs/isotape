@@ -13,6 +13,7 @@ ptrcomp = ["isotape-core/ptrcomp"]
 
 [dependencies]
 isotape-core.workspace = true
+isotape-protocol.workspace = true
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 # Without the feature a number read from a file can differ in its last bit from the one written.

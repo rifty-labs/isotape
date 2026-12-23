@@ -13,6 +13,7 @@ import {
   readCall,
   readEnded,
   readHello,
+  readLeaving,
   readUnavailable,
   type Start,
   type Unavailable,
@@ -32,6 +33,8 @@ export type FromWorker =
   | { readonly type: "ready" }
   /** The worker cannot run programs, and is about to end. */
   | ({ readonly type: "unavailable" } & Unavailable)
+  /** The worker takes nothing more. End it when nothing is left in it; it ends itself after 10 seconds. */
+  | { readonly type: "leaving" }
   | ({ readonly type: "call"; readonly run: number } & Call)
   /** The last message about this run. What its calls still get as an answer goes nowhere. */
   | ({ readonly type: "ended"; readonly run: number } & Ended);
@@ -53,9 +56,9 @@ interface Work {
   cancelled: boolean;
 }
 
-const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small"] as const);
-const ofPreparation = new Set(["environment", "cannot-be-kept", "error", "limit", "cancelled"] as const);
-const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small"]);
+const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun"] as const);
+const ofPreparation = new Set(["environment", "cannot-be-kept", "error", "limit", "cancelled", "not-begun"] as const);
+const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun"]);
 
 /**
  * Copies the input of a run, before it is known which process will get it. Throws `ValueError` if
@@ -88,6 +91,7 @@ export class Session {
   #lastWork: number;
   /** What the worker has said so far. */
   #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
+  #leaving = false;
   #broken: { readonly error: unknown } | undefined;
 
   /**
@@ -214,6 +218,9 @@ export class Session {
           throw new ProtocolError("out-of-order");
         }
         return ENDED_ROOM;
+      case Kind.leaving:
+        if (id !== 0 || this.#leaving) throw new ProtocolError("out-of-order");
+        return ENDED_ROOM;
       case Kind.call:
         if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
         return this.#expect(id).valueBytes + CALL_ROOM;
@@ -237,6 +244,11 @@ export class Session {
         this.#stage = "unavailable";
         return { type: "unavailable", ...unavailable };
       }
+      case Kind.leaving:
+        readLeaving(body);
+        this.#stage = "of runs";
+        this.#leaving = true;
+        return { type: "leaving" };
       case Kind.call:
         this.#stage = "of runs";
         return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
@@ -267,6 +279,7 @@ export class Session {
     if (
       !work.outcomes.has(type) ||
       (type === "cancelled" && !work.cancelled) ||
+      (type === "not-begun" && !this.#leaving) ||
       (work.called && nothingRan.has(type))
     ) {
       throw new ProtocolError("out-of-order");
@@ -288,6 +301,7 @@ export class Session {
     message: Buffer,
     tail?: Uint8Array,
   ): { readonly run: number; readonly frames: Frame[] } {
+    if (this.#leaving) throw new Error("The worker is leaving and takes nothing more");
     // No run outlives the 2^32 after it. The worker would refuse the id as `run-in-use`.
     const run = this.#lastWork === MAX_U32 ? 1 : this.#lastWork + 1;
     const frames = cutMessage(kind, run, message, tail);

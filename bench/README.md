@@ -69,7 +69,8 @@ the same machine, one right after the other, and compare their overheads.
 
 ## The scenarios
 
-Both sides run the same source text, and every result is checked. Unless it says otherwise, the time goes
+Both sides run the same source text, and every result is checked. isotape takes modules, so it gets the text as
+`export default JSON.stringify(…)`, or `export default undefined` for the empty program; the baseline runs it as a script and makes the JSON after it. Unless it says otherwise, the time goes
 from handing over the program to holding its result as JSON text. It includes making the isolate and its
 context, compiling, running, and taking the isolate down again. V8 is already started, and so is isotape's
 thread.

@@ -1,10 +1,10 @@
 //! V8 itself: started once per process, never shut down.
 
-use std::sync::Once;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::{Once, OnceLock};
 
-use crate::Error;
-use crate::limits::HEAP_CUSHION;
+use crate::isolate;
+use crate::sys;
 
 /// The flags isotape starts V8 with. They hold for the whole process.
 ///
@@ -29,7 +29,7 @@ pub const V8_FLAGS: &[&str] = &[
     // programs that fit, the more so on a busy machine. Without it V8 goes by size. Cost: up to
     // two more collections before such an allocation gives up, and a program that stays just
     // below its limit goes on collecting garbage until its wall time. If it makes that garbage in
-    // V8's own functions, it may lose its thread there, as `Report::leaked` says.
+    // V8's own functions, it may lose its thread there, as `Outlet::leaving` says.
     // https://github.com/rifty-labs/isotape/issues/24
     "--no-detect-ineffective-gcs-near-heap-limit",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
@@ -37,10 +37,28 @@ pub const V8_FLAGS: &[&str] = &[
     "--intl-date-time-pattern-generator-cache-eviction",
 ];
 
-/// Starts V8 if this process has not done so yet.
-pub(crate) fn start() {
+static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
+
+/// Starts V8 if this process has not done so yet. The first run does it by itself; call this if
+/// V8 has to be up before that, such as before a process gives up its access to files.
+///
+/// When V8 finds itself broken, or out of memory outside a program, the process cannot go on.
+/// `die` is called then, with one line that says why. It has to end the process at once: V8 may be
+/// in any state, and other threads still run programs. The first `start` decides; a run without one
+/// writes the line to stderr and aborts.
+///
+/// One case is no fault of V8: a program starts while others fill the 4 GiB all heaps share. It takes four
+/// that hold a string of 1 GiB each (<https://github.com/rifty-labs/isotape/issues/3>).
+///
+/// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
+/// nowhere. Rust's `eprintln` is not affected.
+pub fn start(die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
+        DIE.set(die).expect("only this sets it");
+        // By default V8 opens a file for each isolate, and takes the clock if it cannot.
+        v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
+        v8::icu::set_default_locale("en-US");
         for flag in V8_FLAGS {
             v8::V8::set_flags_from_string(flag);
         }
@@ -48,54 +66,92 @@ pub(crate) fn start() {
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
+        v8::V8::set_fatal_error_handler(broken);
+        if let Err(error) = isolate::catch_overflows() {
+            die(&format!(
+                "the system refused what catches a full stack: {error}"
+            ));
+        }
+        // SAFETY: V8's threads have only just started and print nothing.
+        unsafe {
+            sys::take_c_output(printed, || {
+                isolate::lose_this_thread("V8 was asked for an array that is too long")
+            })
+        };
     });
 }
 
-/// A share of the 4 GiB that all heaps in one process have together when V8 compresses
-/// pointers. V8 ends the process when a heap needs a page and there is none, so programs that
-/// could need more than that together must not run at the same time.
-///
-/// Given back on drop, that is, when the heap is gone. A program that could not be stopped
-/// keeps its share.
-///
-/// Not counted yet, see <https://github.com/rifty-labs/isotape/issues/3>:
-///
-/// - The one string of up to 1 GiB that V8 lets through whatever the limit. A few programs with
-///   one each can still fill the 4 GiB, and then the next isolate ends the process.
-/// - Machine code, which has 512 MiB of its own for all programs together. If that is full, a
-///   regular expression ends its program as if the heap were full.
-pub(crate) struct HeapShare(usize);
-
-/// What limits are checked against: 4 GiB less room for what V8 itself keeps there.
-const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
-    3584 * 1024 * 1024
-} else {
-    usize::MAX
-};
-
-static TAKEN: AtomicUsize = AtomicUsize::new(0);
-
-impl HeapShare {
-    pub(crate) fn take(heap_bytes: usize) -> Result<Self, Error> {
-        let share = heap_bytes + HEAP_CUSHION;
-        // The number guards no other memory, so relaxed ordering is enough.
-        TAKEN
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
-                taken
-                    .checked_add(share)
-                    .filter(|total| *total <= SHARED_HEAP_BYTES)
-            })
-            .map(|_| Self(share))
-            .map_err(|taken| Error::NoHeapLeft {
-                asked: share,
-                left: SHARED_HEAP_BYTES - taken,
-            })
+/// The process cannot go on.
+pub(crate) fn die(why: &str) -> ! {
+    match DIE.get() {
+        Some(die) => die(why),
+        None => abort(why),
     }
 }
 
-impl Drop for HeapShare {
-    fn drop(&mut self) {
-        TAKEN.fetch_sub(self.0, Ordering::Relaxed);
+/// For [`start`] in a process that does not care how it ends.
+pub(crate) fn abort(why: &str) -> ! {
+    eprintln!("isotape: the process ends: {why}");
+    std::process::abort()
+}
+
+/// V8 found itself broken: one of its own checks failed. Its memory may be corrupt, so nothing of it
+/// may run any more.
+fn broken(_: &str, _: i32, message: &str) {
+    die(&format!("V8 failed a check of its own: {message}"));
+}
+
+/// V8 ends the process when a program asks for an array longer than V8 can make, such as
+/// `'a'.repeat(2 ** 28).split('')`. It asks no handler, but it prints two texts first, on the thread
+/// that asked: [`HEADER`] and one that begins with [`TOO_LONG`]. Nothing is broken then: V8 looks at
+/// the length before it does anything, and only this program cannot go on. So the second text is our
+/// handler, and the thread is lost as when its heap is full.
+/// <https://github.com/rifty-labs/isotape/issues/11>
+///
+/// A program must not be able to say any of this. V8 prints words of a program only for an exception
+/// that leaves a job of V8's own and that nobody listens to, and in isolates of runs somebody does.
+///
+/// Only these texts, one after the other, have that meaning. After any other, V8 may be in any state,
+/// and the process ends at once. So it does too if a new V8 says it differently; a test of
+/// `isotape-worker` fails then. A failed check of V8 gets to [`broken`] before it prints.
+///
+/// The lost thread may hold a lock of V8 that others wait for. So whoever hears of
+/// [`Outlet::leaving`](crate::Outlet::leaving) has to end the process within a bounded time, whatever
+/// the other runs do.
+fn printed(text: &[u8]) -> sys::Printer {
+    thread_local! {
+        static AFTER_HEADER: Cell<bool> = const { Cell::new(false) };
+    }
+    let after_header = AFTER_HEADER.replace(text == HEADER);
+    match meaning(text, after_header) {
+        Meaning::None => sys::Printer::GoesOn,
+        Meaning::TooLong => sys::Printer::IsLost,
+        Meaning::Fatal => die(&format!("V8 says: {}", String::from_utf8_lossy(text))),
+    }
+}
+
+const HEADER: &[u8] = b"\n\n#\n# Fatal error with no security impact:\n# ";
+const TOO_LONG: &[u8] = b"Fatal JavaScript invalid size error ";
+
+#[derive(Debug, PartialEq)]
+enum Meaning {
+    None,
+    TooLong,
+    Fatal,
+}
+
+fn meaning(text: &[u8], after_header: bool) -> Meaning {
+    // V8 begins with it, after some of these. The trusted code of a snapshot can get a text of its
+    // own printed. V8 puts a name before that, but a long text comes in pieces, and a piece that
+    // happened to begin with this word would end the process.
+    let words = text.iter().position(|byte| !b"\n# ".contains(byte));
+    let says_fatal = words.is_some_and(|at| text[at..].starts_with(b"Fatal"));
+    if after_header && text.starts_with(TOO_LONG) {
+        Meaning::TooLong
+    } else if after_header || says_fatal && text != HEADER {
+        Meaning::Fatal
+    } else {
+        Meaning::None
     }
 }
 
@@ -106,4 +162,35 @@ impl Drop for HeapShare {
 /// ```
 pub fn v8_version() -> &'static str {
     v8::V8::get_version()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_v8s_words_for_a_long_array_spare_the_process() {
+        let long = b"Fatal JavaScript invalid size error 268435456 (see crbug.com/1201626)";
+        assert_eq!(meaning(HEADER, false), Meaning::None);
+        assert_eq!(meaning(long, true), Meaning::TooLong);
+        assert_eq!(meaning(long, false), Meaning::Fatal);
+        for other in [
+            &b"Aborting on stack overflow"[..],
+            b"Invalid FixedArray size 5",
+            b" Fatal JavaScript invalid size error 5",
+            HEADER,
+            b"",
+        ] {
+            assert_eq!(meaning(other, true), Meaning::Fatal);
+        }
+        let memory = b"\n\n#\n# Fatal process out of memory: Zone\n#";
+        assert_eq!(meaning(memory, false), Meaning::Fatal);
+        let failed = b"\n#\n# Fatal error in v8::Context::New\n# no\n#\n\n";
+        assert_eq!(meaning(failed, false), Meaning::Fatal);
+        assert_eq!(meaning(b"\n#\n", false), Meaning::None);
+        assert_eq!(
+            meaning(b"setup.js:0: Uncaught Error: Fatal\n", false),
+            Meaning::None
+        );
+    }
 }

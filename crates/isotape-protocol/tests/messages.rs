@@ -4,10 +4,12 @@ mod common;
 #[path = "common/vectors.rs"]
 mod vectors;
 
-use common::{Model, ModelSource, cases, check_message, decode_value, opened, source, text};
+use common::{
+    Model, ModelSource, cases, check_message, check_session, decode_value, opened, source, text,
+};
 use isotape_protocol::{
     Answer, Code, EncodeError, Ended, ErrorText, Header, Kind, Limit, Outcome, Session,
-    SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, write_call, write_hello,
+    SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames, write_call, write_hello,
     write_unavailable,
 };
 use serde_json::{Value as Json, json};
@@ -206,7 +208,11 @@ fn write(message: &Json) -> Vec<u8> {
                 "environment" => {
                     Ended::other(to, Outcome::Environment(&hex(&str(&outcome["state"]))))
                 }
-                _ => Ended::other(to, Outcome::CannotBeKept(&str(&outcome["message"]))),
+                "cannot-be-kept" => {
+                    Ended::other(to, Outcome::CannotBeKept(&str(&outcome["message"])))
+                }
+                "not-begun" => Ended::other(to, Outcome::NotBegun),
+                other => panic!("{other} is no outcome"),
             };
             ended.finish(
                 &hex(&str(&message["stdout"])),
@@ -219,6 +225,7 @@ fn write(message: &Json) -> Vec<u8> {
             );
             body
         }
+        "leaving" => Vec::new(),
         other => panic!("{other} does not go to the service"),
     }
 }
@@ -412,6 +419,63 @@ fn an_id_names_one_thing_at_a_time() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn a_process_says_once_that_it_is_leaving_and_still_ends_what_was_under_way() {
+    let mut session = opened();
+    assert!(session.leave());
+    assert!(!session.leave());
+    let start = start(0, 1, 5);
+    let under_way = session.receive(&header(2, 100), &start).unwrap();
+    assert!(matches!(under_way, Some(ToWorker::Start(_))));
+    assert!(session.ended(100));
+}
+
+#[test]
+fn a_damaged_session_goes_on_or_ends_with_an_error() {
+    let vectors = vectors();
+    let bodies: Vec<(u16, Vec<u8>)> = list(&vectors["toWorker"])
+        .iter()
+        .map(|vector| {
+            let kind = vector["kind"].as_u64().unwrap() as u16;
+            (kind, hex(vector["body"].as_str().unwrap()))
+        })
+        .filter(|(kind, _)| *kind != 1)
+        .collect();
+    let (count, mut random) = cases(20_000);
+    let (mut taken, mut answers) = (0, 0);
+    for _ in 0..count {
+        let mut wire = Vec::new();
+        // What the messages of the vectors name.
+        for (kind, id, body) in [
+            (6, 1, &[2, b'x'][..]),
+            (6, 5, &[2, b'x']),
+            (6, 200, &[2, b'x']),
+            (8, 9, b"state"),
+        ] {
+            put_message(&mut wire, kind, id, body);
+        }
+        for _ in 0..random.below(12) {
+            let (kind, body) = random.pick(&bodies);
+            put_message(&mut wire, kind, random.below(8) as u32, &body);
+        }
+        if random.below(4) > 0 {
+            random.mutate(&mut wire);
+        }
+        let (more, of_them) = check_session(&wire);
+        taken += more;
+        answers += of_them;
+    }
+    // Most of it gets far, and is not refused at the first message.
+    assert!(taken as u64 > 4 * count, "{taken} of {count}");
+    assert!(answers > 0);
+}
+
+fn put_message(wire: &mut Vec<u8>, kind: u16, id: u32, body: &[u8]) {
+    for frame in frames(kind, id, body) {
+        frame.write_to(wire).unwrap();
+    }
 }
 
 #[test]

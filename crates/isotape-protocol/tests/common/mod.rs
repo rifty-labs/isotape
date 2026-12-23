@@ -2,7 +2,7 @@
 //! generator and a mutator. Shared by the tests and the fuzz targets.
 #![allow(dead_code, reason = "each test uses a part")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use isotape_protocol::{
     Answer, DecodeError, EncodeError, EncodedValue, FrameReader, Header, Problem, Session, Shape,
@@ -393,6 +393,61 @@ pub fn check_frames(bytes: &[u8]) {
         }
     }
     assert!(collected <= bytes.len());
+}
+
+/// The same for any bytes that a service sends after its greeting: frames, messages and what the
+/// worker keeps of them, one after the other as `isotape-worker` reads them. Runs call twice at
+/// once, and every third ends at once. How many messages were taken, and how many of them were
+/// answers to a call.
+pub fn check_session(bytes: &[u8]) -> (usize, usize) {
+    let mut wire = Vec::new();
+    for frame in isotape_protocol::frames(1, 0, &write_hello()) {
+        frame.write_to(&mut wire).unwrap();
+    }
+    wire.extend(bytes);
+    let mut reader = FrameReader::new(&wire[..]);
+    let mut session = Session::new();
+    let mut texts = HashSet::new();
+    let mut runs = HashSet::new();
+    let (mut taken, mut answers) = (0, 0);
+    while let Ok(Some(header)) = reader.next_frame() {
+        if session.check(&header).is_err() {
+            break;
+        }
+        let body = match reader.body(header, 1 << 20) {
+            Ok(Some(body)) => body,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
+        let id = header.id;
+        match session.receive(&header, &body) {
+            Err(_) => break,
+            Ok(None) => assert!(!runs.contains(&id), "a run that is going hears everything"),
+            Ok(Some(ToWorker::Text(_))) => assert!(texts.insert(id)),
+            Ok(Some(ToWorker::Release)) => {
+                texts.remove(&id);
+            }
+            Ok(Some(ToWorker::Start(start))) => {
+                // The worker takes them without another look.
+                assert!(texts.contains(&start.code));
+                assert!(start.modules.iter().all(|(_, text)| texts.contains(text)));
+                // The calls that the answers of the vectors name.
+                assert!(session.called(id, 5) && session.called(id, 200));
+                assert!(runs.insert(id));
+            }
+            Ok(Some(ToWorker::Prepare(_))) => assert!(runs.insert(id)),
+            Ok(Some(ToWorker::Answer { .. })) => {
+                assert!(runs.contains(&id));
+                answers += 1;
+            }
+            Ok(Some(_)) => {}
+        }
+        if id % 3 == 0 && runs.remove(&id) {
+            assert!(session.ended(id));
+        }
+        taken += 1;
+    }
+    (taken, answers)
 }
 
 /// SplitMix64: the same numbers for the same seed, on every machine.

@@ -1,12 +1,19 @@
 //! Everything that differs between operating systems. A new platform is a new file here with
-//! the same two items: `SharedMemory` and `fill_random`.
+//! the same items as `linux.rs`.
 
+mod printed;
+mod stack;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system;
+
+pub(crate) use printed::{Printer, take_c_output};
+#[cfg(test)]
+pub(crate) use stack::stack_left;
+pub(crate) use stack::{catch_overflows, guard_stack};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use system::{SharedMemory, fill_random};
+pub(crate) use system::{Semaphore, SharedMemory, ThreadClock, fill_random};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!(

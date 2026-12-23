@@ -8,8 +8,8 @@ const MIB: usize = 1024 * 1024;
 
 /// How far V8 may go over [`Limits::heap_bytes`] while it stops a program that reached it.
 ///
-/// With less, V8 runs out of memory for good while it is still collecting garbage, and the
-/// report comes back [`leaked`](crate::Report::leaked).
+/// With less, V8 runs out of memory for good while it is still collecting garbage, and the process
+/// has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
 pub const HEAP_CUSHION: usize = 48 * MIB;
 
 /// Limits for one run.
@@ -21,7 +21,7 @@ pub const HEAP_CUSHION: usize = 48 * MIB;
 ///     heap_bytes: 32 * 1024 * 1024,
 ///     ..Limits::default()
 /// };
-/// # assert_eq!(limits.wall_time.as_secs(), 5);
+/// # assert_eq!(limits.wall_time.as_secs(), 10);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -50,13 +50,23 @@ pub struct Limits {
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
     /// its isolate comes before and does not count. A program that is not done is stopped and
-    /// cannot catch that. Default: 5 s.
+    /// cannot catch that. Default: 10 s.
     pub wall_time: Duration,
+    /// Processor time of the thread the program runs on, from the same start. Compiling happens on
+    /// that thread and counts; most of the work of collecting garbage does not. A program that
+    /// reaches it is stopped and cannot catch that. Default: 1 s.
+    pub cpu_time: Duration,
     /// What `isotape.write` keeps, stdout and stderr together. More is dropped and
-    /// [`Output::truncated`](crate::Output::truncated) is set. Default: 1 MiB.
+    /// the end of the run says so. Default: 1 MiB.
     pub output_bytes: usize,
-    /// The result as JSON text. A longer one ends the run without it. Default: 1 MiB.
-    pub result_bytes: usize,
+    /// The size of the largest value that may leave the isolate, and of the arguments of all host
+    /// calls in flight together. Default: 8 MiB.
+    ///
+    /// V8 lists the keys of an object before we can count them. An object with so many that the
+    /// list does not fit the heap, 8 million in 128 MiB, ends in the heap limit instead.
+    pub value_bytes: u32,
+    /// Host calls in flight at once. More wait, on the program's heap. At least 1. Default: 64.
+    pub host_calls: usize,
     /// Timers waiting at the same time. One more makes `isotape.startTimer` throw a
     /// `RangeError`. Default: 10 000.
     pub timers: usize,
@@ -67,9 +77,11 @@ impl Default for Limits {
         Self {
             heap_bytes: 128 * MIB,
             array_buffer_bytes: 128 * MIB,
-            wall_time: Duration::from_secs(5),
+            wall_time: Duration::from_secs(10),
+            cpu_time: Duration::from_secs(1),
             output_bytes: MIB,
-            result_bytes: MIB,
+            value_bytes: 8 << 20,
+            host_calls: 64,
             timers: 10_000,
         }
     }
@@ -82,11 +94,13 @@ impl Limits {
     pub const MAX_HEAP_BYTES: usize = 2048 * MIB;
 
     pub(crate) fn check(&self) -> Result<(), Error> {
-        if (Self::MIN_HEAP_BYTES..=Self::MAX_HEAP_BYTES).contains(&self.heap_bytes) {
-            Ok(())
-        } else {
-            Err(Error::HeapLimit(self.heap_bytes))
+        if !(Self::MIN_HEAP_BYTES..=Self::MAX_HEAP_BYTES).contains(&self.heap_bytes) {
+            return Err(Error::HeapLimit(self.heap_bytes));
         }
+        if self.host_calls == 0 {
+            return Err(Error::NoHostCalls);
+        }
+        Ok(())
     }
 
     /// The part of [`heap_bytes`](Self::heap_bytes) that V8 may use for new objects; the rest is

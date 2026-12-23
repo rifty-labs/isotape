@@ -1,17 +1,58 @@
 //! The core of isotape: runs untrusted JavaScript in V8 isolates under hard limits.
 //!
-//! [`Worker::run`] takes a [`Program`] and gives back a [`Report`]: a value, an error of the
-//! program, or the [`Limit`] that stopped it. This is the only crate that depends on `v8`.
+//! [`start`] takes a [`Program`] and an [`Outlet`] and returns at once. What the service must hear
+//! goes to the outlet, already as messages of `isotape-protocol`: the calls of host functions, and
+//! once, at the end, a value, an error of the program, or the limit that stopped it. [`Run`] answers
+//! the calls and cancels. This is the only crate that depends on `v8`.
 //!
 //! What gets past the limits is described at [`Limits`], and what ends the process at
-//! [`Worker`].
+//! [`Outlet::leaving`] and [`start_v8`].
+//!
+//! ```
+//! use std::sync::mpsc;
+//!
+//! use isotape_core::{Outlet, Program};
+//! use isotape_protocol::Violation;
+//!
+//! struct End(mpsc::Sender<Vec<u8>>);
+//!
+//! impl Outlet for End {
+//!     fn call(&self, _: u32, _: &mut Vec<u8>) {
+//!         unreachable!("the program has no host functions");
+//!     }
+//!     fn leaving(&self) {
+//!         eprintln!("a program does not stop: this process has to end soon");
+//!     }
+//!     fn ended(&self, body: Vec<u8>) {
+//!         self.0.send(body).expect("somebody waits");
+//!     }
+//!     fn broken(&self, violation: Violation) -> ! {
+//!         panic!("the input is not what the protocol says: {violation}");
+//!     }
+//! }
+//!
+//! let program = Program::new("import { two } from 'numbers'; export default () => two + two")
+//!     .module("numbers", "export const two = 2");
+//! let (end, ended) = mpsc::channel();
+//! isotape_core::start(program, End(end))?;
+//! // Finished, with a whole number: 4, which is written as 8. See docs/protocol.md.
+//! assert_eq!(ended.recv()?[..3], [0, 4, 8]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # What a program is
+//!
+//! An ES module. It may import the modules it was given, by their exact names, with `import` or
+//! `import()`. Its default export is the result, or a function that is called with the input and an
+//! object `host` and returns it. Promises are waited for. If one waits for something that cannot
+//! come any more, the run ends at once with an error that says so.
 //!
 //! # What a program finds
 //!
 //! The JavaScript language without `WebAssembly` and resizable buffers, and an object `isotape`
-//! with functions to build a friendlier environment from. They never convert an argument.
-//! One of the wrong type throws a `TypeError`; only `repeat` counts as `false` then, and `id`
-//! as unknown.
+//! with functions to build a friendlier environment from. There is no `console` and no
+//! `setTimeout` yet. The functions never convert an argument. One of the wrong type throws a
+//! `TypeError`; only `repeat` counts as `false` then, and `id` as unknown.
 //!
 //! | Function | What it does |
 //! |---|---|
@@ -22,29 +63,18 @@
 //! | `startTimer(callback, ms, repeat)` | Calls `callback` once after `ms` milliseconds, 0 to 2147483647, or again and again if `repeat` is `true`. Returns an id |
 //! | `clearTimer(id)` | Stops a timer. Does nothing for an unknown id |
 //! | `sharedBytes(name)` | The [`SharedBytes`] of that name as a `Uint8Array`, the same one every time, or `undefined` |
-//!
-//! ```
-//! use isotape_core::{Outcome, Program, Worker};
-//!
-//! let program = Program::new(
-//!     "new Promise((done) => isotape.startTimer(() => {
-//!        isotape.write(1, 'waited');
-//!        done(isotape.now() >= 5);
-//!      }, 5))",
-//! );
-//! let report = Worker::new().run(&program)?;
-//! assert_eq!(report.outcome, Outcome::Value(Some("true".into())));
-//! assert_eq!(report.output.stdout, b"waited");
-//! # Ok::<(), isotape_core::Error>(())
-//! ```
 
 mod allocator;
+mod codec;
 mod control;
 mod engine;
 mod error;
 mod guest_error;
+mod heap;
+mod host;
 mod isolate;
 mod limits;
+mod modules;
 mod ops;
 mod outcome;
 mod program;
@@ -52,15 +82,19 @@ mod run;
 mod shared_bytes;
 mod snapshot;
 mod sys;
+mod text;
+mod threads;
 mod timers;
 mod uncounted;
-mod worker;
+mod watchdog;
 
-pub use engine::{V8_FLAGS, v8_version};
+pub use control::STOP_GRACE;
+pub use engine::{V8_FLAGS, start as start_v8, v8_version};
 pub use error::Error;
 pub use limits::{HEAP_CUSHION, Limits};
-pub use outcome::{GuestError, GuestErrorKind, Limit, Outcome, Output, Report};
-pub use program::Program;
+pub use outcome::GuestError;
+pub use program::{Answer, Input, Program};
+pub use run::{Outlet, Run, start};
 pub use shared_bytes::SharedBytes;
 pub use snapshot::Snapshot;
-pub use worker::{STOP_GRACE, Worker};
+pub use text::Text;

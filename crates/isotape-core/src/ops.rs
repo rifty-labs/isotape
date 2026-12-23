@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use v8::MapFnTo;
 
+use crate::codec::Walking;
 use crate::outcome::Output;
 use crate::run::RunState;
 use crate::sys;
 
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
-/// What a program wrote so far, shared with the out-of-memory handler.
+/// What a program wrote so far, shared with whoever reports for a program that is lost.
 #[derive(Clone)]
 pub(crate) struct SharedOutput(Arc<Mutex<Writer>>);
 
@@ -48,8 +49,8 @@ impl SharedOutput {
     /// out already. Once something is dropped, so is everything after it: what is kept is the
     /// beginning of what the program wrote.
     ///
-    /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and the handler for
-    /// that takes the output too, on the same thread. It would wait for our lock for ever.
+    /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and then the
+    /// thread stops for ever and keeps our lock. Whoever reports for it takes the output too.
     fn append(&self, stream: Stream, bytes: &[u8], all: bool) {
         let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Writer { room, output } = &mut *writer;
@@ -73,7 +74,7 @@ enum Stream {
     Err,
 }
 
-/// Puts `isotape` on the global object. A program or a snapshot's source may take it and
+/// Puts `isotape` on the global object, and takes V8's empty `console` away. A program or a snapshot's source may take it and
 /// delete it from there.
 pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
     let object = v8::Object::new(scope);
@@ -85,8 +86,12 @@ pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
         function.set_name(key);
         object.create_data_property(scope, key.into(), function.into())?;
     }
-    let key = v8::String::new(scope, "isotape")?;
     let global = scope.get_current_context().global(scope);
+    // V8 brings one that takes everything and does nothing. Until there is a real one, a program
+    // that uses it has to hear about it.
+    let console = v8::String::new(scope, "console")?;
+    global.delete(scope, console.into())?;
+    let key = v8::String::new(scope, "isotape")?;
     global.define_own_property(
         scope,
         key.into(),
@@ -96,17 +101,34 @@ pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
     Some(())
 }
 
+/// An operation can be put on an object as a getter. When its value is read out of the isolate no
+/// code may run, and V8 stops only JavaScript, so each looks for itself.
+macro_rules! operation {
+    ($body:ident) => {{
+        fn operation(
+            scope: &mut v8::PinScope<'_, '_>,
+            args: v8::FunctionCallbackArguments,
+            result: v8::ReturnValue,
+        ) {
+            if !Walking::is_getter(scope) {
+                $body(scope, args, result);
+            }
+        }
+        operation.map_fn_to()
+    }};
+}
+
 fn operations() -> &'static [(&'static str, v8::FunctionCallback)] {
     static OPERATIONS: OnceLock<[(&str, v8::FunctionCallback); 7]> = OnceLock::new();
     OPERATIONS.get_or_init(|| {
         [
-            ("write", write.map_fn_to()),
-            ("now", now.map_fn_to()),
-            ("timeOrigin", time_origin.map_fn_to()),
-            ("fillRandom", fill_random.map_fn_to()),
-            ("startTimer", start_timer.map_fn_to()),
-            ("clearTimer", clear_timer.map_fn_to()),
-            ("sharedBytes", shared_bytes.map_fn_to()),
+            ("write", operation!(write)),
+            ("now", operation!(now)),
+            ("timeOrigin", operation!(time_origin)),
+            ("fillRandom", operation!(fill_random)),
+            ("startTimer", operation!(start_timer)),
+            ("clearTimer", operation!(clear_timer)),
+            ("sharedBytes", operation!(shared_bytes)),
         ]
     })
 }
@@ -180,7 +202,7 @@ fn write(
             return throw(scope, v8::Exception::type_error, message);
         }
     };
-    let Some(output) = with_state(scope, "write", |state| state.output.clone()) else {
+    let Some(output) = with_state(scope, "write", |state| state.output()) else {
         return;
     };
     let data = args.get(1);
@@ -233,7 +255,7 @@ fn fill_random(
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    let Some(control) = with_state(scope, "fillRandom", |state| state.control.clone()) else {
+    let Some(running) = with_state(scope, "fillRandom", |state| state.running.clone()) else {
         return;
     };
     let Ok(view) = args.get(0).try_cast::<v8::Uint8Array>() else {
@@ -251,7 +273,7 @@ fn fill_random(
     // only after many turns. So we look, often enough for a large array and for such a loop.
     const PIECE: usize = 1024 * 1024;
     for piece in bytes.chunks_mut(PIECE) {
-        if control.stopped().is_some() {
+        if running.control.is_stopped() {
             let message = "isotape.fillRandom: the program was stopped";
             return throw(scope, v8::Exception::error, message);
         }

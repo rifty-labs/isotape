@@ -19,6 +19,7 @@ export const Kind = {
   unavailable: 17,
   call: 18,
   ended: 19,
+  leaving: 20,
 } as const;
 
 /** Raised with every change of the format; both sides must have the same. */
@@ -97,7 +98,9 @@ export type Outcome =
   /** Of a preparation. V8 trusts these bytes blindly: send them to workers, show them to nobody. */
   | { readonly type: "environment"; readonly state: Uint8Array }
   /** Of a preparation: the setup left something that cannot be stored. */
-  | { readonly type: "cannot-be-kept"; readonly message: string };
+  | { readonly type: "cannot-be-kept"; readonly message: string }
+  /** Nothing of it has begun, and nothing will: the process was leaving when it came. Give it to another. */
+  | { readonly type: "not-begun" };
 
 export interface Ended {
   readonly outcome: Outcome;
@@ -200,6 +203,10 @@ export function readUnavailable(body: Buffer): Unavailable {
   return { what: what === 0 ? "sandbox" : "other", message };
 }
 
+export function readLeaving(body: Buffer): void {
+  new Reader(body).end();
+}
+
 export function readCall(body: Buffer, valueBytes: number): Call {
   const reader = new Reader(body);
   const call = reader.varint();
@@ -242,6 +249,8 @@ function readOutcome(reader: Reader, valueBytes: number): Outcome {
       return { type: "environment", state: reader.bytes() };
     case 7:
       return { type: "cannot-be-kept", message: readErrorText(reader) };
+    case 8:
+      return { type: "not-begun" };
     default:
       throw new ProtocolError("bad-field");
   }

@@ -1,0 +1,760 @@
+//! Runs over the real pipes: host calls, cancel, many at once, and what ends the process.
+
+mod service;
+
+use std::process::Command;
+
+use service::{Job, LONG, Message, Model, Outcome, START, Service, command, string};
+
+fn number(number: u32) -> Model {
+    Model::Number(number.into())
+}
+
+/// Fails if an earlier program or its calls can still be seen.
+fn assert_next_works(mut service: Service) {
+    let next = service.start(&Job {
+        host: &["ask"],
+        ..Job::new("export default async (_, host) => [await host.ask(1), {}.poison]")
+    });
+    let call = service.call_of(next);
+    service.answer(&call, &string("mine"));
+    service.end_of(next).assert_value(r#"["mine",undefined]"#);
+    service.close().assert_quiet();
+}
+
+// Host calls.
+
+#[test]
+fn a_program_finds_exactly_the_functions_it_was_given() {
+    let mut service = Service::new();
+    let ended = service.run(&Job {
+        host: &["one", "Zwei €", "__proto__"],
+        ..Job::new(
+            "export default (_, host) => [Object.keys(host), Object.isFrozen(host),
+               Object.getPrototypeOf(host), Object.entries(host).map(([k, f]) => k === f.name),
+               host.toString]",
+        )
+    });
+    ended.assert_value(r#"[["one","Zwei €","__proto__"],true,null,[true,true,true],undefined]"#);
+    service
+        .run(&Job::new("export default (_, host) => Object.keys(host)"))
+        .assert_value("[]");
+}
+
+#[test]
+fn every_kind_of_answer_reaches_the_program() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["other", "ask"],
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               const seen = [];
+               for (let i = 0; i < 3; i++)
+                 try { seen.push(await ask({ i })) }
+                 catch (e) { seen.push([e instanceof Error, e.name, e.message, e.code]) }
+               return seen;
+             }",
+        )
+    });
+    for i in 0..3 {
+        let call = service.call_of(run);
+        assert_eq!(call.function, 1);
+        assert_eq!(service::show(&call.value), format!("{{\"i\":{i}}}"));
+        match i {
+            0 => service.answer(
+                &call,
+                &Model::Array(vec![string("wide €"), Model::Undefined]),
+            ),
+            1 => service.answer_error(&call, "no such Ж", "NOT_FOUND"),
+            _ => service.answer_failed(&call),
+        }
+    }
+    service.end_of(run).assert_value(
+        r#"[["wide €",undefined],[true,"Error","no such Ж","NOT_FOUND"],[true,"Error","The host function "ask" failed","HOST_FUNCTION_FAILED"]]"#
+            .replace(r#""ask""#, r#"\"ask\""#)
+            .as_str(),
+    );
+}
+
+#[test]
+fn an_argument_that_cannot_cross_rejects_the_call_and_nothing_is_sent() {
+    let mut service = Service::new();
+    // `end_of` would keep a call; `next` below shows that there was none.
+    let run = service.start(&Job {
+        host: &["ask"],
+        value_bytes: 1024,
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               const seen = [];
+               const trap = () => { seen.push('ran') };
+               for (const args of [
+                 [1, 2], [new Map()], [{ get a() { trap() } }], [new Proxy({}, { get: trap })],
+                 [Object.defineProperty({}, 'a', { get: ask, enumerable: true })], [{ set a(to) {} }],
+                 ['x'.repeat(1024 - 40 + 1)],
+               ])
+                 await ask(...args).catch((e) => seen.push(e.name + ' ' + e.code));
+               return seen;
+             }",
+        )
+    });
+    let Message::Ended(id, ended) = service.next() else {
+        panic!("a call was sent");
+    };
+    assert_eq!(id, run);
+    let refused = r#""TypeError VALUE_CANNOT_CROSS""#;
+    ended.assert_value(&format!(
+        r#"[{refused},{refused},{refused},{refused},{refused},{refused},"RangeError VALUE_TOO_LARGE"]"#
+    ));
+}
+
+#[test]
+fn calls_over_the_limit_wait_and_keep_their_order_and_their_arguments() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        host_calls: 2,
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               const argument = { i: 0, text: 'Ж' };
+               const calls = [];
+               for (; argument.i < 50; argument.i++) calls.push(ask(argument));
+               return (await Promise.all(calls)).join();
+             }",
+        )
+    });
+    // The driver keeps every message, so a third call in flight would be seen here.
+    let mut waiting = vec![service.call_of(run), service.call_of(run)];
+    let mut seen = 2;
+    while let Some(call) = waiting.pop() {
+        let Model::Object(entries) = &call.value else {
+            panic!("{call:?}");
+        };
+        assert_eq!(entries[1].1, string("Ж"));
+        let i = entries[0].1.clone();
+        service.answer(&call, &i);
+        if seen < 50 {
+            let next = service.call_of(run);
+            let Model::Object(entries) = &next.value else {
+                panic!("{next:?}");
+            };
+            assert_eq!(entries[0].1, number(seen), "calls go out in their order");
+            seen += 1;
+            waiting.push(next);
+        }
+    }
+    let all: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+    let ended = service.end_of(run);
+    ended.assert_value(&format!("{:?}", all.join(",")));
+}
+
+/// The arguments in flight share `valueBytes`, so that no more waits in the service.
+#[test]
+fn calls_whose_arguments_together_pass_the_limit_wait() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask", "done"],
+        value_bytes: 100_000,
+        ..Job::new(
+            "export default async (_, { ask, done }) => {
+               const large = [1, 2, 3].map((i) => ask(String(i).repeat(60_000)));
+               const small = done();
+               return (await Promise.all([...large, small])).join();
+             }",
+        )
+    });
+    // Each goes out only once the one before was answered, the small one last.
+    for i in 0..3 {
+        let call = service.call_of(run);
+        assert_eq!((call.call, call.function), (i + 1, 0));
+        service.answer(&call, &number(i));
+    }
+    let small = service.call_of(run);
+    assert_eq!(small.function, 1);
+    service.answer(&small, &string("small"));
+    service.end_of(run).assert_value(r#""0,1,2,small""#);
+}
+
+/// The program ends at once, and what it did not send by then is never sent.
+#[test]
+fn no_more_calls_go_out_than_the_limits_allow() {
+    for (host_calls, value_bytes, argument, sent) in [
+        (2, 1 << 20, "1", 2),
+        (8, 1 << 20, "1", 4),
+        (8, 1000, "'x'.repeat(600)", 1),
+    ] {
+        let mut service = Service::new();
+        let run = service.start(&Job {
+            host: &["ask"],
+            host_calls,
+            value_bytes,
+            ..Job::new(&format!(
+                "export default (_, {{ ask }}) => {{ for (let i = 0; i < 4; i++) ask({argument}) }}"
+            ))
+        });
+        for _ in 0..sent {
+            assert!(matches!(service.next(), Message::Call(_)));
+        }
+        let Message::Ended(id, ended) = service.next() else {
+            panic!("a call too many");
+        };
+        assert_eq!(id, run);
+        ended.assert_value("undefined");
+    }
+}
+
+/// The program is stopped in the `then` that reading the answer runs. Two more calls wait then.
+#[test]
+fn a_stopped_program_calls_nothing_more() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        host_calls: 1,
+        wall_ms: 300,
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               Object.defineProperty(Object.prototype, 'then', { get() { while (true) {} } });
+               ask(); ask(); ask();
+               await new Promise(() => {});
+             }",
+        )
+    });
+    let call = service.call_of(run);
+    service.answer(&call, &Model::Object(Vec::new()));
+    let Message::Ended(_, ended) = service.next() else {
+        panic!("a call after the stop");
+    };
+    ended.assert_limit("wall");
+    assert_next_works(service);
+}
+
+#[test]
+fn a_flood_of_calls_fills_the_programs_own_memory() {
+    for (value, limit) in [("'x'.repeat(1000)", "memory"), ("1", "memory")] {
+        let mut service = Service::new();
+        let run = service.start(&Job {
+            host: &["ask"],
+            heap_mib: 32,
+            ..Job::new(&format!(
+                "export default (_, {{ ask }}) => {{ while (true) ask({value}) }}"
+            ))
+        });
+        service.end_of(run).assert_limit(limit);
+        assert_next_works(service);
+    }
+}
+
+#[test]
+fn a_program_that_waits_or_loops_beside_its_calls_reaches_its_limits() {
+    for (body, limit) in [
+        ("return ask()", "wall"),
+        ("ask(); while (true) {}", "wall"),
+        ("ask(); while (true) await 0", "wall"),
+        ("ask(); while (true) {}", "cpu"),
+    ] {
+        let mut service = Service::new();
+        let short = if limit == "wall" {
+            (LONG, 300)
+        } else {
+            (300, LONG)
+        };
+        let run = service.start(&Job {
+            host: &["ask"],
+            cpu_ms: short.0,
+            wall_ms: short.1,
+            ..Job::new(&format!(
+                "export default async (_, {{ ask }}) => {{ {body} }}"
+            ))
+        });
+        let call = service.call_of(run);
+        service.end_of(run).assert_limit(limit);
+        // It was under way. The next program's call has the same number.
+        service.answer(&call, &string("poison"));
+        assert_next_works(service);
+    }
+}
+
+#[test]
+fn an_answer_that_does_not_fit_is_the_programs_limit() {
+    let mut service = Service::new();
+    let job = Job {
+        host: &["ask"],
+        heap_mib: 16,
+        buffers_mib: 1,
+        ..Job::new("export default (_, { ask }) => ask().catch((e) => e.name + ' ' + e.code)")
+    };
+    let run = service.start(&job);
+    let call = service.call_of(run);
+    service.answer(&call, &Model::Bytes(vec![1; (1 << 20) + 1]));
+    let ended = service.end_of(run);
+    ended.assert_value(r#""RangeError VALUE_TOO_LARGE""#);
+
+    let run = service.start(&job);
+    let call = service.call_of(run);
+    let many = (0..1_000_000).map(|i| Model::Array(vec![number(i)]));
+    service.answer(&call, &Model::Array(many.collect()));
+    service.end_of(run).assert_limit("memory");
+    assert_next_works(service);
+}
+
+/// Settling a promise with an object asks it for `then`, which a program can answer with code.
+#[test]
+fn code_that_an_answer_sets_off_stays_within_the_limits() {
+    // The job must not run either: the order to stop is used up by the getter.
+    for first in ["", "Promise.resolve().then(() => { while (true) {} });"] {
+        let mut service = Service::new();
+        let code = format!(
+            "export default async (_, {{ ask }}) => {{
+               Object.defineProperty(Object.prototype, 'then', {{ get() {{ {first} while (true) {{}} }} }});
+               await ask();
+             }}"
+        );
+        let run = service.start(&Job {
+            host: &["ask"],
+            wall_ms: 300,
+            ..Job::new(&code)
+        });
+        let call = service.call_of(run);
+        service.answer(&call, &service::object(vec![("a", number(1))]));
+        service.end_of(run).assert_limit("wall");
+        assert_next_works(service);
+    }
+}
+
+/// The order to stop comes while a module runs that `import()` brought in. Nothing after it may run.
+#[test]
+fn a_program_that_is_stopped_in_an_import_stays_stopped() {
+    for module in [
+        "Promise.resolve().then(() => { while (true) {} }); while (true) {}",
+        // The language calls it: what `import()` gives is the result of a promise.
+        "export function then() { Promise.resolve().then(() => { while (true) {} }); while (true) {} }",
+    ] {
+        let mut service = Service::new();
+        service
+            .run(&Job {
+                wall_ms: 300,
+                modules: &[("m", module)],
+                ..Job::new(
+                    "import('m').catch(() => { while (true) {} }); await new Promise(() => {})",
+                )
+            })
+            .assert_limit("wall");
+        assert_next_works(service);
+    }
+}
+
+#[test]
+fn timers_and_answers_do_not_hold_up_each_other() {
+    let mut service = Service::new();
+    // Neither the endless timer nor the endless calls may starve the other.
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new(
+            "export default (_, { ask }) => new Promise((done) => {
+               let turns = 0, answers = 0;
+               const look = () => { if (turns > 20 && answers > 20) done('both') };
+               isotape.startTimer(() => { turns++; look() }, 0, true);
+               const again = () => ask().then(() => { answers++; look(); again() });
+               again(); again();
+             })",
+        )
+    });
+    let ended = loop {
+        match service.next() {
+            Message::Call(call) => service.answer(&call, &Model::Null),
+            Message::Ended(id, ended) if id == run => break ended,
+            other => panic!("{other:?}"),
+        }
+    };
+    ended.assert_value(r#""both""#);
+}
+
+#[test]
+fn after_the_last_answer_nothing_can_settle_a_promise() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new("export default (_, { ask }) => { ask(); return new Promise(() => {}) }")
+    });
+    let call = service.call_of(run);
+    service.answer(&call, &Model::Null);
+    service
+        .end_of(run)
+        .assert_error("Error: The program waits for a promise that nothing can settle");
+}
+
+/// The answers that came with the one the module's top level waited for are not lost.
+#[test]
+fn answers_that_come_early_wait_for_the_program() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new(
+            "export default (_, { ask }) => {
+               const calls = [ask(1), ask(2), ask(3)];
+               return calls[0].then(() => new Promise((done) => isotape.startTimer(done, 1)))
+                 .then(() => Promise.all(calls)).then((all) => all.join());
+             }",
+        )
+    });
+    let calls = [(); 3].map(|()| service.call_of(run));
+    for call in &calls {
+        service.answer(call, &call.value.clone());
+    }
+    service.end_of(run).assert_value(r#""1,2,3""#);
+}
+
+// Cancel.
+
+#[test]
+fn cancel_stops_a_program_wherever_it_is() {
+    for body in [
+        "return ask()",
+        "ask(); while (true) {}",
+        "ask(); while (true) try { while (true) {} } catch {}",
+        "ask(); while (true) await 0",
+        "ask(); return new Promise(() => isotape.startTimer(() => {}, 1e8))",
+    ] {
+        let mut service = Service::new();
+        let run = service.start(&Job {
+            host: &["ask"],
+            ..Job::new(&format!(
+                "export default async (_, {{ ask }}) => {{ {body} }}"
+            ))
+        });
+        let call = service.call_of(run);
+        service.cancel(run);
+        assert_eq!(service.end_of(run).outcome, Outcome::Cancelled, "{body}");
+        // Late ones, for a run that is no more.
+        service.cancel(run);
+        service.answer(&call, &string("poison"));
+        assert_next_works(service);
+    }
+}
+
+/// Wherever a cancel arrives while a run begins or ends, there is one end, and it is one of two.
+#[test]
+fn cancel_at_any_moment_gives_one_end() {
+    let mut service = Service::new();
+    let text = service.text("export default 1");
+    for i in 0..200 {
+        let run = service.start_text(text, &Job::default());
+        for _ in 0..i * 50 {
+            std::hint::spin_loop();
+        }
+        service.cancel(run);
+        let Message::Ended(id, ended) = service.next() else {
+            panic!("something else than the end");
+        };
+        assert_eq!(id, run);
+        if ended.outcome != Outcome::Cancelled {
+            ended.assert_value("1");
+        }
+    }
+    assert_next_works(service);
+}
+
+// Many.
+
+#[test]
+fn many_runs_at_once_do_not_mix() {
+    let mut service = Service::new();
+    let text = service.text(
+        "import { twice } from 'm';
+         globalThis.mine ??= [];
+         export default async (id, { ask }) => {
+           for (let i = 0; i < 10; i++) mine.push(await ask([id, i]));
+           return twice(id) + ':' + mine.length + ':' + new Set(mine).size + ':' + mine[0];
+         }",
+    );
+    for _ in 0..3 {
+        let runs: Vec<(u32, u32)> = (0..25)
+            .map(|i| {
+                let run = service.start_text(
+                    text,
+                    &Job {
+                        modules: &[("m", "export const twice = (n) => n * 2")],
+                        host: &["ask"],
+                        input: number(i),
+                        ..Job::default()
+                    },
+                );
+                (run, i)
+            })
+            .collect();
+        let mut ends = Vec::new();
+        while ends.len() < runs.len() {
+            match service.next() {
+                Message::Call(call) => {
+                    let Model::Array(value) = &call.value else {
+                        panic!("{call:?}");
+                    };
+                    assert!(
+                        runs.iter()
+                            .any(|&(run, i)| run == call.run && value[0] == number(i))
+                    );
+                    // Belongs to this run and to no other.
+                    service.answer(&call, &number(call.run));
+                }
+                Message::Ended(run, ended) => ends.push((run, ended)),
+                other => panic!("{other:?}"),
+            }
+        }
+        for (run, ended) in ends {
+            let i = runs.iter().find(|(id, _)| *id == run).unwrap().1;
+            ended.assert_value(&format!("\"{}:10:1:{run}\"", i * 2));
+        }
+    }
+    service.close().assert_quiet();
+}
+
+#[test]
+fn a_released_text_stays_with_the_runs_that_have_it() {
+    let mut service = Service::new();
+    let text = service.text("export default async (_, { ask }) => [await ask(), 'old']");
+    let run = service.start_text(
+        text,
+        &Job {
+            host: &["ask"],
+            ..Job::default()
+        },
+    );
+    service.release(text);
+    let call = service.call_of(run);
+    service.answer(&call, &number(1));
+    service.end_of(run).assert_value(r#"[1,"old"]"#);
+    service.start_text(text, &Job::default());
+    service.end().assert_said(1, "unknown-object");
+}
+
+/// A message larger than any pipe, both ways, with others going past it.
+#[test]
+fn large_values_go_in_and_out() {
+    let mut service = Service::new();
+    let large = string(&"Ж".repeat(6 << 20));
+    let echo = |input: &Model| Job {
+        input: input.clone(),
+        value_bytes: 32 << 20,
+        ..Job::new("export default (input) => input")
+    };
+    let first = service.start(&echo(&large));
+    let second = service.start(&echo(&large));
+    let small = service.start(&echo(&number(5)));
+    service.end_of(small).assert_value("5");
+    for run in [first, second] {
+        assert_eq!(service.end_of(run).outcome, Outcome::Ok(large.clone()));
+    }
+    service.close().assert_quiet();
+}
+
+// The end of the process.
+
+#[test]
+fn closing_the_pipe_ends_the_process_and_its_programs() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new("export default (_, { ask }) => { ask(); while (true) {} }")
+    });
+    service.call_of(run);
+    service.close().assert_quiet();
+}
+
+#[test]
+fn a_wrong_message_ends_the_process_with_the_name_of_the_error() {
+    type Wrong = fn(&mut Service);
+    let wrong: [(&str, Wrong); 11] = [
+        ("out-of-order", |service| {
+            service.send(1, 0, b"isotape\0\x01\0\0\0")
+        }),
+        ("unknown-kind", |service| service.send(18, 1, &[])),
+        ("unknown-object", |service| service.release(9)),
+        ("object-in-use", |service| {
+            service.send(6, 5, &[0]);
+            service.send(6, 5, &[0]);
+        }),
+        ("run-in-use", |service| {
+            let text =
+                service.text("export default new Promise((d) => isotape.startTimer(d, 1e8))");
+            let body = service.start_body(text, &Job::default());
+            service.send(START, 7, &body);
+            service.send(START, 7, &body);
+        }),
+        ("unknown-call", |service| {
+            let run = service.start(&Job {
+                host: &["ask"],
+                ..Job::new("export default (_, { ask }) => ask()")
+            });
+            let mut call = service.call_of(run);
+            call.call += 1;
+            service.answer_failed(&call);
+        }),
+        ("unknown-tag", |service| {
+            let text = service.text("export default 1");
+            let mut body = service.start_body(text, &Job::default());
+            *body.last_mut().unwrap() = 99;
+            service.send(START, 7, &body);
+        }),
+        ("unknown-object", |service| {
+            // Shared bytes that never came, in an answer.
+            let run = service.start(&Job {
+                host: &["ask"],
+                ..Job::new("export default (_, { ask }) => ask()")
+            });
+            let call = service.call_of(run);
+            service.send(3, run, &[call.call as u8, 0, 12, 4]);
+        }),
+        ("heap_bytes is", |service| {
+            service.start(&Job {
+                heap_mib: 4,
+                ..Job::new("export default 1")
+            });
+        }),
+        ("host_calls is 0", |service| {
+            service.start(&Job {
+                host_calls: 0,
+                ..Job::new("export default 1")
+            });
+        }),
+        ("bytes of heap and this process has", |service| {
+            for _ in 0..2 {
+                service.start(&Job {
+                    heap_mib: 2048,
+                    ..Job::new("export default new Promise((d) => isotape.startTimer(d, 1e8))")
+                });
+            }
+        }),
+    ];
+    for (name, send) in wrong {
+        let mut service = Service::new();
+        send(&mut service);
+        service.end().assert_said(1, name);
+    }
+}
+
+#[test]
+fn a_service_of_another_release_is_refused() {
+    for (kind, body, name) in [
+        (6, &b"\0"[..], "no-hello"),
+        (1, b"isotapE\0\x01\0\0\0", "no-hello"),
+        (1, b"isotape\0\x02\0\0\0", "wrong-version"),
+    ] {
+        let mut service = Service::silent(command());
+        service.send(kind, 0, body);
+        service.end().assert_said(1, name);
+    }
+}
+
+/// Each is a loud error until it works.
+#[test]
+fn what_does_not_work_yet_says_so() {
+    for (kind, name) in [(5, "prepare"), (7, "bytes"), (8, "environment")] {
+        let mut service = Service::new();
+        service.send(kind, 1, &[0; 10]);
+        let why = format!("not-supported: this version cannot take the message `{name}`");
+        service.end().assert_said(1, &why);
+    }
+}
+
+#[test]
+fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
+    let mut service = Service::new();
+    let text = service.text("export default 1");
+    let body = service.start_body(text, &Job::default());
+    let mut frame = vec![
+        2,
+        0,
+        body.len() as u8,
+        0,
+        1,
+        0,
+        0,
+        0,
+        body.len() as u8,
+        0,
+        0,
+        0,
+    ];
+    frame.extend(&body[..body.len() - 1]);
+    service.write(&frame);
+    service.close().assert_said(1, "truncated");
+}
+
+/// The system refuses the filter: here another filter does, in a container it may be its rules.
+#[test]
+#[cfg(target_os = "linux")]
+fn without_the_lock_nothing_runs() {
+    use std::os::unix::process::CommandExt;
+
+    let workers: &[&str] = &[
+        env!("CARGO_BIN_EXE_isotape-worker"),
+        // It goes on only where isotape has no sandbox at all.
+        #[cfg(feature = "unlocked-for-tests")]
+        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
+    ];
+    for worker in workers {
+        let mut command = service::command_for(worker);
+        // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
+        unsafe { command.pre_exec(refuse_seccomp) };
+        assert_refuses(command);
+    }
+}
+
+/// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in
+/// `isotape-worker-unlocked`.
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn without_the_lock_nothing_runs() {
+    assert_refuses(service::command_for(env!("CARGO_BIN_EXE_isotape-worker")));
+}
+
+fn assert_refuses(command: Command) {
+    let mut service = Service::with(command);
+    // The service sends more before it has an answer; none of it may run.
+    service.start(&Job::new("export default 1"));
+    assert!(matches!(service.next(), Message::Hello));
+    let Message::Unavailable(why) = service.next() else {
+        panic!("it went on without the lock");
+    };
+    assert!(why.starts_with("the sandbox for the worker process is not available"));
+    service.end().assert_said(1, &why);
+}
+
+#[cfg(target_os = "linux")]
+fn refuse_seccomp() -> std::io::Result<()> {
+    const fn step(code: u32, jump: u8, k: u32) -> libc::sock_filter {
+        libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf: jump,
+            k,
+        }
+    }
+    let mut steps = [
+        // The number of the system call.
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        step(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            libc::SYS_seccomp as u32,
+        ),
+        step(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        ),
+        step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: steps.len() as u16,
+        filter: steps.as_mut_ptr(),
+    };
+    // SAFETY: `program` and its steps live until the calls return.
+    let refused = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0
+    };
+    if refused {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

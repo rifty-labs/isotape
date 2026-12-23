@@ -1,8 +1,13 @@
-use std::ffi::c_void;
+use std::cell::UnsafeCell;
+use std::ffi::{c_char, c_void};
 use std::fs::File;
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::NonNull;
+use std::time::Duration;
+
+use super::printed;
 
 /// Bytes in memory that can be mapped many times. Each mapping sees the original bytes and
 /// keeps its own writes.
@@ -92,4 +97,139 @@ pub(crate) fn fill_random(mut bytes: &mut [u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The processor time of one thread, for any thread to read.
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadClock(libc::clockid_t);
+
+impl ThreadClock {
+    pub(crate) fn of_this_thread() -> Self {
+        let mut clock = 0;
+        // SAFETY: this thread exists, and `clock` is ours to write.
+        let refused = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+        assert_eq!(refused, 0, "Linux has a clock for each thread");
+        Self(clock)
+    }
+
+    /// Zero when the thread is gone.
+    pub(crate) fn now(self) -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is ours to write. The clock of a thread that is gone is an error.
+        if unsafe { libc::clock_gettime(self.0, &mut time) } != 0 {
+            return Duration::ZERO;
+        }
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+}
+
+/// Puts a stream in the place of C's `stdout` and `stderr` that hands every text to [`printed::take`].
+///
+/// # Safety
+///
+/// No other thread prints through C while this runs.
+pub(super) unsafe fn replace_c_streams() {
+    #[repr(C)]
+    struct Functions {
+        read: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> isize>,
+        write: Option<unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> isize>,
+        seek: Option<unsafe extern "C" fn(*mut c_void, *mut i64, i32) -> i32>,
+        close: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    }
+    unsafe extern "C" {
+        static mut stdout: *mut libc::FILE;
+        static mut stderr: *mut libc::FILE;
+        fn fopencookie(
+            cookie: *mut c_void,
+            mode: *const c_char,
+            functions: Functions,
+        ) -> *mut libc::FILE;
+    }
+
+    /// `cookie` is the variable that holds the stream.
+    unsafe extern "C" fn write(cookie: *mut c_void, text: *const c_char, length: usize) -> isize {
+        // SAFETY: the C library passes `length` bytes that live until we return, and calls this on
+        // the thread that prints and has the lock of the stream. `cookie` points to `stdout` or
+        // `stderr`, which nobody sets again.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(text.cast::<u8>(), length);
+            printed::take(*cookie.cast::<*mut libc::FILE>(), bytes);
+        }
+        length as isize
+    }
+
+    for variable in [&raw mut stdout, &raw mut stderr] {
+        let functions = Functions {
+            read: None,
+            write: Some(write),
+            seek: None,
+            close: None,
+        };
+        // SAFETY: the C library copies the functions, and the cookie is a variable that lives as
+        // long as the process. Nobody else prints, says the caller, so nobody reads the variable
+        // while it is set. The new stream has no buffer, so nothing printed waits in it.
+        unsafe {
+            let stream = fopencookie(variable.cast(), c"w".as_ptr(), functions);
+            assert!(!stream.is_null(), "no memory for a stream");
+            libc::setvbuf(stream, std::ptr::null_mut(), libc::_IONBF, 0);
+            *variable = stream;
+        }
+    }
+}
+
+/// Wakes a thread from anywhere, a signal handler too.
+pub(crate) struct Semaphore(UnsafeCell<MaybeUninit<libc::sem_t>>);
+
+// SAFETY: threads share it only through `sem_post` and `sem_wait`, which are made for that.
+unsafe impl Sync for Semaphore {}
+
+impl Semaphore {
+    pub(crate) const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::zeroed()))
+    }
+
+    /// Comes before every other call, once.
+    pub(crate) fn start(&'static self) {
+        // SAFETY: the place never moves, and nobody uses it yet.
+        unsafe { libc::sem_init(self.0.get().cast(), 0, 0) };
+    }
+
+    pub(crate) fn post(&'static self) {
+        // SAFETY: `start` came before.
+        unsafe { libc::sem_post(self.0.get().cast()) };
+    }
+
+    /// May return without a `post`.
+    pub(crate) fn wait(&'static self) {
+        // SAFETY: `start` came before.
+        unsafe { libc::sem_wait(self.0.get().cast()) };
+    }
+}
+
+/// What the system sends a thread that touches closed memory.
+pub(super) const FAULTS: [libc::c_int; 1] = [libc::SIGSEGV];
+
+/// The low end of this thread's stack, and its size.
+pub(super) fn own_stack() -> io::Result<(*mut c_void, usize)> {
+    let check = |error| match error {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    };
+    let mut low = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: the attributes are filled by the first call and given back by the last.
+    unsafe {
+        let mut attributes = std::mem::zeroed();
+        check(libc::pthread_getattr_np(
+            libc::pthread_self(),
+            &mut attributes,
+        ))?;
+        let got = libc::pthread_attr_getstack(&attributes, &mut low, &mut size);
+        libc::pthread_attr_destroy(&mut attributes);
+        check(got)?;
+    }
+    Ok((low, size))
 }

@@ -1,0 +1,403 @@
+//! The modules a program may import: found by their exact name, compiled when first needed.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use isotape_protocol::Str;
+
+use crate::codec;
+use crate::guest_error;
+use crate::outcome::GuestError;
+use crate::run::{End, why};
+use crate::text::Text;
+
+/// Lives in a slot of the isolate.
+pub(crate) struct Modules {
+    texts: HashMap<Name, Text>,
+    /// No name is longer; a longer one is not copied out of the heap to look.
+    longest: usize,
+    compiled: RefCell<HashMap<Name, v8::Global<v8::Module>>>,
+}
+
+/// UTF-16, so that two names are the same exactly when JavaScript says so.
+type Name = Box<[u16]>;
+
+fn name_of(text: Str<'_>) -> Name {
+    match text {
+        Str::OneByte(bytes) => bytes.iter().map(|&byte| byte.into()).collect(),
+        Str::TwoByte(bytes) => bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .collect(),
+    }
+}
+
+impl Modules {
+    pub(crate) fn new(texts: &[(Text, Text)]) -> Self {
+        let texts: HashMap<Name, Text> = texts
+            .iter()
+            .map(|(name, text)| (name_of(name.as_str()), text.clone()))
+            .collect();
+        Self {
+            longest: texts.keys().map(|name| name.len()).max().unwrap_or(0),
+            texts,
+            compiled: RefCell::default(),
+        }
+    }
+
+    fn compiled<'s>(
+        &self,
+        scope: &v8::PinScope<'s, '_>,
+        name: &Name,
+    ) -> Option<v8::Local<'s, v8::Module>> {
+        let compiled = self.compiled.borrow();
+        compiled
+            .get(name)
+            .map(|module| v8::Local::new(scope, module))
+    }
+}
+
+fn modules<'a>(scope: &'a v8::PinScope<'_, '_>) -> &'a Modules {
+    scope
+        .get_slot()
+        .expect("set before the program is compiled")
+}
+
+/// Why a module was not compiled.
+struct Failure {
+    /// The stack of an error is its place in the modules, without the calls that led to an `import()`.
+    end: End,
+    /// What V8 threw.
+    thrown: Option<v8::Global<v8::Value>>,
+}
+
+impl From<End> for Failure {
+    fn from(end: End) -> Self {
+        Self { end, thrown: None }
+    }
+}
+
+impl From<GuestError> for Failure {
+    fn from(error: GuestError) -> Self {
+        End::Error(error).into()
+    }
+}
+
+/// Compiles the program and all it imports. Nothing has run then.
+pub(crate) fn load_program<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    code: &Text,
+) -> Result<v8::Local<'s, v8::Module>, End> {
+    let name = Text::from("main.js");
+    let module = compile(scope, code, &name).map_err(|failure| failure.end)?;
+    load_imports(scope, module, name).map_err(|failure| failure.end)?;
+    Ok(module)
+}
+
+fn compile<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    text: &Text,
+    name: &Text,
+) -> Result<v8::Local<'s, v8::Module>, Failure> {
+    v8::tc_scope!(let caught, scope);
+    // Both are strings of the message format, which has none longer than V8 can make.
+    let (Some(source), Some(name)) = (
+        codec::string(caught, text.as_str(), v8::NewStringType::Normal),
+        codec::string(caught, name.as_str(), v8::NewStringType::Normal),
+    ) else {
+        return Err(End::error("RangeError", "the source is longer than V8 can take").into());
+    };
+    let origin = v8::ScriptOrigin::new(
+        caught,
+        name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        true,
+        None,
+    );
+    let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+    match v8::script_compiler::compile_module(caught, &mut source) {
+        Some(module) => Ok(module),
+        None => {
+            let thrown = caught.exception().filter(|_| !caught.has_terminated());
+            let place = caught
+                .message()
+                .and_then(|message| guest_error::place_in_words(caught, message));
+            let thrown = thrown.map(|thrown| v8::Global::new(caught, thrown));
+            let mut end = why(caught);
+            if let (End::Error(error), Some(place)) = (&mut end, place) {
+                error.stack = place;
+            }
+            Err(Failure { end, thrown })
+        }
+    }
+}
+
+/// Compiles what `module`, whose name is `name`, imports, and what that imports, and so on.
+fn load_imports(
+    scope: &mut v8::PinScope<'_, '_>,
+    module: v8::Local<v8::Module>,
+    name: Text,
+) -> Result<(), Failure> {
+    v8::scope!(let scope, scope);
+    let mut seen = HashSet::new();
+    let mut waiting = vec![(v8::Local::new(scope, module), name)];
+    while let Some((module, name)) = waiting.pop() {
+        let requests = module.get_module_requests();
+        for index in 0..requests.length() {
+            let request = requests
+                .get(scope, index)
+                .expect("the index is below the length")
+                .cast::<v8::ModuleRequest>();
+            let wanted = plain_import(
+                request.get_phase(),
+                request.get_import_attributes().length(),
+            )
+            .and_then(|()| find(scope, request.get_specifier()));
+            let (key, text) = wanted.map_err(|mut error| {
+                let place = module.source_offset_to_location(request.get_source_offset());
+                error.stack = format!(
+                    "at {name}:{}:{}",
+                    place.get_line_number() + 1,
+                    place.get_column_number() + 1
+                );
+                error
+            })?;
+            let name = in_text(scope, request.get_specifier());
+            let module = compile_once(scope, &key, &text, &name)?;
+            // An earlier `import()` may have compiled it and then failed at what it imports.
+            if module.get_status() == v8::ModuleStatus::Uninstantiated && seen.insert(key) {
+                waiting.push((module, name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compile_once<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    key: &Name,
+    text: &Text,
+    name: &Text,
+) -> Result<v8::Local<'s, v8::Module>, Failure> {
+    if let Some(module) = modules(scope).compiled(scope, key) {
+        return Ok(module);
+    }
+    let module = compile(scope, text, name)?;
+    let kept = v8::Global::new(scope, module);
+    let mut compiled = modules(scope).compiled.borrow_mut();
+    compiled.insert(key.clone(), kept);
+    Ok(module)
+}
+
+fn in_text(scope: &v8::PinScope<'_, '_>, name: v8::Local<v8::String>) -> Text {
+    Text::from(name.to_rust_string_lossy(scope))
+}
+
+/// The text of the module a program asks for.
+fn find(
+    scope: &v8::PinScope<'_, '_>,
+    specifier: v8::Local<v8::String>,
+) -> Result<(Name, Text), GuestError> {
+    let modules = modules(scope);
+    let length = specifier.length();
+    if length <= modules.longest {
+        let name = units(scope, specifier);
+        if let Some(text) = modules.texts.get(&name) {
+            return Ok((name, text.clone()));
+        }
+    }
+    let mut start = vec![0; length.min(200)];
+    specifier.write_v2(scope, 0, &mut start, v8::WriteFlags::empty());
+    let cut = if length > start.len() { "…" } else { "" };
+    Err(GuestError::ours(
+        "Error",
+        format!(
+            "Cannot find the module \"{}{cut}\". A program can import only what `modules` holds, \
+             by its exact name.",
+            String::from_utf16_lossy(&start)
+        ),
+    ))
+}
+
+fn units(scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>) -> Name {
+    let mut units = vec![0; text.length()].into_boxed_slice();
+    text.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    units
+}
+
+/// `import … with { … }`, `import source` and `import defer` would mean something else than the
+/// import they look like.
+fn plain_import(phase: v8::ModuleImportPhase, attributes: usize) -> Result<(), GuestError> {
+    if phase == v8::ModuleImportPhase::kEvaluation && attributes == 0 {
+        return Ok(());
+    }
+    Err(GuestError::ours(
+        "SyntaxError",
+        "Only plain imports work here: no `with { … }`, no `import source` and no `import defer`."
+            .into(),
+    ))
+}
+
+/// Links the modules. All of them were compiled by [`load_imports`].
+pub(crate) fn instantiate(
+    scope: &mut v8::PinScope<'_, '_>,
+    module: v8::Local<v8::Module>,
+) -> Result<(), End> {
+    v8::tc_scope!(let caught, scope);
+    match module.instantiate_module(caught, resolve) {
+        Some(true) => Ok(()),
+        _ => Err(why(caught)),
+    }
+}
+
+fn resolve<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    _: v8::Local<'s, v8::FixedArray>,
+    _: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // SAFETY: V8 calls this with the context it links the modules in.
+    v8::callback_scope!(unsafe scope, context);
+    let name = units(scope, specifier);
+    modules(scope).compiled(scope, &name)
+}
+
+/// `import()`. The modules are found and compiled at once, so that an error has the place of the call.
+/// They are linked and run in a job, as the language says: now one of them may be running, and V8 ends
+/// the process if it is asked to run it again.
+pub(crate) fn import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _: v8::Local<'s, v8::Data>,
+    _: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    match load(scope, specifier, attributes.length()) {
+        Ok(()) => {
+            let import = v8::Array::new_with_elements(scope, &[resolver.into(), specifier.into()]);
+            let job = v8::Function::builder(run_import)
+                .data(import.into())
+                .build(scope)?;
+            scope.enqueue_microtask(job);
+        }
+        Err(Failure {
+            end: End::Error(error),
+            thrown,
+        }) => {
+            let thrown = match thrown {
+                Some(thrown) => v8::Local::new(scope, thrown),
+                None => error.to_exception(scope)?,
+            };
+            // An error of `import()` itself has none: its place is the call.
+            if !error.stack.is_empty() {
+                guest_error::set_place(scope, thrown, &error.stack)?;
+            }
+            resolver.reject(scope, thrown)?;
+        }
+        // V8 goes on with the termination.
+        Err(_) => return None,
+    }
+    Some(resolver.get_promise(scope))
+}
+
+fn load(
+    scope: &mut v8::PinScope<'_, '_>,
+    specifier: v8::Local<v8::String>,
+    attributes: usize,
+) -> Result<(), Failure> {
+    plain_import(v8::ModuleImportPhase::kEvaluation, attributes)?;
+    let (key, text) = find(scope, specifier)?;
+    let name = in_text(scope, specifier);
+    let module = compile_once(scope, &key, &text, &name)?;
+    if module.get_status() == v8::ModuleStatus::Uninstantiated {
+        load_imports(scope, module, name)?;
+    }
+    Ok(())
+}
+
+/// The data of the functions below is an array that the program cannot reach: the resolver of the
+/// promise that `import()` gave, and the name of the module or its namespace.
+fn parts<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+) -> Option<(v8::Local<'s, v8::PromiseResolver>, v8::Local<'s, v8::Value>)> {
+    let import = args.data().cast::<v8::Array>();
+    let resolver = import.get_index(scope, 0)?;
+    // SAFETY: `import` and `run_import` put a resolver there, and the program cannot reach the array.
+    let resolver = unsafe { v8::Local::<v8::PromiseResolver>::cast_unchecked(resolver) };
+    Some((resolver, import.get_index(scope, 1)?))
+}
+
+fn run_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _: v8::ReturnValue,
+) {
+    let Some((resolver, specifier)) = parts(scope, &args) else {
+        return;
+    };
+    let name = units(scope, specifier.cast());
+    let Some(module) = modules(scope).compiled(scope, &name) else {
+        return;
+    };
+    let failed = {
+        v8::tc_scope!(let caught, scope);
+        match link_and_run(caught, resolver, module) {
+            Some(()) => return,
+            // V8 goes on with it. Rejecting would give the program another turn.
+            None if caught.has_terminated() => return,
+            None => caught.exception(),
+        }
+    };
+    if let Some(error) = failed {
+        resolver.reject(scope, error);
+    }
+}
+
+fn link_and_run<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    resolver: v8::Local<'s, v8::PromiseResolver>,
+    module: v8::Local<'s, v8::Module>,
+) -> Option<()> {
+    if module.get_status() == v8::ModuleStatus::Uninstantiated {
+        module.instantiate_module(scope, resolve)?;
+    }
+    let evaluated = module.evaluate(scope)?.cast::<v8::Promise>();
+    let data = [resolver.into(), module.get_module_namespace()];
+    let data = v8::Array::new_with_elements(scope, &data).into();
+    let give = v8::Function::builder(give_namespace)
+        .data(data)
+        .build(scope)?;
+    let fail = v8::Function::builder(give_error).data(data).build(scope)?;
+    // V8's own `then`: it asks nothing the program put on `Promise.prototype`.
+    evaluated.then2(scope, give, fail).map(|_| ())
+}
+
+fn give_namespace<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _: v8::ReturnValue,
+) {
+    if let Some((resolver, namespace)) = parts(scope, &args) {
+        resolver.resolve(scope, namespace);
+    }
+}
+
+fn give_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _: v8::ReturnValue,
+) {
+    if let Some((resolver, _)) = parts(scope, &args) {
+        resolver.reject(scope, args.get(0));
+    }
+}

@@ -33,6 +33,7 @@ pub enum Kind {
     Unavailable = 17,
     Call = 18,
     Ended = 19,
+    Leaving = 20,
 }
 
 impl Kind {
@@ -205,7 +206,9 @@ pub(crate) fn read<'a>(kind: Kind, body: &'a [u8]) -> Result<ToWorker<'a>, Viola
         Kind::Bytes => return Ok(ToWorker::Bytes),
         Kind::Environment => return Ok(ToWorker::Environment),
         Kind::Release => ToWorker::Release,
-        Kind::Unavailable | Kind::Call | Kind::Ended => return Err(Violation::UnknownKind),
+        Kind::Unavailable | Kind::Call | Kind::Ended | Kind::Leaving => {
+            return Err(Violation::UnknownKind);
+        }
     };
     reader.end()?;
     Ok(message)
@@ -324,6 +327,10 @@ pub enum Outcome<'a> {
     Environment(&'a [u8]),
     /// The setup left something that cannot be stored. The text says what.
     CannotBeKept(&'a str),
+    /// Nothing of the run or the preparation has begun, and nothing will: it came after this
+    /// process had said that it is [leaving](crate::Session::leave). The service gives it to another
+    /// process.
+    NotBegun,
 }
 
 /// Time a program took, in milliseconds.
@@ -396,6 +403,7 @@ impl<'a> Ended<'a> {
                 body.push(7);
                 put_text(body, message, MAX_ERROR_TEXT);
             }
+            Outcome::NotBegun => body.push(8),
         }
         Self(body)
     }

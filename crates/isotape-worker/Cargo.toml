@@ -5,11 +5,26 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+default-run = "isotape-worker"
 
 [features]
 default = ["ptrcomp"]
 ptrcomp = ["isotape-core/ptrcomp"]
+# Changes nothing in `isotape-worker`. It adds the second program below, which the tests need on a
+# system that has no sandbox yet.
+unlocked-for-tests = []
+
+[[bin]]
+name = "isotape-worker"
+path = "src/main.rs"
+
+[[bin]]
+name = "isotape-worker-unlocked"
+path = "src/unlocked.rs"
+required-features = ["unlocked-for-tests"]
 
 [dependencies]
 isotape-core.workspace = true
-serde_json = "1"
+isotape-protocol.workspace = true
+isotape-sandbox.workspace = true
+libc = "0.2"

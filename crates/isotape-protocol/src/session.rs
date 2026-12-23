@@ -16,6 +16,7 @@ enum Object {
 #[derive(Debug, Default)]
 pub struct Session {
     greeted: bool,
+    leaving: bool,
     /// Runs and preparations, with the host calls that wait for an answer.
     runs: HashMap<u32, HashSet<u32>>,
     objects: HashMap<u32, Object>,
@@ -93,6 +94,17 @@ impl Session {
     #[must_use]
     pub fn ended(&mut self, run: u32) -> bool {
         self.runs.remove(&run).is_some()
+    }
+
+    /// Before [`Kind::Leaving`] is sent, with id 0 and an empty body: the service gives this
+    /// process nothing more. False if that has been said already.
+    ///
+    /// What the service had sent before it read this still comes out of [`Session::receive`]. A run
+    /// or a preparation among it ends as [`Outcome::NotBegun`](crate::Outcome::NotBegun). The service
+    /// ends the process when nothing is left in it. The process ends itself after 10 seconds.
+    #[must_use]
+    pub fn leave(&mut self) -> bool {
+        !std::mem::replace(&mut self.leaving, true)
     }
 
     fn begin(&mut self, run: u32) -> Result<(), Violation> {

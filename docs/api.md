@@ -117,7 +117,9 @@ export interface RunOptions {
 promise. Changing them afterwards has no effect, also when the run is still waiting. Only the `signal` stays
 connected.
 
-When `run` settles, the program has stopped: none of its code runs any more.
+When `run` settles, the program has stopped: none of its code runs any more. The one exception is a
+program that V8 cannot stop, see [limits](#limits): it may stay busy until its process ends, 10 seconds later at the
+latest. It cannot call your functions any more, nor write output.
 
 `tenant` is any non-empty string: an account id, a session id. Two calls with the same string say
 "these two may share a process". It has to be unique across your whole service: if agents are numbered
@@ -381,19 +383,24 @@ export interface Limits {
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 4094: what it stores, no larger than the
   two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
-- **Time limits stop a program within one second.** V8 is told to stop at the limit. A few built-in
-  operations, such as filling an enormous array, do not react; after one second isotape ends the
-  whole process. The run still reports its limit; other runs in that process are `'lost'`.
-- **Memory limits are checked as memory is taken.** One very large allocation can end the whole
-  process before V8 can stop the program alone. The run still reports `'memory'`; other runs in that
-  process are `'lost'`. How far memory can pass the limit is not written here yet: it will be, as a
-  measured bound, before the first release.
+- **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
+  operations, such as filling an enormous array, do not react. After one second the run reports its limit
+  all the same, and its process takes no new runs. The others in it have 10 seconds to finish; those that do
+  not are `'lost'`. Until then the program may go on, but only inside its isolate.
+- **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
+  the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
+  modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
+  until its stack is full. If that happens just where V8 takes memory, which a program can aim at, nothing in the
+  process goes on: it ends 10 seconds later, and all in it are `'lost'`. A module that imports the next one in
+  a chain that long gets a `RangeError`. How far
+  memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
+  release.
 - V8 also holds memory neither limit counts, such as compiled WebAssembly. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
   `'lost'`.
-- `cpuMs` counts the thread the program runs on. V8's own background threads, which compile and
-  collect garbage, are not in it.
+- `cpuMs` counts the thread the program runs on. Compiling its JavaScript happens there and counts. V8's own
+  background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each
@@ -662,7 +669,7 @@ export interface CloseOptions {
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
-  stopped as for a time limit, within one second, and resolves when it has stopped and your event loop is
+  stopped as for a time limit, and resolves within one second, or as soon after as your event loop is
   free. If the run had already ended, its result stands.
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet

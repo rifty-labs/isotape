@@ -1,39 +1,42 @@
 //! Alone in its file, and so in its process: it takes most of the heap a process has.
 #![cfg(feature = "ptrcomp")]
 
-use std::time::Duration;
+mod common;
 
-use isotape_core::{Error, Limit, Limits, Outcome, Program, Worker};
+use common::{Outcome, start};
+use isotape_core::{Error, HEAP_CUSHION, Limits, Program};
 
+/// All heaps of a process, less what V8 keeps for itself.
+const ALL: usize = 3584 << 20;
+
+fn with_heap(code: &str, heap_bytes: usize) -> Program {
+    Program::new(code).limits(Limits {
+        heap_bytes,
+        ..Limits::default()
+    })
+}
+
+/// Whoever starts runs counts the share of a run as free once its end was said. The isolate may
+/// still be there then: the next run waits, and is not refused.
 #[test]
-fn programs_that_could_need_more_heap_than_v8_has_do_not_start() {
-    let program = |source: &str, heap_bytes, wall_time| {
-        Program::new(source).limits(Limits {
-            heap_bytes,
-            wall_time,
-            ..Limits::default()
-        })
-    };
-    let hour = Duration::from_secs(3600);
-    let mut worker = Worker::new();
-
-    // V8 cannot stop this one, so it keeps its share.
-    let lost = program(
-        "[].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
-        Limits::MAX_HEAP_BYTES,
-        Duration::from_millis(100),
-    );
-    let report = worker.run(&lost).unwrap();
-    assert_eq!(report.outcome, Outcome::Limit(Limit::WallTime));
-    assert!(report.leaked);
-
-    let large = program("1", Limits::MAX_HEAP_BYTES, hour);
-    assert!(matches!(worker.run(&large), Err(Error::NoHeapLeft { .. })));
-
-    // What fits runs, and gives its share back every time.
-    let fits = program("1", Limits::MAX_HEAP_BYTES / 2, hour);
-    for _ in 0..3 {
-        let report = worker.run(&fits).unwrap();
-        assert_eq!(report.outcome, Outcome::Value(Some("1".into())));
+fn a_run_gets_the_heap_of_the_one_that_ended() {
+    let largest = Limits::MAX_HEAP_BYTES;
+    let rest = ALL - largest - 2 * HEAP_CUSHION;
+    let mut old = Vec::new();
+    for _ in 0..20 {
+        let waits = "await new Promise((done) => isotape.startTimer(done, 1e9))";
+        let large = start(with_heap(waits, largest)).unwrap();
+        let small = start(with_heap(waits, rest)).unwrap();
+        // Not a byte is left.
+        let refused = start(with_heap("export default 1", Limits::MIN_HEAP_BYTES));
+        assert!(matches!(refused, Err(Error::NoHeapLeft { left: 0, .. })));
+        for run in [large, small] {
+            run.cancel();
+            assert_eq!(run.end().outcome, Outcome::Cancelled);
+            old.push(run);
+        }
+    }
+    for run in old {
+        run.gone();
     }
 }

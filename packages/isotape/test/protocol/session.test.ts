@@ -49,6 +49,8 @@ const cancelled = hex("03");
 const ok = hex("00 00");
 const failedSetup = hex("01 00 00 00 00");
 const stored = hex("06 01 aa");
+const notBegun = hex("08");
+const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
 
 function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0): Buffer {
   const bytes = body((writer) => {
@@ -129,11 +131,43 @@ test("a worker that cannot run programs says so", () => {
   }
 });
 
+test("a worker that is leaving ends what it has, and takes nothing more", () => {
+  const { session, start } = open();
+  const [first, second, third] = [start(), start(), start()];
+  assert.deepEqual(receive(session, leaving), [{ type: "leaving" }]);
+  assert.throws(() => start(), /is leaving/);
+  assert.throws(() => session.prepare({ trustedCode: "x", modules: [], limits }), /is leaving/);
+  // Runs beside it go on, and answers still go there.
+  receive(session, call(first, 1, 0));
+  assert.ok(session.answer(first, 1, { type: "failed" }));
+  assert.equal(receive(session, ended(first, ok), ended(second, notBegun)).length, 2);
+  assert.ok(session.cancel(third));
+  refuses(session, "out-of-order", leaving);
+});
+
+test("only a worker that is leaving hands a run back", () => {
+  const { session, start } = open();
+  refuses(session, "out-of-order", ended(start(), notBegun));
+  const { session: setups } = open();
+  const { run } = setups.prepare({ trustedCode: "x", modules: [], limits });
+  assert.equal(receive(setups, leaving, ended(run, notBegun)).length, 2);
+});
+
+test("`leaving` is about no run, is empty, and comes after the greeting", () => {
+  refuses(new Session(noSharedBytes), "no-hello", leaving);
+  refuses(open().session, "out-of-order", wire(cutBody(Kind.leaving, 1, new Uint8Array(0))));
+  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.leaving, 0, new Uint8Array(1))));
+  const { session } = open();
+  receive(session, leaving);
+  refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 0, hex("00 02 78"))));
+});
+
 test("a run that has called did run", () => {
-  for (const outcome of [hex("04"), hex("05 01 01")]) {
+  for (const outcome of [hex("04"), hex("05 01 01"), notBegun]) {
     const { session, start } = open();
-    receive(session, ended(start(), outcome));
-    const run = start();
+    const [first, run] = [start(), start()];
+    if (outcome === notBegun) receive(session, leaving);
+    receive(session, ended(first, outcome));
     receive(session, call(run, 1, 0));
     session.answer(run, 1, { type: "failed" });
     refuses(session, "out-of-order", ended(run, outcome));
@@ -141,7 +175,7 @@ test("a run that has called did run", () => {
 });
 
 test("kinds that do not go to the service", () => {
-  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 20, 0xffff]) {
+  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 21, 0xffff]) {
     const { session, start } = open();
     refuses(session, "unknown-kind", wire(cutBody(kind, start(), ok)));
   }
@@ -440,7 +474,7 @@ test("large bytes and inputs are cut without a copy", () => {
 
 test("any messages give an event or a ProtocolError", () => {
   const { count, random } = cases(20_000);
-  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended];
+  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving];
   for (let i = 0; i < count; i++) {
     const { session, start } = open();
     const run = start();

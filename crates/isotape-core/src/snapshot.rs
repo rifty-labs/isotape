@@ -1,17 +1,16 @@
-use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
+
+use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
 use crate::control::Control;
 use crate::isolate;
 use crate::limits::Limits;
 use crate::ops::{self, Rejected};
-use crate::outcome::{Limit, Outcome};
 use crate::program::Program;
-use crate::run::{self, Ended};
-use crate::worker::Worker;
+use crate::run::{self, End, Outlet};
 use crate::{Error, engine, uncounted};
 
 /// The state of a context after some source ran in it. Programs start from it instead of
@@ -21,12 +20,23 @@ use crate::{Error, engine, uncounted};
 /// every program that starts from the snapshot.
 ///
 /// ```
-/// use isotape_core::{Outcome, Program, Snapshot, Worker};
+/// use isotape_core::{Program, Snapshot};
 ///
-/// let snapshot = Snapshot::build("globalThis.greet = (name) => `hello ${name}`")?;
-/// let report = Worker::new().run(&Program::new("greet('you')").snapshot(&snapshot))?;
-/// assert_eq!(report.outcome, Outcome::Value(Some("\"hello you\"".into())));
-/// # Ok::<(), isotape_core::Error>(())
+/// # use std::sync::mpsc;
+/// # struct End(mpsc::Sender<Vec<u8>>);
+/// # impl isotape_core::Outlet for End {
+/// #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
+/// #     fn leaving(&self) {}
+/// #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
+/// #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
+/// # }
+/// # let (end, ended) = mpsc::channel();
+/// let snapshot = Snapshot::build("globalThis.double = (number) => number * 2")?;
+/// let program = Program::new("export default double(21)").snapshot(&snapshot);
+/// isotape_core::start(program, End(end))?; // `End` as in the example of the crate
+/// // Finished, with the whole number 42.
+/// assert_eq!(ended.recv()?[..3], [0, 4, 84]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
 /// V8 cannot store everything. When it meets something it cannot store or load again, such as
@@ -63,7 +73,7 @@ impl Snapshot {
     ///
     /// V8 ends the process if the source leaves more than about 1 GiB.
     pub fn build(source: &str) -> Result<Self, Error> {
-        engine::start();
+        engine::start(engine::abort);
         // On a thread of its own: V8 wants isolates on one thread to nest, and the caller may
         // be inside another one.
         let mut snapshot = thread::scope(|threads| {
@@ -73,7 +83,7 @@ impl Snapshot {
                 .spawn_scoped(threads, || build(source))
                 .map_err(|error| Error::System("a thread", error))?
                 .join()
-                .map_err(|_| Error::RunThreadPanicked)?
+                .map_err(|_| Error::ThreadPanicked)?
         })?;
         snapshot.prove_needs()?;
         Ok(snapshot)
@@ -92,22 +102,27 @@ impl Snapshot {
                 heap_bytes: Limits::heap_bytes_for_old(tried).min(most.heap_bytes),
                 array_buffer_bytes: self.needs.array_buffer_bytes,
                 wall_time: Duration::MAX,
+                cpu_time: Duration::MAX,
                 ..Limits::default()
             };
-            let empty = Program::new("").snapshot(self).limits(limits);
+            let empty = Program::new("export default 0")
+                .snapshot(self)
+                .limits(limits);
+            let (says_end, end) = mpsc::channel();
             // Refused here if it needs more than any run can have.
-            match Worker::new().run(&empty)?.outcome {
-                Outcome::Value(_) => return Ok(()),
-                Outcome::Error(error) => return Err(Error::SnapshotSource(error)),
-                Outcome::Limit(Limit::Heap) => {
+            run::start(empty, Proof(says_end))?;
+            let ended = end.recv().map_err(|_| Error::ThreadPanicked)?;
+            match ended[..] {
+                // A value.
+                [0, ..] => return Ok(()),
+                // The limit `memory`, or no room for the input.
+                [2, 0, ..] | [4, ..] => {
                     let more = tried + tried / 16;
                     let room = most.old_heap_bytes();
                     self.needs.heap_bytes = if tried < room { more.min(room) } else { more };
                 }
-                Outcome::Limit(_) => {
-                    let error = io::ErrorKind::OutOfMemory.into();
-                    return Err(Error::System("memory to start from the snapshot", error));
-                }
+                // An error, or the process is about to end, maybe for the program before this one.
+                _ => return Err(Error::SnapshotNotProven),
             }
         }
     }
@@ -166,10 +181,14 @@ fn build(source: &str) -> Result<Snapshot, Error> {
         let scope = &mut v8::ContextScope::new(scope, context);
         let ready = uncounted::close_for_snapshot(scope).and_then(|()| ops::install(scope));
         let ran = match ready {
-            Some(()) => {
-                run::evaluate(scope, source, "setup.js", &Control::new(Duration::MAX)).map(|_| ())
-            }
-            None => Err(Ended::Stopped),
+            Some(()) => run::evaluate(
+                scope,
+                source,
+                "setup.js",
+                &Control::new(Duration::MAX, Duration::MAX),
+            )
+            .map(|_| ()),
+            None => Err(End::Stopped),
         };
         (ran, uncounted::names_are_free(scope))
     };
@@ -179,8 +198,8 @@ fn build(source: &str) -> Result<Snapshot, Error> {
 
     match ran {
         Ok(()) => {}
-        Err(Ended::Error(error)) => return Err(Error::SnapshotSource(error)),
-        Err(Ended::Stopped | Ended::ResultSize) => return Err(Error::SnapshotNotWritten),
+        Err(End::Error(error)) => return Err(Error::SnapshotSource(error)),
+        Err(End::Stopped | End::TooLarge) => return Err(Error::SnapshotNotWritten),
     }
     if names_are_free != Some(true) {
         return Err(Error::SnapshotReservedName);
@@ -192,6 +211,24 @@ fn build(source: &str) -> Result<Snapshot, Error> {
     };
     snapshot.needs = load(&snapshot)?;
     Ok(snapshot)
+}
+
+/// The empty program calls nothing; only its end is of interest.
+struct Proof(mpsc::Sender<Vec<u8>>);
+
+impl Outlet for Proof {
+    fn call(&self, _: u32, _: &mut Vec<u8>) {}
+
+    fn leaving(&self) {}
+
+    fn ended(&self, body: Vec<u8>) {
+        // If nobody waits any more there is nobody to tell.
+        let _ = self.0.send(body);
+    }
+
+    fn broken(&self, violation: Violation) -> ! {
+        unreachable!("our own input: {violation}")
+    }
 }
 
 /// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
@@ -238,8 +275,13 @@ mod tests {
             heap_bytes: Limits::heap_bytes_for_old(snapshot.needs.heap_bytes),
             ..Limits::default()
         };
-        let program = Program::new("m.size").snapshot(&snapshot).limits(limits);
-        let report = Worker::new().run(&program).unwrap();
-        assert_eq!(report.outcome, Outcome::Value(Some("300000".into())));
+        let program = Program::new("export default m.size")
+            .snapshot(&snapshot)
+            .limits(limits);
+        let (says_end, end) = mpsc::channel();
+        run::start(program, Proof(says_end)).unwrap();
+        // A value: a whole number, written as a varint of twice as much.
+        let ended = end.recv().unwrap();
+        assert_eq!(ended[..5], [0, 4, 0xc0, 0xcf, 0x24], "{ended:?}");
     }
 }

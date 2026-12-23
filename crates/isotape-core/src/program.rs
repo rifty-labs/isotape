@@ -1,41 +1,90 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use isotape_protocol::{Code, EncodedValue};
+
 use crate::Error;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytes;
 use crate::snapshot::Snapshot;
+use crate::text::Text;
 
 /// A program and what it runs with. Cheap to clone.
-///
-/// The source is a classic script. Its result is the value of its last expression; if that is
-/// a promise, the run goes on until the promise settles. Timers still waiting then are
-/// dropped.
-///
-/// ```
-/// use isotape_core::{Outcome, Program, Worker};
-///
-/// let mut worker = Worker::new();
-/// let report = worker.run(&Program::new("[1, 2, 3].map((n) => n * 2)"))?;
-/// assert_eq!(report.outcome, Outcome::Value(Some("[2,4,6]".into())));
-/// # Ok::<(), isotape_core::Error>(())
-/// ```
 #[derive(Clone)]
 pub struct Program {
-    pub(crate) source: Arc<str>,
+    pub(crate) code: Text,
+    pub(crate) modules: Vec<(Text, Text)>,
+    pub(crate) host: Vec<Text>,
+    pub(crate) input: Input,
     pub(crate) limits: Limits,
     pub(crate) snapshot: Option<Snapshot>,
     pub(crate) shared_bytes: HashMap<Arc<str>, SharedBytes>,
 }
 
-impl Program {
-    pub fn new(source: impl Into<Arc<str>>) -> Self {
+/// A value of the wire protocol, not looked at yet.
+#[derive(Clone)]
+pub struct Input {
+    message: Arc<Vec<u8>>,
+    at: usize,
+}
+
+impl Input {
+    /// The value that starts at `at` and goes to the end of `message`.
+    pub fn in_message(message: &Arc<Vec<u8>>, at: usize) -> Self {
         Self {
-            source: source.into(),
+            message: message.clone(),
+            at,
+        }
+    }
+
+    pub(crate) fn value(&self) -> EncodedValue<'_> {
+        EncodedValue::at(&self.message, self.at)
+    }
+}
+
+/// How a host call ended.
+pub enum Answer {
+    /// The function returned this.
+    Value(Input),
+    /// The function told the program what went wrong.
+    Error { message: Text, code: Code<Text> },
+    /// It failed, and the program learns no more than that.
+    Failed,
+}
+
+impl Program {
+    /// `code` is the source of an ES module.
+    pub fn new(code: impl Into<Text>) -> Self {
+        /// The tag of `undefined`.
+        const UNDEFINED: u8 = 0;
+        Self {
+            code: code.into(),
+            modules: Vec::new(),
+            host: Vec::new(),
+            input: Input::in_message(&Arc::new(vec![UNDEFINED]), 0),
             limits: Limits::default(),
             snapshot: None,
             shared_bytes: HashMap::new(),
         }
+    }
+
+    /// Let the program import `text` by this name.
+    pub fn module(mut self, name: impl Into<Text>, text: impl Into<Text>) -> Self {
+        self.modules.push((name.into(), text.into()));
+        self
+    }
+
+    /// Give the program a host function of this name. A call says which one by the number of
+    /// functions added before it.
+    pub fn host_function(mut self, name: impl Into<Text>) -> Self {
+        self.host.push(name.into());
+        self
+    }
+
+    /// The first argument of the program's function. Without it, `undefined`.
+    pub fn input(mut self, input: Input) -> Self {
+        self.input = input;
+        self
     }
 
     pub fn limits(mut self, limits: Limits) -> Self {

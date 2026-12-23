@@ -1,0 +1,230 @@
+//! The pipe to the service. Runs hand their messages in and never wait: what the pipe does not take
+//! at once goes out on a thread of its own.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, IoSlice, Write};
+use std::os::fd::AsRawFd;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD};
+
+use crate::end::end;
+
+pub struct Outbox {
+    /// Takes what there is room for and says so if there is none.
+    pipe: File,
+    lanes: Mutex<Lanes>,
+    /// There is something in the lanes.
+    filled: Condvar,
+}
+
+/// One for each run that has something waiting. Their frames take turns, so that no large message
+/// holds up the other runs. The first one's frame may be on its way: nothing may go before the rest
+/// of it.
+type Lanes = VecDeque<Lane>;
+
+struct Lane {
+    id: u32,
+    /// Go one after the other.
+    messages: VecDeque<Message>,
+}
+
+struct Message {
+    /// Of its current frame.
+    header: [u8; HEADER_BYTES],
+    body: Vec<u8>,
+    /// Bytes of the body in the frames that went out.
+    before: usize,
+    /// Bytes of the current frame that went out, its header included.
+    sent: usize,
+}
+
+impl Message {
+    fn new(kind: Kind, id: u32, body: Vec<u8>) -> Self {
+        let first = kind.frames(id, &body).next();
+        Self {
+            header: first.expect("every message has a frame").header,
+            body,
+            before: 0,
+            sent: 0,
+        }
+    }
+
+    fn is_out(&self) -> bool {
+        self.sent == 0 && self.before == self.body.len()
+    }
+
+    /// Writes the current frame, or what is left of it. False if the pipe is full.
+    fn write_frame(&mut self, mut pipe: &File) -> io::Result<bool> {
+        let rest = &self.body[self.before..];
+        let payload = &rest[..rest.len().min(MAX_PAYLOAD)];
+        // All headers of a message are the same but for this.
+        self.header[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        while self.sent < HEADER_BYTES + payload.len() {
+            let pieces = [
+                IoSlice::new(&self.header[self.sent.min(HEADER_BYTES)..]),
+                IoSlice::new(&payload[self.sent.saturating_sub(HEADER_BYTES)..]),
+            ];
+            match pipe.write_vectored(&pieces) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => self.sent += written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.before += payload.len();
+        self.sent = 0;
+        Ok(true)
+    }
+}
+
+impl Outbox {
+    /// `pipe` must be in non-blocking mode.
+    pub fn new(pipe: File) -> Self {
+        Self {
+            pipe,
+            lanes: Mutex::default(),
+            filled: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Lanes> {
+        self.lanes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends a message after all others with this id. Takes `body` if it cannot go out at once;
+    /// otherwise its memory stays with the caller.
+    pub fn send(&self, kind: Kind, id: u32, body: &mut Vec<u8>) {
+        let mut message = Message::new(kind, id, std::mem::take(body));
+        let mut lanes = self.lock();
+        if lanes.is_empty() {
+            self.write(&mut message);
+            if message.is_out() {
+                *body = message.body;
+                return;
+            }
+            self.filled.notify_one();
+        }
+        match lanes.iter_mut().find(|lane| lane.id == id) {
+            Some(lane) => lane.messages.push_back(message),
+            None => lanes.push_back(Lane {
+                id,
+                messages: [message].into(),
+            }),
+        }
+    }
+
+    /// Sends a message without a body before everything that has not begun to go out.
+    pub fn send_first(&self, kind: Kind, id: u32) {
+        let mut lanes = self.lock();
+        let begun = lanes.front().is_some_and(|lane| lane.messages[0].sent > 0);
+        let lane = Lane {
+            id,
+            messages: [Message::new(kind, id, Vec::new())].into(),
+        };
+        lanes.insert(usize::from(begun), lane);
+        self.filled.notify_one();
+    }
+
+    fn write(&self, message: &mut Message) -> bool {
+        match message.write_frame(&self.pipe) {
+            Ok(wrote) => wrote,
+            Err(error) => end(&format!("the service does not take messages: {error}")),
+        }
+    }
+
+    /// Writes what waits, for ever. For one thread.
+    pub fn write_out(&self) -> ! {
+        let mut lanes = self.lock();
+        loop {
+            let Some(lane) = lanes.front_mut() else {
+                lanes = self
+                    .filled
+                    .wait(lanes)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            if !self.write(&mut lane.messages[0]) {
+                drop(lanes);
+                self.wait_for_room();
+                lanes = self.lock();
+                continue;
+            }
+            if lane.messages[0].is_out() {
+                lane.messages.pop_front();
+            }
+            if lane.messages.is_empty() {
+                lanes.pop_front();
+            } else {
+                lanes.rotate_left(1);
+            }
+        }
+    }
+
+    fn wait_for_room(&self) {
+        let mut pipe = libc::pollfd {
+            fd: self.pipe.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pipe` is one valid entry. Whatever ends the wait, the next write finds out.
+        unsafe { libc::poll(&mut pipe, 1, -1) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    use isotape_protocol::FrameReader;
+
+    use super::*;
+
+    /// Runs with ids 1 to 3 send large and small messages while the other side does not read. All
+    /// arrive whole, in order for each id, and the small ones do not wait for the large.
+    #[test]
+    fn large_messages_do_not_hold_up_others_and_every_id_keeps_its_order() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
+        let outbox: &'static Outbox = Box::leak(Box::new(outbox));
+        let large = |byte| vec![byte; 3 << 20];
+        outbox.send(Kind::Call, 1, &mut large(1));
+        outbox.send(Kind::Call, 2, &mut large(2));
+        outbox.send(Kind::Ended, 1, &mut vec![3]);
+        outbox.send(Kind::Ended, 3, &mut vec![4]);
+        outbox.send_first(Kind::Leaving, 0);
+        std::thread::spawn(|| outbox.write_out());
+
+        let mut reader = FrameReader::new(theirs.take(1 << 40));
+        let mut seen = Vec::new();
+        while seen.len() < 5 {
+            let header = reader.next_frame().unwrap().unwrap();
+            if let Some(body) = reader.body(header, u32::MAX).unwrap() {
+                let first = body.first().copied().unwrap_or(0);
+                assert!(body.iter().all(|&byte| byte == first));
+                seen.push((header.id, first, body.len()));
+            }
+        }
+        let whole = 3 << 20;
+        assert_eq!(seen[..2], [(0, 0, 0), (3, 4, 1)]);
+        let place = |message| seen.iter().position(|&other| other == message);
+        assert!(place((1, 1, whole)).unwrap() < place((1, 3, 1)).unwrap());
+        assert!(place((2, 2, whole)).is_some());
+    }
+
+    #[test]
+    fn the_memory_of_a_message_that_went_out_is_used_again() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
+        let mut body = Vec::with_capacity(100);
+        body.push(1);
+        let memory = body.as_ptr();
+        outbox.send(Kind::Call, 1, &mut body);
+        assert_eq!((body.as_ptr(), body.capacity()), (memory, 100));
+    }
+}

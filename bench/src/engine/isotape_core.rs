@@ -1,16 +1,37 @@
 //! isotape's core, called from Rust as a consumer would.
 
+use std::sync::mpsc;
 use std::time::Duration;
 
-use isotape_core::{Limits, Outcome, Program, SharedBytes, Snapshot, Worker};
+use isotape_core::{Limits, Outlet, Program, SharedBytes, Snapshot};
+use isotape_protocol::Violation;
 
 use super::Side;
 use crate::scenarios::Scenario;
 
 pub struct IsotapeCore {
-    worker: Worker,
     snapshot: Option<Snapshot>,
     shared: Vec<(String, SharedBytes)>,
+}
+
+/// Gone when nothing of the run is left, its isolate included.
+struct End(mpsc::Sender<Vec<u8>>);
+
+impl Outlet for End {
+    fn call(&self, _: u32, _: &mut Vec<u8>) {
+        unreachable!("no scenario has host functions");
+    }
+    fn leaving(&self) {
+        // A panic would end only the thread that reports, and `run` would wait for ever.
+        eprintln!("a program did not stop, or V8 could not go on with it");
+        std::process::abort();
+    }
+    fn ended(&self, body: Vec<u8>) {
+        self.0.send(body).expect("`run` waits");
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("no scenario has an input: {violation}");
+    }
 }
 
 impl Side for IsotapeCore {
@@ -29,17 +50,22 @@ impl Side for IsotapeCore {
             names.map(|n| (format!("b{n}"), bytes.clone())).collect()
         });
         Self {
-            worker: Worker::new(),
             snapshot,
             shared: shared.unwrap_or_default(),
         }
     }
 
+    /// A program is a module here. Its result leaves as JSON text, like that of the baseline.
     fn program(&self, scenario: &Scenario, source: &str) -> Program {
-        let mut program = Program::new(source).limits(Limits {
+        let module = match source {
+            "" => "export default undefined".into(),
+            expression => format!("export default JSON.stringify({expression})"),
+        };
+        let mut program = Program::new(module).limits(Limits {
             heap_bytes: scenario.heap_bytes,
-            // The limit is on, and far enough away for a debug build on a busy machine.
+            // The limits are on, and far enough away for a debug build on a busy machine.
             wall_time: Duration::from_secs(60),
+            cpu_time: Duration::from_secs(60),
             ..Limits::default()
         });
         if let Some(snapshot) = &self.snapshot {
@@ -52,10 +78,30 @@ impl Side for IsotapeCore {
     }
 
     fn run(&mut self, program: &Program) -> Option<String> {
-        let report = self.worker.run(program).expect("the program can start");
-        match report.outcome {
-            Outcome::Value(json) => json,
-            other => panic!("the program did not finish: {other:?}"),
+        let (end, ended) = mpsc::channel();
+        drop(isotape_core::start(program.clone(), End(end)).expect("the program can start"));
+        let body = ended.recv().expect("every run has an end");
+        // The end comes before the isolate goes, and that counts too.
+        ended.recv().expect_err("a run has one end");
+        json(&body)
+    }
+}
+
+/// The value in a message `ended`: a string, or `undefined`. See docs/protocol.md.
+fn json(body: &[u8]) -> Option<String> {
+    let [0, value @ ..] = body else {
+        panic!("the program did not finish: {}", body.escape_ascii());
+    };
+    match value {
+        [0, ..] => None,
+        [7, rest @ ..] => {
+            let digits = 1 + rest.iter().take_while(|&&byte| byte >= 0x80).count();
+            let head = (rest[..digits].iter().rev())
+                .fold(0, |head, byte| head << 7 | usize::from(byte & 0x7f));
+            assert!(head % 2 == 0, "the results are plain text");
+            let text = &rest[digits..][..head / 2];
+            Some(String::from_utf8(text.to_vec()).expect("the results are ASCII"))
         }
+        _ => panic!("not a string: {}", body.escape_ascii()),
     }
 }
