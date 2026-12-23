@@ -60,12 +60,14 @@ export interface IsotapeOptions {
   its input: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
   limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
-  × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the shared bytes that
+  × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
+  collected, up to `outputBytes`; the shared bytes that
   runs write to, up to `byteLength` for each handle in each run, in whole memory pages; and the margin
   by which a program can pass its [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. What your
-  functions keep after their run has ended comes on top.
+  functions keep comes on top, and so does an argument they attach to an error they throw, because
+  `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When a new tenant needs a process and `maxProcesses` exist, the longest idle one is ended; if none is
   idle, the run waits. If you have more active tenants than `maxProcesses`, many runs pay for starting a
@@ -108,7 +110,8 @@ export interface RunOptions {
   Trying again is then safe.
 
 `run` reads and copies everything you pass, `input` and the `host` object included, before it returns its
-promise. Changing them afterwards has no effect, also when the run is still waiting.
+promise. Changing them afterwards has no effect, also when the run is still waiting. Only the `signal` stays
+connected.
 
 When `run` settles, the program has stopped: none of its code runs any more.
 
@@ -299,7 +302,7 @@ export interface HostError {
 export interface Usage {
   /** From the call of `run` to the start of the program: queue and process start. */
   readonly waitedMs: number;
-  /** From the start of the program to its end. */
+  /** From the start of the program to its end. Compiling its code is part of it. */
   readonly wallMs: number;
   /** Processor time of the program's thread. */
   readonly cpuMs: number;
@@ -388,9 +391,9 @@ export interface Limits {
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event loop.
   It counts the memory a value takes there, by a fixed rule that never counts too little. Every value
   costs 32 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each key of an
-  object costs 128. The bytes of a `Uint8Array`, of a bigint and of text come on top; text takes two bytes
-  a character where a string goes beyond Latin-1. isotape counts before it decodes, so nothing larger is
-  ever built.
+  object costs 128. The bytes of a `Uint8Array`, of a bigint and of text come on top; text takes two
+  bytes a character where a string goes beyond Latin-1. isotape counts before it decodes, so nothing
+  larger is ever built, and it builds objects so that gaps between numeric keys take no memory.
 - The arguments of all host calls in flight together stay under `valueBytes` too; a call that would pass it
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
@@ -528,15 +531,17 @@ const result = await isotape.run({
 - A program can change its copy, for instance replace `formatPrice` or `Array.prototype.map`. The
   next run gets the original again.
 - Setup may use `await` at the top level. It has no `host` and no `input`.
-- **What setup does not have:** `WebAssembly`, `SharedArrayBuffer` and `Temporal`. V8 adds them when a
-  program starts, also when the setup deleted or replaced them. Look them up on first use; to take them
-  away from programs, delete them in the run, before the program's code.
-- **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`, timers
-  still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error` or `globalThis`. Do
-  those on first use too. V8 has more it cannot keep, and it ends the process when it meets one, some only
-  when it loads the state again. So `prepare` also loads the state once. It rejects
-  `ISOTAPE_SETUP_FAILED` for all of these, for an error in the setup, and for a limit it reached; the
-  message says as much as V8 told.
+- **What setup does not have:** `WebAssembly`, `SharedArrayBuffer`, `Temporal`, and the newest functions of
+  `Iterator` and `Iterator.prototype`, such as `Iterator.concat`. V8 adds them when a program starts, also
+  when the setup deleted them. Look them up on first use; to take them away from programs, delete them in
+  the run, before the program's code. Do not fill in a missing `Iterator` function in the setup: V8 then
+  fails when it adds its own.
+- **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`,
+  timers still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error`,
+  `Iterator.prototype` or `globalThis`. Do those on first use too. V8 has more it cannot keep, and it
+  ends the process when it meets one, some only when it loads the state again. So `prepare` also loads
+  the state once. It rejects `ISOTAPE_SETUP_FAILED` for all of these, for an error in the setup, and for
+  a limit it reached; the message says as much as V8 told.
 - What setup computes from the clock or from randomness is the same in every run. The functions
   themselves (`Date.now`, `Math.random`) work afresh in each run, also where setup kept a reference.
 - An environment belongs to the `Isotape` that made it. Another one refuses it.
