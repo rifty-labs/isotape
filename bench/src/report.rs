@@ -42,6 +42,7 @@ pub struct Report {
 pub struct Limits {
     pub others_processors: f64,
     pub load_average: f64,
+    /// One more ends a run without a result.
     pub launches_thrown_away: usize,
 }
 

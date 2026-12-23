@@ -20,20 +20,22 @@ pub fn facts() -> Result<Machine, String> {
     })
 }
 
-/// How the processors are set, going by the first. The governor alone does not say: `powersave` is
-/// the lowest speed with one driver and the usual way to run with another.
+/// How the processors are set: what Linux says, under its own names, and not what we make of it.
+/// The same word means different things with different drivers, and one setting can overrule
+/// another. `cpu0` stands for all processors.
 fn power(read: impl Fn(&str) -> Option<String>) -> String {
     let settings = [
-        ("driver", "cpu0/cpufreq/scaling_driver"),
-        ("governor", "cpu0/cpufreq/scaling_governor"),
-        ("preference", "cpu0/cpufreq/energy_performance_preference"),
-        ("boost", "cpufreq/boost"),
-        // Intel's own driver has this instead, the other way round.
-        ("no_turbo", "intel_pstate/no_turbo"),
+        "cpu0/cpufreq/scaling_driver",
+        "cpu0/cpufreq/scaling_governor",
+        "cpu0/cpufreq/energy_performance_preference",
+        "cpu0/cpufreq/scaling_max_freq",
+        "cpu0/cpufreq/boost",
+        "cpufreq/boost",
+        "intel_pstate/no_turbo",
     ];
     let told = settings
         .iter()
-        .filter_map(|(name, file)| Some(format!("{name} {}", read(file)?.trim())));
+        .filter_map(|file| Some(format!("{file} {}", read(file)?.trim())));
     let told: Vec<String> = told.collect();
     if told.is_empty() {
         // Virtual machines often have none.
@@ -132,12 +134,15 @@ impl SharedBytes {
 mod tests {
     use super::*;
 
+    /// A power profile turns boost off for each processor and leaves the setting for all alone.
     #[test]
-    fn a_result_says_whether_boost_was_on() {
-        let with = |file: &'static str| power(move |asked| (asked == file).then(|| "1\n".into()));
-        assert_eq!(with("cpufreq/boost"), "boost 1");
-        assert_eq!(with("intel_pstate/no_turbo"), "no_turbo 1");
-        assert_eq!(with("nothing"), "unknown");
+    fn a_result_has_every_setting_under_the_name_linux_gives_it() {
+        let power = power(|file| match file {
+            "cpu0/cpufreq/boost" => Some("0\n".into()),
+            "cpufreq/boost" => Some("1\n".into()),
+            _ => None,
+        });
+        assert_eq!(power, "cpu0/cpufreq/boost 0, cpufreq/boost 1");
     }
 
     #[test]

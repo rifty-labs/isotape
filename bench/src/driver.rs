@@ -29,7 +29,8 @@ pub struct Plan {
     /// Times that all sides are started anew. Where a process lands in memory and on which
     /// processors moves its times more than one run differs from the next.
     pub launches: usize,
-    /// Samples a new process takes before the first that counts.
+    /// Samples a new process takes before the first that counts. Not in
+    /// [`Measure::NewProcess`].
     #[serde(rename = "warm_up_samples")]
     pub warm_up: usize,
     /// Samples that count per turn. One more is taken first and dropped: the turn before was

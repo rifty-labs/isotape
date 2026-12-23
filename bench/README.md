@@ -119,9 +119,10 @@ What the baseline does:
   it. WSL2 is said not to either; the harness cannot tell, so do not measure there.
 - **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. It
   says so at once, before it builds anything, and looks again after every start. If the system says after a
-  start that it slows the machine down because of heat, that start is thrown away, and the harness waits until
-  the machine has cooled down. On Linux it only writes down how the processors are set: driver, governor,
-  preference and boost (`no_turbo` with Intel's driver), as far as the system says.
+  start that it slows the machine down because of heat, that start is thrown away, and the harness waits up
+  to 5 minutes for the machine to cool down. On Linux it only writes down how the processors are set (driver,
+  governor, preference, highest frequency in kHz, boost), under the names these settings have in
+  `/sys/devices/system/cpu`.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in

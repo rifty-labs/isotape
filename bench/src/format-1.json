@@ -3,14 +3,14 @@
   "not_valid_because": [
     "an example with invented numbers"
   ],
-  "started": "2026-01-01T00:00Z",
+  "started": "2026-01-01T00:00:00Z",
   "commit": "0000000000000000000000000000000000000000",
   "platform": "linux-x86_64",
   "rustc": "rustc 1.0.0",
   "machine": {
     "processor": "A Processor",
     "processors_to_use": 8,
-    "power": "driver a-driver, governor performance, boost 1",
+    "power": "cpu0/cpufreq/scaling_governor performance, cpufreq/boost 1",
     "system": "Linux 1.0"
   },
   "plan": {
