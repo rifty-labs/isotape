@@ -8,7 +8,8 @@ publish.workspace = true
 
 [features]
 default = ["ptrcomp"]
-# V8 with pointer compression: a smaller heap, at most 4 GB of it.
+# V8 with pointer compression: smaller heaps, but all isolates of a process share 4 GB of
+# heap. When it runs out, V8 aborts the process, even if no isolate reached its own limit.
 ptrcomp = ["v8/v8_enable_pointer_compression"]
 
 [dependencies]
