@@ -2,9 +2,10 @@ import { Child, NOTE_KEPT, type ChildOwner, type WorkMessage } from "./child.ts"
 import { IsotapeError } from "./errors.ts";
 import { cannotCross } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { LATE_MS, SEND_MS } from "./process.ts";
+import { SEND_MS } from "./process.ts";
 import type { Ended, Prepare, ProgramError } from "./protocol/index.ts";
 import { outputOf } from "./run.ts";
+import { LATE_MS } from "./schedule.ts";
 import type { Output } from "./types.ts";
 
 /** For what V8 does after the code has ended: to store the state, load it, and start from it. */

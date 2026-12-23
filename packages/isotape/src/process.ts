@@ -6,11 +6,8 @@ import type { Outgoing } from "./outbox.ts";
 import { type Answer, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
+import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
 
-/** What all heaps of one process may take together; docs/protocol.md, "Heap". */
-const HEAP_MIB = 3584;
-/** What V8 may take of it for one run beyond `heapMiB`. */
-const HEAP_MARGIN_MIB = 48;
 /** Source texts a process keeps: this much in all, each counted with so much on top. */
 const TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_OVERHEAD = 4096;
@@ -18,8 +15,6 @@ const TENANTS = 10_000;
 
 /** For the input of a run, on top of its wall limit. */
 export const SEND_MS = 30_000;
-/** A worker ends a program that ignores its limit itself, after one second. This is for one that does not. */
-export const LATE_MS = 10_000;
 
 export interface Text {
   readonly key: TextKey;
@@ -67,7 +62,7 @@ export interface Owner {
 }
 
 /** One worker process: hands it runs, calls host functions for it, and ends it when it breaks a rule. */
-export class WorkerProcess implements ChildOwner {
+export class WorkerProcess implements ChildOwner, Place {
   /** For its owner: whom it runs programs for. */
   readonly domain: string;
   /** Nothing runs in it since then. */
@@ -91,6 +86,8 @@ export class WorkerProcess implements ChildOwner {
   #heapMiB = 0;
   /** Runs it was ever given. */
   #given = 0;
+  /** Also those that were taken back before they were sent. */
+  #taken = 0;
   /** Since when it takes no more runs. */
   #leavingSince = Infinity;
   #awake = true;
@@ -110,13 +107,10 @@ export class WorkerProcess implements ChildOwner {
   get state() {
     return {
       runs: this.#runs,
-      heapMiB: this.#heapMiB,
       texts: this.#texts,
       textBytes: this.#textBytes,
       states: this.#states,
-      isReady: this.#child.isReady,
       wasEnded: this.#child.isEnding,
-      leavingSince: this.#leavingSince,
       inSession: this.#child.session.runs,
       outbox: this.#child.outbox.waiting,
       fullSince: this.#child.outbox.fullSince,
@@ -127,16 +121,28 @@ export class WorkerProcess implements ChildOwner {
     return this.#runs.size === 0;
   }
 
-  /**
-   * When it is idle, but for a few seconds: each of its runs has reached its wall limit then, or was cancelled or
-   * has ended already, or the process is ended.
-   */
+  get runs(): Iterable<Run> {
+    return this.#runs.values();
+  }
+
+  get heapMiB(): number {
+    return this.#heapMiB;
+  }
+
+  get taken(): number {
+    return this.#taken;
+  }
+
+  get isReady(): boolean {
+    return this.#child.isReady;
+  }
+
+  get leavingSince(): number {
+    return this.#leavingSince;
+  }
+
   get busyUntil(): number {
-    let until = 0;
-    for (const { startedAt, stoppedAt, request } of this.#runs.values()) {
-      until = Math.max(until, Math.min(startedAt + request.limits.wallMs, stoppedAt));
-    }
-    return Math.min(until, this.#leavingSince + LATE_MS);
+    return busyUntil(this);
   }
 
   get isLaunched(): boolean {
@@ -151,11 +157,6 @@ export class WorkerProcess implements ChildOwner {
   /** Whether it is about to be gone. One that is leaving may first go on for seconds with the runs it has. */
   get isEnding(): boolean {
     return this.#child.isEnding || (this.isLeaving && this.idle);
-  }
-
-  /** Whether the heap that all programs of a process share has room for this one. */
-  fits(run: Run): boolean {
-    return this.#heapMiB + heapOf(run) <= HEAP_MIB;
   }
 
   start(run: Run): void {
@@ -184,6 +185,7 @@ export class WorkerProcess implements ChildOwner {
     run.handed++;
     run.deadline = Infinity;
     this.#given++;
+    this.#taken++;
     this.#runs.set(id, run);
     this.#heapMiB += heapOf(run);
     const now = performance.now();
@@ -444,8 +446,4 @@ function answerLater(link: Link, call: number, fn: number, value: Promise<unknow
     (value) => link.run?.process!.answer(link.run, call, fn, { type: "value", value }),
     (error) => link.run?.process!.answer(link.run, call, fn, link.run.failed(fn, error)),
   );
-}
-
-function heapOf(run: Run): number {
-  return run.request.limits.heapMiB + HEAP_MARGIN_MIB;
 }
