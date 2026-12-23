@@ -4,6 +4,9 @@
 //! - a number `n`: takes `n` samples and gives them as nanoseconds;
 //! - `identity`: says which V8 this process runs.
 
+//!
+//! `client.ts` is one of its own: isotape as a service uses it, from Node.
+
 mod bare;
 mod isotape_core;
 
@@ -30,8 +33,8 @@ trait Side: Sized {
     fn program(&self, scenario: &Scenario, program: &Program) -> Self::Program;
 
     /// The measured part. The isolate is gone when it returns the result as JSON, `None` for
-    /// `undefined`.
-    fn run(&mut self, program: &Self::Program) -> Option<String>;
+    /// `undefined`. If the time of the side ends sooner, it gives that moment, too.
+    fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Instant>);
 }
 
 /// Which V8 a process runs, asked of V8 itself.
@@ -52,6 +55,7 @@ pub struct Identity {
 pub fn serve(side: &str) -> Result<(), String> {
     match side {
         "bare" => serve_as::<bare::Bare>(),
+        "bare-result" => serve_as::<bare::UntilResult>(),
         "bare-default-flags" => serve_as::<bare::DefaultFlags>(),
         "isotape-core" => serve_as::<isotape_core::IsotapeCore>(),
         _ => Err(format!("there is no engine {side}")),
@@ -127,8 +131,8 @@ impl<S: Side> Sampler<S> {
 /// can leave out work or fail unseen.
 fn time<S: Side>(side: &mut S, (program, expected): &(S::Program, Value)) -> f64 {
     let started = Instant::now();
-    let result = black_box(side.run(black_box(program)));
-    let elapsed = started.elapsed();
+    let (result, ended) = black_box(side.run(black_box(program)));
+    let elapsed = ended.unwrap_or_else(Instant::now) - started;
 
     let value: Value = result.as_deref().map_or(Value::Null, |json| {
         serde_json::from_str(json).expect("a result is JSON")
@@ -139,13 +143,11 @@ fn time<S: Side>(side: &mut S, (program, expected): &(S::Program, Value)) -> f64
 
 /// The driver asks after a run, so the side has started V8 with its own flags by then.
 fn identity(flags: &[&str]) -> Identity {
-    const ASKED: usize = 16 * 1024 * 1024 * 1024;
-    let params = v8::CreateParams::default().heap_limits(0, ASKED);
-    let mut isolate = v8::Isolate::new(params);
+    let v8 = ::isotape_core::v8_identity();
     Identity {
-        version: v8::V8::get_version().into(),
+        version: v8.version.into(),
         flags: flags.iter().map(|&flag| flag.into()).collect(),
-        cache_tag: v8::script_compiler::cached_data_version_tag(),
-        heap_ceiling: isolate.get_heap_statistics().heap_size_limit(),
+        cache_tag: v8.cache_tag,
+        heap_ceiling: v8.heap_ceiling_bytes,
     }
 }

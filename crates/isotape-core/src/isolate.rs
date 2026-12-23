@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
+use crate::counts;
 use crate::engine;
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::modules::{self, Modules};
@@ -49,14 +50,18 @@ pub(crate) struct RunIsolate {
 impl RunIsolate {
     pub(crate) fn new(program: &Program, running: Arc<Running>) -> Self {
         let snapshot = program.snapshot.clone();
-        Self::make(&program.limits, running, snapshot, v8::Isolate::new)
+        let make = match &snapshot {
+            Some(_) => counts::isolate_from_a_state,
+            None => counts::isolate,
+        };
+        Self::make(&program.limits, running, snapshot, make)
     }
 
     /// One whose state can be stored. Only [`into_blob`](Self::into_blob) may end it: V8 has no other
     /// way. Whoever cannot call that has to forget it.
     pub(crate) fn for_setup(limits: &Limits, running: Arc<Running>) -> Self {
         Self::make(limits, running, None, |params| {
-            v8::Isolate::snapshot_creator(Some(ops::external_references()), Some(params))
+            counts::snapshot_creator(ops::external_references(), params)
         })
     }
 

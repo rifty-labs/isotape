@@ -116,6 +116,39 @@ test("shared bytes go to each process once, and a run that has them costs no mes
   }
 });
 
+test("large bytes are copied once into a message, and once out of the pieces that arrive", time, async (t) => {
+  const { run } = open(t);
+  const code = "export default (x) => (x.length === undefined ? new Uint8Array(1 << 20) : x.length)";
+  await run("a", { code, input: [] });
+  let copied = 0;
+  const { set } = Uint8Array.prototype;
+  t.mock.method(Uint8Array.prototype, "set", function (this: Uint8Array, from: Uint8Array, at?: number) {
+    copied += from.length;
+    return set.call(this, from, at);
+  });
+  const { copy } = Buffer.prototype;
+  t.mock.method(Buffer.prototype, "copy", function (this: Buffer, ...rest: Parameters<typeof copy>) {
+    const length = copy.apply(this, rest);
+    copied += length;
+    return length;
+  });
+  const value = async (input: unknown) => {
+    const result = await run("a", { code, input });
+    return result.status === "ok" ? result.value : result;
+  };
+  const once = () => {
+    // Beside the bytes there are headers, and the numbers in front of a value.
+    const found = copied / (1 << 20);
+    copied = 0;
+    assert.ok(found >= 1 && found < 1.01, `${found} times`);
+  };
+  assert.equal(await value(new Uint8Array(1 << 20)), 1 << 20);
+  once();
+  // The value of the result is one more, which `new Uint8Array` makes unseen.
+  assert.equal(((await value({})) as Uint8Array).length, 1 << 20);
+  once();
+});
+
 test("a host call is one message each way, and calls overlap", time, async (t) => {
   const { run } = open(t);
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";

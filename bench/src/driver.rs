@@ -8,20 +8,46 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Identity;
-use crate::machine::command;
+use crate::machine::{ask, command};
 use crate::scenarios::{Measure, Scenario};
 use crate::stats::median;
 
-/// What is compared: a name for the reader and how to start the engine. The baseline comes
-/// first and once more after it: two equal programs must come out equal, or the method is
-/// at fault. A new layer of isotape is one more line here, and an engine that speaks the
-/// same protocol. A side with other flags than the baseline shows what isotape's flags cost.
-pub const SIDES: [(&str, &str); 4] = [
-    ("bare V8", "bare"),
-    ("bare V8 again", "bare"),
-    ("isotape-core", "isotape-core"),
-    ("bare V8, default flags", "bare-default-flags"),
+/// One of the things that are compared.
+pub struct Side {
+    /// For the reader.
+    pub name: &'static str,
+    pub engine: &'static str,
+    /// The place of the side it is compared with. A baseline has none.
+    pub base: Option<usize>,
+}
+
+const fn side(name: &'static str, engine: &'static str, base: Option<usize>) -> Side {
+    Side { name, engine, base }
+}
+
+/// The baseline comes first and once more after it: two equal programs must come out equal, or the
+/// method is at fault. A new layer of isotape is one more line here, and an engine that speaks the
+/// same protocol. A side with other flags than its baseline shows what isotape's flags cost.
+pub const SIDES: &[Side] = &[
+    side("bare V8", "bare", None),
+    side("bare V8 again", "bare", Some(0)),
+    side("isotape-core", "isotape-core", Some(0)),
+    side("bare V8, default flags", "bare-default-flags", Some(0)),
+    // There is no worker for other systems yet.
+    #[cfg(target_os = "linux")]
+    side("bare V8 to its result", "bare-result", None),
+    #[cfg(target_os = "linux")]
+    side("isotape from Node", CLIENT, Some(4)),
 ];
+
+/// The engine in `engine/client.ts`.
+const CLIENT: &str = "client";
+
+/// The version of Node, if a side runs in it.
+pub fn node() -> Result<Option<String>, String> {
+    let used = SIDES.iter().any(|side| side.engine == CLIENT);
+    used.then(|| ask("node", &["--version"])).transpose()
+}
 
 /// How much is measured. The same for every side.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -66,23 +92,27 @@ pub fn launch(
         for side in turns {
             for sample in 0..=plan.processes_per_turn {
                 let started = Instant::now();
-                let mut engine = Engine::start(program, SIDES[side].1, scenario)?;
-                engine.samples(1)?;
-                let elapsed = started.elapsed();
+                let mut engine = Engine::start(program, SIDES[side].engine, scenario)?;
+                let taken = engine.samples(1)?;
+                // A service is up long before. It says itself how long a first run took it.
+                let elapsed = match SIDES[side].engine {
+                    CLIENT => taken[0],
+                    _ => started.elapsed().as_nanos() as f64,
+                };
                 let identity = engine.identity()?;
                 engine.finish()?;
                 if *identities[side].get_or_insert_with(|| identity.clone()) != identity {
-                    return Err(format!("{} runs another V8 every time", SIDES[side].0));
+                    return Err(format!("{} runs another V8 every time", SIDES[side].name));
                 }
                 if sample > 0 {
-                    samples[side].push(elapsed.as_nanos() as f64);
+                    samples[side].push(elapsed);
                 }
             }
         }
     } else {
         let mut engines: Vec<Option<Engine>> = SIDES.iter().map(|_| None).collect();
         for &side in &turns[..SIDES.len()] {
-            let mut engine = Engine::start(program, SIDES[side].1, scenario)?;
+            let mut engine = Engine::start(program, SIDES[side].engine, scenario)?;
             engine.samples(plan.warm_up)?;
             engines[side] = Some(engine);
         }
@@ -178,12 +208,25 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(program: &Path, side: &str, scenario: &Scenario) -> Result<Self, String> {
-        let mut process = command(program)
-            .args(["engine", side])
+        let mut process = match side {
+            CLIENT => {
+                let mut node = command("node");
+                node.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/client.ts"));
+                // Built together with the harness, so it has the same V8.
+                node.arg(program.with_file_name("isotape-worker"));
+                node
+            }
+            _ => {
+                let mut engine = command(program);
+                engine.args(["engine", side]);
+                engine
+            }
+        };
+        let mut process = process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("cannot start {}: {error}", program.display()))?;
+            .map_err(|error| format!("cannot start the engine {side}: {error}"))?;
         let commands = process.stdin.take();
         let answers = process.stdout.take().expect("asked for a pipe above");
         let mut engine = Self {

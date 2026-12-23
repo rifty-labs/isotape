@@ -295,7 +295,7 @@ mod tests {
         );
         {
             v8::scope!(let scope, &mut run.isolate);
-            let context = v8::Context::new(scope, Default::default());
+            let context = crate::counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
             let list = v8::Array::new(scope, 0);
             for (at, buffer) in buffers(scope).into_iter().enumerate() {
@@ -305,7 +305,10 @@ mod tests {
             let name = v8::String::new(scope, "buffers").unwrap();
             context.global(scope).set(scope, name.into(), list.into());
             let source = v8::String::new(scope, source).unwrap();
-            let script = v8::Script::compile(scope, source, None).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = crate::counts::script(scope, source, &origin).unwrap();
             script.run(scope).unwrap();
         }
         let counted = counter.load(Ordering::Relaxed);

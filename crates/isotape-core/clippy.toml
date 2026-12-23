@@ -1,0 +1,14 @@
+# A run is dear by how often it does these, so each is counted: `src/counts.rs` calls them.
+disallowed-methods = [
+    { path = "v8::Isolate::new", reason = "use `counts::isolate`" },
+    { path = "v8::Isolate::snapshot_creator", reason = "use `counts::snapshot_creator`" },
+    { path = "v8::Isolate::snapshot_creator_from_existing_snapshot", reason = "count it in `counts`" },
+    { path = "v8::Context::new", reason = "use `counts::context`" },
+    { path = "v8::Context::from_snapshot", reason = "use `counts::context_from_a_state`" },
+    { path = "v8::Script::compile", reason = "use `counts::script`" },
+    { path = "v8::script_compiler::compile", reason = "count it in `counts`" },
+    { path = "v8::script_compiler::compile_module", reason = "use `counts::module`" },
+    { path = "v8::script_compiler::compile_module2", reason = "count it in `counts`" },
+    { path = "v8::script_compiler::compile_function", reason = "count it in `counts`" },
+    { path = "v8::script_compiler::compile_unbound_script", reason = "count it in `counts`" },
+]
