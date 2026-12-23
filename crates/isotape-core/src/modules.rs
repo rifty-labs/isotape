@@ -8,7 +8,7 @@ use isotape_protocol::Str;
 use crate::codec;
 use crate::guest_error;
 use crate::outcome::GuestError;
-use crate::run::{End, why};
+use crate::run::{End, RunState, why};
 use crate::text::Text;
 
 /// Lives in a slot of the isolate.
@@ -147,11 +147,19 @@ fn load_imports(
     name: Text,
 ) -> Result<(), Failure> {
     v8::scope!(let scope, scope);
+    let running = scope
+        .get_slot::<RefCell<RunState>>()
+        .map(|state| state.borrow().running.clone())
+        .expect("set before the program is compiled");
     let mut seen = HashSet::new();
     let mut waiting = vec![(v8::Local::new(scope, module), name)];
     while let Some((module, name)) = waiting.pop() {
         let requests = module.get_module_requests();
         for index in 0..requests.length() {
+            // V8 does not look while it compiles, and there can be very many modules.
+            if running.control.is_stopped() {
+                return Err(End::Stopped.into());
+            }
             let request = requests
                 .get(scope, index)
                 .expect("the index is below the length")
@@ -303,8 +311,15 @@ pub(crate) fn import<'s>(
             }
             resolver.reject(scope, thrown)?;
         }
-        // V8 goes on with the termination.
-        Err(_) => return None,
+        // V8 goes on with the termination. If it has not seen the order to stop yet, it needs an
+        // exception until then: it takes one for granted when we return nothing.
+        Err(_) => {
+            if !scope.is_execution_terminating() {
+                let nothing = v8::undefined(scope).into();
+                scope.throw_exception(nothing);
+            }
+            return None;
+        }
     }
     Some(resolver.get_promise(scope))
 }

@@ -324,6 +324,28 @@ fn a_full_stack_loses_the_program_and_not_its_neighbours() {
     });
 }
 
+/// To compile many small modules takes seconds, and V8 looks for the stop in none of them.
+#[test]
+fn a_program_stops_while_its_modules_are_compiled() {
+    const MODULES: usize = 200_000;
+    let names: Vec<String> = (0..MODULES).map(|i| format!("m{i}")).collect();
+    let all: String = names.iter().map(|it| format!("import '{it}';")).collect();
+    let mut modules: Vec<(&str, &str)> = names.iter().map(|it| (it.as_str(), "")).collect();
+    modules.push(("all", &all));
+    for code in [
+        "import 'all'",
+        "export default async () => { try { await import('all') } finally { while (true) {} } }",
+    ] {
+        hostile_job(&Job {
+            heap_mib: 1024,
+            wall_ms: SHORT,
+            modules: &modules,
+            ..Job::new(code)
+        })
+        .assert_limit("wall");
+    }
+}
+
 /// The stack V8 watches itself: an exception, and nothing is lost.
 #[test]
 fn a_long_chain_of_modules_is_an_error_of_the_program() {
