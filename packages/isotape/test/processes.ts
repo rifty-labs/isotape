@@ -56,13 +56,33 @@ export function isKnown(id: number): boolean {
 
 /** Whether a worker process has begun its setup: only then it has a thread for programs. What it said before that is on its way to us. */
 export function hasBegunSetup(worker: number): boolean {
+  return threads(worker).includes("isotape-run");
+}
+
+/** The names of a process's threads; none if it has ended. */
+function threads(id: number): string[] {
+  if (process.platform !== "linux") {
+    return execFileSync("/usr/bin/python3", ["-I", "-c", THREADS, String(id)], { encoding: "utf8" }).split("\n");
+  }
   try {
-    const threads = readdirSync(`/proc/${worker}/task`);
-    return threads.some((id) => readFileSync(`/proc/${worker}/task/${id}/comm`, "utf8") === "isotape-run\n");
+    return readdirSync(`/proc/${id}/task`).map((thread) => readFileSync(`/proc/${id}/task/${thread}/comm`, "utf8").trimEnd());
   } catch {
-    return false; // One of them ended meanwhile.
+    return []; // One of them ended meanwhile.
   }
 }
+
+/** On macOS no program of the system says the names, only a call: `proc_pidinfo` in `libproc.h`. */
+const THREADS = `
+import ctypes, sys
+def ask(kind, about, size):
+    into = ctypes.create_string_buffer(size)
+    size = ctypes.CDLL(None).proc_pidinfo(int(sys.argv[1]), kind, ctypes.c_uint64(about), into, size)
+    return into.raw[:max(size, 0)]
+threads = ask(6, 0, 8 * 1024) # PROC_PIDLISTTHREADS
+for at in range(0, len(threads), 8):
+    about = ask(5, int.from_bytes(threads[at:at + 8], "little"), 112) # PROC_PIDTHREADINFO
+    print(about[48:].split(b"\\0")[0].decode()) # pth_name
+`;
 
 /** Resolves when `reached` is true. A test that waits in vain ends by its own time limit. */
 export async function until(reached: () => boolean): Promise<void> {
