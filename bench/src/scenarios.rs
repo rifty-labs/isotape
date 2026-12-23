@@ -117,6 +117,12 @@ pub fn all() -> Vec<Scenario> {
             &function,
             include_str!("../scenarios/price-order.result.json"),
         ),
+        run(
+            "hot-functions",
+            "program that runs until V8 compiles its hot functions",
+            include_str!("../scenarios/sales-report.js"),
+            include_str!("../scenarios/sales-report.result.json"),
+        ),
         Scenario {
             operations: vec!["now".into()],
             measure: Measure::PerOperation {

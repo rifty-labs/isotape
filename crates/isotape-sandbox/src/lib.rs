@@ -9,7 +9,7 @@
 //! Docker's default settings. Linux on x64 only, for now; elsewhere it fails with
 //! [`Unavailable::Platform`].
 //!
-//! ```standalone_crate
+//! ```standalone_crate,ignore-darwin
 //! use std::io::{Write, stderr, stdin, stdout};
 //! use std::os::fd::AsFd;
 //!
