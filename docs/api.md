@@ -69,7 +69,7 @@ export interface IsotapeOptions {
   wait for all of it, also while it is at its own maximum: a process stays for the runs of its tenant that came
   first. Keep `maxRunsPerTenant` well below `maxRuns`, also when you lower that, and `maxProcesses`
   above the number of tenants at work at once. The queue has no maximum length, and each run holds
-  its input until it ends: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
+  its input and the source texts you gave it until it ends: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
   limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
@@ -79,7 +79,8 @@ export interface IsotapeOptions {
   program can pass its [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
-  own data on the way to programs: inputs, up to 8 MiB of source texts for each process, and the answers of
+  own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
+  work, up to 8 MiB of source texts for each process, and the answers of
   at most `hostCalls` calls for each run. An answer counts as a call in flight until the pipe has taken it, so
   a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -280,7 +281,7 @@ export interface ErrorResult extends ResultBase {
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value';
-  /** Names of your host functions that had not answered when the limit was reached. */
+  /** Names of your host functions that had not answered when your service was told of the limit. */
   readonly waitingFor: readonly string[];
   readonly usage: Usage;
 }
@@ -366,7 +367,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
 - `output` has everything written until the end, whatever the status. For `'lost'` it may be
   incomplete, or empty.
 - For a run cancelled before it started, `wallMs` and `cpuMs` are 0.
-- `waitingFor` names a function once, however many of its calls were open.
+- `waitingFor` names a function once, however many of its calls were open. It is made when your service reads the
+  end of the run. A function that keeps the event loop busy past the limit and then answers is not in it.
 - `reason` ends with the last line the worker process wrote about itself. A program that broke V8 can write
   one too, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 

@@ -155,7 +155,6 @@ export class WorkerProcess {
     const [stdin, stdout, stderr] = child.stdio.slice(0, 3) as [Socket, Socket, Socket];
     stdin.unref();
     stderr.unref();
-    if (!this.#awake) stdout.unref();
     // A pipe closes when its process ends, and otherwise never.
     stdin.on("error", () => this.end());
     stdout.on("error", () => this.end());

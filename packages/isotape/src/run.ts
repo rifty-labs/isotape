@@ -61,7 +61,7 @@ export class Run {
   settled = false;
   /** Whether the caller has asked for its end. */
   cancelled = false;
-  /** Stops listening to the caller's signal. */
+  /** On the caller's signal. */
   listener: Disposable | undefined;
 
   /** The process it has a place in. */
@@ -221,10 +221,19 @@ export class Run {
     this.#reject(error);
   }
 
+  /** Stops listening to the caller's signal. */
+  unlisten(): void {
+    try {
+      this.listener?.[Symbol.dispose]();
+    } catch {
+      // `removeEventListener` may be the caller's own. That it fails changes nothing about how the run ends.
+    }
+  }
+
   #close(): void {
     this.settled = true;
     this.stoppedAt = Math.min(this.stoppedAt, performance.now());
-    this.listener?.[Symbol.dispose]();
+    this.unlisten();
     this.link.cut();
   }
 }

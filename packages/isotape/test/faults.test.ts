@@ -137,6 +137,18 @@ test("`close({ cancelRuns: true })` during runs, calls and answers leaves no pro
   assert.deepEqual(workers(), []);
 });
 
+test("a cancel does not overtake the run it is for", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  const controller = new AbortController();
+  const over = { code: "for (;;);", input: new Uint8Array(20 << 20), limits: { wallMs: 3000, cpuMs: 3000 } };
+  const result = run("a", { ...over, signal: controller.signal });
+  // The pipe has the first part of it. The worker drops a cancel of a run it does not know.
+  await new Promise(setImmediate);
+  controller.abort();
+  assert.equal((await result).status, "cancelled");
+});
+
 test("a cancel is not held up by a large answer", time, async (t) => {
   const { run } = open(t);
   const controller = new AbortController();

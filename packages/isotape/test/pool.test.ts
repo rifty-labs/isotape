@@ -476,6 +476,19 @@ test("a run whose signal is aborted while it is listened to, in the middle of th
   }
 });
 
+test("a signal that cannot be let go of ends its run all the same, and none beside it", time, async (t) => {
+  const { isotape, run, held } = open(t);
+  const beside = await held("a");
+  const { signal } = new AbortController();
+  signal.removeEventListener = () => {
+    throw new Error("no removal");
+  };
+  assert.equal((await run("a", { signal })).status, "ok");
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+  await isotape.close();
+});
+
 test("an error in the middle of the pool's work reaches the caller, and the pool goes on", time, async (t) => {
   const { isotape, run } = open(t);
   const broken = t.mock.method(globalThis, "setInterval", () => {

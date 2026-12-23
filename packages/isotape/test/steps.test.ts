@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Isotape, type RunOptions } from "isotape";
+import { Isotape, IsotapeError, type RunOptions } from "isotape";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { workers } from "./processes.ts";
 import { cases, Random } from "./protocol/random.ts";
 
+const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 const large = new Uint8Array(3 << 20);
 const programs = [
   "export default (x) => 1",
@@ -23,6 +24,8 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   const isHeavy = random.below(3) === 0;
   // Three tenants that always have a next run, for two processes: which one makes room changes all the time.
   const isBusy = !isHeavy && random.below(3) === 0;
+  // Programs that ignore their stop, so their process takes no more runs and goes on for a second.
+  let deaf = random.below(6) === 0 ? 2 : 0;
   const tenants = isHeavy ? 2 : isBusy ? 3 : 6;
   const maxProcesses = isBusy ? 2 : 1 + random.below(3);
   const isotape = new Isotape({
@@ -44,19 +47,29 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
         throw new Error("no listener");
       };
     }
+    if (odd === 2) {
+      signal.removeEventListener = () => {
+        throw new Error("no removal");
+      };
+    }
     if (odd === 1) signal.addEventListener = (...args: Parameters<typeof listen>) => (listen(...args), controller.abort());
     controllers.push(controller);
     const own = random.below(isHeavy ? 2 : 10) === 0 ? ` //${seed} ${results.length}${"x".repeat(5 << 20)}` : "";
-    const code = random.pick(programs) + own;
+    const isDeaf = deaf > 0 && random.below(4) === 0;
+    if (isDeaf) deaf--;
+    const code = (isDeaf ? DEAF : random.pick(programs)) + own;
     const options: RunOptions = {
       tenant: `tenant ${random.below(tenants)}`,
       code,
       input: random.below(8) === 0 ? large : 0,
       host,
-      limits: { heapMiB: random.pick([64, 64, 1024, 2048]), wallMs: code.includes("never") ? random.pick([20, 60]) : random.pick([20, 5000]) },
+      limits: { heapMiB: random.pick([64, 64, 1024, 2048]), wallMs: isDeaf || code.includes("never") ? random.pick([20, 60]) : random.pick([20, 5000]) },
       signal,
     };
-    results.push(isotape.run(options).catch(() => {}));
+    results.push(isotape.run(options).catch((error) => {
+      const isOurs = error instanceof IsotapeError || error.message === "no timer" || error.message === "no listener";
+      if (!isOurs) seen.wrong.push(`a run is rejected with ${error}`);
+    }));
     if (random.below(3) === 0) setTimeout(() => controller.abort(), random.below(40));
   };
   const cancel = () => random.pick(controllers.slice(-8))?.abort();

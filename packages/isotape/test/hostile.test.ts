@@ -11,6 +11,7 @@ import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
 import { Run } from "../src/run.ts";
+import { watchSteps } from "./holds.ts";
 import { until } from "./processes.ts";
 
 const time = { timeout: 30_000 };
@@ -29,7 +30,11 @@ const request = (over: Partial<RunOptions> = {}) => readRunOptions({ tenant: "a"
 
 function open(t: TestContext, name: string) {
   const pool = new Pool(readPoolOptions({}), attacker(name));
-  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
   return (over?: Partial<RunOptions>) => pool.run(request(over));
 }
 

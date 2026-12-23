@@ -102,7 +102,7 @@ export class Pool implements Owner {
     // All before this can throw, or call hooks of the service. One that closes the pool must find the run in
     // `#runs`, or have the run refused. From here on the run is accepted, and the caller gets its promise.
     if (this.#closing !== undefined) {
-      run.listener?.[Symbol.dispose]();
+      run.unlisten();
       throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
     }
     this.#runs.add(run);

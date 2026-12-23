@@ -54,7 +54,7 @@ export function broken(pool: Pool): string[] {
     }
   }
   const waiting = new Set<Run>();
-  let [ready, tenants] = [0, 0];
+  let ready = 0;
   for (const [name, domain] of state.domains) {
     must(domain.tenants.size > 0 || domain.process !== undefined, "a domain is kept for nothing");
     if (domain.process !== undefined) must(state.processes.has(domain.process), "a domain has a process that is gone");
@@ -62,7 +62,6 @@ export function broken(pool: Pool): string[] {
     let next: Run | undefined;
     let open = 0;
     for (const [tenant, { waiting: line, running }] of domain.tenants) {
-      tenants++;
       for (const run of line) {
         waiting.add(run);
         must(run.request.tenant === tenant && run.process === undefined, "a run waits in the wrong place");
@@ -87,7 +86,10 @@ export function broken(pool: Pool): string[] {
   must(state.ready.size === ready, "the line of the pool is not that of the domains with a next run");
   const line = [...state.ready];
   must(line.every((domain, i) => i === 0 || line[i - 1]!.order < domain.order), "the line of the pool has another order");
-  must(new Set([...placed.keys()].map(({ request }) => request.tenant)).size <= tenants, "a tenant is forgotten");
+  for (const { request: { tenant } } of placed.keys()) {
+    const domain = state.domains.get(state.options.shared ? "" : tenant);
+    must(domain?.tenants.has(tenant) === true, "a tenant with a run is forgotten");
+  }
   must(state.running === placed.size, `${placed.size} runs are in processes, and ${state.running} are counted`);
   must(placed.size <= maxRuns, "more runs than `maxRuns`");
   for (const run of state.runs) {
@@ -147,7 +149,8 @@ export function broken(pool: Pool): string[] {
       }
       if (kind === Kind.start) must(runs.get(id)?.settled !== true, "a settled run waits to be sent");
     }
-    // They were in the store when the pipe began to be full, and since then no run leaves one behind.
+    // Only a run that is refused leaves one behind. It keeps no place, so many in a row could leave more than this
+    // for a moment; it takes messages of 4 GiB, and the rounds do not refuse so many.
     must(left <= 2 * TEXT_BYTES, "texts that nothing names wait for the pipe, and more and more of them");
   }
 
@@ -178,6 +181,8 @@ export function watchSteps(t: TestContext): Seen {
   const stuck = new WeakMap<WorkerProcess, Stuck>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
+  /** Of each run, in the process it is in. */
+  const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
   const seen: Seen = {
     wrong: [],
     steps: 0,
@@ -207,6 +212,11 @@ export function watchSteps(t: TestContext): Seen {
       }
       const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true);
       stuck.set(process, { fullSince, runs: unsent });
+      for (const run of runs.values()) {
+        const last = deadlines.get(run);
+        if (last?.handed === run.handed && run.deadline > last.deadline) tell("the end of a run is put off");
+        deadlines.set(run, { handed: run.handed, deadline: run.deadline });
+      }
     }
   };
   const { update, run } = Pool.prototype;

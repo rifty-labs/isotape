@@ -65,7 +65,7 @@ export interface ErrorResult extends ResultBase {
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value';
-  /** Names of your host functions that had not answered when the limit was reached. */
+  /** Names of your host functions that had not answered when your service was told of the limit. */
   readonly waitingFor: readonly string[];
   readonly usage: Usage;
 }
