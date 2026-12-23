@@ -229,6 +229,17 @@ scenes! {
         assert_eq!(program.end(), ended("900000"));
     }
 
+    /// V8 has collected no garbage yet when the text is made, so nothing but the start tells what is there.
+    fn what_a_program_starts_from_counts() {
+        let state = "globalThis.all = [];
+            for (let i = 0; i < 30; i++) all.push(new Array(1 << 20).fill(1.5));";
+        let state = Snapshot::build(state).unwrap();
+        let text = "const text = 'a'.repeat(200 << 20); return text.indexOf('b')";
+        let run = |heap| Actor::of(program(heap, text).snapshot(&state)).end();
+        assert_eq!(run(300 * MIB).outcome, "memory");
+        assert_eq!(run(600 * MIB), ended("-1"));
+    }
+
     /// V8 lets one object through whatever the limit is.
     fn one_large_object_past_the_limit_ends_the_program_and_nothing_else() {
         let neighbour = Actor::start(64 * MIB, "await host.go(); return 'still here'");

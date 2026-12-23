@@ -569,3 +569,65 @@ fn empty_the_store() {
             .memory_pressure_notification(v8::MemoryPressureLevel::Critical);
     });
 }
+
+#[cfg(all(test, feature = "ptrcomp"))]
+mod tests {
+    use super::*;
+    use crate::run::tests::is_alone;
+
+    /// A program in a range that is made up. V8 is not there, and nothing is really opened.
+    fn program() -> Rc<Share> {
+        START.store(RANGE_BYTES, Ordering::Relaxed);
+        Share::take(64 * MIB, Arc::default()).unwrap()
+    }
+
+    #[test]
+    fn a_piece_that_stays_when_its_program_ends_is_nobodys() {
+        if !is_alone("heap::tests::a_piece_that_stays_when_its_program_ends_is_nobodys") {
+            return;
+        }
+        let first = program();
+        let inside = first.enter();
+        assert_eq!(may_open(RANGE_BYTES, 4 * PIECE), Some(true));
+        let slot = first.slot;
+        assert_ne!(IN_LONG_PIECES[slot].load(Ordering::Relaxed), 0);
+        drop((inside, first));
+        let second = program();
+        assert_eq!(second.slot, slot);
+        assert_eq!(IN_LONG_PIECES[slot].load(Ordering::Relaxed), 0);
+        assert!(close(RANGE_BYTES, 4 * PIECE));
+        assert_eq!(IN_LONG_PIECES[slot].load(Ordering::Relaxed), 0);
+        assert_eq!(OPEN.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_program_leaves_room_for_an_isolate_that_begins() {
+        if !is_alone("heap::tests::a_program_leaves_room_for_an_isolate_that_begins") {
+            return;
+        }
+        let _room = Room(RANGE_BYTES - SPARE - PIECE);
+        BEGINNING.store(RANGE_BYTES - SPARE - PIECE, Ordering::Relaxed);
+        assert!(open_for_program(PIECE));
+        assert!(!open_for_program(PIECE));
+        assert_eq!(OPEN.load(Ordering::Relaxed), PIECE);
+    }
+
+    /// V8 can be refused more room in place, and then find by itself that a new piece does not fit either.
+    /// What it announces after that is about the heap.
+    #[test]
+    fn a_piece_v8_no_longer_asks_for_is_forgotten() {
+        if !is_alone("heap::tests::a_piece_v8_no_longer_asks_for_is_forgotten") {
+            return;
+        }
+        let program = program();
+        assert!(!program.may_open(200 * MIB));
+        let (kind, flags) = (
+            v8::GCType::kGCTypeMarkSweepCompact,
+            v8::GCCallbackFlags::kNoGCCallbackFlags,
+        );
+        let data = Rc::as_ptr(&program).cast_mut().cast();
+        // SAFETY: `data` is a share, as V8 would pass it, and the isolate is not looked at.
+        unsafe { collecting(v8::UnsafeRawIsolatePtr::null(), kind, flags, data) };
+        assert!(!program.is_last_try());
+    }
+}

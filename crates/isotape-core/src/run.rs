@@ -551,7 +551,7 @@ fn rejection(scope: &v8::PinScope<'_, '_>, promise: v8::Local<v8::Promise>) -> E
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::hint::black_box;
     use std::sync::mpsc;
 
@@ -590,7 +590,7 @@ mod tests {
     /// stack must not decide whether the other programs live.
     #[test]
     fn a_thread_can_be_lost_with_hardly_any_stack_left() {
-        if !is_alone("a_thread_can_be_lost_with_hardly_any_stack_left") {
+        if !is_alone("run::tests::a_thread_can_be_lost_with_hardly_any_stack_left") {
             return;
         }
         for stack_left in (0..2000).step_by(16).chain((2000..8000).step_by(200)) {
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn small_blocks_have_a_ceiling_too() {
-        if !is_alone("small_blocks_have_a_ceiling_too") {
+        if !is_alone("run::tests::small_blocks_have_a_ceiling_too") {
             return;
         }
         for size in [100, 4000] {
@@ -648,7 +648,7 @@ mod tests {
     /// but one go while it is read. Names of modules are ours, 20 MB here.
     #[test]
     fn what_the_service_sends_leaves_the_program_its_working_memory() {
-        if !is_alone("what_the_service_sends_leaves_the_program_its_working_memory") {
+        if !is_alone("run::tests::what_the_service_sends_leaves_the_program_its_working_memory") {
             return;
         }
         // Lists of 10,000 numbers, and objects with one key as often, so that the heap stays small.
@@ -671,14 +671,14 @@ mod tests {
 
     /// Whether this is a process for the test `name` alone. If not, runs it in one: nothing begins any
     /// more in a process that has lost a thread, and other tests of this one want to run programs.
-    fn is_alone(name: &str) -> bool {
+    pub(crate) fn is_alone(name: &str) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             engine::start(engine::abort);
             return true;
         }
         let ended = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("run::tests::{name}")])
+            .args(["--exact", name])
             .env(ALONE, "1")
             .output()
             .unwrap();
