@@ -72,6 +72,11 @@ impl<T: Clone> Timers<T> {
         }
     }
 
+    /// How many are waiting.
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
     pub(crate) fn next_due(&self) -> Option<Instant> {
         self.due.keys().next().map(|(due, _)| *due)
     }

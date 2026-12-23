@@ -1,10 +1,14 @@
 import { addAbortListener } from "node:events";
+import { inNoContext } from "./child.ts";
+import { makeEnvironment, type PreparedEnvironment, State, type StateOwner } from "./environment.ts";
 import { IsotapeError } from "./errors.ts";
 import { Line } from "./line.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
-import { inNoContext, ObjectIds, type Owner, WorkerProcess } from "./process.ts";
+import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
+import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
 import { nextStep, type Step, type Waiting } from "./schedule.ts";
+import { Setup } from "./setup.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -57,7 +61,7 @@ class Domain implements Waiting<WorkerProcess> {
 }
 
 /** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
-export class Pool implements Owner {
+export class Pool implements Owner, StateOwner {
   readonly ids = new ObjectIds();
   readonly #options: PoolOptions;
   readonly #binary: string;
@@ -68,6 +72,8 @@ export class Pool implements Owner {
   readonly #processes = new Set<WorkerProcess>();
   /** How many of them others take the places of. */
   #replaced = 0;
+  /** In the order of `prepare`. The first `maxProcesses` have a process of their own, beside those; the others wait. */
+  readonly #setups = new Set<Setup>();
   /** Accepted and not settled. */
   readonly #runs = new Set<Run>();
   #accepted = 0;
@@ -92,11 +98,17 @@ export class Pool implements Owner {
     if (signal !== undefined) run.listener = this.#listen(signal, run.link);
     const aborted = signal?.aborted;
     // All before this can throw, or call hooks of the service. One that closes the pool must find the run in
-    // `#runs`, or have the run refused. From here on the run is accepted, and the caller gets its promise.
-    if (this.#closing !== undefined) {
+    // `#runs`, or have the run refused; the same goes for one that releases the environment. From here on the run is
+    // accepted, and the caller gets its promise.
+    const { environment } = request;
+    try {
+      this.#mustBeOpen();
+      environment?.check(this);
+    } catch (error) {
       run.unlisten();
-      throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
+      throw error;
     }
+    environment?.use();
     this.#runs.add(run);
     this.#ask(() => this.#enqueue(run));
     if (aborted) this.#ask(() => this.#cancel(run));
@@ -104,10 +116,41 @@ export class Pool implements Owner {
     return run.result;
   }
 
+  async prepare(request: Prepare): Promise<PreparedEnvironment> {
+    this.#mustBeOpen();
+    const setup = new Setup(this.#binary, request, () => {
+      this.#setups.delete(setup);
+      this.update();
+    });
+    this.#keepLooking();
+    // Again: a hook of the service may have closed the pool meanwhile.
+    this.#mustBeOpen();
+    this.#setups.add(setup);
+    this.update();
+    const { bytes, output } = await setup.result;
+    return makeEnvironment(new State(this.ids.take(), bytes, this), output);
+  }
+
+  /** The service has released it. Runs accepted with it keep it. */
+  released(state: State): void {
+    this.#ask(() => state.letGo());
+    this.update();
+  }
+
+  #mustBeOpen(): void {
+    if (this.#closing === undefined) return;
+    throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
+  }
+
   close(cancelRuns: boolean): Promise<void> {
     const closing = Promise.withResolvers<void>();
     this.#closing ??= closing;
-    if (cancelRuns) this.#ask(() => [...this.#runs].forEach((run) => this.#cancel(run)));
+    if (cancelRuns) {
+      this.#ask(() => {
+        for (const run of [...this.#runs]) this.#cancel(run);
+        for (const setup of this.#setups) setup.cancel();
+      });
+    }
     this.update();
     return this.#closing.promise;
   }
@@ -133,7 +176,7 @@ export class Pool implements Owner {
     if (run.process !== undefined) return run.process.cancel(run);
     const domain = this.#domain(run);
     domain.tenants.get(run.request.tenant)!.waiting.delete(run);
-    this.#runs.delete(run);
+    this.#forget(run);
     this.#refresh(domain, run);
     run.endUnstarted();
   }
@@ -223,7 +266,7 @@ export class Pool implements Owner {
     run.process = undefined;
     this.#running--;
     tenant.running--;
-    if (run.settled) this.#runs.delete(run);
+    if (run.settled) this.#forget(run);
     else tenant.waiting.set(run, run.order);
     this.#refresh(domain, run);
     // One that waits for its launch exists only for the runs it has. Its place goes to the next in line, which need
@@ -231,9 +274,15 @@ export class Pool implements Owner {
     if (process.idle && !process.isLaunched) process.end();
   }
 
+  #forget(run: Run): void {
+    this.#runs.delete(run);
+    run.request.environment?.unuse();
+  }
+
   /**
    * Does it now, or after the step the pool is in the middle of. Node calls listeners of the service from many
-   * places, such as `spawn` and each new timer or promise, and these may call `run` and `close` or cancel a run.
+   * places, such as `spawn` and each new timer or promise, and these may call any method of `Isotape`, release
+   * an environment or cancel a run.
    */
   #ask(change: () => void): void {
     this.#asked.push(change);
@@ -265,6 +314,7 @@ export class Pool implements Owner {
       while (this.#changed) {
         this.#changed = false;
         while (this.#asked.length > 0) this.#asked.shift()!();
+        this.#startSetups();
         if (this.#advance()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
       }
@@ -272,7 +322,15 @@ export class Pool implements Owner {
       // Whatever fails goes to the caller, and must not be the last thing the pool does.
       this.#updating = false;
     }
-    if (this.#runs.size === 0 && this.#processes.size === 0) this.#closing?.resolve();
+    if (this.#runs.size + this.#processes.size + this.#setups.size === 0) this.#closing?.resolve();
+  }
+
+  #startSetups(): void {
+    let room = this.#options.maxProcesses;
+    for (const setup of this.#setups) {
+      if (room-- === 0) return;
+      setup.start();
+    }
   }
 
   #next(): Step<Domain, WorkerProcess> | undefined {
@@ -293,6 +351,7 @@ export class Pool implements Owner {
       ready: this.#ready,
       processes: this.#processes,
       replaced: this.#replaced,
+      setups: this.#setups,
       runs: this.#runs,
       running: this.#running,
       isUpdating: this.#updating,
@@ -332,8 +391,7 @@ export class Pool implements Owner {
 
   #start(domain: Domain, instead: WorkerProcess | undefined): void {
     const run = domain.next!;
-    const often = Math.max(LOOK_LEAST_MS, Math.min(LOOK_MS, this.#options.idleProcessMs));
-    this.#timer ??= inNoContext(() => setInterval(this.#look, often).unref());
+    this.#keepLooking();
     let { process } = domain;
     const isNew = process === undefined;
     if (process === undefined) {
@@ -354,7 +412,7 @@ export class Pool implements Owner {
       process.start(run);
       this.#refresh(domain, run);
     } catch (error) {
-      // Such as a message of 4 GiB. The process has been sent nothing but texts.
+      // Such as a message that is too large. The process has been sent nothing but texts.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#leavePlace(process, run);
       this.#rest(process);
@@ -379,12 +437,18 @@ export class Pool implements Owner {
     return true;
   }
 
+  #keepLooking(): void {
+    const often = Math.max(LOOK_LEAST_MS, Math.min(LOOK_MS, this.#options.idleProcessMs));
+    this.#timer ??= inNoContext(() => setInterval(this.#look, often).unref());
+  }
+
   readonly #look = (): void => {
     const now = performance.now();
     for (const process of this.#processes) {
       if (!this.#endIfUnused(process, this.#options.idleProcessMs)) process.check(now);
     }
-    if (this.#processes.size > 0) return;
+    for (const setup of this.#setups) setup.check(now);
+    if (this.#processes.size + this.#setups.size > 0) return;
     clearInterval(this.#timer);
     this.#timer = undefined;
   };

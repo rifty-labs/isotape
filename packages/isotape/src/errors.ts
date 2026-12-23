@@ -1,3 +1,5 @@
+import type { Output } from "./types.ts";
+
 export type IsotapeErrorCode =
   | 'ISOTAPE_BAD_OPTION'
   | 'ISOTAPE_VALUE_CANNOT_CROSS'
@@ -13,12 +15,16 @@ export type IsotapeErrorCode =
 /** What `run`, `prepare`, `shareBytes` and the constructor fail with. */
 export class IsotapeError extends Error {
   readonly code: IsotapeErrorCode;
+  /** Of `ISOTAPE_SETUP_FAILED`: what the setup had printed. Missing if its process ended with it. */
+  // `declare`: without output there is no property either.
+  declare readonly output?: Output;
 
   /** @internal Only isotape makes one. */
-  constructor(code: IsotapeErrorCode, message: string, options?: ErrorOptions) {
+  constructor(code: IsotapeErrorCode, message: string, options?: ErrorOptions & { readonly output?: Output }) {
     super(message, options);
     this.name = "IsotapeError";
     this.code = code;
+    if (options?.output !== undefined) this.output = options.output;
   }
 }
 

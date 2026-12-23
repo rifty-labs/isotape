@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use v8::MapFnTo;
 
 use crate::codec::Walking;
+use crate::isolate;
 use crate::outcome::Output;
 use crate::run::RunState;
 use crate::sys;
@@ -118,7 +119,7 @@ macro_rules! operation {
     }};
 }
 
-fn operations() -> &'static [(&'static str, v8::FunctionCallback)] {
+pub(crate) fn operations() -> &'static [(&'static str, v8::FunctionCallback)] {
     static OPERATIONS: OnceLock<[(&str, v8::FunctionCallback); 7]> = OnceLock::new();
     OPERATIONS.get_or_init(|| {
         [
@@ -154,13 +155,15 @@ pub(crate) fn external_references() -> Cow<'static, [v8::ExternalReference]> {
             .map(|(_, function)| v8::ExternalReference {
                 function: *function,
             });
-        References(functions.chain([end]).collect())
+        let listener = v8::ExternalReference {
+            message: isolate::nobody_hears,
+        };
+        References(functions.chain([listener, end]).collect())
     });
     Cow::Borrowed(&references.0)
 }
 
-/// The state of the run, or an exception for the program if a snapshot is being built: what
-/// an operation did then would end up in every program started from it.
+/// The state of the run, or of the setup. An exception if neither runs code yet.
 fn with_state<R>(
     scope: Scope<'_, '_, '_>,
     operation: &str,
@@ -169,9 +172,7 @@ fn with_state<R>(
     if let Some(state) = scope.get_slot::<RefCell<RunState>>() {
         return Some(body(&mut state.borrow_mut()));
     }
-    let message = format!(
-        "isotape.{operation} works only in a running program, not while a snapshot is built"
-    );
+    let message = format!("isotape.{operation} works only while a program or a setup runs");
     throw(scope, v8::Exception::error, &message);
     None
 }

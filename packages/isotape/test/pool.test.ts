@@ -5,11 +5,12 @@ import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
-import { Isotape, type Limits } from "isotape";
+import { Isotape, type Limits, type PreparedEnvironment } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
+import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
 
@@ -418,7 +419,7 @@ test("after processes have taken the places of others, there are still as many a
 test("a run that cannot be sent starts no process, and ends none", time, async (t) => {
   const { isotape, run } = open(t, { maxProcesses: 1 });
   const started = spawns(t);
-  // Such as one of 4 GiB, which no test machine should have to hold.
+  // Such as one of 2 GiB, which no test machine should have to hold.
   const fail = () => t.mock.method(Session.prototype, "start", () => {
     throw new Error("too large");
   }, { times: 1 });
@@ -724,4 +725,61 @@ test("a worker that cannot start rejects the runs, each once, and `close` still 
   assert.equal((await cancelled).status, "cancelled");
   await assert.rejects(run(), problem);
   await pool.close(false);
+});
+
+test("a setup that cannot be sent starts no process", time, async (t) => {
+  const { isotape } = open(t);
+  const started = spawns(t);
+  // Such as one of 2 GiB, which no test machine should have to hold.
+  t.mock.method(Session.prototype, "prepare", () => {
+    throw new Error("too large");
+  });
+  await assert.rejects(isotape.prepare({ trustedCode: "" }), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  assert.equal(started.count, 0);
+  await isotape.close();
+});
+
+test("what listens to the start of a process may prepare, release and close", time, async (t) => {
+  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const seen = watchSteps(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  const inner: Promise<unknown>[] = [];
+  const started = spawns(t, () => {
+    if (started.count > 1) return;
+    environment.release();
+    inner.push(isotape.prepare({ trustedCode: "globalThis.x = 2" }), isotape.prepare({ trustedCode: "globalThis.x = 3" }));
+  });
+  const code = "export default x";
+  const value = async (tenant: string, environment: PreparedEnvironment) => {
+    const result = await run(tenant, { code, environment });
+    return result.status === "ok" && result.value;
+  };
+  assert.equal(await value("a", environment), 1);
+  await assert.rejects(value("a", environment), { code: "ISOTAPE_RELEASED" });
+  const [second, third] = (await Promise.all(inner)) as [PreparedEnvironment, PreparedEnvironment];
+  // Each of the two takes the place of the other's process.
+  assert.deepEqual(await Promise.all([value("a", second), value("b", third), value("a", third)]), [2, 3, 3]);
+
+  let closed: Promise<void> | undefined;
+  started.then = () => void (closed ??= isotape.close({ cancelRuns: true }));
+  const setups = [isotape.prepare({ trustedCode: "" }), isotape.prepare({ trustedCode: "" })];
+  for (const setup of setups) await assert.rejects(setup, { code: "ISOTAPE_CLOSED" });
+  await closed;
+  assert.deepEqual(workers(), []);
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("a run refused because its environment was released in the middle of the call does not listen any more", time, async (t) => {
+  const { isotape, run } = open(t);
+  const environment = await isotape.prepare({ trustedCode: "" });
+  const { signal } = new AbortController();
+  const listen = signal.addEventListener.bind(signal);
+  signal.addEventListener = (...args: Parameters<typeof listen>) => {
+    listen(...args);
+    environment.release();
+  };
+  await assert.rejects(run("a", { environment, signal }), { code: "ISOTAPE_RELEASED" });
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+  assert.deepEqual(workers(), []);
+  await isotape.close();
 });

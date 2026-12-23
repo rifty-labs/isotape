@@ -49,6 +49,10 @@ function contextOf(tenant: string, link: Link): HostContext {
   });
 }
 
+export function outputOf({ stdout, stderr, truncated }: Ended): Output {
+  return { stdout: stdout.toString(), stderr: stderr.toString(), truncated };
+}
+
 /** One call of `run`, from the queue to its result. Settles its promise once. */
 export class Run {
   readonly request: RunRequest;
@@ -153,11 +157,7 @@ export class Run {
     const { limits } = this.request;
     const base = {
       hostErrors: this.#hostErrors,
-      output: {
-        stdout: ended.stdout.toString(),
-        stderr: ended.stderr.toString(),
-        truncated: ended.truncated,
-      },
+      output: outputOf(ended),
       usage: { waitedMs: this.startedAt - this.#called, wallMs: ended.wallMs, cpuMs: ended.cpuMs },
     };
     switch (outcome.type) {

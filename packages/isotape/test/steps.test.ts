@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Isotape, IsotapeError, type RunOptions } from "isotape";
+import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions } from "isotape";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { workers } from "./processes.ts";
@@ -24,6 +24,8 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   const isHeavy = random.below(3) === 0;
   // Three tenants that always have a next run, for two processes: which one makes room changes all the time.
   const isBusy = !isHeavy && random.below(3) === 0;
+  // Runs start from states that come and go, and setups have processes beside those of the runs.
+  const hasStates = random.below(3) === 0;
   // Programs that ignore their stop, so their process takes no more runs and goes on for a second.
   let deaf = random.below(6) === 0 ? 2 : 0;
   const tenants = isHeavy ? 2 : isBusy ? 3 : 6;
@@ -38,6 +40,16 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   const host = { now: () => 1, never: () => new Promise(() => {}), soon: () => sleep(random.below(8)), large: () => large };
   const results: Promise<unknown>[] = [];
   const controllers: AbortController[] = [];
+  const environments: PreparedEnvironment[] = [];
+  const setups = ["globalThis.x = 1", "globalThis.x = new Uint8Array(3 << 20)", "throw 1", "for (;;);"];
+  const prepare = (trustedCode = random.pick(setups)) => {
+    results.push(isotape.prepare({ trustedCode, limits: { cpuMs: 200, wallMs: random.pick([20, 5000]) } }).then(
+      (environment) => void environments.push(environment),
+      (error) => void (error instanceof IsotapeError || error.message === "no timer" || seen.wrong.push(`a setup is rejected with ${error}`)),
+    ));
+  };
+  // Also twice, and before a run that wants it.
+  const release = () => random.pick(environments.slice(-3))?.release();
   const run = (odd = random.below(20)) => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -65,6 +77,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
       host,
       limits: { heapMiB: random.pick([64, 64, 1024, 2048]), wallMs: isDeaf || code.includes("never") ? random.pick([20, 60]) : random.pick([20, 5000]) },
       signal,
+      environment: random.below(3) > 0 ? random.pick(environments.slice(-3)) : undefined,
     };
     results.push(isotape.run(options).catch((error) => {
       const isOurs = error instanceof IsotapeError || error.message === "no timer" || error.message === "no listener";
@@ -76,7 +89,8 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   // The pool starts a process in the middle of a step.
   const inside = () => {
     if (random.below(3) > 0) return;
-    if (random.below(2) === 0) cancel();
+    if (hasStates && random.below(3) === 0) random.pick([() => prepare(), release])();
+    else if (random.below(2) === 0) cancel();
     else run(random.below(4));
   };
   subscribe("child_process", inside);
@@ -93,9 +107,15 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
       throw new Error("no timer");
     }) as unknown as typeof setInterval;
   }
+  if (hasStates) {
+    prepare("globalThis.x = 1");
+    await results[0];
+  }
   for (let i = 0; i < 60; i++) {
     if (random.below(3) === 0) cancel();
     else run();
+    if (hasStates && random.below(12) === 0) prepare();
+    if (hasStates && random.below(12) === 0) release();
     if (random.below(isHeavy ? 8 : 20) === 0) {
       const worker = workers()[0];
       if (worker !== undefined) {
@@ -106,7 +126,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     }
     if (random.below(5) === 0) await sleep(random.below(8));
     seen.look();
-    if (random.below(8) === 0 && workers().length > maxProcesses) seen.wrong.push("more processes live than may");
+    if (random.below(8) === 0 && workers().length > maxProcesses * (hasStates ? 2 : 1)) seen.wrong.push("more processes live than may");
   }
   await isotape.close({ cancelRuns: random.below(2) === 0 });
   unsubscribe("child_process", inside);

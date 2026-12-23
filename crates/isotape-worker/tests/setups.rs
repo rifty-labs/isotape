@@ -1,0 +1,484 @@
+//! Setups in the real worker process, each in one of its own as the protocol asks, and programs that
+//! start from what they left in another.
+
+mod service;
+
+use service::{Job, Outcome, Service, show};
+
+/// Runs a setup in a process of its own.
+fn prepare(setup: &Job) -> service::Ended {
+    let mut service = Service::new();
+    let run = service.prepare(setup);
+    let ended = service.end_of(run);
+    service.close().assert_quiet();
+    ended
+}
+
+#[track_caller]
+fn state_of(setup: &Job) -> Vec<u8> {
+    match prepare(setup).outcome {
+        Outcome::Environment(state) => state,
+        other => panic!("{}: {other:?}", setup.code),
+    }
+}
+
+#[track_caller]
+fn state(code: &str) -> Vec<u8> {
+    state_of(&Job::new(code))
+}
+
+/// The value of a program that starts from this state in another process.
+#[track_caller]
+fn value_from(state: &[u8], code: &str) -> String {
+    let mut service = Service::new();
+    let environment = service.environment(state);
+    let ended = service.run(&Job {
+        environment,
+        ..Job::new(code)
+    });
+    service.close().assert_quiet();
+    match ended.outcome {
+        Outcome::Ok(value) => show(&value),
+        other => panic!("{code}: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn assert_cannot_be_kept(source: &str, expected: &str) {
+    match prepare(&Job::new(source)).outcome {
+        Outcome::CannotBeKept(why) => assert!(why.starts_with(expected), "{source}: {why}"),
+        other => panic!("{source}: {other:?}"),
+    }
+}
+
+#[test]
+fn programs_in_other_processes_start_from_a_state() {
+    let state = state_of(&Job {
+        modules: &[("math", "export const double = (n) => n * 2")],
+        ..Job::new(
+            "import { double } from 'math'; globalThis.six = double(3); globalThis.count = 0",
+        )
+    });
+    let mut service = Service::new();
+    let environment = service.environment(&state);
+    let job = |code| Job {
+        environment,
+        ..Job::new(code)
+    };
+    for _ in 0..3 {
+        let ended = service.run(&job("export default [six, ++count]"));
+        ended.assert_value("[6,1]");
+    }
+    // Another state, and none, beside it.
+    let other = service.environment(&self::state("globalThis.six = 'other'"));
+    let run = service.start(&job("export default six"));
+    let beside = service.start(&Job {
+        environment: other,
+        ..Job::new("export default six")
+    });
+    let without = service.start(&Job::new("export default typeof six"));
+    service.end_of(run).assert_value("6");
+    service.end_of(beside).assert_value("\"other\"");
+    service.end_of(without).assert_value("\"undefined\"");
+    // A run that has started keeps its own.
+    let run = service.start(&job("await 0; export default six"));
+    service.release(environment);
+    service.end_of(run).assert_value("6");
+    service.close().assert_quiet();
+}
+
+#[test]
+fn a_state_is_gone_once_it_is_released() {
+    let mut service = Service::new();
+    let environment = service.environment(&state(""));
+    service.release(environment);
+    service.start(&Job {
+        environment,
+        ..Job::new("export default 1")
+    });
+    service.end().assert_said(1, "unknown-object");
+}
+
+#[test]
+fn what_is_not_a_state_ends_the_process_before_v8_sees_it() {
+    let mut damaged = state("");
+    damaged[8] ^= 1;
+    for bytes in [&damaged[..], &damaged[..40], b"isotape", b""] {
+        let mut service = Service::new();
+        service.environment(bytes);
+        service
+            .end()
+            .assert_said(1, "not stored by this build of isotape");
+    }
+}
+
+/// Otherwise something of a program could get into the state every later program starts from.
+#[test]
+fn a_setup_shares_its_process_with_nothing() {
+    let why = "out-of-order: a setup shares its process with nothing";
+    let long = Job::new("await new Promise((resolve) => isotape.startTimer(resolve, 1e6))");
+    let before: [&dyn Fn(&mut Service); 3] = [
+        &|service| _ = service.text("export default 1"),
+        &|service| _ = service.start(&Job::new("export default 1")),
+        &|service| _ = service.prepare(&long),
+    ];
+    for before in before {
+        let mut service = Service::new();
+        before(&mut service);
+        service.prepare(&long);
+        service.end().assert_said(1, why);
+    }
+    // Nor does anything come after it.
+    let mut service = Service::new();
+    service.prepare(&long);
+    service.text("export default 1");
+    service.end().assert_said(1, why);
+    // One that comes in several parts is still one.
+    let mut service = Service::new();
+    let modules = [("large", &*" ".repeat(200_000))];
+    let run = service.prepare(&Job {
+        modules: &modules,
+        ..Job::new("")
+    });
+    let ended = service.end_of(run);
+    assert!(
+        matches!(ended.outcome, Outcome::Environment(_)),
+        "{ended:?}"
+    );
+}
+
+#[test]
+fn a_setup_that_does_not_end_can_be_cancelled() {
+    for code in [
+        "for (;;);",
+        "await new Promise((resolve) => isotape.startTimer(resolve, 1e6))",
+        "for (;;) isotape.write(1, 'x'.repeat(1000))",
+    ] {
+        let mut service = Service::new();
+        let run = service.prepare(&Job::new(code));
+        service.cancel(run);
+        assert_eq!(service.end_of(run).outcome, Outcome::Cancelled);
+        service.close().assert_quiet();
+    }
+}
+
+#[test]
+fn a_setup_that_prints_without_end_reaches_its_time_and_its_output_is_cut() {
+    let ended = prepare(&Job {
+        wall_ms: 300,
+        ..Job::new("for (;;) isotape.write(1, 'x'.repeat(1000))")
+    });
+    ended.assert_limit("wall");
+    assert!(ended.truncated);
+    assert_eq!(ended.stdout.len(), 1 << 20);
+}
+
+/// V8 stores these without a word, and a program that uses one would end its process.
+#[test]
+fn objects_that_v8_would_store_empty_are_refused() {
+    for source in [
+        "new Intl.PluralRules('en')",
+        "new Intl.DisplayNames('en', { type: 'region' })",
+        "new Intl.Segmenter('en').segment('a b')",
+        "new Intl.Segmenter('en').segment('a b')[Symbol.iterator]()",
+        // Out of reach of any walk from the globals.
+        "((hidden) => () => hidden.select(1))(new (class Mine extends Intl.PluralRules {})())",
+    ] {
+        assert_cannot_be_kept(
+            &format!("globalThis.kept = {source}"),
+            "It looks as if the setup left an `Intl.PluralRules`, an `Intl.DisplayNames` or segments",
+        );
+        // Used and dropped, they do no harm.
+        state(&format!("(() => {{ {source} }})()"));
+    }
+}
+
+/// The check errs on the safe side, and its text says that it may.
+#[test]
+fn data_with_the_bytes_of_an_empty_object_is_refused_and_named() {
+    for source in [
+        r"'\x01\x07\x39\x10\x60\0\0\0\0'.repeat(2)",
+        "new Uint8Array([1, 7, 0x39, 0x10, 0x60, 0, 0, 0, 0])",
+    ] {
+        match prepare(&Job::new(&format!("globalThis.kept = {source}"))).outcome {
+            Outcome::CannotBeKept(why) => assert!(
+                why.starts_with("It looks as if ")
+                    && why.contains("such as a string or an `ArrayBuffer`"),
+                "{source}: {why}"
+            ),
+            other => panic!("{source}: {other:?}"),
+        }
+    }
+    // One byte less is no reason.
+    state("globalThis.kept = new Uint8Array([1, 7, 0x39, 0x10, 0x60, 0, 0, 0, 1])");
+}
+
+#[test]
+fn when_v8_ends_the_process_its_last_line_says_what_the_cause_may_be() {
+    for source in [
+        "globalThis.kept = new Intl.NumberFormat('en')",
+        "globalThis.kept = new Intl.DateTimeFormat('en')",
+        "globalThis.kept = new Intl.Collator('en')",
+        "globalThis.kept = new Intl.Locale('en')",
+        "globalThis.kept = new Intl.ListFormat('en')",
+        "globalThis.kept = new Intl.RelativeTimeFormat('en')",
+        "globalThis.kept = new Intl.DurationFormat('en')",
+        "globalThis.kept = new Intl.Segmenter('en')",
+        "globalThis.kept = new FinalizationRegistry(() => {}); kept.register({}, 1)",
+    ] {
+        let mut service = Service::new();
+        let run = service.prepare(&Job::new(source));
+        assert!(service.end_of_if_alive(run).is_none(), "{source}");
+        service.end().assert_said(
+            1,
+            "V8 cannot keep what the setup left. The usual cause is an `Intl` object",
+        );
+    }
+}
+
+/// V8 would end the process without a word.
+#[test]
+fn a_state_too_large_to_be_stored_is_refused() {
+    let large = |code| Job {
+        heap_mib: 1024,
+        buffers_mib: 3000,
+        ..Job::new(code)
+    };
+    for (code, expected) in [
+        (
+            "globalThis.b = new Uint8Array(1030 << 20)",
+            "The setup left 0 MiB of objects and 1030 MiB in ArrayBuffers. ",
+        ),
+        (
+            "globalThis.s = Array.from({ length: 9 }, (_, i) => new Array(8 << 20).fill(i + 0.5))",
+            "The setup left 576 MiB of objects and 0 MiB in ArrayBuffers. ",
+        ),
+    ] {
+        let ended = prepare(&large(code));
+        match ended.outcome {
+            Outcome::CannotBeKept(why) => assert!(why.starts_with(expected), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // What is garbage does not count.
+    state_of(&large(
+        "for (let i = 0; i < 3; i++) new Uint8Array(500 << 20)",
+    ));
+}
+
+/// What the documentation says a state keeps.
+#[test]
+fn what_a_state_keeps() {
+    for (setup, program, expected) in [
+        (
+            "globalThis.f = (1234.5).toLocaleString('de')",
+            "[f, (1234.5).toLocaleString('de')]",
+            r#"["1.234,5","1.234,5"]"#,
+        ),
+        (
+            "globalThis.o = {}; globalThis.w = new WeakMap([[o, 1]]); globalThis.r = new WeakRef(o)",
+            "[w.get(o), r.deref() === o]",
+            "[1,true]",
+        ),
+        (
+            "globalThis.o = {}; globalThis.f = new FinalizationRegistry(() => {}); f.register(o, 1, o)",
+            "f.unregister(o)",
+            "true",
+        ),
+        (
+            "globalThis.p = new Promise((resolve) => { globalThis.r = resolve }); globalThis.f = (async () => (await p) + 1)()",
+            "(r(5), await f)",
+            "6",
+        ),
+        (
+            "globalThis.f = Promise.reject(new Error('x')); f.catch(() => {})",
+            "await f.catch((error) => error.message)",
+            r#""x""#,
+        ),
+        (
+            "globalThis.f = (function* () { yield 1; yield 2 })(); f.next()",
+            "f.next().value",
+            "2",
+        ),
+        ("globalThis.f = new Proxy({}, { get: () => 7 })", "f.x", "7"),
+        (
+            "globalThis.f = new (class { #x = 4; get x() { return this.#x } })()",
+            "f.x",
+            "4",
+        ),
+        (
+            "globalThis.s = Symbol.for('q')",
+            "s === Symbol.for('q')",
+            "true",
+        ),
+        (
+            "globalThis.b = new Uint8Array([1, 2, 3]); globalThis.d = new DataView(b.buffer)",
+            "(b[1] = 9, d.getUint8(1))",
+            "9",
+        ),
+        (
+            "globalThis.f = /(?<n>b)/d; for (let i = 0; i < 1e5; i++) f.test('ab')",
+            "f.exec('ab').groups.n",
+            r#""b""#,
+        ),
+        (
+            "globalThis.f = new Function('stdlib', '\"use asm\"; function add(a, b) { a = a | 0; b = b | 0; return (a + b) | 0 } return add')(globalThis)",
+            "f(1, 2)",
+            "3",
+        ),
+        (
+            "globalThis.f = function where() { return new Error('x') }(); ",
+            "[f.message, f.stack.includes('where (setup.js')]",
+            r#"["x",true]"#,
+        ),
+        (
+            "Object.freeze(Object.prototype); Object.freeze(Array.prototype); Object.freeze(Promise.prototype)",
+            "Object.isFrozen(Object.prototype)",
+            "true",
+        ),
+    ] {
+        let from = state(setup);
+        assert_eq!(
+            value_from(&from, &format!("export default {program}")),
+            expected,
+            "{setup}"
+        );
+    }
+}
+
+const LATE: [(&str, &str); 10] = [
+    ("globalThis", "SharedArrayBuffer"),
+    ("globalThis", "Temporal"),
+    ("globalThis", "WebAssembly"),
+    ("Date.prototype", "toTemporalInstant"),
+    ("Error", "stackTraceLimit"),
+    ("Iterator", "concat"),
+    ("Iterator", "zip"),
+    ("Iterator", "zipKeyed"),
+    ("Iterator.prototype", "includes"),
+    ("Iterator.prototype", "join"),
+];
+
+/// V8 would add its own next to them, for a program to find once it deletes these, or end the process.
+#[test]
+fn a_setup_that_assigns_to_a_name_v8_adds_later_is_refused_by_name() {
+    for (holder, name) in LATE {
+        let shown = match holder {
+            "globalThis" => name.to_owned(),
+            _ => format!("{holder}.{name}"),
+        };
+        for source in [
+            format!("{holder}.{name} = 1"),
+            format!("{holder}.{name} = class {{}}"),
+            format!("Object.defineProperty({holder}, '{name}', {{ get() {{}} }})"),
+            // It cannot hide it either.
+            format!(
+                "{holder}.{name} = 1; globalThis.Iterator = globalThis.Date = globalThis.Error = class {{}};
+                 Reflect.getOwnPropertyDescriptor = Reflect.isExtensible = () => undefined;
+                 Array.prototype[Symbol.iterator] = String.prototype.split = null;"
+            ),
+        ] {
+            assert_cannot_be_kept(&source, &format!("The setup assigned to `{shown}`."));
+        }
+        // Taken back, it is as it was.
+        if name != "stackTraceLimit" {
+            state(&format!("{holder}.{name} = 1; delete {holder}.{name}"));
+        }
+    }
+    state(
+        "const limit = Error.stackTraceLimit; Error.stackTraceLimit = 0; Error.stackTraceLimit = limit",
+    );
+}
+
+/// This one is there during the setup, so there is more to change about it.
+#[test]
+fn a_setup_that_changes_the_stack_trace_limit_in_any_way_is_refused() {
+    assert_cannot_be_kept(
+        "delete Error.stackTraceLimit",
+        "The setup deleted `Error.stackTraceLimit`.",
+    );
+    for change in [
+        "{ writable: false }",
+        "{ enumerable: false }",
+        "{ configurable: false }",
+        "{ get: () => 10 }",
+    ] {
+        assert_cannot_be_kept(
+            &format!("Object.defineProperty(Error, 'stackTraceLimit', {change})"),
+            "The setup assigned to `Error.stackTraceLimit`.",
+        );
+    }
+    // Nothing on `Object.prototype` makes it look as before.
+    for pollute in [
+        "Object.assign(Object.prototype, { value: 10, writable: true })",
+        "Object.defineProperty(Object.prototype, 'value', { get() { throw 1 } })",
+    ] {
+        assert_cannot_be_kept(
+            &format!(
+                "Object.defineProperty(Error, 'stackTraceLimit', {{ get: () => 99 }}); {pollute}"
+            ),
+            "The setup assigned to `Error.stackTraceLimit`.",
+        );
+    }
+}
+
+#[test]
+fn a_setup_that_freezes_what_v8_adds_to_is_refused_by_name() {
+    for holder in [
+        "globalThis",
+        "Date.prototype",
+        "Error",
+        "Iterator",
+        "Iterator.prototype",
+    ] {
+        for how in ["freeze", "seal", "preventExtensions"] {
+            assert_cannot_be_kept(
+                &format!("Object.{how}({holder})"),
+                &format!("The setup froze or sealed `{holder}`."),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_setup_with_timers_still_waiting_is_refused() {
+    let source = "isotape.startTimer(() => {}, 1000); isotape.startTimer(() => {}, 1000, true)";
+    assert_cannot_be_kept(source, "The setup left timers that are still waiting: 2.");
+    state("isotape.clearTimer(isotape.startTimer(() => {}, 1000))");
+}
+
+/// V8 ends the process over one, and does not say why.
+#[test]
+fn a_setup_with_an_import_that_has_not_finished_is_refused_by_name() {
+    let setup = |code, module| {
+        prepare(&Job {
+            modules: &[("slow", module), ("around", "import 'slow'")],
+            ..Job::new(code)
+        })
+        .outcome
+    };
+    let never = "await new Promise((resolve) => { globalThis.resolve = resolve })";
+    for (code, name) in [
+        ("globalThis.p = import('slow')", "slow"),
+        ("import('slow')", "slow"),
+        ("import('around')", "around"),
+    ] {
+        match setup(code, never) {
+            Outcome::CannotBeKept(why) => assert!(
+                why.starts_with(&format!(
+                    "The setup left an `import()` of \"{name}\" that has not finished. "
+                )),
+                "{why}"
+            ),
+            other => panic!("{code}: {other:?}"),
+        }
+    }
+    // These have finished, though nobody waited for them.
+    for module in ["await 0; await 0", "throw 1"] {
+        let left = setup("globalThis.p = import('slow'); p.catch(() => {})", module);
+        assert!(
+            matches!(left, Outcome::Environment(_)),
+            "{module}: {left:?}"
+        );
+    }
+}

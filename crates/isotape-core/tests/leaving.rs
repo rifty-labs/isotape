@@ -6,8 +6,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use common::{Ended, Outcome, program, small};
-use isotape_core::{Error, Limits, Outlet, Program, Snapshot};
+use common::{Ended, Outcome, prepare, program, small};
+use isotape_core::{Limits, Outlet, Program, Setup};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -70,7 +70,6 @@ fn nothing_begins_once_the_process_says_that_it_is_leaving() {
         ]
     );
 
-    // It cannot try its snapshot, and must not call it good.
-    let snapshot = Snapshot::build("globalThis.x = 1");
-    assert!(matches!(snapshot, Err(Error::SnapshotNotProven)));
+    let setup = prepare(Setup::new("globalThis.x = 1").limits(small()));
+    assert_eq!(setup.outcome, Outcome::NotBegun);
 }

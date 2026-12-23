@@ -1,11 +1,9 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-import { type ChildProcess, spawn } from "node:child_process";
 import { hash } from "node:crypto";
-import type { Socket } from "node:net";
-import { IsotapeError } from "./errors.ts";
+import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
+import type { State } from "./environment.ts";
 import { copyOf } from "./options.ts";
-import { Outbox, type Outgoing } from "./outbox.ts";
-import { type Answer, type FromWorker, ProtocolError, Session, type Unavailable } from "./protocol/index.ts";
+import type { Outgoing } from "./outbox.ts";
+import { type Answer, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
 
@@ -18,20 +16,10 @@ const TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_OVERHEAD = 4096;
 const TENANTS = 10_000;
 
-/** How long a worker may take for what it does in moments. Then the process is ended. */
-const START_MS = 30_000;
-const STALL_MS = 30_000;
 /** For the input of a run, on top of its wall limit. */
-const SEND_MS = 30_000;
+export const SEND_MS = 30_000;
 /** A worker ends a program that ignores its limit itself, after one second. This is for one that does not. */
-const LATE_MS = 10_000;
-/** It is late only if it still is this long after that was seen: what it sent may wait to be read. */
-const SEEN_MS = 500;
-
-/** Most the process may ever write to descriptor 2, and what is kept of it. */
-const NOTE_BYTES = 64 * 1024;
-const NOTE_KEPT = 1024;
-const NOTE_SHOWN = 300;
+export const LATE_MS = 10_000;
 
 export interface Text {
   readonly key: TextKey;
@@ -78,11 +66,8 @@ export interface Owner {
   gone(process: WorkerProcess): void;
 }
 
-/** For what outlives the call of `run` that started it: it must not keep that caller's `AsyncLocalStorage`. */
-export const inNoContext = AsyncLocalStorage.snapshot();
-
 /** One worker process: hands it runs, calls host functions for it, and ends it when it breaks a rule. */
-export class WorkerProcess {
+export class WorkerProcess implements ChildOwner {
   /** For its owner: whom it runs programs for. */
   readonly domain: string;
   /** Nothing runs in it since then. */
@@ -92,15 +77,13 @@ export class WorkerProcess {
   predecessor: WorkerProcess | undefined;
 
   readonly #owner: Owner;
-  readonly #binary: string;
-  /** None before its start, or if the system refused it. */
-  #child: ChildProcess | undefined;
-  readonly #outbox = new Outbox();
-  readonly #session = new Session(() => undefined);
+  readonly #child: Child;
   /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
   readonly #texts = new Map<TextKey, Text>();
   #textBytes = 0;
+  /** States it has, or is being sent. */
+  readonly #states = new Map<State, Outgoing>();
   /** Those of the last run, by their place in it: the next one often has the same. */
   #recent: Text[] = [];
   readonly #tenants = new Map<string, number>();
@@ -108,61 +91,19 @@ export class WorkerProcess {
   #heapMiB = 0;
   /** Runs it was ever given. */
   #given = 0;
-  #startedAt = Infinity;
-  #launched = false;
-  #ready = false;
   /** Since when it takes no more runs. */
   #leavingSince = Infinity;
-  #lateSince: number | undefined;
-  /** It was told to end, and why, if not because there is nothing to do. */
-  #ending = false;
-  #why: string | undefined;
-  /** What it says is no longer believed. */
-  #deaf = false;
-  #unavailable: Unavailable | undefined;
-  #failure: string | undefined;
-  #note = Buffer.alloc(0);
-  #noteBytes = 0;
   #awake = true;
-  #gone = false;
 
   /** It takes runs at once, and the system starts it with `launch`. */
   constructor(binary: string, domain: string, owner: Owner) {
     this.domain = domain;
     this.#owner = owner;
-    this.#binary = binary;
-    this.#outbox.send(this.#session.hello(), []);
+    this.#child = new Child(binary, this);
   }
 
   launch(): void {
-    // It ended before it began, and nobody would end it again.
-    if (this.#ending) return;
-    this.#launched = true;
-    this.#startedAt = performance.now();
-    try {
-      this.#child = inNoContext(launch, this.#binary);
-    } catch (error) {
-      this.#failed(error);
-      return;
-    }
-    const child = this.#child;
-    child.on("error", (error) => this.#failed(error));
-    if (child.pid === undefined) return;
-    child.on("exit", () => this.#leave());
-    child.on("close", (code, signal) => this.#finish(code, signal));
-    // The process is one that keeps the service alive only while something runs in it, by way of `stdout`.
-    child.unref();
-    const [stdin, stdout, stderr] = child.stdio.slice(0, 3) as [Socket, Socket, Socket];
-    stdin.unref();
-    stderr.unref();
-    // A pipe closes when its process ends, and otherwise never.
-    stdin.on("error", () => this.end());
-    stdout.on("error", () => this.end());
-    stderr.on("error", () => {});
-    stdout.on("end", () => this.end());
-    stdout.on("data", this.#read);
-    stderr.on("data", this.#readNote);
-    this.#outbox.open(stdin);
+    this.#child.launch();
   }
 
   /** For the tests: test/holds.ts has what must be true of it after every step. */
@@ -172,12 +113,13 @@ export class WorkerProcess {
       heapMiB: this.#heapMiB,
       texts: this.#texts,
       textBytes: this.#textBytes,
-      isReady: this.#ready,
-      wasEnded: this.#ending,
+      states: this.#states,
+      isReady: this.#child.isReady,
+      wasEnded: this.#child.isEnding,
       leavingSince: this.#leavingSince,
-      inSession: this.#session.runs,
-      outbox: this.#outbox.waiting,
-      fullSince: this.#outbox.fullSince,
+      inSession: this.#child.session.runs,
+      outbox: this.#child.outbox.waiting,
+      fullSince: this.#child.outbox.fullSince,
     };
   }
 
@@ -198,7 +140,7 @@ export class WorkerProcess {
   }
 
   get isLaunched(): boolean {
-    return this.#launched;
+    return this.#child.isLaunched;
   }
 
   /** Whether it will take no more runs, ever. */
@@ -208,7 +150,7 @@ export class WorkerProcess {
 
   /** Whether it is about to be gone. One that is leaving may first go on for seconds with the runs it has. */
   get isEnding(): boolean {
-    return this.#ending || (this.isLeaving && this.idle);
+    return this.#child.isEnding || (this.isLeaving && this.idle);
   }
 
   /** Whether the heap that all programs of a process share has room for this one. */
@@ -217,15 +159,17 @@ export class WorkerProcess {
   }
 
   start(run: Run): void {
-    const { tenant, code, modules, hostNames, input, limits } = run.request;
+    const { tenant, code, modules, environment, hostNames, input, limits } = run.request;
     const texts = [code, ...modules.map(([, source]) => source)].map((source, place) => this.#text(source, place));
     this.#recent = texts;
+    const state = environment && this.#state(environment);
     let started: ReturnType<Session["start"]>;
     try {
-      started = this.#session.start({
+      started = this.#child.session.start({
         tenant: this.#tenant(tenant),
         code: texts[0]!.id,
         modules: modules.map(([name], i) => [name, texts[i + 1]!.id] as const),
+        environment: environment?.id,
         host: hostNames,
         input,
         limits,
@@ -246,19 +190,23 @@ export class WorkerProcess {
     run.startedAt = now;
     for (const text of texts) text.unsent++;
     run.texts = texts;
-    run.start = this.#outbox.send(frames, texts.map((text) => text.message), () => {
+    const hasState = state?.sent !== false;
+    run.start = this.#child.outbox.send(frames, [...texts.map((text) => text.message), state], () => {
       this.#releaseTexts(run);
-      this.#setDeadline(run);
+      if (hasState) return this.#setDeadline(run);
+      // The state is large, and that it had to go first was a part of the wait.
+      run.startedAt = performance.now();
+      this.#moved([run]);
     });
     this.#setDeadline(run);
-    if (!this.#awake) (this.#child?.stdout as Socket | undefined)?.ref();
+    if (!this.#awake) this.#child.keepsService(true);
     this.#awake = true;
   }
 
   /** The service may end while this process waits for work. */
   sleep(): void {
     if (!this.#awake || this.isLeaving) return;
-    (this.#child?.stdout as Socket | undefined)?.unref();
+    this.#child.keepsService(false);
     this.#awake = false;
   }
 
@@ -268,53 +216,41 @@ export class WorkerProcess {
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
     // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
-    if (this.#outbox.fullSince === undefined && this.#outbox.withdraw(run.start!)) {
+    if (this.#child.outbox.fullSince === undefined && this.#child.outbox.withdraw(run.start!)) {
       // The worker never hears of it.
       this.#given--;
-      this.#session.forget(run.id);
+      this.#child.session.forget(run.id);
       this.#releaseTexts(run);
       run.endUnstarted();
       this.#free(run);
       return;
     }
-    const frames = this.#session.cancel(run.id);
+    const frames = this.#child.session.cancel(run.id);
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
-    this.#outbox.send(frames, [run.start]);
+    this.#child.outbox.send(frames, [run.start]);
     this.#moved([run]);
+  }
+
+  /** The state is to be forgotten here. No run that names it is on its way. */
+  release(state: State): void {
+    const message = this.#states.get(state);
+    if (message === undefined) return;
+    this.#states.delete(state);
+    this.#forgetObject(state.id, message);
   }
 
   /** Ends the process now. Runs in it are lost, for the reason given. */
   end(why?: string): void {
-    if (this.#ending) return;
-    this.#ending = true;
-    this.#why = why;
-    this.#outbox.close();
-    // One that was leaving already could go on with its runs. From now on its place can go to the next run.
-    if (this.isLeaving) this.#owner.moved();
-    else this.#leave();
-    if (!this.#launched) return this.#finish(null, null);
-    const child = this.#child;
-    if (child?.pid === undefined) return;
-    // What waits for its end keeps the service alive.
-    child.ref();
-    for (const stream of [child.stdout, child.stderr]) (stream as Socket).ref();
-    child.kill("SIGKILL");
+    this.#child.end(why);
   }
 
   /** Ends the process if it is late with something. Called from time to time. */
   check(now: number): void {
-    if (this.#ending) return;
-    const why = this.#lateness(now);
-    if (why === undefined) this.#lateSince = undefined;
-    else if (this.#lateSince === undefined) this.#lateSince = now;
-    else if (now - this.#lateSince >= SEEN_MS) this.end(why);
+    this.#child.check(now, this.#lateness(now));
   }
 
   #lateness(now: number): string | undefined {
-    const { fullSince = Infinity } = this.#outbox;
-    if (!this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
-    if (now - fullSince > STALL_MS) return "It stopped reading.";
     if (now - this.#leavingSince > LATE_MS) return "A program in it did not stop.";
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
@@ -329,7 +265,7 @@ export class WorkerProcess {
 
   /** Again after each step of the run. A worker that reads slowly must not put it off. */
   #setDeadline(run: Run): void {
-    if (!this.#ready) return;
+    if (!this.#child.isReady) return;
     const { cancelled, settled, start, request } = run;
     const time = cancelled || settled ? 0 : request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
     run.deadline = Math.min(run.deadline, performance.now() + time + LATE_MS);
@@ -352,10 +288,10 @@ export class WorkerProcess {
     let text = this.#texts.get(key);
     if (text === undefined) {
       const id = this.#owner.ids.take();
-      const frames = this.#session.loadText(id, source);
+      const frames = this.#child.session.loadText(id, source);
       let size = TEXT_OVERHEAD;
       for (const frame of frames) for (const piece of frame) size += piece.length;
-      const message = this.#outbox.send(frames, []);
+      const message = this.#child.outbox.send(frames, []);
       const own = copyOf(source);
       text = { key: typeof key === "string" ? own : key, id, source: own, size, message, unsent: 0 };
       this.#textBytes += size;
@@ -382,40 +318,39 @@ export class WorkerProcess {
       this.#texts.delete(text.key);
       this.#recent = [];
       this.#textBytes -= text.size;
-      const release = this.#session.release(text.id);
-      if (!this.#outbox.withdraw(text.message)) this.#outbox.send(release, [text.message]);
+      this.#forgetObject(text.id, text.message);
       this.#owner.ids.free(text.id);
       if (this.#textBytes <= TEXT_BYTES) return;
     }
   }
 
-  readonly #read = (chunk: Buffer): void => {
-    if (this.#deaf) return;
-    try {
-      this.#session.receive(chunk, this.#accept);
-    } catch (error) {
-      this.#deaf = true;
-      this.end(error instanceof ProtocolError ? error.message : `Its message could not be read: ${error}`);
+  #state(state: State): Outgoing {
+    let message = this.#states.get(state);
+    if (message === undefined) {
+      message = this.#child.outbox.send(this.#child.session.loadEnvironment(state.id, state.bytes), []);
+      this.#states.set(state, message);
+      state.holders.add(this);
     }
-  };
+    return message;
+  }
 
-  readonly #accept = (message: FromWorker): void => {
-    switch (message.type) {
-      case "ready": {
-        this.#ready = true;
-        const now = performance.now();
-        for (const run of this.#runs.values()) run.startedAt = now;
-        this.#moved(this.#runs.values());
-        return;
-      }
-      case "unavailable":
-        this.#unavailable = message;
-        this.end();
-        return;
-      case "leaving":
-        this.#leave();
-        if (this.idle) this.end();
-        return;
+  /** `message` brought it. If the worker never got that, it hears nothing of the end either. */
+  #forgetObject(id: number, message: Outgoing): void {
+    const release = this.#child.session.release(id);
+    if (!this.#child.outbox.withdraw(message)) this.#child.outbox.send(release, [message]);
+  }
+
+  ready(): void {
+    const now = performance.now();
+    for (const run of this.#runs.values()) run.startedAt = now;
+    this.#moved(this.#runs.values());
+  }
+
+  message(message: WorkMessage): void {
+    if (message.type === "leaving") {
+      this.ending();
+      if (this.idle) this.end();
+      return;
     }
     const run = this.#runs.get(message.run)!;
     // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
@@ -426,7 +361,7 @@ export class WorkerProcess {
       if (run.openCalls > run.request.limits.hostCalls) throw new ProtocolError("too-many-calls");
       // Later, because it runs code of the service, which may call `run` or `close`.
       queueMicrotask(() => {
-        if (!run.settled && !this.#ending) answerLater(run.link, message.call, message.fn, run.invoke(message));
+        if (!run.settled && !this.#child.isEnding) answerLater(run.link, message.call, message.fn, run.invoke(message));
       });
       return;
     }
@@ -438,14 +373,14 @@ export class WorkerProcess {
     }
     if (run.unsent === 0) return this.#free(run);
     this.#moved([run]);
-  };
+  }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
     const frames = this.#encode(run, call, fn, answer);
     run.answered(call);
-    if (frames === undefined || this.#ending) return;
+    if (frames === undefined || this.#child.isEnding) return;
     run.unsent++;
-    run.lastAnswer = this.#outbox.send(frames, [run.lastAnswer], () => {
+    run.lastAnswer = this.#child.outbox.send(frames, [run.lastAnswer], () => {
       run.unsent--;
       if (run.settled && run.unsent === 0) this.#free(run);
     });
@@ -453,10 +388,10 @@ export class WorkerProcess {
 
   #encode(run: Run, call: number, fn: number, answer: Answer): ReturnType<Session["answer"]> {
     try {
-      return this.#session.answer(run.id, call, answer);
+      return this.#child.session.answer(run.id, call, answer);
     } catch (error) {
       run.answerCannotCross(fn, error);
-      return this.#session.answer(run.id, call, { type: "failed" });
+      return this.#child.session.answer(run.id, call, { type: "failed" });
     }
   }
 
@@ -470,68 +405,25 @@ export class WorkerProcess {
     if (this.idle && this.isLeaving) this.end();
   }
 
-  #leave(): void {
-    if (this.isLeaving) return;
+  ending(): void {
+    // One that was leaving already could go on with its runs. From now on its place can go to the next run.
+    if (this.isLeaving) return this.#owner.moved();
     this.#leavingSince = performance.now();
     this.#owner.leaving(this);
   }
 
-  readonly #readNote = (chunk: Buffer): void => {
-    this.#noteBytes += chunk.length;
-    if (this.#noteBytes > NOTE_BYTES) this.end("It wrote too much to its error output.");
-    else this.#note = Buffer.concat([this.#note, chunk]).subarray(-NOTE_KEPT);
-  };
-
-  /** The system could not start it. */
-  #failed(error: unknown): void {
-    if (this.#child?.pid !== undefined) return;
-    this.#failure = error instanceof Error ? error.message : String(error);
-    // Not from within the constructor: the owner does not have it yet.
-    process.nextTick(() => this.#finish(null, null));
-  }
-
-  #finish(code: number | null, signal: NodeJS.Signals | null): void {
-    if (this.#gone) return;
-    this.#gone = true;
-    this.#ending = true;
-    this.#outbox.close();
-    this.#leave();
-    const reason = this.#reason(code, signal);
+  gone(reason: string): void {
     for (const run of this.#runs.values()) {
       if (!run.settled) {
-        if (this.#ready && this.#unavailable === undefined) run.lose(this.#given === 1, reason);
+        if (this.#child.began) run.lose(this.#given === 1, reason);
         else if (run.cancelled) run.endUnstarted();
-        else run.reject(this.#refusal(reason));
+        else run.reject(this.#child.refusal(reason));
       }
       this.#free(run);
     }
     for (const { id } of this.#texts.values()) this.#owner.ids.free(id);
+    for (const state of this.#states.keys()) state.holders.delete(this);
     this.#owner.gone(this);
-  }
-
-  #reason(code: number | null, signal: NodeJS.Signals | null): string {
-    if (this.#failure !== undefined) return this.#failure;
-    const parts = [
-      // If it was killed for a reason of ours, the signal says nothing.
-      this.#why !== undefined && (signal === "SIGKILL" || this.#child === undefined)
-        ? `isotape ended the worker process. ${this.#why}`
-        : `The worker process ended with ${signal === null ? `exit code ${code}` : `signal ${signal}`}.`,
-    ];
-    const line = this.#note.toString("latin1").trimEnd().split("\n").at(-1)!;
-    if (line !== "") parts.push(`Its last line: ${printable(line)}`);
-    return parts.join(" ");
-  }
-
-  #refusal(reason: string): IsotapeError {
-    if (this.#unavailable?.what === "sandbox") {
-      return new IsotapeError(
-        "ISOTAPE_SANDBOX_UNAVAILABLE",
-        `The operating system refused the sandbox: ${printable(this.#unavailable.message)}. ` +
-          "Allow this for your service. isotape runs no program without the sandbox.",
-      );
-    }
-    const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);
-    return new IsotapeError("ISOTAPE_WORKER_START_FAILED", `A worker process could not start. ${why}`);
   }
 }
 
@@ -552,21 +444,6 @@ function answerLater(link: Link, call: number, fn: number, value: Promise<unknow
   );
 }
 
-function launch(binary: string): ChildProcess {
-  return spawn(binary, ["serve"], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { TZ: "UTC", LC_ALL: "en_US.UTF-8" },
-    cwd: "/",
-    // A process group of its own: Ctrl+C in a terminal goes to the service, which may want to finish.
-    detached: true,
-  });
-}
-
 function heapOf(run: Run): number {
   return run.request.limits.heapMiB + HEAP_MARGIN_MIB;
-}
-
-/** Text of the worker, which a program that broke V8 may have written: nothing that a terminal or log acts on. */
-function printable(text: string): string {
-  return text.slice(0, NOTE_SHOWN).replace(/[^\x20-\x7e]/g, "?");
 }

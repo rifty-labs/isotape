@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use isotape_protocol::{Code, EncodedValue};
 
-use crate::Error;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytes;
 use crate::snapshot::Snapshot;
@@ -92,19 +91,10 @@ impl Program {
         self
     }
 
-    /// Start from the state `snapshot` was built with instead of an empty context.
+    /// Start from this state instead of an empty context.
     pub fn snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.snapshot = Some(snapshot.clone());
         self
-    }
-
-    /// What can be known to be wrong before anything runs.
-    pub(crate) fn check(&self) -> Result<(), Error> {
-        self.limits.check()?;
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.check(&self.limits)?;
-        }
-        Ok(())
     }
 
     /// Let the program read `bytes` with `isotape.sharedBytes(name)`.
