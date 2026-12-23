@@ -75,6 +75,8 @@ export class Pool implements Owner {
   #running = 0;
   #updating = false;
   #changed = false;
+  /** What is wanted, in the order it came. */
+  readonly #asked: (() => void)[] = [];
   #updateSoon: NodeJS.Immediate | undefined;
   #timer: NodeJS.Timeout | undefined;
   #closing: PromiseWithResolvers<void> | undefined;
@@ -85,37 +87,41 @@ export class Pool implements Owner {
   }
 
   run(request: RunRequest): Promise<RunResult> {
+    const run = new Run(request, this.#accepted++);
+    // After the promise, which can call hooks of the service. One that closes the pool must find the run in `#runs`,
+    // or have the run refused.
     if (this.#closing !== undefined) {
       throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
     }
-    const run = new Run(request, this.#accepted++);
+    this.#runs.add(run);
+    this.#ask(() => this.#enqueue(run));
     const { signal } = request;
-    if (signal?.aborted === true) {
-      run.endUnstarted();
-      return run.result;
-    }
     if (signal !== undefined) {
       run.listener = addAbortListener(signal, () => {
-        this.#cancel(run);
+        this.#ask(() => this.#cancel(run));
         // Many may be cancelled at once, and one look is enough for all.
         this.#updateSoon ??= setImmediate(() => this.#update());
       });
+      if (signal.aborted) this.#ask(() => this.#cancel(run));
     }
-    this.#runs.add(run);
-    this.#enqueue(run);
     this.#update();
     return run.result;
   }
 
   close(cancelRuns: boolean): Promise<void> {
-    this.#closing ??= Promise.withResolvers<void>();
-    if (cancelRuns) for (const run of [...this.#runs]) this.#cancel(run);
+    const closing = Promise.withResolvers<void>();
+    this.#closing ??= closing;
+    if (cancelRuns) this.#ask(() => [...this.#runs].forEach((run) => this.#cancel(run)));
     this.#update();
     return this.#closing.promise;
   }
 
   #cancel(run: Run): void {
-    if (run.settled) return;
+    if (!run.settled) this.#drop(run);
+  }
+
+  /** Nothing of it runs from now on. If it was rejected, that stands. */
+  #drop(run: Run): void {
     if (run.process !== undefined) return run.process.cancel(run);
     const domain = this.#domain(run);
     domain.tenants.get(run.request.tenant)!.waiting.delete(run);
@@ -152,7 +158,11 @@ export class Pool implements Owner {
 
   gone(process: WorkerProcess): void {
     this.#processes.delete(process);
-    if (process.isReplaced) this.#replaced--;
+    const { successor } = process;
+    if (successor !== undefined) {
+      this.#replaced--;
+      this.#ask(() => successor.launch());
+    }
     this.#update();
   }
 
@@ -201,6 +211,25 @@ export class Pool implements Owner {
     this.#refresh(domain, run);
   }
 
+  /**
+   * Does it now, or after the step the pool is in the middle of. Node calls listeners of the service from many
+   * places, such as `spawn` and each new timer or promise, and these may call `run` and `close` or cancel a run.
+   */
+  #ask(change: () => void): void {
+    this.#asked.push(change);
+    if (this.#updating) this.#changed = true;
+    else this.#workOff();
+  }
+
+  #workOff(): void {
+    this.#updating = true;
+    try {
+      while (this.#asked.length > 0) this.#asked.shift()!();
+    } finally {
+      this.#updating = false;
+    }
+  }
+
   /** Starts what can start, and makes room for what cannot. After every change. */
   #update(): void {
     if (this.#updateSoon !== undefined) clearImmediate(this.#updateSoon);
@@ -211,7 +240,9 @@ export class Pool implements Owner {
     this.#updating = true;
     try {
       while (this.#changed) {
-        this.#changed = this.#advance();
+        this.#changed = false;
+        while (this.#asked.length > 0) this.#asked.shift()!();
+        if (this.#advance()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
       }
     } finally {
@@ -231,12 +262,20 @@ export class Pool implements Owner {
       waitingFor: this.#waitingFor,
     });
     if (step === undefined) return false;
-    this.#start(step.run, step.instead);
+    const run = step.run.next!;
+    try {
+      this.#start(step.run, step.instead);
+    } catch (error) {
+      if (run.settled) throw error;
+      // It goes to the caller it is about, who may try again: so nothing of the run may happen later.
+      run.reject(error);
+      this.#drop(run);
+    }
     return true;
   }
 
   *#replaceable(): Generator<WorkerProcess> {
-    for (const process of this.#processes) if (!process.isReplaced) yield process;
+    for (const process of this.#processes) if (process.successor === undefined) yield process;
   }
 
   readonly #waitingFor = (process: WorkerProcess): Run | undefined => {
@@ -254,7 +293,7 @@ export class Pool implements Owner {
       domain.process = process = new WorkerProcess(this.#binary, domain.name, this);
       this.#processes.add(process);
       if (instead !== undefined) {
-        process.follow(instead);
+        instead.successor = process;
         this.#replaced++;
       }
     }
@@ -273,7 +312,6 @@ export class Pool implements Owner {
       this.#rest(process);
     }
     if (!isNew) return;
-    // Last: `spawn` calls what listens to Node's diagnostics, and that may call `run`, `close` or cancel a run.
     if (instead === undefined) process.launch();
     else instead.end();
   }
@@ -281,7 +319,8 @@ export class Pool implements Owner {
   /** What becomes of a process that has nothing to do. */
   #rest(process: WorkerProcess): void {
     if (!process.idle || process.isLeaving) return;
-    const idleMs = this.#closing === undefined ? this.#options.idleProcessMs : 0;
+    // One that waits for its place need not start only to be told that there is nothing to do.
+    const idleMs = this.#closing === undefined && process.isLaunched ? this.#options.idleProcessMs : 0;
     if (!this.#endIfUnused(process, idleMs)) process.sleep();
   }
 

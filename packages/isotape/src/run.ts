@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { badOption, ErrorForGuest, IsotapeError } from "./errors.ts";
 import { cannotCross, type RunRequest } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import type { WorkerProcess } from "./process.ts";
+import type { Text, WorkerProcess } from "./process.ts";
 import type { Answer, Call, Ended } from "./protocol/index.ts";
 import type { HostContext, HostError, Output, RunResult } from "./types.ts";
 
@@ -56,7 +56,7 @@ export class Run {
   readonly order: number;
   readonly result: Promise<RunResult>;
   #resolve!: (result: RunResult) => void;
-  #reject!: (error: IsotapeError) => void;
+  #reject!: (error: unknown) => void;
   /** Set when nothing more may come of it: no answer, no error, no second result. */
   settled = false;
   /** Whether the caller has asked for its end. */
@@ -69,6 +69,8 @@ export class Run {
   /** What that process keeps about it. */
   id = 0;
   start: Outgoing | undefined;
+  /** Those `start` names, until it has gone out. */
+  texts: readonly Text[] = [];
   /** Messages after `start` that the pipe has not been given whole. */
   unsent = 0;
   lastAnswer: Outgoing | undefined;
@@ -213,7 +215,7 @@ export class Run {
   }
 
   /** Nothing of the program ran. */
-  reject(error: IsotapeError): void {
+  reject(error: unknown): void {
     if (this.settled) return;
     this.#close();
     this.#reject(error);

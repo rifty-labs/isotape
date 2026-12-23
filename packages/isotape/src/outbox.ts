@@ -57,6 +57,17 @@ export class Outbox {
     return entry;
   }
 
+  /** Takes a message back. False if the pipe has been given some of it. */
+  withdraw(message: Outgoing): boolean {
+    const entry = message as Entry;
+    if (entry.sent || entry.next > 0) return false;
+    const place = this.#turns.indexOf(entry);
+    if (place >= 0) this.#turns.splice(place, 1);
+    entry.frames = [];
+    entry.onSent = undefined;
+    return true;
+  }
+
   #writeSoon(): void {
     if (this.#scheduled) return;
     // Everything that is sent in one go shares a system call.
@@ -93,7 +104,8 @@ export class Outbox {
     entry.onSent = entry.followers = undefined;
     onSent?.();
     for (const follower of followers) {
-      if (--follower.waitsFor === 0) this.#turns.push(follower);
+      // One without frames was taken back.
+      if (--follower.waitsFor === 0 && follower.frames.length > 0) this.#turns.push(follower);
     }
   }
 }

@@ -112,6 +112,21 @@ test("what is sent before there is a pipe waits for it", { timeout: 20_000 }, as
   assert.deepEqual(await read(2), ["2:1", "2:2"]);
 });
 
+test("a message is taken back while the pipe has none of it", { timeout: 20_000 }, async (t) => {
+  const { outbox, read } = open(t);
+  let sent = 0;
+  const [text, first] = [outbox.send(message(1, 1, 3), []), outbox.send(small(2, 1), [], () => sent++)];
+  const after = outbox.send(small(2, 2), [text], () => sent++);
+  outbox.send(small(2, 3), [text]);
+  assert.deepEqual([outbox.withdraw(first), outbox.withdraw(after)], [true, true]);
+  const large = outbox.send(message(3, 1, 200), []);
+  await until(() => outbox.fullSince !== undefined);
+  // Some of it has gone, and a message in part would break the protocol.
+  assert.deepEqual([large.sent, outbox.withdraw(large), outbox.withdraw(text)], [false, false, false]);
+  assert.deepEqual(await read(3), ["1:1", "2:3", "3:1"]);
+  assert.equal(sent, 0);
+});
+
 test("nothing is written after `close`", { timeout: 20_000 }, async (t) => {
   const { pipe, outbox } = open(t);
   outbox.send(small(2, 1), []);

@@ -124,8 +124,9 @@ export interface RunOptions {
 
 - It **resolves** with a [result](#results) once the program had a chance to run, whatever the
   program did, and when you cancelled it.
-- It **rejects** with an [`IsotapeError`](#errors) only when nothing of the program ran: a wrong
-  option, an input that cannot cross or does not fit, no worker process, an instance already closed.
+- It **rejects** with an [`IsotapeError`](#errors) only when nothing of the program ran, and
+  nothing will: a wrong option, an input that cannot cross or does not fit, no worker process, an instance
+  already closed.
   Trying again is then safe.
 
 `run` reads and copies everything you pass, `input` and the `host` object included, before it returns its

@@ -102,12 +102,15 @@ test("cancel during a loop, during a call, and as the run ends", time, async (t)
   assert.equal(workers().length, 1);
 });
 
-test("a run cancelled right after its start, before the process is ready", time, async (t) => {
+test("a run cancelled before it is sent, and after that but before the process is ready", time, async (t) => {
   const { run } = open(t);
-  const controller = new AbortController();
-  const result = run("a", { signal: controller.signal, code: "for (;;);" });
-  controller.abort();
-  assert.equal((await result).status, "cancelled");
+  for (const tenant of ["not sent", "sent"]) {
+    const controller = new AbortController();
+    const result = run(tenant, { signal: controller.signal, code: "for (;;);" });
+    if (tenant === "sent") await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    assert.equal((await result).status, "cancelled");
+  }
 });
 
 test("`close({ cancelRuns: true })` during runs, calls and answers leaves no process", time, async (t) => {

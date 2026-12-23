@@ -167,6 +167,11 @@ export class Session {
     return empty(Kind.cancel, run);
   }
 
+  /** The frames of its `start` were not written, and never will be. */
+  forget(run: number): void {
+    this.#work.delete(run);
+  }
+
   /** Source text of a program or a module. Runs name it by its id. */
   loadText(object: number, source: string): Frame[] {
     return this.#bring(object, cutMessage(Kind.text, object, compose((writer) => writer.string(source))));

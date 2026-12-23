@@ -107,7 +107,12 @@ const attacks: Record<string, () => void> = {
   /** Leaves, and does not end its run. */
   "stays": () => {
     send(Kind.hello, 0, writeHello);
-    onStart(() => send(Kind.leaving, 0));
+    let told = false;
+    onStart(() => {
+      // Twice would break the protocol.
+      if (!told) send(Kind.leaving, 0);
+      told = true;
+    });
   },
   /** Hands back a run when it is cancelled. */
   "too late": () => {

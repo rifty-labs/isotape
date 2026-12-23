@@ -33,7 +33,7 @@ const NOTE_BYTES = 64 * 1024;
 const NOTE_KEPT = 1024;
 const NOTE_SHOWN = 300;
 
-interface Text {
+export interface Text {
   readonly key: TextKey;
   readonly id: number;
   readonly source: string;
@@ -85,11 +85,11 @@ export class WorkerProcess {
   readonly domain: string;
   /** Nothing runs in it since then. */
   idleSince = performance.now();
+  /** For its owner: the one that takes its place when it is gone. */
+  successor: WorkerProcess | undefined;
 
   readonly #owner: Owner;
   readonly #binary: string;
-  /** The one that starts when this one is gone. */
-  #successor: WorkerProcess | undefined;
   /** None before its start, or if the system refused it. */
   #child: ChildProcess | undefined;
   readonly #outbox = new Outbox();
@@ -129,11 +129,6 @@ export class WorkerProcess {
     this.#owner = owner;
     this.#binary = binary;
     this.#outbox.send(this.#session.hello(), []);
-  }
-
-  /** It takes the place of this one, and is launched when that is gone. */
-  follow(other: WorkerProcess): void {
-    other.#successor = this;
   }
 
   launch(): void {
@@ -184,9 +179,8 @@ export class WorkerProcess {
     return Math.min(until, this.#leavingSince + LATE_MS);
   }
 
-  /** Whether another one starts in its place when it is gone. */
-  get isReplaced(): boolean {
-    return this.#successor !== undefined;
+  get isLaunched(): boolean {
+    return this.#launched;
   }
 
   /** Whether it will take no more runs, ever. */
@@ -225,9 +219,9 @@ export class WorkerProcess {
     const now = performance.now();
     run.startedAt = now;
     for (const text of texts) text.unsent++;
+    run.texts = texts;
     run.start = this.#outbox.send(frames, texts.map((text) => text.message), () => {
-      for (const text of texts) text.unsent--;
-      this.#dropTexts();
+      this.#releaseTexts(run);
       this.#setDeadline(run);
     });
     this.#setDeadline(run);
@@ -243,12 +237,17 @@ export class WorkerProcess {
   }
 
   cancel(run: Run): void {
+    if (run.cancelled) return;
     run.cancelled = true;
     run.stoppedAt = performance.now();
-    if (!this.#launched) {
+    if (this.#outbox.withdraw(run.start!)) {
+      // The worker never hears of it.
+      this.#given--;
+      this.#session.forget(run.id);
+      this.#releaseTexts(run);
       run.endUnstarted();
-      // It need not start only to be told that there is nothing to do.
-      if ([...this.#runs.values()].every(({ settled }) => settled)) return this.end();
+      this.#free(run);
+      return;
     }
     const frames = this.#session.cancel(run.id);
     if (frames === undefined) return;
@@ -329,6 +328,13 @@ export class WorkerProcess {
     }
     this.#texts.set(text.key, text);
     return text;
+  }
+
+  /** Its `start` needs them no more. */
+  #releaseTexts(run: Run): void {
+    for (const text of run.texts) text.unsent--;
+    run.texts = [];
+    this.#dropTexts();
   }
 
   #dropTexts(): void {
@@ -455,7 +461,7 @@ export class WorkerProcess {
     this.#outbox.close();
     this.#leave();
     const reason = this.#reason(code, signal);
-    for (const run of [...this.#runs.values()]) {
+    for (const run of this.#runs.values()) {
       if (!run.settled) {
         if (this.#ready && this.#unavailable === undefined) run.lose(this.#given === 1, reason);
         else if (run.cancelled) run.endUnstarted();
@@ -465,7 +471,6 @@ export class WorkerProcess {
     }
     for (const { id } of this.#texts.values()) this.#owner.ids.free(id);
     this.#owner.gone(this);
-    if (this.#successor !== undefined) this.#successor.launch();
   }
 
   #reason(code: number | null, signal: NodeJS.Signals | null): string {

@@ -1,7 +1,8 @@
 /** Who runs where, and when: with the real worker. */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { type ChildProcess, spawnSync } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { Isotape, type Limits } from "isotape";
@@ -16,9 +17,10 @@ const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 
 /** Counts the processes this one starts. Node calls `then` in the middle of `spawn`. */
 function spawns(t: TestContext, then = () => {}) {
-  const seen = { count: 0, then };
-  const listener = () => {
+  const seen = { count: 0, then, last: undefined as ChildProcess | undefined };
+  const listener = (message: unknown) => {
     seen.count++;
+    seen.last = (message as { process: ChildProcess }).process;
     seen.then();
   };
   subscribe("child_process", listener);
@@ -345,20 +347,39 @@ test("a process whose run is cancelled while it starts is the one to be idle fir
 
 test("a run cancelled before its new process starts ends at once, and starts none", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1 });
-  await run("a");
   const started = spawns(t);
+  await run("a");
   const [controller, other] = [new AbortController(), new AbortController()];
   const alone = run("b", { signal: controller.signal });
   controller.abort();
   assert.equal((await alone).status, "cancelled");
-  assert.equal((await run("c")).status, "ok");
+  // The one that was to make room for it ends all the same.
+  await once(started.last!, "close");
   assert.equal(started.count, 1);
+  assert.equal((await run("c")).status, "ok");
+  assert.equal(started.count, 2);
 
   // Beside another one that goes on.
   const both = [run("d", { signal: other.signal }), run("d", { input: 1 })];
   other.abort();
   const [first, second] = await Promise.all(both);
   assert.ok(first!.status === "cancelled" && second!.status === "ok" && second!.value === 1);
+  assert.equal(started.count, 3);
+});
+
+test("thousands of runs cancelled while they wait for the same place", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1, maxRuns: 1_000_000 });
+  const started = spawns(t);
+  await run("a");
+  // Each gets the place that the one before it gives up, and all of it before the first process has ended.
+  const cancelled = Array.from({ length: 10_000 }, (_, i) => {
+    const controller = new AbortController();
+    const result = run(`tenant ${i}`, { signal: controller.signal });
+    controller.abort();
+    return result;
+  });
+  assert.deepEqual(new Set((await Promise.all(cancelled)).map(({ status }) => status)), new Set(["cancelled"]));
+  assert.equal((await run("b")).status, "ok");
   assert.equal(started.count, 2);
 });
 
@@ -387,10 +408,15 @@ test("an error in the middle of the pool's work reaches the caller, and the pool
   const broken = t.mock.method(globalThis, "setInterval", () => {
     throw new Error("no timer");
   });
-  await assert.rejects(run("a"), { message: "no timer" });
+  let began = 0;
+  const code = "export default (_, host) => host.begin()";
+  const rejected = run("a", { code, host: { begin: () => void began++ } });
   broken.mock.restore();
+  await assert.rejects(rejected, { message: "no timer" });
   assert.equal((await run("b")).status, "ok");
   await isotape.close();
+  // The caller may have tried it again.
+  assert.equal(began, 0);
 });
 
 test("a process that is to end and still has a run is not taken for room", time, async (t) => {

@@ -9,7 +9,7 @@ import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { left } from "./garbage.ts";
 import { open } from "./open.ts";
-import { workers } from "./processes.ts";
+import { until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
@@ -107,6 +107,36 @@ test("a process keeps 8 MiB of texts; the one not used for longest leaves first 
   assert.deepEqual(take().sent, ["start"]);
   assert.equal(await value(1), 1);
   assert.deepEqual(take().sent.sort(), ["release", "start", "text"]);
+});
+
+test("a run cancelled before it was sent is never sent, and its text stays no longer than others", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const cancelled = async (code: string) => {
+    const controller = new AbortController();
+    const result = run("a", { code, signal: controller.signal });
+    controller.abort();
+    assert.equal((await result).status, "cancelled");
+  };
+  await run("a");
+  const take = watch(t);
+  await cancelled("export default 1");
+  await run("a");
+  assert.deepEqual(take().sent, ["text", "start"]);
+  // Nothing names this one any more, so it leaves at once.
+  await cancelled(`export default 2; //${"x".repeat(9 << 20)}`);
+  await run("a");
+  const { sent } = take();
+  // It is large, so the run after it may overtake it.
+  await until(() => sent.push(...take().sent) > 0 && sent.filter((kind) => kind === "release").length === 3);
+
+  // The same while the process has yet to start, beside a run that goes on.
+  await run("b");
+  take();
+  const controller = new AbortController();
+  const both = [run("a", { input: new Uint8Array(1 << 20), signal: controller.signal }), run("a", { input: 1 })];
+  controller.abort();
+  assert.deepEqual((await Promise.all(both)).map(({ status }) => status), ["cancelled", "ok"]);
+  assert.deepEqual(take().sent, ["hello", "text", "start"]);
 });
 
 test("a text larger than the store does not stay in it", time, async (t) => {
