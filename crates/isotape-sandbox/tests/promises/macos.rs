@@ -252,7 +252,9 @@ const ACTS: &[(&str, &str, Act)] = &[
             Err(io::Error::from_raw_os_error(error))
         }
     }),
-    ("fork", "system call fork", |_, _| {
+    // The C library first hands its rights on to the new process, by a message to the kernel. That call is
+    // refused already. `every_call` makes the call `fork` itself.
+    ("fork", "Mach part", |_, _| {
         // SAFETY: the new process only ends.
         match unsafe { libc::fork() } {
             // SAFETY: as above.
@@ -726,6 +728,7 @@ fn neighbours(_: &[String]) {
     ));
 }
 
+/// Nor is one open that the lock itself needed: `sandbox_init` leaves a connection to the system's log.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[0, 1, 2, 20, 22, 23]\n");
 }
