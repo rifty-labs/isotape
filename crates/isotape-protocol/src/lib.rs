@@ -1,0 +1,28 @@
+//! The worker's side of the wire protocol. The format and its reasons are in `docs/protocol.md`;
+//! the service's side is `packages/isotape/src/protocol/`.
+//!
+//! Knows nothing of V8. [`Source`] and [`Sink`] are where a JavaScript engine plugs in: values go
+//! straight from its objects into the message and back, with no tree in between.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod error;
+mod frame;
+mod message;
+mod session;
+mod value;
+mod wire;
+
+pub use error::{ReadError, Violation};
+pub use frame::{Frame, FrameReader, HEADER_BYTES, Header, MAX_PAYLOAD, frames};
+pub use message::{
+    Answer, Code, Ended, ErrorText, Kind, Limit, Outcome, PREPARE_OUTPUT_BYTES, PROTOCOL_VERSION,
+    Prepare, SetupLimits, Start, ToWorker, Unavailable, Usage, write_call, write_hello,
+    write_unavailable,
+};
+pub use session::Session;
+pub use value::{
+    DecodeError, EncodeError, EncodedValue, MAX_DEPTH, Problem, Refusal, Shape, Sink, Source, Step,
+    write_value,
+};
+pub use wire::Str;

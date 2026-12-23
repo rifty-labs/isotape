@@ -1,0 +1,25 @@
+[package]
+name = "isotape-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"
+
+# Only the tests run V8, and it has to be the V8 the core uses: `v8` gets its features from there.
+[dev-dependencies]
+isotape-core = { workspace = true, features = ["ptrcomp"] }
+v8.workspace = true
+
+# A lock is for good and is put on from the main thread, so each case needs a process of its
+# own. These tests bring a `main` that starts them.
+[[test]]
+name = "promises"
+harness = false
+
+[[test]]
+name = "v8"
+harness = false

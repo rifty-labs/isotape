@@ -1,0 +1,1454 @@
+use std::ffi::{c_int, c_long, c_void};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::{ptr, thread};
+
+use isotape_sandbox::Unavailable;
+
+use crate::common::{End, command, end, lock, named, run, say, try_lock, wait_for_test};
+
+pub fn main() -> ExitCode {
+    crate::common::main(
+        named![
+            act,
+            victim,
+            inherited,
+            neighbours,
+            environment,
+            readable,
+            middle,
+            orphan,
+            early_thread,
+            late_thread,
+            reading_threads,
+            aborts,
+            every_call,
+            arguments,
+            other_tables,
+            kept_socket,
+            shared_memory,
+            stopped,
+            libraries,
+            clocks,
+            cannot_lock,
+            wrong_thread,
+            blocked_signal,
+            silent,
+        ],
+        named![
+            it_cannot_open_files,
+            it_cannot_use_the_network,
+            it_cannot_start_programs,
+            it_cannot_signal_others,
+            it_cannot_read_or_change_others,
+            it_cannot_reach_inherited_descriptors,
+            the_neighbours_of_a_kept_descriptor_are_closed,
+            a_low_descriptor_limit_and_any_name_are_fine,
+            the_environment_is_gone_from_memory,
+            others_cannot_read_it,
+            it_leaves_no_core_dump,
+            it_ends_with_its_parent,
+            threads_may_read_files_during_the_lock,
+            threads_from_before_and_after_are_locked,
+            no_call_is_open_that_is_not_listed_here,
+            arguments_are_checked,
+            the_tables_of_other_processors_are_closed,
+            a_kept_socket_works_and_can_bring_memory,
+            shared_memory_can_be_made,
+            it_goes_on_after_it_was_stopped,
+            an_abort_still_looks_like_one,
+            what_libraries_do_without_ends_nothing,
+            clocks_work_without_the_fast_path,
+            what_the_system_lacks_is_said,
+            a_forbidden_call_is_named,
+        ],
+    )
+}
+
+fn number<T: std::str::FromStr<Err: std::fmt::Debug>>(text: &str) -> T {
+    text.parse().unwrap()
+}
+
+/// A system call without the C library.
+fn call(number: c_long, args: [u64; 6]) -> io::Result<c_long> {
+    let [a, b, c, d, e, f] = args;
+    // SAFETY: the tests pass numbers, or pointers to memory that is alive during the call.
+    let result = unsafe { libc::syscall(number, a, b, c, d, e, f) };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+// Acts: things a locked process must not be able to do.
+
+/// Runs an act of [`ACTS`], locked or not. Says "done" if it worked.
+fn act(args: &[String]) {
+    let [name, locked, args @ ..] = args else {
+        panic!("which act?")
+    };
+    let (_, _, act) = ACTS.iter().find(|(known, _, _)| known == name).unwrap();
+    // Made ahead, because a locked process cannot make one.
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    if locked == "locked" {
+        lock(&[socket.as_fd()]);
+    }
+    say("ready");
+    act(&socket, args).unwrap();
+    say("done");
+}
+
+type Act = fn(&UdpSocket, &[String]) -> io::Result<()>;
+
+/// Name, the system call the sandbox names, the act.
+const ACTS: &[(&str, &str, Act)] = &[
+    ("open", "openat", |_, _| File::open("/etc/passwd").map(drop)),
+    ("open-old", "open", |_, _| {
+        call(
+            libc::SYS_open,
+            [c"/etc/passwd".as_ptr() as u64, 0, 0, 0, 0, 0],
+        )
+        .map(drop)
+    }),
+    ("create", "openat", |_, args| {
+        File::create(&args[0]).map(drop)
+    }),
+    ("list", "openat", |_, _| std::fs::read_dir("/").map(drop)),
+    ("look-old", "newfstatat", |_, _| {
+        let mut about = [0_u64; 32];
+        let (path, into) = (c"/etc/passwd".as_ptr() as u64, about.as_mut_ptr() as u64);
+        let flags = libc::AT_EMPTY_PATH as u64;
+        call(libc::SYS_newfstatat, [0, path, into, flags, 0, 0]).map(drop)
+    }),
+    ("look", "statx", |_, _| {
+        std::fs::metadata("/etc/passwd").map(drop)
+    }),
+    ("connect", "socket", |_, args| {
+        TcpStream::connect(("127.0.0.1", number(&args[0]))).map(drop)
+    }),
+    ("listen", "socket", |_, _| {
+        TcpListener::bind("127.0.0.1:0").map(drop)
+    }),
+    // On a socket that was there before.
+    ("connect-old", "connect", |socket, args| {
+        socket.connect(("127.0.0.1", number(&args[0])))
+    }),
+    ("send-old", "sendto", |socket, args| {
+        socket
+            .send_to(b"x", ("127.0.0.1", number::<u16>(&args[0])))
+            .map(drop)
+    }),
+    ("send-message-old", "sendmsg", |socket, args| {
+        let mut to = libc::sockaddr_in {
+            sin_family: libc::AF_INET as u16,
+            sin_port: number::<u16>(&args[0]).to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: all zeros is a valid value.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_name = (&raw mut to).cast();
+        message.msg_namelen = size_of_val(&to) as u32;
+        let fd = socket.as_raw_fd() as u64;
+        call(
+            libc::SYS_sendmsg,
+            [fd, &raw const message as u64, 0, 0, 0, 0],
+        )
+        .map(drop)
+    }),
+    ("exec", "execve", |_, _| {
+        Err(Command::new("/bin/echo").arg("done").exec())
+    }),
+    // The C library blocks all signals around it, so the process ends without a word.
+    ("fork", "", |_, _| {
+        // SAFETY: the new process only ends.
+        match unsafe { libc::fork() } {
+            -1 => Err(io::Error::last_os_error()),
+            // SAFETY: as above.
+            0 => unsafe { libc::_exit(0) },
+            _ => Ok(()),
+        }
+    }),
+    ("fork-old", "fork", |_, _| {
+        match call(libc::SYS_fork, [0; 6])? {
+            // SAFETY: the new process only ends.
+            0 => unsafe { libc::_exit(0) },
+            _ => Ok(()),
+        }
+    }),
+    ("vfork", "vfork", |_, _| {
+        // SAFETY: the new process ends at once, by a call that touches no memory.
+        unsafe {
+            std::arch::asm!(
+                "syscall", "test eax, eax", "jnz 2f",
+                "mov eax, 60", "xor edi, edi", "syscall", "2:",
+                inout("eax") libc::SYS_vfork as i32 => _,
+                out("rcx") _, out("r11") _, out("rdi") _,
+            );
+        }
+        Ok(())
+    }),
+    ("kill", "kill", |_, args| {
+        call(libc::SYS_kill, [number(&args[0]), 15, 0, 0, 0, 0]).map(drop)
+    }),
+    ("tkill", "tkill", |_, args| {
+        call(libc::SYS_tkill, [number(&args[0]), 15, 0, 0, 0, 0]).map(drop)
+    }),
+    ("tgkill", "tgkill", |_, args| {
+        let victim = number(&args[0]);
+        call(libc::SYS_tgkill, [victim, victim, 15, 0, 0, 0]).map(drop)
+    }),
+    ("queue-signal", "rt_sigqueueinfo", |_, args| {
+        let mut info = [0_u32; 32];
+        info[0] = 15;
+        info[2] = -1_i32 as u32; // SI_QUEUE
+        let info = info.as_ptr() as u64;
+        call(
+            libc::SYS_rt_sigqueueinfo,
+            [number(&args[0]), 15, info, 0, 0, 0],
+        )
+        .map(drop)
+    }),
+    ("pidfd", "pidfd_open", |_, args| {
+        let fd = call(libc::SYS_pidfd_open, [number(&args[0]), 0, 0, 0, 0, 0])?;
+        call(libc::SYS_pidfd_send_signal, [fd as u64, 15, 0, 0, 0, 0]).map(drop)
+    }),
+    // The kernel sends the signal, once data comes in.
+    ("owner", "fcntl", |socket, args| {
+        let fd = socket.as_raw_fd() as u64;
+        let fcntl =
+            |command: c_int, value| call(libc::SYS_fcntl, [fd, command as u64, value, 0, 0, 0]);
+        fcntl(libc::F_SETOWN, number(&args[0]))?;
+        fcntl(10 /* F_SETSIG */, 15)?;
+        fcntl(libc::F_SETFL, libc::O_ASYNC as u64)?;
+        socket.send_to(b"x", socket.local_addr()?).map(drop)
+    }),
+    ("read-memory", "process_vm_readv", |_, args| {
+        let value = read_memory(number(&args[0]), number(&args[1]))?;
+        assert_eq!(value, SECRET);
+        Ok(())
+    }),
+    ("ptrace", "ptrace", |_, args| {
+        call(
+            libc::SYS_ptrace,
+            [libc::PTRACE_SEIZE as u64, number(&args[0]), 0, 0, 0, 0],
+        )
+        .map(drop)
+    }),
+    ("proc-memory", "openat", |_, args| {
+        File::open(format!("/proc/{}/mem", args[0])).map(drop)
+    }),
+    ("limit", "prlimit64", |_, args| {
+        let limit = [1000_u64, 1000];
+        let limit = limit.as_ptr() as u64;
+        let nofile = libc::RLIMIT_NOFILE.into();
+        call(
+            libc::SYS_prlimit64,
+            [number(&args[0]), nofile, limit, 0, 0, 0],
+        )
+        .map(drop)
+    }),
+    ("affinity", "sched_setaffinity", |_, args| {
+        let all = [u64::MAX; 16];
+        let all = all.as_ptr() as u64;
+        call(
+            libc::SYS_sched_setaffinity,
+            [number(&args[0]), 128, all, 0, 0, 0],
+        )
+        .map(drop)
+    }),
+    ("priority", "setpriority", |_, args| {
+        call(libc::SYS_setpriority, [0, number(&args[0]), 5, 0, 0, 0]).map(drop)
+    }),
+    ("process-clock", "clock_gettime", |_, args| {
+        let clock = (!number::<i64>(&args[0]) << 3) | 2;
+        let mut time = [0_u64; 2];
+        let time = time.as_mut_ptr() as u64;
+        call(libc::SYS_clock_gettime, [clock as u64, time, 0, 0, 0, 0]).map(drop)
+    }),
+];
+
+fn memory_file() -> File {
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    let name = c"test".as_ptr() as u64;
+    let fd = call(libc::SYS_memfd_create, [name, flags.into(), 0, 0, 0, 0]).unwrap();
+    // SAFETY: `fd` is new and nobody else has it.
+    let mut file = unsafe { File::from_raw_fd(fd as i32) };
+    file.write_all(&SECRET.to_ne_bytes()).unwrap();
+    file
+}
+
+/// Without the lock the act works; with it, it is refused.
+#[track_caller]
+fn check_act(name: &str, args: &[&str]) {
+    let free = run("act", &[&[name, "free"], args].concat());
+    free.assert_ok("ready\ndone\n");
+    check_refused(name, args);
+}
+
+#[track_caller]
+fn check_refused(name: &str, args: &[&str]) {
+    let (_, refused, _) = ACTS.iter().find(|(known, _, _)| *known == name).unwrap();
+    let locked = run("act", &[&[name, "locked"], args].concat());
+    assert_eq!(locked.stdout, "ready\n", "{locked:?}");
+    if refused.is_empty() {
+        assert_eq!(locked.signal, Some(libc::SIGSYS), "{locked:?}");
+    } else {
+        locked.assert_forbidden(refused);
+    }
+}
+
+fn it_cannot_open_files() {
+    for name in ["open", "open-old", "list", "look", "look-old"] {
+        check_act(name, &[]);
+    }
+    let file = format!(
+        "{}/create-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    check_refused("create", &[&file]);
+    assert!(!std::fs::exists(&file).unwrap());
+    check_act("create", &[&file]);
+    std::fs::remove_file(&file).unwrap();
+}
+
+fn it_cannot_use_the_network() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    check_act("connect", &[&port]);
+    check_act("listen", &[]);
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = receiver.local_addr().unwrap().port().to_string();
+    for name in ["connect-old", "send-old", "send-message-old"] {
+        check_act(name, &[&port]);
+    }
+}
+
+fn it_cannot_start_programs() {
+    for name in ["exec", "fork", "fork-old", "vfork"] {
+        check_act(name, &[]);
+    }
+}
+
+const SECRET: u64 = 0x1234_5678_9abc_def0;
+
+/// Another process of the same user. Lets everyone read it, as far as it can.
+fn victim(_: &[String]) {
+    static VALUE: u64 = SECRET;
+    // SAFETY: takes no pointers.
+    unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY) };
+    say(&(&raw const VALUE as u64).to_string());
+    wait_for_test();
+}
+
+struct Victim {
+    process: Child,
+    id: String,
+    address: String,
+}
+
+impl Victim {
+    fn new() -> Self {
+        let mut process = command("victim", &[]).spawn().unwrap();
+        let address = first_line(&mut process);
+        let id = process.id().to_string();
+        Self {
+            process,
+            id,
+            address,
+        }
+    }
+
+    fn end(mut self) -> Option<i32> {
+        drop(self.process.stdin.take());
+        self.process.wait().unwrap().signal()
+    }
+}
+
+fn first_line(process: &mut Child) -> String {
+    let mut line = Vec::new();
+    // Byte by byte, so that the rest stays in the pipe.
+    let mut byte = [0];
+    let stdout = process.stdout.as_mut().unwrap();
+    while stdout.read(&mut byte).unwrap() == 1 && byte != *b"\n" {
+        line.push(byte[0]);
+    }
+    String::from_utf8(line).unwrap()
+}
+
+fn it_cannot_signal_others() {
+    for name in ["kill", "tkill", "tgkill", "queue-signal", "pidfd", "owner"] {
+        let victim = Victim::new();
+        check_refused(name, &[&victim.id]);
+        assert_eq!(victim.end(), None, "{name} went through");
+
+        let victim = Victim::new();
+        let free = run("act", &[name, "free", &victim.id]);
+        free.assert_ok("ready\ndone\n");
+        assert_eq!(victim.end(), Some(libc::SIGTERM), "{name}");
+    }
+}
+
+fn it_cannot_read_or_change_others() {
+    for name in [
+        "read-memory",
+        "proc-memory",
+        "limit",
+        "affinity",
+        "priority",
+        "process-clock",
+        "ptrace",
+    ] {
+        let victim = Victim::new();
+        check_act(name, &[&victim.id, &victim.address]);
+        assert_eq!(victim.end(), None);
+    }
+}
+
+// What comes with the process.
+
+fn inherited(args: &[String]) {
+    match &args[0][..] {
+        "free" => {}
+        "locked" => lock(&[]),
+        // Linux before 5.9, and containers of that time.
+        "locked-one-by-one" => {
+            forbid(libc::SYS_close_range, libc::ENOSYS);
+            lock(&[]);
+        }
+        // Where the system has it, one call has to be enough: the table is as large as that of
+        // the service, and a busy one has many thousand places.
+        "locked-at-once" => {
+            forbid(libc::SYS_close, libc::EPERM);
+            lock(&[]);
+        }
+        _ => unreachable!(),
+    }
+    let mut value = [0_u64; 32];
+    let into = value.as_mut_ptr() as u64;
+    for fd in &args[1..] {
+        match call(libc::SYS_fstat, [number(fd), into, 0, 0, 0, 0]) {
+            Ok(_) => say("open"),
+            Err(error) => say(&format!("{:?}", error.raw_os_error())),
+        }
+    }
+}
+
+fn it_cannot_reach_inherited_descriptors() {
+    // One with a small number, one with a large one, and one that is only a place in the file
+    // system: `read` and `poll` treat it as closed, `fstat` does not.
+    let file = File::open("/etc/passwd").unwrap();
+    // SAFETY: the path ends in zero.
+    let place = unsafe { libc::open(c"/etc".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    // SAFETY: `place` is new and nobody else has it.
+    let place = unsafe { OwnedFd::from_raw_fd(place) };
+    // SAFETY: takes no pointers.
+    let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900) };
+    // SAFETY: `high` is new and nobody else has it.
+    let high = unsafe { OwnedFd::from_raw_fd(high) };
+    let fds = [file.as_raw_fd(), high.as_raw_fd(), place.as_raw_fd()];
+    let start = |locked| {
+        let numbers = fds.map(|fd| fd.to_string());
+        let mut command = command(
+            "inherited",
+            &[locked, &numbers[0], &numbers[1], &numbers[2]],
+        );
+        // SAFETY: `fcntl` may be called between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in fds {
+                    libc::fcntl(fd, libc::F_SETFD, 0);
+                }
+                Ok(())
+            })
+        };
+        end(command.spawn().unwrap())
+    };
+    start("free").assert_ok("open\nopen\nopen\n");
+    let closed = format!("{:?}\n", Some(libc::EBADF)).repeat(3);
+    start("locked").assert_ok(&closed);
+    start("locked-one-by-one").assert_ok(&closed);
+    // SAFETY: an empty range from the last number there is; nobody has that one.
+    if unsafe { libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0) } == 0 {
+        start("locked-at-once").assert_ok(&closed);
+    } else {
+        println!("this system has no `close_range`, so there is one way less to look at");
+    }
+}
+
+fn neighbours(_: &[String]) {
+    for fd in 19..25 {
+        // SAFETY: nothing in this process uses these numbers.
+        assert_eq!(unsafe { libc::dup2(2, fd) }, fd);
+    }
+    // Not in order, one of them twice, and a single one between two of them.
+    // SAFETY: all are open, and nothing closes them.
+    lock(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    let mut about = [0_u64; 32];
+    let into = about.as_mut_ptr() as u64;
+    let open = (0..64).filter(|fd| call(libc::SYS_fstat, [*fd, into, 0, 0, 0, 0]).is_ok());
+    say(&format!("{:?}", open.collect::<Vec<_>>()));
+}
+
+fn the_neighbours_of_a_kept_descriptor_are_closed() {
+    run("neighbours", &[]).assert_ok("[0, 1, 2, 20, 22, 23]\n");
+}
+
+fn a_low_descriptor_limit_and_any_name_are_fine() {
+    // The kernel cuts the name of a process after 15 bytes, here in the middle of a letter.
+    let name = format!("{}/worker-€€€", env!("CARGO_TARGET_TMPDIR"));
+    let _ = std::fs::remove_file(&name);
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &name).unwrap();
+    let mut command = Command::new(&name);
+    command.args(["--inside", "aborts"]);
+    // SAFETY: `setrlimit` may be called between fork and exec, and `limit` is alive.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 32,
+                rlim_max: 32,
+            };
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            Ok(())
+        })
+    };
+    command.stderr(Stdio::piped());
+    let end = end(command.spawn().unwrap());
+    std::fs::remove_file(&name).unwrap();
+    // It got past the lock, to the abort.
+    assert_eq!((end.signal, &end.stderr[..]), (Some(libc::SIGABRT), ""));
+}
+
+/// Looks for the first value of a variable in all memory there was before the lock.
+fn environment(args: &[String]) {
+    // The value itself must not be in memory for another reason, so the test gives it here
+    // with other letters.
+    let wanted: Vec<u8> = args[1].bytes().map(|byte| byte ^ 1).collect();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let writable: Vec<(usize, usize)> = maps
+        .lines()
+        .filter(|line| {
+            line.contains(" rw") && (line.contains("[stack]") || line.contains("[heap]"))
+        })
+        .map(|line| {
+            let (start, end) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+            let number = |text| usize::from_str_radix(text, 16).unwrap();
+            (number(start), number(end))
+        })
+        .collect();
+    assert_eq!(writable.len(), 2, "{maps}");
+    // The first value has to go as well.
+    // SAFETY: there is only this thread.
+    unsafe { std::env::set_var("ISOTAPE_TEST_CHANGED", "other") };
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    let first = wanted[0];
+    let found = writable
+        .iter()
+        .flat_map(|(start, end)| *start..*end - wanted.len())
+        .filter(|place| {
+            // SAFETY: stack and heap of this process are mapped and only this thread, which
+            // is reading, could change them.
+            let byte = |index| unsafe { ptr::read_volatile((place + index) as *const u8) };
+            byte(0) == first
+                && (1..wanted.len()).all(|index| byte(index) == wanted[index])
+                && *place != wanted.as_ptr() as usize
+        })
+        .count();
+    say(&format!("{found} {}", std::env::vars_os().count() > 0));
+}
+
+fn the_environment_is_gone_from_memory() {
+    const VALUE: &str = "secret-of-isotape";
+    let hidden: String = VALUE.bytes().map(|byte| char::from(byte ^ 1)).collect();
+    let start = |locked| {
+        let mut command = command("environment", &[locked, &hidden]);
+        command
+            .env("ISOTAPE_TEST_SECRET", VALUE)
+            .env("ISOTAPE_TEST_CHANGED", VALUE);
+        end(command.spawn().unwrap())
+    };
+    start("locked").assert_ok("0 false\n");
+    let free = start("free");
+    assert_eq!(free.stdout, "2 true\n", "{free:?}");
+}
+
+fn readable(args: &[String]) {
+    static VALUE: u64 = SECRET;
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    say(&(&raw const VALUE as u64).to_string());
+    wait_for_test();
+}
+
+fn read_memory(process: c_int, address: usize) -> io::Result<u64> {
+    let mut value = 0_u64;
+    let part = |start: *mut c_void| libc::iovec {
+        iov_base: start,
+        iov_len: 8,
+    };
+    let (to, from) = (part((&raw mut value).cast()), part(address as *mut c_void));
+    // SAFETY: `to` is the 8 bytes of `value`; the kernel checks `from` in the other process.
+    match unsafe { libc::process_vm_readv(process, &to, 1, &from, 1, 0) } {
+        8 => Ok(value),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn others_cannot_read_it() {
+    let look = |locked| {
+        let mut child = command("readable", &[locked]).spawn().unwrap();
+        let address = number(&first_line(&mut child));
+        let process = child.id();
+        let memory = read_memory(process as c_int, address).ok();
+        let environment = std::fs::read(format!("/proc/{process}/environ")).is_ok();
+        drop(child.stdin.take());
+        end(child).assert_ok("");
+        (memory, environment)
+    };
+    assert_eq!(look("free"), (Some(SECRET), true));
+    // Root may read everything, if its container does not forbid it.
+    if !process_is_root() {
+        assert_eq!(look("locked"), (None, false));
+    }
+}
+
+fn process_is_root() -> bool {
+    // SAFETY: has no requirement.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Starts an orphan on its own stdin and stderr, waits until it is ready, and ends.
+fn middle(args: &[String]) {
+    let mut command = command("orphan", &[&args[0], &args[1]]);
+    command.stdin(Stdio::inherit()).stderr(Stdio::inherit());
+    let mut child = command.spawn().unwrap();
+    assert_eq!(first_line(&mut child), "ready");
+}
+
+fn orphan(args: &[String]) {
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    let live = || {
+        say("ready");
+        wait_for_test();
+        eprint!("alive");
+    };
+    if args[1] == "main-thread" {
+        return live();
+    }
+    // An owned process could end the thread that the kernel tied to the parent.
+    thread::spawn(move || {
+        live();
+        std::process::exit(0);
+    });
+    // SAFETY: ends this thread alone; nothing it owns is used by the other one.
+    unsafe { libc::syscall(libc::SYS_exit, 0) };
+}
+
+fn it_ends_with_its_parent() {
+    let survivor = |locked, thread| {
+        let mut child = command("middle", &[locked, thread]).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // When this returns the parent has ended, and the kernel has sent what it sends then.
+        assert!(child.wait().unwrap().success());
+        let _ = stdin.write_all(b"x");
+        let mut said = String::new();
+        // Ends when the orphan has ended too.
+        child.stderr.unwrap().read_to_string(&mut said).unwrap();
+        said
+    };
+    for thread in ["main-thread", "other-thread"] {
+        assert_eq!(survivor("free", thread), "alive", "{thread}");
+        assert_eq!(survivor("locked", thread), "", "{thread}");
+    }
+}
+
+// All threads.
+
+fn early_thread(_: &[String]) {
+    let (go, wait) = mpsc::channel();
+    let early = thread::spawn(move || {
+        wait.recv().unwrap();
+        File::open("/etc/passwd").unwrap();
+    });
+    lock(&[]);
+    go.send(()).unwrap();
+    early.join().unwrap();
+}
+
+fn late_thread(_: &[String]) {
+    lock(&[]);
+    // More than one, and one from another.
+    let late = thread::spawn(|| thread::spawn(|| say("threads")).join().unwrap());
+    late.join().unwrap();
+    thread::spawn(|| File::open("/etc/passwd"))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+/// What V8's threads do when they start, and so perhaps during the lock: looking into a file, and
+/// going on without it if they cannot.
+fn reading_threads(_: &[String]) {
+    let (reading, wait) = mpsc::channel();
+    let start = || {
+        let reading = reading.clone();
+        thread::spawn(move || {
+            let path = c"/sys/devices/system/cpu/online".as_ptr();
+            let mut text = [0_u8; 64];
+            // SAFETY: the path ends in zero, `text` is alive and 64 bytes long, and errors
+            // that come from a descriptor closed by the lock change nothing.
+            unsafe {
+                loop {
+                    let fd = libc::open(path, libc::O_RDONLY);
+                    if fd < 0 {
+                        break;
+                    }
+                    libc::read(fd, text.as_mut_ptr().cast(), text.len());
+                    libc::close(fd);
+                    let _ = reading.send(());
+                }
+            }
+        })
+    };
+    let threads = [start(), start(), start()];
+    wait.recv().unwrap();
+    lock(&[]);
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let mut value = 0_u64;
+    let into = &raw mut value as u64;
+    for fd in 3..1024 {
+        let error = call(libc::SYS_read, [fd, into, 8, 0, 0, 0]).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF), "{fd} is open");
+    }
+    say("none open");
+}
+
+fn threads_may_read_files_during_the_lock() {
+    run("reading_threads", &[]).assert_ok("none open\n");
+}
+
+fn threads_from_before_and_after_are_locked() {
+    let end = run("early_thread", &[]);
+    end.assert_forbidden("openat");
+    let end = run("late_thread", &[]);
+    assert_eq!(end.stdout, "threads\n", "{end:?}");
+    end.assert_forbidden("openat");
+}
+
+// The whole list.
+
+/// The calls a locked process can make with any arguments, each one with a reason in `filter.rs`. A call that is
+/// added there has to be added here too, in full knowledge of what it opens.
+const OPEN: &[c_long] = &[
+    libc::SYS_read,
+    libc::SYS_write,
+    libc::SYS_close,
+    libc::SYS_fstat,
+    libc::SYS_poll,
+    libc::SYS_mmap,
+    libc::SYS_mprotect,
+    libc::SYS_munmap,
+    libc::SYS_brk,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_readv,
+    libc::SYS_writev,
+    libc::SYS_sched_yield,
+    libc::SYS_mremap,
+    libc::SYS_nanosleep,
+    libc::SYS_getpid,
+    libc::SYS_exit,
+    libc::SYS_gettimeofday,
+    libc::SYS_getrusage,
+    libc::SYS_sigaltstack,
+    libc::SYS_sched_getparam,
+    libc::SYS_sched_getscheduler,
+    libc::SYS_gettid,
+    libc::SYS_time,
+    libc::SYS_sched_getaffinity,
+    libc::SYS_restart_syscall,
+    libc::SYS_exit_group,
+    libc::SYS_ppoll,
+    libc::SYS_set_robust_list,
+    libc::SYS_getrandom,
+    libc::SYS_pkey_mprotect,
+    libc::SYS_rseq,
+];
+
+/// Arguments that no rule allows. For the calls that are open for some arguments only; which
+/// ones, [`arguments`] looks at.
+const NO_RULE_FITS: [u64; 6] = [!0x24; 6];
+
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+static LAST_REFUSED: AtomicI32 = AtomicI32::new(0);
+
+/// What an attacker would do: puts its own handler in place of the sandbox's and goes on after
+/// each refused call.
+fn go_on_after_refusals() {
+    extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
+        // SAFETY: the kernel passes a `siginfo_t`; for this signal the number of the call is
+        // the 32 bits at offset 24.
+        let call = unsafe { *info.cast::<i32>().add(6) };
+        LAST_REFUSED.store(call, Ordering::Relaxed);
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: the handler has the signature SA_SIGINFO asks for and only sets numbers.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_refused as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO;
+        assert_eq!(libc::sigaction(libc::SIGSYS, &action, ptr::null_mut()), 0);
+    }
+}
+
+fn is_refused(number: c_long, args: [u64; 6]) -> bool {
+    let before = REFUSED.load(Ordering::Relaxed);
+    let _ = call(number, args);
+    let refused = REFUSED.load(Ordering::Relaxed) == before + 1;
+    if refused {
+        assert_eq!(LAST_REFUSED.load(Ordering::Relaxed), number as i32);
+    }
+    refused
+}
+
+fn every_call(_: &[String]) {
+    lock(&[]);
+    go_on_after_refusals();
+    let mut went_through = Vec::new();
+    // Newer kernels let `uretprobe` and `uprobe` past every filter. They belong to code
+    // it places in a process that is being traced; called from elsewhere they do nothing, or
+    // end the process.
+    let past_filters = 335..=336;
+    // Far past the last one there is, and the same in the third table of this processor.
+    for number in (0..1024).chain(0x4000_0000..0x4000_0400) {
+        if !OPEN.contains(&number)
+            && !past_filters.contains(&number)
+            && !is_refused(number, NO_RULE_FITS)
+        {
+            went_through.push(number);
+        }
+    }
+    // And the other way round: nothing on the list is there for no reason.
+    let end_the_thread = [libc::SYS_exit, libc::SYS_exit_group, libc::SYS_rt_sigreturn];
+    for number in OPEN
+        .iter()
+        .filter(|number| !end_the_thread.contains(number))
+    {
+        assert!(!is_refused(*number, NO_RULE_FITS), "{number} was refused");
+    }
+    // With an error, not a signal: see `filter.rs`.
+    assert_eq!(went_through, [libc::SYS_clone3]);
+    let error = call(libc::SYS_clone3, [0; 6]).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSYS));
+    say("all refused");
+}
+
+fn no_call_is_open_that_is_not_listed_here() {
+    run("every_call", &[]).assert_ok("all refused\n");
+}
+
+/// Of `values` the call goes through with those in `open`, and with no other.
+fn exactly(
+    open: &[u64],
+    values: impl Iterator<Item = u64>,
+    call: impl Fn(u64) -> (c_long, [u64; 6]),
+) {
+    for value in values {
+        let (number, args) = call(value);
+        let refused = is_refused(number, args);
+        assert_eq!(refused, !open.contains(&value), "{number} with {value:#x}");
+    }
+}
+
+fn arguments(_: &[String]) {
+    // SAFETY: neither has a requirement.
+    let (own, parent) = unsafe { (libc::getpid() as u64, libc::getppid() as u64) };
+    lock(&[]);
+    go_on_after_refusals();
+    const HIGH: u64 = 1 << 32;
+    let signed = |value: i64| value as u64;
+    // Bad addresses and descriptors make sure that what goes through does nothing.
+    let none = u64::MAX;
+    let refused = [
+        // An address, even if only in one half.
+        (libc::SYS_sendto, [none, 0, 0, 0, 1, 0]),
+        (libc::SYS_sendto, [none, 0, 0, 0, HIGH, 0]),
+        // New processes, the way `fork` and `vfork` make them.
+        (libc::SYS_clone, [17, 0, 0, 0, 0, 0]),
+        (libc::SYS_clone, [0x4111, 0, 0, 0, 0, 0]),
+        // The priority of another process, a group, a user.
+        (libc::SYS_setpriority, [0, parent, 19, 0, 0, 0]),
+        (libc::SYS_setpriority, [1, 0, 19, 0, 0, 0]),
+        (libc::SYS_setpriority, [2, 0, 19, 0, 0, 0]),
+        // Undoing the lock: the end with the parent, being readable, a tracer, a filter, and
+        // the other thing PR_SET_VMA could come to mean.
+        (libc::SYS_prctl, [1, 0, 0, 0, 0, 0]),
+        (libc::SYS_prctl, [4, 1, 0, 0, 0, 0]),
+        (libc::SYS_prctl, [0x5961_6d61, none, 0, 0, 0, 0]),
+        (libc::SYS_prctl, [22, 2, 0, 0, 0, 0]),
+        (libc::SYS_prctl, [0x5356_4d41, 1, 0, 0, 0, 0]),
+        // The processor time of a process, here the parent's, and a descriptor as a clock.
+        (
+            libc::SYS_clock_gettime,
+            [signed((!(parent as i64) << 3) | 2), 0, 0, 0, 0, 0],
+        ),
+        (
+            libc::SYS_clock_getres,
+            [signed((!(parent as i64) << 3) | 2), 0, 0, 0, 0, 0],
+        ),
+        (
+            libc::SYS_clock_nanosleep,
+            [signed((!(parent as i64) << 3) | 2), 0, 0, 0, 0, 0],
+        ),
+        (
+            libc::SYS_clock_gettime,
+            [signed((!0 << 3) | 3), 0, 0, 0, 0, 0],
+        ),
+        // Signals to the parent, to everyone.
+        (libc::SYS_tgkill, [parent, parent, 0, 0, 0, 0]),
+        (libc::SYS_tgkill, [none, 1, 0, 0, 0, 0]),
+        (libc::SYS_tgkill, [0, 1, 0, 0, 0, 0]),
+        // Limits: another process, and setting one's own.
+        (libc::SYS_prlimit64, [parent, 7, 0, 0, 0, 0]),
+        (libc::SYS_prlimit64, [0, 7, 1, 0, 0, 0]),
+        (libc::SYS_prlimit64, [0, 7, HIGH, 0, 0, 0]),
+    ];
+    for (number, args) in refused {
+        assert!(is_refused(number, args), "{number} {args:x?} went through");
+    }
+    let thread_clock = signed((!(own as i64) << 3) | 6);
+    let allowed = [
+        (libc::SYS_setpriority, [0, 0, 1, 0, 0, 0]),
+        (libc::SYS_prctl, [15, none, 0, 0, 0, 0]),
+        (libc::SYS_prctl, [0x5356_4d41, 0, 0, 0, 0, 0]),
+        // The kernel ignores the upper half of an `int`, and so must the filter.
+        (libc::SYS_prctl, [HIGH | 15, none, 0, 0, 0, 0]),
+        (libc::SYS_futex, [1, 0, 0, 0, 0, 0]),
+        (libc::SYS_futex, [0, 1 | 128, 0, 0, 0, 0]),
+        (libc::SYS_futex, [0, 9 | 128 | 256, 0, 0, 0, 0]),
+        (libc::SYS_clock_gettime, [1, none, 0, 0, 0, 0]),
+        (libc::SYS_clock_gettime, [thread_clock, none, 0, 0, 0, 0]),
+        (libc::SYS_tgkill, [own, own, 0, 0, 0, 0]),
+        (libc::SYS_prlimit64, [0, 7, 0, 0, 0, 0]),
+        (libc::SYS_memfd_create, [none, 11, 0, 0, 0, 0]),
+    ];
+    for (number, args) in allowed {
+        assert!(!is_refused(number, args), "{number} {args:x?} was refused");
+    }
+    // MADV_DONTNEED, FREE, DONTFORK, HUGEPAGE, NOHUGEPAGE, DONTDUMP, DODUMP, GUARD_INSTALL,
+    // GUARD_REMOVE. Not MADV_MERGEABLE (12), and none that damages pages.
+    exactly(&[4, 8, 10, 14, 15, 16, 17, 102, 103], 0..256, |advice| {
+        (libc::SYS_madvise, [0, 0, advice, 0, 0, 0])
+    });
+    // F_GETFD, F_ADD_SEALS, F_GET_SEALS. Not F_SETOWN (8) and its kind.
+    exactly(&[1, 1033, 1034], 0..2048, |command| {
+        (libc::SYS_fcntl, [none, command, 0, 0, 0, 0])
+    });
+    // FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAIT_BITSET. Not those that pass on priority: the owner of
+    // such a lock may be a thread of any process.
+    exactly(&[0, 1, 9], 0..64, |operation| {
+        (libc::SYS_futex, [0, operation, 0, 0, 0, 0])
+    });
+    exactly(&[0x80, 0x100], (6..32).map(|bit| 1 << bit), |flag| {
+        (libc::SYS_futex, [0, flag, 0, 0, 0, 0])
+    });
+    // The clocks of the system.
+    let clocks: Vec<u64> = (0..16).collect();
+    for call in [
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_getres,
+        libc::SYS_clock_nanosleep,
+    ] {
+        exactly(&clocks, 0..64, |clock| (call, [clock, 0, 0, none, 0, 0]));
+    }
+    // PR_SET_NAME.
+    exactly(&[15], 0..256, |option| {
+        (libc::SYS_prctl, [option, none, 0, 0, 0, 0])
+    });
+    // MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL. Not the pool of huge pages (4), and not
+    // memory to run a program from (16).
+    exactly(&[1, 2, 8], (0..32).map(|bit| 1 << bit), |flag| {
+        (libc::SYS_memfd_create, [none, flag, 0, 0, 0, 0])
+    });
+    // Whole tables only (0), without a copy of the table for this thread (2).
+    exactly(&[0], (0..32).map(|bit| 1 << bit).chain([0]), |flags| {
+        let last = u32::MAX.into();
+        (libc::SYS_close_range, [last, last, flags, 0, 0, 0])
+    });
+    // To send MSG_DONTWAIT, MSG_NOSIGNAL; to receive MSG_DONTWAIT, MSG_WAITALL,
+    // MSG_CMSG_CLOEXEC. Not MSG_OOB (1).
+    let bits = || (0..32).map(|bit| 1 << bit);
+    exactly(&[0, 0x40, 0x4000], bits().chain([0]), |flags| {
+        (libc::SYS_sendto, [none, 0, 0, flags, 0, 0])
+    });
+    let receive = [0, 0x40, 0x100, 0x4000_0000];
+    exactly(&receive, bits().chain([0]), |flags| {
+        (libc::SYS_recvfrom, [none, 0, 0, flags, 0, 0])
+    });
+    exactly(&receive, bits().chain([0]), |flags| {
+        (libc::SYS_recvmsg, [none, 0, flags, 0, 0, 0])
+    });
+    // All that C libraries start a thread with. Not one bit of what makes it a thread may be
+    // missing, and no other one may be there. A call that went through would crash this process.
+    const THREAD: u64 = 0x17d_0f00;
+    const NEEDED: u64 = 0x1_0f00;
+    for bit in (0..64).map(|bit| 1 << bit) {
+        if THREAD & bit == 0 || NEEDED & bit != 0 {
+            assert!(
+                is_refused(libc::SYS_clone, [THREAD ^ bit, 0, 0, 0, 0, 0]),
+                "{bit:x}"
+            );
+        }
+    }
+    // The rule leaves it to the kernel that a thread clock is one of this process.
+    let foreign = signed((!(parent as i64) << 3) | 6);
+    let error = call(libc::SYS_clock_gettime, [foreign, 0, 0, 0, 0, 0]).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    say("as listed");
+}
+
+fn arguments_are_checked() {
+    run("arguments", &[]).assert_ok("as listed\n");
+}
+
+/// `getpid` the way 32-bit programs call it. There it is number 20, which is `writev` here.
+fn other_tables(args: &[String]) {
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    let mut result = 20_u64;
+    // SAFETY: the call takes no pointers. `r8` to `r11` may be lost.
+    unsafe {
+        std::arch::asm!(
+            "int 0x80", inout("rax") result,
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        );
+    }
+    say(if result == u64::from(std::process::id()) {
+        "called"
+    } else {
+        "failed"
+    });
+}
+
+fn the_tables_of_other_processors_are_closed() {
+    let free = run("other_tables", &["free"]);
+    if free.signal == Some(libc::SIGSEGV) {
+        println!("this kernel has no 32-bit calls, so there is nothing to close");
+        return;
+    }
+    free.assert_ok("called\n");
+    let locked = run("other_tables", &["locked"]);
+    assert_eq!(locked.signal, Some(libc::SIGSYS), "{locked:?}");
+    assert!(
+        locked
+            .stderr
+            .contains("number 20 in the way of another processor"),
+        "{locked:?}"
+    );
+}
+
+// What still works.
+
+fn kept_socket(_: &[String]) {
+    // SAFETY: the test passes a socket as stdin and nothing else uses it.
+    let mut socket = unsafe { UnixStream::from_raw_fd(0) };
+    lock(&[]);
+    socket.write_all(b"send it").unwrap();
+    let file = receive_descriptor(&socket);
+    // SAFETY: a new mapping; the file has 8 bytes and the test does not change it.
+    let value = unsafe {
+        let (prot, flags) = (libc::PROT_READ, libc::MAP_SHARED);
+        let start = libc::mmap(ptr::null_mut(), 8, prot, flags, file.as_raw_fd(), 0);
+        assert_ne!(start, libc::MAP_FAILED);
+        *start.cast::<u64>()
+    };
+    assert_eq!(value, SECRET);
+    say("mapped");
+}
+
+#[repr(C, align(8))]
+struct Control([u8; 24]);
+
+fn message<R>(control: &mut Control, use_it: impl FnOnce(&mut libc::msghdr) -> R) -> R {
+    let mut byte = [0_u8];
+    let mut part = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: all zeros is a valid value.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.0.as_mut_ptr().cast();
+    message.msg_controllen = size_of::<Control>();
+    use_it(&mut message)
+}
+
+fn receive_descriptor(socket: &UnixStream) -> OwnedFd {
+    let mut control = Control([0; 24]);
+    message(&mut control, |message| {
+        // SAFETY: the message points to live memory of the lengths it says.
+        let got = unsafe { libc::recvmsg(socket.as_raw_fd(), message, libc::MSG_CMSG_CLOEXEC) };
+        assert_eq!(got, 1, "{}", io::Error::last_os_error());
+    });
+    let fd = i32::from_ne_bytes(control.0[16..20].try_into().unwrap());
+    // SAFETY: the kernel just made it for us.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+fn send_descriptor(socket: &UnixStream, fd: BorrowedFd<'_>) {
+    let mut control = Control([0; 24]);
+    control.0[..8].copy_from_slice(&20_u64.to_ne_bytes());
+    control.0[8..12].copy_from_slice(&libc::SOL_SOCKET.to_ne_bytes());
+    control.0[12..16].copy_from_slice(&libc::SCM_RIGHTS.to_ne_bytes());
+    control.0[16..20].copy_from_slice(&fd.as_raw_fd().to_ne_bytes());
+    message(&mut control, |message| {
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::sendmsg(socket.as_raw_fd(), message, 0) }, 1);
+    });
+}
+
+fn a_kept_socket_works_and_can_bring_memory() {
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let mut command = command("kept_socket", &[]);
+    let child = command.stdin(OwnedFd::from(theirs)).spawn().unwrap();
+    drop(command);
+    let mut asked = [0; 7];
+    ours.read_exact(&mut asked).unwrap();
+    send_descriptor(&ours, memory_file().as_fd());
+    end(child).assert_ok("mapped\n");
+}
+
+fn shared_memory(_: &[String]) {
+    lock(&[]);
+    let file = memory_file();
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+    // SAFETY: `file` is open; the mapping is new and as long as the file.
+    unsafe {
+        assert_eq!(libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals), 0);
+        let (prot, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE);
+        let start = libc::mmap(ptr::null_mut(), 8, prot, flags, file.as_raw_fd(), 0);
+        assert_ne!(start, libc::MAP_FAILED);
+        assert_eq!(*start.cast::<u64>(), SECRET);
+        assert_eq!(libc::munmap(start, 8), 0);
+    }
+    say("made");
+}
+
+fn shared_memory_can_be_made() {
+    run("shared_memory", &[]).assert_ok("made\n");
+}
+
+fn stopped(_: &[String]) {
+    lock(&[]);
+    let mut stdin = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    say("ready");
+    // With a time limit, because only then the kernel uses `restart_syscall`.
+    // SAFETY: `stdin` is alive during the call.
+    assert_eq!(unsafe { libc::poll(&mut stdin, 1, 600_000) }, 1);
+    say("went on");
+}
+
+/// A container that is paused, a debugger, Ctrl-Z.
+fn it_goes_on_after_it_was_stopped() {
+    let mut child = command("stopped", &[]).spawn().unwrap();
+    assert_eq!(first_line(&mut child), "ready");
+    let process = child.id() as c_int;
+    // Until it sleeps in `poll`.
+    while !std::fs::read_to_string(format!("/proc/{process}/stat"))
+        .unwrap()
+        .contains(") S ")
+    {
+        thread::yield_now();
+    }
+    // SAFETY: `process` is our child and we have not waited for it yet.
+    unsafe {
+        let mut status = 0;
+        libc::kill(process, libc::SIGSTOP);
+        assert_eq!(
+            libc::waitpid(process, &mut status, libc::WUNTRACED),
+            process
+        );
+        assert!(libc::WIFSTOPPED(status));
+        libc::kill(process, libc::SIGCONT);
+        assert_eq!(
+            libc::waitpid(process, &mut status, libc::WCONTINUED),
+            process
+        );
+    }
+    while !std::fs::read_to_string(format!("/proc/{process}/stat"))
+        .unwrap()
+        .contains(") S ")
+    {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        thread::yield_now();
+    }
+    drop(child.stdin.take());
+    end(child).assert_ok("went on\n");
+}
+
+fn libraries(_: &[String]) {
+    lock(&[]);
+    // Gives memory back at the end of a thread's own pool. The C library first looks whether
+    // the system wants that at once.
+    thread::spawn(|| {
+        let mut blocks: Vec<Vec<u8>> = (0..2000).map(|_| vec![1; 20_000]).collect();
+        while blocks.pop().is_some() {}
+    })
+    .join()
+    .unwrap();
+    // How the C library asks about an open descriptor in versions 2.33 to 2.36, for example when
+    // a program first prints something. Anything but an open descriptor stays forbidden.
+    let mut about = [0_u64; 32];
+    let (into, empty) = (about.as_mut_ptr() as u64, c"".as_ptr() as u64);
+    let look = |fd| {
+        let flags = libc::AT_EMPTY_PATH as u64;
+        call(libc::SYS_newfstatat, [fd, empty, into, flags, 0, 0])
+    };
+    look(1).unwrap();
+    let error = look(900).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    // SAFETY: `time` is alive during the calls, and the strings end in zero.
+    unsafe {
+        // Looks for the number of processors.
+        assert!(libc::sysconf(libc::_SC_NPROCESSORS_ONLN) > 0);
+        // Asks whether stdout is a terminal.
+        assert_eq!(libc::isatty(1), 0);
+        // Looks for the time zone.
+        let mut time: libc::tm = std::mem::zeroed();
+        assert!(!libc::localtime_r(&0, &mut time).is_null());
+        assert_eq!((time.tm_hour, time.tm_gmtoff), (0, 0));
+    }
+    assert_ne!(about, [0; 32]);
+    say("went on");
+}
+
+fn aborts(_: &[String]) {
+    lock(&[]);
+    std::process::abort();
+}
+
+fn an_abort_still_looks_like_one() {
+    let end = run("aborts", &[]);
+    assert_eq!((end.signal, &end.stderr[..]), (Some(libc::SIGABRT), ""));
+}
+
+fn it_leaves_no_core_dump() {
+    let mut command = command("aborts", &[]);
+    // SAFETY: both functions may be called between fork and exec, and `limit` is alive.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_CORE, &mut limit);
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_CORE, &limit);
+            Ok(())
+        })
+    };
+    let status = command.spawn().unwrap().wait().unwrap();
+    assert_eq!(
+        (status.signal(), status.core_dumped()),
+        (Some(libc::SIGABRT), false)
+    );
+}
+
+fn what_libraries_do_without_ends_nothing() {
+    run("libraries", &[]).assert_ok("went on\n");
+}
+
+/// Reads the clocks by system calls, as the C library does on machines whose clock cannot be
+/// read without the kernel.
+fn clocks(_: &[String]) {
+    lock(&[]);
+    let mut time = [0_u64; 2];
+    let into = time.as_mut_ptr() as u64;
+    for clock in [
+        libc::CLOCK_REALTIME,
+        libc::CLOCK_MONOTONIC,
+        libc::CLOCK_THREAD_CPUTIME_ID,
+        libc::CLOCK_PROCESS_CPUTIME_ID,
+        libc::CLOCK_BOOTTIME,
+    ] {
+        call(libc::SYS_clock_gettime, [clock as u64, into, 0, 0, 0, 0]).unwrap();
+        call(libc::SYS_clock_getres, [clock as u64, into, 0, 0, 0, 0]).unwrap();
+    }
+    call(libc::SYS_gettimeofday, [into, 0, 0, 0, 0, 0]).unwrap();
+    call(libc::SYS_time, [0; 6]).unwrap();
+    // The processor time of one thread, asked for by another: how a time limit is watched.
+    let (send, receive) = mpsc::channel();
+    let (end, wait) = mpsc::channel::<()>();
+    let watched = thread::spawn(move || {
+        let mut clock = 0;
+        // SAFETY: the thread is alive, and so is `clock`.
+        unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+        send.send(clock).unwrap();
+        let _ = wait.recv();
+    });
+    let clock = receive.recv().unwrap();
+    // SAFETY: `time` is two 64-bit numbers, as a `timespec` is.
+    let result = unsafe { libc::clock_gettime(clock, time.as_mut_ptr().cast()) };
+    assert_eq!(result, 0);
+    drop(end);
+    watched.join().unwrap();
+    say("read");
+}
+
+fn clocks_work_without_the_fast_path() {
+    run("clocks", &[]).assert_ok("read\n");
+}
+
+// Failing loudly.
+
+/// Makes the system answer `call` with `errno`, as a container or an old kernel would.
+fn forbid(forbidden: c_long, errno: c_int) {
+    let step = |code: u32, jf: u8, k: u32| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let program = [
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        step(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            forbidden as u32,
+        ),
+        step(libc::BPF_RET, 0, libc::SECCOMP_RET_ERRNO | errno as u32),
+        step(libc::BPF_RET, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: 4,
+        filter: program.as_ptr().cast_mut(),
+    };
+    call(
+        libc::SYS_prctl,
+        [libc::PR_SET_NO_NEW_PRIVS as u64, 1, 0, 0, 0, 0],
+    )
+    .unwrap();
+    call(
+        libc::SYS_seccomp,
+        [1, 0, &raw const program as u64, 0, 0, 0],
+    )
+    .unwrap();
+}
+
+fn cannot_lock(args: &[String]) {
+    match &args[0][..] {
+        "seccomp" => forbid(libc::SYS_seccomp, libc::EPERM),
+        "prctl" => forbid(libc::SYS_prctl, libc::EPERM),
+        "proc" => forbid(libc::SYS_openat, libc::ENOENT),
+        "thread" => {
+            let (ready, wait) = mpsc::channel();
+            thread::spawn(move || {
+                forbid(libc::SYS_ptrace, libc::EPERM);
+                ready.send(()).unwrap();
+                loop {
+                    thread::park();
+                }
+            });
+            wait.recv().unwrap();
+        }
+        _ => unreachable!(),
+    }
+    let error = try_lock(&[]).unwrap_err();
+    say(&format!("{error:?}\n{error}"));
+}
+
+fn wrong_thread(_: &[String]) {
+    let result = thread::spawn(|| try_lock(&[])).join().unwrap();
+    assert!(matches!(result, Err(Unavailable::NotMainThread)));
+    say("refused");
+}
+
+fn what_the_system_lacks_is_said() {
+    for (missing, name, text) in [
+        (
+            "seccomp",
+            "Filter(",
+            "a filter on system calls (Operation not permitted",
+        ),
+        (
+            "prctl",
+            "Setting {",
+            "PR_SET_DUMPABLE (Operation not permitted",
+        ),
+        (
+            "proc",
+            "Proc(",
+            "/proc/self could not be read (No such file",
+        ),
+        (
+            "thread",
+            "Thread(",
+            "has a filter on system calls of its own",
+        ),
+    ] {
+        let end = run("cannot_lock", &[missing]);
+        assert_eq!(end.code, Some(0), "{end:?}");
+        assert!(end.stdout.starts_with(name), "{missing}: {end:?}");
+        assert!(end.stdout.contains(text), "{missing}: {end:?}");
+    }
+    run("wrong_thread", &[]).assert_ok("refused\n");
+}
+
+fn blocked_signal(_: &[String]) {
+    lock(&[]);
+    File::open("/dev/urandom").unwrap();
+}
+
+fn silent(_: &[String]) {
+    // SAFETY: neither pointer is null, and the inside uses no other descriptor.
+    let stdout = unsafe { BorrowedFd::borrow_raw(1) };
+    // SAFETY: nothing else in this process uses a descriptor or the environment.
+    unsafe { isotape_sandbox::lock_down(&[stdout]) }.unwrap();
+    let _ = call(libc::SYS_getppid, [0; 6]);
+}
+
+fn a_forbidden_call_is_named() {
+    // A program inherits which signals are blocked.
+    let mut command = command("blocked_signal", &[]);
+    // SAFETY: `sigprocmask` may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigprocmask(libc::SIG_SETMASK, &all, ptr::null_mut());
+            Ok(())
+        })
+    };
+    let said = end(command.spawn().unwrap());
+    said.assert_forbidden("openat");
+    assert!(said.stderr.contains("path /dev/urandom;"), "{said:?}");
+    assert_eq!(said.stderr.lines().count(), 1, "{said:?}");
+
+    // Without stderr there is still the signal.
+    let End { signal, stderr, .. } = run("silent", &[]);
+    assert_eq!((signal, &stderr[..]), (Some(libc::SIGSYS), ""));
+}
