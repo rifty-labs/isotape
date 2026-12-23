@@ -105,6 +105,11 @@ export class Session {
     return cutMessage(Kind.hello, 0, compose(writeHello));
   }
 
+  /** The ids of those the worker owes an end. */
+  get runs(): number[] {
+    return [...this.#work.keys()];
+  }
+
   /** Whether the worker has been sent this text, these shared bytes or this environment. */
   has(object: number): boolean {
     return this.#objects.has(object);

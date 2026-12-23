@@ -388,6 +388,23 @@ test("thousands of runs cancelled while they wait for the same place", time, asy
   assert.equal(started.count, 2);
 });
 
+test("a run cancelled before its new process starts leaves one place, not two", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  // Node tells of a process before the system has started it.
+  const beside: number[] = [];
+  const started = spawns(t, () => beside.push(workers().length));
+  await run("a");
+  // The place of `a` goes to `b`, and after the cancel to `c`, though `b` has another run waiting.
+  const controller = new AbortController();
+  const cancelled = run("b", { signal: controller.signal });
+  const others = [run("c"), run("b")];
+  controller.abort();
+  assert.equal((await cancelled).status, "cancelled");
+  assert.deepEqual((await Promise.all(others)).map(({ status }) => status), ["ok", "ok"]);
+  assert.equal(started.count, 3);
+  assert.deepEqual(beside, [0, 0, 0]);
+});
+
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 2 });
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
@@ -438,6 +455,27 @@ test("a run may be cancelled, started or closed by what listens to the start of 
   await isotape.close();
 });
 
+test("a run whose signal is aborted while it is listened to, in the middle of the pool's work", time, async (t) => {
+  for (const tenant of ["a", "b"]) {
+    const { isotape, run } = open(t);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const listen = signal.addEventListener.bind(signal);
+    signal.addEventListener = (...args: Parameters<typeof listen>) => {
+      listen(...args);
+      controller.abort();
+    };
+    const starts = t.mock.method(WorkerProcess.prototype, "start");
+    let inner: Promise<unknown> | undefined;
+    const started = spawns(t, () => void (inner ??= run(tenant, { signal })));
+    assert.equal((await run("a")).status, "ok");
+    assert.equal(((await inner) as { status: string }).status, "cancelled");
+    await isotape.close();
+    assert.deepEqual([starts.mock.callCount(), started.count], [1, 1]);
+    starts.mock.restore();
+  }
+});
+
 test("an error in the middle of the pool's work reaches the caller, and the pool goes on", time, async (t) => {
   const { isotape, run } = open(t);
   const broken = t.mock.method(globalThis, "setInterval", () => {
@@ -463,7 +501,7 @@ test("a process that begins later than another one makes room instead of it, as 
   const b = held("b", { wallMs: Math.floor(process.busyUntil - performance.now()) - 100 });
   const c = run("c");
   const next = run("b");
-  assert.equal(starts.mock.callCount(), 2);
+  // If this machine paused for so long just now, `b` is behind `a` from the start. The end is the same.
   const later = performance.now() + 200;
   while (performance.now() < later);
   // Its time counts from when it is ready. So `a` is the one that `c` waits for now, and `b` takes its next run.

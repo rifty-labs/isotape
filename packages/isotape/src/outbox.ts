@@ -68,6 +68,14 @@ export class Outbox {
     return true;
   }
 
+  /** For the tests: each message the pipe has not been given whole. */
+  get waiting(): { readonly frames: readonly Frame[]; readonly next: number }[] {
+    const all = new Set(this.#turns);
+    // A set goes on to what is added on the way.
+    for (const { followers = [] } of all) for (const follower of followers) all.add(follower);
+    return [...all].filter(({ frames }) => frames.length > 0);
+  }
+
   #writeSoon(): void {
     if (this.#scheduled) return;
     // Everything that is sent in one go shares a system call.

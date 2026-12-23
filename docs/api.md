@@ -412,8 +412,8 @@ Whole numbers:
   all the same, and its process takes no new runs: the next ones go to a new process. The others in it have 10
   seconds to finish; those that do not are `'lost'`. Until then the program may go on, but only inside its isolate.
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
-  of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. It
-  has 30 seconds more while it has not read all of the `input`.
+  of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
+  the wall limit it has 30 seconds more while it has not read all of the `input`.
 - **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
   the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain

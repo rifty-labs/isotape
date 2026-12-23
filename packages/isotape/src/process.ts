@@ -166,6 +166,22 @@ export class WorkerProcess {
     this.#outbox.open(stdin);
   }
 
+  /** For the tests: test/holds.ts has what must be true of it after every step. */
+  get state() {
+    return {
+      runs: this.#runs,
+      heapMiB: this.#heapMiB,
+      texts: this.#texts,
+      textBytes: this.#textBytes,
+      isReady: this.#ready,
+      wasEnded: this.#ending,
+      leavingSince: this.#leavingSince,
+      inSession: this.#session.runs,
+      outbox: this.#outbox.waiting,
+      fullSince: this.#outbox.fullSince,
+    };
+  }
+
   get idle(): boolean {
     return this.#runs.size === 0;
   }
@@ -205,14 +221,22 @@ export class WorkerProcess {
     const { tenant, code, modules, hostNames, input, limits } = run.request;
     const texts = [code, ...modules.map(([, source]) => source)].map((source, place) => this.#text(source, place));
     this.#recent = texts;
-    const { run: id, frames } = this.#session.start({
-      tenant: this.#tenant(tenant),
-      code: texts[0]!.id,
-      modules: modules.map(([name], i) => [name, texts[i + 1]!.id] as const),
-      host: hostNames,
-      input,
-      limits,
-    });
+    let started: ReturnType<Session["start"]>;
+    try {
+      started = this.#session.start({
+        tenant: this.#tenant(tenant),
+        code: texts[0]!.id,
+        modules: modules.map(([name], i) => [name, texts[i + 1]!.id] as const),
+        host: hostNames,
+        input,
+        limits,
+      });
+    } catch (error) {
+      // Its texts are in the store already, and no `start` will go out and make room.
+      this.#dropTexts();
+      throw error;
+    }
+    const { run: id, frames } = started;
     run.id = id;
     run.handed++;
     run.deadline = Infinity;

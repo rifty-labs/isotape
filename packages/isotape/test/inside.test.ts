@@ -4,6 +4,7 @@ import { createHook } from "node:async_hooks";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Isotape } from "isotape";
+import { watchSteps } from "./holds.ts";
 import { until, workers } from "./processes.ts";
 import { cases, Random } from "./protocol/random.ts";
 
@@ -112,11 +113,13 @@ async function play(seed: number, t: TestContext): Promise<number> {
 test("`run`, `close` and cancel from inside the pool's work", { timeout: 60_000 }, async (t) => {
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(200);
+  const seen = watchSteps(t);
   let acted = 0;
   for (let i = 0, seed = Number(ISOTAPE_SEED ?? 1); i < count; i++, seed++) {
     const stuck = setTimeout(() => t.diagnostic(`No end yet. To see it again: ISOTAPE_SEED=${seed}`), 10_000);
     try {
       acted += await play(seed, t);
+      assert.deepEqual(seen.wrong, []);
     } catch (error) {
       throw new Error(`To see it again: ISOTAPE_SEED=${seed}`, { cause: error });
     } finally {

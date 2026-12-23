@@ -4,7 +4,7 @@ import { Line } from "./line.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { inNoContext, ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { Run } from "./run.ts";
-import { nextStep, type Waiting } from "./schedule.ts";
+import { nextStep, type Step, type Waiting } from "./schedule.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -91,9 +91,11 @@ export class Pool implements Owner {
     const { signal } = request;
     if (signal !== undefined) {
       run.listener = addAbortListener(signal, () => {
+        // Not accepted yet: `aborted` below tells.
+        if (!this.#runs.has(run)) return;
         this.#ask(() => this.#cancel(run));
         // Many may be cancelled at once, and one look is enough for all.
-        this.#updateSoon ??= setImmediate(() => this.#update());
+        this.#updateSoon ??= setImmediate(() => this.update());
       });
     }
     const aborted = signal?.aborted;
@@ -106,7 +108,7 @@ export class Pool implements Owner {
     this.#runs.add(run);
     this.#ask(() => this.#enqueue(run));
     if (aborted) this.#ask(() => this.#cancel(run));
-    this.#update();
+    this.update();
     return run.result;
   }
 
@@ -114,13 +116,12 @@ export class Pool implements Owner {
     const closing = Promise.withResolvers<void>();
     this.#closing ??= closing;
     if (cancelRuns) this.#ask(() => [...this.#runs].forEach((run) => this.#cancel(run)));
-    this.#update();
+    this.update();
     return this.#closing.promise;
   }
 
   #cancel(run: Run): void {
-    // One that is not accepted yet looks at its signal itself.
-    if (!run.settled && this.#runs.has(run)) this.#drop(run);
+    if (!run.settled) this.#drop(run);
   }
 
   /** Nothing of it runs from now on. If it was rejected, that stands. */
@@ -134,8 +135,8 @@ export class Pool implements Owner {
   }
 
   freed(process: WorkerProcess, run: Run): void {
-    this.#leavePlace(run);
-    this.#update();
+    this.#leavePlace(process, run);
+    this.update();
     this.#rest(process);
   }
 
@@ -156,7 +157,7 @@ export class Pool implements Owner {
       domain.process = undefined;
       this.#sort(domain);
     }
-    this.#update();
+    this.update();
   }
 
   gone(process: WorkerProcess): void {
@@ -166,17 +167,16 @@ export class Pool implements Owner {
       this.#replaced--;
       successor.predecessor = undefined;
       this.#ask(() => successor.launch());
-    }
-    if (predecessor !== undefined) {
-      // It ended before it began. The next one may have the place.
+    } else if (predecessor !== undefined) {
+      // It ended before it began, so nothing waits for its end. The next one may have the place.
       this.#replaced--;
       predecessor.successor = undefined;
     }
-    this.#update();
+    this.update();
   }
 
   moved(): void {
-    this.#update();
+    this.update();
   }
 
   #domain(run: Run): Domain {
@@ -213,7 +213,7 @@ export class Pool implements Owner {
     if (domain.tenants.size === 0 && process === undefined) this.#domains.delete(domain.name);
   }
 
-  #leavePlace(run: Run): void {
+  #leavePlace(process: WorkerProcess, run: Run): void {
     const domain = this.#domain(run);
     const tenant = domain.tenants.get(run.request.tenant)!;
     run.process = undefined;
@@ -222,6 +222,9 @@ export class Pool implements Owner {
     if (run.settled) this.#runs.delete(run);
     else tenant.waiting.set(run, run.order);
     this.#refresh(domain, run);
+    // One that waits for its launch exists only for the runs it has. Its place goes to the next in line, which need
+    // not be of the same tenant.
+    if (process.idle && !process.isLaunched) process.end();
   }
 
   /**
@@ -243,8 +246,11 @@ export class Pool implements Owner {
     }
   }
 
-  /** Starts what can start, and makes room for what cannot. After every change. */
-  #update(): void {
+  /**
+   * Starts what can start, and makes room for what cannot. After every change. Not private, so that the tests can
+   * look at `state` each time.
+   */
+  update(): void {
     if (this.#updateSoon !== undefined) clearImmediate(this.#updateSoon);
     this.#updateSoon = undefined;
     // Ending a process comes back here.
@@ -265,15 +271,39 @@ export class Pool implements Owner {
     if (this.#runs.size === 0 && this.#processes.size === 0) this.#closing?.resolve();
   }
 
-  /** Whether there was something to do. */
-  #advance(): boolean {
-    const step = nextStep<WorkerProcess, Domain>({
+  #next(): Step<Domain, WorkerProcess> | undefined {
+    return nextStep<WorkerProcess, Domain>({
       waiting: this.#ready,
       processes: this.#replaceable(),
       places: this.#options.maxRuns - this.#running,
       full: this.#processes.size - this.#replaced >= this.#options.maxProcesses,
       waitingFor: this.#waitingFor,
     });
+  }
+
+  /** For the tests: test/holds.ts has what must be true of it after every step. */
+  get state() {
+    return {
+      options: this.#options,
+      domains: this.#domains,
+      ready: this.#ready,
+      processes: this.#processes,
+      replaced: this.#replaced,
+      runs: this.#runs,
+      running: this.#running,
+      isUpdating: this.#updating,
+      asked: this.#asked.length,
+      isUpdatingSoon: this.#updateSoon !== undefined,
+      isClosing: this.#closing !== undefined,
+      isLooking: this.#timer !== undefined,
+      next: () => this.#next(),
+      waitingFor: this.#waitingFor,
+    };
+  }
+
+  /** Whether there was something to do. */
+  #advance(): boolean {
+    const step = this.#next();
     if (step === undefined) return false;
     const run = step.run.next!;
     try {
@@ -322,7 +352,7 @@ export class Pool implements Owner {
     } catch (error) {
       // Such as a message of 4 GiB. The process has been sent nothing but texts.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
-      this.#leavePlace(run);
+      this.#leavePlace(process, run);
       this.#rest(process);
     }
     if (!isNew || process.isEnding) return;
@@ -333,8 +363,7 @@ export class Pool implements Owner {
   /** What becomes of a process that has nothing to do. */
   #rest(process: WorkerProcess): void {
     if (!process.idle || process.isLeaving) return;
-    // One that waits for its place need not start only to be told that there is nothing to do.
-    const idleMs = this.#closing === undefined && process.isLaunched ? this.#options.idleProcessMs : 0;
+    const idleMs = this.#closing === undefined ? this.#options.idleProcessMs : 0;
     if (!this.#endIfUnused(process, idleMs)) process.sleep();
   }
 

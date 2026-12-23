@@ -140,6 +140,19 @@ test("a run cancelled before it was sent is never sent, and its text stays no lo
   assert.deepEqual(take().sent, ["hello", "text", "start"]);
 });
 
+test("a run that cannot be sent leaves no text beyond the size of the store", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  const take = watch(t);
+  t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  }, { times: 1 });
+  await assert.rejects(run("a", { code: `export default 1; //${"x".repeat(9 << 20)}` }), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  await run("a");
+  // The one before it had to leave first. The large one was never sent.
+  assert.deepEqual(take().sent, ["release", "text", "start"]);
+});
+
 test("a text larger than the store does not stay in it", time, async (t) => {
   const { run } = open(t);
   const code = `export default 1; //${"x".repeat(8 << 20)}`;
