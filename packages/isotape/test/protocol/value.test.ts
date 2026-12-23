@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -292,32 +292,37 @@ test("a value that meets the end of the buffer is written whole", () => {
   }
 });
 
+/**
+ * Calls `seen` with every buffer the writer makes. After `most` of them the test fails: a writer that
+ * grows wrongly makes one a value, and a mock would keep them all until memory runs out.
+ */
+function watchBuffers(t: TestContext, most: number, seen: (buffer: Buffer) => void): void {
+  const allocate = Buffer.allocUnsafeSlow;
+  t.after(() => (Buffer.allocUnsafeSlow = allocate));
+  let left = most;
+  Buffer.allocUnsafeSlow = (size) => {
+    assert.ok(left-- > 0, `more than ${most} buffers`);
+    const buffer = allocate(size);
+    seen(buffer);
+    return buffer;
+  };
+}
+
 test("a long message makes the buffer grow by doubling", (t) => {
   const writer = new Writer();
   writer.begin();
-  // Not a mock: it keeps every buffer it gave, which takes all memory when this fails.
-  const allocate = Buffer.allocUnsafeSlow;
-  t.after(() => (Buffer.allocUnsafeSlow = allocate));
-  let calls = 0;
-  Buffer.allocUnsafeSlow = (size) => {
-    assert.ok(++calls <= 4, "a fifth buffer");
-    return allocate(size);
-  };
+  const sizes: number[] = [];
+  watchBuffers(t, 4, (buffer) => sizes.push(buffer.length));
   writeValue(writer, new Array(100_000).fill(0.5), () => undefined);
-  // 900 kB from 64 KiB: 128, 256, 512, 1024.
-  assert.equal(calls, 4);
+  // 900 kB from 64 KiB.
+  assert.deepEqual(sizes, [2 ** 17, 2 ** 18, 2 ** 19, 2 ** 20]);
 });
 
 test("a message grown by uneven pieces is copied less than twice", (t) => {
   const writer = new Writer();
   writer.begin();
-  const allocate = Buffer.allocUnsafeSlow;
-  t.after(() => (Buffer.allocUnsafeSlow = allocate));
   const sizes: number[] = [];
-  Buffer.allocUnsafeSlow = (size) => {
-    sizes.push(size);
-    return allocate(size);
-  };
+  watchBuffers(t, 5, (buffer) => sizes.push(buffer.length));
   const pieces = [new Uint8Array(65_518), new Uint8Array(65_536), 8192, new Uint8Array(131_080), 0.5];
   writeValue(writer, pieces, () => undefined);
   // What is copied into a buffer is no more than the one before held.
@@ -325,14 +330,11 @@ test("a message grown by uneven pieces is copied less than twice", (t) => {
 });
 
 test("the buffer of a large message is not kept", async (t) => {
-  const allocate = Buffer.allocUnsafeSlow;
-  t.after(() => (Buffer.allocUnsafeSlow = allocate));
-  const buffers: WeakRef<ArrayBufferLike>[] = [];
-  Buffer.allocUnsafeSlow = (size) => {
-    const buffer = allocate(size);
-    if (size > 65_536) buffers.push(new WeakRef(buffer.buffer));
-    return buffer;
-  };
+  let buffers: WeakRef<ArrayBufferLike>[] = [];
+  // For each of the two messages one slab at most, and four large ones.
+  watchBuffers(t, 10, (buffer) => {
+    if (buffer.length > 65_536) buffers.push(new WeakRef(buffer.buffer));
+  });
   const writer = new Writer();
   const large = new Array(100_000).fill(0.5);
   const write = () => {
@@ -347,7 +349,7 @@ test("the buffer of a large message is not kept", async (t) => {
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
   for (const work of [write, refuse]) {
-    buffers.length = 0;
+    buffers = [];
     work();
     // Not even until the next message: there may be none for long.
     await new Promise((resolve) => setImmediate(resolve));
