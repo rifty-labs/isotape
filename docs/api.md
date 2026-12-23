@@ -383,10 +383,10 @@ export interface Limits {
 - **A program cannot use all of `heapMiB`.** An eighth of it, at most 16 MiB, is only for new objects. What a
   program holds at one time has to fit the rest, and V8 counts that in whole pages of 256 KiB, half empty
   ones too. With the default, about 108 MiB of small objects fit. Objects of about 30 to 128 KiB, such as long
-  strings, leave part of each page empty: of those it can be as little as 74 MiB. Just below what fits, the
-  same program may end with `'memory'` in one run and not in the next.
-- **Buffers a program has dropped may stay in memory until `buffersMiB` is full.** V8 frees them when it
-  collects garbage, and buffers alone do not make it collect earlier. Set `buffersMiB` no higher than you need.
+  strings, can leave up to half of each page empty, and then only half as much fits. Just below what fits,
+  the same program may end with `'memory'` in one run and not in the next.
+- **A program that holds little may still fill `heapMiB` and `buffersMiB`.** V8 often frees what a program
+  has dropped only when one of them is nearly full. Set both no higher than you need.
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 4094: what it stores, no larger than the
   two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.

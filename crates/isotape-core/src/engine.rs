@@ -37,10 +37,10 @@ pub const V8_FLAGS: &[&str] = &[
     // with the limit: how fast those threads were decided whether a program that fits was ended.
     // Without it the program waits while V8 looks at the whole heap, still on several threads.
     // https://github.com/rifty-labs/isotape/issues/45
-    // Cost: longer waits in programs that keep hundreds of MiB. And V8 no longer collects because
-    // of `ArrayBuffer`s: dead ones that survived a young collection stay until their limit is
-    // reached or the heap needs a full collection.
-    // https://github.com/rifty-labs/isotape/issues/56
+    // Cost: memory. V8 no longer begins a full collection because what survives the young ones, or
+    // the `ArrayBuffer`s, have grown. What died among them often stays until a limit is near, so a
+    // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
+    // Some programs also take more processor time: `bench/README.md` has a hint of how much.
     "--no-incremental-marking",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
     // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
