@@ -76,18 +76,25 @@ jobs:
       # try nothing. It says so.
       - name: Let the kernel write core dumps
         run: sudo chmod 1777 /cores
-      # isotape-protocol has nothing that differs between systems; ci.yml tests it.
       # The tests run in the worker as it is shipped, with its sandbox. The feature adds a program for tests
       # where isotape has none; here it has to take the lock like the other.
-      - run: >
-          cargo test --locked -p isotape-core -p isotape-sandbox -p isotape-worker -p isotape-bench
+      - name: The sandbox, and the worker in it
+        run: >
+          cargo test --locked -p isotape-sandbox -p isotape-worker
           --features isotape-worker/unlocked-for-tests
+      # The rest differs little between versions of macOS: a PR runs it on the oldest, main on all.
+      # isotape-protocol has nothing that differs between systems at all; ci.yml tests it.
+      - if: matrix.os == 'macos-15' || github.event_name == 'push'
+        run: cargo test --locked -p isotape-core -p isotape-bench
       # As in ci.yml: how deep a stack is depends on the compiler.
       - name: What loses programs, in a release build too
+        if: matrix.os == 'macos-15' || github.event_name == 'push'
         run: cargo test --locked --release -p isotape-core -p isotape-worker
       - name: The scenarios of the bench harness run once
+        if: matrix.os == 'macos-15' || github.event_name == 'push'
         run: cargo run --locked -p isotape-bench -- check
       - name: The bench harness refuses this virtual Mac before it builds anything
+        if: matrix.os == 'macos-15' || github.event_name == 'push'
         run: |
           if cargo run --locked -p isotape-bench 2> "$RUNNER_TEMP/refusal"; then exit 1; fi
           cat "$RUNNER_TEMP/refusal"

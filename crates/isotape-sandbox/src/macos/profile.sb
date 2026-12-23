@@ -29,8 +29,6 @@
 
 ; A thread gives itself a name.
 (allow process-info-setcontrol (target self))
-; `lock_down` asks which descriptors are open.
-(allow process-info-pidinfo process-info-pidfdinfo (target self))
 ; V8 asks how many processors there are, and how fast the clock that counts for it is.
 (allow sysctl-read (sysctl-name "hw.ncpu" "hw.cpufrequency_compat"))
 
@@ -52,7 +50,7 @@
   SYS_sigprocmask
   ; Random numbers, the time, processor time used.
   SYS_getentropy SYS_gettimeofday SYS_getrusage SYS_thread_selfusage
-  ; Who am I, and the questions allowed above.
+  ; Who am I, and what is allowed above.
   SYS_getpid SYS_issetugid SYS_sysctl SYS_sysctlbyname SYS_proc_info
   SYS_exit))
 

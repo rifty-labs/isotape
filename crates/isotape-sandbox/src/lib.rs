@@ -14,15 +14,16 @@
 //! use std::io::{Write, stderr, stdin, stdout};
 //! use std::os::fd::AsFd;
 //!
-//! // First of all, before there is a second thread.
-//! // SAFETY: it is the first thing here.
-//! let begun = unsafe { isotape_sandbox::begin() };
-//! // Then start everything that needs files. Then, on the main thread:
+//! // Before anything starts a thread or opens a file:
 //! let (input, output, errors) = (stdin(), stdout(), stderr());
-//! // SAFETY: this program uses no other descriptors, and no environment from here on.
-//! let locked = begun.and_then(|()| unsafe {
-//!     isotape_sandbox::lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()])
-//! });
+//! // SAFETY: this program uses no other descriptor that it was started with, and nothing has looked
+//! // at the environment.
+//! let closed = unsafe {
+//!     isotape_sandbox::close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()])
+//! };
+//! // Start everything that needs files. Then, on the main thread:
+//! // SAFETY: this program uses no environment from here on.
+//! let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_down(closed) });
 //! if let Err(unavailable) = locked {
 //!     // Never go on without the lock: say why, and end.
 //!     eprintln!("{unavailable}");
@@ -37,21 +38,23 @@
 //!
 //! In this order:
 //!
-//! 0. Call [`begin`], first of all.
-//! 1. Make sure that no signal mask blocks SIGSYS. A program inherits the mask of whoever
+//! 1. Call [`close_inherited`], first of all, while the main thread is the only one. V8's threads
+//!    open files when they start, and may close them only after the lock.
+//! 2. Make sure that no signal mask blocks SIGSYS. A program inherits the mask of whoever
 //!    starts it, and a thread that of the thread that made it. Under a blocked SIGSYS a call
 //!    that would be reported, or answered with an error, ends the process without a word.
-//!    [`lock_down`] can unblock it for its own thread only. On macOS [`begin`] does this, and for
-//!    faults, too: a thread whose fault is blocked repeats it there for ever.
-//! 2. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
+//!    [`lock_down`] can unblock it for its own thread only. On macOS [`close_inherited`] does this,
+//!    and for faults, too: a thread whose fault is blocked repeats it there for ever.
+//! 3. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
 //!    it. By default V8 opens `/dev/urandom` for every new isolate. The sandbox forbids that,
 //!    and V8 on its own would take the clock instead and say nothing. On macOS it asks the C library,
 //!    which works under the lock, and needs no other source.
-//! 3. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
+//! 4. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
 //!    covers them. Isolates and more threads can be made later.
-//! 4. Read what has to come from disk, such as a stored snapshot.
-//! 5. Call [`lock_down`], on the main thread.
-//! 6. Only now tell the service that the worker is ready. The service sends no guest code
+//! 5. Read what has to come from disk, such as a stored snapshot. Close what you open: the lock
+//!    does not, and an owned process could go on using it.
+//! 6. Call [`lock_down`], on the main thread.
+//! 7. Only now tell the service that the worker is ready. The service sends no guest code
 //!    before that. So no guest byte is there before the lock, and the service was alive when
 //!    the lock tied the worker to it.
 //!
@@ -78,7 +81,7 @@
 //! - **A filter on system calls** (seccomp) over all threads, present and future. It is a list
 //!   of what is allowed, made by running V8 under it, with arguments checked where one call
 //!   can do harmless and harmful things. `src/linux/filter.rs` has the list and the reasons.
-//! - **Descriptors**: all are closed but those in `keep`. A descriptor that is kept is a gift:
+//! - **Descriptors**: all that the process was started with are closed but those in `keep`. A descriptor that is kept is a gift:
 //!   whatever reading and writing do with it, an owned process can do. Keep pipes or sockets
 //!   made for this worker, and not the service's own log file or terminal.
 //! - **The environment** is overwritten in memory, where it may hold the service's secrets.
@@ -129,12 +132,14 @@
 //!
 //! # What it costs
 //!
-//! One lock is 14 system calls when the process starts: 2 to know the thread, 2 settings, 3 to
-//! find the environment, 2 to report forbidden calls, 2 for the filter, 3 to learn how many
-//! places for descriptors there are. Then one for each gap between the kept descriptors, so one
-//! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it
-//! is one for each place in the table, which is as large as that of the service. After that the
-//! kernel runs the filter before each system call. Calling JavaScript makes none.
+//! [`close_inherited`] reads one file to learn how many threads and how many places for descriptors
+//! there are, and closes with one system call for each gap between the kept descriptors, so with one
+//! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it is one
+//! for each place in the table, which is as large as that of the service.
+//!
+//! The lock is 11 system calls: 2 to know the thread, 2 settings, 3 to find the environment, 2 to
+//! report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
+//! system call. Calling JavaScript makes none.
 //!
 //! # macOS
 //!
@@ -150,7 +155,7 @@
 //! - **the rules**, `src/macos/profile.sb`. They allow what V8 and the worker were seen to need, by the
 //!   number of the system call and the name of the kernel's routine, and refuse the rest;
 //! - **rights to send messages** to services of the system. A process has some from its start, and the
-//!   rules do not take them. [`begin`] gives them back, and [`lock_down`] fails if one is there;
+//!   rules do not take them. [`close_inherited`] gives them back, and [`lock_down`] fails if one is there;
 //! - **descriptors and the environment**, as on Linux. One variable stays: `TZ=UTC`;
 //! - **no core dump**. The system's crash reporter still writes its report, with registers and stacks.
 //!
@@ -171,9 +176,10 @@
 //! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
 //! by a call that is forbidden.
 //!
-//! It costs once per process: compiling the rules, one question for the open descriptors and one call to
-//! close each that is not kept, one question for the rights and one for each of them, one thread. After
-//! that the kernel looks at its rules before each system call.
+//! It costs once per process. [`close_inherited`]: one question for the number of threads, one for the
+//! open descriptors and one call to close each that is not kept, and two lists of the rights, with a few
+//! calls for each. The lock: compiling the rules, a list of the rights again, one thread. After that the
+//! kernel looks at its rules before each system call.
 
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
@@ -202,29 +208,40 @@ use std::fmt;
 use std::io;
 use std::os::fd::BorrowedFd;
 
-/// Prepares the process for [`lock_down`]. Call it first of all, before there is a second thread.
+/// The descriptors that this process inherited are closed. Only [`close_inherited`] makes one, and
+/// [`lock_down`] takes it.
+#[derive(Debug)]
+#[must_use = "`lock_down` needs it"]
+pub struct Closed(());
+
+/// Closes every descriptor but those in `keep`. This comes first, while the process has one thread:
+/// a number that is closed under another thread may mean a new file by the time that thread closes
+/// it, and then somebody reads what is for somebody else.
 ///
-/// On macOS it gives back the rights to talk to services of the system, which every process is
+/// Keep stderr (2), or nobody will learn which call was forbidden.
+///
+/// On macOS it also gives back the rights to talk to services of the system, which every process is
 /// started with. Libraries that want such a service later (the system log, users, network names) get
-/// an error. It also fixes the time zone to UTC, and unblocks SIGSYS and the signals of faults. On Linux
-/// there is nothing to do this early.
+/// an error. And it fixes the time zone to UTC, and unblocks SIGSYS and the signals of faults.
+///
+/// Where isotape has no sandbox this does nothing, and [`lock_down`] says so.
 ///
 /// # Errors
 ///
-/// As for [`lock_down`], which fails if this was left out where it is needed.
+/// [`Unavailable`], as for [`lock_down`].
 ///
 /// # Safety
 ///
-/// The process has no other thread, and nothing uses a pointer into the environment.
-pub unsafe fn begin() -> Result<(), Unavailable> {
+/// From the call on, nothing in this process uses a descriptor that was open and is not in `keep`,
+/// not even to close it. Nothing uses a pointer into the environment that is older than the call.
+pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavailable> {
     // SAFETY: the contract is the same.
-    unsafe { system::begin() }
+    unsafe { system::close_inherited(keep)? };
+    Ok(Closed(()))
 }
 
-/// Locks this process, with all its threads, until it ends. Of its open descriptors only those
-/// in `keep` stay open. The [crate's documentation](crate) says when to call it.
-///
-/// Keep stderr (2), or nobody will learn which call was forbidden.
+/// Locks this process, with all its threads, until it ends. What was opened since
+/// [`close_inherited`] stays open. The [crate's documentation](crate) says when to call it.
 ///
 /// # Errors
 ///
@@ -233,21 +250,18 @@ pub unsafe fn begin() -> Result<(), Unavailable> {
 ///
 /// # Safety
 ///
-/// From the call on, nothing in this process uses
-///
-/// - a descriptor that is not in `keep`, not even to close it: its number may soon mean
-///   another one. V8's threads may be reading a file at that moment; they go on without it;
-/// - the environment as it was, or a pointer into it (`getenv`). Reading variables stays
-///   possible and finds none.
+/// From the call on, nothing in this process uses the environment as it was, or a pointer into it
+/// (`getenv`). Reading variables stays possible and finds none.
 ///
 /// Nothing reads or changes the environment on another thread during the call.
 ///
 /// The process has no io_uring, no shared mapping of a file that was opened for writing, and no
 /// thread with its own table of descriptors. The lock would not cover them; see "When to call
 /// it" in the [crate's documentation](crate).
-pub unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
+    let Closed(()) = closed;
     // SAFETY: the contract is the same.
-    unsafe { system::lock_down(keep) }
+    unsafe { system::lock_down() }
 }
 
 /// Why the process could not be locked down. The text says what the system lacks and what to
@@ -257,6 +271,8 @@ pub unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
 pub enum Unavailable {
     /// There is no sandbox for this operating system and processor yet.
     Platform,
+    /// [`close_inherited`] was called when the process had more threads than one.
+    NotAlone,
     /// [`lock_down`] was called on a thread other than the first one.
     NotMainThread,
     /// `/proc/self` cannot be read, so descriptors and environment cannot be found.
@@ -287,6 +303,10 @@ impl fmt::Display for Unavailable {
             Self::Platform => f.write_str(
                 "isotape has none for this system yet, only for Linux on x64 and macOS on Apple \
                  silicon. Run it there",
+            ),
+            Self::NotAlone => f.write_str(
+                "the descriptors the worker inherited have to be closed before it starts a \
+                 thread. This is a mistake in isotape, please report it",
             ),
             Self::NotMainThread => f.write_str(
                 "it has to be set up on the main thread of the worker. This is a mistake in \
@@ -344,6 +364,7 @@ impl std::error::Error for Unavailable {
         match self {
             Self::Proc(error) | Self::Setting { error, .. } | Self::Filter(error) => Some(error),
             Self::Platform
+            | Self::NotAlone
             | Self::NotMainThread
             | Self::Thread(_)
             | Self::TooOld(_)

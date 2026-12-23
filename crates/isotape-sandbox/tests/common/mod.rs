@@ -8,6 +8,8 @@ use std::panic::catch_unwind;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 
+use isotape_sandbox::{Closed, Unavailable};
+
 /// What a copy does, given the arguments its test passed.
 pub type Inside = fn(&[String]);
 
@@ -24,11 +26,6 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
     if let [flag, name, rest @ ..] = &args[..]
         && flag == "--inside"
     {
-        // An act that is done without the lock needs everything a process starts with.
-        if !rest.iter().any(|word| word == "free") {
-            // SAFETY: this is the only thread, and nothing has looked at the environment.
-            unsafe { isotape_sandbox::begin() }.unwrap();
-        }
         let (_, inside) = insides.iter().find(|(known, _)| known == name).unwrap();
         inside(rest);
         return ExitCode::SUCCESS;
@@ -58,17 +55,28 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
     ExitCode::from(u8::from(failed > 0))
 }
 
-/// Locks this process, with stdin, stdout and stderr kept, as well as `others`.
+/// Locks this process, which has one thread, with stdin, stdout and stderr kept, as well as `others`.
+#[allow(dead_code, reason = "V8 has threads before the lock")]
 pub fn lock(others: &[BorrowedFd<'_>]) {
-    try_lock(others).unwrap();
+    lock_after(close(others));
 }
 
-pub fn try_lock(others: &[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable> {
+/// The first half of [`lock`], for a process that is to have threads before the second.
+pub fn close(others: &[BorrowedFd<'_>]) -> Closed {
+    try_close(others).unwrap()
+}
+
+pub fn lock_after(closed: Closed) {
+    // SAFETY: the insides do not use the environment after this.
+    unsafe { isotape_sandbox::lock_down(closed) }.unwrap();
+}
+
+pub fn try_close(others: &[BorrowedFd<'_>]) -> Result<Closed, Unavailable> {
     // SAFETY: the three are never closed.
     let standard = [0, 1, 2].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
     let keep = [&standard, others].concat();
-    // SAFETY: the insides use no other descriptors after this, and not the environment.
-    unsafe { isotape_sandbox::lock_down(&keep) }
+    // SAFETY: the insides use no other descriptors after this.
+    unsafe { isotape_sandbox::close_inherited(&keep) }
 }
 
 pub fn say(line: &str) {

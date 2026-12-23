@@ -3,17 +3,18 @@ use std::ffi::{c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::{ptr, thread};
 
-use isotape_sandbox::Unavailable;
+use isotape_sandbox::{Closed, Unavailable};
 
 use crate::common::{
-    End, command, command_of, end, lock, named, run, say, try_lock, wait_for_test,
+    End, close, command, command_of, end, lock, lock_after, named, run, say, try_close,
+    wait_for_test,
 };
 
 pub fn main() -> ExitCode {
@@ -29,6 +30,8 @@ pub fn main() -> ExitCode {
             changed_environment,
             early_thread,
             late_thread,
+            late_close,
+            names,
             aborts,
             every_call,
             libraries,
@@ -46,6 +49,7 @@ pub fn main() -> ExitCode {
             it_cannot_read_or_change_others,
             it_cannot_share_memory_by_name,
             it_cannot_reach_services_of_the_system,
+            the_name_of_a_right_that_was_given_back_stays_taken,
             a_question_about_its_rights_does_not_end_it,
             it_cannot_reach_inherited_descriptors,
             the_neighbours_of_a_kept_descriptor_are_closed,
@@ -53,6 +57,7 @@ pub fn main() -> ExitCode {
             the_environment_is_gone_from_memory,
             it_leaves_no_core_dump,
             threads_from_before_and_after_are_locked,
+            a_file_open_during_the_lock_stays_with_its_thread,
             no_call_is_open_that_is_not_listed_here,
             an_abort_still_looks_like_one,
             what_libraries_do_is_allowed,
@@ -123,6 +128,7 @@ unsafe extern "C" {
     fn bootstrap_look_up(launchd: u32, name: *const c_char, port: *mut u32) -> c_int;
     static bootstrap_port: u32;
     static mach_task_self_: u32;
+    fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> c_int;
     fn task_name_for_pid(task: u32, process: c_int, name: *mut u32) -> c_int;
 }
 
@@ -592,9 +598,25 @@ fn it_cannot_reach_services_of_the_system() {
     assert_eq!(heard, "heard nothing\n", "{done:?}");
     assert!(!done.stdout.contains("found\n"), "{done:?}");
 
-    // Whoever leaves out `begin` still has the rights, and learns it.
-    let end = run("cannot_lock", &["free", "no-begin"]);
-    assert!(end.stdout.starts_with("Reaches("), "{end:?}");
+    // One that comes after the others were given back is noticed.
+    let end = run("cannot_lock", &["free", "a right"]);
+    assert!(end.stdout.starts_with("Reaches(1)"), "{end:?}");
+}
+
+fn names(_: &[String]) {
+    // SAFETY: only reads a number that the C library has set before `main`.
+    let launchd = unsafe { bootstrap_port };
+    close(&[]);
+    let mut kind = 0;
+    // SAFETY: `kind` is alive.
+    let code = unsafe { mach_port_type(mach_task_self_, launchd, &mut kind) };
+    say(&format!("{code} {:#x}", kind & 0x1f_0000));
+}
+
+/// A library may give it back later. By then it could be the name of something of V8.
+fn the_name_of_a_right_that_was_given_back_stays_taken() {
+    const DEAD_NAME: u32 = 1 << 20;
+    run("names", &[]).assert_ok(&format!("0 {DEAD_NAME:#x}\n"));
 }
 
 fn post(name: &str) {
@@ -873,14 +895,39 @@ fn it_leaves_no_core_dump() {
 // All threads.
 
 fn early_thread(_: &[String]) {
+    let closed = close(&[]);
     let (go, wait) = mpsc::channel();
     let early = thread::spawn(move || {
         wait.recv().unwrap();
         File::open("/etc/passwd").unwrap();
     });
-    lock(&[]);
+    lock_after(closed);
     go.send(()).unwrap();
     early.join().unwrap();
+}
+
+/// A thread that began to look into a file before the lock and closes it after.
+fn late_close(_: &[String]) {
+    let closed = close(&[]);
+    let (opened, wait) = mpsc::channel();
+    let (go_on, told) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let file = File::open("/etc/passwd").unwrap();
+        opened.send(()).unwrap();
+        told.recv().unwrap();
+        // Not by dropping it, which tells nobody of an error.
+        // SAFETY: the descriptor is this thread's.
+        check(unsafe { libc::close(file.into_raw_fd()) })
+    });
+    wait.recv().unwrap();
+    lock_after(closed);
+    go_on.send(()).unwrap();
+    say(&format!("{:?}", thread.join().unwrap()));
+}
+
+/// If the lock closed it, the thread would close whatever has its number by then.
+fn a_file_open_during_the_lock_stays_with_its_thread() {
+    run("late_close", &[]).assert_ok("Ok(())\n");
 }
 
 fn late_thread(_: &[String]) {
@@ -1098,12 +1145,27 @@ fn cannot_lock(args: &[String]) {
         }
         return post(&args[2]);
     }
-    let error = try_lock(&[]).unwrap_err();
+    let closed = try_close(&[]);
+    if args.get(1).is_some_and(|what| what == "a right") {
+        let mut name = 0;
+        // SAFETY: `name` is alive, and asking for the parent has no requirement.
+        let code = unsafe { task_name_for_pid(mach_task_self_, libc::getppid(), &mut name) };
+        assert_eq!(code, 0);
+    }
+    let error = closed.and_then(lock_down).unwrap_err();
     say(&format!("{error:?}\n{error}"));
 }
 
+fn lock_down(closed: Closed) -> Result<(), Unavailable> {
+    // SAFETY: nothing here uses the environment.
+    unsafe { isotape_sandbox::lock_down(closed) }
+}
+
 fn wrong_thread(_: &[String]) {
-    let result = thread::spawn(|| try_lock(&[])).join().unwrap();
+    let result = thread::spawn(|| try_close(&[])).join().unwrap();
+    assert!(matches!(result, Err(Unavailable::NotAlone)));
+    let closed = close(&[]);
+    let result = thread::spawn(|| lock_down(closed)).join().unwrap();
     assert!(matches!(result, Err(Unavailable::NotMainThread)));
     say("refused");
 }
@@ -1158,7 +1220,10 @@ fn silent(_: &[String]) {
     // SAFETY: the inside uses no other descriptor.
     let stdout = unsafe { BorrowedFd::borrow_raw(1) };
     // SAFETY: nothing else in this process uses a descriptor or the environment.
-    unsafe { isotape_sandbox::lock_down(&[stdout]) }.unwrap();
+    unsafe {
+        let closed = isotape_sandbox::close_inherited(&[stdout]).unwrap();
+        isotape_sandbox::lock_down(closed).unwrap();
+    }
     // SAFETY: has no requirement.
     unsafe { libc::getppid() };
 }

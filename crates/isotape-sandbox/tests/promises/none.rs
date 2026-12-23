@@ -2,8 +2,8 @@
 pub fn main() -> std::process::ExitCode {
     // SAFETY: this process has one thread, and uses neither descriptors nor the environment afterwards.
     let result = unsafe {
-        isotape_sandbox::begin().unwrap();
-        isotape_sandbox::lock_down(&[])
+        let closed = isotape_sandbox::close_inherited(&[]).unwrap();
+        isotape_sandbox::lock_down(closed)
     };
     assert!(matches!(
         result,

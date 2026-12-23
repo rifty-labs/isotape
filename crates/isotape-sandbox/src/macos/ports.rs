@@ -9,7 +9,9 @@ use std::ffi::c_int;
 
 use mach2::kern_return::{KERN_INVALID_NAME, KERN_SUCCESS, kern_return_t};
 use mach2::mach_port::mach_port_mod_refs;
-use mach2::port::{MACH_PORT_NULL, MACH_PORT_RIGHT_SEND, mach_port_name_t};
+use mach2::port::{
+    MACH_PORT_NULL, MACH_PORT_RIGHT_DEAD_NAME, MACH_PORT_RIGHT_SEND, mach_port_name_t,
+};
 use mach2::task::task_set_special_port;
 use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
 use mach2::traps::mach_task_self;
@@ -18,6 +20,11 @@ use mach2::vm::mach_vm_deallocate;
 use crate::Unavailable;
 
 unsafe extern "C" {
+    fn mach_port_allocate_name(
+        task: mach_port_name_t,
+        right: u32,
+        name: mach_port_name_t,
+    ) -> kern_return_t;
     fn mach_port_names(
         task: mach_port_name_t,
         names: *mut *mut mach_port_name_t,
@@ -51,7 +58,7 @@ const KERNEL: [u32; 5] = [1, 3, 23, 25, 37];
 const TASK: u32 = 2;
 
 /// Gives up every right to send to another process. Whatever wants a service of the system later gets
-/// an error.
+/// an error. There must be no other thread.
 pub(super) fn give_back() -> Result<(), Unavailable> {
     // SAFETY: takes no pointers. The C library reads this place when it wants a service.
     let code =
@@ -63,8 +70,7 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
         let code =
             unsafe { mach_port_get_refs(mach_task_self(), name, MACH_PORT_RIGHT_SEND, &mut refs) };
         check("to count a right to another process", code)?;
-        // SAFETY: takes no pointers. Libraries that know the name get an error when they use it. The
-        // caller of `begin` promises that nothing else runs, so no new right gets this name meanwhile.
+        // SAFETY: takes no pointers. Libraries that know the name get an error when they use it.
         let code = unsafe {
             mach_port_mod_refs(
                 mach_task_self(),
@@ -74,6 +80,17 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
             )
         };
         check("to give up a right to another process", code)?;
+        // The library may still give the name back one day. If it meant something of ours by then, a
+        // semaphore of V8 for example, that would be gone. So the name stays taken, by nothing, as often
+        // as it was there.
+        // SAFETY: neither call takes a pointer. The name is free: there is no other thread to take it.
+        unsafe {
+            let code = mach_port_allocate_name(mach_task_self(), MACH_PORT_RIGHT_DEAD_NAME, name);
+            check("to keep the name of a right that is gone", code)?;
+            let more = refs as c_int - 1;
+            let code = mach_port_mod_refs(mach_task_self(), name, MACH_PORT_RIGHT_DEAD_NAME, more);
+            check("to keep the name of a right that is gone", code)?;
+        }
     }
     none_left()
 }

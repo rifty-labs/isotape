@@ -22,23 +22,44 @@ const OLDEST: u32 = 15;
 
 const TIME_ZONE: &CStr = c"TZ=UTC";
 
-/// See [`crate::begin`].
-pub(crate) unsafe fn begin() -> Result<(), Unavailable> {
+/// See [`crate::close_inherited`].
+pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
     let version = version().map_err(failed("to say which version of macOS this is"))?;
     if is_too_old(&version) {
         return Err(Unavailable::TooOld(version));
     }
+    // Another one may have a file or a right open right now, and gives it back later, whoever has its
+    // number then.
+    if threads().map_err(failed("to say how many threads there are"))? != 1 {
+        return Err(Unavailable::NotAlone);
+    }
     unblock_faults().map_err(failed("to take signals"))?;
     // The C library reads the file of a time zone when it is first asked for the time of day, and
     // tells the system to report changes. It does both now, and never again for the same zone.
-    // SAFETY: the strings end in zero, and the caller promises that there is no other thread.
+    // SAFETY: the strings end in zero, there is no other thread, and the caller promises that nobody has a
+    // pointer into the environment.
     unsafe {
         if libc::setenv(c"TZ".as_ptr(), c"UTC".as_ptr(), 1) != 0 {
             return Err(failed("to set the time zone")(io::Error::last_os_error()));
         }
         tzset();
     }
-    ports::give_back()
+    ports::give_back()?;
+    // SAFETY: the caller promises that nobody else uses the other descriptors.
+    unsafe { close_all_but(keep) }.map_err(failed("to list the open descriptors"))
+}
+
+fn threads() -> io::Result<i32> {
+    // SAFETY: all zeros is a valid value, and the kernel writes at most its size.
+    unsafe {
+        let mut task: libc::proc_taskinfo = std::mem::zeroed();
+        let size = size_of_val(&task) as c_int;
+        let into = (&raw mut task).cast();
+        if libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, into, size) != size {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(task.pti_threadnum)
+    }
 }
 
 /// A program inherits which signals are blocked, and a thread does, too. macOS does not end a process whose
@@ -68,7 +89,7 @@ fn unblock_faults() -> io::Result<()> {
 }
 
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
     // SAFETY: has no requirement.
     if unsafe { libc::pthread_main_np() } != 1 {
         return Err(Unavailable::NotMainThread);
@@ -87,8 +108,6 @@ pub(crate) unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailabl
 
     // SAFETY: the caller promises that nobody else uses the environment.
     unsafe { erase(environment) };
-    // SAFETY: the caller promises that nobody else uses the other descriptors.
-    unsafe { close_all_but(keep) }.map_err(failed("to list the open descriptors"))?;
     ports::none_left()?;
     check::run()
 }
@@ -144,11 +163,9 @@ fn install_profile() -> Result<(), Unavailable> {
     Err(Unavailable::Profile(why))
 }
 
-/// Has to run under the lock: no thread can open one meanwhile.
-///
 /// # Safety
 ///
-/// Nobody else needs a descriptor that is not in `keep`.
+/// There is no other thread, and nobody needs a descriptor that is not in `keep`.
 unsafe fn close_all_but(keep: &[BorrowedFd<'_>]) -> io::Result<()> {
     const ONE: usize = size_of::<libc::proc_fdinfo>();
     let mut open: Vec<libc::proc_fdinfo> = Vec::with_capacity(64);
