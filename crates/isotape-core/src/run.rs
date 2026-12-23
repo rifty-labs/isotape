@@ -52,7 +52,8 @@ impl RunState {
 }
 
 /// Where a run says what the service must know. Its methods are called on threads of the core and
-/// must not wait for the service.
+/// must not wait for the service. They must not panic either: that would end the thread that reports
+/// lost programs, and nobody would hear of the next one.
 pub trait Outlet: Send + Sync + 'static {
     /// The program calls a host function. `body` is a complete message `call`, and `call` the id in
     /// it. Give the answer with [`Run::answer`]. What is left in `body` is of no use to anybody,
@@ -532,7 +533,9 @@ mod tests {
             unreachable!("nothing runs");
         }
         fn leaving(&self) {
-            self.0.send("leaving").unwrap();
+            // The stack can be full once more after the report. Then this comes again, and the test
+            // has gone on.
+            _ = self.0.send("leaving");
         }
         fn ended(&self, _: Vec<u8>) {
             self.0.send("ended").unwrap();
