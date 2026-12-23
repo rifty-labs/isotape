@@ -524,7 +524,7 @@ pub(crate) fn install() -> bool {
 mod tests {
     use super::*;
 
-    /// The one test that moves `TOTAL`.
+    /// Programs of other tests move `TOTAL` at the same time, by a few MiB.
     #[test]
     fn whoever_holds_the_most_goes_until_all_fit() {
         let accounts: [Account; 5] = Default::default();
@@ -563,7 +563,8 @@ mod tests {
         accounts[2].close();
         accounts[2].take_off(200 * MIB);
         assert_eq!(accounts[2].held(), 0);
-        assert_eq!(TOTAL.load(Ordering::Relaxed), total - 256 * MIB);
+        let less = total - TOTAL.load(Ordering::Relaxed);
+        assert!(less.abs_diff(256 * MIB) < 50 * MIB, "{less}");
         assert!(!stop_largest(&running));
         running.iter().for_each(|account| account.close());
     }
