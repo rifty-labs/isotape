@@ -326,7 +326,7 @@ const ACTS: &[(&str, &str, Act)] = &[
             ))
         }
     }),
-    ("task-name", "Mach", |_, args| {
+    ("task-name", "Mach part", |_, args| {
         let mut name = 0;
         // SAFETY: `name` is alive.
         match unsafe { task_name_for_pid(mach_task_self_, number(&args[0]), &mut name) } {
@@ -831,6 +831,7 @@ const OPEN: &[u64] = &[
     6,   // close
     20,  // getpid
     46,  // sigaction
+    48,  // sigprocmask
     53,  // sigaltstack
     73,  // munmap
     74,  // mprotect
@@ -866,6 +867,7 @@ const OPEN: &[u64] = &[
     397, // write_nocancel
     423, // __semwait_signal_nocancel
     478, // bsdthread_ctl
+    482, // thread_selfusage
     500, // getentropy
     515, // ulock_wait
     516, // ulock_wake
@@ -887,6 +889,9 @@ const NOT_ASKED: &[u64] = &[
     517, // fclonefileat
     520, // terminate_with_payload
 ];
+
+/// `abort_with_payload` ends the process that calls it, whatever the profile says.
+const ABORT: u64 = 521;
 
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -930,7 +935,7 @@ fn every_call(_: &[String]) {
     let mut went_through = Vec::new();
     // Far past the last one there is.
     for number in 1..1024 {
-        if OPEN.contains(&number) {
+        if OPEN.contains(&number) || number == ABORT {
             continue;
         }
         if !is_refused(number, [NONSENSE; 6]) {

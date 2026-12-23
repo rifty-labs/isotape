@@ -60,7 +60,9 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
     let mut line = Line::default();
     // From the kernel it comes in the name of this process.
     if sender != this && sender != 0 {
-        line.text(b"another process sent it SIGSYS");
+        line.text(b"process ");
+        line.number(sender as u64, 10);
+        line.text(b" sent it SIGSYS");
     } else {
         // A system call has its number here. A negative one is for the Mach part of the kernel.
         let call = registers[16] as i64;

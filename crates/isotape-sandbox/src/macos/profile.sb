@@ -42,8 +42,10 @@
   SYS_ulock_wait SYS_ulock_wait2 SYS_ulock_wake
   ; Signals of its own threads: a full stack is one. `__pthread_kill` knows no other process.
   SYS_sigaction SYS_sigreturn SYS_sigaltstack SYS___pthread_sigmask SYS___pthread_kill
+  ; `abort` asks for this one.
+  SYS_sigprocmask
   ; Random numbers, the time, processor time used.
-  SYS_getentropy SYS_gettimeofday SYS_getrusage
+  SYS_getentropy SYS_gettimeofday SYS_getrusage SYS_thread_selfusage
   ; Who am I, and the questions allowed above.
   SYS_getpid SYS_issetugid SYS_sysctl SYS_sysctlbyname SYS_proc_info
   SYS_exit))
