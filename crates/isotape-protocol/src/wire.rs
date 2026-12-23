@@ -198,6 +198,11 @@ pub fn put_varint(out: &mut Vec<u8>, mut value: u32) {
     out.push(value as u8);
 }
 
+/// How many bytes [`put_varint`] writes.
+pub fn varint_len(value: usize) -> usize {
+    value.max(1).ilog2() as usize / 7 + 1
+}
+
 /// Length and content.
 pub fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     let length = u32::try_from(bytes.len()).expect("no message is larger than 4 GiB");
