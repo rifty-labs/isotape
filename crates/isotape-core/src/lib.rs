@@ -89,6 +89,8 @@ mod uncounted;
 mod watchdog;
 
 pub use control::STOP_GRACE;
+#[doc(hidden)]
+pub use engine::set_up as set_up_v8;
 pub use engine::{V8_FLAGS, start as start_v8, v8_version};
 pub use error::Error;
 pub use limits::{HEAP_CUSHION, Limits};
