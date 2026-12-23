@@ -29,6 +29,15 @@ pub struct Limits {
     /// and cannot catch that. From [`Limits::MIN_HEAP_BYTES`] to [`Limits::MAX_HEAP_BYTES`].
     /// Default: 128 MiB.
     ///
+    /// What a program holds at one time has to fit [`old_heap_bytes`](Self::old_heap_bytes), in
+    /// whole pages of 256 KiB, half empty ones too. With the default, about 108 MiB of small objects
+    /// fit. Objects of about 30 to 128 KiB can leave up to half of each page empty, and then only
+    /// half as much fits. Just below what fits, the outcome may differ from run to run.
+    ///
+    /// V8 often frees what a program has dropped only when this limit or
+    /// [`array_buffer_bytes`](Self::array_buffer_bytes) is nearly reached, so a program that holds
+    /// little may still take all of both.
+    ///
     /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
     /// string or array that is larger than the whole limit through once, up to 1 GiB. It does
     /// not count what it keeps outside the heap: the parser's and compiler's working memory
@@ -56,7 +65,7 @@ pub struct Limits {
     /// that thread and counts; most of the work of collecting garbage does not. A program that
     /// reaches it is stopped and cannot catch that. Default: 1 s.
     pub cpu_time: Duration,
-    /// What `isotape.write` keeps, stdout and stderr together. More is dropped and
+    /// What `console` and `isotape.write` keep, stdout and stderr together. More is dropped and
     /// the end of the run says so. Default: 1 MiB.
     pub output_bytes: usize,
     /// The size of the largest value that may leave the isolate, and of the arguments of all host
@@ -67,7 +76,7 @@ pub struct Limits {
     pub value_bytes: u32,
     /// Host calls in flight at once. More wait, on the program's heap. At least 1. Default: 64.
     pub host_calls: usize,
-    /// Timers waiting at the same time. One more makes `isotape.startTimer` throw a
+    /// Timers waiting at the same time. One more makes `setTimeout` throw a
     /// `RangeError`. Default: 10 000.
     pub timers: usize,
 }
