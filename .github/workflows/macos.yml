@@ -72,6 +72,10 @@ jobs:
           restore-keys: ${{ matrix.os }}-
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
+      # Else the kernel leaves no core dump of anything, and the test that a locked process leaves none would
+      # try nothing. It says so.
+      - name: Let the kernel write core dumps
+        run: sudo chmod 1777 /cores
       # isotape-protocol has nothing that differs between systems; ci.yml tests it.
       # The tests run in the worker as it is shipped, with its sandbox. The feature adds a program for tests
       # where isotape has none; here it has to take the lock like the other.

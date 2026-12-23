@@ -20,6 +20,7 @@ pub fn main() -> ExitCode {
     crate::common::main(
         named![
             act,
+            exists,
             victim,
             stays,
             inherited,
@@ -38,6 +39,7 @@ pub fn main() -> ExitCode {
         ],
         named![
             it_cannot_open_files,
+            it_can_learn_whether_a_file_exists,
             it_cannot_use_the_network,
             it_cannot_start_programs,
             it_cannot_signal_others,
@@ -56,6 +58,7 @@ pub fn main() -> ExitCode {
             what_libraries_do_is_allowed,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
+            a_fault_ends_it_even_if_signals_were_blocked,
         ],
     )
 }
@@ -137,6 +140,8 @@ fn act(args: &[String]) {
         lock(&[socket.as_fd()]);
     }
     say("ready");
+    // Dropping it would make the standard library ask, in a debug build, whether it is open.
+    let socket = std::mem::ManuallyDrop::new(socket);
     if let Err(error) = act(&socket, args) {
         return say(&error.to_string());
     }
@@ -409,6 +414,43 @@ fn it_cannot_open_files() {
     check_refused("remove", &[&file]);
     assert!(std::fs::exists(&file).unwrap());
     run("act", &["remove", "free", &file]).assert_ok("ready\ndone\n");
+}
+
+/// What the calls tell that the sandbox does not ask its list about.
+fn exists(args: &[String]) {
+    lock(&[]);
+    let new = path(&args[1]);
+    let new = new.as_ptr() as u64;
+    let from = path(&args[0]);
+    let from = from.as_ptr() as u64;
+    const HERE: u64 = libc::AT_FDCWD as u64;
+    const GET_QUOTA_OF_USER: u64 = 0x0700 << 8;
+    let mut quota = [0_u64; 16];
+    let quota = quota.as_mut_ptr() as u64;
+    let errors = [
+        call(9, [from, new, 0, 0, 0, 0]),
+        call(471, [HERE, from, HERE, new, 0, 0]),
+        call(462, [HERE, from, HERE, new, 0, 0]),
+        call(165, [from, GET_QUOTA_OF_USER, 0, quota, 0, 0]),
+    ]
+    .map(|answer| answer.unwrap_err().raw_os_error().unwrap());
+    say(&format!("{errors:?}"));
+}
+
+/// Not a promise but a gap, and in the documentation as such: the kernel looks the path up before it
+/// asks the sandbox, and says if there is nothing.
+fn it_can_learn_whether_a_file_exists() {
+    const { assert!(libc::EPERM == 1 && libc::ENOENT == 2 && libc::ENOTSUP == 45) };
+    let new = format!(
+        "{}/exists-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    let there = env!("CARGO_MANIFEST_DIR");
+    // No quota: the file system of macOS has none.
+    run("exists", &[&format!("{there}/Cargo.toml"), &new]).assert_ok("[1, 1, 1, 45]\n");
+    run("exists", &[&format!("{there}/nothing"), &new]).assert_ok("[2, 2, 2, 2]\n");
+    assert!(!std::fs::exists(&new).unwrap());
 }
 
 fn it_cannot_use_the_network() {
@@ -854,9 +896,9 @@ fn threads_from_before_and_after_are_locked() {
     assert_eq!(late.stdout, "threads\n", "{late:?}");
     for end in [early, late] {
         assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
-        let line = end.stderr.lines().last().unwrap();
-        assert!(line.contains("the sandbox forbids"), "{end:?}");
-        assert!(line.contains("or on another thread"), "{end:?}");
+        // The thread that did it goes on for a moment and may write, too, before the process ends.
+        assert!(end.stderr.contains("the sandbox forbids"), "{end:?}");
+        assert!(end.stderr.contains("or on another thread"), "{end:?}");
     }
 }
 
@@ -923,7 +965,7 @@ const NOT_ASKED: &[u64] = &[
     37,  // kill
     47,  // getgid
     60,  // umask: only for files it cannot make
-    165, // quotactl
+    165, // quotactl: `it_can_learn_whether_a_file_exists`
     169, // csops
     170, // csops_audittoken: the same, by another name of the process
     205, // undelete: for a kind of file system that macOS no longer has
@@ -994,22 +1036,6 @@ fn every_call(_: &[String]) {
     open.retain(|(number, _)| !NOT_ASKED.contains(number));
     assert!(open.is_empty(), "{open:?}");
 
-    // One the sandbox is not asked about and no act above tries: it may ask nothing about a disk.
-    let mut quota = [0_u64; 16];
-    const GET_QUOTA_OF_USER: u64 = 0x0700 << 8;
-    let error = call(
-        165,
-        [
-            c"/".as_ptr() as u64,
-            GET_QUOTA_OF_USER,
-            0,
-            quota.as_mut_ptr() as u64,
-            0,
-            0,
-        ],
-    )
-    .unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EPERM), "quotactl");
     say("all refused");
 }
 
@@ -1093,9 +1119,34 @@ fn what_the_system_lacks_is_said() {
     run("wrong_thread", &[]).assert_ok("refused\n");
 }
 
-fn blocked_signal(_: &[String]) {
+fn blocked_signal(args: &[String]) {
     lock(&[]);
-    File::open("/dev/urandom").unwrap();
+    if args[0] == "open" {
+        File::open("/dev/urandom").unwrap();
+    }
+    // SAFETY: ends the process, as V8 does when it finds itself broken.
+    thread::spawn(|| unsafe { asm!("brk #0") }).join().unwrap();
+}
+
+/// Starts `blocked_signal`. A program inherits which signals are blocked.
+fn with_all_signals_blocked(what: &str) -> End {
+    let mut command = command("blocked_signal", &[what]);
+    // SAFETY: `sigprocmask` may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigprocmask(libc::SIG_SETMASK, &all, ptr::null_mut());
+            Ok(())
+        })
+    };
+    end(command.spawn().unwrap())
+}
+
+/// Otherwise the thread would repeat the instruction for ever.
+fn a_fault_ends_it_even_if_signals_were_blocked() {
+    let end = with_all_signals_blocked("fault");
+    assert_eq!(end.signal, Some(libc::SIGTRAP), "{end:?}");
 }
 
 fn silent(_: &[String]) {
@@ -1108,18 +1159,7 @@ fn silent(_: &[String]) {
 }
 
 fn a_forbidden_call_is_named() {
-    // A program inherits which signals are blocked.
-    let mut command = command("blocked_signal", &[]);
-    // SAFETY: `sigprocmask` may be called between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            let mut all = std::mem::zeroed();
-            libc::sigfillset(&mut all);
-            libc::sigprocmask(libc::SIG_SETMASK, &all, ptr::null_mut());
-            Ok(())
-        })
-    };
-    let said = end(command.spawn().unwrap());
+    let said = with_all_signals_blocked("open");
     said.assert_forbidden("open");
     assert_eq!(said.stderr.lines().count(), 1, "{said:?}");
 

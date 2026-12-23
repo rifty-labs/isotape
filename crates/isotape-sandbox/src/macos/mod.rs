@@ -28,6 +28,7 @@ pub(crate) unsafe fn begin() -> Result<(), Unavailable> {
     if is_too_old(&version) {
         return Err(Unavailable::TooOld(version));
     }
+    unblock_faults().map_err(failed("to take signals"))?;
     // The C library reads the file of a time zone when it is first asked for the time of day, and
     // tells the system to report changes. It does both now, and never again for the same zone.
     // SAFETY: the strings end in zero, and the caller promises that there is no other thread.
@@ -38,6 +39,32 @@ pub(crate) unsafe fn begin() -> Result<(), Unavailable> {
         tzset();
     }
     ports::give_back()
+}
+
+/// A program inherits which signals are blocked, and a thread does, too. macOS does not end a process whose
+/// fault is blocked: the instruction runs again, for ever. V8 ends the process by such an instruction
+/// when it finds itself broken.
+fn unblock_faults() -> io::Result<()> {
+    // SAFETY: the set is written before it is read.
+    let error = unsafe {
+        let mut faults: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut faults);
+        for signal in [
+            libc::SIGILL,
+            libc::SIGTRAP,
+            libc::SIGFPE,
+            libc::SIGBUS,
+            libc::SIGSEGV,
+            libc::SIGSYS,
+        ] {
+            libc::sigaddset(&mut faults, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &faults, std::ptr::null_mut())
+    };
+    match error {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
 }
 
 /// See [`crate::lock_down`].

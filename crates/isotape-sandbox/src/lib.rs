@@ -41,7 +41,8 @@
 //! 1. Make sure that no signal mask blocks SIGSYS. A program inherits the mask of whoever
 //!    starts it, and a thread that of the thread that made it. Under a blocked SIGSYS a call
 //!    that would be reported, or answered with an error, ends the process without a word.
-//!    [`lock_down`] can unblock it for its own thread only.
+//!    [`lock_down`] can unblock it for its own thread only. On macOS [`begin`] does this, and for
+//!    faults, too: a thread whose fault is blocked repeats it there for ever.
 //! 2. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
 //!    it. By default V8 opens `/dev/urandom` for every new isolate. The sandbox forbids that,
 //!    and V8 on its own would take the clock instead and say nothing. On macOS it asks the C library,
@@ -156,6 +157,8 @@
 //! What an owned process can do there and not on Linux:
 //!
 //! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
+//! - **It can learn whether a path exists.** The calls `link`, `linkat`, `clonefileat` and `quotactl` cannot
+//!   be refused by their number. The rules refuse what they do, but the kernel looks the path up first.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
 //!
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
@@ -166,6 +169,9 @@
 //! error, because the call itself is needed or macOS does not ask about it by its number: a signal to
 //! another process, a link to a file, a question about another process. For a process that does not
 //! exist `kill` answers just that, as on Linux.
+//!
+//! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
+//! by a call that is forbidden.
 //!
 //! It costs once per process: compiling the rules, one question for the open descriptors and one call to
 //! close each that is not kept, one question for the rights and one for each of them, one thread. After
@@ -201,8 +207,9 @@ use std::os::fd::BorrowedFd;
 /// Prepares the process for [`lock_down`]. Call it first of all, before there is a second thread.
 ///
 /// On macOS it gives back the rights to talk to services of the system, which every process is
-/// started with, and fixes the time zone to UTC. Libraries that want such a service later (the system
-/// log, users, network names) get an error. On Linux there is nothing to do this early.
+/// started with. Libraries that want such a service later (the system log, users, network names) get
+/// an error. It also fixes the time zone to UTC, and unblocks SIGSYS and the signals of faults. On Linux
+/// there is nothing to do this early.
 ///
 /// # Errors
 ///

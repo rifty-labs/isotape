@@ -74,6 +74,9 @@
   thread_info thread_policy_set thread_suspend thread_resume
   ; The stored state of a program, mapped for each run.
   mach_vm_region mach_vm_remap_external
+  ; `malloc` lends freed memory to the kernel, since macOS 26. If it cannot, it ends the process.
+  mach_vm_deferred_reclamation_buffer_allocate mach_vm_deferred_reclamation_buffer_flush
+  mach_vm_deferred_reclamation_buffer_resize
   host_info task_info_from_user
   ; Without this `sleep` never ends: it asks again and again.
   clock_get_time
