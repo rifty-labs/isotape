@@ -229,15 +229,16 @@ scenes! {
         assert_eq!(program.end(), ended("900000"));
     }
 
-    /// V8 has collected no garbage yet, so we have to ask what the start takes: 118 MiB in 225 MiB of addresses.
+    /// 91 MiB in 182 MiB of addresses, 14 more than the share. At 128 of them V8 collects garbage, in the middle
+    /// of loading, and once more before the program's code runs.
     fn what_a_program_starts_from_counts() {
         let state = "globalThis.all = [];
-            for (let i = 0; i < 900; i++) all.push(new Array(16_800).fill(1.5));";
+            for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));";
         let state = Snapshot::build(state).unwrap();
-        let run = || Actor::of(program(160 * MIB, "return all.length").snapshot(&state)).end();
-        assert_eq!(run(), ended("900"));
+        let run = || Actor::of(program(120 * MIB, "return all.length").snapshot(&state)).end();
+        assert_eq!(run(), ended("700"));
         // With these two no address is left beyond the shares.
-        let others = [2048, 1232].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let others = [2048, 1272].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
         let calls = others.each_ref().map(|other| other.waits().unwrap());
         // Nothing of the program ran yet, and that is said as of an input without room.
         assert_eq!(run(), ended("InputTooLarge"));

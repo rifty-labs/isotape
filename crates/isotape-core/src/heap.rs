@@ -206,12 +206,9 @@ impl Share {
         Inside(self.clone())
     }
 
-    /// Everything the program starts from is on the heap of `isolate`.
-    pub(crate) fn run(&self, isolate: &mut v8::Isolate, has_snapshot: bool) {
-        // A heap without a snapshot is small, and to ask V8 takes time.
-        if has_snapshot {
-            self.count(isolate);
-        }
+    /// Everything the program starts from is on the heap. If that is much, V8 collects garbage before the
+    /// program's code runs, and we count it then.
+    pub(crate) fn run(&self) {
         self.has_begun.set(true);
     }
 

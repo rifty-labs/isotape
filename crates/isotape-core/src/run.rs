@@ -266,7 +266,7 @@ fn in_isolate(
         }),
         None => v8::Context::new(scope, Default::default()),
     };
-    share.run(scope, program.snapshot.is_some());
+    share.run();
     drop(room);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
