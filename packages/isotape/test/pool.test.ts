@@ -808,6 +808,48 @@ test("a pool that is closed while a setup starts starts no other", time, async (
   assert.equal(started.count, 1);
 });
 
+test("a run cancelled while the state of the run before it is let go of harms no other", time, async (t) => {
+  const { isotape, run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 1 });
+  const seen = watchSteps(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  const beside = await held("b");
+  const controller = new AbortController();
+  const first = run("a", { environment, code: "for (let i = 0; i < 1e6; i++); export default x" });
+  const second = run("a", { signal: controller.signal });
+  environment.release();
+  // Node calls this for the write that tells the worker, in the middle of the end of the first run.
+  const hook = createHook({
+    init(_id, type) {
+      if (type === "TickObject" && new Error().stack!.includes("letGo")) controller.abort();
+    },
+  }).enable();
+  t.after(() => hook.disable());
+  assert.equal((await first).status, "ok");
+  assert.equal(controller.signal.aborted, true);
+  assert.equal((await second).status, "cancelled");
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("a setup is refused if a listener to its promise closes the pool", time, async (t) => {
+  const { isotape } = open(t);
+  const started = spawns(t);
+  let closed: Promise<void> | undefined;
+  const hook = createHook({
+    init(_id, type) {
+      if (type !== "PROMISE" || !new Error().stack!.includes("new Setup")) return;
+      hook.disable();
+      closed = isotape.close({ cancelRuns: true });
+    },
+  }).enable();
+  t.after(() => hook.disable());
+  await assert.rejects(isotape.prepare({ trustedCode: "" }), { code: "ISOTAPE_CLOSED" });
+  await closed;
+  assert.ok(closed !== undefined);
+  assert.equal(started.count, 0);
+});
+
 test("a run refused because its environment was released in the middle of the call does not listen any more", time, async (t) => {
   const { isotape, run } = open(t);
   const environment = await isotape.prepare({ trustedCode: "" });
