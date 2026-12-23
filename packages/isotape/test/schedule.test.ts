@@ -102,9 +102,9 @@ class Round {
   /** The first of those that need a process, and by when it was to have one at the latest. */
   promised = { since: -1, by: Infinity };
 
-  constructor(seed: number) {
+  constructor(seed: number, rules?: Rules) {
     const random = (this.random = new Random(seed));
-    this.rules = {
+    this.rules = rules ?? {
       maxRuns: 1 + random.below(5),
       maxRunsPerTenant: 1 + random.below(3),
       maxProcesses: 1 + random.below(5),
@@ -139,20 +139,26 @@ class Round {
     return this.processes.flatMap(({ runs }) => runs).filter(({ request }) => request.tenant === name).length;
   }
 
-  /** Since when a tenant waits that needs this process, or the place of it when it is gone. It needs only one. */
-  since(process: Process): number {
-    const { domain } = process;
-    if (this.rules.shared) return Infinity;
-    const own = this.processes.filter((one) => one.domain === domain && one.successor === undefined);
-    // Of those that are leaving the first to be gone.
-    const goneBy = (one: Process) => (one.isEnding ? one.idleSince - 1e9 : one.idleBy);
-    const needed = own.find(({ isLeaving }) => !isLeaving) ?? own.sort((a, b) => goneBy(a) - goneBy(b))[0];
-    return needed === process ? (this.waits.get(domain)?.since ?? Infinity) : Infinity;
+  /**
+   * Whom each process is for, or the place of it when it is gone. The one that waits for longest chooses first: its own
+   * process, or the first to be gone of its own that are leaving, or the first to be idle of all if it needs another
+   * one. Nobody needs two.
+   */
+  owners(tenants: Asks[]): Map<Process, Asks> {
+    const owners = new Map<Process, Asks>();
+    for (const asks of tenants) {
+      const free = this.candidates(asks, owners).sort((a, b) => goneBy(a) - goneBy(b) || a.guess - b.guess);
+      const own = this.rules.shared ? [] : free.filter(({ domain }) => domain === asks.name);
+      // If its own is promised to one ahead, it waits for that one.
+      const chosen = asks.process !== undefined ? own.find((one) => one === asks.process) : (own[0] ?? (asks.needsProcess ? free[0] : undefined));
+      if (chosen !== undefined) owners.set(chosen, asks);
+    }
+    return owners;
   }
 
-  /** Those that could be made idle or ended for this one: whose tenant does not wait for longer. */
-  candidates({ waits }: Asks): Process[] {
-    return this.processes.filter((one) => one.successor === undefined && this.since(one) >= waits.since);
+  /** Those that could be made idle or ended for this one: nobody who waits for longer has or needs them. */
+  candidates({ waits }: Asks, owners: Map<Process, Asks>): Process[] {
+    return this.processes.filter((one) => one.successor === undefined && (owners.get(one)?.waits.since ?? Infinity) >= waits.since);
   }
 
   /** All steps there are now, each checked. */
@@ -163,43 +169,30 @@ class Round {
       this.checkWait(tenants[0]);
       const step = nextStep(this.rules, this.turns, new Set(this.processes));
       if (places <= 0) return assert.equal(step, undefined, "more than `maxRuns` run");
-      const claimed = this.claimed(tenants);
+      const owners = this.owners(tenants);
       const own = tenants.find(({ name }) => name === step?.tenant.name)?.process;
-      const isBeside = own !== undefined && claimed.has(own);
+      const isBeside = own !== undefined && isPromised(own, owners);
       for (const asks of tenants) {
-        if (step === undefined) assert.equal(this.reason(asks, claimed), "", `a run of ${asks.name} waits`);
+        if (step === undefined) assert.equal(this.reason(asks, owners), "", `a run of ${asks.name} waits`);
         if (step?.tenant.name === asks.name) break;
-        assert.ok(!this.couldStart(asks, claimed), "one that waits for longer could start");
-        if (isBeside) assert.equal(this.reason(asks, claimed), "", "one that waits for longer could go beside its first");
+        assert.ok(!this.couldStart(asks, owners), "one that waits for longer could start");
+        if (isBeside) assert.equal(this.reason(asks, owners), "", "one that waits for longer could go beside its first");
       }
-      if (step === undefined) return this.checkPromise(tenants.find(({ needsProcess }) => needsProcess));
-      this.checkStep(step, tenants, claimed);
-      this.start(step, tenants);
+      if (step === undefined) return this.checkPromise(tenants.find(({ needsProcess }) => needsProcess), owners);
+      this.checkStep(step, tenants, owners);
+      this.start(step, tenants, owners);
     }
   }
 
-  /** Processes that are to be idle for those that need one, the first of them first. */
-  claimed(tenants: Asks[]): Map<Process, Asks> {
-    const claimed = new Map<Process, Asks>();
-    for (const asks of tenants) {
-      if (!asks.needsProcess) continue;
-      const [first] = this.candidates(asks)
-        .filter((process) => !claimed.has(process))
-        .sort((a, b) => (a.idleBy === b.idleBy ? a.guess - b.guess : a.idleBy - b.idleBy));
-      if (first !== undefined) claimed.set(first, asks);
-    }
-    return claimed;
-  }
-
-  couldStart(asks: Asks, claimed: Map<Process, Asks>): boolean {
+  couldStart(asks: Asks, owners: Map<Process, Asks>): boolean {
     if (asks.isAtMost || asks.isStuck || asks.isBehind) return false;
-    if (asks.needsProcess) return this.candidates(asks).some(({ idle, isEnding }) => idle || isEnding);
-    return asks.fits && (asks.process === undefined || !claimed.has(asks.process));
+    if (asks.needsProcess) return this.candidates(asks, owners).some(({ idle, isEnding }) => idle || isEnding);
+    return asks.fits && (asks.process === undefined || !isPromised(asks.process, owners));
   }
 
   /** With places left, each that waits must have a reason. What is wrong if it has none. */
-  reason(asks: Asks, claimed: Map<Process, Asks>): string {
-    if (this.couldStart(asks, claimed)) return "for nothing";
+  reason(asks: Asks, owners: Map<Process, Asks>): string {
+    if (this.couldStart(asks, owners)) return "for nothing";
     const { process, fits, isAtMost } = asks;
     const isBeside = !this.rules.shared && process !== undefined && process.isStarting && process.taken < this.rules.maxRunsPerTenant;
     return fits && !isAtMost && isBeside ? "though its process has not begun" : "";
@@ -215,18 +208,18 @@ class Round {
   }
 
   /** If no process is idle, the first gets the one that was to be idle first, or another one before that. */
-  checkPromise(first: Asks | undefined): void {
+  checkPromise(first: Asks | undefined, owners: Map<Process, Asks>): void {
     if (first === undefined) return;
     const { since } = first.waits;
     if (since !== this.promised.since) this.promised = { since, by: Infinity };
     assert.ok(this.now <= this.promised.by + MOMENT, "a process was to be idle by now, and the first has none");
-    for (const { idleBy } of this.candidates(first)) {
+    for (const { idleBy } of this.candidates(first, owners)) {
       // Not in the past, if a run was cancelled before its process was ready.
       this.promised.by = Math.min(this.promised.by, Math.max(this.now, idleBy));
     }
   }
 
-  checkStep({ tenant, instead }: Step<Run, Process>, tenants: Asks[], claimed: Map<Process, Asks>): void {
+  checkStep({ tenant, instead }: Step<Run, Process>, tenants: Asks[], owners: Map<Process, Asks>): void {
     const asks = tenants.find(({ name }) => name === tenant.name);
     assert.ok(asks !== undefined && tenant.next === asks.run, "a later run of a tenant goes first");
     assert.ok(!asks.isAtMost, "a tenant is over its maximum");
@@ -234,19 +227,19 @@ class Round {
     const { process } = asks;
     if (process !== undefined) {
       assert.equal(instead, undefined, "a process was ended for a run that has one");
-      if (!claimed.has(process)) return;
+      if (!isPromised(process, owners)) return;
       assert.ok(process.isStarting, "a run took the process that was to be idle for one that waits for longer");
       assert.ok(process.taken < this.rules.maxRunsPerTenant, "a process that is not ready takes more and more");
       return;
     }
     if (instead === undefined) return assert.ok(!asks.needsProcess && !asks.isStuck, "more than `maxProcesses`");
     assert.ok(asks.needsProcess, "a process was ended, and there may be more or its tenant has one at work");
-    const free = this.candidates(asks).filter(({ idle, isEnding }) => idle || isEnding);
+    const free = this.candidates(asks, owners).filter(({ idle, isEnding }) => idle || isEnding);
     assert.ok(free.includes(instead), "a process was ended that is not idle, or whose tenant waits for longer");
     if (instead.isEnding) return;
     for (const other of free) {
       assert.ok(!other.isEnding, "a process was ended, and another one ends anyway");
-      const [own, its] = [this.since(instead), this.since(other)];
+      const [own, its] = [instead, other].map(({ domain }) => this.waits.get(domain)?.since ?? Infinity) as [number, number];
       assert.ok(own > its || (own === its && instead.idleSince <= other.idleSince), "not the one to end first");
     }
   }
@@ -255,7 +248,7 @@ class Round {
    * The bound, for each that waits: every other one gets ahead of it at most once. What counts is a run it could have
    * started instead, had there been one more place, and a process while it needed one.
    */
-  checkPassed(name: string, isNew: boolean, tenants: Asks[]): void {
+  checkPassed(name: string, isNew: boolean, tenants: Asks[], owners: Map<Process, Asks>): void {
     const { shared } = this.rules;
     const count = (counts: Map<string, number>, what: string) => {
       const times = (counts.get(name) ?? 0) + 1;
@@ -266,7 +259,7 @@ class Round {
       const { waits, process, isAtMost, needsProcess, isStuck, fits } = asks;
       if (asks.name === name || isAtMost || isStuck) continue;
       if (needsProcess && isNew) count(waits.housed, "a process");
-      const isFree = this.candidates(asks).some(({ idle, isEnding }) => idle || isEnding);
+      const isFree = this.candidates(asks, owners).some(({ idle, isEnding }) => idle || isEnding);
       // One that has waited for longer may be promised its process, and then it needs another one.
       const mayLose = process !== undefined && tenants.slice(0, at).some((other) => other.needsProcess);
       // In a shared process, heap is what the others have.
@@ -274,33 +267,31 @@ class Round {
     }
   }
 
-  start(step: Step<Run, Process>, tenants: Asks[]): void {
+  start(step: Step<Run, Process>, tenants: Asks[], owners: Map<Process, Asks>): void {
     const run = step.tenant.next!;
     const { tenant: name, limits } = run.request;
+    const { random } = this;
+    this.waiting.splice(this.waiting.indexOf(run), 1);
+    if (random.below(12) === 0) {
+      // It cannot be sent. It took nothing from anybody, so nothing changes for its tenant or any process.
+      this.turns.withdraw(run);
+      this.gone(name);
+      return;
+    }
     let process = this.turns.open.get(this.rules.shared ? "" : name);
-    const isNew = process === undefined;
+    this.checkPassed(name, process === undefined, tenants, owners);
     if (process === undefined) {
-      const { random } = this;
       const readyAt = this.now + (random.below(12) === 0 ? Infinity : random.below(random.pick([MOMENT, START])));
       process = new Process(this.rules.shared ? "" : name, this.now, readyAt);
       this.processes.push(process);
       this.turns.open.set(process.domain, process);
       // One that waits for longer has got a place that came free, perhaps the one that was promised.
-      if ((this.waits.get(name)?.since ?? Infinity) < this.promised.since) this.promised.by = Infinity;
+      if (this.waits.get(name)!.since < this.promised.since) this.promised.by = Infinity;
       if (step.instead !== undefined) {
         this.end(step.instead);
         step.instead.successor = process;
       }
     }
-    this.waiting.splice(this.waiting.indexOf(run), 1);
-    if (this.random.below(12) === 0) {
-      // It cannot be sent. It took nothing from anybody, so nothing changes for its tenant.
-      this.turns.withdraw(run);
-      this.gone(name);
-      if (isNew) this.end(process);
-      return;
-    }
-    this.checkPassed(name, isNew, tenants);
     this.turns.started(run);
     this.waits.delete(name);
     this.begins(name);
@@ -410,7 +401,7 @@ class Round {
       this.turns.withdraw(run!);
       this.gone(run!.request.tenant);
     }
-    if (random.below(6) > 0 || this.processes.length === 0) return;
+    if (random.below(2) > 0 || this.processes.length === 0) return;
     const process = random.pick(this.processes);
     const run = process.idle ? undefined : random.pick(process.runs);
     switch (random.below(5)) {
@@ -426,7 +417,7 @@ class Round {
           process.exitsAt = Math.min(process.exitsAt, this.now + random.below(MOMENT));
           return;
         }
-        if (run.stoppedAt === Infinity && run.handed++ < 2) {
+        if (random.below(3) === 0 && run.stoppedAt === Infinity && run.handed++ < 2) {
           this.leavePlace(run, process);
           run.endsAt = Infinity;
           this.queue(run);
@@ -460,6 +451,17 @@ class Round {
   }
 }
 
+/** One that is about to be gone comes before all others. */
+function goneBy({ isEnding, idle, idleSince, idleBy }: Process): number {
+  return isEnding || idle ? idleSince - 1e9 : idleBy;
+}
+
+/** Whether another tenant than its own waits for it. */
+function isPromised(process: Process, owners: Map<Process, Asks>): boolean {
+  const owner = owners.get(process);
+  return owner !== undefined && owner.name !== process.domain;
+}
+
 /** A tenant with a run that waits, and what is in its way. */
 interface Asks {
   readonly name: string;
@@ -477,6 +479,32 @@ interface Asks {
   /** Whether another one that waits for longer needs the same process. */
   isBehind: boolean;
 }
+
+test("of several that are leaving, one stays for their tenant, also if the first one is promised to a tenant ahead", () => {
+  const round = new Round(1, { maxRuns: 4, maxRunsPerTenant: 3, maxProcesses: 3, shared: false });
+  const make = (tenant: string, wallMs = 1000): Run => {
+    const request = { tenant, limits: { heapMiB: 300, wallMs } };
+    return { order: round.came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed: 0 };
+  };
+  const [first, second, other] = ([["a", 150], ["a", 3000], ["c", LONGEST - 1]] as const).map(([tenant, wallMs]) => {
+    const process = new Process(tenant, 0, 0);
+    process.isReady = true;
+    const run = make(tenant, wallMs);
+    round.turns.wait(run);
+    round.turns.started(run);
+    process.runs.push(run);
+    round.processes.push(process);
+    round.turns.open.set(tenant, process);
+    if (tenant === "a") round.leave(process);
+    return process;
+  });
+  for (const tenant of ["x", "a", "y", "c"]) round.queue(make(tenant));
+  // `x` waits for the first, `a` for the second, and `y` for that of `c`, which takes no new run until then.
+  const owners = round.owners(round.tenants());
+  assert.deepEqual([first!, second!, other!].map((process) => owners.get(process)?.name), ["x", "a", "y"]);
+  round.settle();
+  assert.equal(round.waiting.length, 4);
+});
 
 test("whatever comes and ends: each tenant gets ahead of another one that waits at most once", () => {
   const { ISOTAPE_SEED } = process.env;
