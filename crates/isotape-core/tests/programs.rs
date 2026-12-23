@@ -203,12 +203,30 @@ fn a_call_whose_place_v8_does_not_know_has_none() {
              export default f()",
             "f",
         ),
+        (
+            "eval(`// one\nlet first; function f() { try { return f() + 1 } catch { throw first ??= new Error('mine') } } f()`)",
+            "f",
+        ),
     ] {
         let stack = stack(source);
         let mut lines = stack.lines();
-        assert!(lines.next().unwrap().starts_with("at <anonymous> (main.js:"), "{stack}");
-        assert_eq!(lines.next(), Some(&*format!("at {name} (main.js)")), "{stack}");
+        let script = if source.starts_with("eval") { "<anonymous>" } else { "main.js" };
+        assert!(lines.next().unwrap().starts_with(&format!("at <anonymous> ({script}:")), "{stack}");
+        assert_eq!(lines.next(), Some(&*format!("at {name} ({script})")), "{stack}");
         assert!(!stack.contains(":1:1)"), "{stack}");
+    }
+    // Printed while the stack is still full. The first of these calls have no room for `console.log` itself.
+    for printed in ["error", "new Error('mine')"] {
+        let ended = run(&format!(
+            "// one\nlet count = 0;
+             function f() {{ try {{ return f() + 1 }} catch (error) {{ if (count++ < 20) console.log({printed}); throw error }} }}
+             try {{ f() }} catch {{}}
+             export default 1"
+        ));
+        ended.assert_value("1");
+        let said = String::from_utf8(ended.stdout).unwrap();
+        assert!(said.contains("at f (main.js)"), "{said}");
+        assert!(!said.contains(":1:1)"), "{said}");
     }
 }
 

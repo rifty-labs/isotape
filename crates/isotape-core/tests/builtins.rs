@@ -164,6 +164,20 @@ fn console_prints_values_readably() {
             "[String: 'ab'] { more: 1 } [BigInt: <not readable>] [Symbol: <not readable>]",
         ),
         (
+            "log(Object.assign(new String('ab'), { more: 1, 12: 'x', 2: 'y' }))",
+            "[String: 'ab'] { 2: 'y', 12: 'x', more: 1 }",
+        ),
+        (
+            "log(Object.assign(new String('ab'), new Array(102).fill(0, 2)))",
+            &format!(
+                "[String: 'ab'] {{ {} }}",
+                (2..102)
+                    .map(|at| format!("{at}: 0"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        (
             "log('x'.repeat(10001).length, ['x'.repeat(10001)].length)",
             "10001 1",
         ),
@@ -764,12 +778,18 @@ fn a_handler_for_rejections_is_called_instead_of_the_end() {
         ended.assert_error(error);
         assert_eq!(ended.stdout, b"", "{code}");
     }
-    // While the module still waits, nobody knows yet that this will be the result.
-    let ended = run(&format!(
-        "{handled} export default Promise.reject(new Error('result')); await new Promise((done) => setTimeout(done, 0))"
-    ));
-    ended.assert_error("Error: result");
-    assert_eq!(ended.stdout, b"told\n");
+    // While the module still waits, nobody knows yet that this will be the result. What it waits for in the
+    // same microtasks does not count.
+    for (wait, told) in [
+        ("setTimeout(done, 0)", "told\n"),
+        ("queueMicrotask(done)", ""),
+    ] {
+        let ended = run(&format!(
+            "{handled} export default Promise.reject(new Error('result')); await new Promise((done) => {wait})"
+        ));
+        ended.assert_error("Error: result");
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), told, "{wait}");
+    }
     run("isotape.onUnhandledRejection(); export default 1").assert_error(
         "TypeError: isotape.onUnhandledRejection: the first argument must be a function",
     );

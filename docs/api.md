@@ -725,7 +725,7 @@ run. A setup that does not want programs to have them deletes the global after t
 declare const isotape: {
   /** Append to the output exactly these bytes, or this text as UTF-8. */
   write(stream: 'stdout' | 'stderr', data: Uint8Array | string): void;
-  /** Called with each rejection that would end the run, instead of ending it. Not with the result's own rejection, unless the module is still waiting for something when its exported promise rejects. The last handler set counts. */
+  /** Called with each rejection that would end the run, instead of ending it. Not with the rejection of the exported promise, unless the module has still not finished after all waiting microtasks have run, for example because it awaits a timer or a host call. The last handler set counts. */
   onUnhandledRejection(handler: (reason: unknown, promise: Promise<unknown>) => void): void;
   /** Called when `import()` names a module that is not in `modules`, before its promise rejects. If it throws, the promise rejects with that instead. The last handler set counts. */
   onMissingImport(handler: (name: string) => void): void;

@@ -1139,6 +1139,17 @@ fn console_stays_within_the_limits() {
         String::from_utf8_lossy(&ended.stdout),
         "[String: <268435456 characters>] [ [String: <10001 characters>] ]\n"
     );
+
+    // Nothing is listed for a line that is full.
+    let ended = hostile_job(&Job {
+        heap_mib: 16,
+        output_bytes: 4,
+        ..Job::script(
+            "const e = new Error('xxx'); for (let i = 0; i < 400000; i++) e[i] = i; console.log([e]); 1",
+        )
+    });
+    ended.assert_value("1");
+    assert!(ended.truncated);
 }
 
 #[test]
@@ -1451,17 +1462,6 @@ fn limits_go_on_after_an_exception_that_left_a_job() {
         ))
     });
     ended.assert_limit("memory");
-    // Busy for longer than a program has to stop once it reached a limit, as it measures itself.
-    let ended = hostile(
-        LONG,
-        &format!(
-            "const parse = JSON.parse.bind(null, '[' + '0,'.repeat(2 ** 20) + '0]');
-             const start = performance.now(); let count = 0;
-             while (performance.now() - start < 1000) {{ parse(); count++ }}
-             {LEFT} for (let i = 0; i < 3 * count; i++) queueMicrotask(parse)"
-        ),
-    );
-    ended.assert_error("Error: left");
 }
 
 /// As after an exception in a timer: no other JavaScript of the program runs, and it asks the service

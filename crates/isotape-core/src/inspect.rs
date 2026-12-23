@@ -303,10 +303,7 @@ impl Line {
         object: v8::Local<v8::Object>,
     ) {
         if object.is_string_object() {
-            let length = v8::String::new(scope, "length")
-                .and_then(|name| object.get(scope, name.into()))
-                .and_then(|length| length.uint32_value(scope))
-                .unwrap_or(0);
+            let length = characters(scope, object);
             if length as usize > LONGEST_STRING {
                 // V8 would copy a string put together from parts to give us the first character.
                 return self.push(&format!("<{length} characters>"));
@@ -556,7 +553,8 @@ impl Line {
         }
     }
 
-    /// Without the elements of an array and the characters of a string.
+    /// Without the elements of an array and the characters of a string. Of a string too long to be shown,
+    /// also without any other index: V8 would list them after a name for each character.
     fn properties(
         &mut self,
         scope: Scope<'_, '_, '_>,
@@ -564,9 +562,17 @@ impl Line {
         around: &Around<'_>,
         list: &mut List,
     ) {
+        if self.cut || control.is_stopped() {
+            return;
+        }
         let object = around.object;
+        let characters = if object.is_string_object() {
+            characters(scope, object)
+        } else {
+            0
+        };
         let has_elements =
-            object.is_array() || object.is_typed_array() || object.is_string_object();
+            object.is_array() || object.is_typed_array() || characters as usize > LONGEST_STRING;
         let names = v8::GetPropertyNamesArgs {
             mode: v8::KeyCollectionMode::OwnOnly,
             property_filter: v8::PropertyFilter::ONLY_ENUMERABLE,
@@ -582,12 +588,15 @@ impl Line {
             list.next(self);
             return self.push("<not readable>");
         };
-        for index in 0..names.length().min(MOST) {
+        // The characters come first.
+        let first = if has_elements { 0 } else { characters };
+        let count = names.length().saturating_sub(first);
+        for index in 0..count.min(MOST) {
             if self.cut || control.is_stopped() {
                 return;
             }
             v8::scope!(let scope, scope);
-            let name = names.get_index(scope, index);
+            let name = names.get_index(scope, first + index);
             let Some(name) = name.and_then(|name| name.try_cast::<v8::Name>().ok()) else {
                 continue;
             };
@@ -597,9 +606,9 @@ impl Line {
             let found = property(scope, object, name);
             self.found(scope, control, around, found);
         }
-        if names.length() > MOST {
+        if count > MOST {
             list.next(self);
-            self.push(&format!("... {} more", names.length() - MOST));
+            self.push(&format!("... {} more", count - MOST));
         }
     }
 
@@ -632,6 +641,14 @@ impl Line {
             Property::Missing | Property::Unreadable => self.push("<not readable>"),
         }
     }
+}
+
+/// How many a string object such as `new String('ab')` has. A program cannot change its `length`.
+fn characters(scope: &v8::PinScope<'_, '_>, object: v8::Local<v8::Object>) -> u32 {
+    v8::String::new(scope, "length")
+        .and_then(|name| object.get(scope, name.into()))
+        .and_then(|length| length.uint32_value(scope))
+        .unwrap_or(0)
 }
 
 enum Property<'s> {

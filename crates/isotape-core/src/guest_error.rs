@@ -160,10 +160,13 @@ fn stack(
                 let function = frame.get_function_name(scope);
                 let position = (frame.get_line_number(), frame.get_column());
                 // V8 looks for the place of a call only now, needs room on the stack for it, and says 1:1
-                // if there was none. That can also be true, of a module and of a text for `eval`. A call in
-                // a function with a name is behind the beginning of the function. (Not in the constructor
-                // V8 adds to a class without one; if such a class begins a module, its place is lost.)
-                let is_inside = function.is_some_and(|name| name.length() > 0) && !frame.is_eval();
+                // if there was none. That can also be true, of a module and of a text for `eval`, which V8
+                // calls "eval". A call in a function with a name is behind the beginning of the function.
+                // (Not in the constructor V8 adds to a class without one; if such a class begins a module,
+                // its place is lost.)
+                let is_inside = function.is_some_and(|name| {
+                    name.length() > 0 && !(frame.is_eval() && cut(scope, name, 5) == "eval")
+                });
                 let is_known = position != (1, 1) || !(is_overflow || is_inside);
                 calls.push(Line {
                     function,
@@ -179,6 +182,9 @@ fn stack(
     } else if let Some(place) = place_of(message, scope)
         // A mistake in a text that the program compiles is not where the calls begin.
         && calls.first().is_none_or(|first| !first.is_at(&place))
+        // V8 found no room for this one either.
+        && !(place.position == Some((1, 1))
+            && calls.first().is_some_and(|first| first.position.is_none()))
     {
         place.append_to(&mut stack, scope);
     }
