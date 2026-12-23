@@ -88,9 +88,10 @@ isolate down again. V8 is already started, and so is isotape's thread.
 What the baseline does:
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
-- V8 is set up as isotape sets it up: the same flags, platform and heap sizes. Flags and sizes are read from
-  `isotape-core`, so the two cannot drift apart. Two of the flags make a program wait while V8 compiles its hot
-  functions, for safety. Both sides pay for that, so **the overhead does not show it**.
+- V8 is set up by the same code of `isotape-core` as for isotape: flags, platform, locale, and where V8 takes
+  random numbers from. The heap sizes come from there, too. So the two cannot drift apart. Two of the flags
+  make a program wait while V8 compiles its hot functions, for safety. Both sides pay for that, so **the
+  overhead does not show it**.
 - That price is on the line `bare V8, default flags`: the same baseline without isotape's flags. It keeps one of
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result

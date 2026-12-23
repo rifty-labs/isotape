@@ -1,6 +1,6 @@
 //! The baseline: the least code around the `v8` crate that gives the same results. V8 is set
-//! up as `isotape-core` sets it up, because V8's own settings are part of the work: the flags,
-//! the platform, the sizes of the heap. Everything else isotape does is what we measure.
+//! up by `isotape-core`, because V8's own settings are part of the work: the flags, the platform,
+//! the sizes of the heap. Everything else isotape does is what we measure.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -117,13 +117,7 @@ impl Side for DefaultFlags {
 
 impl Bare {
     fn with_flags(scenario: &Scenario, flags: &[&str]) -> Self {
-        for flag in flags {
-            v8::V8::set_flags_from_string(flag);
-        }
-        let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::initialize_platform(platform);
-        v8::V8::initialize();
-
+        isotape_core::set_up_v8(flags);
         STARTED.get_or_init(Instant::now);
         if let Some(shared) = &scenario.shared_bytes {
             SHARED.get_or_init(|| SharedBytes::new(&vec![1; shared.len]));
@@ -214,12 +208,40 @@ fn shared_bytes(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
     use super::*;
+
+    /// V8 starts once per process, and all tests here share one.
+    static SIDE: LazyLock<Mutex<Bare>> =
+        LazyLock::new(|| Mutex::new(Bare::start(&crate::scenarios::all()[0])));
+
+    fn run(source: &str) -> Option<String> {
+        let mut side = SIDE.lock().unwrap_or_else(PoisonError::into_inner);
+        side.run(&source.into())
+    }
 
     #[test]
     #[should_panic(expected = "the program did not run to its end")]
     fn a_program_that_throws_is_not_taken_for_one_without_a_result() {
-        let scenario = &crate::scenarios::all()[0];
-        Bare::start(scenario).run(&"throw 1; export default undefined".into());
+        run("throw 1; export default undefined");
+    }
+
+    /// isotape reads none. A file the baseline reads for each isolate would hide overhead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_reads_no_file() {
+        /// What this thread has read so far, in calls.
+        fn reads() -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let calls = io.lines().find_map(|line| line.strip_prefix("syscr: "));
+            calls.unwrap().parse().unwrap()
+        }
+        run("export default undefined");
+        let start = reads();
+        let looking = reads() - start;
+        let start = reads();
+        run("export default undefined");
+        assert_eq!(reads() - start - looking, 0);
     }
 }

@@ -149,8 +149,9 @@ fn garbage_just_below_the_heap_limit_reaches_the_wall_time() {
     hostile(3000, &just_below_the_heap_limit(garbage)).assert_limit("wall");
 }
 
-/// The same garbage made by a function of V8's own: V8 looks for the stop so seldom that the thread
-/// goes on long after. The process ends for it, though this service never closes the pipe.
+/// V8 does not look for the stop inside a function of its own, and each call here takes several times
+/// longer than a program gets to stop, on any machine. The process ends for it, though this service
+/// never closes the pipe.
 #[test]
 fn a_thread_that_goes_on_after_the_wall_time_has_an_end() {
     let mut service = Service::new();
@@ -166,8 +167,8 @@ fn a_thread_that_goes_on_after_the_wall_time_has_an_end() {
     });
     let call = service.call_of(beside);
     let endless = service.start(&Job {
-        wall_ms: 3000,
-        ..Job::script(&just_below_the_heap_limit("new Array(32000).fill(1.5)"))
+        wall_ms: SHORT,
+        ..Job::script("while (true) [].indexOf.call({ length: 2 ** 33 }, 1, 2 ** 33 - 2 ** 30)")
     });
     // First this, and then the end: whoever hears of the end may start the next run at once.
     let first = service.next();
