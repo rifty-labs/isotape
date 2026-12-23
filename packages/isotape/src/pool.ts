@@ -140,17 +140,20 @@ export class Pool implements Owner, HeldOwner {
   }
 
   freed(process: WorkerProcess, run: Run): void {
+    // It may let go of a state, and tell the worker.
+    this.step(() => this.#leavePlace(process, run));
+    this.#rest(process);
+  }
+
+  step(change: () => void): void {
     const wasUpdating = this.#updating;
-    // It may let go of a state, and Node calls hooks of the service at the write that tells the worker. What these ask
-    // for has to wait until all counts agree again.
     this.#updating = true;
     try {
-      this.#leavePlace(process, run);
+      change();
     } finally {
       this.#updating = wasUpdating;
     }
     this.update();
-    this.#rest(process);
   }
 
   handBack(run: Run): void {
