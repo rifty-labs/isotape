@@ -243,7 +243,7 @@ On top of that:
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing, and neither does
-reading a value; only a bigint takes a copy of its words. Reading `start` and `prepare` makes their lists.
+reading a value, except for bigints. Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.

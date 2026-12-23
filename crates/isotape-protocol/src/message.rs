@@ -82,7 +82,7 @@ pub enum ToWorker<'a> {
     Bytes,
     /// A stored state has arrived whole. The id names it from now on.
     Environment,
-    /// Forget the object. Runs that have it keep it, and so do values not read yet.
+    /// Forget the object. Runs that have it keep it.
     Release,
 }
 
