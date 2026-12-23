@@ -22,6 +22,9 @@ Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program]
 
 `MiB` is 1,048,576 bytes. Every `Ms` option is milliseconds.
 
+Your service needs Node 24.14.1 or newer. In some older versions a program can choose keys and strings that
+make your service slow.
+
 ## Isotape
 
 ```ts signature
