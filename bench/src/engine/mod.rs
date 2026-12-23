@@ -3,11 +3,11 @@
 //!
 //! - a number `n`: takes `n` samples and gives them as nanoseconds;
 //! - `identity`: says which V8 this process runs;
-//! - `late`: says how many nanoseconds ago the time of the last run ended. What came after it, such as taking
-//!   the isolate down, is no part of a first run.
+//! - `ended`: says when the time of the last run ended, on [the clock of the system](crate::sys::now). What came
+//!   after it, such as taking the isolate down and this answer, is no part of a first run.
 //!
 //! `client.ts` is one of its own: isotape as a service uses it, from Node. It times a first run itself and has no
-//! `late`.
+//! `ended`.
 
 mod bare;
 mod isotape_core;
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::scenarios::{Measure, Program, Scenario};
+use crate::sys;
 
 /// One way to run programs.
 trait Side: Sized {
@@ -79,9 +80,9 @@ fn serve_as<S: Side>() -> Result<(), String> {
         let line = line.map_err(broken)?;
         let answer = if line == "identity" {
             serde_json::to_string(&identity(S::FLAGS))
-        } else if line == "late" {
+        } else if line == "ended" {
             let ended = sampler.ended.ok_or("nothing has run yet")?;
-            serde_json::to_string(&(ended.elapsed().as_nanos() as f64))
+            serde_json::to_string(&(sys::now() - ended.elapsed()))
         } else {
             let count = line.parse().map_err(|_| format!("no command: {line}"))?;
             let samples: Vec<f64> = (0..count).map(|_| sampler.sample(&mut side)).collect();

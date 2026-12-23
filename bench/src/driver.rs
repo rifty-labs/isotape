@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::time::Instant;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,7 @@ use crate::engine::Identity;
 use crate::machine::{ask, command};
 use crate::scenarios::{Measure, Scenario};
 use crate::stats::median;
+use crate::sys;
 
 /// One of the things that are compared.
 pub struct Side {
@@ -91,7 +92,7 @@ pub fn launch(
     if let Measure::NewProcess = scenario.measure {
         for side in turns {
             for sample in 0..=plan.processes_per_turn {
-                let started = Instant::now();
+                let started = sys::now();
                 let mut engine = Engine::start(program, SIDES[side].engine, scenario)?;
                 let elapsed = engine.first_run(started)?;
                 let identity = engine.identity()?;
@@ -247,15 +248,15 @@ impl Engine {
         }
     }
 
-    /// The nanoseconds up to the end of the first run, since `started`: just before this engine was.
-    pub fn first_run(&mut self, started: Instant) -> Result<f64, String> {
+    /// The nanoseconds up to the end of the first run, since `started` of [`sys::now`]: just before this engine
+    /// was.
+    pub fn first_run(&mut self, started: Duration) -> Result<f64, String> {
         let taken = self.samples(1)?;
         if self.times_first_run {
             return Ok(taken[0]);
         }
-        // The answer comes after more than the run: the isolate may have been taken down since.
-        let late: f64 = self.ask("late")?;
-        Ok(started.elapsed().as_nanos() as f64 - late)
+        let ended: Duration = self.ask("ended")?;
+        Ok((ended - started).as_nanos() as f64)
     }
 
     pub fn identity(&mut self) -> Result<Identity, String> {

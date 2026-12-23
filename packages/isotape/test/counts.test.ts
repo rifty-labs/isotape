@@ -7,7 +7,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
-import { left } from "./garbage.ts";
+import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { workers } from "./processes.ts";
 
@@ -85,53 +85,6 @@ test("a state goes to each process once, and a run from it costs no message more
   assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "text", "text"]);
 });
 
-/** How many bytes were copied from one array into another since it was last asked, whichever way of JavaScript did it. */
-function countCopies(t: TestContext) {
-  let copied = 0;
-  const count = (from: unknown) => {
-    if (ArrayBuffer.isView(from)) copied += from.byteLength;
-  };
-  const { set, slice } = Uint8Array.prototype;
-  t.mock.method(Uint8Array.prototype, "set", function (this: Uint8Array, ...given: Parameters<typeof set>) {
-    count(given[0]);
-    return set.apply(this, given);
-  });
-  t.mock.method(Uint8Array.prototype, "slice", function (this: Uint8Array, ...given: Parameters<typeof slice>) {
-    const made = slice.apply(this, given);
-    count(made);
-    return made;
-  });
-  const { copy } = Buffer.prototype;
-  t.mock.method(Buffer.prototype, "copy", function (this: Buffer, ...given: Parameters<typeof copy>) {
-    const length = copy.apply(this, given);
-    copied += length;
-    return length;
-  });
-  const { from, concat } = Buffer;
-  t.mock.method(Buffer, "from", (...given: Parameters<typeof from>) => {
-    count(given[0]);
-    return from(...given);
-  });
-  t.mock.method(Buffer, "concat", (...given: Parameters<typeof concat>) => {
-    const made = concat(...given);
-    count(made);
-    return made;
-  });
-  const { Uint8Array: original } = globalThis;
-  globalThis.Uint8Array = new Proxy(original, {
-    construct(target, given, made) {
-      count(given[0]);
-      return Reflect.construct(target, given, made);
-    },
-  });
-  t.after(() => void (globalThis.Uint8Array = original));
-  return () => {
-    const since = copied;
-    copied = 0;
-    return since;
-  };
-}
-
 test("shared bytes go to each process once, and a run that has them costs no message more", time, async (t) => {
   for (const placement of ["process-per-tenant", "shared-process"] as const) {
     const { isotape, run } = open(t, { placement });
@@ -168,25 +121,30 @@ test("shared bytes go to each process once, and a run that has them costs no mes
   }
 });
 
-test("large bytes are copied once on their way in, and twice on their way out", time, async (t) => {
-  const { run } = open(t);
-  const code = "export default (x) => (x.length === undefined ? new Uint8Array(1 << 20) : x.length)";
-  await run("a", { code, input: [] });
-  const copied = countCopies(t);
+test("large bytes have one place in the service on their way in, and three on their way out", time, async (t) => {
+  const { isotape, run } = open(t);
+  const large = 1 << 20;
+  /** What `work` takes for arrays, in times `large`. A copy needs a place, so none goes unseen, however it is made. */
+  const places = async (work: () => Promise<unknown>) => {
+    // Now, so that none comes while `work` goes on and gives places back.
+    collect();
+    const before = process.memoryUsage().arrayBuffers;
+    await work();
+    // Beside the bytes there is what the pipe is read into, 64 KiB at a time.
+    return Math.round((process.memoryUsage().arrayBuffers - before) / large);
+  };
   const value = async (input: unknown) => {
+    const code = `export default (x) => (x.length === undefined ? new Uint8Array(${large}) : x.length)`;
     const result = await run("a", { code, input });
     return result.status === "ok" ? result.value : result;
   };
-  const times = (expected: number) => {
-    // Beside the bytes there are headers, and the numbers in front of a value.
-    const found = copied() / (1 << 20);
-    assert.ok(found >= expected && found < expected + 0.01, `${found} times, not ${expected}`);
-  };
-  assert.equal(await value(new Uint8Array(1 << 20)), 1 << 20);
-  times(1);
-  // Out of the pieces, and out of the message into an array of the caller's own.
-  assert.equal(((await value({})) as Uint8Array).length, 1 << 20);
-  times(2);
+  await value([]);
+  const input = new Uint8Array(large);
+  // The message.
+  assert.equal(await places(async () => assert.equal(await value(input), large)), 1);
+  // The pieces that the pipe gives, the message they make, and an array of the caller's own.
+  assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 3);
+  assert.equal(await places(() => isotape.shareBytes(input)), 1);
 });
 
 test("a host call is one message each way, and calls overlap", time, async (t) => {

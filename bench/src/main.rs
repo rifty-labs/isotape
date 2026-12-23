@@ -11,7 +11,6 @@ mod sys;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::time::Instant;
 
 use driver::{Engine, Plan, SIDES};
 use machine::{Load, Others, ask, ask_all, command, hand_on};
@@ -458,7 +457,7 @@ fn check() -> Result<(), String> {
         for side in SIDES {
             let mut engine = Engine::start(&program, side.engine, &scenario)?;
             match scenario.measure {
-                Measure::NewProcess => engine.first_run(Instant::now()).map(drop)?,
+                Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
                 _ => engine.samples(1).map(drop)?,
             }
             let identity = engine.identity()?;
