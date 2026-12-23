@@ -95,10 +95,20 @@ pub const FORMAT: u32 = 1;
 impl Report {
     /// Reads a file that was written before, or says why it cannot be shown.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let report: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
-        if report.format != FORMAT {
-            return Err(format!("it has format {}, not {FORMAT}", report.format));
+        /// Another format may have other fields, so this one is read first.
+        #[derive(Deserialize)]
+        struct Any {
+            format: u32,
         }
+        let said = |error: serde_json::Error| error.to_string();
+        let Any { format } = serde_json::from_str(text).map_err(said)?;
+        if format != FORMAT {
+            return Err(format!(
+                "it has format {format}, and this version reads {FORMAT}. Use the harness of the \
+                 commit that wrote it"
+            ));
+        }
+        let report: Self = serde_json::from_str(text).map_err(said)?;
         for build in &report.builds {
             for scenario in &build.scenarios {
                 let sides = &scenario.sides;
@@ -355,6 +365,14 @@ mod tests {
             assert!(error.contains("some title"), "{error}");
         }
         assert!(Report::parse("{").is_err());
+    }
+
+    #[test]
+    fn a_file_of_another_format_is_named_as_one_whatever_its_fields_are() {
+        let error = Report::parse(r#"{"format": 99, "new": 1}"#).err().unwrap();
+        assert!(error.contains("it has format 99"), "{error}");
+        let error = Report::parse(r#"{"format": 1}"#).err().unwrap();
+        assert!(error.contains("missing field"), "{error}");
     }
 
     #[test]
