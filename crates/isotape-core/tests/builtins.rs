@@ -308,6 +308,25 @@ fn an_exception_nobody_catches_ends_the_run() {
     run("queueMicrotask(() => { throw 'text' }); export default 1").assert_error("text");
 }
 
+/// What the program exports counts as its result only when the module is done.
+#[test]
+fn a_rejected_promise_that_was_exported_for_a_while_is_not_forgotten() {
+    const WAIT: &str = "await new Promise((done) => setTimeout(done, 0));";
+    let told = "isotape.onUnhandledRejection((reason) => console.log('told', reason));";
+    for replaced in [
+        format!("let x = Promise.reject('oops'); export {{ x as default }}; {WAIT} x = 42"),
+        format!(
+            "let reject, x = new Promise((_, no) => {{ reject = no }}); export {{ x as default }};
+             Promise.reject('other').catch(() => {{}}); {WAIT} x = 42; reject('oops'); {WAIT}"
+        ),
+    ] {
+        run(&replaced).assert_error("oops");
+        let ended = run(&format!("{told} {replaced}"));
+        ended.assert_value("42");
+        assert_eq!(ended.stdout, b"told oops\n");
+    }
+}
+
 /// V8 calls functions of the program's own when a promise is settled, if it has a class of its own.
 #[test]
 fn an_exception_that_leaves_a_promise_job_ends_the_run() {
@@ -378,17 +397,17 @@ fn in_a_shared_process_every_clock_goes_in_steps() {
     let code = "const seen = new Set(), odd = [];
          const step = (name, ms) => { if (Math.round(ms * 10) / 10 !== ms) odd.push([name, ms]) };
          step('timeOrigin', performance.timeOrigin);
-         for (let i = 0; i < 20000; i++) { const now = performance.now(); step('now', now); seen.add(now) }
+         while (seen.size < 9) { const now = performance.now(); step('now', now); seen.add(now) }
          for (let i = 0; i < 100; i++) {
            if (Temporal.Now.instant().epochNanoseconds % 100000n) odd.push('instant');
            if (Temporal.Now.plainTimeISO().nanosecond || Temporal.Now.zonedDateTimeISO().microsecond % 100)
              odd.push('time');
            if (Date.now() % 1 || new Date().getTime() % 1) odd.push('date');
          }
-         export default [odd.slice(0, 3), seen.size > 1]";
+         export default odd.slice(0, 3)";
     try_run(program(code).coarse_clock())
         .unwrap()
-        .assert_value("[[],true]");
+        .assert_value("[]");
     // Without it the test can see the difference.
     run("let fine = 0;
          for (let i = 0; i < 100; i++) if (Temporal.Now.instant().epochNanoseconds % 100000n) fine++;

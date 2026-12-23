@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -5,10 +6,10 @@ use std::time::Duration;
 use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
-use crate::control::Control;
+use crate::control::{Control, Stop};
 use crate::isolate;
 use crate::limits::Limits;
-use crate::ops::{self, Rejected, Uncaught};
+use crate::ops::{self, Rejected};
 use crate::program::Program;
 use crate::run::{self, End, Outlet};
 use crate::{Error, engine, uncounted};
@@ -177,7 +178,10 @@ fn build(source: &str) -> Result<Snapshot, Error> {
     isolate::configure(&mut isolate);
     isolate.add_message_listener(ops::left_a_job);
     isolate.set_slot(Rejected::default());
-    isolate.set_slot(Uncaught::default());
+    // Only an exception that leaves a job stops the source.
+    let control = Rc::new(Control::new(Duration::MAX, Duration::MAX));
+    control.attach(isolate.thread_safe_handle());
+    isolate.set_slot(control.clone());
 
     let (ran, names_are_free) = {
         v8::scope!(let scope, &mut isolate);
@@ -188,19 +192,19 @@ fn build(source: &str) -> Result<Snapshot, Error> {
         let scope = &mut v8::ContextScope::new(scope, context);
         let ready = uncounted::close_for_snapshot(scope).and_then(|()| ops::install(scope));
         let ran = match ready {
-            Some(()) => run::evaluate(
-                scope,
-                source,
-                "setup.js",
-                &Control::new(Duration::MAX, Duration::MAX),
-            )
-            .map(|_| ()),
+            Some(()) => run::evaluate(scope, source, "setup.js", &control).map(|_| ()),
             None => Err(End::Stopped),
         };
+        let ran = match control.finish().and_then(|finish| finish.stopped) {
+            Some(Stop::Error(error)) => Err(End::Error(error)),
+            _ => ran,
+        };
+        // V8 still has to write the snapshot, also of a source that failed.
+        scope.cancel_terminate_execution();
         (ran, uncounted::names_are_free(scope))
     };
     isolate.remove_slot::<Rejected>();
-    isolate.remove_slot::<Uncaught>();
+    isolate.remove_slot::<Rc<Control>>();
     // V8 wants this call even if the source failed.
     let blob = isolate.create_blob(v8::FunctionCodeHandling::Keep);
 

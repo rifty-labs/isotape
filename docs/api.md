@@ -701,7 +701,7 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 | Global | Notes |
 |---|---|
 | `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep and the first 100 entries of each, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
-| `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before. At most 10 000 wait at a time, one more is a `RangeError` |
+| `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before, but does not wait for what an `async` callback awaits. At most 10 000 wait at a time, one more is a `RangeError` |
 | `queueMicrotask` | an exception in the callback ends the run with that error; it is not a rejection |
 | `performance.now()`, `performance.timeOrigin` | counted from the start of the program. In `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
 | `crypto.getRandomValues()` | fit for secrets, for an array of any size; `Math.random()` never is |

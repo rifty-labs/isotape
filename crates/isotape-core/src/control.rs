@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use isotape_protocol::Usage;
 
-use crate::outcome::Limit;
+use crate::outcome::{GuestError, Limit};
 use crate::program::Answer;
 use crate::sys::ThreadClock;
 use crate::watchdog;
@@ -59,7 +59,7 @@ impl Started {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 enum Phase {
     #[default]
     Running,
@@ -71,14 +71,16 @@ enum Phase {
 }
 
 /// Why a run was stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Stop {
+    /// An exception that left a job. Others are waiting, and none of them may run.
+    Error(GuestError),
     Limit(Limit),
     Cancelled,
 }
 
 /// What the end of a run says beside its result.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct Finish {
     pub(crate) stopped: Option<Stop>,
     /// `None` if no guest code has run.
@@ -197,8 +199,11 @@ impl Control {
     pub(crate) fn finish(&self) -> Option<Finish> {
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match (state.phase, usage) {
-            (Phase::Finished, _) => return None,
+        let stopped = match (std::mem::take(&mut state.phase), usage) {
+            (Phase::Finished, _) => {
+                state.phase = Phase::Finished;
+                return None;
+            }
             (Phase::Stopped { why, .. }, _) => Some(why),
             // The watchdog was not quick enough.
             (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
@@ -216,8 +221,11 @@ impl Control {
     pub(crate) fn give_up(&self) -> Option<Finish> {
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match state.phase {
-            Phase::Finished => return None,
+        let stopped = match std::mem::take(&mut state.phase) {
+            Phase::Finished => {
+                state.phase = Phase::Finished;
+                return None;
+            }
             Phase::Stopped { why, .. } => why,
             Phase::Running => Stop::Limit(Limit::Memory),
         };

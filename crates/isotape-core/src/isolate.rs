@@ -67,7 +67,6 @@ impl RunIsolate {
             isolate.add_message_listener(ops::left_a_job);
         }
         isolate.set_slot(ops::Rejected::default());
-        isolate.set_slot(ops::Uncaught::default());
         isolate.set_slot(Walking::default());
         isolate.set_host_import_module_dynamically_callback(modules::import);
         Self {

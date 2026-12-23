@@ -69,14 +69,17 @@ pub(crate) fn write(
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    let stream = match args.get(0).try_cast::<v8::String>() {
-        // No other string is copied out: it can take gigabytes.
-        Ok(name) if name.length() == "stdout".len() => name.to_rust_string_lossy(scope),
-        _ => String::new(),
-    };
-    let stream = match stream.as_str() {
-        "stdout" => Stream::Out,
-        "stderr" => Stream::Err,
+    let mut name = *b"stdout";
+    if let Ok(text) = args.get(0).try_cast::<v8::String>()
+        && text.length() == name.len()
+    {
+        text.write_utf8_v2(scope, &mut name, v8::WriteFlags::empty(), None);
+    } else {
+        name = Default::default();
+    }
+    let stream = match &name {
+        b"stdout" => Stream::Out,
+        b"stderr" => Stream::Err,
         _ => {
             let message = "isotape.write: the first argument must be 'stdout' or 'stderr'";
             return throw(scope, v8::Exception::type_error, message);

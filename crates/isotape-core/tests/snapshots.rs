@@ -176,6 +176,11 @@ fn a_source_that_fails_gives_its_error() {
         ("Promise.reject(new Error('later')); 1", "later"),
         ("queueMicrotask(() => { throw new Error('job') })", "job"),
         (
+            "queueMicrotask(() => { throw new Error('first') });
+             (function next() { queueMicrotask(next) })()",
+            "first",
+        ),
+        (
             "const boom = () => { throw new Error('left') }, promise = Promise.resolve();
              promise.constructor = { [Symbol.species]: class { constructor(give) { give(boom, boom) } } };
              promise.then(() => 1);",

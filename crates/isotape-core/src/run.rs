@@ -11,7 +11,7 @@ use crate::codec::{self, Maker, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
 use crate::isolate::{self, RunIsolate};
 use crate::modules::{self, Modules};
-use crate::ops::{self, Handler, Rejected, Uncaught};
+use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
@@ -176,8 +176,9 @@ impl Running {
 }
 
 /// The outcome of a run that was stopped, or never got as far as its program.
-fn no_result(finish: &Finish) -> Outcome<'static> {
-    match (finish.stopped, finish.usage) {
+fn no_result(finish: &Finish) -> Outcome<'_> {
+    match (&finish.stopped, finish.usage) {
+        (Some(Stop::Error(error)), _) => Outcome::Error(error.as_text()),
         (Some(Stop::Cancelled), _) => Outcome::Cancelled,
         // Only the input was there to fill the memory.
         (_, None) => Outcome::InputTooLarge,
@@ -194,7 +195,7 @@ fn on_thread(program: Program, running: Arc<Running>) {
     let Some(share) = heap::Share::take(program.limits.heap_bytes) else {
         if let Some(finish) = running.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
-            let outcome = match finish.stopped {
+            let outcome = match &finish.stopped {
                 Some(_) => no_result(&finish),
                 None => Outcome::NotBegun,
             };
@@ -285,7 +286,7 @@ fn in_isolate(
     let finish = control.finish();
     watchdog::forget(running);
     let finish = finish?;
-    let ended = match (finish.stopped, written) {
+    let ended = match (&finish.stopped, written) {
         (Some(_), _) => Ended::other(&mut body, no_result(&finish)),
         (None, Ok(ended)) => ended,
         (None, Err(End::Error(error))) => Ended::other(&mut body, Outcome::Error(error.as_text())),
@@ -387,7 +388,7 @@ pub(crate) fn evaluate<'s>(
 }
 
 /// Runs the program's jobs, timers and answers until `value`, if it is a promise, is settled. `program`
-/// is the module while it is still being evaluated.
+/// is the module if `value` says when it is evaluated.
 fn settle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -400,7 +401,7 @@ fn settle<'s>(
         promise.mark_as_handled();
     }
     loop {
-        run_jobs(scope, control, program)?;
+        run_jobs(scope, control, program.zip(promise))?;
         let Some(promise) = promise else {
             return Ok(value);
         };
@@ -425,11 +426,12 @@ fn state<'a>(scope: &'a v8::PinScope<'_, '_>) -> Option<&'a RefCell<RunState>> {
 }
 
 /// Runs promise jobs until none are left, and tells the program's handler of rejections nobody handled.
-/// Without a handler the first of them is the end.
+/// Without a handler the first of them is the end. `program` is the module and the promise that says when
+/// it is evaluated.
 fn run_jobs(
     scope: &mut v8::PinScope<'_, '_>,
     control: &Control,
-    program: Option<v8::Local<v8::Module>>,
+    program: Option<(v8::Local<v8::Module>, v8::Local<v8::Promise>)>,
 ) -> Result<(), End> {
     loop {
         // V8 swallows a termination in the jobs, and in a getter `then` before them. So ask who stopped
@@ -440,15 +442,13 @@ fn run_jobs(
         if control.is_stopped() {
             return Err(End::Stopped);
         }
-        if let Some(error) = scope.get_slot::<Uncaught>().and_then(Uncaught::take) {
-            return Err(End::Error(error));
-        }
         let rejected = scope
             .get_slot::<Rejected>()
             .map(Rejected::take)
             .unwrap_or_default();
         if !rejected.is_empty()
-            && let Some(program) = program
+            && let Some((program, evaluated)) = program
+            && evaluated.state() == v8::PromiseState::Fulfilled
         {
             expect_result(scope, program);
         }
@@ -478,8 +478,8 @@ fn run_jobs(
     }
 }
 
-/// A promise the program exports as its result is waited for, but only once the module is evaluated.
-/// Rejected before that, it is not one that nobody handles.
+/// The module is evaluated, so what it exports now is its result. A promise there is waited for next,
+/// and is not one that nobody handles.
 fn expect_result(scope: &mut v8::PinScope<'_, '_>, program: v8::Local<v8::Module>) {
     v8::scope!(let scope, scope);
     // The export may not have a value yet. V8 throws then.

@@ -20,7 +20,9 @@ impl Clock {
     pub(crate) fn new(start: Instant, coarse: bool) -> Self {
         Self {
             start,
-            since_1970: since_1970(),
+            // Of the same moment as `start`. Otherwise our steps begin elsewhere than those of
+            // `Temporal`, and two clocks with steps apart make a finer one.
+            since_1970: since_1970().saturating_sub(start.elapsed()),
             coarse,
         }
     }
@@ -109,6 +111,14 @@ mod tests {
             let now = clock.now();
             assert_eq!((now * 10.0).round() / 10.0, now);
         }
+    }
+
+    #[test]
+    fn both_clocks_of_the_system_count_from_the_same_start() {
+        let hour = Duration::from_secs(3600);
+        let clock = Clock::new(Instant::now() - hour, false);
+        let ago = since_1970() - clock.since_1970;
+        assert!(ago >= hour && ago < hour + hour / 2, "{ago:?}");
     }
 
     /// Two moments in one step must not be told apart by the order of their timers.

@@ -2,7 +2,8 @@
 //! called, a Proxy is not asked, and names of classes are V8's own knowledge.
 //!
 //! Not everything is shown. What is left out says so in the text, so that a large object makes a
-//! readable line, and the rest of the work is bounded by the room for output.
+//! readable line, and the text is bounded by the room for output. V8 lists all names or entries of an
+//! object first, on the heap of the program.
 
 use crate::control::Control;
 use crate::guest_error;

@@ -1046,8 +1046,10 @@ fn console_runs_no_guest_code() {
         (
             "const own = { toString: trap, valueOf: trap, toJSON: trap, inspect: trap,
                            [Symbol.toPrimitive]: trap };
-             log(own.a, set(own, Symbol.toStringTag) && 1)",
-            "undefined 1",
+             set(own, Symbol.toStringTag); log(own)",
+            "{ toString: [Function: trap], valueOf: [Function: trap], toJSON: [Function: trap], \
+             inspect: [Function: trap], [Symbol(Symbol.toPrimitive)]: [Function: trap], \
+             [Symbol(Symbol.toStringTag)]: [Getter/Setter] }",
         ),
         (
             "class C { get [Symbol.toStringTag]() { return trap() } static get name() { return trap() } }
@@ -1193,6 +1195,15 @@ fn no_timer_fires_once_the_program_is_stopped() {
         ended.assert_limit(limit);
         assert_eq!(String::from_utf8_lossy(&ended.stdout), "", "{source}");
     }
+
+    // `console` is silent in a stopped program, so a loop has to tell: a timer that came after the stop
+    // would keep the thread, and the process with it.
+    hostile(
+        SHORT,
+        "setTimeout(() => { while (true); }, 0); Promise.resolve().then(() => { while (true); });
+         new Promise(() => {})",
+    )
+    .assert_limit("wall");
 
     // Stopped inside the callback of one timer while others are due.
     let ended = hostile(
@@ -1401,5 +1412,37 @@ fn a_program_stopped_in_the_text_of_what_it_threw_runs_no_other_job() {
         let ended = hostile(wall_ms, source);
         ended.assert_limit(limit);
         assert_eq!(String::from_utf8_lossy(&ended.stdout), "", "{source}");
+    }
+}
+
+/// As after an exception in a timer: no other code of the program runs, and it asks the service for
+/// nothing more.
+#[test]
+fn nothing_runs_after_an_exception_that_left_a_job() {
+    const LEFT: &str = "const boom = () => { throw new Error('left') }, promise = Promise.resolve();
+         promise.constructor = { [Symbol.species]: class { constructor(give) { give(boom, boom) } } };
+         promise.then(() => 1);";
+    for thrown in ["queueMicrotask(() => { throw new Error('left') });", LEFT] {
+        for then in [
+            "queueMicrotask(() => { console.log('late'); host.record(1) })",
+            // No JavaScript, so V8 does not look for the stop before it.
+            "queueMicrotask(console.log.bind(null, 'late')); queueMicrotask(host.record.bind(null, 1))",
+            "(function next() { queueMicrotask(next) })()",
+            "Promise.reject(new Error('later'))",
+        ] {
+            let mut service = Service::new();
+            service.start(&Job {
+                host: &["record"],
+                ..Job::new(&format!(
+                    "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
+                ))
+            });
+            let first = service.next();
+            let Message::Ended(_, ended) = first else {
+                panic!("{first:?}: {thrown} {then}");
+            };
+            ended.assert_error("Error: left");
+            assert_eq!(ended.stdout, b"", "{thrown} {then}");
+        }
     }
 }
