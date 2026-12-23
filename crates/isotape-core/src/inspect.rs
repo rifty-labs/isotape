@@ -2,8 +2,9 @@
 //! called, a Proxy is not asked, and names of classes are V8's own knowledge.
 //!
 //! Not everything is shown. What is left out says so in the text, so that a large object makes a
-//! readable line, and the text is bounded by the room for output. V8 lists all names or entries of an
-//! object first, on the heap of the program.
+//! readable line, and the text is bounded by the room for output. The work is not: V8 has no way to list
+//! only the first names or entries of an object. It lists all of them first, on the heap of the program,
+//! as `Object.keys` does.
 
 use crate::control::Control;
 use crate::guest_error;
@@ -175,12 +176,13 @@ impl Line {
         {
             return self.push("-0");
         }
-        // The rest has a text of its own, and asking for it runs no code.
+        // The rest has a text of its own, and asking for it runs no code. A large bigint has none if the
+        // program is stopped on the way.
         if let Some(text) = value.to_string(scope) {
             self.text(scope, text);
-        }
-        if value.is_big_int() {
-            self.push("n");
+            if value.is_big_int() {
+                self.push("n");
+            }
         }
     }
 
@@ -279,7 +281,75 @@ impl Line {
             self.push(&format!("{class}({}) ", array.length()));
             return self.elements(scope, control, &around, array.length());
         }
+        if object.is_number_object()
+            || object.is_boolean_object()
+            || object.is_string_object()
+            || object.is_big_int_object()
+            || object.is_symbol_object()
+        {
+            self.push(&format!("[{class}: "));
+            self.primitive(scope, control, object);
+            self.push("]");
+            return self.more(scope, control, &around);
+        }
         self.content(scope, control, &around, &class);
+    }
+
+    /// What an object such as `new Number(5)` stands for.
+    fn primitive(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        object: v8::Local<v8::Object>,
+    ) {
+        if object.is_string_object() {
+            let length = v8::String::new(scope, "length")
+                .and_then(|name| object.get(scope, name.into()))
+                .and_then(|length| length.uint32_value(scope))
+                .unwrap_or(0);
+            if length as usize > LONGEST_STRING {
+                // V8 would copy a string put together from parts to give us the first character.
+                return self.push(&format!("<{length} characters>"));
+            }
+            let mut units = vec![0; length as usize];
+            for (index, unit) in (0..length).zip(&mut units) {
+                v8::scope!(let scope, scope);
+                // The characters are properties of the object that a program cannot change.
+                let char = object.get_index(scope, index);
+                if let Some(char) = char.and_then(|char| char.try_cast::<v8::String>().ok()) {
+                    char.write_v2(
+                        scope,
+                        0,
+                        std::slice::from_mut(unit),
+                        v8::WriteFlags::empty(),
+                    );
+                }
+            }
+            if let Some(text) =
+                v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
+            {
+                self.quoted(scope, text);
+            }
+            return;
+        }
+        // The only thing that reads the value of the others without running code. Not for a bigint: it
+        // would copy all of it, up to 128 MiB, outside the heap.
+        if object.is_number_object() || object.is_boolean_object() {
+            let serializer = v8::ValueSerializer::new(scope, Box::new(NoObjects));
+            let context = scope.get_current_context();
+            if serializer.write_value(context, object.into()) == Some(true) {
+                match serializer.release()[..] {
+                    [b'y'] => return self.push("true"),
+                    [b'x'] => return self.push("false"),
+                    [b'n', ref number @ ..] if let Ok(number) = number.try_into() => {
+                        let number = v8::Number::new(scope, f64::from_ne_bytes(number));
+                        return self.value(scope, control, number.into(), None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.push("<not readable>");
     }
 
     /// With the stack if the error is an argument itself, else in one line.
@@ -302,21 +372,47 @@ impl Line {
         }
         self.push(&error.message);
         if nested {
-            return self.push("]");
+            self.push("]");
+        } else {
+            for place in error.stack.lines() {
+                self.push("\n    ");
+                self.push(place);
+            }
         }
-        for place in error.stack.lines() {
-            self.push("\n    ");
-            self.push(place);
+        let depth = around.map_or(1, |around| around.depth + 1);
+        if depth > DEEPEST {
+            return;
         }
         let around = Around {
             object,
-            next: None,
-            depth: 1,
+            next: around,
+            depth,
         };
-        self.more(scope, control, &around);
-        if let Some(cause) = guest_error::data(scope, object, "cause") {
-            self.push("\n    cause: ");
-            self.value(scope, control, cause, Some(&around));
+        let mut list = List::new(" {", "}");
+        self.properties(scope, control, &around, &mut list);
+        if !nested && list.any {
+            list.end(self);
+            list = List::new("", "");
+        }
+        for name in ["cause", "errors"] {
+            if self.cut || control.is_stopped() {
+                return;
+            }
+            v8::scope!(let scope, scope);
+            let Some(found) = hidden(scope, object, name) else {
+                continue;
+            };
+            if nested {
+                list.next(self);
+            } else {
+                self.push("\n    ");
+            }
+            self.push(name);
+            self.push(": ");
+            self.found(scope, control, &around, found);
+        }
+        if list.any {
+            list.end(self);
         }
     }
 
@@ -367,14 +463,14 @@ impl Line {
         } else if class != "Object" {
             self.push(&format!("{class} "));
         }
-        self.properties(scope, control, around, &mut list, true);
+        self.properties(scope, control, around, &mut list);
         list.end(self);
     }
 
     /// The properties of something that is shown already, if it has any.
     fn more(&mut self, scope: Scope<'_, '_, '_>, control: &Control, around: &Around<'_>) {
         let mut list = List::new(" {", "}");
-        self.properties(scope, control, around, &mut list, true);
+        self.properties(scope, control, around, &mut list);
         if list.any {
             list.end(self);
         }
@@ -422,7 +518,7 @@ impl Line {
             list.next(self);
             self.push(&format!("... {} more", length - shown as usize));
         }
-        self.properties(scope, control, around, &mut list, false);
+        self.properties(scope, control, around, &mut list);
         list.end(self);
     }
 
@@ -460,27 +556,31 @@ impl Line {
         }
     }
 
+    /// Without the elements of an array and the characters of a string.
     fn properties(
         &mut self,
         scope: Scope<'_, '_, '_>,
         control: &Control,
         around: &Around<'_>,
         list: &mut List,
-        indices: bool,
     ) {
         let object = around.object;
+        let has_elements =
+            object.is_array() || object.is_typed_array() || object.is_string_object();
         let names = v8::GetPropertyNamesArgs {
             mode: v8::KeyCollectionMode::OwnOnly,
             property_filter: v8::PropertyFilter::ONLY_ENUMERABLE,
-            index_filter: if indices {
-                v8::IndexFilter::IncludeIndices
-            } else {
+            index_filter: if has_elements {
                 v8::IndexFilter::SkipIndices
+            } else {
+                v8::IndexFilter::IncludeIndices
             },
             key_conversion: v8::KeyConversionMode::ConvertToString,
         };
         let Some(names) = object.get_property_names(scope, names) else {
-            return;
+            // Such as more names than fit into an array.
+            list.next(self);
+            return self.push("<not readable>");
         };
         for index in 0..names.length().min(MOST) {
             if self.cut || control.is_stopped() {
@@ -565,6 +665,35 @@ fn property<'s>(
             .map_or(Property::Unreadable, Property::Value),
         Some(false) => Property::Accessor,
         None => Property::Unreadable,
+    }
+}
+
+/// An own property that a list of properties leaves out.
+fn hidden<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    object: v8::Local<v8::Object>,
+    name: &str,
+) -> Option<Property<'s>> {
+    let name = v8::String::new(scope, name)?;
+    let found = property(scope, object, name.into());
+    if let Property::Missing = found {
+        return None;
+    }
+    let attributes = object.get_property_attributes(scope, name.into())?;
+    attributes.is_dont_enum().then_some(found)
+}
+
+/// For a value that has no objects in it.
+struct NoObjects;
+
+impl v8::ValueSerializerImpl for NoObjects {
+    fn throw_data_clone_error<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        message: v8::Local<'s, v8::String>,
+    ) {
+        let error = v8::Exception::error(scope, message);
+        scope.throw_exception(error);
     }
 }
 

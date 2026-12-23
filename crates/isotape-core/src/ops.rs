@@ -336,7 +336,7 @@ fn class<'s>(
     class.get_function(scope).map(Into::into)
 }
 
-fn is_stopped(scope: &v8::PinScope<'_, '_>) -> bool {
+pub(crate) fn is_stopped(scope: &v8::PinScope<'_, '_>) -> bool {
     scope
         .get_slot::<RefCell<RunState>>()
         .is_some_and(|state| state.borrow().running.control.is_stopped())
@@ -518,18 +518,17 @@ fn start_timer(
     }
 }
 
-/// Does nothing for what is the number of no timer. Throws for what cannot be a number, such as a symbol.
+/// Does nothing for what is the number of no timer. Takes what browsers take: anything becomes a whole
+/// number of 32 bits, and a symbol or a bigint, which cannot become a number, throws.
 fn clear_timer(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    let Some(id) = args.get(0).number_value(scope) else {
+    let Some(id) = args.get(0).int32_value(scope) else {
         return;
     };
-    if id.fract() == 0.0 && (1.0..=u32::MAX.into()).contains(&id) {
-        with_state(scope, "clearTimeout", |state| state.timers.clear(id as u32));
-    }
+    with_state(scope, "clearTimeout", |state| state.timers.clear(id as u32));
 }
 
 fn queue_microtask(

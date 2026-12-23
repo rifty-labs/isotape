@@ -345,6 +345,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
   show them on a page.
 - A `SyntaxError` has the position of the mistake in `stack`.
+- A line of `stack` may name a function and its module but no position, as in `at f (main.js)`. That
+  happens when the program has used up its stack: its position is not known then.
 - `output` has everything written until the end, whatever the status. For `'lost'` it may be
   incomplete, or empty.
 - For a run cancelled before it started, `wallMs` and `cpuMs` are 0.
@@ -700,7 +702,7 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 
 | Global | Notes |
 |---|---|
-| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep and the first 100 entries of each, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
+| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep, and of each object the first 100 elements or entries and the first 100 properties, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
 | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before, but does not wait for what an `async` callback awaits. At most 10 000 wait at a time, one more is a `RangeError` |
 | `queueMicrotask` | an exception in the callback ends the run with that error; it is not a rejection |
 | `performance.now()`, `performance.timeOrigin` | counted from the start of the program. In `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
@@ -723,7 +725,7 @@ run. A setup that does not want programs to have them deletes the global after t
 declare const isotape: {
   /** Append to the output exactly these bytes, or this text as UTF-8. */
   write(stream: 'stdout' | 'stderr', data: Uint8Array | string): void;
-  /** Called with each rejection that would end the run, instead of ending it. Not if the result itself is rejected. The last handler set counts. */
+  /** Called with each rejection that would end the run, instead of ending it. Not with the result's own rejection, unless the module is still waiting for something when its exported promise rejects. The last handler set counts. */
   onUnhandledRejection(handler: (reason: unknown, promise: Promise<unknown>) => void): void;
   /** Called when `import()` names a module that is not in `modules`, before its promise rejects. If it throws, the promise rejects with that instead. The last handler set counts. */
   onMissingImport(handler: (name: string) => void): void;

@@ -29,7 +29,8 @@ pub(crate) struct Control {
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
-    /// The same as in `state`, for loops that ask often.
+    /// The program has to stop: `state` says so too, or an exception has left a job. For loops that ask
+    /// often.
     is_stopped: AtomicBool,
 }
 

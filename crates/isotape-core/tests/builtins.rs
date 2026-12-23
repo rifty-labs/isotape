@@ -156,6 +156,14 @@ fn console_prints_values_readably() {
         ),
         ("log([new TypeError('no')])", "[ [TypeError: no] ]"),
         (
+            "log(new Number(-0), new Boolean(false), [new String('it\\'s'), new (class Id extends Number {})(5)])",
+            "[Number: -0] [Boolean: false] [ [String: 'it\\'s'], [Id: 5] ]",
+        ),
+        (
+            "log(Object.assign(new String('ab'), { more: 1 }), Object(1n), Object(Symbol()))",
+            "[String: 'ab'] { more: 1 } [BigInt: <not readable>] [Symbol: <not readable>]",
+        ),
+        (
             "log('x'.repeat(10001).length, ['x'.repeat(10001)].length)",
             "10001 1",
         ),
@@ -197,6 +205,48 @@ console.error(Object.assign(f(), { code: 'E' })); export default 1",
 }
 
 #[test]
+fn console_prints_every_error_behind_an_error() {
+    for (value, text) in [
+        (
+            "log([new Error('a', { cause: new Error('b', { cause: 'c' }) })])",
+            "[ [Error: a] { cause: [Error: b] { cause: 'c' } } ]",
+        ),
+        (
+            "log([Object.assign(new Error('a'), { code: 'E', cause: 1 })])",
+            "[ [Error: a] { code: 'E', cause: 1 } ]",
+        ),
+        (
+            "log([new AggregateError([new Error('a'), 2], 'all')])",
+            "[ [AggregateError: all] { errors: [ [Error: a], 2 ] } ]",
+        ),
+        (
+            "const e = new Error('a'); e.cause = e; log([e])",
+            "[ [Error: a] { cause: [Circular] } ]",
+        ),
+        (
+            "const e = new Error('a'); Object.defineProperty(e, 'cause', { get() { return 1 } }); log([e])",
+            "[ [Error: a] { cause: [Getter/Setter] } ]",
+        ),
+        (
+            "let e = 1; for (let i = 0; i < 9; i++) e = new Error(i, { cause: e }); log({ e })",
+            "{ e: [Error: 8] { cause: [Error: 7] { cause: [Error: 6] { cause: [Error: 5] } } } }",
+        ),
+    ] {
+        assert_log(value, text);
+    }
+    let ended = run(
+        "console.log(new AggregateError([new RangeError('a')], 'all', { cause: 1 }));
+         console.log(Object.assign(new Error('b'), { cause: 2 })); export default 1",
+    );
+    assert_eq!(
+        String::from_utf8(ended.stdout).unwrap(),
+        "AggregateError: all\n    at <anonymous> (main.js:1:13)\n    cause: 1\n    \
+         errors: [ [RangeError: a] ]\n\
+         Error: b\n    at <anonymous> (main.js:2:36) { cause: 2 }\n"
+    );
+}
+
+#[test]
 fn a_line_that_does_not_fit_is_cut_and_said_so() {
     for (code, kept) in [
         ("console.log('ab', 'cd')", "ab c"),
@@ -228,6 +278,8 @@ fn timers_take_what_browsers_take() {
            setTimeout(add); setTimeout(add, -5, 1); setTimeout(add, NaN, 1, 2); setTimeout(add, '0', 3);
            clearTimeout(); clearTimeout(null); clearTimeout({}); clearTimeout(99); clearTimeout(-1);
            clearInterval(String(setTimeout(add, 0, 'cleared')));
+           clearTimeout(setTimeout(add, 0, 'cleared') + 0.5);
+           clearTimeout(setTimeout(add, 0, 'cleared') + 2 ** 32);
            setTimeout(function () { seen.push(this === undefined || this === globalThis) });
            setTimeout(() => done(seen), 1);
          })")
@@ -248,6 +300,15 @@ fn timers_take_what_browsers_take() {
         (
             "setTimeout(() => {}, 1n)",
             "Cannot convert a BigInt value to a number",
+        ),
+        // Browsers want a number here too.
+        (
+            "clearTimeout(1n)",
+            "Cannot convert a BigInt value to a number",
+        ),
+        (
+            "clearInterval(Symbol())",
+            "Cannot convert a Symbol value to a number",
         ),
     ] {
         run(&format!("{call}; export default 1")).assert_error(&format!("TypeError: {message}"));
@@ -556,6 +617,18 @@ fn a_long_text_is_decoded_whole() {
          }
          export default wrong")
     .assert_value("[]");
+    // The same when the first bytes came in a call before.
+    run("const wrong = [];
+         for (const text of ['é', '€', '😀', 'a€']) for (const count of [20, 700000]) {
+           const long = text.repeat(count), bytes = new TextEncoder().encode(long);
+           for (let first = 1; first < 5; first++) {
+             const decoder = new TextDecoder('utf-8', { fatal: true });
+             const start = decoder.decode(bytes.subarray(0, first), { stream: true });
+             if (start + decoder.decode(bytes.subarray(first)) !== long) wrong.push([text, count, first]);
+           }
+         }
+         export default wrong")
+    .assert_value("[]");
 }
 
 #[test]
@@ -575,6 +648,19 @@ fn the_decoder_takes_every_kind_of_bytes_and_only_utf8() {
             "RangeError: TextDecoder knows only UTF-8, not \"latin1\"",
         ),
         ("new TextDecoder('')", "RangeError: "),
+        (
+            "new TextDecoder('utf-8' + ' '.repeat(5000) + 'x')",
+            "RangeError: TextDecoder knows only UTF-8, not \"utf-8",
+        ),
+        (
+            "new TextDecoder('x'.repeat(101))",
+            &format!(
+                "RangeError: TextDecoder knows only UTF-8, not \"{}...\"",
+                "x".repeat(100)
+            ),
+        ),
+        ("new TextDecoder('utf-8 utf-8')", "RangeError: "),
+        ("new TextDecoder('utf-\u{ff18}')", "RangeError: "),
         (
             "new TextDecoder('utf-8', 1)",
             "TypeError: TextDecoder: the options must be an object",
@@ -605,6 +691,9 @@ fn the_decoder_takes_every_kind_of_bytes_and_only_utf8() {
     ] {
         run(&format!("{code}; export default 1")).assert_error(error);
     }
+    run("const spaces = ' \\n'.repeat(5000);
+         export default new TextDecoder(spaces + 'Utf-8' + spaces).encoding")
+    .assert_value("\"utf-8\"");
     run(
         "class Mine extends TextDecoder { decode(bytes) { return super.decode(bytes) + '!' } }
          export default new Mine().decode(new Uint8Array([97]))",
@@ -657,6 +746,10 @@ fn a_handler_for_rejections_is_called_instead_of_the_end() {
             "export default Promise.reject(new Error('result'))",
             "Error: result",
         ),
+        (
+            "export default new Promise((_, no) => setTimeout(() => no(new Error('later')), 0))",
+            "Error: later",
+        ),
         ("throw new Error('top')", "Error: top"),
         (
             "queueMicrotask(() => { throw new Error('job') }); export default 1",
@@ -671,6 +764,12 @@ fn a_handler_for_rejections_is_called_instead_of_the_end() {
         ended.assert_error(error);
         assert_eq!(ended.stdout, b"", "{code}");
     }
+    // While the module still waits, nobody knows yet that this will be the result.
+    let ended = run(&format!(
+        "{handled} export default Promise.reject(new Error('result')); await new Promise((done) => setTimeout(done, 0))"
+    ));
+    ended.assert_error("Error: result");
+    assert_eq!(ended.stdout, b"told\n");
     run("isotape.onUnhandledRejection(); export default 1").assert_error(
         "TypeError: isotape.onUnhandledRejection: the first argument must be a function",
     );

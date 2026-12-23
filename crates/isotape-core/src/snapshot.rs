@@ -199,13 +199,11 @@ fn build(source: &str) -> Result<Snapshot, Error> {
             Some(thrown) => Err(End::Error(thrown)),
             None => ran,
         };
-        // V8 still has to write the snapshot, also of a source that failed.
-        scope.cancel_terminate_execution();
         (ran, uncounted::names_are_free(scope))
     };
     isolate.remove_slot::<Rejected>();
     isolate.remove_slot::<Rc<Control>>();
-    // V8 wants this call even if the source failed.
+    // V8 wants this call even if the source failed, and does not mind that the program has to stop.
     let blob = isolate.create_blob(v8::FunctionCodeHandling::Keep);
 
     match ran {
