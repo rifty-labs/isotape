@@ -1,6 +1,6 @@
 //! Closes the parts of JavaScript whose memory V8 takes past our allocator: WebAssembly and
 //! resizable buffers. Left open, a program could hold any amount of it, whatever its limits
-//! say. What opens them again: https://github.com/rifty-labs/isotape/issues/4
+//! say. What opens them again: <https://github.com/rifty-labs/isotape/issues/4>
 //!
 //! V8 adds `WebAssembly` and `SharedArrayBuffer` only to a context that is about to run
 //! programs, not to one that goes into a snapshot. So a snapshot closes what it has and keeps

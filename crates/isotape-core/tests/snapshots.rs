@@ -135,6 +135,7 @@ fn a_source_that_fails_gives_its_error() {
 fn a_snapshot_larger_than_the_heap_limit_is_refused() {
     for source in [
         "globalThis.k = []; for (let i = 0; i < 320; i++) k.push(new Array(8000).fill(i + 0.5))",
+        "globalThis.k = new Array(1500000).fill(0.5)",
         "globalThis.o = {}; for (let i = 0; i < 160000; i++) o['string_number_' + i + '_'.repeat(20)] = 1",
         "globalThis.k = 'x'.repeat(3e7) + 1; k.charCodeAt(3)",
     ] {
@@ -150,10 +151,8 @@ fn a_snapshot_larger_than_the_heap_limit_is_refused() {
         let Err(Error::SnapshotHeap { needed, .. }) = refused else {
             panic!("{refused:?}");
         };
-        assert!(worker.run(&with(needed - 2)).is_err());
-        // The least that is let through: too little for a program perhaps, but the process lives.
-        worker.run(&with(needed)).unwrap();
-        assert_value(&mut worker, &with(2 * needed), "1");
+        assert!(worker.run(&with(needed - 1)).is_err());
+        assert_value(&mut worker, &with(needed), "1");
     }
 }
 

@@ -18,6 +18,7 @@ use crate::worker::Job;
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
+    pub(crate) control: Arc<Control>,
     pub(crate) output: SharedOutput,
     pub(crate) started: Instant,
     /// Since 1970.
@@ -30,8 +31,14 @@ pub(crate) struct RunState {
 }
 
 impl RunState {
-    fn new(program: &Program, output: SharedOutput, started: Instant) -> Self {
+    fn new(
+        program: &Program,
+        control: Arc<Control>,
+        output: SharedOutput,
+        started: Instant,
+    ) -> Self {
         Self {
+            control,
             output,
             started,
             time_origin: SystemTime::now()
@@ -71,7 +78,7 @@ pub(crate) fn run(job: Job) {
 fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &Program,
-    control: &Control,
+    control: &Arc<Control>,
     output: SharedOutput,
 ) -> Outcome {
     let handle = isolate.thread_safe_handle();
@@ -89,7 +96,12 @@ fn in_isolate(
     .expect("no program has run in this context yet that could make this fail");
 
     let started = control.attach(handle);
-    scope.set_slot(RefCell::new(RunState::new(program, output, started)));
+    scope.set_slot(RefCell::new(RunState::new(
+        program,
+        control.clone(),
+        output,
+        started,
+    )));
     let settled = evaluate(scope, &program.source, "main.js", control)
         .and_then(|value| read_value(scope, value, program.limits.result_bytes));
     // Whatever guest code returned, a limit it reached on the way is the outcome.

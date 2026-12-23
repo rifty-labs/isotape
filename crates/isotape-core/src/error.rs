@@ -15,8 +15,8 @@ pub enum Error {
     /// is 4 GiB per process. Each counts with its limit, not with what it uses. Wait until one
     /// ends, lower the limits, or use another process.
     NoHeapLeft { asked: usize, left: usize },
-    /// The snapshot alone does not fit into [`Limits::heap_bytes`]. Allow at least `needed`,
-    /// and more for the program.
+    /// [`Limits::heap_bytes`] is too small to start a program from the snapshot. The smallest
+    /// program can run with `needed`; add what yours takes.
     SnapshotHeap { needed: usize, limit: usize },
     /// The snapshot holds more bytes in `ArrayBuffer`s than
     /// [`Limits::array_buffer_bytes`] allows. Allow at least `needed`.
@@ -50,8 +50,8 @@ impl fmt::Display for Error {
             ),
             Error::SnapshotHeap { needed, limit } => write!(
                 f,
-                "heap_bytes is {limit} and the snapshot alone needs {needed}; set it higher \
-                 than that"
+                "heap_bytes is {limit} and starting from the snapshot takes {needed}; set it to \
+                 that and what the program needs"
             ),
             Error::SnapshotBuffers { needed, limit } => write!(
                 f,

@@ -184,8 +184,13 @@ fn write(
     };
     let data = args.get(1);
     if let Ok(text) = data.try_cast::<v8::String>() {
+        let room = output.room();
+        if room == 0 {
+            // V8 would copy a string put together from parts just to write nothing.
+            return output.append(stream, &[], text.length() == 0);
+        }
         // A UTF-16 unit is at most 3 bytes of UTF-8.
-        let mut buffer = vec![0; output.room().min(text.length().saturating_mul(3))];
+        let mut buffer = vec![0; room.min(text.length().saturating_mul(3))];
         let mut taken = 0;
         let flags = v8::WriteFlags::kReplaceInvalidUtf8;
         let written = text.write_utf8_v2(scope, &mut buffer, flags, Some(&mut taken));
@@ -227,8 +232,15 @@ fn fill_random(
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    if with_state(scope, "fillRandom", |_| ()).is_none() {
+    let stopped = with_state(scope, "fillRandom", |state| state.control.stopped());
+    let Some(stopped) = stopped else {
         return;
+    };
+    if stopped.is_some() {
+        // V8 looks for the stop only after many turns of a loop. If each filled a large array,
+        // the program would go on for seconds.
+        let message = "isotape.fillRandom: the program was stopped";
+        return throw(scope, v8::Exception::error, message);
     }
     let Ok(view) = args.get(0).try_cast::<v8::Uint8Array>() else {
         let message = "isotape.fillRandom: the argument must be a Uint8Array";
@@ -353,15 +365,24 @@ fn shared_bytes(
 /// Remembers promises rejected without a handler. The promise keeps its reason, so the
 /// original error is there when the run looks at it.
 pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
-    if message.get_event() != v8::PromiseRejectEvent::PromiseRejectWithNoHandler {
-        // A handler added later shows on the promise itself.
-        return;
-    }
+    let event = message.get_event();
     // SAFETY: V8 calls this with a live message, on the isolate's thread.
     v8::callback_scope!(unsafe scope, &message);
     let promise = v8::Global::new(scope, message.get_promise());
-    if let Some(rejected) = scope.get_slot::<Rejected>() {
-        rejected.0.borrow_mut().push(promise);
+    let Some(Rejected(rejected)) = scope.get_slot::<Rejected>() else {
+        return;
+    };
+    let mut rejected = rejected.borrow_mut();
+    match event {
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => rejected.push(promise),
+        // Let go of it now: until the last job is done it would keep its reason in memory.
+        // Most often it is the newest.
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            if let Some(at) = rejected.iter().rposition(|other| *other == promise) {
+                rejected.remove(at);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -154,6 +154,48 @@ fn a_flood_of_rejected_promises_reaches_the_heap_limit() {
 /// many small ones. V8 stops programs only between calls and cannot throw there, so it gives
 /// up on the isolate, and nothing lets us avoid that: the thread is lost. The process and
 /// the next program are not.
+/// Without the compiler flags in `engine.rs` this fails about one time in four, not always:
+/// V8's own threads must find the heap full at the moment they finish. Hence the many programs,
+/// each with a little more on its heap.
+#[test]
+fn compiling_at_the_heap_limit_does_not_end_the_process() {
+    let files: Vec<_> = (196..=218)
+        .step_by(2)
+        .map(|arrays| {
+            file(&format!(
+                "const kept = [];
+                 for (let i = 0; i < {arrays}; i++) kept.push(new Array(32000).fill(i + 0.5));
+                 const o = {{ x0: 1, x1: 2, x2: 3, x3: 4, x4: 5, x5: 6, x6: 7, y: 'q' }};
+                 let n = 0;
+                 while (true) {{
+                   const hot = [];
+                   for (let i = 0; i < 40; i++) {{
+                     n++;
+                     hot.push(new Function('a', 'b', `let s = ${{n}}.5;
+                       for (let i = 0; i < 40; i++) {{
+                         s += a.x${{n % 7}} * ${{n}}.25 + b[i & 3] / ${{n}}.125;
+                         if (s > 1e9) s = a.y + '${{n}}';
+                       }}
+                       return s`));
+                   }}
+                   for (let round = 0; round < 600; round++) for (const f of hot) f(o, [1, 2, 3, 4]);
+                 }}"
+            ))
+        })
+        .collect();
+    let limits = ["--heap-mib", "64", "--wall-ms", "500"];
+    let output = worker(&limits).args(&files).output().unwrap();
+    for file in &files {
+        std::fs::remove_file(file).unwrap();
+    }
+    let reports = reports(&output);
+    assert_eq!(reports.len(), files.len());
+    for report in reports {
+        let limit = report["limit"].as_str();
+        assert!(matches!(limit, Some("heap" | "wall-time")), "{report}");
+    }
+}
+
 #[test]
 fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
     for source in [
@@ -250,6 +292,21 @@ fn what_a_timer_returns_is_not_kept() {
            };
            isotape.startTimer(tick, 0);
          })",
+    );
+    assert_value(&report, "\"done\"");
+}
+
+#[test]
+fn a_rejection_that_was_handled_is_not_kept() {
+    let report = hostile(
+        LONG,
+        "(async () => {
+           for (let i = 0; i < 200; i++) {
+             const reason = new Uint8Array(1 << 20);
+             try { await Promise.reject(reason) } catch {}
+           }
+           return 'done';
+         })()",
     );
     assert_value(&report, "\"done\"");
 }
@@ -397,6 +454,18 @@ fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
     );
     assert_limit_leaked(&report, "wall-time");
     assert_eq!(report["stdout"], "before");
+}
+
+/// V8 looks for the stop only after many turns of a loop. Filling 4 MiB in each takes far
+/// longer than the grace a stopped program gets.
+#[test]
+fn filling_random_bytes_in_a_loop_can_be_stopped() {
+    let report = hostile(
+        SHORT,
+        "const bytes = new Uint8Array(4 << 20);
+         while (true) try { isotape.fillRandom(bytes) } catch {}",
+    );
+    assert_limit(&report, "wall-time");
 }
 
 // Stack.
@@ -563,6 +632,20 @@ fn output_over_the_limit_is_dropped_and_said_so() {
     assert_eq!(report["truncated"], true);
     let kept = |stream: &str| report[stream].as_str().unwrap().len();
     assert_eq!(kept("stdout") + kept("stderr"), 1 << 20);
+}
+
+/// These strings are put together from parts. V8 would lay out each in the heap to write it.
+#[test]
+fn output_that_is_dropped_takes_no_heap() {
+    let report = hostile(
+        LONG,
+        "isotape.write(1, 'x'.repeat(1 << 21));
+         const parts = Array.from('abcdefgh', (c) => c.repeat(20 << 20));
+         for (const part of parts) isotape.write(2, part);
+         parts.length",
+    );
+    assert_value(&report, "8");
+    assert_eq!(report["stderr"], "");
 }
 
 #[test]

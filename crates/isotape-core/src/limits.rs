@@ -33,8 +33,9 @@ pub struct Limits {
     /// string or array that is larger than the whole limit through once, up to 1 GiB. It does
     /// not count what it keeps outside the heap: the parser's and compiler's working memory
     /// (30 times the source and more), `Intl` and `Temporal` objects, what
-    /// `String.prototype.normalize` works with, waiters of `Atomics.waitAsync`, and about 100
-    /// bytes for each `ArrayBuffer`, empty ones included.
+    /// `String.prototype.normalize` works with, waiters of `Atomics.waitAsync`, what
+    /// is kept for each promise that was rejected and not handled, and about 100 bytes for each
+    /// `ArrayBuffer`, empty ones included.
     pub heap_bytes: usize,
     /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
     /// `RangeError`, which the program may catch. Default: 128 MiB.
@@ -94,7 +95,7 @@ impl Limits {
 
     /// The least `heap_bytes` with room for `old` bytes that survived.
     pub(crate) fn heap_bytes_for_old(old: usize) -> usize {
-        (old + old.div_ceil(7))
+        (old + old.saturating_sub(1) / 7)
             .min(old + 16 * MIB)
             .max(Self::MIN_HEAP_BYTES)
     }
@@ -116,7 +117,7 @@ mod tests {
                 limits.old_heap_bytes()
             };
             assert!(room(heap_bytes) >= old, "{old}");
-            assert!(room(heap_bytes - 2) < old, "{old}");
+            assert!(room(heap_bytes - 1) < old, "{old}");
         }
     }
 }

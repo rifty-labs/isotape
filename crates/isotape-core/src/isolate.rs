@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::thread;
@@ -24,7 +25,7 @@ struct Watched {
 /// still there.
 pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
-    _watched: Box<Watched>,
+    _watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
 }
 
@@ -44,12 +45,13 @@ impl RunIsolate {
 
         let mut isolate = v8::Isolate::new(params);
         isolate.set_oom_error_handler(out_of_memory);
-        let watched = Box::new(Watched {
+        let watched = Rc::new(Watched {
             control,
             array_buffers,
         });
-        // The box outlives the isolate, see the order of the fields.
-        let data = std::ptr::from_ref::<Watched>(&watched).cast_mut().cast();
+        // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes
+        // pointers into it invalid.
+        let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         configure(&mut isolate);
         isolate.set_slot(ops::Rejected::default());

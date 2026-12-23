@@ -30,8 +30,9 @@ use crate::{Error, engine, uncounted};
 /// process with a message. That happens in [`build`](Self::build), which also loads the
 /// snapshot once, and not later in a run.
 ///
-/// The source finds no `SharedArrayBuffer` and no `WebAssembly`: V8 adds them when a program
-/// starts. It must not define them.
+/// The source finds no `SharedArrayBuffer`, `WebAssembly` or `Temporal`, and not the newest
+/// functions such as `Iterator.concat`: V8 adds them when a program starts. It must not define
+/// them.
 ///
 /// A snapshot can only be used by the process that built it. V8 does not check the bytes well
 /// enough to take them from anywhere else, and they fit only this build of isotape.
@@ -149,6 +150,10 @@ fn build(source: &str) -> Result<Snapshot, Error> {
     Ok(snapshot)
 }
 
+/// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
+/// begun. Measured: up to 1.2 MiB.
+const START_ROOM: usize = 2 * 1024 * 1024;
+
 /// Starts from `snapshot` once, as a run does, and measures it.
 fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
     let array_buffers = Budget::new(usize::MAX);
@@ -166,7 +171,7 @@ fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
     uncounted::close_rest(caught).ok_or(Error::SnapshotNotWritten)?;
     Ok(Needs {
         // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
-        heap_bytes: caught.get_heap_statistics().total_heap_size(),
+        heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
         array_buffer_bytes: array_buffers.used(),
     })
 }

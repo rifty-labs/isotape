@@ -10,7 +10,8 @@ use crate::sys::SharedMemory;
 /// A program gets them with `isotape.sharedBytes(name)` as a `Uint8Array`. It may write to
 /// them: only the pages it writes to are copied, and nobody else sees the change. They do not
 /// count against [`Limits::array_buffer_bytes`](crate::Limits::array_buffer_bytes), so a
-/// program that writes to all of them takes that much memory on top of its limits.
+/// program that writes to all of them takes that much memory on top of its limits, for each name
+/// they were given under.
 ///
 /// ```
 /// use isotape_core::{Outcome, Program, SharedBytes, Worker};

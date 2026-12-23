@@ -15,6 +15,12 @@ pub(crate) fn start() {
         // needs another one, and corrupts memory. Without this, a process could not use two
         // snapshots, or one snapshot and none.
         v8::V8::set_flags_from_string("--no-extensible-ro-snapshot");
+        // V8 compiles hot functions on threads of its own, and puts the code on the program's
+        // heap. If that is full, such a thread can neither stop the program nor ask us for
+        // room, and V8 ends the process. On the thread of the run both work. Cost: the
+        // program waits for its compiler. https://github.com/rifty-labs/isotape/issues/15
+        v8::V8::set_flags_from_string("--no-concurrent-recompilation");
+        v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
         // 0 threads means V8 picks a number that suits the machine.
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);

@@ -9,8 +9,9 @@
 //! # What a program finds
 //!
 //! The JavaScript language without `WebAssembly` and resizable buffers, and an object `isotape`
-//! with functions to build a friendlier environment from. They check their arguments and throw
-//! a `TypeError` for anything else; they never convert.
+//! with functions to build a friendlier environment from. They never convert an argument.
+//! One of the wrong type throws a `TypeError`; only `repeat` counts as `false` then, and `id`
+//! as unknown.
 //!
 //! | Function | What it does |
 //! |---|---|
