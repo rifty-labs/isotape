@@ -12,8 +12,8 @@ It is not part of the test suite. CI only checks that it compiles and that every
 cargo run -p isotape-bench
 ```
 
-Needs linux-x64, a commit without local changes, no `config.toml` for cargo outside the repository (such as
-`~/.cargo/config.toml`), and a quiet machine: close everything else first. It
+Needs linux-x64, a commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or
+`.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first. It
 builds isotape as it is released, once with pointer compression in V8 and once without, measures all
 scenarios for some minutes, prints the table and writes it to `results/`.
 

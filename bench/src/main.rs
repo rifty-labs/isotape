@@ -84,8 +84,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     }
     if let Some(file) = cargo_settings(cargo_directories()) {
         complaints.push(format!(
-            "cargo takes settings from {}, which can change the build and are not in the \
-             commit; move the file away for the run",
+            "cargo takes settings from {}, which can change the build, and a result would not \
+             show it; move the file away for the run",
             file.display()
         ));
     }
@@ -268,12 +268,11 @@ fn build(features: &[&str]) -> Result<PathBuf, String> {
     programs.next_back().ok_or("cargo built no program".into())
 }
 
-/// Where cargo looks for settings outside the repository. Those inside belong to the commit.
+/// Where cargo looks for settings. The repository has none, and git may ignore those in it.
 fn cargo_directories() -> impl Iterator<Item = PathBuf> {
     let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
     let default = std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo"));
-    // The first two are bench/ and the root of the repository.
-    let above = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().skip(2);
+    let above = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors();
     let above = above.map(|directory| directory.join(".cargo"));
     home.or(default).into_iter().chain(above)
 }
@@ -353,6 +352,16 @@ mod tests {
         git(&["config", "status.showUntrackedFiles", "no"]);
         fs::write(repository.0.join("build.rs"), "").unwrap();
         assert_eq!(git(CHANGES), "?? build.rs\n");
+    }
+
+    #[test]
+    fn settings_for_cargo_are_looked_for_in_the_repository_too() {
+        // Git can ignore them there, and then they are not in the commit.
+        let bench = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let places: Vec<_> = cargo_directories().collect();
+        for directory in [bench, bench.parent().unwrap()] {
+            assert!(places.contains(&directory.join(".cargo")), "{places:?}");
+        }
     }
 
     #[test]
