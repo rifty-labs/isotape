@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::outcome::GuestError;
 use crate::run::{self, Running};
-use crate::{malloc, wasm_size};
+use crate::{malloc, pages, wasm_size};
 
 /// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
 ///
@@ -217,6 +217,9 @@ pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
         #[link_name = "_ZN2v87Isolate23SetWasmInstanceCallbackEPFbPS0_NS_5LocalINS_5ValueEEEE"]
         fn set_wasm_instance_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
     }
+    if pages::too_much_code_left() {
+        running.wear_out();
+    }
     let context = scope.get_current_context();
     let context = v8::Global::new(scope, context);
     scope.set_slot(Gate {
@@ -337,7 +340,8 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
         if !malloc::would_fit(size.kept) {
             return Err(
                 "the WebAssembly module is too large: with it the program would hold more memory \
-                 outside the heap than it may"
+                 outside the heap than it may. Machine code counts there until the program ends, also of \
+                 modules that are gone"
                     .into(),
             );
         }

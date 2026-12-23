@@ -47,6 +47,13 @@ pub const V8_FLAGS: &[&str] = &[
     // V8 would give two programs that bring the same module one copy of it, with the machine code. Then
     // the first pays for what the second uses, and either can tell whether the other is there.
     "--no-wasm-native-module-cache",
+    // When one program needs memory, V8 would throw away the simple code of the modules of all programs. The others
+    // would compile theirs again, and pay for it again.
+    "--no-flush-liftoff-code",
+    // V8 would give back the pages of functions it has optimized, one by one. Each gap is a memory mapping, and
+    // five programs could make more than the 65,530 that Linux often allows, which ends the process. The code
+    // stays on the program's account either way. For what is left of it afterwards see `pages`.
+    "--no-wasm-code-gc",
     // For `set_late_flag`, which makes up for it.
     KEEP_FLAGS_OPEN,
 ];

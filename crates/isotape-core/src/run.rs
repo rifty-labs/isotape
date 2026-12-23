@@ -85,7 +85,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// has to be replaced. No program is lost: those that run go on for as long as they need, also the one
     /// this comes for, and those that start end as "not begun". Without a deadline, unlike
     /// [`leaving`](Self::leaving), which can still come after it. What there is of this kind: the types that
-    /// WebAssembly modules define.
+    /// WebAssembly modules define, and the code V8 makes for calls from WebAssembly to JavaScript.
     ///
     /// By default this is the same as `leaving`.
     fn worn_out(&self) {

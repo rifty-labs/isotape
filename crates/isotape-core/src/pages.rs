@@ -15,12 +15,17 @@
 //! function by function on the program's thread. It stays counted until the program ends, even if V8
 //! gives it back before.
 //!
+//! Most of it goes with its module. What V8 makes for calls from WebAssembly to JavaScript is in ranges that
+//! all programs share, and stays: V8 could collect it, but see `--no-wasm-code-gc` in `engine.rs`. So we keep
+//! the ranges in a second table. Those that are still there when their program is gone add up, and when it is
+//! too much the process is replaced: see [`too_much_code_left`].
+//!
 //! Everything here runs inside V8, maybe under its locks. So nothing is allocated, V8 is not
 //! called, and our one lock is held for a look-up only.
 
 use std::cell::Cell;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::allocator::Budget;
@@ -38,7 +43,7 @@ pub(crate) const MAX_RESERVED: usize = 1 << 40;
 const SLOTS: usize = 64 * MAX_BUFFERS;
 const BUCKETS: usize = 2 * SLOTS;
 
-/// The addresses of one buffer.
+/// The addresses of one buffer, or of one range for machine code.
 struct Buffer {
     start: usize,
     len: usize,
@@ -54,7 +59,7 @@ struct Buffer {
 /// memory until it is used.
 type Link = u32;
 
-struct Table {
+struct Entries {
     slots: [Buffer; SLOTS],
     buckets: [Link; BUCKETS],
     /// Slots that were given back.
@@ -64,25 +69,48 @@ struct Table {
 }
 
 // SAFETY: the pointers in it are counted references to `Budget`s, which are `Sync`.
-unsafe impl Send for Table {}
+unsafe impl Send for Entries {}
 
-static TABLE: Mutex<Table> = Mutex::new(Table {
-    slots: [const {
-        Buffer {
-            start: 0,
-            len: 0,
-            charged: 0,
-            owner: ptr::null(),
-            next: 0,
+struct Table {
+    /// How many it holds. V8 asks about many pages that are in no table, also in a program that has neither
+    /// buffers of this kind nor WebAssembly. Those need no lock.
+    len: AtomicUsize,
+    entries: Mutex<Entries>,
+}
+
+static BUFFERS: Table = Table::new();
+static CODE: Table = Table::new();
+
+impl Table {
+    const fn new() -> Self {
+        Self {
+            len: AtomicUsize::new(0),
+            entries: Mutex::new(Entries {
+                slots: [const {
+                    Buffer {
+                        start: 0,
+                        len: 0,
+                        charged: 0,
+                        owner: ptr::null(),
+                        next: 0,
+                    }
+                }; SLOTS],
+                buckets: [0; BUCKETS],
+                free: 0,
+                used: 0,
+            }),
         }
-    }; SLOTS],
-    buckets: [0; BUCKETS],
-    free: 0,
-    used: 0,
-});
+    }
 
-fn table() -> MutexGuard<'static, Table> {
-    TABLE.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Entries> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `None` if nothing is in it. Whoever asks for a range that is in it came by its address after it was put
+    /// in, so relaxed ordering is enough to see that.
+    fn lock_unless_empty(&self) -> Option<MutexGuard<'_, Entries>> {
+        (self.len.load(Ordering::Relaxed) > 0).then(|| self.lock())
+    }
 }
 
 fn bucket(start: usize) -> usize {
@@ -90,7 +118,7 @@ fn bucket(start: usize) -> usize {
     ((start as u64 >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % BUCKETS
 }
 
-impl Table {
+impl Entries {
     fn slot(&mut self, link: Link) -> Option<&mut Buffer> {
         self.slots.get_mut((link as usize).wrapping_sub(1))
     }
@@ -171,19 +199,26 @@ thread_local! {
 
 /// While it lives, buffers made on this thread are charged to one budget.
 pub(crate) struct Owner {
-    _budget: Arc<Budget>,
+    budget: Arc<Budget>,
 }
 
 impl Owner {
     pub(crate) fn enter(budget: Arc<Budget>) -> Self {
         OWNER.set(Arc::as_ptr(&budget));
-        Self { _budget: budget }
+        Self { budget }
     }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
         OWNER.set(ptr::null());
+        // Only this thread has added to it. The isolate is gone, and with it most modules.
+        if self.budget.code.load(Ordering::Relaxed) > 0 {
+            let _entries = CODE.lock();
+            self.budget.is_gone.store(true, Ordering::Relaxed);
+            let left = self.budget.code.load(Ordering::Relaxed);
+            CODE_LEFT.fetch_add(left, Ordering::Relaxed);
+        }
     }
 }
 
@@ -201,7 +236,7 @@ pub(crate) fn may_reserve(len: usize) -> bool {
         return true;
     };
     let slot = if owner.reserve_addresses(len) {
-        let slot = table().take_slot();
+        let slot = BUFFERS.lock().take_slot();
         if slot.is_none() {
             owner.release_addresses(len);
         }
@@ -223,7 +258,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
         return;
     };
     if start == 0 {
-        table().give_slot(pending);
+        BUFFERS.lock().give_slot(pending);
         owner.release_addresses(len);
         owner.refused();
         return;
@@ -232,7 +267,8 @@ pub(crate) fn reserved(start: usize, len: usize) {
     // SAFETY: `owner` is the `Budget` inside a live `Arc`, see `owner()`. The table holds the
     // count this adds until `freed`.
     unsafe { Arc::increment_strong_count(owner) };
-    table().insert(
+    BUFFERS.len.fetch_add(1, Ordering::Relaxed);
+    BUFFERS.lock().insert(
         pending,
         Buffer {
             start,
@@ -246,8 +282,10 @@ pub(crate) fn reserved(start: usize, len: usize) {
 
 /// V8 is about to let the program use the first `len` bytes from `start`. Whether it may.
 pub(crate) fn may_open(start: usize, len: usize) -> bool {
-    let mut table = table();
-    let Some(buffer) = table.find(start) else {
+    let Some(mut buffers) = BUFFERS.lock_unless_empty() else {
+        return true;
+    };
+    let Some(buffer) = buffers.find(start) else {
         // Not a buffer: a page of a heap, or a table of V8's own.
         return true;
     };
@@ -267,13 +305,52 @@ pub(crate) fn may_open(start: usize, len: usize) -> bool {
 /// first isolate, and never given back. Start and end; 0 until then.
 static JAVASCRIPT: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
 
+/// Addresses for the machine code of WebAssembly whose programs are gone. V8 fills a range before it takes the
+/// next, so nearly all of it is memory.
+static CODE_LEFT: AtomicUsize = AtomicUsize::new(0);
+
+/// A program that does nothing but fill this needs about a minute of processor time. One that just calls
+/// JavaScript from WebAssembly often leaves less than 1 KiB.
+const MOST_CODE_LEFT: usize = 64 << 20;
+
+/// Whether the process has to be replaced for it. Says so once.
+pub(crate) fn too_much_code_left() -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    CODE_LEFT.load(Ordering::Relaxed) > MOST_CODE_LEFT && !SAID.swap(true, Ordering::Relaxed)
+}
+
 /// V8 has reserved `len` addresses for machine code.
 pub(crate) fn reserved_for_code(start: usize, len: usize) {
-    // WebAssembly's are reserved by a program that runs.
-    if start != 0 && OWNER.get().is_null() {
+    if start == 0 {
+        return;
+    }
+    let Some(owner) = owner() else {
+        // WebAssembly's are reserved by a program that runs.
         JAVASCRIPT.0.store(start, Ordering::Relaxed);
         JAVASCRIPT.1.store(start + len, Ordering::Release);
-    }
+        return;
+    };
+    let mut entries = CODE.lock();
+    let Some(slot) = entries.take_slot() else {
+        // We shall not hear when it goes, so it counts as if it never did.
+        CODE_LEFT.fetch_add(len, Ordering::Relaxed);
+        return;
+    };
+    owner.code.fetch_add(len, Ordering::Relaxed);
+    let owner: *const Budget = owner;
+    // SAFETY: as in `reserved`.
+    unsafe { Arc::increment_strong_count(owner) };
+    CODE.len.fetch_add(1, Ordering::Relaxed);
+    entries.insert(
+        slot,
+        Buffer {
+            start,
+            len,
+            charged: 0,
+            owner,
+            next: 0,
+        },
+    );
 }
 
 /// V8 takes `len` bytes for machine code from `start`.
@@ -291,19 +368,44 @@ pub(crate) fn code_opened(start: usize, len: usize) {
 
 /// V8 is about to give back what it reserved.
 pub(crate) fn freed(start: usize) {
-    let found = table().remove(start);
+    let found = BUFFERS
+        .lock_unless_empty()
+        .and_then(|mut buffers| buffers.remove(start));
     if let Some((owner, charged, len)) = found {
+        BUFFERS.len.fetch_sub(1, Ordering::Relaxed);
         // SAFETY: this is the count that `reserved` took, given back once: the buffer has just
         // left the table.
         let owner = unsafe { Arc::from_raw(owner) };
         owner.release(charged);
         owner.release_addresses(len);
+        return;
+    }
+    let Some(mut entries) = CODE.lock_unless_empty() else {
+        return;
+    };
+    if let Some((owner, _, len)) = entries.remove(start) {
+        CODE.len.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: as above, with the count that `reserved_for_code` took.
+        let owner = unsafe { Arc::from_raw(owner) };
+        let count = if owner.is_gone.load(Ordering::Relaxed) {
+            &CODE_LEFT
+        } else {
+            &owner.code
+        };
+        count.fetch_sub(len, Ordering::Relaxed);
+        // Before the owner goes, which may give back memory.
+        drop(entries);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
+    use isotape_protocol::Violation;
+
     use super::*;
+    use crate::{Outlet, Program};
 
     const PAGE: usize = 1 << 16;
 
@@ -395,6 +497,85 @@ mod tests {
         }
         assert!(budget.is_last_try());
         assert_eq!(Arc::strong_count(&budget), 2);
+    }
+
+    struct Quiet(mpsc::Sender<Vec<u8>>);
+
+    impl Outlet for Quiet {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            unreachable!("no host functions");
+        }
+        fn leaving(&self) {
+            panic!("a program did not stop");
+        }
+        fn ended(&self, body: Vec<u8>) {
+            self.0.send(body).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// How much more code is left after a program that calls 50 imports with 100 parameters `times` times each.
+    /// After 1000 times V8 makes code for a call.
+    fn left_by_calls(times: usize) -> usize {
+        let code = format!(
+            "const leb = (n) => n < 128 ? [n] : [n % 128 | 128, ...leb(n >> 7)];
+             const cat = (...parts) => parts.flat();
+             const section = (id, ...parts) => {{ const body = cat(...parts); return cat([id], leb(body.length), body) }};
+             const N = 50, P = 100, args = Array(P).fill([0x20, 1]).flat();
+             const bodies = Array.from({{ length: N }}, (_, i) => {{
+               const body = cat([2, 1, 0x7f, 1, 0x7c, 0x41], leb({times}), [0x21, 0, 3, 0x40], args, [0x10, i],
+                 [0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, 0x0b, 0x0b]);
+               return cat(leb(body.length), body);
+             }}).flat();
+             const all = cat([0], Array.from({{ length: N }}, (_, i) => [0x10, N + 1 + i]).flat(), [0x0b]);
+             const bytes = Uint8Array.from(cat([0, 97, 115, 109, 1, 0, 0, 0],
+               section(1, [2, 0x60, 0, 0, 0x60, P], Array(P).fill(0x7c), [0]),
+               section(2, [N], Array(N).fill([1, 109, 1, 102, 0, 1]).flat()), section(3, [N + 1], Array(N + 1).fill(0)),
+               section(7, [1, 1, 102, 0, N]), section(10, [N + 1], leb(all.length), all, bodies)));
+             // V8 has one piece of code for all functions with the same number of parameters.
+             let n = 0;
+             const m = {{ get f() {{ return new Function(...Array.from({{ length: n++ }}, (_, i) => 'a' + i), '') }} }};
+             new WebAssembly.Instance(new WebAssembly.Module(bytes), {{ m }}).exports.f();
+             export default 1"
+        );
+        let before = CODE_LEFT.load(Ordering::Relaxed);
+        let (ended, end) = mpsc::channel();
+        let run = crate::start(Program::new(code), Quiet(ended)).unwrap();
+        // 0 is a value.
+        assert_eq!(end.recv().unwrap()[0], 0);
+        drop(run);
+        assert!(end.recv().is_err(), "the isolate is gone");
+        CODE_LEFT.load(Ordering::Relaxed) - before
+    }
+
+    /// One test, since all of it is about one number of the process.
+    #[test]
+    fn code_that_stays_adds_up_until_the_process_is_replaced() {
+        // The code of the module goes with it.
+        assert_eq!(left_by_calls(1), 0);
+        let left = left_by_calls(1500);
+        assert!((50 << 10..5 << 20).contains(&left), "{left}");
+        assert!(!too_much_code_left());
+
+        // The same without V8. What another thread gives back later comes off again.
+        let budget = Budget::new(PAGE);
+        let owner = Owner::enter(budget.clone());
+        for n in 0..3 {
+            reserved_for_code((0x50 << 36) + n * MOST_CODE_LEFT, MOST_CODE_LEFT);
+        }
+        freed(0x50 << 36);
+        assert_eq!(budget.code.load(Ordering::Relaxed), 2 * MOST_CODE_LEFT);
+        drop(owner);
+        assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left + 2 * MOST_CODE_LEFT);
+        freed((0x50 << 36) + MOST_CODE_LEFT);
+        assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left + MOST_CODE_LEFT);
+        assert!(too_much_code_left());
+        assert!(!too_much_code_left(), "it says so once");
+        freed((0x50 << 36) + 2 * MOST_CODE_LEFT);
+        assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left);
+        assert_eq!(Arc::strong_count(&budget), 1);
     }
 
     #[test]

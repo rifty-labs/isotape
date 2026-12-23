@@ -35,6 +35,8 @@ gigabytes of memory, so it does not; and it keeps the types of all modules for t
 when there are two million. So one gate in front of `WebAssembly.Module` looks at each module first, a program can
 make 256 modules, 16,384 instances and about 26,000 types, and a process in which many types were defined is
 replaced. The number of instances is there because V8 looks after each of them in every garbage collection:
-with 140,000 in a full heap a program did not stop in time, and its process was lost. Cost: a program waits
+with 140,000 in a full heap a program did not stop in time, and its process was lost. V8 also does not collect
+machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
+Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it replace a process too. Cost: a program waits
 while its WebAssembly is compiled; a named error for the rare program that needs more; and with each new V8 the
 ways to its compiler have to be looked through again.

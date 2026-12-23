@@ -736,7 +736,8 @@ It works as in a browser, with these differences:
 
 - **Compiled code and what V8 needs to compile it** count toward the 256 MiB of working memory, see
   [Limits](#limits). A module that would not fit is refused with a `RangeError`. If the machine code
-  grows past it later, the run ends with `limit: 'memory'`.
+  grows past it later, the run ends with `limit: 'memory'`. **Machine code counts until the program ends, also
+  of modules that are gone:** compile a module once and make instances of it, not the same module again and again.
 - **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types. One
   more is a `RangeError` that says which. Attempts count: `WebAssembly.validate` as compiling, a module or an
   instance that failed, and those that are gone. The types of a module count each time it is compiled. A
@@ -747,8 +748,11 @@ It works as in a browser, with these differences:
   promise. Hot functions are optimized there too.
 - **`WebAssembly.promising` and `WebAssembly.Suspending` throw** an `Error`: isotape cannot suspend WebAssembly
   yet. `compileStreaming` and `instantiateStreaming` do not exist, as there is no `Response`.
-- Types stay in the process after the program has ended. When programs have defined too many, isotape
-  replaces the process. Runs that are in it finish.
+- Types stay in the process after the program has ended, and so does the code V8 makes for calls from
+  WebAssembly to JavaScript that run often. When there is too much of either, isotape replaces the process. Runs
+  that are in it finish.
+- An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
+  value that can leave the program: a result or an argument with one in it is a `TypeError`.
 
 There is no `require`, `process`, `Buffer`, `fetch`, `URL` or file system. Bring what your programs need
 in a [prepared environment](#prepared-environment) or as a host function. `eval` and `new Function` work;

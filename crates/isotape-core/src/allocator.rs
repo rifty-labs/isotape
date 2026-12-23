@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::malloc;
 use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
@@ -28,6 +28,10 @@ pub(crate) struct Budget {
     /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
     paged_buffers: AtomicUsize,
     addresses: AtomicUsize,
+    /// Addresses for machine code of WebAssembly that were reserved while the program ran and not given back
+    /// yet. See `pages`, which changes these two under a lock.
+    pub(crate) code: AtomicUsize,
+    pub(crate) is_gone: AtomicBool,
 }
 
 /// The last request was granted, or refused for good, or V8 has collected garbage since.
@@ -45,6 +49,8 @@ impl Budget {
             refusal: AtomicU8::new(NONE),
             paged_buffers: AtomicUsize::new(0),
             addresses: AtomicUsize::new(0),
+            code: AtomicUsize::new(0),
+            is_gone: AtomicBool::new(false),
         })
     }
 
