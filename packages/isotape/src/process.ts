@@ -290,7 +290,8 @@ export class WorkerProcess {
     this.#ending = true;
     this.#why = why;
     this.#outbox.close();
-    // One that was leaving already could go on with its runs. From now on its place can go to the next run.
+    // One that was leaving already could go on with its runs. From now on its place can go to the next run. If it had
+    // no run, that was so before, and the pool looks once for nothing.
     if (this.isLeaving) this.#owner.moved();
     else this.#leave();
     if (!this.#launched) return this.#finish(null, null);
