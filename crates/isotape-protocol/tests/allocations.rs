@@ -1,0 +1,155 @@
+//! Counts of the hot path. The only test of its binary: the allocator counts for the process.
+
+mod common;
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    io::Cursor,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+use common::{Model, encode, encode_into};
+use isotape_protocol::{EncodedValue, FrameReader, MAX_PAYLOAD, Sink, Str, frames};
+
+struct Counting;
+
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
+
+fn note(size: usize) {
+    CALLS.fetch_add(1, Relaxed);
+    LARGEST.fetch_max(size, Relaxed);
+}
+
+// SAFETY: every call goes to `System` unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note(layout.size());
+        // SAFETY: the caller keeps the contract of `alloc`, which is the same here.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: `at` came from `System`, by the methods here.
+        unsafe { System.dealloc(at, layout) }
+    }
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        note(size);
+        // SAFETY: `at` came from `System`, by the methods here.
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Allocations while `work` runs, and the largest of them.
+fn count<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
+    CALLS.store(0, Relaxed);
+    LARGEST.store(0, Relaxed);
+    let result = work();
+    (result, CALLS.load(Relaxed), LARGEST.load(Relaxed))
+}
+
+/// Takes a value and makes nothing of it, so that only the codec's own work is counted.
+struct Nowhere;
+
+impl Sink for Nowhere {
+    type Value = ();
+    type Array = ();
+    type Object = ();
+    type Error = ();
+
+    fn undefined(&mut self) {}
+    fn null(&mut self) {}
+    fn bool(&mut self, _: bool) {}
+    fn int(&mut self, _: i32) {}
+    fn number(&mut self, _: f64) {}
+    fn bigint(&mut self, _: bool, _: &[u64]) -> Result<(), ()> {
+        Ok(())
+    }
+    fn string(&mut self, _: Str<'_>) -> Result<(), ()> {
+        Ok(())
+    }
+    fn date(&mut self, _: f64) -> Result<(), ()> {
+        Ok(())
+    }
+    fn bytes(&mut self, _: &[u8]) -> Result<(), ()> {
+        Ok(())
+    }
+    fn shared_bytes(&mut self, _: u32) -> Result<(), ()> {
+        Ok(())
+    }
+    fn array(&mut self, _: u32) -> Result<(), ()> {
+        Ok(())
+    }
+    fn push(&mut self, _: &mut (), _: ()) -> Result<(), ()> {
+        Ok(())
+    }
+    fn end_array(&mut self, _: ()) -> Result<(), ()> {
+        Ok(())
+    }
+    fn object(&mut self, _: u32) -> Result<(), ()> {
+        Ok(())
+    }
+    fn set(&mut self, _: &mut (), _: Str<'_>, _: ()) -> Result<(), ()> {
+        Ok(())
+    }
+    fn end_object(&mut self, _: ()) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_hot_path_allocates_only_the_message() {
+    let row = common::object(vec![
+        ("id", Model::Number(7.0)),
+        ("name", Model::String(common::units("Ω tea"))),
+        ("total", Model::Number(0.5)),
+        ("raw", Model::Bytes(vec![1; 50])),
+    ]);
+    let value = Model::Array(vec![row; 100]);
+    let bytes = encode(&value, u32::MAX).unwrap();
+
+    let mut message = Vec::with_capacity(bytes.len());
+    let (_, calls, _) = count(|| encode_into(&mut message, &value, u32::MAX).unwrap());
+    assert_eq!(calls, 0, "writing into a buffer with room");
+
+    let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
+    assert_eq!(calls, 0, "reading");
+
+    let (_, calls, _) = count(|| {
+        for frame in frames(1, 1, &bytes) {
+            frame.write_to(&mut std::io::sink()).unwrap();
+        }
+    });
+    assert_eq!(calls, 0, "cutting");
+
+    let mut wire = Vec::new();
+    for frame in frames(1, 1, &bytes) {
+        frame.write_to(&mut wire).unwrap();
+    }
+    let mut reader = FrameReader::new(Cursor::new(&wire));
+    let (body, calls, largest) = count(|| {
+        let header = reader.next_frame().unwrap().unwrap();
+        reader.body(header, u32::MAX).unwrap().unwrap()
+    });
+    assert_eq!((calls, largest), (1, bytes.len()), "receiving one frame");
+    assert_eq!(body, bytes);
+
+    // A header is free to announce 4 GiB. Room is made for what arrives.
+    let large = vec![0; 5 * MAX_PAYLOAD];
+    let mut wire = Vec::new();
+    for frame in frames(1, 1, &large).take(4) {
+        let mut header = frame.header;
+        header[8..].copy_from_slice(&u32::MAX.to_le_bytes());
+        wire.extend(header);
+        wire.extend(frame.payload);
+    }
+    let mut reader = FrameReader::new(Cursor::new(&wire));
+    let (_, _, largest) = count(|| {
+        while let Some(header) = reader.next_frame().unwrap() {
+            assert!(reader.body(header, u32::MAX).unwrap().is_none());
+        }
+    });
+    assert!(largest <= 2 * 4 * MAX_PAYLOAD, "{largest}");
+}
