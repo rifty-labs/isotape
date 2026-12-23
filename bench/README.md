@@ -69,11 +69,11 @@ the same machine, one right after the other, and compare their overheads.
 
 ## The scenarios
 
-Both sides run the same source text, and every result is checked. isotape takes modules, so it gets the text as
-`export default JSON.stringify(…)`, or `export default undefined` for the empty program; the baseline runs it as a script and makes the JSON after it. Unless it says otherwise, the time goes
-from handing over the program to holding its result as JSON text. It includes making the isolate and its
-context, compiling, running, and taking the isolate down again. V8 is already started, and so is isotape's
-thread.
+Both sides run the same source text, and every result is checked. The text is a module,
+`export default JSON.stringify(…)`, or `export default undefined` for the empty program. Unless it says
+otherwise, the time goes from handing over the program to holding its result as JSON text. It includes making
+the isolate and its context, compiling and linking the module, running it, reading its export, and taking the
+isolate down again. V8 is already started, and so is isotape's thread.
 
 | Scenario | What it includes | What it leaves out |
 |---|---|---|
@@ -99,6 +99,9 @@ What the baseline does:
   `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales.
+- It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
+  does without what isotape adds for programs that import modules, wait for promises or fail: a table of
+  modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
@@ -123,7 +126,8 @@ What the baseline does:
   start that it slows the machine down because of heat, that start is thrown away, and the harness waits up
   to 5 minutes for the machine to cool down. On Linux it only writes down how the processors are set (driver,
   governor, preference, highest frequency in kHz, boost), under the names these settings have in
-  `/sys/devices/system/cpu`.
+  `/sys/devices/system/cpu`, and whether a laptop was plugged in at the end of the run and what its battery
+  did, as `/sys/class/power_supply` has it. Look at that yourself before you use a result.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in

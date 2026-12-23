@@ -53,13 +53,8 @@ impl Side for IsotapeCore {
         }
     }
 
-    /// A program is a module here. Its result leaves as JSON text, like that of the baseline.
     fn program(&self, scenario: &Scenario, source: &str) -> Program {
-        let module = match source {
-            "" => "export default undefined".into(),
-            expression => format!("export default JSON.stringify({expression})"),
-        };
-        let mut program = Program::new(module).limits(Limits {
+        let mut program = Program::new(source).limits(Limits {
             heap_bytes: scenario.heap_bytes,
             // The limits are on, and far enough away for a debug build on a busy machine.
             wall_time: Duration::from_secs(60),
