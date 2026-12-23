@@ -397,8 +397,9 @@ pub fn check_frames(bytes: &[u8]) {
 
 /// The same for any bytes that a service sends after its greeting: frames, messages and what the
 /// worker keeps of them, one after the other as `isotape-worker` reads them. Runs call twice at
-/// once, and every third ends at once. How many messages were taken.
-pub fn check_session(bytes: &[u8]) -> usize {
+/// once, and every third ends at once. How many messages were taken, and how many of them were
+/// answers to a call.
+pub fn check_session(bytes: &[u8]) -> (usize, usize) {
     let mut wire = Vec::new();
     for frame in isotape_protocol::frames(1, 0, &write_hello()) {
         frame.write_to(&mut wire).unwrap();
@@ -408,7 +409,7 @@ pub fn check_session(bytes: &[u8]) -> usize {
     let mut session = Session::new();
     let mut texts = HashSet::new();
     let mut runs = HashSet::new();
-    let mut taken = 0;
+    let (mut taken, mut answers) = (0, 0);
     while let Ok(Some(header)) = reader.next_frame() {
         if session.check(&header).is_err() {
             break;
@@ -430,10 +431,15 @@ pub fn check_session(bytes: &[u8]) -> usize {
                 // The worker takes them without another look.
                 assert!(texts.contains(&start.code));
                 assert!(start.modules.iter().all(|(_, text)| texts.contains(text)));
-                assert!(session.called(id, 1) && session.called(id, 2));
+                // The calls that the answers of the vectors name.
+                assert!(session.called(id, 5) && session.called(id, 200));
                 assert!(runs.insert(id));
             }
             Ok(Some(ToWorker::Prepare(_))) => assert!(runs.insert(id)),
+            Ok(Some(ToWorker::Answer { .. })) => {
+                assert!(runs.contains(&id));
+                answers += 1;
+            }
             Ok(Some(_)) => {}
         }
         if id % 3 == 0 && runs.remove(&id) {
@@ -441,7 +447,7 @@ pub fn check_session(bytes: &[u8]) -> usize {
         }
         taken += 1;
     }
-    taken
+    (taken, answers)
 }
 
 /// SplitMix64: the same numbers for the same seed, on every machine.

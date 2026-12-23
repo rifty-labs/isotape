@@ -351,3 +351,10 @@ pub(crate) fn guard_stack() -> io::Result<()> {
     CLOSED.set(closed as usize);
     Ok(())
 }
+
+/// How far this thread, which has a [guarded stack](guard_stack), is from its end.
+#[cfg(test)]
+pub(crate) fn stack_left() -> usize {
+    let here = 0_u8;
+    (&raw const here as usize).saturating_sub(CLOSED.get() + CLOSED_BYTES)
+}

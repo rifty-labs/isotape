@@ -295,12 +295,12 @@ fn a_full_stack_inside_malloc_ends_the_process() {
                 modules: &modules,
                 ..Job::new(&format!("import {{ x0 }} from '{last}'"))
             });
-            let end = if service.leaves() {
-                service.close()
+            if service.leaves() {
+                assert_eq!(service.close().code, Some(0), "{length}");
             } else {
-                service.end()
-            };
-            assert_eq!(end.signal, None, "{length}: {end:?}");
+                let end = service.end();
+                assert_eq!((end.code, &*end.said), (Some(1), ""), "{length}");
+            }
         }
     };
     thread::scope(|scope| {

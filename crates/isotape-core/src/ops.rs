@@ -18,7 +18,7 @@ use crate::sys;
 
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
-/// What a program wrote so far, shared with the out-of-memory handler.
+/// What a program wrote so far, shared with whoever reports for a program that is lost.
 #[derive(Clone)]
 pub(crate) struct SharedOutput(Arc<Mutex<Writer>>);
 
@@ -49,8 +49,8 @@ impl SharedOutput {
     /// out already. Once something is dropped, so is everything after it: what is kept is the
     /// beginning of what the program wrote.
     ///
-    /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and the handler for
-    /// that takes the output too, on the same thread. It would wait for our lock for ever.
+    /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and then the
+    /// thread stops for ever and keeps our lock. Whoever reports for it takes the output too.
     fn append(&self, stream: Stream, bytes: &[u8], all: bool) {
         let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Writer { room, output } = &mut *writer;

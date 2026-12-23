@@ -357,6 +357,16 @@ impl Service {
         })
     }
 
+    /// `None` if the worker ends first.
+    pub fn end_of_if_alive(&mut self, run: u32) -> Option<Ended> {
+        loop {
+            match self.messages.recv().ok()? {
+                Message::Ended(id, ended) if id == run => return Some(ended),
+                other => self.kept.push_back(other),
+            }
+        }
+    }
+
     #[track_caller]
     pub fn call_of(&mut self, run: u32) -> Call {
         self.wait(|message| match message {

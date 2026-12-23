@@ -120,8 +120,8 @@ unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
     lose_this_thread("V8 is out of memory");
 }
 
-/// The run whose thread came to the end of its stack, on its way to [`report_overflows`].
-static OVERFLOWED: AtomicPtr<Running> = AtomicPtr::new(ptr::null_mut());
+/// The run whose thread cannot go on, on its way to [`report_lost`].
+static LOST: AtomicPtr<Running> = AtomicPtr::new(ptr::null_mut());
 static HANDED_OVER: Semaphore = Semaphore::new();
 static READY: Barrier = Barrier::new(2);
 
@@ -141,21 +141,22 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
         .stack_size(256 * 1024)
         .spawn(|| {
             READY.wait();
-            report_overflows()
+            report_lost()
         })?;
     // A thread allocates while it starts, and once a stack is full that may be impossible.
     READY.wait();
     sys::catch_overflows(hand_over)
 }
 
-/// Runs in a signal handler, so it only passes on whose thread this is.
+/// Runs in a signal handler, so it only passes on whose thread this is. Can come twice for one
+/// thread: [`lose_this_thread`] is no safer from the end of the stack than others.
 fn hand_over() {
-    let running = RUNNING.try_with(|running| running.try_borrow_mut().ok()?.take());
+    let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),
         None => nobody(),
     };
-    while OVERFLOWED
+    while LOST
         .compare_exchange(
             ptr::null_mut(),
             running,
@@ -175,10 +176,10 @@ fn nobody() -> *mut Running {
     ptr::without_provenance_mut(1)
 }
 
-fn report_overflows() {
+fn report_lost() {
     loop {
         HANDED_OVER.wait();
-        let running = OVERFLOWED.swap(ptr::null_mut(), Ordering::Acquire);
+        let running = LOST.swap(ptr::null_mut(), Ordering::Acquire);
         if running.is_null() {
             continue;
         }
@@ -191,16 +192,16 @@ fn report_overflows() {
 }
 
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end
-/// every other program in it, so this thread reports and then sleeps for ever, its isolate with it,
-/// until the process ends for this reason. If it is not the thread of a run, there is nobody to
-/// report to, and the process ends for the reason `why`.
+/// every other program in it, so this thread sleeps for ever, its isolate with it, until the process
+/// ends for this reason. Another thread reports: here the stack may be nearly full, and then this one
+/// would keep every lock it takes. If it is not the thread of a run, there is nobody to report to,
+/// and the process ends for the reason `why`.
 pub(crate) fn lose_this_thread(why: &str) -> ! {
-    let running = RUNNING.try_with(RefCell::take).ok().flatten();
-    let Some(running) = running else {
+    let is_a_runs = RUNNING.try_with(|running| running.borrow().is_some());
+    if !is_a_runs.unwrap_or(false) {
         engine::die(&format!("{why}, outside any program"));
-    };
-    running.lose();
-    drop(running);
+    }
+    hand_over();
     loop {
         thread::park();
     }

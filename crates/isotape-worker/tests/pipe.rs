@@ -49,8 +49,20 @@ fn damaged_bytes_end_the_process_with_a_word_or_not_at_all() {
             random.mutate(&mut wire);
         }
         service.write(&wire);
+        // Behind whole messages the worker still takes a run, unless they end it.
+        let ended = inside.then(|| {
+            let last = service.start(&Job::new("export default 42"));
+            service.end_of_if_alive(last)
+        });
         let end = service.close();
         assert_eq!(end.signal, None, "case {case}: {end:?}");
+        match ended {
+            Some(Some(ended)) => ended.assert_value("42"),
+            // The other way round does not hold: a run reads its input on its own thread, and may
+            // find it damaged after the last one has ended.
+            Some(None) => assert_ne!(end.code, Some(0), "case {case}: {end:?}"),
+            None => {}
+        }
         if end.code != Some(0) {
             end.assert_said(1, "");
             let named = [

@@ -254,6 +254,34 @@ fn errors_say_where_they_come_from() {
         error,
         "at <anonymous> (<anonymous>:1:4)\nat <anonymous> (main.js:1:6)"
     );
+    // Thrown again, by a function that we call.
+    for (code, place) in [
+        (
+            "(0, eval)('1;\\nvar a 2')",
+            "at <anonymous> (<anonymous>:2:7)\n",
+        ),
+        (
+            "new Function('1;\\nvar a 2')",
+            "at <anonymous> (<anonymous>:4:7)\n",
+        ),
+        ("JSON.parse('[1,')", "at <anonymous> (<anonymous>:1:4)\n"),
+        ("null.x", ""),
+    ] {
+        let error = run(&format!(
+            "export default function price() {{\ntry {{ {code} }} catch (e) {{ throw e }} }}"
+        ));
+        let stack = &error.assert_error("").stack;
+        let calls = stack
+            .strip_prefix(place)
+            .unwrap_or_else(|| panic!("{code}: {stack}"));
+        assert!(calls.starts_with("at price (main.js:2:"), "{code}: {stack}");
+    }
+    let error = run("export default function price() { throw new RangeError('no') }");
+    let error = error.assert_error("RangeError: no");
+    assert_eq!(error.stack, "at price (main.js:1:41)");
+    let error = run("export default () => {\n  throw new Error('fn') }");
+    let error = error.assert_error("Error: fn");
+    assert_eq!(error.stack, "at default (main.js:2:9)");
     let error = run("throw 'text'");
     assert_eq!(error.assert_error("text").name, "");
 }

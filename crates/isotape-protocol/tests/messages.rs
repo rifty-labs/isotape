@@ -444,7 +444,7 @@ fn a_damaged_session_goes_on_or_ends_with_an_error() {
         .filter(|(kind, _)| *kind != 1)
         .collect();
     let (count, mut random) = cases(20_000);
-    let mut taken = 0;
+    let (mut taken, mut answers) = (0, 0);
     for _ in 0..count {
         let mut wire = Vec::new();
         // What the messages of the vectors name.
@@ -463,10 +463,13 @@ fn a_damaged_session_goes_on_or_ends_with_an_error() {
         if random.below(4) > 0 {
             random.mutate(&mut wire);
         }
-        taken += check_session(&wire);
+        let (more, of_them) = check_session(&wire);
+        taken += more;
+        answers += of_them;
     }
     // Most of it gets far, and is not refused at the first message.
     assert!(taken as u64 > 4 * count, "{taken} of {count}");
+    assert!(answers > 0);
 }
 
 fn put_message(wire: &mut Vec<u8>, kind: u16, id: u32, body: &[u8]) {

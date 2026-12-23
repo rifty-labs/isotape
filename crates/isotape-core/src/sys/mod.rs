@@ -9,5 +9,8 @@ pub(crate) use linux::{
     take_c_output,
 };
 
+#[cfg(test)]
+pub(crate) use linux::stack_left;
+
 #[cfg(not(target_os = "linux"))]
 compile_error!("isotape-core runs on Linux only for now: src/sys has no file for this system");

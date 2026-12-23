@@ -20,8 +20,10 @@ pub(crate) fn read(
     thrown: v8::Local<v8::Value>,
     message: v8::Local<v8::Message>,
 ) -> GuestError {
-    let stack = stack(scope, thrown, message);
     if thrown.is_native_error() {
+        // `message` is about the last `throw`, the error's own about where it was made.
+        let message = v8::Exception::create_message(scope, thrown);
+        let stack = stack(scope, thrown, message);
         let error = thrown.cast::<v8::Object>();
         let text = |key| match data(scope, error, key) {
             Some(value) => value
@@ -52,7 +54,7 @@ pub(crate) fn read(
     GuestError {
         name: String::new(),
         message: text.to_owned(),
-        stack,
+        stack: stack(scope, thrown, message),
         code: Code::None,
     }
 }

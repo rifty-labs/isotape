@@ -132,7 +132,7 @@ impl Running {
         }
     }
 
-    /// Its thread is the one that calls, and cannot go on.
+    /// Its thread cannot go on.
     pub(crate) fn lose(&self) {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
@@ -499,4 +499,62 @@ fn rejection(scope: &v8::PinScope<'_, '_>, promise: v8::Local<v8::Promise>) -> E
     let reason = promise.result(scope);
     let message = v8::Exception::create_message(scope, reason);
     End::Error(guest_error::read(scope, reason, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::{Limits, sys};
+
+    struct Line(mpsc::Sender<&'static str>);
+
+    impl Outlet for Line {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            unreachable!("nothing runs");
+        }
+        fn leaving(&self) {
+            self.0.send("leaving").unwrap();
+        }
+        fn ended(&self, _: Vec<u8>) {
+            self.0.send("ended").unwrap();
+        }
+        fn broken(&self, _: Violation) -> ! {
+            unreachable!("nothing runs");
+        }
+    }
+
+    fn lose_with(stack_left: usize) {
+        if sys::stack_left() < stack_left {
+            isolate::lose_this_thread("this is a test");
+        }
+        lose_with(black_box(stack_left));
+        // So that the call is not the last thing here and needs a frame of its own.
+        black_box(());
+    }
+
+    /// V8 can run out of memory deep inside functions that call themselves. What is left of the
+    /// stack must not decide whether the other programs live.
+    #[test]
+    fn a_thread_can_be_lost_with_hardly_any_stack_left() {
+        engine::start(engine::abort);
+        for stack_left in (200..8000).step_by(200) {
+            let (said, hears) = mpsc::channel();
+            let limits = Limits::default();
+            let running = Arc::new(Running {
+                control: Control::new(limits.wall_time, limits.cpu_time),
+                output: SharedOutput::new(0),
+                claim: heap::Claim::new(limits.heap_bytes).unwrap(),
+                outlet: Box::new(Line(said)),
+            });
+            threads::run(Box::new(move || {
+                isolate::guarded(&running, || lose_with(stack_left));
+            }))
+            .unwrap();
+            assert_eq!(hears.recv(), Ok("leaving"), "{stack_left}");
+            assert_eq!(hears.recv(), Ok("ended"), "{stack_left}");
+        }
+    }
 }

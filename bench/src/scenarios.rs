@@ -24,7 +24,8 @@ pub struct Scenario {
 }
 
 /// A classic script and its result: the last expression as JSON, `null` for `undefined`. The
-/// engine compares every result, outside the measured time.
+/// engine compares every result, outside the measured time. The JSON is ASCII, so that no engine
+/// needs more than one way to read it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Program {
     pub source: String,
