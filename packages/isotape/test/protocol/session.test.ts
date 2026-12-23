@@ -51,6 +51,7 @@ const failedSetup = hex("01 00 00 00 00");
 const stored = hex("06 01 aa");
 const notBegun = hex("08");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
+const wornOut = wire(cutBody(Kind.wornOut, 0, new Uint8Array(0)));
 
 function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0): Buffer {
   const bytes = body((writer) => {
@@ -160,6 +161,24 @@ test("`leaving` is about no run, is empty, and comes after the greeting", () => 
   const { session } = open();
   receive(session, leaving);
   refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 0, hex("00 02 78"))));
+});
+
+test("a worker that is worn out takes nothing more, and may still have to leave", () => {
+  const { session, start } = open();
+  const [first, second, third] = [start(), start(), start()];
+  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out" }]);
+  assert.throws(() => start(), /is leaving/);
+  assert.equal(receive(session, ended(first, notBegun), ended(second, ok)).length, 2);
+  assert.deepEqual(receive(session, leaving), [{ type: "leaving" }]);
+  assert.equal(receive(session, ended(third, ok)).length, 1);
+  refuses(session, "out-of-order", wornOut);
+  for (const first of [leaving, wornOut]) {
+    const { session } = open();
+    receive(session, first);
+    refuses(session, "out-of-order", wornOut);
+  }
+  refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, new Uint8Array(0))));
+  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, new Uint8Array(1))));
 });
 
 test("a run that has called did run", () => {
@@ -492,7 +511,7 @@ test("large bytes and inputs are cut without a copy", () => {
 
 test("any messages give an event or a ProtocolError", () => {
   const { count, random } = cases(20_000);
-  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving];
+  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving, Kind.wornOut];
   for (let i = 0; i < count; i++) {
     const { session, start } = open();
     const run = start();

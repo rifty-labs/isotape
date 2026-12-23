@@ -519,7 +519,7 @@ fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
         let mut ended = None;
         while ended.is_none() {
             match service.next() {
-                Message::Leaving => worn_out = true,
+                Message::WornOut => worn_out = true,
                 Message::Ended(id, end) if id == run => ended = Some(end),
                 other => panic!("{other:?}"),
             }

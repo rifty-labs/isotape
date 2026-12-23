@@ -114,6 +114,12 @@ const attacks: Record<string, () => void> = {
       told = true;
     });
   },
+  /** Is worn out, and goes on with its run. A cancelled one makes it leave. */
+  "worn out": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => send(Kind.wornOut, 0));
+    on(Kind.cancel, () => send(Kind.leaving, 0));
+  },
   /** Hands back a run when it is cancelled. */
   "too late": () => {
     send(Kind.hello, 0, writeHello);

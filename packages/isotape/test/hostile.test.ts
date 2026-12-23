@@ -303,6 +303,26 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
   await gone;
 });
 
+test("the runs of a process that is worn out have all their time", time, async (t) => {
+  const { worker, run, late, gone } = lone(t, "worn out", { limits: { wallMs: 100_000 } });
+  while (!worker.isLeaving) await sleep(5);
+  assert.equal(worker.busyUntil, run.startedAt + 100_000);
+  late(90_000);
+  assert.equal(worker.isEnding, false);
+  // No program of it is late. One is now: then it has 10 seconds like any other.
+  const other = lone(t, "worn out", { limits: { wallMs: 100_000 } });
+  while (!other.worker.isLeaving) await sleep(5);
+  other.worker.cancel(other.run);
+  while (other.worker.leavingSince === Infinity) await sleep(5);
+  other.late(10_100);
+  await other.gone;
+  late(110_100);
+  const result = await run.result;
+  assert.ok(result.status === "lost");
+  assert.equal(result.reason, "isotape ended the worker process. A program in it did not stop.");
+  await gone;
+});
+
 test("the place of a process that was leaving goes to the next run as soon as it is ended", time, async (t) => {
   const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("stays"));
   t.after(async () => {

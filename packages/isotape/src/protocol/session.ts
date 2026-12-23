@@ -35,6 +35,8 @@ export type FromWorker =
   | ({ readonly type: "unavailable" } & Unavailable)
   /** The worker takes nothing more. End it when nothing is left in it; it ends itself after 10 seconds. */
   | { readonly type: "leaving" }
+  /** The same without a deadline: programs that are gone have left too much in it. `leaving` may still follow. */
+  | { readonly type: "worn-out" }
   | ({ readonly type: "call"; readonly run: number } & Call)
   /** The last message about this run. What its calls still get as an answer goes nowhere. */
   | ({ readonly type: "ended"; readonly run: number } & Ended);
@@ -97,6 +99,7 @@ export class Session {
   /** What the worker has said so far. */
   #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
   #leaving = false;
+  #wornOut = false;
   #broken: { readonly error: unknown } | undefined;
 
   /** `sharedBytesId` finds the handles in what host functions return. */
@@ -237,6 +240,9 @@ export class Session {
       case Kind.leaving:
         if (id !== 0 || this.#leaving) throw new ProtocolError("out-of-order");
         return ENDED_ROOM;
+      case Kind.wornOut:
+        if (id !== 0 || !this.#takesMore) throw new ProtocolError("out-of-order");
+        return ENDED_ROOM;
       case Kind.call:
         if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
         return this.#expect(id).valueBytes + CALL_ROOM;
@@ -265,6 +271,11 @@ export class Session {
         this.#stage = "of runs";
         this.#leaving = true;
         return { type: "leaving" };
+      case Kind.wornOut:
+        readLeaving(body);
+        this.#stage = "of runs";
+        this.#wornOut = true;
+        return { type: "worn-out" };
       case Kind.call:
         this.#stage = "of runs";
         return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
@@ -296,7 +307,7 @@ export class Session {
     if (
       !work.outcomes.has(type) ||
       (type === "cancelled" && !work.cancelled) ||
-      (type === "not-begun" && !this.#leaving) ||
+      (type === "not-begun" && this.#takesMore) ||
       (work.called && nothingRan.has(type))
     ) {
       throw new ProtocolError("out-of-order");
@@ -305,6 +316,10 @@ export class Session {
     if (outcome.type === "environment" && outcome.state.length > work.stateBytes) throw new ProtocolError("too-large");
     this.#work.delete(id);
     return ended;
+  }
+
+  get #takesMore(): boolean {
+    return !this.#leaving && !this.#wornOut;
   }
 
   #expect(id: number): Work {
@@ -319,7 +334,7 @@ export class Session {
     message: Buffer,
     tail?: Uint8Array,
   ): { readonly run: number; readonly frames: Frame[] } {
-    if (this.#leaving) throw new Error("The worker is leaving and takes nothing more");
+    if (!this.#takesMore) throw new Error("The worker is leaving and takes nothing more");
     let run = this.lastRun;
     // After 2^32 runs the ids start over, and a long one may still have its own.
     do run = run === MAX_U32 ? 1 : run + 1;

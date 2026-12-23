@@ -148,7 +148,7 @@ export class Pool implements Owner, StateOwner {
       new IsotapeError(
         "ISOTAPE_WORKER_START_FAILED",
         `No worker process took the run: ${run.handed}, one after another, were about to end when it came. ` +
-          "Nothing of the program ran. Programs of the same process that do not stop at their limit cause this.",
+          "Nothing of the program ran. Programs of the same process that do not stop at their limit, or that leave much behind in it, cause this.",
       ),
     );
   }

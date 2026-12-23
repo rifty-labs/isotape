@@ -35,6 +35,7 @@ const texts = new Map<number, string>();
 let tenant: string | undefined;
 let nextCall = 1;
 let leaving = false;
+let wornOut = false;
 let greeted = false;
 /** Calls whose answers it does not check: for runs it had not read about, and with one id for two. */
 const loose = new Set<number>();
@@ -228,6 +229,7 @@ const attacks: ((run: Run) => void)[] = [
   () => (output.write(Buffer.alloc(1 + random.below(HEADER_BYTES - 1), Kind.call)), setImmediate(() => process.exit())),
   // It leaves, goes on with the runs it has, and hands back what comes.
   () => leave(),
+  () => wearOut(),
   // It stops reading for good, or for a moment.
   () => input.pause(),
   () => (input.pause(), (deaf = true)),
@@ -249,6 +251,11 @@ const attack = (run: Run) => random.pick(random.below(3) > 0 ? favourites : atta
 function leave(): void {
   if (!leaving) send(Kind.leaving, 0);
   leaving = true;
+}
+
+function wearOut(): void {
+  if (!leaving && !wornOut) send(Kind.wornOut, 0);
+  wornOut = true;
 }
 
 function act(run: Run): void {
@@ -306,7 +313,7 @@ function onStart(id: number, message: Reader): void {
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
   const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false };
-  if (leaving && random.below(4) > 0) return end(run, nothing(8));
+  if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
   runs.set(id, run);
   if (greeted) act(run);
 }

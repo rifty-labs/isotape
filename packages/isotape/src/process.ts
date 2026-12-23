@@ -89,6 +89,7 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Also those that were taken back before they were sent. */
   #taken = 0;
   /** Since when it takes no more runs. */
+  #isLeaving = false;
   #leavingSince = Infinity;
   #awake = true;
 
@@ -151,10 +152,10 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** Whether it will take no more runs, ever. */
   get isLeaving(): boolean {
-    return this.#leavingSince < Infinity;
+    return this.#isLeaving;
   }
 
-  /** Whether it is about to be gone. One that is leaving may first go on for seconds with the runs it has. */
+  /** Whether it is about to be gone. One that is leaving may first go on with the runs it has. */
   get isEnding(): boolean {
     return this.#child.isEnding || (this.isLeaving && this.idle);
   }
@@ -351,8 +352,8 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   message(message: WorkMessage): void {
-    if (message.type === "leaving") {
-      this.ending();
+    if (message.type === "leaving" || message.type === "worn-out") {
+      this.#leaves(message.type === "leaving" ? performance.now() : Infinity);
       if (this.idle) this.end();
       return;
     }
@@ -410,10 +411,16 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   ending(): void {
-    // One that was leaving already could go on with its runs. From now on its place can go to the next run. If it had
-    // no run, that was so before, and the pool looks once for nothing.
+    this.#leaves(performance.now());
+  }
+
+  /** Takes no more runs, and those it has may go on for some seconds after `since`. */
+  #leaves(since: number): void {
+    this.#leavingSince = Math.min(this.#leavingSince, since);
+    // One that was leaving already could go on with its runs. If it is ending, its place can go to the next run from now
+    // on. If it had no run, that was so before, and the pool looks once for nothing.
     if (this.isLeaving) return this.#owner.moved();
-    this.#leavingSince = performance.now();
+    this.#isLeaving = true;
     this.#owner.leaving(this);
   }
 

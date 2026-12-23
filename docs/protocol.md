@@ -66,6 +66,7 @@ twice that.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
 | 20 | `leaving` | 0 | |
+| 21 | `worn-out` | 0 | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -80,7 +81,7 @@ string, or `2` and a double. The outcomes:
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
-| 8 | not begun | nothing of it has begun or will | both, after `leaving` |
+| 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
@@ -108,11 +109,11 @@ notices. The service ends the process as soon as nothing is left in it. The work
 more may be under way to it; but 10 seconds after it lost the program it ends in any case, and what has not
 finished is lost.
 
-There is one more reason for `leaving`: programs that are gone have left too much in V8 that it never gives back.
-So far that is the types that WebAssembly modules define, the code V8 makes for calls from WebAssembly to
-JavaScript, and working memory. Then no program is lost, and there is no deadline: the runs
-that have begun end by themselves, however long they take. If a program is lost later, the 10 seconds begin
-then, without a second `leaving`.
+**Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
+that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
+Then the worker says `worn-out`. All is as after `leaving`, but no program is lost and there is no deadline: the
+runs that have begun have all the time of their limits. If a program is lost later, `leaving` still comes, and the 10
+seconds begin then.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
@@ -151,7 +152,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving`; a second `leaving`; `unavailable` after a `call`, `ended` or `leaving`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|

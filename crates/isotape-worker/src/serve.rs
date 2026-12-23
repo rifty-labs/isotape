@@ -88,7 +88,10 @@ impl Outlet for Line {
     }
 
     fn worn_out(&self) {
-        self.say_leaving();
+        let mut open = self.worker.lock();
+        if open.session.wear_out() {
+            self.worker.outbox.send_first(Kind::WornOut, 0);
+        }
     }
 
     fn ended(&self, mut body: Vec<u8>) {

@@ -34,7 +34,12 @@ export interface Place {
   readonly idleSince: number;
   /** Whether the system has started it, and it has said that it can run programs. */
   readonly isReady: boolean;
-  /** Since when it takes no more runs. It may go on for seconds with those it has. */
+  /** Whether it takes no more runs. */
+  readonly isLeaving: boolean;
+  /**
+   * Since when it is leaving over a program that did not stop: it may go on for seconds with the runs it has. `Infinity`
+   * without one. Those of a process that is worn out have all their time.
+   */
   readonly leavingSince: number;
   /** Whether it is about to be gone. */
   readonly isEnding: boolean;
@@ -248,8 +253,8 @@ function fits<R extends Work>({ next }: Tenant<R>, { heapMiB }: Place): boolean 
 }
 
 /** Whether it has runs that begin when it is ready. Nobody knows yet when they end. */
-function isStarting({ isReady, leavingSince, runs }: Place): boolean {
-  if (isReady || leavingSince < Infinity) return false;
+function isStarting({ isReady, isLeaving, runs }: Place): boolean {
+  if (isReady || isLeaving) return false;
   for (const { stoppedAt } of runs) if (stoppedAt === Infinity) return true;
   return false;
 }
@@ -289,8 +294,7 @@ function roomOf<R extends Work, P extends Place>(
   for (const process of processes) {
     // Another one has its place already.
     if (process.successor !== undefined) continue;
-    const { domain, idle, isEnding } = process;
-    const isLeaving = process.leavingSince < Infinity;
+    const { domain, idle, isLeaving, isEnding } = process;
     if (isLeaving && !isEnding) leaving.add(domain);
     const owner = rules.shared || (open.get(domain) ?? process) !== process ? undefined : tenants.get(domain);
     others.push({
