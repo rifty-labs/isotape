@@ -39,8 +39,8 @@ pub const V8_FLAGS: &[&str] = &[
 
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
-/// What V8 is told before its first isolate. Apart from [`start`] only the baseline of `bench` calls
-/// this, so that the two cannot differ in anything but `flags`. Once per process.
+/// How V8 is configured, once per process, and nothing that isotape adds to V8: that belongs into
+/// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
 #[doc(hidden)]
 pub fn set_up(flags: &[&str]) {
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
