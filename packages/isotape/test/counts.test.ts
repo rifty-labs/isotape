@@ -126,7 +126,9 @@ test("large bytes have one place in the service on their way in, and three on th
   const large = 1 << 20;
   /** What `work` takes for arrays, in times `large`. A copy needs a place, so none goes unseen, however it is made. */
   const places = async (work: () => Promise<unknown>) => {
-    // Now, so that none comes while `work` goes on and gives places back.
+    // Now, so that none comes while `work` goes on and gives places back. V8 frees them on another thread after a
+    // collection, and waits for that before the next one.
+    collect();
     collect();
     const before = process.memoryUsage().arrayBuffers;
     await work();
