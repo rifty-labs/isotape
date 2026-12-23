@@ -3,7 +3,7 @@ import { IsotapeError } from "./errors.ts";
 import { Line } from "./line.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { inNoContext, ObjectIds, type Owner, WorkerProcess } from "./process.ts";
-import { Run } from "./run.ts";
+import { type Link, Run } from "./run.ts";
 import { nextStep, type Step, type Waiting } from "./schedule.ts";
 import type { RunResult } from "./types.ts";
 
@@ -89,15 +89,7 @@ export class Pool implements Owner {
   run(request: RunRequest): Promise<RunResult> {
     const run = new Run(request, this.#accepted++);
     const { signal } = request;
-    if (signal !== undefined) {
-      run.listener = addAbortListener(signal, () => {
-        // Not accepted yet: `aborted` below tells.
-        if (!this.#runs.has(run)) return;
-        this.#ask(() => this.#cancel(run));
-        // Many may be cancelled at once, and one look is enough for all.
-        this.#updateSoon ??= setImmediate(() => this.update());
-      });
-    }
+    if (signal !== undefined) run.listener = this.#listen(signal, run.link);
     const aborted = signal?.aborted;
     // All before this can throw, or call hooks of the service. One that closes the pool must find the run in
     // `#runs`, or have the run refused. From here on the run is accepted, and the caller gets its promise.
@@ -118,6 +110,18 @@ export class Pool implements Owner {
     if (cancelRuns) this.#ask(() => [...this.#runs].forEach((run) => this.#cancel(run)));
     this.update();
     return this.#closing.promise;
+  }
+
+  /** Apart from `run`: the signal may live on and keep the listener, which must hold nothing of a settled run. */
+  #listen(signal: AbortSignal, link: Link): Disposable {
+    return addAbortListener(signal, () => {
+      const { run } = link;
+      // Settled, or not accepted yet: `aborted` in `run` tells.
+      if (run === undefined || !this.#runs.has(run)) return;
+      this.#ask(() => this.#cancel(run));
+      // Many may be cancelled at once, and one look is enough for all.
+      this.#updateSoon ??= setImmediate(() => this.update());
+    });
   }
 
   #cancel(run: Run): void {

@@ -149,8 +149,9 @@ export function broken(pool: Pool): string[] {
       }
       if (kind === Kind.start) must(runs.get(id)?.settled !== true, "a settled run waits to be sent");
     }
-    // Only a run that is refused leaves one behind. It keeps no place, so many in a row could leave more than this
-    // for a moment; it takes messages of 4 GiB, and the rounds do not refuse so many.
+    // The store let go of them when the pipe had a part. Few runs do that: a cancelled one, whose text began to go
+    // out later, and one that is refused. Those keep no place, so many refused in a row could leave more than this for
+    // a moment; it takes messages of 4 GiB, and the rounds do not refuse so many.
     must(left <= 2 * TEXT_BYTES, "texts that nothing names wait for the pipe, and more and more of them");
   }
 

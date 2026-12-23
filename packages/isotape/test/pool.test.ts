@@ -487,6 +487,7 @@ test("a signal that cannot be let go of ends its run all the same, and none besi
   beside.end();
   assert.equal((await beside.result).status, "ok");
   await isotape.close();
+  await assert.rejects(run("a", { signal }), { code: "ISOTAPE_CLOSED" });
 });
 
 test("an error in the middle of the pool's work reaches the caller, and the pool goes on", time, async (t) => {

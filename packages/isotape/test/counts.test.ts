@@ -306,3 +306,19 @@ test("a text that stays keeps nothing of the runs that used it", time, async (t)
   assert.equal(await left([kept]), 0);
   assert.equal(workers().length, 1);
 });
+
+test("a signal that lives on, and cannot be let go of, keeps nothing of the runs that had it", time, async (t) => {
+  const { run } = open(t);
+  const { signal } = new AbortController();
+  signal.removeEventListener = () => {
+    throw new Error("no removal");
+  };
+  const first = async () => {
+    const host = { unused: () => 1 };
+    assert.equal((await run("a", { host, signal })).status, "ok");
+    return new WeakRef(host.unused);
+  };
+  const kept = await first();
+  assert.equal(await left([kept]), 0);
+  assert.equal(signal.aborted, false);
+});

@@ -69,8 +69,8 @@ export interface IsotapeOptions {
   wait for all of it, also while it is at its own maximum: a process stays for the runs of its tenant that came
   first. Keep `maxRunsPerTenant` well below `maxRuns`, also when you lower that, and `maxProcesses`
   above the number of tenants at work at once. The queue has no maximum length, and each run holds
-  its input and the source texts you gave it until it ends: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
-  limits.
+  its input and the source texts you gave it until it ends: to give up on a waiting run, pass a `signal`. Waiting
+  never counts against the program's limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
   collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
@@ -342,7 +342,7 @@ Where to look first, without reading a message:
 | `'error'`, `hostErrors` empty | the program | 422 with `error.message` |
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'`, `waitingFor` empty | the program | 422 with `limit` |
-| `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one was at work when the time was up | 504, and log `waitingFor` |
+| `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one had been called and had not answered | 504, and log `waitingFor` |
 | `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
@@ -368,7 +368,9 @@ call open and wait for the time to run out. Do not bill anybody on them.
   incomplete, or empty.
 - For a run cancelled before it started, `wallMs` and `cpuMs` are 0.
 - `waitingFor` names a function once, however many of its calls were open. It is made when your service reads the
-  end of the run. A function that keeps the event loop busy past the limit and then answers is not in it.
+  end of the run, so a busy event loop makes it inexact. A function that kept the loop busy past the limit and then
+  answered is missing, unless another call of it is open: an empty list does not prove that your functions were
+  quick. And one that was called but had not begun is named.
 - `reason` ends with the last line the worker process wrote about itself. A program that broke V8 can write
   one too, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 

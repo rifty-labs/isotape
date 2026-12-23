@@ -30,11 +30,12 @@ const request = (over: Partial<RunOptions> = {}) => readRunOptions({ tenant: "a"
 
 function open(t: TestContext, name: string) {
   const pool = new Pool(readPoolOptions({}), attacker(name));
-  const seen = watchSteps(t);
+  // Before `watchSteps`, which looks until its own hook, so that it sees the close too.
   t.after(async () => {
     await pool.close(true);
     assert.deepEqual(seen.wrong, []);
   });
+  const seen = watchSteps(t);
   return (over?: Partial<RunOptions>) => pool.run(request(over));
 }
 
