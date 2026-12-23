@@ -228,6 +228,30 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
   await gone;
 });
 
+test("the place of a process that was leaving goes to the next run as soon as it is ended", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("stays"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const first = pool.run(request());
+  const [old] = pool.state.processes;
+  await until(() => old!.isLeaving);
+  const second = pool.run(request({ tenant: "b" }));
+  assert.equal(pool.state.processes.size, 1);
+  const late = performance.now() + 10_100;
+  old!.check(late);
+  old!.check(late + 1000);
+  // It is not gone yet: the pool hears of that later.
+  const next = old!.successor;
+  assert.ok(next !== undefined && next.domain === "b");
+  assert.equal((await first).status, "lost");
+  await until(() => next.isLeaving);
+  next.end();
+  assert.equal((await second).status, "lost");
+});
+
 test("a run that is cancelled and then handed back is over", time, async (t) => {
   const run = open(t, "too late");
   const controller = new AbortController();

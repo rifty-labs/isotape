@@ -72,7 +72,7 @@ export interface Owner {
   handBack(run: Run): void;
   /** The process takes no more runs. Those in it may still end. */
   leaving(process: WorkerProcess): void;
-  /** Its `busyUntil` is another one now. */
+  /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
   /** The process has ended, and every run in it is settled. */
   gone(process: WorkerProcess): void;
@@ -290,7 +290,9 @@ export class WorkerProcess {
     this.#ending = true;
     this.#why = why;
     this.#outbox.close();
-    this.#leave();
+    // One that was leaving already could go on with its runs. From now on its place can go to the next run.
+    if (this.isLeaving) this.#owner.moved();
+    else this.#leave();
     if (!this.#launched) return this.#finish(null, null);
     const child = this.#child;
     if (child?.pid === undefined) return;
