@@ -301,6 +301,12 @@ reading a value, except for bigints. Reading `start` and `prepare` makes their l
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.
 
+The worker sends the first `call` a program makes at once. It holds back those that follow until the program
+waits, so that calls made together are two writes, or more if they pass 64 KiB. The end of the run takes along
+what is still held. If the program goes on without waiting, a thread sends them after a millisecond, or two if
+it has just looked. A `call` of more than 4096 bytes is not held, since that costs a copy; it goes after what
+was held before it. Answers that the worker reads together wake their program once.
+
 ## The seam to V8
 
 `isotape-protocol` does not know V8. The core gives it two traits. `Source` tells the shape of a

@@ -5,6 +5,7 @@
 //! It must never be shipped. Only the feature `unlocked-for-tests` makes cargo build it, which is off by
 //! default: a plain `cargo build` or `cargo install` does not know it.
 
+mod calls;
 mod end;
 mod outbox;
 mod serve;

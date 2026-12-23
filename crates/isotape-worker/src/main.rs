@@ -1,6 +1,7 @@
 //! The process programs run in. The service starts it and speaks the protocol of
 //! `docs/protocol.md` with it over two pipes.
 
+mod calls;
 mod end;
 mod outbox;
 mod serve;

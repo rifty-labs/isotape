@@ -535,6 +535,8 @@ const result = await isotape.run({
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
 - Calls start in the order the program made them. They may finish in any order.
+- **Calls made together arrive together.** The first is sent at once, the others when the program next waits
+  or ends. If it goes on computing instead, they are sent about a millisecond later.
 - Functions run on your service's event loop. One that computes for a long time holds up every run.
 - They run without a `this`, and in the `AsyncLocalStorage` context of the call of `run` they belong to.
 - A function may call `isotape.run`, but the outer run keeps its place in `maxRuns` and
@@ -893,7 +895,7 @@ also compiles one short script of isotape's.
 | the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
+| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them, and small ones take two writes in all | its argument and its answer, as above |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
