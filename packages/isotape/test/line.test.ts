@@ -3,33 +3,23 @@ import { test } from "node:test";
 import { Line } from "../src/line.ts";
 import { cases } from "./protocol/random.ts";
 
-test("a line is in order, whoever comes, comes back or leaves", () => {
+test("whatever comes, moves and leaves: the first is the one with the lowest order", () => {
   const { count, random } = cases(20_000);
-  const line = new Line<{ order: number }>();
-  let expected: { order: number }[] = [];
-  let order = 0;
+  const line = new Line<number>();
+  const orders = new Map<number, number>();
   for (let i = 0; i < count; i++) {
-    const step = random.below(4);
-    if (step < 2 || expected.length === 0) {
-      const waiter = { order: order++ };
-      line.add(waiter);
-      expected.push(waiter);
+    const item = random.below(60);
+    if (random.below(5) < 3) {
+      // An order of its own for each, as runs have.
+      const order = random.below(1000) * 60 + item;
+      line.set(item, order);
+      orders.set(item, order);
     } else {
-      const waiter = step === 2 ? line.first! : random.pick(expected);
-      assert.equal(line.delete(waiter), true);
-      assert.equal(line.delete(waiter), false);
-      expected = expected.filter((other) => other !== waiter);
-      if (random.below(2) === 0) {
-        line.add(waiter);
-        expected.push(waiter);
-        expected.sort((a, b) => a.order - b.order);
-      }
+      line.delete(item);
+      orders.delete(item);
     }
-    assert.equal(line.first, expected[0]);
+    const [lowest] = [...orders].sort(([, a], [, b]) => a - b);
+    assert.equal(line.first, lowest?.[0]);
+    assert.equal(line.size, orders.size);
   }
-  for (const waiter of expected) {
-    assert.equal(line.first, waiter);
-    line.delete(waiter);
-  }
-  assert.equal(line.first, undefined);
 });

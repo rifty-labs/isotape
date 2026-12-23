@@ -4,7 +4,8 @@ This API is being built. `run` and `close` work from this repository; there is n
 Not there yet: `prepare` and `environment`, `shareBytes`, `cacheDirectory`, and in the program `console`, timers
 and the rest of [what a program finds](#what-a-program-finds). The service refuses its part of these with
 `ISOTAPE_BAD_OPTION`. Also not there yet: isotape does not watch how much memory a worker process keeps or how far
-it grows, and starts none ahead of time. For a first look, read the [README](../README.md).
+it grows, and starts none ahead of time; and it keeps the source texts of programs, but not their compiled form, so
+each run compiles its own. For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -402,7 +403,8 @@ Whole numbers:
   all the same, and its process takes no new runs: the next ones go to a new process. The others in it have 10
   seconds to finish; those that do not are `'lost'`. Until then the program may go on, but only inside its isolate.
 - **Your service does not rely on the worker process for that.** One that does not end a run within 10 seconds
-  of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`.
+  of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. It
+  has 30 seconds more while it has not read all of the `input`.
 - **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
   the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
@@ -704,7 +706,7 @@ const isotape = new Isotape();
 
 const result = await isotape.run({
   tenant: 'customer-42',
-  code: 'export default () => new Promise((resolve) => setTimeout(resolve, 5000))',
+  code: 'export default () => { for (;;); }',
   signal: AbortSignal.timeout(100),
 }); // result.status is 'cancelled'
 

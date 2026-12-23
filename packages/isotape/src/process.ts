@@ -18,6 +18,8 @@ const TENANTS = 10_000;
 /** How long a worker may take for what it does in moments. Then the process is ended. */
 const START_MS = 30_000;
 const STALL_MS = 30_000;
+/** For the input of a run, on top of its wall limit. */
+const SEND_MS = 30_000;
 /** A worker ends a program that ignores its limit itself, after one second. This is for one that does not. */
 const LATE_MS = 10_000;
 /** It is late only if it still is this long after that was seen: what it sent may wait to be read. */
@@ -180,9 +182,10 @@ export class WorkerProcess {
     for (const text of texts) text.unsent++;
     run.start = this.#outbox?.send(frames, texts.map((text) => text.message), () => {
       for (const text of texts) text.unsent--;
+      this.#dropTexts();
       this.#setDeadline(run);
     });
-    this.#dropTexts();
+    this.#setDeadline(run);
     if (!this.#awake) (this.#child?.stdout as Socket | undefined)?.ref();
     this.#awake = true;
   }
@@ -199,7 +202,8 @@ export class WorkerProcess {
     const frames = this.#session.cancel(run.id);
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
-    this.#outbox?.send(frames, [run.start], () => this.#setDeadline(run));
+    this.#outbox?.send(frames, [run.start]);
+    this.#setDeadline(run);
   }
 
   /** Ends the process now. Runs in it are lost, for the reason given. */
@@ -231,15 +235,16 @@ export class WorkerProcess {
     if (!this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     if (now - this.#leavingSince > LATE_MS) return "A program in it did not stop.";
-    for (const run of this.#runs.values()) {
-      if (!run.settled && now > run.deadline) return "A program in it did not stop.";
-    }
+    // Also for a run that has ended and whose answers it does not take: that one still has its place.
+    for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     return undefined;
   }
 
+  /** Again after each step of the run. A worker that reads slowly must not put it off. */
   #setDeadline(run: Run): void {
-    if (!this.#ready || run.start?.sent !== true) return;
-    const time = run.cancelled ? 0 : run.request.limits.wallMs;
+    if (!this.#ready) return;
+    const { cancelled, settled, start, request } = run;
+    const time = cancelled || settled ? 0 : request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
     run.deadline = Math.min(run.deadline, performance.now() + time + LATE_MS);
   }
 
@@ -335,6 +340,7 @@ export class WorkerProcess {
       return;
     }
     if (run.unsent === 0) this.#free(run);
+    else this.#setDeadline(run);
   };
 
   async #answer(run: Run, call: Call): Promise<void> {

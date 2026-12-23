@@ -22,23 +22,18 @@ interface Tenant {
 class Domain {
   readonly name: string;
   readonly tenants = new Map<string, Tenant>();
+  /** Those with a run waiting that are not at their maximum, in the order of that run. */
+  readonly ready = new Line<Tenant>();
   /** The one that takes its runs. */
   process: WorkerProcess | undefined;
-  /** Its run that is next. None if each tenant with a run waiting is at its maximum. */
-  next: Run | undefined;
 
   constructor(name: string) {
     this.name = name;
   }
 
-  /** After every change of its tenants. */
-  refresh(maxRunsPerTenant: number): void {
-    this.next = undefined;
-    for (const { waiting, running } of this.tenants.values()) {
-      const { first } = waiting;
-      if (first === undefined || running >= maxRunsPerTenant) continue;
-      if (this.next === undefined || first.order < this.next.order) this.next = first;
-    }
+  /** Its run that is next. None if each tenant with a run waiting is at its maximum. */
+  get next(): Run | undefined {
+    return this.ready.first?.waiting.first;
   }
 }
 
@@ -48,8 +43,10 @@ export class Pool implements Owner {
   readonly #options: PoolOptions;
   readonly #binary: string;
   readonly #domains = new Map<string, Domain>();
-  /** Those whose `next` is a run. */
-  readonly #ready = new Set<Domain>();
+  /** Those with a `next` and a process: no more than there may be processes. */
+  readonly #housed = new Set<Domain>();
+  /** Those with a `next` and no process, in the order of `next`. There may be any number. */
+  readonly #unhoused = new Line<Domain>();
   readonly #processes = new Set<WorkerProcess>();
   #draining = 0;
   /** Accepted and not settled. */
@@ -81,7 +78,7 @@ export class Pool implements Owner {
     if (signal !== undefined) {
       run.listener = addAbortListener(signal, () => {
         this.#cancel(run);
-        // Many may be cancelled at once, and each look costs as much as there are tenants waiting.
+        // Many may be cancelled at once, and one look is enough for all.
         this.#updateSoon ??= setImmediate(() => this.#update());
       });
     }
@@ -129,7 +126,7 @@ export class Pool implements Owner {
     const domain = this.#domains.get(process.domain);
     if (domain?.process === process) {
       domain.process = undefined;
-      this.#forget(domain);
+      this.#sort(domain);
     }
     this.#update();
   }
@@ -152,22 +149,28 @@ export class Pool implements Owner {
     const { tenant: name } = run.request;
     let tenant = domain.tenants.get(name);
     if (tenant === undefined) domain.tenants.set(name, (tenant = { waiting: new Line(), running: 0 }));
-    tenant.waiting.add(run);
+    tenant.waiting.set(run, run.order);
     this.#refresh(domain, run);
   }
 
   /** After a change of the run's tenant. */
   #refresh(domain: Domain, { request }: Run): void {
     const tenant = domain.tenants.get(request.tenant)!;
-    if (tenant.running === 0 && tenant.waiting.first === undefined) domain.tenants.delete(request.tenant);
-    domain.refresh(this.#options.maxRunsPerTenant);
-    if (domain.next === undefined) this.#ready.delete(domain);
-    else this.#ready.add(domain);
-    this.#forget(domain);
+    const { first } = tenant.waiting;
+    if (first === undefined || tenant.running >= this.#options.maxRunsPerTenant) domain.ready.delete(tenant);
+    else domain.ready.set(tenant, first.order);
+    if (tenant.running === 0 && first === undefined) domain.tenants.delete(request.tenant);
+    this.#sort(domain);
   }
 
-  #forget(domain: Domain): void {
-    if (domain.tenants.size === 0 && domain.process === undefined) this.#domains.delete(domain.name);
+  /** After a change of its `next` or its process. */
+  #sort(domain: Domain): void {
+    const { next, process } = domain;
+    if (next !== undefined && process !== undefined) this.#housed.add(domain);
+    else this.#housed.delete(domain);
+    if (next !== undefined && process === undefined) this.#unhoused.set(domain, next.order);
+    else this.#unhoused.delete(domain);
+    if (domain.tenants.size === 0 && process === undefined) this.#domains.delete(domain.name);
   }
 
   #leavePlace(run: Run): void {
@@ -177,7 +180,7 @@ export class Pool implements Owner {
     this.#running--;
     tenant.running--;
     if (run.settled) this.#runs.delete(run);
-    else tenant.waiting.add(run);
+    else tenant.waiting.set(run, run.order);
     this.#refresh(domain, run);
   }
 
@@ -201,20 +204,16 @@ export class Pool implements Owner {
 
   #startRuns(): void {
     while (this.#running < this.#options.maxRuns) {
-      let first: Domain | undefined;
-      for (const domain of this.#ready) {
-        if (first !== undefined && first.next!.order < domain.next!.order) continue;
-        if (this.#hasPlace(domain)) first = domain;
+      let first = this.#processes.size < this.#options.maxProcesses ? this.#unhoused.first : undefined;
+      for (const domain of this.#housed) {
+        const { process, next } = domain;
+        if (first !== undefined && first.next!.order < next!.order) continue;
+        // A run that has to wait for heap holds back the later ones, or it might wait for ever.
+        if (!process!.draining && process!.fits(next!)) first = domain;
       }
       if (first === undefined) return;
       this.#start(first, first.next!);
     }
-  }
-
-  #hasPlace({ process, next }: Domain): boolean {
-    if (process === undefined) return this.#processes.size < this.#options.maxProcesses;
-    // A run that has to wait for heap holds back the later ones, or it might wait for ever.
-    return !process.draining && process.fits(next!);
   }
 
   #start(domain: Domain, run: Run): void {
@@ -247,35 +246,23 @@ export class Pool implements Owner {
    */
   #makeRoom(): void {
     const full = this.#processes.size >= this.#options.maxProcesses;
-    if (this.#draining === 0 && (!full || this.#ready.size === 0)) return;
-    let wanted = 0;
-    if (full) for (const { process } of this.#ready) if (process === undefined) wanted++;
-    for (const process of this.#processes) if (process.isLeaving) wanted--;
+    let wanted = full ? this.#unhoused.size : 0;
+    if (this.#draining === 0 && wanted === 0) return;
+    const rest: WorkerProcess[] = [];
     for (const process of this.#processes) {
-      if (!process.draining || process.isLeaving) continue;
-      if (wanted > 0) {
-        wanted--;
-        if (process.idle) process.end();
-      } else {
-        this.#drain(process, false);
+      if (process.isLeaving) wanted--;
+      else rest.push(process);
+    }
+    // Chosen anew each time: another one may have become idle before the one that was to make room.
+    for (const process of rest.sort(roomSooner)) {
+      const goes = wanted-- > 0;
+      if (goes && process.idle) process.end();
+      else if (goes !== process.draining) {
+        process.draining = goes;
+        this.#draining += goes ? 1 : -1;
         this.#changed = true;
       }
     }
-    for (; wanted > 0; wanted--) {
-      let best: WorkerProcess | undefined;
-      for (const process of this.#processes) {
-        if (process.draining || process.isLeaving) continue;
-        if (best === undefined || roomSooner(process, best)) best = process;
-      }
-      if (best === undefined) return;
-      if (best.idle) best.end();
-      else this.#drain(best, true);
-    }
-  }
-
-  #drain(process: WorkerProcess, draining: boolean): void {
-    process.draining = draining;
-    this.#draining += draining ? 1 : -1;
   }
 
   /** What becomes of a process that has nothing to do. */
@@ -298,8 +285,10 @@ export class Pool implements Owner {
   };
 }
 
-/** Whether `a` is idle for longer, or will be idle first. */
-function roomSooner(a: WorkerProcess, b: WorkerProcess): boolean {
-  if (a.idle !== b.idle) return a.idle;
-  return a.idle ? a.idleSince < b.idleSince : a.busyUntil < b.busyUntil;
+/** First the longest idle, then those that get no new runs already, then the one that will be idle first. */
+function roomSooner(a: WorkerProcess, b: WorkerProcess): number {
+  if (a.idle !== b.idle) return a.idle ? -1 : 1;
+  if (a.idle) return a.idleSince - b.idleSince;
+  if (a.draining !== b.draining) return a.draining ? -1 : 1;
+  return a.busyUntil - b.busyUntil;
 }

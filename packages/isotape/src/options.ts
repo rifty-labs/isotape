@@ -112,6 +112,8 @@ export function notYet(what: string): IsotapeError {
 
 function checkNames(options: object, what: string, prefix: string, allowed: readonly string[]): void {
   if (typeof options !== "object" || options === null) throw badOption(`${what} must be an object, not ${show(options)}.`);
+  // The names in a `Map` or an array would not be seen, and a limit in it ignored.
+  if (!isPlain(Object.getPrototypeOf(options))) throw badOption(`${what} must be a plain object, like \`{}\`.`);
   for (const name of Object.keys(options)) {
     if (!allowed.includes(name)) {
       throw badOption(`\`${prefix}${cut(name)}\` is not an option. Allowed: ${allowed.join(", ")}.`);

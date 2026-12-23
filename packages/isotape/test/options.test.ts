@@ -45,6 +45,8 @@ test("`run` rejects a wrong option, and starts no process for it", async () => {
       "`host` is an object. Allowed: an object with your functions by name, as a plain object.",
     ],
     [{ limits: 5 }, "`limits` must be an object, not 5."],
+    [{ limits: new Map([["cpuMs", 1]]) }, "`limits` must be a plain object, like `{}`."],
+    [{ limits: [] }, "`limits` must be a plain object, like `{}`."],
     [
       { limits: { heapMb: 64 } },
       "`limits.heapMb` is not an option. Allowed: heapMiB, buffersMiB, cpuMs, wallMs, outputBytes, valueBytes, hostCalls.",

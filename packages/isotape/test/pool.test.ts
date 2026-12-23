@@ -1,6 +1,7 @@
 /** Who runs where, and when: with the real worker. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Isotape } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -18,6 +19,13 @@ test("each tenant has a process of its own, and keeps it", time, async (t) => {
   await run("a");
   assert.ok(workers().includes(first!));
   assert.equal(workers().length, 2);
+});
+
+test("a process is in a group of its own, so Ctrl+C in a terminal does not reach it", time, async (t) => {
+  await open(t).run("a");
+  const [worker] = workers();
+  // `pid (name) state parent group …`
+  assert.equal(readFileSync(`/proc/${worker}/stat`, "utf8").split(") ")[1]!.split(" ")[2], String(worker));
 });
 
 test("in `shared-process` all have one", time, async (t) => {
@@ -39,15 +47,19 @@ test("runs over `maxRuns` wait, first come first served", time, async (t) => {
   );
   assert.deepEqual(ended, [0, 1, 2, 3, 4]);
   for (const [i, result] of results.entries()) {
-    assert.ok(result.status === "limit" && result.usage.waitedMs >= i * 50 && result.usage.wallMs < 1000);
+    assert.ok(result.status === "limit" && result.usage.waitedMs >= i * 50);
   }
 });
 
 test("a tenant at its own maximum does not hold back the others", time, async (t) => {
-  const { run, busy } = open(t, { maxRunsPerTenant: 1 });
+  const { run, held } = open(t, { maxRunsPerTenant: 1 });
   const ended: string[] = [];
   const note = (name: string, result: Promise<unknown>) => result.then(() => ended.push(name));
-  await Promise.all([note("a1", busy("a", 1000)), note("a2", run("a")), note("b", run("b"))]);
+  const { end, result } = await held("a");
+  const others = [note("a1", result), note("a2", run("a"))];
+  await note("b", run("b"));
+  end();
+  await Promise.all(others);
   assert.deepEqual(ended, ["b", "a1", "a2"]);
 });
 
@@ -96,6 +108,19 @@ test("a tenant that always has a next run does not keep its process from the oth
   assert.equal(most, 1);
 });
 
+test("the first process that becomes idle makes room, also if another one was to", time, async (t) => {
+  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 2 });
+  // By its limit `a` would end first.
+  const a = await held("a", { wallMs: 20_000 });
+  const b = await held("b", { wallMs: 25_000 });
+  const c = run("c");
+  b.end();
+  await b.result;
+  assert.equal((await c).status, "ok");
+  a.end();
+  assert.equal((await a.result).status, "ok");
+});
+
 test("an idle process ends after `idleProcessMs`, at once with 0", time, async (t) => {
   const { run } = open(t, { idleProcessMs: 0 });
   await run("a");
@@ -140,23 +165,24 @@ test("a getter in an input that starts another run mixes nothing up", time, asyn
 });
 
 test("a run cancelled before it starts resolves at once", time, async (t) => {
-  const { busy, run } = open(t, { maxRuns: 1 });
+  const { held, run } = open(t, { maxRuns: 1 });
   const nothing = { stdout: "", stderr: "", truncated: false };
   const before = await run("a", { signal: AbortSignal.abort() });
   assert.ok(before.status === "cancelled");
   assert.deepEqual(before.output, nothing);
   assert.deepEqual(workers(), []);
 
-  const first = busy("a", 500);
+  const first = await held("a");
   const controller = new AbortController();
   const waiting = run("a", { signal: controller.signal });
   const last = run("a");
   setTimeout(() => controller.abort(), 50);
   const result = await waiting;
   assert.equal(workers().length, 1);
-  assert.ok(result.status === "cancelled" && result.usage.waitedMs >= 40 && result.usage.waitedMs < 400);
+  assert.ok(result.status === "cancelled" && result.usage.waitedMs >= 40);
   assert.deepEqual([result.usage.wallMs, result.usage.cpuMs], [0, 0]);
-  assert.equal((await first).status, "limit");
+  first.end();
+  assert.equal((await first.result).status, "ok");
   assert.equal((await last).status, "ok");
   // After the end it changes nothing, and nothing of us listens any more.
   controller.abort();

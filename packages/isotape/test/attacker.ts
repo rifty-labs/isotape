@@ -31,13 +31,15 @@ const call = (run: number, id: number) =>
   });
 const ok = new Uint8Array(2);
 
-function onStart(does: (run: number) => void): void {
+const onStart = (does: (run: number) => void) => on(Kind.start, does);
+
+function on(what: number, does: (run: number) => void): void {
   const reader = new FrameReader();
   input.on("data", (chunk: Buffer) =>
     reader.receive(
       chunk,
       () => Infinity,
-      (kind, id) => void (kind === Kind.start && does(id)),
+      (kind, id) => void (kind === what && does(id)),
     ),
   );
 }
@@ -47,6 +49,17 @@ const attacks: Record<string, () => void> = {
   "silent": () => {},
   /** Takes runs and never ends them. */
   "endless": () => (send(Kind.hello, 0, writeHello), onStart(() => {})),
+  /** Reads nothing, or no more than it has to. */
+  "deaf": () => send(Kind.hello, 0, writeHello),
+  /** Ends its run once it has called, and does not read the answer. */
+  "holds": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      input.pause();
+      call(run, 1);
+      setTimeout(ended, 200, run, ok);
+    });
+  },
   /** Ends runs it has not read. */
   "early": () => {
     send(Kind.hello, 0, writeHello);
@@ -85,6 +98,19 @@ const attacks: Record<string, () => void> = {
     send(Kind.unavailable, 0, (writer) => {
       writer.u8(0);
       writer.string("seccomp\n is missing");
+    });
+  },
+  /** Leaves, and does not end its run. */
+  "stays": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => send(Kind.leaving, 0));
+  },
+  /** Hands back a run when it is cancelled. */
+  "too late": () => {
+    send(Kind.hello, 0, writeHello);
+    on(Kind.cancel, (run) => {
+      send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(8));
     });
   },
   /** Hands back every run. */

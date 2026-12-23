@@ -8,8 +8,8 @@ export interface Outgoing {
 }
 
 interface Entry extends Outgoing {
-  readonly frames: readonly Frame[];
-  readonly onSent: (() => void) | undefined;
+  frames: readonly Frame[];
+  onSent: (() => void) | undefined;
   sent: boolean;
   next: number;
   /** Messages that have to be sent before this one. */
@@ -81,9 +81,13 @@ export class Outbox {
   };
 
   #done(entry: Entry): void {
+    const { onSent, followers = [] } = entry;
     entry.sent = true;
-    entry.onSent?.();
-    for (const follower of entry.followers ?? []) {
+    // A text's entry is kept as long as the text. It must not keep the runs that waited for it, and their inputs.
+    entry.frames = [];
+    entry.onSent = entry.followers = undefined;
+    onSent?.();
+    for (const follower of followers) {
       if (--follower.waitsFor === 0) this.#turns.push(follower);
     }
   }

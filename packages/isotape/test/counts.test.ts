@@ -2,11 +2,14 @@
 import assert from "node:assert/strict";
 import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { open } from "./open.ts";
+import { until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
@@ -104,4 +107,36 @@ test("a process keeps 8 MiB of texts; the one not used for longest leaves first 
   assert.deepEqual(take().sent, ["start"]);
   assert.equal(await value(1), 1);
   assert.deepEqual(take().sent.sort(), ["release", "start", "text"]);
+});
+
+test("a text larger than the store does not stay in it", time, async (t) => {
+  const { run } = open(t);
+  const code = `export default 1; //${"x".repeat(8 << 20)}`;
+  await run("a");
+  const take = watch(t);
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await run("a", { code })).status, "ok");
+    assert.deepEqual(take().sent, i === 0 ? ["text", "start", "release", "release"] : ["text", "start", "release"]);
+  }
+});
+
+test("a text does not leave before the `start` that names it", time, async (t) => {
+  const { run } = open(t);
+  const code = (i: number) => `export default ${i}; //${"x".repeat(5 << 20)}`;
+  const [first, second] = await Promise.all([run("a", { code: code(1), input: new Uint8Array(50 << 20) }), run("a", { code: code(2) })]);
+  assert.deepEqual([first.status, second.status], ["ok", "ok"]);
+});
+
+test("a text that stays keeps nothing of the runs that used it", time, async (t) => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc") as () => void;
+  const { run } = open(t);
+  const first = async () => {
+    const host = { unused: () => 1 };
+    assert.equal((await run("a", { host })).status, "ok");
+    return new WeakRef(host.unused);
+  };
+  const kept = await first();
+  await until(() => (collect(), kept.deref() === undefined));
+  assert.equal(workers().length, 1);
 });

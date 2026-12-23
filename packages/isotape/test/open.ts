@@ -1,5 +1,5 @@
 import type { TestContext } from "node:test";
-import { Isotape, type IsotapeOptions, type RunOptions, type RunResult } from "isotape";
+import { Isotape, type IsotapeOptions, type Limits, type RunOptions, type RunResult } from "isotape";
 
 /** An `Isotape` that ends with the test, and shorter ways to use it. */
 export function open(t: TestContext, options?: IsotapeOptions) {
@@ -10,5 +10,13 @@ export function open(t: TestContext, options?: IsotapeOptions) {
   /** A run that takes `wallMs`. */
   const busy = (tenant: string, wallMs: number, over: Partial<RunOptions> = {}) =>
     run(tenant, { code: "for (;;);", limits: { wallMs, cpuMs: wallMs }, ...over });
-  return { isotape, run, busy };
+  /** A run that has begun, and goes on until `end` is called. */
+  const held = async (tenant: string, limits: Limits = { wallMs: 20_000 }) => {
+    const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const host = { wait: () => (began.resolve(), end.promise) };
+    const result = run(tenant, { code: "export default (_, host) => host.wait()", host, limits });
+    await began.promise;
+    return { end: end.resolve, result };
+  };
+  return { isotape, run, busy, held };
 }
