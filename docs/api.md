@@ -259,7 +259,7 @@ export interface ErrorResult extends ResultBase {
   readonly usage: Usage;
 }
 
-/** The program reached a limit and was stopped. */
+/** The program reached a limit and was stopped, or the programs of its process held too much memory together. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value';
@@ -325,7 +325,7 @@ Where to look first, without reading a message:
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'`, `waitingFor` empty | the program | 422 with `limit` |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one was at work when the time was up | 504, and log `waitingFor` |
-| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it | 422 with `limit` |
+| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it, and in `'shared-process'` see below | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -333,6 +333,10 @@ Where to look first, without reading a message:
 These are hints, not proof. A program can call your function with an argument it fails on, or leave a slow
 call open and wait for the time to run out. Do not bill anybody on them.
 
+- `'limit'` with `'memory'` in `'shared-process'` can be another tenant's doing: the programs of a process share
+  a [bound](#limits), and the one that was stopped for it may have done nothing wrong. The result does not tell.
+  A repeat may well succeed, if your functions can bear a second call. Where that is not good enough, use
+  the default placement.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it, drove it past its limits or did not stop when told, or the operating system ended it. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
@@ -406,7 +410,8 @@ export interface Limits {
   whoever took the last of it. In the default placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
-  bound, and one of the eight ends.
+  bound, and one of the eight ends. If a program that has to end does not stop before all hold 3 GiB, the
+  process ends as above.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, and its
   process ends as above.
@@ -431,7 +436,8 @@ export interface Limits {
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
-  cannot cross; send such data with `shareBytes`, in parts. An answer whose bytes do not fit `buffersMiB`
+  cannot cross; send such data with `shareBytes`, in parts. An array of more than 32 million elements fits
+  into no program's memory: isotape needs working memory for each while it builds the array. An answer whose bytes do not fit `buffersMiB`
   makes that call reject with a `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
   `buffersMiB` too small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least

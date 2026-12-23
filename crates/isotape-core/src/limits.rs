@@ -41,7 +41,7 @@ pub struct Limits {
     /// asks for more than 512 MiB, or 576 in blocks of less than 8 KiB, the program is lost: see
     /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
     /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
-    /// the largest first, until the others fit.
+    /// the largest first, until the others fit. One of those that goes on past 3 GiB in all is lost.
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: V8 takes about as much again as the
     /// snapshot's heap for it, and gives it back before the program starts.
