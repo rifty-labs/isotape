@@ -181,8 +181,9 @@ impl ThreadClock {
 
 type Write = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int;
 
-/// The C library puts a text together in a buffer of this size, `BUFSIZ`, and hands it on when the
-/// buffer is full or the text is complete. So a piece of just this size may have more behind it.
+/// The C library puts a text together in a buffer of this size, `BUFSIZ`. It hands on full buffers,
+/// one or several at once, and what is left when the text is complete. So a piece that is a multiple
+/// of this size may have more behind it.
 const PIECE: usize = 1024;
 
 /// Whether `piece` begins a text. Has to see every piece that is printed on this thread.
@@ -194,11 +195,11 @@ fn begins_a_text(piece: &[u8]) -> bool {
     thread_local! {
         static MORE_COMES: Cell<bool> = const { Cell::new(false) };
     }
-    !MORE_COMES.replace(piece.len() == PIECE)
+    !MORE_COMES.replace(piece.len().is_multiple_of(PIECE))
 }
 
 /// Puts a stream in the place of C's `stdout` and `stderr` that hands every text to [`printed::take`],
-/// the first [`PIECE`] of it if it is longer.
+/// only its beginning if it is longer than a [`PIECE`].
 ///
 /// # Safety
 ///
@@ -231,7 +232,8 @@ pub(super) unsafe fn replace_c_streams() {
     }
 }
 
-/// A stream that keeps nothing and hands what is printed to `write`, at most a [`PIECE`] at once.
+/// A stream that keeps nothing and hands what is printed to `write`, a text of less than a [`PIECE`]
+/// in one go.
 ///
 /// # Safety
 ///
@@ -331,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_printed_text_comes_together_and_only_its_beginning_counts() {
-        /// What came, and whether it began a text.
+        /// Whether it began a text, and what came.
         static PIECES: Mutex<Vec<(bool, Vec<u8>)>> = Mutex::new(Vec::new());
         unsafe extern "C" fn write(_: *mut c_void, text: *const c_char, length: c_int) -> c_int {
             // SAFETY: the C library passes `length` bytes.
@@ -357,15 +359,19 @@ mod tests {
             libc::fprintf(stream, c"\n#\n# ".as_ptr());
         }
         let pieces = PIECES.lock().unwrap();
-        let begins: Vec<bool> = pieces.iter().map(|(begins, _)| *begins).collect();
-        assert_eq!(begins, [true, true, false, false, false, true]);
-        let texts: Vec<&[u8]> = pieces.iter().map(|(_, piece)| &piece[..]).collect();
-        assert_eq!(texts[0], b"a:7: b\n");
-        assert_eq!(
-            texts[1..5].concat(),
-            [b"a:", &long[..long.len() - 1]].concat()
-        );
-        assert!(texts[2].starts_with(b"Fatal") && texts[4] == b"Fatal");
-        assert_eq!(texts[5], b"\n#\n# ");
+        let sizes: Vec<_> = pieces.iter().map(|(at, piece)| (at, piece.len())).collect();
+        let mut texts: Vec<Vec<u8>> = Vec::new();
+        for (begins, piece) in pieces.iter() {
+            match texts.last_mut() {
+                Some(text) if !begins => text.extend(piece),
+                _ => texts.push(piece.clone()),
+            }
+        }
+        let long = [b"a:", &long[..long.len() - 1]].concat();
+        assert!(texts == [&b"a:7: b\n"[..], &long, b"\n#\n# "], "{sizes:?}");
+        let words = pieces
+            .iter()
+            .filter(|(_, piece)| piece.starts_with(b"Fatal"));
+        assert_eq!(words.count(), 2, "the test does not test it: {sizes:?}");
     }
 }
