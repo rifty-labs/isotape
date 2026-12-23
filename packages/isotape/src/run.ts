@@ -1,0 +1,239 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { badOption, ErrorForGuest, IsotapeError } from "./errors.ts";
+import { cannotCross, type RunRequest } from "./options.ts";
+import type { Outgoing } from "./outbox.ts";
+import type { Text, WorkerProcess } from "./process.ts";
+import type { Answer, Call, Ended } from "./protocol/index.ts";
+import type { HostContext, HostError, Output, RunResult } from "./types.ts";
+
+const MAX_HOST_ERRORS = 16;
+/** One of its own for each result: they belong to different callers. */
+const noOutput = (): Output => ({ stdout: "", stderr: "", truncated: false });
+
+/**
+ * All that a host function and what waits for it hold of a run. A function may go on for long after the end of
+ * the run, and must not keep its input and its result until then.
+ */
+export class Link {
+  /** Until it is settled. */
+  run: Run | undefined;
+  #abort: AbortController | undefined;
+
+  constructor(run: Run) {
+    this.run = run;
+  }
+
+  /** Most functions do not look at it, and making one costs more than the rest of a call. */
+  get signal(): AbortSignal {
+    if (this.#abort === undefined) {
+      this.#abort = new AbortController();
+      if (this.run === undefined) this.#abort.abort();
+    }
+    return this.#abort.signal;
+  }
+
+  cut(): void {
+    this.run = undefined;
+    const abort = this.#abort;
+    // Later, because it runs code of the service, which may call `run` or `close`.
+    if (abort !== undefined) queueMicrotask(() => abort.abort());
+  }
+}
+
+function contextOf(tenant: string, link: Link): HostContext {
+  return Object.freeze({
+    tenant,
+    get signal() {
+      return link.signal;
+    },
+  });
+}
+
+/** One call of `run`, from the queue to its result. Settles its promise once. */
+export class Run {
+  readonly request: RunRequest;
+  /** Lower for an earlier call of `run`. */
+  readonly order: number;
+  readonly result: Promise<RunResult>;
+  #resolve!: (result: RunResult) => void;
+  #reject!: (error: unknown) => void;
+  /** Set when nothing more may come of it: no answer, no error, no second result. */
+  settled = false;
+  /** Whether the caller has asked for its end. */
+  cancelled = false;
+  /** On the caller's signal. */
+  listener: Disposable | undefined;
+
+  /** The process it has a place in. */
+  process: WorkerProcess | undefined;
+  /** What that process keeps about it. */
+  id = 0;
+  start: Outgoing | undefined;
+  /** Those `start` names, until it has gone out. */
+  texts: readonly Text[] = [];
+  /** Messages after `start` that the pipe has not been given whole. */
+  unsent = 0;
+  lastAnswer: Outgoing | undefined;
+  /** How many processes it has been given to. */
+  handed = 0;
+  startedAt = 0;
+  /** When it was cancelled or settled. Its process ends it soon after that. */
+  stoppedAt = Infinity;
+  /** When its process is ended if the run has not. */
+  deadline = Infinity;
+
+  readonly #called = performance.now();
+  /** Names of the functions called and not answered, by the id of the call. */
+  readonly #calls = new Map<number, string>();
+  readonly #hostErrors: HostError[] = [];
+  /** The caller's `AsyncLocalStorage`: the pipe is read in that of another run, or of none. */
+  readonly #inContext: ReturnType<typeof AsyncLocalStorage.snapshot> | undefined;
+  readonly link = new Link(this);
+  #context: HostContext | undefined;
+
+  constructor(request: RunRequest, order: number) {
+    this.request = request;
+    this.order = order;
+    this.result = new Promise((resolve, reject) => {
+      this.#resolve = resolve;
+      this.#reject = reject;
+    });
+    if (request.hostFunctions.length > 0) this.#inContext = AsyncLocalStorage.snapshot();
+  }
+
+  /** Host calls the worker cannot have an answer to yet. */
+  get openCalls(): number {
+    return this.#calls.size + this.unsent;
+  }
+
+  called({ call, fn }: Call): void {
+    this.#calls.set(call, this.request.hostNames[fn]!);
+  }
+
+  answered(call: number): void {
+    this.#calls.delete(call);
+  }
+
+  /** Calls the host function. Never throws. */
+  invoke({ fn, value }: Call): Promise<unknown> {
+    const context = (this.#context ??= contextOf(this.request.tenant, this.link));
+    return new Promise((resolve) => resolve(this.#inContext!(this.request.hostFunctions[fn]!, value, context)));
+  }
+
+  /** What the program gets for what the function threw. */
+  failed(fn: number, error: unknown): Answer {
+    try {
+      if (error instanceof ErrorForGuest) {
+        const { message, code } = error;
+        const hasCode = typeof code === "string" || typeof code === "number";
+        if (typeof message === "string") return { type: "error", message, code: hasCode ? code : undefined };
+      }
+    } catch {
+      // A getter of it threw. Nobody would catch that, and it would end the service.
+    }
+    this.#note(this.request.hostNames[fn]!, error);
+    return { type: "failed" };
+  }
+
+  /** The function gave back what cannot be sent. */
+  answerCannotCross(fn: number, error: unknown): void {
+    const name = this.request.hostNames[fn]!;
+    this.#note(name, cannotCross(`What the host function ${JSON.stringify(name)} returned cannot be sent to the program.`, error));
+  }
+
+  #note(name: string, error: unknown): void {
+    // The result has the list already, and belongs to the caller.
+    if (this.settled || this.#hostErrors.length === MAX_HOST_ERRORS) return;
+    this.#hostErrors.push({ name, error });
+  }
+
+  /** The worker's last word about it. */
+  end(ended: Ended): void {
+    const { outcome } = ended;
+    const { limits } = this.request;
+    const base = {
+      hostErrors: this.#hostErrors,
+      output: {
+        stdout: ended.stdout.toString(),
+        stderr: ended.stderr.toString(),
+        truncated: ended.truncated,
+      },
+      usage: { waitedMs: this.startedAt - this.#called, wallMs: ended.wallMs, cpuMs: ended.cpuMs },
+    };
+    switch (outcome.type) {
+      case "ok":
+        return this.#settle({ status: "ok", value: outcome.value, ...base });
+      case "error":
+        return this.#settle({ status: "error", error: outcome.error, ...base });
+      case "limit":
+        return this.#settle({
+          status: "limit",
+          limit: outcome.limit,
+          waitingFor: [...new Set(this.#calls.values())],
+          ...base,
+        });
+      case "cancelled":
+        return this.#settle({ status: "cancelled", ...base });
+      case "input-too-large":
+        return this.reject(
+          new IsotapeError(
+            "ISOTAPE_INPUT_TOO_LARGE",
+            `The input does not fit into the program's memory: \`limits.heapMiB\` is ${limits.heapMiB}, ` +
+              `\`limits.buffersMiB\` is ${limits.buffersMiB}. Raise the one it needs.`,
+          ),
+        );
+      case "limits-too-small":
+        return this.reject(
+          badOption(
+            `\`limits.heapMiB\` is ${limits.heapMiB} and \`limits.buffersMiB\` is ${limits.buffersMiB}. ` +
+              `This environment needs at least ${outcome.heapMiB} and ${outcome.buffersMiB}.`,
+          ),
+        );
+      default:
+        throw new Error(`A run does not end with "${outcome.type}"`);
+    }
+  }
+
+  /** It was cancelled and nothing of it ran. */
+  endUnstarted(): void {
+    this.#settle({
+      status: "cancelled",
+      output: noOutput(),
+      hostErrors: this.#hostErrors,
+      usage: { waitedMs: performance.now() - this.#called, wallMs: 0, cpuMs: 0 },
+    });
+  }
+
+  lose(alone: boolean, reason: string): void {
+    this.#settle({ status: "lost", alone, reason, output: noOutput(), hostErrors: this.#hostErrors });
+  }
+
+  #settle(result: RunResult): void {
+    if (this.settled) return;
+    this.#close();
+    this.#resolve(result);
+  }
+
+  /** Nothing of the program ran. */
+  reject(error: unknown): void {
+    if (this.settled) return;
+    this.#close();
+    this.#reject(error);
+  }
+
+  /** Stops listening to the caller's signal. */
+  unlisten(): void {
+    try {
+      this.listener?.[Symbol.dispose]();
+    } catch {
+      // `removeEventListener` may be the caller's own. That it fails changes nothing about how the run ends.
+    }
+  }
+
+  #close(): void {
+    this.settled = true;
+    this.stoppedAt = Math.min(this.stoppedAt, performance.now());
+    this.unlisten();
+    this.link.cut();
+  }
+}

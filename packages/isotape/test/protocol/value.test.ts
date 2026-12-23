@@ -214,6 +214,53 @@ test("getters are refused and not run", () => {
   assert.equal(ran, false);
 });
 
+test("a built-in object without its prototype is refused, not sent as an empty one", () => {
+  const kinds = {
+    "a Map": new Map([[1, 2]]),
+    "a Set": new Set([1]),
+    "a Promise": Promise.resolve(),
+    "not a plain object": new Date(5),
+  };
+  for (const [what, value] of Object.entries(kinds)) {
+    assert.match(refusal({ a: Object.setPrototypeOf(value, null) }), new RegExp(`^\`a\` is ${what}\\.`));
+  }
+  for (const value of [new Uint8Array(2), new Float64Array(1), /x/, new ArrayBuffer(1), Object(5)]) {
+    assert.match(refusal([Object.setPrototypeOf(value, null)]), /^`\[0\]` is not a plain object\./);
+  }
+});
+
+test("a subclass is one also when it overrides what is looked at", () => {
+  class Day extends Date {
+    override getTime() {
+      return 1;
+    }
+  }
+  class Raw extends Uint8Array {}
+  Object.defineProperty(Raw.prototype, "BYTES_PER_ELEMENT", { value: 1 });
+  assert.match(refusal(new Day()), /^The value is an instance of Day\./);
+  assert.match(refusal(new Raw(1)), /^The value is an instance of Raw\./);
+});
+
+test("bytes whose buffer went away are refused with their place", () => {
+  const moved = new Uint8Array(4);
+  moved.buffer.transfer();
+  const shrunk = new Uint8Array(new ArrayBuffer(8, { maxByteLength: 8 }), 4, 4);
+  (shrunk.buffer as ArrayBuffer).resize(2);
+  for (const bytes of [moved, shrunk]) {
+    const problem = "has no bytes any more: its buffer was transferred or made smaller.";
+    assert.equal(refusal({ files: [bytes] }), `\`files[0]\` ${problem}`);
+  }
+  assert.deepEqual(decode(encode(new Uint8Array(0))), new Uint8Array(0));
+});
+
+test("an array with a setter alone, and an object that a getter changes, are refused", () => {
+  const list = Object.defineProperty([1, 2], 1, { set() {} });
+  assert.equal(refusal(list), "`[1]` is a getter or setter. Pass its value instead.");
+  const object: { list: unknown[]; gone?: number } = { list: [0], gone: 1 };
+  Object.defineProperty(object.list, 0, { get: () => delete object.gone });
+  assert.equal(refusal(object), "`gone` went away while the value was read. A getter in an array did that.");
+});
+
 test("nesting ends at 100, and a cycle is that", () => {
   const nested = (depth: number) => {
     let value: unknown = null;

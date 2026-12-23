@@ -2,6 +2,9 @@
 
 use std::ffi::OsStr;
 use std::fmt;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +36,7 @@ pub struct Machine {
 
 /// A reading of the system's counters of processor time. The unit is the system's own, the same
 /// in all fields.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Ticks {
     /// All processors together, idle or not.
     pub all: u64,
@@ -185,11 +188,37 @@ const KEPT: [&str; 5] = [
 ];
 
 /// How the harness starts every other program.
+///
+/// With the full path of a program the standard library can start it by `posix_spawn`. With a name to
+/// look for and an environment of its own, it takes `fork`. On macOS that is not safe beside V8: if a
+/// thread is just asking for the time zone for the first time, the system's library in the new
+/// process finds itself half set up, and the kernel kills the process.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(program);
+    let program = program.as_ref();
+    let mut command = match find(program) {
+        Some(path) => Command::new(path),
+        // The standard library knows best how to say what is wrong.
+        None => Command::new(program),
+    };
     command.env_clear();
     hand_on(&mut command, &KEPT);
     command
+}
+
+/// Where `PATH` has a program that is given by its name alone.
+fn find(program: &OsStr) -> Option<PathBuf> {
+    if program.as_encoded_bytes().contains(&b'/') {
+        return None;
+    }
+    let is_program = |path: &PathBuf| {
+        fs::metadata(path)
+            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        // Another one would mean something else in the directory the program is started in.
+        .filter(|directory| Path::is_absolute(directory))
+        .map(|directory| directory.join(program))
+        .find(is_program)
 }
 
 /// Gives a program these variables of the caller's environment, too.
@@ -221,6 +250,22 @@ pub fn ask_all(program: &str, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// All tests share one process, and some run V8. On macOS a `fork` beside V8 can kill the new
+    /// process, see [`command`].
+    #[test]
+    fn a_program_is_started_without_fork() {
+        static FORKS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count() {
+            FORKS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: the function only counts, which is allowed at any time and in any thread.
+        let code = unsafe { libc::pthread_atfork(Some(count), None, None) };
+        assert_eq!(code, 0);
+        ask("env", &[]).unwrap();
+        assert_eq!(FORKS.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn the_system_counts_processor_time() {
@@ -228,7 +273,8 @@ mod tests {
         let after = sys::ticks().unwrap();
         assert!(before.processors > 0);
         assert!(0 < before.busy && before.busy < before.all);
-        assert!(before.busy <= after.busy && before.own <= after.own);
+        assert!(before.busy <= after.busy, "{before:?} {after:?}");
+        assert!(before.own <= after.own, "{before:?} {after:?}");
     }
 
     #[test]

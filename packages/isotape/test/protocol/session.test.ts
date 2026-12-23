@@ -442,9 +442,21 @@ test("objects are sent once and named only while the worker has them", () => {
 });
 
 test("run ids start over after 2^32-1", () => {
-  const session = new Session(noSharedBytes, 2 ** 32 - 2);
+  const session = new Session(noSharedBytes);
+  session.lastRun = 2 ** 32 - 2;
   const next = () => session.prepare({ trustedCode: "x", modules: [], limits }).run;
   assert.deepEqual([next(), next()], [2 ** 32 - 1, 1]);
+});
+
+test("a run that is still going keeps its id when they start over", () => {
+  const session = new Session(noSharedBytes);
+  session.lastRun = 2 ** 32 - 2;
+  const next = () => session.prepare({ trustedCode: "x", modules: [], limits }).run;
+  const first = next();
+  for (let id = 1; id <= 3; id++) assert.equal(next(), id);
+  receive(session, hello, ended(2, failedSetup));
+  session.lastRun = first - 1;
+  assert.deepEqual([next(), next()], [2, 4]);
 });
 
 test("large bytes and inputs are cut without a copy", () => {
