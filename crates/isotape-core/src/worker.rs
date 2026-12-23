@@ -24,9 +24,13 @@ pub const STOP_GRACE: Duration = Duration::from_secs(1);
 /// Workers are independent: use as many as you want programs to run at once. After a program
 /// that reached a limit, or was given up, the worker takes the next one.
 ///
-/// **A program can end the whole process**, and every other program in it: V8 does so when it is
-/// asked for an array longer than it can make, as in `'a'.repeat(2 ** 28).split('')`, and lets
-/// nobody step in (<https://github.com/rifty-labs/isotape/issues/11>). Do not run a `Worker` in a process that you cannot afford to lose.
+/// **A program can end the whole process**, and every other program in it. Do not run a `Worker`
+/// in a process that you cannot afford to lose. V8 ends it, and lets nobody step in,
+///
+/// - when it is asked for an array longer than it can make, as in
+///   `'a'.repeat(2 ** 28).split('')` (<https://github.com/rifty-labs/isotape/issues/11>);
+/// - when a program starts while others fill the 4 GiB all heaps share, which takes four that
+///   hold a string of 1 GiB each (<https://github.com/rifty-labs/isotape/issues/3>).
 ///
 /// ```
 /// use isotape_core::{Limit, Limits, Outcome, Program, Worker};

@@ -37,9 +37,10 @@ pub struct Limits {
     /// is kept for each promise that was rejected and not handled, and about 100 bytes for each
     /// `ArrayBuffer`, empty ones included.
     ///
-    /// Some of that outlives the program: V8 keeps tables of the dates it has computed for the
-    /// Islamic, Hebrew, Chinese and Dangi calendars of `Intl`, up to about 0.5 GB for the whole
-    /// process, until the process ends.
+    /// Some of that outlives the program. What V8 works out for `Intl` stays in the process until
+    /// it ends: tables of dates for the Islamic, Hebrew, Chinese and Dangi calendars, up to about
+    /// 0.5 GB, and the names of locales and time zones, for which there is no bound. Replace a
+    /// process that has grown too large.
     pub heap_bytes: usize,
     /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
     /// `RangeError`, which the program may catch. Default: 128 MiB.

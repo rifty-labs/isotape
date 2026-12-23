@@ -21,6 +21,9 @@ pub(crate) fn start() {
         // program waits for its compiler. https://github.com/rifty-labs/isotape/issues/15
         v8::V8::set_flags_from_string("--no-concurrent-recompilation");
         v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
+        // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
+        // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
+        v8::V8::set_flags_from_string("--intl-date-time-pattern-generator-cache-eviction");
         // 0 threads means V8 picks a number that suits the machine.
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
@@ -35,9 +38,12 @@ pub(crate) fn start() {
 /// Given back on drop, that is, when the heap is gone. A program that could not be stopped
 /// keeps its share.
 ///
-/// Machine code has 512 MiB of its own for all programs together, which nobody counts yet: if
-/// it is full, a regular expression ends its program as if the heap were full.
-/// <https://github.com/rifty-labs/isotape/issues/3>
+/// Not counted yet, see <https://github.com/rifty-labs/isotape/issues/3>:
+///
+/// - The one string of up to 1 GiB that V8 lets through whatever the limit. A few programs with
+///   one each can still fill the 4 GiB, and then the next isolate ends the process.
+/// - Machine code, which has 512 MiB of its own for all programs together. If that is full, a
+///   regular expression ends its program as if the heap were full.
 pub(crate) struct HeapShare(usize);
 
 /// What limits are checked against: 4 GiB less room for what V8 itself keeps there.
