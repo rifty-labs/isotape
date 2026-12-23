@@ -36,6 +36,10 @@ pub struct Limits {
     /// `String.prototype.normalize` works with, waiters of `Atomics.waitAsync`, what
     /// is kept for each promise that was rejected and not handled, and about 100 bytes for each
     /// `ArrayBuffer`, empty ones included.
+    ///
+    /// Some of that outlives the program: V8 keeps tables of the dates it has computed for the
+    /// Islamic, Hebrew, Chinese and Dangi calendars of `Intl`, up to about 0.5 GB for the whole
+    /// process, until the process ends.
     pub heap_bytes: usize,
     /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
     /// `RangeError`, which the program may catch. Default: 128 MiB.
