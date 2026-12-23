@@ -242,6 +242,10 @@ fn console_prints_every_error_behind_an_error() {
             "[ [Error: a] { cause: [Getter/Setter] } ]",
         ),
         (
+            "class E extends Error {} E.prototype.cause = 'c'; log([new E('a')])",
+            "[ [Error: a] { cause: 'c' } ]",
+        ),
+        (
             "let e = 1; for (let i = 0; i < 9; i++) e = new Error(i, { cause: e }); log({ e })",
             "{ e: [Error: 8] { cause: [Error: 7] { cause: [Error: 6] { cause: [Error: 5] } } } }",
         ),
@@ -764,6 +768,14 @@ fn a_handler_for_rejections_is_called_instead_of_the_end() {
             "export default new Promise((_, no) => setTimeout(() => no(new Error('later')), 0))",
             "Error: later",
         ),
+        (
+            "export default () => Promise.reject(new Error('returned'))",
+            "Error: returned",
+        ),
+        (
+            "export default async () => { await new Promise((done) => setTimeout(done, 0)); throw new Error('async') }",
+            "Error: async",
+        ),
         ("throw new Error('top')", "Error: top"),
         (
             "queueMicrotask(() => { throw new Error('job') }); export default 1",
@@ -790,6 +802,12 @@ fn a_handler_for_rejections_is_called_instead_of_the_end() {
         ended.assert_error("Error: result");
         assert_eq!(String::from_utf8_lossy(&ended.stdout), told, "{wait}");
     }
+    // Neither is it the result if the module fails.
+    let ended = run(&format!(
+        "{handled} export default Promise.reject(new Error('no result')); throw new Error('module')"
+    ));
+    ended.assert_error("Error: module");
+    assert_eq!(ended.stdout, b"told\n");
     run("isotape.onUnhandledRejection(); export default 1").assert_error(
         "TypeError: isotape.onUnhandledRejection: the first argument must be a function",
     );

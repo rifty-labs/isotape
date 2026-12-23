@@ -562,7 +562,8 @@ impl Line {
         around: &Around<'_>,
         list: &mut List,
     ) {
-        if self.cut || control.is_stopped() {
+        // If the last word just fitted, the end of the line does not, and says that the line was cut.
+        if self.cut || self.is_full() || control.is_stopped() {
             return;
         }
         let object = around.object;
@@ -685,16 +686,16 @@ fn property<'s>(
     }
 }
 
-/// An own property that a list of properties leaves out.
+/// A property that a list of properties leaves out: it is not enumerable, or inherited.
 fn hidden<'s>(
     scope: &v8::PinScope<'s, '_>,
-    object: v8::Local<v8::Object>,
-    name: &str,
+    object: v8::Local<'s, v8::Object>,
+    key: &str,
 ) -> Option<Property<'s>> {
-    let name = v8::String::new(scope, name)?;
+    let name = v8::String::new(scope, key)?;
     let found = property(scope, object, name.into());
     if let Property::Missing = found {
-        return None;
+        return guest_error::data(scope, object, key).map(Property::Value);
     }
     let attributes = object.get_property_attributes(scope, name.into())?;
     attributes.is_dont_enum().then_some(found)

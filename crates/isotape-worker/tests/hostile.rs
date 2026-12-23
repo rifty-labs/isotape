@@ -1140,16 +1140,25 @@ fn console_stays_within_the_limits() {
         "[String: <268435456 characters>] [ [String: <10001 characters>] ]\n"
     );
 
-    // Nothing is listed for a line that is full.
-    let ended = hostile_job(&Job {
-        heap_mib: 16,
-        output_bytes: 4,
-        ..Job::script(
-            "const e = new Error('xxx'); for (let i = 0; i < 400000; i++) e[i] = i; console.log([e]); 1",
-        )
-    });
-    ended.assert_value("1");
-    assert!(ended.truncated);
+    // Nothing is listed for a line that is full, also if the last word just fitted.
+    for (printed, output_bytes) in [
+        ("[e]", 4),
+        ("[e]", "[ [Error: xxx]".len()),
+        ("f", "[Function: f]".len()),
+    ] {
+        let ended = hostile_job(&Job {
+            heap_mib: 16,
+            output_bytes: output_bytes as u32,
+            ..Job::script(&format!(
+                "const e = new Error('xxx'), f = () => 1;
+                 for (let i = 0; i < 400000; i++) {{ e[i] = i; f[i] = i }}
+                 console.log({printed}); 1"
+            ))
+        });
+        ended.assert_value("1");
+        assert!(ended.truncated, "{printed}");
+        assert_eq!(ended.stdout.len(), output_bytes, "{printed}");
+    }
 }
 
 #[test]
