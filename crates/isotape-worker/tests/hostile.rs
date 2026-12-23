@@ -723,11 +723,19 @@ fn a_value_may_be_as_large_as_the_limit_and_no_larger() {
             false => ended.assert_limit("value"),
         }
     }
+    // What counts is the text, not how V8 holds it.
+    hostile_job(&Job {
+        value_bytes: 1024,
+        ..Job::script("('Ж' + 'x'.repeat(984)).slice(1)")
+    })
+    .assert_value(&format!("{:?}", "x".repeat(984)));
     // Far over it, in many ways. It is not copied first.
     for source in [
         "'a'.repeat(2 ** 28)",
         "new Uint8Array(1 << 25)",
         "Array.from({ length: 1e6 }, () => 1)",
+        // Half of the heap: there is no room for anything as long beside it.
+        "new Array(12e6).fill(1)",
         "const o = {}; for (let i = 0; i < 1e5; i++) o['k' + i] = i; o",
         "let a = 1; for (let i = 0; i < 60; i++) a = [a, a]; a",
         "2n ** (2n ** 27n)",

@@ -37,6 +37,10 @@ pub enum Error {
     /// The source of the snapshot defined `SharedArrayBuffer` or `WebAssembly`. V8 adds its own
     /// to every program, next to that one, so a program could get past its limits with it.
     SnapshotReservedName,
+    /// An empty program does not run from the snapshot: what the source leaves fails in every
+    /// program, or this process has lost a program and starts nothing more, see
+    /// [`Outlet::leaving`](crate::Outlet::leaving).
+    SnapshotNotProven,
     /// A bug in isotape: a thread of its own failed.
     ThreadPanicked,
 }
@@ -87,6 +91,10 @@ impl fmt::Display for Error {
             Error::SnapshotReservedName => f.write_str(
                 "the source of the snapshot defines SharedArrayBuffer or WebAssembly; V8 adds \
                  those to every program itself, so leave the names alone",
+            ),
+            Error::SnapshotNotProven => f.write_str(
+                "an empty program did not run from the snapshot; build it in a new process, and if \
+                 that fails too, leave out parts of its source to find what breaks a program",
             ),
             Error::ThreadPanicked => f.write_str(
                 "a thread of isotape failed; this is a bug in isotape, please report it with the \

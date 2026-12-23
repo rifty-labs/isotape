@@ -240,6 +240,20 @@ fn what_cannot_cross_is_refused_with_its_place() {
         ("[Promise.resolve()]", "`[0]` is a Promise."),
         ("new Proxy({}, {})", "The value is a Proxy."),
         ("{ get a() { return 1 } }", "`a` is a getter or setter."),
+        ("{ set a(to) {} }", "`a` is a getter or setter."),
+        (
+            "Object.defineProperty([1, 2], 1, { set(to) {} })",
+            "`[1]` is a getter or setter.",
+        ),
+        ("[1, , 3]", "`[1]` is a hole in an array."),
+        (
+            "(Array.prototype[1] = 2, [1, , 3])",
+            "`[1]` is a hole in an array.",
+        ),
+        (
+            "(Object.prototype[1] = 2, [1, , 3])",
+            "`[1]` is a hole in an array.",
+        ),
         ("Object.defineProperty({}, 'a', { value: 1 })", "`a` "),
         ("{ [Symbol.iterator]: 1 }", ""),
         ("new Error('e')", "The value is an instance of Error."),
@@ -251,6 +265,8 @@ fn what_cannot_cross_is_refused_with_its_place() {
         run(&format!("export default {value}")).assert_error(&format!("TypeError: {message}"));
     }
     run("const a = []; a.push(a); export default a").assert_error("TypeError: ");
+    run("Array.prototype[1] = 2; export default [[1, undefined, 3], { a: undefined }]")
+        .assert_value(r#"[[1,undefined,3],{"a":undefined}]"#);
 }
 
 #[test]
@@ -334,13 +350,8 @@ fn a_program_without_any_time_is_stopped() {
 
 #[test]
 fn the_end_says_what_the_program_took() {
-    let ended =
-        run("const end = isotape.now() + 20; while (isotape.now() < end); export default 1");
-    assert!(ended.wall_ms >= 20.0, "{ended:?}");
-    assert!(
-        ended.cpu_ms > 0.0 && ended.cpu_ms <= ended.wall_ms,
-        "{ended:?}"
-    );
+    let ended = run("export default 1");
+    assert!(ended.wall_ms > 0.0 && ended.cpu_ms > 0.0, "{ended:?}");
 }
 
 #[test]

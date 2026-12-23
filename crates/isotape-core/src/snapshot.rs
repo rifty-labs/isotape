@@ -9,7 +9,6 @@ use crate::control::Control;
 use crate::isolate;
 use crate::limits::Limits;
 use crate::ops::{self, Rejected};
-use crate::outcome;
 use crate::program::Program;
 use crate::run::{self, End, Outlet};
 use crate::{Error, engine, uncounted};
@@ -114,12 +113,18 @@ impl Snapshot {
             // Refused here if it needs more than any run can have.
             run::start(empty, Proof(says_end))?;
             let ended = end.recv().map_err(|_| Error::ThreadPanicked)?;
-            if !outcome::is_out_of_memory(&ended) {
-                return Ok(());
+            match ended[..] {
+                // A value.
+                [0, ..] => return Ok(()),
+                // The limit `memory`, or no room for the input.
+                [2, 0, ..] | [4, ..] => {
+                    let more = tried + tried / 16;
+                    let room = most.old_heap_bytes();
+                    self.needs.heap_bytes = if tried < room { more.min(room) } else { more };
+                }
+                // An error, or the process is about to end, maybe for the program before this one.
+                _ => return Err(Error::SnapshotNotProven),
             }
-            let more = tried + tried / 16;
-            let room = most.old_heap_bytes();
-            self.needs.heap_bytes = if tried < room { more.min(room) } else { more };
         }
     }
 

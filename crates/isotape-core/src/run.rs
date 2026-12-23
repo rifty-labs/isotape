@@ -416,8 +416,10 @@ fn state<'a>(scope: &'a v8::PinScope<'_, '_>) -> Option<&'a RefCell<RunState>> {
 
 /// Runs promise jobs until none are left, then looks for rejections nobody handled.
 fn run_jobs(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), End> {
-    scope.perform_microtask_checkpoint();
-    // V8 swallows a termination here, so ask who stopped it.
+    // V8 swallows a termination in the jobs, and in a getter `then` before them. So ask who stopped it.
+    if !control.is_stopped() {
+        scope.perform_microtask_checkpoint();
+    }
     if control.is_stopped() {
         return Err(End::Stopped);
     }

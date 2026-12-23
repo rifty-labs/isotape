@@ -89,7 +89,7 @@ fn an_argument_that_cannot_cross_rejects_the_call_and_nothing_is_sent() {
                const trap = () => { seen.push('ran') };
                for (const args of [
                  [1, 2], [new Map()], [{ get a() { trap() } }], [new Proxy({}, { get: trap })],
-                 [Object.defineProperty({}, 'a', { get: ask, enumerable: true })],
+                 [Object.defineProperty({}, 'a', { get: ask, enumerable: true })], [{ set a(to) {} }],
                  ['x'.repeat(1024 - 40 + 1)],
                ])
                  await ask(...args).catch((e) => seen.push(e.name + ' ' + e.code));
@@ -103,7 +103,7 @@ fn an_argument_that_cannot_cross_rejects_the_call_and_nothing_is_sent() {
     assert_eq!(id, run);
     let refused = r#""TypeError VALUE_CANNOT_CROSS""#;
     ended.assert_value(&format!(
-        r#"[{refused},{refused},{refused},{refused},{refused},"RangeError VALUE_TOO_LARGE"]"#
+        r#"[{refused},{refused},{refused},{refused},{refused},{refused},"RangeError VALUE_TOO_LARGE"]"#
     ));
 }
 
@@ -237,7 +237,7 @@ fn an_answer_that_does_not_fit_is_the_programs_limit() {
 
     let run = service.start(&job);
     let call = service.call_of(run);
-    let many = (0..500_000).map(|i| Model::Array(vec![number(i)]));
+    let many = (0..1_000_000).map(|i| Model::Array(vec![number(i)]));
     service.answer(&call, &Model::Array(many.collect()));
     service.end_of(run).assert_limit("memory");
     assert_next_works(service);
@@ -246,21 +246,25 @@ fn an_answer_that_does_not_fit_is_the_programs_limit() {
 /// Settling a promise with an object asks it for `then`, which a program can answer with code.
 #[test]
 fn code_that_an_answer_sets_off_stays_within_the_limits() {
-    let mut service = Service::new();
-    let run = service.start(&Job {
-        host: &["ask"],
-        wall_ms: 300,
-        ..Job::new(
-            "export default async (_, { ask }) => {
-               Object.defineProperty(Object.prototype, 'then', { get() { while (true) {} } });
+    // The job must not run either: the order to stop is used up by the getter.
+    for first in ["", "Promise.resolve().then(() => { while (true) {} });"] {
+        let mut service = Service::new();
+        let code = format!(
+            "export default async (_, {{ ask }}) => {{
+               Object.defineProperty(Object.prototype, 'then', {{ get() {{ {first} while (true) {{}} }} }});
                await ask();
-             }",
-        )
-    });
-    let call = service.call_of(run);
-    service.answer(&call, &service::object(vec![("a", number(1))]));
-    service.end_of(run).assert_limit("wall");
-    assert_next_works(service);
+             }}"
+        );
+        let run = service.start(&Job {
+            host: &["ask"],
+            wall_ms: 300,
+            ..Job::new(&code)
+        });
+        let call = service.call_of(run);
+        service.answer(&call, &service::object(vec![("a", number(1))]));
+        service.end_of(run).assert_limit("wall");
+        assert_next_works(service);
+    }
 }
 
 #[test]

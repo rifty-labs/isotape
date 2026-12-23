@@ -23,12 +23,6 @@ impl Limit {
     }
 }
 
-/// Whether this message says that the heap was full, before the program began or later.
-pub(crate) fn is_out_of_memory(ended: &[u8]) -> bool {
-    // The outcomes `limit`, with the limit `memory`, and `input too large`.
-    matches!(ended, [2, 0, ..] | [4, ..])
-}
-
 /// The longest text read from an error, in UTF-16 units.
 pub(crate) const LONGEST_TEXT: usize = 8192;
 

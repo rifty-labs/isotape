@@ -59,7 +59,7 @@ pub(crate) fn walk<R>(
             scope,
             control,
             prototypes: [None; 4],
-            holes: Vec::new(),
+            arrays_inherit: None,
         })
     };
     set(scope, false);
@@ -77,12 +77,12 @@ enum Class {
 
 /// The program's values, for the codec to read.
 pub(crate) struct Values<'a, 's, 'i> {
-    scope: &'a v8::PinScope<'s, 'i>,
+    scope: &'a mut v8::PinScope<'s, 'i>,
     control: &'a Control,
     /// See [`Self::is_direct`]. Looked up when first needed.
     prototypes: [Option<v8::Local<'s, v8::Value>>; 4],
-    /// Arrays with a hole, and where it is. Writing ends there, so few are ever here.
-    holes: Vec<(v8::Local<'s, v8::Value>, u32)>,
+    /// See [`Self::arrays_inherit`]. Looked up when first needed.
+    arrays_inherit: Option<bool>,
 }
 
 impl<'s> Values<'_, 's, '_> {
@@ -108,7 +108,9 @@ impl<'s> Values<'_, 's, '_> {
         if let Ok(array) = value.try_cast::<v8::Array>()
             && self.is_direct(prototype, Class::Array)
         {
-            return self.array(array);
+            return Shape::Array {
+                length: array.length(),
+            };
         }
         if let Ok(bytes) = value.try_cast::<v8::Uint8Array>()
             && self.is_direct(prototype, Class::Uint8Array)
@@ -126,7 +128,7 @@ impl<'s> Values<'_, 's, '_> {
     /// Whether an object with this prototype is of the class itself, not of a subclass. Asks a new
     /// object: V8 takes its prototype from where the program cannot change it.
     fn is_direct(&mut self, prototype: v8::Local<'s, v8::Value>, class: Class) -> bool {
-        let scope = self.scope;
+        let scope = &*self.scope;
         let known = self.prototypes[class as usize].get_or_insert_with(|| {
             let new: Option<v8::Local<v8::Object>> = match class {
                 Class::Object => Some(v8::Object::new(scope)),
@@ -188,40 +190,64 @@ impl<'s> Values<'_, 's, '_> {
         }
     }
 
-    fn array(&mut self, array: v8::Local<'s, v8::Array>) -> Shape<v8::Local<'s, v8::Array>> {
-        let length = array.length();
-        let keys = array.get_own_property_names(
-            self.scope,
-            v8::GetPropertyNamesArgs {
-                mode: v8::KeyCollectionMode::OwnOnly,
-                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
-                index_filter: v8::IndexFilter::IncludeIndices,
-                key_conversion: v8::KeyConversionMode::KeepNumbers,
-            },
-        );
-        let Some(keys) = keys else {
-            return refused("not readable");
-        };
-        // The keys that are numbers come first, in their order. Without a hole each is at its own
-        // place.
-        let in_place = |index: u32| {
-            let key = keys.get_index(self.scope, index);
-            key.and_then(|key| key.try_cast::<v8::Uint32>().ok())
-                .is_some_and(|key| key.value() == index)
-        };
-        if length > 0 && !in_place(length - 1) {
-            let (mut whole, mut end) = (0, length);
-            while whole < end {
-                let middle = whole + (end - whole) / 2;
-                if in_place(middle) {
-                    whole = middle + 1;
-                } else {
-                    end = middle;
+    /// Whether a hole in an array may read as something else than `undefined`, because the program
+    /// put an element on a prototype of arrays.
+    fn arrays_inherit(&mut self) -> bool {
+        let scope = &*self.scope;
+        *self.arrays_inherit.get_or_insert_with(|| {
+            let mut object: v8::Local<v8::Object> = v8::Array::new(scope, 0).into();
+            // Arrays, objects, null. Anything longer is the program's work.
+            for _ in 0..2 {
+                let prototype = object.get_prototype(scope).map(|it| it.try_cast());
+                let Some(Ok(prototype)) = prototype else {
+                    return true;
+                };
+                object = prototype;
+                if object.is_proxy() {
+                    return true;
+                }
+                let keys = object.get_own_property_names(
+                    scope,
+                    v8::GetPropertyNamesArgs {
+                        mode: v8::KeyCollectionMode::OwnOnly,
+                        property_filter: v8::PropertyFilter::SKIP_SYMBOLS,
+                        index_filter: v8::IndexFilter::IncludeIndices,
+                        key_conversion: v8::KeyConversionMode::KeepNumbers,
+                    },
+                );
+                // Keys that are numbers come first.
+                match keys.and_then(|keys| keys.get_index(scope, 0)) {
+                    Some(first) if !first.is_number() => {}
+                    _ => return true,
                 }
             }
-            self.holes.push((array.into(), whole));
-        }
-        Shape::Array { length }
+            !object.get_prototype(scope).is_some_and(|it| it.is_null())
+        })
+    }
+
+    /// Fails if `object` has no value of its own under `key`, a name or a number. V8 reads a hole
+    /// and a setter without a getter as `undefined`.
+    fn has_value(
+        &mut self,
+        object: v8::Local<'s, v8::Object>,
+        key: v8::Local<'s, v8::Value>,
+    ) -> Result<(), Problem> {
+        // Of its own, so that a long array does not keep all of this on the program's heap.
+        v8::scope!(let scope, &mut *self.scope);
+        let found = key.to_string(scope).and_then(|key| {
+            // An object V8 made just now, with properties of its own; nothing of the program's.
+            let found = object.get_own_property_descriptor(scope, key.into())?;
+            let Ok(found) = found.try_cast::<v8::Object>() else {
+                return Some(Err(Problem::Hole));
+            };
+            let value = v8::String::new(scope, "value")?;
+            match found.has_own_property(scope, value.into())? {
+                true => Some(Ok(())),
+                false => Some(Err(Problem::Accessor)),
+            }
+        });
+        // Nothing found: V8 has no room, and the run is being stopped.
+        found.unwrap_or(Err(Problem::Accessor))
     }
 
     /// Names the class without running code: V8 looks at data properties only.
@@ -271,9 +297,11 @@ impl<'s> Source for Values<'_, 's, '_> {
             return refused("left behind");
         }
         if let Ok(text) = value.try_cast::<v8::String>() {
+            // A part of a text beyond Latin-1 may be held as two bytes a character without need. The
+            // size must not depend on that, so such a text is read up to the first that needs them.
             return Shape::String {
                 units: text.length(),
-                two_byte: !text.is_onebyte(),
+                two_byte: !text.is_onebyte() && !text.contains_only_onebyte(),
             };
         }
         if let Ok(int) = value.try_cast::<v8::Int32>() {
@@ -332,11 +360,13 @@ impl<'s> Source for Values<'_, 's, '_> {
     }
 
     fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
-        if self.holes.contains(&(*array, index)) {
-            return Err(Problem::Hole);
+        let array = array.cast::<v8::Object>();
+        let element = self.read(array.get_index(self.scope, index))?;
+        if element.is_undefined() || self.arrays_inherit() {
+            let index = v8::Integer::new_from_unsigned(self.scope, index);
+            self.has_value(array, index.into())?;
         }
-        let element = array.cast::<v8::Object>().get_index(self.scope, index);
-        self.read(element)
+        Ok(element)
     }
 
     fn key(&mut self, keys: &Self::Keys, index: u32) -> Self::Value {
@@ -351,6 +381,9 @@ impl<'s> Source for Values<'_, 's, '_> {
     ) -> Result<Self::Value, Problem> {
         let object = object.cast::<v8::Object>();
         let value = self.read(object.get(self.scope, *key))?;
+        if value.is_undefined() {
+            self.has_value(object, *key)?;
+        }
         match object.get_property_attributes(self.scope, *key) {
             Some(attributes) if !attributes.is_dont_enum() => Ok(value),
             _ => Err(Problem::NotEnumerable),

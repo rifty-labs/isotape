@@ -382,12 +382,13 @@ export interface Limits {
   two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - **Time limits stop a program within one second.** V8 is told to stop at the limit. A few built-in
-  operations, such as filling an enormous array, do not react; after one second isotape ends the
-  whole process. The run still reports its limit; other runs in that process are `'lost'`.
-- **Memory limits are checked as memory is taken.** One very large allocation can end the whole
-  process before V8 can stop the program alone. The run still reports `'memory'`; other runs in that
-  process are `'lost'`. How far memory can pass the limit is not written here yet: it will be, as a
-  measured bound, before the first release.
+  operations, such as filling an enormous array, do not react. After one second the run reports its limit
+  all the same, and its process takes no new runs. The others in it have 10 seconds to finish; those that do
+  not are `'lost'`.
+- **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
+  the program alone. The run still reports `'memory'`, and its process ends as above. How far
+  memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
+  release.
 - V8 also holds memory neither limit counts, such as compiled WebAssembly. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
