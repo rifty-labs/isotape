@@ -24,6 +24,7 @@ const LOOK: Duration = Duration::from_secs(5);
 pub struct Machine {
     pub processor: String,
     /// How many the harness may use. The machine can have more.
+    #[serde(rename = "processors_to_use")]
     pub processors: usize,
     /// What the system says about how fast it lets the processors run.
     pub power: String,
@@ -67,8 +68,10 @@ impl Ticks {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Others {
     /// Everything but the harness, `stolen` included.
+    #[serde(rename = "busy_processors")]
     pub busy: f64,
     /// The part that went to other virtual machines on the same host.
+    #[serde(rename = "stolen_processors")]
     pub stolen: f64,
 }
 
@@ -102,11 +105,14 @@ impl fmt::Display for Others {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Load {
     /// The one-minute load average.
+    #[serde(rename = "load_average")]
     pub average: f64,
     /// Over five seconds.
     pub others: Others,
-    /// Why the machine is slower than it can be, if the system says so.
-    pub trouble: Option<String>,
+    /// Why the machine is slower than it can be, if the system says so. Not kept: a result that
+    /// has it is not valid, and says why.
+    #[serde(skip)]
+    pub heat: Option<String>,
 }
 
 impl Load {
@@ -116,14 +122,14 @@ impl Load {
         Ok(Self {
             others: sys::ticks()?.others_since(&before),
             average: load_average()?,
-            trouble: sys::trouble()?,
+            heat: sys::heat()?,
         })
     }
 
     /// Why this is not a quiet machine, if it is not.
     pub fn complaint(&self) -> Option<String> {
-        if self.trouble.is_some() {
-            return self.trouble.clone();
+        if self.heat.is_some() {
+            return self.heat.clone();
         }
         (self.others.is_too_much() || self.average > LOAD_LIMIT).then(|| {
             format!(
@@ -145,11 +151,14 @@ fn load_average() -> Result<f64, String> {
     }
 }
 
-/// Waits for a quiet machine, but not for ever.
+/// Waits for a quiet machine, but not for ever, and not for what does not pass by itself.
 pub fn wait_for_quiet() -> Result<Load, String> {
     let started = Instant::now();
     let mut told = false;
     loop {
+        if let Some(obstacle) = sys::obstacle()? {
+            return Err(obstacle);
+        }
         let load = Load::now()?;
         let Some(complaint) = load.complaint() else {
             return Ok(load);
@@ -249,11 +258,11 @@ mod tests {
     fn a_machine_is_quiet_only_if_every_number_is_low() {
         let complaint = |average, busy, stolen| {
             let others = Others { busy, stolen };
-            let trouble = None;
+            let heat = None;
             Load {
                 average,
                 others,
-                trouble,
+                heat,
             }
             .complaint()
         };
@@ -268,7 +277,7 @@ mod tests {
         let load = Load {
             average: 0.0,
             others: Others::default(),
-            trouble: Some("hot".into()),
+            heat: Some("hot".into()),
         };
         assert_eq!(load.complaint(), Some("hot".into()));
     }

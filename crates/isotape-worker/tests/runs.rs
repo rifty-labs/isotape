@@ -2,7 +2,7 @@
 
 mod service;
 
-use std::os::unix::process::CommandExt;
+use std::process::Command;
 
 use service::{Job, LONG, Message, Model, Outcome, START, Service, command, string};
 
@@ -685,10 +685,33 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
 
 /// The system refuses the filter: here another filter does, in a container it may be its rules.
 #[test]
+#[cfg(target_os = "linux")]
 fn without_the_lock_nothing_runs() {
-    let mut command = command();
-    // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
-    unsafe { command.pre_exec(refuse_seccomp) };
+    use std::os::unix::process::CommandExt;
+
+    let workers: &[&str] = &[
+        env!("CARGO_BIN_EXE_isotape-worker"),
+        // It goes on only where isotape has no sandbox at all.
+        #[cfg(feature = "unlocked-for-tests")]
+        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
+    ];
+    for worker in workers {
+        let mut command = service::command_for(worker);
+        // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
+        unsafe { command.pre_exec(refuse_seccomp) };
+        assert_refuses(command);
+    }
+}
+
+/// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in
+/// `isotape-worker-unlocked`.
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn without_the_lock_nothing_runs() {
+    assert_refuses(service::command_for(env!("CARGO_BIN_EXE_isotape-worker")));
+}
+
+fn assert_refuses(command: Command) {
     let mut service = Service::with(command);
     // The service sends more before it has an answer; none of it may run.
     service.start(&Job::new("export default 1"));
@@ -702,7 +725,10 @@ fn without_the_lock_nothing_runs() {
 
 /// The lock reports a forbidden call by SIGSYS. Whoever starts the service may have blocked it.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_blocked_signal_does_not_hide_a_forbidden_call() {
+    use std::os::unix::process::CommandExt;
+
     const SIGSYS_BIT: u64 = 1 << (libc::SIGSYS - 1);
     fn block() -> std::io::Result<()> {
         // SAFETY: both calls get a set that lives as long as they run, and the first one fills it.
@@ -734,6 +760,7 @@ fn a_blocked_signal_does_not_hide_a_forbidden_call() {
     service.close().assert_quiet();
 }
 
+#[cfg(target_os = "linux")]
 fn refuse_seccomp() -> std::io::Result<()> {
     const fn step(code: u32, jump: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter {

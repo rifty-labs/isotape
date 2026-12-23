@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
@@ -93,8 +93,11 @@ impl Outlet for Line {
     }
 }
 
+/// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
+pub type Lock = unsafe fn(&[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable>;
+
 /// `shared` if tenants that do not trust each other share this process.
-pub fn serve(shared: bool) -> ! {
+pub fn serve(lock_down: Lock, shared: bool) -> ! {
     allow_reports();
     std::panic::set_hook(Box::new(|panic| {
         end(&format!(
@@ -113,8 +116,7 @@ pub fn serve(shared: bool) -> ! {
     // SAFETY: the process uses no other descriptors and no environment from here on. V8's threads
     // and one of the core are the only others, and they do not either. Nothing made an io_uring, a shared mapping of a
     // file or a thread with descriptors of its own.
-    let locked =
-        unsafe { isotape_sandbox::lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    let locked = unsafe { lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
         .stack_size(64 * 1024)

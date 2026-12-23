@@ -3,7 +3,8 @@
 //!
 //! - `facts`: what the machine is;
 //! - `ticks`: the system's counters of processor time;
-//! - `trouble`: why the machine is slower than it can be, if the system says so;
+//! - `obstacle`: why the machine cannot be measured on until somebody changes something;
+//! - `heat`: why it is slower than it can be right now, if the system says so;
 //! - `SharedBytes`: what the baseline needs for `sharedBytes`.
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
