@@ -74,10 +74,6 @@ mod heap;
 mod host;
 mod isolate;
 mod limits;
-#[cfg_attr(
-    not(feature = "ptrcomp"),
-    allow(dead_code, reason = "V8 has nothing there to count with")
-)]
 mod malloc;
 mod modules;
 mod ops;

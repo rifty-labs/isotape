@@ -22,8 +22,8 @@ default pays a process per tenant; spare isolates are not shared between tenants
 ## 2026-12-23 What V8 takes from `malloc` is counted, through a hook in V8's own archive
 
 Manager. One function of 20 KB can make V8's compilers take gigabytes that no limit of V8 counts, so
-isotape counts every program's share where the memory is asked for. The hook is part of PartitionAlloc,
-which the prebuilt V8 with pointer compression brings along and puts in place of `malloc`. Cost: each
-allocation on a program's thread passes through isotape; a program far past the bound takes its process
-with it, because V8 cannot be refused memory; and a V8 without the hook runs no programs, so linux-arm64
-and Alpine need another way to count before they can come.
+isotape counts every program's share where the memory is asked for. The prebuilt V8 with pointer
+compression brings its own `malloc`, PartitionAlloc, with a hook; with the other one isotape puts its own
+`malloc` before that of glibc. Cost: each allocation on a program's thread passes through isotape; a
+program far past the bound takes its process with it, because V8 cannot be refused memory; and where
+neither way works, such as on Alpine, no program runs until there is another.
