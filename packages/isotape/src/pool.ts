@@ -1,10 +1,9 @@
 import { addAbortListener } from "node:events";
 import { IsotapeError } from "./errors.ts";
-import { Line } from "./line.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { inNoContext, ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { type Link, Run } from "./run.ts";
-import { nextStep, type Step, type Waiting } from "./schedule.ts";
+import { domainOf, nextStep, type Step, Turns } from "./schedule.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -13,66 +12,17 @@ const LOOK_LEAST_MS = 10;
 /** After so many processes that ended before they began it, a run is given up. */
 const MOST_HANDED = 3;
 
-interface Tenant {
-  readonly waiting: Line<Run>;
-  /** Its runs that have a place in a process. */
-  running: number;
-}
-
-/** Whose programs may share a process: one tenant's, or everybody's. */
-class Domain implements Waiting<WorkerProcess> {
-  readonly name: string;
-  readonly tenants = new Map<string, Tenant>();
-  /** Those with a run waiting that are not at their maximum, in the order of that run. */
-  readonly ready = new Line<Tenant>();
-  /** The one that takes its runs. */
-  process: WorkerProcess | undefined;
-
-  constructor(name: string) {
-    this.name = name;
-  }
-
-  /** Its run that is next. None if each tenant with a run waiting is at its maximum. */
-  get next(): Run | undefined {
-    return this.ready.first?.waiting.first;
-  }
-
-  /** The first of all that wait, also of tenants at their maximum. */
-  get earliest(): Run | undefined {
-    let earliest: Run | undefined;
-    for (const { waiting: { first } } of this.tenants.values()) {
-      if (first !== undefined && first.order < (earliest?.order ?? Infinity)) earliest = first;
-    }
-    return earliest;
-  }
-
-  /** Of `next`, while there is one. */
-  get order(): number {
-    return this.next!.order;
-  }
-
-  get fits(): boolean {
-    return this.process === undefined || this.process.fits(this.next!);
-  }
-}
-
 /** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
 export class Pool implements Owner {
   readonly ids = new ObjectIds();
   readonly #options: PoolOptions;
   readonly #binary: string;
-  readonly #domains = new Map<string, Domain>();
-  /** Those with a `next`, in the order of that run. */
-  readonly #ready = new Line<Domain>();
+  readonly #turns = new Turns<Run, WorkerProcess>();
   /** Until they are gone, so while others take their places there are more than `maxProcesses`. */
   readonly #processes = new Set<WorkerProcess>();
-  /** How many of them others take the places of. */
-  #replaced = 0;
   /** Accepted and not settled. */
   readonly #runs = new Set<Run>();
   #accepted = 0;
-  /** Runs that have a place in a process. */
-  #running = 0;
   #updating = false;
   #changed = false;
   /** What is wanted, in the order it came. */
@@ -98,7 +48,7 @@ export class Pool implements Owner {
       throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
     }
     this.#runs.add(run);
-    this.#ask(() => this.#enqueue(run));
+    this.#ask(() => this.#turns.wait(run));
     if (aborted) this.#ask(() => this.#cancel(run));
     this.update();
     return run.result;
@@ -131,10 +81,8 @@ export class Pool implements Owner {
   /** Nothing of it runs from now on. If it was rejected, that stands. */
   #drop(run: Run): void {
     if (run.process !== undefined) return run.process.cancel(run);
-    const domain = this.#domain(run);
-    domain.tenants.get(run.request.tenant)!.waiting.delete(run);
+    this.#turns.withdraw(run);
     this.#runs.delete(run);
-    this.#refresh(domain, run);
     run.endUnstarted();
   }
 
@@ -156,11 +104,8 @@ export class Pool implements Owner {
   }
 
   leaving(process: WorkerProcess): void {
-    const domain = this.#domains.get(process.domain);
-    if (domain?.process === process) {
-      domain.process = undefined;
-      this.#sort(domain);
-    }
+    const { open } = this.#turns;
+    if (open.get(process.domain) === process) open.delete(process.domain);
     this.update();
   }
 
@@ -168,12 +113,10 @@ export class Pool implements Owner {
     this.#processes.delete(process);
     const { predecessor, successor } = process;
     if (successor !== undefined) {
-      this.#replaced--;
       successor.predecessor = undefined;
       this.#ask(() => successor.launch());
     } else if (predecessor !== undefined) {
       // It ended before it began, so nothing waits for its end. The next one may have the place.
-      this.#replaced--;
       predecessor.successor = undefined;
     }
     this.update();
@@ -183,51 +126,19 @@ export class Pool implements Owner {
     this.update();
   }
 
-  #domain(run: Run): Domain {
-    const name = this.#options.shared ? "" : run.request.tenant;
-    let domain = this.#domains.get(name);
-    if (domain === undefined) this.#domains.set(name, (domain = new Domain(name)));
-    return domain;
-  }
-
-  #enqueue(run: Run): void {
-    const domain = this.#domain(run);
-    const { tenant: name } = run.request;
-    let tenant = domain.tenants.get(name);
-    if (tenant === undefined) domain.tenants.set(name, (tenant = { waiting: new Line(), running: 0 }));
-    tenant.waiting.set(run, run.order);
-    this.#refresh(domain, run);
-  }
-
-  /** After a change of the run's tenant. */
-  #refresh(domain: Domain, { request }: Run): void {
-    const tenant = domain.tenants.get(request.tenant)!;
-    const { first } = tenant.waiting;
-    if (first === undefined || tenant.running >= this.#options.maxRunsPerTenant) domain.ready.delete(tenant);
-    else domain.ready.set(tenant, first.order);
-    if (tenant.running === 0 && first === undefined) domain.tenants.delete(request.tenant);
-    this.#sort(domain);
-  }
-
-  /** After a change of its `next` or its process. */
-  #sort(domain: Domain): void {
-    const { next, process } = domain;
-    if (next !== undefined) this.#ready.set(domain, next.order);
-    else this.#ready.delete(domain);
-    if (domain.tenants.size === 0 && process === undefined) this.#domains.delete(domain.name);
-  }
-
   #leavePlace(process: WorkerProcess, run: Run): void {
-    const domain = this.#domain(run);
-    const tenant = domain.tenants.get(run.request.tenant)!;
     run.process = undefined;
-    this.#running--;
-    tenant.running--;
+    this.#turns.left(run);
     if (run.settled) this.#runs.delete(run);
-    else tenant.waiting.set(run, run.order);
-    this.#refresh(domain, run);
-    // One that waits for its launch exists only for the runs it has. Its place goes to the next in line, which need
-    // not be of the same tenant.
+    else this.#turns.wait(run);
+    this.#endIfNeverUsed(process);
+  }
+
+  /**
+   * One that waits for its launch exists only for the runs it has. Its place goes to the next in line, which need not
+   * be of the same tenant.
+   */
+  #endIfNeverUsed(process: WorkerProcess): void {
     if (process.idle && !process.isLaunched) process.end();
   }
 
@@ -275,33 +186,23 @@ export class Pool implements Owner {
     if (this.#runs.size === 0 && this.#processes.size === 0) this.#closing?.resolve();
   }
 
-  #next(): Step<Domain, WorkerProcess> | undefined {
-    return nextStep<WorkerProcess, Domain>({
-      waiting: this.#ready,
-      processes: this.#replaceable(),
-      places: this.#options.maxRuns - this.#running,
-      full: this.#processes.size - this.#replaced >= this.#options.maxProcesses,
-      waitingFor: this.#waitingFor,
-    });
+  #next(): Step<Run, WorkerProcess> | undefined {
+    return nextStep(this.#options, this.#turns, this.#processes);
   }
 
   /** For the tests: test/holds.ts has what must be true of it after every step. */
   get state() {
     return {
       options: this.#options,
-      domains: this.#domains,
-      ready: this.#ready,
+      turns: this.#turns,
       processes: this.#processes,
-      replaced: this.#replaced,
       runs: this.#runs,
-      running: this.#running,
       isUpdating: this.#updating,
       asked: this.#asked.length,
       isUpdatingSoon: this.#updateSoon !== undefined,
       isClosing: this.#closing !== undefined,
       isLooking: this.#timer !== undefined,
       next: () => this.#next(),
-      waitingFor: this.#waitingFor,
     };
   }
 
@@ -309,9 +210,9 @@ export class Pool implements Owner {
   #advance(): boolean {
     const step = this.#next();
     if (step === undefined) return false;
-    const run = step.run.next!;
+    const run = step.tenant.next!;
     try {
-      this.#start(step.run, step.instead);
+      this.#start(run, step.instead);
     } catch (error) {
       if (run.settled) throw error;
       // It goes to the caller it is about, who may try again: so nothing of the run may happen later.
@@ -321,42 +222,30 @@ export class Pool implements Owner {
     return true;
   }
 
-  *#replaceable(): Generator<WorkerProcess> {
-    for (const process of this.#processes) if (process.successor === undefined) yield process;
-  }
-
-  readonly #waitingFor = (process: WorkerProcess): Run | undefined => {
-    const domain = this.#domains.get(process.domain);
-    return domain?.process === process ? domain.earliest : undefined;
-  };
-
-  #start(domain: Domain, instead: WorkerProcess | undefined): void {
-    const run = domain.next!;
+  #start(run: Run, instead: WorkerProcess | undefined): void {
     const often = Math.max(LOOK_LEAST_MS, Math.min(LOOK_MS, this.#options.idleProcessMs));
     this.#timer ??= inNoContext(() => setInterval(this.#look, often).unref());
-    let { process } = domain;
+    const domain = domainOf(run.request.tenant, this.#options);
+    let process = this.#turns.open.get(domain);
     const isNew = process === undefined;
     if (process === undefined) {
-      domain.process = process = new WorkerProcess(this.#binary, domain.name, this);
+      process = new WorkerProcess(this.#binary, domain, this);
+      this.#turns.open.set(domain, process);
       this.#processes.add(process);
       if (instead !== undefined) {
         instead.successor = process;
         process.predecessor = instead;
-        this.#replaced++;
       }
     }
-    const tenant = domain.tenants.get(run.request.tenant)!;
-    tenant.waiting.delete(run);
-    tenant.running++;
-    this.#running++;
-    run.process = process;
     try {
       process.start(run);
-      this.#refresh(domain, run);
+      run.process = process;
+      this.#turns.started(run);
     } catch (error) {
-      // Such as a message of 4 GiB. The process has been sent nothing but texts.
+      // Such as a message of 4 GiB. The process has been sent nothing but texts. It costs the tenant no turn.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
-      this.#leavePlace(process, run);
+      this.#drop(run);
+      this.#endIfNeverUsed(process);
       this.#rest(process);
     }
     if (!isNew || process.isEnding) return;
@@ -374,7 +263,8 @@ export class Pool implements Owner {
   /** Not one whose tenant has a run waiting, such as for a place in `maxRuns`. */
   #endIfUnused(process: WorkerProcess, idleMs: number): boolean {
     if (!process.idle || process.isLeaving || performance.now() - process.idleSince < idleMs) return false;
-    if (this.#waitingFor(process) !== undefined) return false;
+    const { line, tenants } = this.#turns;
+    if (this.#options.shared ? line.size > 0 : tenants.get(process.domain)?.next !== undefined) return false;
     process.end();
     return true;
   }
