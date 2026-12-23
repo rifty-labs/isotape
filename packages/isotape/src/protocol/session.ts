@@ -88,24 +88,26 @@ export class Session {
   readonly #sharedBytesId: SharedBytesId;
   readonly #work = new Map<number, Work>();
   readonly #objects = new Set<number>();
-  #lastWork: number;
+  /** The next run gets the id after this one. For tests. */
+  lastRun = 0;
   /** What the worker has said so far. */
   #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
   #leaving = false;
   #broken: { readonly error: unknown } | undefined;
 
-  /**
-   * `sharedBytesId` finds the handles in what host functions return. The first run gets the id after
-   * `lastRun`.
-   */
-  constructor(sharedBytesId: SharedBytesId, lastRun = 0) {
+  /** `sharedBytesId` finds the handles in what host functions return. */
+  constructor(sharedBytesId: SharedBytesId) {
     this.#sharedBytesId = sharedBytesId;
-    this.#lastWork = lastRun;
   }
 
   /** The first frames to write. Others may follow at once, without waiting for the worker. */
   hello(): Frame[] {
     return cutMessage(Kind.hello, 0, compose(writeHello));
+  }
+
+  /** The ids of those the worker owes an end. */
+  get runs(): number[] {
+    return [...this.#work.keys()];
   }
 
   /** Whether the worker has been sent this text, these shared bytes or this environment. */
@@ -168,6 +170,11 @@ export class Session {
     if (work === undefined || work.cancelled) return undefined;
     work.cancelled = true;
     return empty(Kind.cancel, run);
+  }
+
+  /** The frames of its `start` were not written, and never will be. */
+  forget(run: number): void {
+    this.#work.delete(run);
   }
 
   /** Source text of a program or a module. Runs name it by its id. */
@@ -302,10 +309,12 @@ export class Session {
     tail?: Uint8Array,
   ): { readonly run: number; readonly frames: Frame[] } {
     if (this.#leaving) throw new Error("The worker is leaving and takes nothing more");
-    // No run outlives the 2^32 after it. The worker would refuse the id as `run-in-use`.
-    const run = this.#lastWork === MAX_U32 ? 1 : this.#lastWork + 1;
+    let run = this.lastRun;
+    // After 2^32 runs the ids start over, and a long one may still have its own.
+    do run = run === MAX_U32 ? 1 : run + 1;
+    while (this.#work.has(run));
     const frames = cutMessage(kind, run, message, tail);
-    this.#lastWork = run;
+    this.lastRun = run;
     this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false });
     return { run, frames };
   }

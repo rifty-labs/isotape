@@ -86,10 +86,22 @@ string, or `2` and a double. The outcomes:
 sends more. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready. If that does not come within 30 seconds of its start, the
-service kills the process (SIGKILL), and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
-down: the service closes the pipe between two messages, and the worker ends.
+down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, Linux
+kills it: the worker asked for this at its start. macOS has nothing like it, and such a process may live on.
+
+**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
+only `TZ` and `LC_ALL`. Descriptor 2 is for people, one line about why the process ends. The service reads it
+as hostile text, and kills a process that writes more than 64 KiB there.
+
+**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond it
+while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start` until
+`ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+is gone, a little after `ended` was written. So a `start` that fits once those are back waits for them; one that
+does not fit even then is a bug of the service, and the worker ends loudly.
 
 **Leaving.** A program that does not stop when told keeps its thread for good, so its process has to end.
 The worker first says `leaving`: give me nothing more. Then comes the `ended` of that run, with its limit.
@@ -114,13 +126,17 @@ read.
 - A message that names an object goes after the one that brought it.
 - `release` goes after every message that names the object.
 
+Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
+Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
+What waits before that can still be overtaken.
+
 What each side holds the other to, before it acts on a message:
 
 | The service (`Session` in `session.ts`) | |
 |---|---|
-| `unknown-run` | the id is of no run that has not ended |
+| `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole |
 | `unknown-call` | the run was not given that function |
-| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait |
+| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
 | `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving`; a second `leaving`; `unavailable` after a `call`, `ended` or `leaving`, and anything after `unavailable` |
 
