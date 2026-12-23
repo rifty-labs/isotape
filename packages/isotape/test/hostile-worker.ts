@@ -222,7 +222,7 @@ const attacks: ((run: Run) => void)[] = [
   () => {
     for (const run of runs.values()) begin(run, random.pick([Kind.call, Kind.ended]), run.valueBytes >> random.below(2));
   },
-  (run) => begin(run, random.pick([Kind.call, Kind.ended]), 4 * run.valueBytes),
+  (run) => begin(run, random.pick([Kind.call, Kind.ended]), random.pick([run.valueBytes + 100, 4 * run.valueBytes])),
   (run) => (begin(run, Kind.ended, run.valueBytes), begin(run, Kind.call, run.valueBytes)),
   () => output.write(Buffer.from(Array.from({ length: 1 + random.below(40) }, () => random.below(256)))),
   () => (output.write(Buffer.alloc(1 + random.below(HEADER_BYTES - 1), Kind.call)), setImmediate(() => process.exit())),
@@ -282,7 +282,8 @@ input.on("data", (chunk: Buffer) =>
         }
         run.cancelled = true;
         if (ignoresCancel) return;
-        if (random.below(3) === 0) attack(run);
+        // Not before `hello`: stopped then, it would hold up its round for 30 real seconds.
+        if (greeted && random.below(3) === 0) attack(run);
         else finish(run);
       }
     }

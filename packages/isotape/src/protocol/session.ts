@@ -107,15 +107,9 @@ export class Session {
 
   /** For the tests: the runs the worker owes an end, and what it has sent of each. */
   get state() {
-    const partial = this.#reader.partial;
     return {
-      partial,
-      runs: [...this.#work].map(([id, { calls, callsSize }]) => ({
-        id,
-        calls: calls.size,
-        callsSize,
-        partialBytes: partial.reduce((sum, part) => sum + (part.id === id ? part.bytes : 0), 0),
-      })),
+      partial: this.#reader.partial,
+      runs: [...this.#work].map(([id, { calls, callsSize }]) => ({ id, calls: calls.size, callsSize })),
     };
   }
 

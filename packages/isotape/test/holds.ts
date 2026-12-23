@@ -6,7 +6,7 @@ import type { TestContext } from "node:test";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
+import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
@@ -117,28 +117,34 @@ export function broken(pool: Pool): string[] {
       // One that is settled and stays has an answer that the worker has not taken.
       must(!run.settled || run.unsent > 0, "a settled run keeps its place for nothing");
       if (!isReady) continue;
-      const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + SEND_MS;
+      const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
       must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
     }
     const owed = own.filter(({ settled }) => !settled).map(({ id }) => id);
     must(session.runs.length === owed.length, "the session has other runs");
     // What a worker can make the service hold: no more than the limits of the runs it still has.
-    for (const { id, calls, callsSize, partialBytes } of session.runs) {
+    for (const { id, calls, callsSize } of session.runs) {
       const run = runs.get(id);
       if (run === undefined || run.settled) {
         must(false, "the session has other runs");
         continue;
       }
-      const { hostCalls, valueBytes, outputBytes } = run.request.limits;
+      const { hostCalls, valueBytes } = run.request.limits;
       must(calls + run.unsent <= hostCalls, "more calls are open than `hostCalls`");
       must(callsSize <= valueBytes, "the arguments of open calls are larger than `valueBytes`");
-      // One message, and the end has the most room. A call and the end cannot both be on their way.
-      must(partialBytes <= valueBytes + outputBytes + ENDED_ROOM, "messages of a run that arrive in pieces have more room than its limits");
     }
     for (const { kind, id, bytes } of session.partial) {
-      // `hello`, `unavailable` and `leaving` are about no run.
-      if (kind === Kind.call || kind === Kind.ended) must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
-      else must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
+      if (kind !== Kind.call && kind !== Kind.ended) {
+        // `hello`, `unavailable` and `leaving` are about no run.
+        must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
+        continue;
+      }
+      must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
+      must(session.partial.every((other) => other.id !== id || other.kind === kind), "a call and the end of a run arrive in pieces at once");
+      const limits = runs.get(id)?.request.limits;
+      if (limits === undefined) continue;
+      const most = limits.valueBytes + (kind === Kind.call ? CALL_ROOM : limits.outputBytes + ENDED_ROOM);
+      must(bytes <= most, "a message that arrives in pieces has more room than the limits of its run");
     }
     let bytes = 0;
     const named = new Map(own.flatMap(({ texts }) => texts).map((text) => [text, 0]));

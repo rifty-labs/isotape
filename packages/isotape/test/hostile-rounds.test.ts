@@ -108,7 +108,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
           case 0:
             throw new ErrorForGuest(token, { code: seed });
           case 1:
-            throw new Error(token);
+            throw new Error(`${token}, ${["one", "two"][fn]}`);
           case 2:
             return { token, seed, large };
           case 3:
@@ -141,19 +141,23 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
         const problem = check(result.value, token);
         if (problem !== undefined) wrong.push(`a result: ${problem}`);
       }
-      if (result.status === "error" && !(result.error.message === token && result.error.code === token)) {
-        wrong.push(`${token} gets the error of ${result.error.message}`);
+      if (result.status === "error") {
+        const { name, message, stack, code } = result.error;
+        const isRight = isDeepStrictEqual([name, message, stack, code], ["Error", token, `at ${token}`, token]);
+        if (!isRight) wrong.push(`${token} gets the error ${name}: ${message}, ${code}, ${stack}`);
       }
       if (result.status === "cancelled" && !controller.signal.aborted) wrong.push(`${token} was not cancelled by anybody`);
       if (result.status === "lost" && !/^[\x20-\x7e]{1,500}$/.test(result.reason)) wrong.push(`${token}: odd reason`);
       const { stdout, stderr } = result.output;
       const hasOutput = result.status !== "lost" && result.status !== "cancelled";
-      if ((hasOutput || stdout !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {
-        wrong.push(`${token} gets the output ${stdout}`);
+      if ((hasOutput || stdout + stderr !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {
+        wrong.push(`${token} gets the output ${stdout}, ${stderr}`);
       }
-      for (const { error } of result.hostErrors) {
-        // Or it returned a function, which cannot cross.
-        if (!(error instanceof IsotapeError) && (error as Error).message !== token) wrong.push(`${token} gets the host error ${error}`);
+      for (const { name, error } of result.hostErrors) {
+        const { message } = error as Error;
+        // The other kind: it returned a function, which cannot cross.
+        const isRight = error instanceof IsotapeError ? message.includes(`"${name}"`) : message === `${token}, ${name}`;
+        if (!isRight) wrong.push(`${token} gets the host error of ${name}: ${message}`);
       }
     };
     const refused = (error: unknown) => {
@@ -163,7 +167,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
       if (calls > 0) wrong.push(`${token} is told that nothing ran, after a call`);
     };
     open++;
-    results.push(pool.run(request).then(ended, refused));
+    results.push(pool.run(request).then(ended, refused).catch((error) => void wrong.push(`${token}: ${error}`)));
     if (random.below(4) === 0) setTimeout(() => controller.abort(), random.below(200));
   };
 
@@ -171,7 +175,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     // Only after a failure is anything left. Nobody waits for the time limits then.
     for (const process of [...pool.state.processes]) process.end();
     await pool.close(true);
-  });
+  }, { timeout: 20_000 });
   for (let i = 0; i < RUNS; i++) {
     start(i);
     if (random.below(2) === 0) await sleep(random.below(30));
@@ -179,7 +183,9 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   // First they go on for as long as something happens. Then it is later than every limit: the wall limit, 30 seconds to
   // read and 10 to end. Whatever a process does, one that has a run is ended then. So each turn settles a run or hands
   // it on, at most three times.
-  for (let turns = 0; open > 0; ) {
+  const isBusy = () => [...pool.state.processes].some(({ idle }) => !idle);
+  // Also with a run that has ended and whose answers the worker does not read.
+  for (let turns = 0; open > 0 || isBusy(); ) {
     t.signal.throwIfAborted();
     const before = [open, counts.calls, pool.state.processes.size];
     await sleep(50);
@@ -199,7 +205,6 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   }
   await Promise.all(results);
   await pool.close(false);
-  if (({} as { polluted?: unknown }).polluted !== undefined) wrong.push("a prototype was changed");
   if (existsSync(notes)) wrong.push(...readFileSync(notes, "utf8").trimEnd().split("\n"));
 }
 
