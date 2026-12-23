@@ -612,7 +612,13 @@ fn the_decoder_takes_every_kind_of_bytes_and_only_utf8() {
 
 #[test]
 fn write_takes_two_streams_and_two_kinds_of_data() {
-    for arguments in ["1, 'x'", "'stdin', 'x'", "", "'std' + 'ou', 'x'"] {
+    for arguments in [
+        "1, 'x'",
+        "'stdin', 'x'",
+        "",
+        "'std' + 'ou', 'x'",
+        "'stdou\u{e9}', 'x'",
+    ] {
         run(&format!("isotape.write({arguments}); export default 1")).assert_error(
             "TypeError: isotape.write: the first argument must be 'stdout' or 'stderr'",
         );

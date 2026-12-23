@@ -600,8 +600,9 @@ fn on_missing_import(
 
 /// V8 calls it for an exception that nobody can catch any more. We call V8 only where we catch what
 /// comes out, so it has left a job: a callback of `queueMicrotask`, or a function of the program's own
-/// that V8 calls to settle a promise. V8 would go on with the next job. Without a listener V8 prints the text of such an exception, and a
-/// program must not print through V8: see `printed` in `engine.rs`.
+/// that V8 calls to settle a promise. V8 would go on with the next job, also if the program was stopped
+/// in the `toString` of what it threw, which V8 calls first. Without a listener V8 prints the text of
+/// such an exception, and a program must not print through V8: see `printed` in `engine.rs`.
 pub(crate) unsafe extern "C" fn left_a_job(
     message: v8::Local<v8::Message>,
     thrown: v8::Local<v8::Value>,

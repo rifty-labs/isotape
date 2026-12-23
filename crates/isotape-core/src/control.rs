@@ -148,14 +148,20 @@ impl Control {
     }
 
     fn stop_in(&self, state: &mut State, why: Stop, at: Instant) -> bool {
-        if !matches!(state.phase, Phase::Running) {
+        let first = match state.phase {
+            Phase::Running => true,
+            Phase::Stopped { .. } => false,
+            Phase::Finished => return false,
+        };
+        // Also if it was stopped before: V8 forgets a termination in the `toString` of what left a job.
+        if let Some(isolate) = &state.isolate {
+            isolate.terminate_execution();
+        }
+        if !first {
             return false;
         }
         state.phase = Phase::Stopped { why, at };
         self.is_stopped.store(true, Ordering::Relaxed);
-        if let Some(isolate) = &state.isolate {
-            isolate.terminate_execution();
-        }
         self.news.notify_all();
         true
     }

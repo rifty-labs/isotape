@@ -69,13 +69,11 @@ pub(crate) fn write(
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    let mut name = *b"stdout";
+    let mut name = [0; 6];
     if let Ok(text) = args.get(0).try_cast::<v8::String>()
         && text.length() == name.len()
     {
         text.write_utf8_v2(scope, &mut name, v8::WriteFlags::empty(), None);
-    } else {
-        name = Default::default();
     }
     let stream = match &name {
         b"stdout" => Stream::Out,

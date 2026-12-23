@@ -1397,6 +1397,14 @@ fn a_program_stopped_in_the_text_of_what_it_threw_runs_no_other_job() {
          queueMicrotask(() => { console.log('late'); while (true); })",
         "queueMicrotask(() => { throw { toString() { while (true); } } });
          queueMicrotask(function next() { queueMicrotask(next) })",
+        // No built-in here that would throw in a stopped program.
+        "queueMicrotask(() => { throw { toString() { while (true); } } });
+         queueMicrotask(() => { while (true); })",
+        "queueMicrotask(() => { throw { toString() { while (true); } } });
+         (function next() { Promise.resolve().then(next) })()",
+        "const all = [];
+         queueMicrotask(() => { throw { toString() { while (true) all.push([]) } } });
+         queueMicrotask(() => { while (true) all.push([]) })",
         "const all = [];
          queueMicrotask(() => { throw { toString() { while (true) all.push([]) } } });
          queueMicrotask(() => { console.log('late'); while (true) all.push([]) })",
@@ -1413,8 +1421,8 @@ fn a_program_stopped_in_the_text_of_what_it_threw_runs_no_other_job() {
     }
 }
 
-/// As after an exception in a timer: no other code of the program runs, and it asks the service for
-/// nothing more.
+/// As after an exception in a timer: no other job or timer of the program runs, and it asks the service
+/// for nothing more. Only the `toString` of a thrown object runs: V8 calls it before we hear of it.
 #[test]
 fn nothing_runs_after_an_exception_that_left_a_job() {
     const LEFT: &str = "const boom = () => { throw new Error('left') }, promise = Promise.resolve();
