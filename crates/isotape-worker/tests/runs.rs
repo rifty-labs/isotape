@@ -699,12 +699,58 @@ fn without_the_lock_nothing_runs() {
     }
 }
 
+/// macOS takes no second sandbox: here the first one allows everything, in an app it has rules.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn without_the_lock_nothing_runs() {
+    let workers: &[&str] = &[
+        env!("CARGO_BIN_EXE_isotape-worker"),
+        // It goes on only where isotape has no sandbox at all.
+        #[cfg(feature = "unlocked-for-tests")]
+        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
+    ];
+    for worker in workers {
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.args(["-p", "(version 1)(allow default)", worker, "serve"]);
+        assert_refuses(command);
+    }
+}
+
 /// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in
 /// `isotape-worker-unlocked`.
 #[test]
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 fn without_the_lock_nothing_runs() {
     assert_refuses(service::command_for(env!("CARGO_BIN_EXE_isotape-worker")));
+}
+
+/// Its own check of the lock can hang on a macOS that is too new, and then no time limit inside it
+/// counts. The service waits for `hello`, and ends the process if that does not come
+/// (docs/protocol.md). Here the system stops it at its start.
+#[test]
+fn a_worker_that_hangs_before_hello_runs_nothing_and_can_be_ended() {
+    let mut service = Service::silent(service::command());
+    service.stop();
+    service.greet();
+    service.start(&Job::new("isotape.write(2, 'ran')"));
+    let end = service.kill();
+    assert_eq!((end.signal, &end.said[..]), (Some(libc::SIGKILL), ""));
+}
+
+/// The zone of the machine is none of a program's business, and the lock hides its file.
+#[test]
+fn programs_see_utc() {
+    let mut command = service::command();
+    command.env("TZ", "America/New_York");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let zone = "export default [new Date(0).getTimezoneOffset(), new Date(0).getHours(),
+         Intl.DateTimeFormat().resolvedOptions().timeZone].join(' ')";
+    // The second one asks a process that has looked for the zone already.
+    for _ in 0..2 {
+        service.run(&Job::new(zone)).assert_value("\"0 0 UTC\"");
+    }
+    service.close().assert_quiet();
 }
 
 fn assert_refuses(command: Command) {

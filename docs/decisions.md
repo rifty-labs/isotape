@@ -18,3 +18,12 @@ differences.
 
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
 default pays a process per tenant; spare isolates are not shared between tenants.
+
+## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
+
+Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
+document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand
+on the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is
+no OS sandbox on macOS. Cost: a new macOS may break it. Then isotape refuses to run there, by name, and
+never runs unlocked: the worker tries the lock out at each start. It cannot run inside another sandbox. macOS
+15 is the oldest version it accepts.

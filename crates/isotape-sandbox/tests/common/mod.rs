@@ -23,6 +23,11 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
     if let [flag, name, rest @ ..] = &args[..]
         && flag == "--inside"
     {
+        // An act that is done without the lock needs everything a process starts with.
+        if !rest.iter().any(|word| word == "free") {
+            // SAFETY: this is the only thread, and nothing has looked at the environment.
+            unsafe { isotape_sandbox::begin() }.unwrap();
+        }
         let (_, inside) = insides.iter().find(|(known, _)| known == name).unwrap();
         inside(rest);
         return ExitCode::SUCCESS;

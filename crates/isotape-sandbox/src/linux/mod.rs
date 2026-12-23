@@ -12,6 +12,11 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
 use crate::Unavailable;
 
+/// See [`crate::begin`]. Linux asks for nothing that early.
+pub(crate) unsafe fn begin() -> Result<(), Unavailable> {
+    Ok(())
+}
+
 /// See [`crate::lock_down`].
 pub(crate) unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
     let failed = |what| move |error| Unavailable::Setting { what, error };

@@ -1,4 +1,4 @@
-//! For isotape's own tests on a system without a sandbox, such as macOS: the worker, going on where
+//! For isotape's own tests on a system without a sandbox, such as Linux on arm64: the worker, going on where
 //! `isotape-worker` refuses. Hostile programs that break out of V8 own the user who runs this, so it
 //! is a program of its own: no feature, option or variable makes `isotape-worker` do the same.
 //!

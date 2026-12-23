@@ -1,0 +1,239 @@
+mod check;
+mod names;
+mod ports;
+mod report;
+
+use std::ffi::{CStr, c_char, c_int};
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+
+use crate::Unavailable;
+
+unsafe extern "C" {
+    fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
+    fn tzset();
+    static mut environ: *const *const c_char;
+    fn _NSGetArgc() -> *mut c_int;
+    fn _NSGetArgv() -> *mut *mut *mut c_char;
+}
+
+/// The first version of macOS this was tried on.
+const OLDEST: u32 = 15;
+
+const TIME_ZONE: &CStr = c"TZ=UTC";
+
+/// See [`crate::begin`].
+pub(crate) unsafe fn begin() -> Result<(), Unavailable> {
+    let version = version().map_err(failed("to say which version of macOS this is"))?;
+    if is_too_old(&version) {
+        return Err(Unavailable::TooOld(version));
+    }
+    // The C library reads the file of a time zone when it is first asked for the time of day, and
+    // tells the system to report changes. It does both now, and never again for the same zone.
+    // SAFETY: the strings end in zero, and the caller promises that there is no other thread.
+    unsafe {
+        if libc::setenv(c"TZ".as_ptr(), c"UTC".as_ptr(), 1) != 0 {
+            return Err(failed("to set the time zone")(io::Error::last_os_error()));
+        }
+        tzset();
+    }
+    ports::give_back()
+}
+
+/// See [`crate::lock_down`].
+pub(crate) unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+    // SAFETY: has no requirement.
+    if unsafe { libc::pthread_main_np() } != 1 {
+        return Err(Unavailable::NotMainThread);
+    }
+    let environment = environment()?;
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `no_core` is alive.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
+        return Err(failed("to forbid core dumps")(io::Error::last_os_error()));
+    }
+    report::install().map_err(failed("a handler for SIGSYS"))?;
+    install_profile()?;
+
+    // SAFETY: the caller promises that nobody else uses the environment.
+    unsafe { erase(environment) };
+    // SAFETY: the caller promises that nobody else uses the other descriptors.
+    unsafe { close_all_but(keep) }.map_err(failed("to list the open descriptors"))?;
+    ports::none_left()?;
+    check::run()
+}
+
+fn failed(what: &'static str) -> impl Fn(io::Error) -> Unavailable {
+    move |error| Unavailable::Setting { what, error }
+}
+
+fn version() -> io::Result<String> {
+    let mut text = [0_u8; 32];
+    let mut len = text.len();
+    // SAFETY: the name ends in zero, and `len` is the size of `text`.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            text.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::from_utf8_lossy(&text[..len])
+        .trim_end_matches('\0')
+        .into())
+}
+
+fn is_too_old(version: &str) -> bool {
+    let first = version.split('.').next();
+    !first
+        .and_then(|first| first.parse().ok())
+        .is_some_and(|first: u32| first >= OLDEST)
+}
+
+fn install_profile() -> Result<(), Unavailable> {
+    const PROFILE: &str = concat!(include_str!("profile.sb"), "\0");
+    let mut error = std::ptr::null_mut();
+    // SAFETY: the profile ends in zero, and `error` is alive.
+    if unsafe { sandbox_init(PROFILE.as_ptr().cast(), 0, &mut error) } == 0 {
+        return Ok(());
+    }
+    let why = if error.is_null() {
+        io::Error::last_os_error().to_string()
+    } else {
+        // SAFETY: the system gives a text that ends in zero. The process ends soon, so nobody gives it
+        // back.
+        unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Err(Unavailable::Profile(why))
+}
+
+/// Has to run under the lock: no thread can open one meanwhile.
+///
+/// # Safety
+///
+/// Nobody else needs a descriptor that is not in `keep`.
+unsafe fn close_all_but(keep: &[BorrowedFd<'_>]) -> io::Result<()> {
+    const ONE: usize = size_of::<libc::proc_fdinfo>();
+    let mut open: Vec<libc::proc_fdinfo> = Vec::with_capacity(64);
+    loop {
+        // SAFETY: the kernel writes at most the given number of bytes, for which there is room.
+        let bytes = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                open.as_mut_ptr().cast(),
+                (open.capacity() * ONE) as c_int,
+            )
+        };
+        if bytes <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = bytes as usize / ONE;
+        if len < open.capacity() {
+            // SAFETY: the kernel has written this many.
+            unsafe { open.set_len(len) };
+            break;
+        }
+        // There may be more.
+        open.reserve(2 * open.capacity());
+    }
+    let keep: Vec<RawFd> = keep.iter().map(AsRawFd::as_raw_fd).collect();
+    for fd in open
+        .iter()
+        .map(|one| one.proc_fd)
+        .filter(|fd| !keep.contains(fd))
+    {
+        // SAFETY: by the contract of this function nobody needs it.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
+/// Where the kernel put the variables when the program started: behind the arguments, in front of
+/// what it tells the C library. The list of the C library would not do: a variable that was changed
+/// since is still there in its first form.
+///
+/// The kernel has written three lists of addresses in a row, each with a zero behind it: arguments,
+/// variables, and its own words, `apple`. The texts lie in the same order, but the first of `apple`, the
+/// path of the program, comes before all of them.
+fn environment() -> Result<(*mut u8, usize), Unavailable> {
+    let unknown = || Unavailable::Setting {
+        what: "to say where the environment is",
+        error: io::ErrorKind::InvalidData.into(),
+    };
+    // SAFETY: the lists are as the kernel wrote them, on the stack of the main thread, where this runs.
+    // Rust and the C library do not change the first. Removing a variable moves the later ones of the
+    // second forward and leaves one zero more.
+    unsafe {
+        let (count, list) = (*_NSGetArgc() as usize, *_NSGetArgv());
+        if count == 0 {
+            return Err(unknown());
+        }
+        let last = *list.add(count - 1);
+        let start = last.add(CStr::from_ptr(last).count_bytes() + 1);
+        let mut place = list.add(count + 1);
+        while !(*place).is_null() {
+            place = place.add(1);
+        }
+        while (*place).is_null() {
+            place = place.add(1);
+        }
+        if !CStr::from_ptr(*place)
+            .to_bytes()
+            .starts_with(b"executable_path=")
+        {
+            return Err(unknown());
+        }
+        let end = *place.add(1);
+        if end.is_null() || end < start {
+            return Err(unknown());
+        }
+        Ok((start.cast(), end.offset_from(start) as usize))
+    }
+}
+
+/// Overwrites the environment, so that it is gone for code that reads memory and for other processes,
+/// which the system lets read it. The time zone stays, or the C library would look for a file.
+///
+/// # Safety
+///
+/// `place` came from [`environment`], and nobody else uses the environment or a pointer into it.
+unsafe fn erase((start, len): (*mut u8, usize)) {
+    struct Only([*const c_char; 2]);
+    // SAFETY: it is never written to.
+    unsafe impl Sync for Only {}
+    static ONLY: Only = Only([TIME_ZONE.as_ptr(), std::ptr::null()]);
+
+    // SAFETY: the kernel wrote the variables there for this program, and by the contract of this
+    // function nobody uses them.
+    unsafe {
+        environ = ONLY.0.as_ptr();
+        std::slice::from_raw_parts_mut(start, len).fill(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_too_old;
+
+    #[test]
+    fn versions_before_15_are_refused() {
+        for old in ["14.7.1", "13.0", "10.16", "", "x"] {
+            assert!(is_too_old(old), "{old}");
+        }
+        for new in ["15.0", "15.8.3", "26.7.3", "27", "100.1"] {
+            assert!(!is_too_old(new), "{new}");
+        }
+    }
+}

@@ -100,13 +100,34 @@ impl<'a> Job<'a> {
     }
 }
 
-/// The worker the tests run in. isotape has a sandbox for Linux only, and without one the real worker
-/// refuses, see `without_the_lock_nothing_runs`.
-#[cfg(target_os = "linux")]
+/// Whether isotape has a sandbox for this system.
+pub const HAS_SANDBOX: bool = cfg!(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+));
+
+/// The worker the tests run in: the real one, but where isotape has no sandbox it refuses, see
+/// `without_the_lock_nothing_runs`.
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
-#[cfg(all(not(target_os = "linux"), feature = "unlocked-for-tests"))]
+#[cfg(all(
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    feature = "unlocked-for-tests"
+))]
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker-unlocked");
-#[cfg(all(not(target_os = "linux"), not(feature = "unlocked-for-tests")))]
+#[cfg(all(
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    not(feature = "unlocked-for-tests")
+))]
 compile_error!(
     "isotape has no sandbox here: `cargo test --features isotape-worker/unlocked-for-tests`"
 );
@@ -180,13 +201,17 @@ impl Service {
 
     pub fn with(command: Command) -> Self {
         let mut service = Self::silent(command);
-        service.send(HELLO, 0, &write_hello());
+        service.greet();
         service
+    }
+
+    pub fn greet(&mut self) {
+        self.send(HELLO, 0, &write_hello());
     }
 
     /// Has said nothing yet.
     pub fn silent(mut command: Command) -> Self {
-        let is_unlocked = cfg!(not(target_os = "linux")) && command.get_program() == WORKER;
+        let is_unlocked = !HAS_SANDBOX && command.get_program() == WORKER;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -411,6 +436,22 @@ impl Service {
     pub fn run(&mut self, job: &Job) -> Ended {
         let run = self.start(job);
         self.end_of(run)
+    }
+
+    /// The system stops the process, whatever it is doing.
+    pub fn stop(&self) {
+        let pid = self.child.id() as libc::pid_t;
+        // SAFETY: the process is our child, and nobody has waited for it: the number is still its own.
+        let code = unsafe { libc::kill(pid, libc::SIGSTOP) };
+        assert_eq!(code, 0);
+    }
+
+    /// Ends the process as the service does. It must not have said anything.
+    pub fn kill(mut self) -> End {
+        self.child.kill().unwrap();
+        let message = self.messages.recv();
+        assert!(message.is_err(), "{message:?}");
+        self.end()
     }
 
     /// Closes the pipe.

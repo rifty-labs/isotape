@@ -97,6 +97,9 @@ impl Outlet for Line {
 pub type Lock = unsafe fn(&[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable>;
 
 pub fn serve(lock_down: Lock) -> ! {
+    // SAFETY: the process has just started. This is its only thread, and nothing has looked at the
+    // environment.
+    let begun = unsafe { isotape_sandbox::begin() };
     allow_reports();
     std::panic::set_hook(Box::new(|panic| {
         end(&format!(
@@ -115,7 +118,8 @@ pub fn serve(lock_down: Lock) -> ! {
     // SAFETY: the process uses no other descriptors and no environment from here on. V8's threads
     // and one of the core are the only others, and they do not either. Nothing made an io_uring, a shared mapping of a
     // file or a thread with descriptors of its own.
-    let locked = unsafe { lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    let locked =
+        begun.and_then(|()| unsafe { lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
         .stack_size(64 * 1024)

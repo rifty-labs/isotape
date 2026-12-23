@@ -31,9 +31,16 @@ fn start_v8() {
     v8::V8::initialize();
 }
 
+#[cfg(target_os = "linux")]
 fn random(bytes: &mut [u8]) -> bool {
     // SAFETY: the pointer and length describe `bytes`.
     unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) == bytes.len() as isize }
+}
+
+#[cfg(target_os = "macos")]
+fn random(bytes: &mut [u8]) -> bool {
+    // SAFETY: the pointer and length describe `bytes`. V8 asks for a few at a time.
+    unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) == 0 }
 }
 
 fn start_and_lock() {
@@ -247,8 +254,13 @@ fn no_entropy(_: &[String]) {
 
 fn random_numbers_from_the_clock_are_noticed() {
     let end = run("no_entropy", &[]);
-    end.assert_forbidden("openat");
-    let End { stdout, stderr, .. } = end;
+    let End { stdout, stderr, .. } = &end;
     assert_eq!(stdout, "locked\n");
-    assert!(stderr.contains("path /dev/urandom;"), "{stderr}");
+    // On Linux the line has the path too.
+    if cfg!(target_os = "linux") {
+        end.assert_forbidden("openat");
+        assert!(stderr.contains("path /dev/urandom;"), "{stderr}");
+    } else {
+        end.assert_forbidden("open");
+    }
 }
