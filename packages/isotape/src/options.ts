@@ -1,9 +1,12 @@
+import { Buffer } from "node:buffer";
+import { types } from "node:util";
 import { type State, stateOf } from "./environment.ts";
 import { badOption, IsotapeError } from "./errors.ts";
 import { encodeInput, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
 import { MAX_VALUE_BYTES } from "./protocol/names.ts";
-import { isPlain } from "./protocol/value.ts";
-import { MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
+import { isGone, isPlain } from "./protocol/value.ts";
+import { byteLength, MAX_BODY, MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
+import { type Shared, sharedOf } from "./shared-bytes.ts";
 import type { CloseOptions, HostFunction, IsotapeOptions, Limits, PrepareOptions, RunOptions } from "./types.ts";
 
 /** The longest a timer of Node can wait. */
@@ -51,6 +54,8 @@ export interface RunRequest {
   readonly hostFunctions: readonly HostFunction[];
   readonly limits: RunLimits;
   readonly input: Uint8Array;
+  /** Those the input names. */
+  readonly sharedBytes: Set<Shared> | undefined;
   readonly signal: AbortSignal | undefined;
 }
 
@@ -90,7 +95,7 @@ export function readRunOptions(options: RunOptions): RunRequest {
     hostFunctions: functions.map(([, fn]) => fn),
     limits: limits === undefined ? standardLimits : readLimits(limits),
     // Last: it can be large, and a wrong option should cost nothing.
-    input: copyInput(input),
+    ...copyInput(input),
     signal,
   };
 }
@@ -137,12 +142,33 @@ function readLimits(limits: Limits): RunLimits {
 
 const standardLimits = readLimits({});
 
-function copyInput(input: unknown): Uint8Array {
+function copyInput(value: unknown): Pick<RunRequest, "input" | "sharedBytes"> {
+  let sharedBytes: Set<Shared> | undefined;
   try {
-    return encodeInput(input, () => undefined);
+    const input = encodeInput(value, (value) => {
+      const shared = sharedOf(value);
+      if (shared !== undefined) (sharedBytes ??= new Set()).add(shared);
+      return shared?.id;
+    });
+    return { input, sharedBytes };
   } catch (error) {
     throw cannotCross("The input cannot be sent to the program.", error);
   }
+}
+
+/** What `shareBytes` keeps. */
+export function copyBytes(bytes: Uint8Array): Uint8Array {
+  if (!types.isUint8Array(bytes)) throw wrong("bytes", bytes, "a Uint8Array");
+  const length = byteLength(bytes);
+  if (length > MAX_BODY) {
+    throw badOption(`\`bytes\` has ${length} bytes. Allowed: at most ${MAX_BODY}, which is ${MAX_BODY_MIB} MiB.`);
+  }
+  if (length === 0 && isGone(bytes)) throw badOption("`bytes` has no bytes any more: its buffer was transferred or made smaller.");
+  // Not zeroed first: all of it is written.
+  const copy = Buffer.allocUnsafeSlow(length);
+  // Not `copy.set(bytes)`, which is the same: this takes nothing from the array but its bytes.
+  Uint8Array.prototype.set.call(copy, bytes);
+  return copy;
 }
 
 /** For what is kept longer than a run: a string cut out of a larger one keeps all of that in memory. */
@@ -153,7 +179,7 @@ export function copyOf(text: string): string {
 /** Not only of a `ValueError`: a getter of the service at an array index can throw what it likes. */
 export function cannotCross(what: string, error: unknown): IsotapeError {
   const code = "ISOTAPE_VALUE_CANNOT_CROSS";
-  if (error instanceof ValueError) return new IsotapeError(code, `${what} ${error.message}`);
+  if (error instanceof ValueError || error instanceof IsotapeError) return new IsotapeError(code, `${what} ${error.message}`);
   return new IsotapeError(code, `${what} Reading it failed; \`cause\` has the error.`, { cause: error });
 }
 

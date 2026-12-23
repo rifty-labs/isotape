@@ -1,12 +1,13 @@
 import { hash } from "node:crypto";
 import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
-import type { State } from "./environment.ts";
+import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
 import { type Answer, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
+import { type Shared, sharedOf } from "./shared-bytes.ts";
 
 /** Source texts a process keeps: this much in all, each counted with so much on top. */
 const TEXT_BYTES = 8 * 1024 * 1024;
@@ -44,11 +45,15 @@ export class ObjectIds {
   free(id: number): void {
     this.#used.delete(id);
   }
+
+  /** For the tests. */
+  isUsed(id: number): boolean {
+    return this.#used.has(id);
+  }
 }
 
 /** Who has the process, and decides what runs in it. */
-export interface Owner {
-  readonly ids: ObjectIds;
+export interface Owner extends HeldOwner {
   /** The run has left the process: it is settled, or `handBack` was called before. */
   freed(process: WorkerProcess, run: Run): void;
   /** Nothing of the run has begun. It is for another process. */
@@ -77,8 +82,11 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #runs = new Map<number, Run>();
   readonly #texts = new Map<TextKey, Text>();
   #textBytes = 0;
-  /** States it has, or is being sent. */
-  readonly #states = new Map<State, Outgoing>();
+  /** States and shared bytes it has, or is being sent. */
+  readonly #held = new Map<Held, Outgoing>();
+  /** The run that is being answered, and the messages that bring the shared bytes in the answer. */
+  #answering: Run | undefined;
+  #brings: Set<Outgoing> | undefined;
   /** Those of the last run, by their place in it: the next one often has the same. */
   #recent: Text[] = [];
   readonly #tenants = new Map<string, number>();
@@ -109,7 +117,7 @@ export class WorkerProcess implements ChildOwner, Place {
       runs: this.#runs,
       texts: this.#texts,
       textBytes: this.#textBytes,
-      states: this.#states,
+      held: this.#held,
       wasEnded: this.#child.isEnding,
       inSession: this.#child.session.runs,
       outbox: this.#child.outbox.waiting,
@@ -145,6 +153,18 @@ export class WorkerProcess implements ChildOwner, Place {
     return busyUntil(this);
   }
 
+  /**
+   * The most bytes its runs may take beyond their limits by writing to shared bytes. Nothing bounds it yet: a budget
+   * for the whole process has to count it (https://github.com/rifty-labs/isotape/issues/3).
+   */
+  get mostCopied(): number {
+    let bytes = 0;
+    for (const { sharedBytes } of this.#runs.values()) {
+      if (sharedBytes !== undefined) for (const shared of sharedBytes) bytes += shared.mostCopied;
+    }
+    return bytes;
+  }
+
   get isLaunched(): boolean {
     return this.#child.isLaunched;
   }
@@ -163,7 +183,16 @@ export class WorkerProcess implements ChildOwner, Place {
     const { tenant, code, modules, environment, hostNames, input, limits } = run.request;
     const texts = [code, ...modules.map(([, source]) => source)].map((source, place) => this.#text(source, place));
     this.#recent = texts;
-    const state = environment && this.#state(environment);
+    // What has to be there before the program can start.
+    const after = texts.map((text) => text.message);
+    let hasAll = true;
+    const need = (held: Held) => {
+      const message = this.#bring(held);
+      if (!message.sent) hasAll = false;
+      after.push(message);
+    };
+    if (environment !== undefined) need(environment);
+    run.sharedBytes?.forEach(need);
     let started: ReturnType<Session["start"]>;
     try {
       started = this.#child.session.start({
@@ -192,13 +221,10 @@ export class WorkerProcess implements ChildOwner, Place {
     run.startedAt = now;
     for (const text of texts) text.unsent++;
     run.texts = texts;
-    const needs = texts.map((text) => text.message);
-    if (state !== undefined) needs.push(state);
-    const hasState = state?.sent !== false;
-    run.start = this.#child.outbox.send(frames, needs, () => {
+    run.start = this.#child.outbox.send(frames, after, () => {
       this.#releaseTexts(run);
-      if (hasState) return this.#setDeadline(run);
-      // The state is large, and that it had to go first was a part of the wait.
+      if (hasAll) return this.#setDeadline(run);
+      // These can be large, and that they had to go first was a part of the wait.
       run.startedAt = performance.now();
       this.#moved([run]);
     });
@@ -236,12 +262,12 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#moved([run]);
   }
 
-  /** The state is to be forgotten here. No run that names it is on its way. */
-  release(state: State): void {
-    const message = this.#states.get(state);
+  /** It is to be forgotten here. No message that names it is on its way. */
+  release(held: Held): void {
+    const message = this.#held.get(held);
     if (message === undefined) return;
-    this.#states.delete(state);
-    this.#forgetObject(state.id, message);
+    this.#held.delete(held);
+    this.#forgetObject(held.id, message);
   }
 
   /** Ends the process now. Runs in it are lost, for the reason given. */
@@ -328,12 +354,13 @@ export class WorkerProcess implements ChildOwner, Place {
     }
   }
 
-  #state(state: State): Outgoing {
-    let message = this.#states.get(state);
+  /** The message that brings it here, whether it has gone out or not. */
+  #bring(held: Held): Outgoing {
+    let message = this.#held.get(held);
     if (message === undefined) {
-      message = this.#child.outbox.send(this.#child.session.loadEnvironment(state.id, state.bytes), []);
-      this.#states.set(state, message);
-      state.holders.add(this);
+      message = this.#child.outbox.send(held.bring(this.#child.session), []);
+      this.#held.set(held, message);
+      held.holders.add(this);
     }
     return message;
   }
@@ -380,14 +407,32 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
+    this.#answering = run;
+    this.#brings = undefined;
     const frames = this.#encode(run, call, fn, answer);
+    const brings = this.#brings;
+    this.#answering = this.#brings = undefined;
     run.answered(call);
     if (frames === undefined || this.#child.isEnding) return;
     run.unsent++;
-    run.lastAnswer = this.#child.outbox.send(frames, [run.lastAnswer], () => {
+    const after = brings === undefined ? [run.lastAnswer] : [run.lastAnswer, ...brings];
+    run.lastAnswer = this.#child.outbox.send(frames, after, () => {
       run.unsent--;
       if (run.settled && run.unsent === 0) this.#free(run);
     });
+  }
+
+  /** For the answer to `#answering`. */
+  sharedBytesId(value: object): number | undefined {
+    const shared = sharedOf(value);
+    if (shared === undefined) return undefined;
+    shared.check(this.#owner);
+    const held = (this.#answering!.sharedBytes ??= new Set());
+    // At once: reading the rest of the answer may run code of the service that releases it.
+    if (!held.has(shared)) shared.use();
+    held.add(shared);
+    (this.#brings ??= new Set()).add(this.#bring(shared));
+    return shared.id;
   }
 
   #encode(run: Run, call: number, fn: number, answer: Answer): ReturnType<Session["answer"]> {
@@ -426,7 +471,7 @@ export class WorkerProcess implements ChildOwner, Place {
       this.#free(run);
     }
     for (const { id } of this.#texts.values()) this.#owner.ids.free(id);
-    for (const state of this.#states.keys()) state.holders.delete(this);
+    for (const held of this.#held.keys()) held.holders.delete(this);
     this.#owner.gone(this);
   }
 }

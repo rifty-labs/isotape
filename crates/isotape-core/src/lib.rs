@@ -119,6 +119,6 @@ pub use outcome::GuestError;
 pub use program::{Answer, Input, Program};
 pub use run::{Outlet, Run, start};
 pub use setup::{Setup, prepare};
-pub use shared_bytes::SharedBytes;
+pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
 pub use text::Text;

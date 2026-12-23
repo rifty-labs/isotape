@@ -1,77 +1,22 @@
 import { badOption, IsotapeError } from "./errors.ts";
-import type { ObjectIds, WorkerProcess } from "./process.ts";
+import { Held } from "./held.ts";
+import type { Frame, Session } from "./protocol/index.ts";
 import type { Output } from "./types.ts";
 
-/** The pool a state belongs to, and the only one whose processes may get it. */
-export interface StateOwner {
-  readonly ids: ObjectIds;
-  /** It takes no more runs. To call `letGo` when nothing is in the middle of a step. */
-  released(state: State): void;
-}
-
 /** What a setup left, as V8 stored it. Its bytes go from the setup's process to workers, and nowhere else. */
-export class State {
-  readonly id: number;
-  /** Processes that have it. */
-  readonly holders = new Set<WorkerProcess>();
-  readonly #owner: StateOwner;
-  #bytes: Uint8Array | undefined;
-  /** Runs accepted with it and not settled. */
-  #users = 0;
-  #released = false;
-
-  constructor(id: number, bytes: Uint8Array, owner: StateOwner) {
-    this.id = id;
-    this.#bytes = bytes;
-    this.#owner = owner;
-  }
-
-  get bytes(): Uint8Array {
-    if (this.#bytes === undefined) throw new Error("The state is gone, and a run still wants it");
-    return this.#bytes;
-  }
-
-  /** Throws if a run of `owner` may not begin with it now. */
-  check(owner: StateOwner): void {
-    if (this.#owner !== owner) {
-      throw badOption("`environment` was made by another Isotape. Prepare it with the one that runs the program.");
+export class State extends Held {
+  protected refusal(why: "foreign" | "released"): IsotapeError {
+    if (why === "foreign") {
+      return badOption("`environment` was made by another Isotape. Prepare it with the one that runs the program.");
     }
-    if (this.#released) {
-      throw new IsotapeError(
-        "ISOTAPE_RELEASED",
-        "`environment` was released before this call. Release it after the last call that needs it, or prepare it again.",
-      );
-    }
+    return new IsotapeError(
+      "ISOTAPE_RELEASED",
+      "`environment` was released before this call. Release it after the last call that needs it, or prepare it again.",
+    );
   }
 
-  use(): void {
-    this.#users++;
-  }
-
-  unuse(): void {
-    this.#users--;
-    this.letGo();
-  }
-
-  /** From now on `check` refuses it. */
-  release(): void {
-    if (this.#released) return;
-    this.#released = true;
-    this.#owner.released(this);
-  }
-
-  /** Forgets it, here and in all processes, if it is released and no run needs it. */
-  letGo(): void {
-    if (!this.#released || this.#users > 0 || this.#bytes === undefined) return;
-    this.#bytes = undefined;
-    for (const process of this.holders) process.release(this);
-    this.holders.clear();
-    this.#owner.ids.free(this.id);
-  }
-
-  /** For the tests: test/holds.ts has what must be true of it after every step. */
-  get state() {
-    return { users: this.#users, isReleased: this.#released, isHeld: this.#bytes !== undefined };
+  bring(session: Session): Frame[] {
+    return session.loadEnvironment(this.id, this.bytes);
   }
 }
 

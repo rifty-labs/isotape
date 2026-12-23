@@ -85,6 +85,37 @@ test("a state goes to each process once, and a run from it costs no message more
   assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "text", "text"]);
 });
 
+test("shared bytes go to each process once, and a run that has them costs no message more", time, async (t) => {
+  for (const placement of ["process-per-tenant", "shared-process"] as const) {
+    const { isotape, run } = open(t, { placement });
+    const take = watch(t);
+    const bytes = await isotape.shareBytes(new Uint8Array(1 << 20));
+    assert.deepEqual(take(), { sent: [], received: [], writes: 0, tenants: [] });
+    const options = { input: { bytes, again: [bytes] }, code: "export default ({ bytes }) => bytes.length" };
+    await run("a", options);
+    // They go before `start`, which waits for nothing else.
+    assert.deepEqual(take().sent, ["hello", "text", "bytes", "start"]);
+    await run("a", options);
+    assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+    await Promise.all([run("b", options), run("b", options)]);
+    const isShared = placement === "shared-process";
+    assert.deepEqual(take().sent.sort(), isShared ? ["start", "start"] : ["bytes", "hello", "start", "start", "text"]);
+    // An answer brings those that the process does not have, once.
+    const more = await isotape.shareBytes(new Uint8Array(1 << 20));
+    const get = { code: "export default (_, host) => Promise.all([host.get(), host.get()])", host: { get: () => [bytes, more, more] } };
+    await run("a", { ...get, limits: { valueBytes: 16 << 20 } });
+    assert.deepEqual(take().sent, ["text", "start", "bytes", "answer", "answer"]);
+    // Released once in each.
+    bytes.release();
+    more.release();
+    await run("a");
+    await run("b");
+    const releases = isShared ? ["release", "release"] : ["release", "release", "release"];
+    assert.deepEqual(take().sent.sort(), [...releases, "start", "start", ...(isShared ? ["text"] : ["text", "text"])]);
+    t.mock.restoreAll();
+  }
+});
+
 test("a host call is one message each way, and calls overlap", time, async (t) => {
   const { run } = open(t);
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";

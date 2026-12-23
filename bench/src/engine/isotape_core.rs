@@ -3,7 +3,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use isotape_core::{Input, Limits, Outlet, Program, Setup, SharedBytes, Snapshot};
+use isotape_core::{Input, Limits, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot};
 use isotape_protocol::Violation;
 
 use super::Side;
@@ -70,10 +70,11 @@ impl Side for IsotapeCore {
             program = program.snapshot(snapshot);
         }
         if let Some(bytes) = &self.shared {
-            program = program.input(array_of_shared(shared));
+            let mut by_id = SharedBytesById::default();
             for id in 0..shared {
-                program = program.shared_bytes(id, bytes);
+                by_id.insert(id, bytes.clone());
             }
+            program = program.input(array_of_shared(shared).shared_bytes(&by_id));
         }
         program
     }

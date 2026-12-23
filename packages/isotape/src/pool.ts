@@ -1,13 +1,15 @@
 import { addAbortListener } from "node:events";
 import { inNoContext } from "./child.ts";
-import { makeEnvironment, type PreparedEnvironment, State, type StateOwner } from "./environment.ts";
+import { makeEnvironment, type PreparedEnvironment, State } from "./environment.ts";
 import { IsotapeError } from "./errors.ts";
+import type { Held, HeldOwner } from "./held.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
 import { domainOf, nextStep, type Step, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
+import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -17,7 +19,7 @@ const LOOK_LEAST_MS = 10;
 const MOST_HANDED = 3;
 
 /** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
-export class Pool implements Owner, StateOwner {
+export class Pool implements Owner, HeldOwner {
   readonly ids = new ObjectIds();
   readonly #options: PoolOptions;
   readonly #binary: string;
@@ -48,17 +50,19 @@ export class Pool implements Owner, StateOwner {
     if (signal !== undefined) run.listener = this.#listen(signal, run.link);
     const aborted = signal?.aborted;
     // All before this can throw, or call hooks of the service. One that closes the pool must find the run in
-    // `#runs`, or have the run refused; the same goes for one that releases the environment. From here on the run is
+    // `#runs`, or have the run refused; the same goes for one that releases what the run needs. From here on the run is
     // accepted, and the caller gets its promise.
-    const { environment } = request;
+    const { environment, sharedBytes } = request;
     try {
       this.#mustBeOpen();
       environment?.check(this);
+      if (sharedBytes !== undefined) for (const shared of sharedBytes) shared.check(this);
     } catch (error) {
       run.unlisten();
       throw error;
     }
     environment?.use();
+    if (sharedBytes !== undefined) for (const shared of sharedBytes) shared.use();
     this.#runs.add(run);
     this.#ask(() => this.#turns.wait(run));
     if (aborted) this.#ask(() => this.#cancel(run));
@@ -77,12 +81,19 @@ export class Pool implements Owner, StateOwner {
     this.#setups.add(setup);
     this.update();
     const { bytes, output } = await setup.result;
-    return makeEnvironment(new State(this.ids.take(), bytes, this), output);
+    return makeEnvironment(new State(bytes, this), output);
+  }
+
+  /** Starts nothing: a process gets them with the first run that needs them. */
+  shareBytes(copy: () => Uint8Array): SharedBytes {
+    // First: nobody wants a large copy that is of no use.
+    this.#mustBeOpen();
+    return makeSharedBytes(new Shared(copy(), this));
   }
 
   /** The service has released it. Runs accepted with it keep it. */
-  released(state: State): void {
-    this.#ask(() => state.letGo());
+  released(held: Held): void {
+    this.#ask(() => held.letGo());
     this.update();
   }
 
@@ -195,12 +206,13 @@ export class Pool implements Owner, StateOwner {
   #forget(run: Run): void {
     this.#runs.delete(run);
     run.request.environment?.unuse();
+    if (run.sharedBytes !== undefined) for (const shared of run.sharedBytes) shared.unuse();
   }
 
   /**
    * Does it now, or after the step the pool is in the middle of. Node calls listeners of the service from many
    * places, such as `spawn` and each new timer or promise, and these may call any method of `Isotape`, release
-   * an environment or cancel a run.
+   * an environment or shared bytes, or cancel a run.
    */
   #ask(change: () => void): void {
     this.#asked.push(change);
@@ -316,8 +328,8 @@ export class Pool implements Owner, StateOwner {
       run.process = process;
       this.#turns.started(run);
     } catch (error) {
-      // Such as a message that is too large. The process has been sent nothing of the run but texts and
-      // its state, which stay for the next one. It costs the tenant no turn.
+      // Such as a message that is too large. The process has been sent nothing of the run but texts,
+      // its state and shared bytes, which stay for the next one. It costs the tenant no turn.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#drop(run);
       this.#endIfNeverUsed(process);
