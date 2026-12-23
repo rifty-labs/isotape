@@ -1,0 +1,412 @@
+//! Messages and the session: the shared vectors, damaged bytes, and a service that breaks the order.
+
+mod common;
+#[path = "common/vectors.rs"]
+mod vectors;
+
+use common::{Model, ModelSource, cases, check_message, decode_value, opened, source, text};
+use isotape_protocol::{
+    Answer, Code, EncodeError, Ended, ErrorText, Header, Kind, Limit, Outcome, Session,
+    SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, write_call, write_hello,
+    write_unavailable,
+};
+use serde_json::{Value as Json, json};
+use vectors::{hex, list, model, vectors};
+
+fn header(kind: u16, id: u32) -> Header {
+    Header {
+        kind,
+        id,
+        length: 0,
+        offset: 0,
+        total: 0,
+    }
+}
+
+fn string(value: Str<'_>) -> String {
+    String::from_utf16(&text(value)).unwrap()
+}
+
+fn code(value: Code<Str<'_>>) -> Json {
+    match value {
+        Code::None => Json::Null,
+        Code::Text(text) => string(text).into(),
+        Code::Number(number) => number.into(),
+    }
+}
+
+fn limits(limits: SetupLimits) -> Json {
+    json!({
+        "heapMiB": limits.heap_mib,
+        "buffersMiB": limits.buffers_mib,
+        "cpuMs": limits.cpu_ms,
+        "wallMs": limits.wall_ms,
+    })
+}
+
+/// The message in the notation of the vectors, and the value in it.
+fn describe(message: ToWorker<'_>) -> (Json, Option<Model>) {
+    let json = match message {
+        ToWorker::Hello => json!({"type": "hello"}),
+        ToWorker::Start(start) => {
+            let mut all = limits(start.limits);
+            all["outputBytes"] = start.output_bytes.into();
+            all["valueBytes"] = start.value_bytes.into();
+            all["hostCalls"] = start.host_calls.into();
+            let mut json = json!({
+                "type": "start",
+                "tenant": start.tenant,
+                "limits": all,
+                "code": start.code,
+                "modules": start.modules.iter().map(|&(name, id)| json!([string(name), id])).collect::<Vec<_>>(),
+                "host": start.host.iter().map(|&name| string(name)).collect::<Vec<_>>(),
+            });
+            if let Some(environment) = start.environment {
+                json["environment"] = environment.into();
+            }
+            return (json, Some(decode_value(&start.input).unwrap()));
+        }
+        ToWorker::Answer { call, answer } => match answer {
+            Answer::Value(value) => {
+                let json = json!({"type": "answer", "call": call, "answer": "value"});
+                return (json, Some(decode_value(&value).unwrap()));
+            }
+            Answer::Error { message, code: c } => json!({
+                "type": "answer", "call": call, "answer": "error",
+                "message": string(message), "code": code(c),
+            }),
+            Answer::Failed => json!({"type": "answer", "call": call, "answer": "failed"}),
+        },
+        ToWorker::Cancel => json!({"type": "cancel"}),
+        ToWorker::Prepare(prepare) => json!({
+            "type": "prepare",
+            "limits": limits(prepare.limits),
+            "trustedCode": string(prepare.trusted_code),
+            "modules": prepare.modules.iter().map(|&(name, source)| json!([string(name), string(source)])).collect::<Vec<_>>(),
+        }),
+        ToWorker::Text(source) => json!({"type": "text", "source": string(source)}),
+        ToWorker::Release => json!({"type": "release"}),
+        ToWorker::Bytes | ToWorker::Environment => unreachable!("no vector has them"),
+    };
+    (json, None)
+}
+
+/// The run, or the object, that a vector of this kind is about.
+fn id(kind: u16) -> u32 {
+    match kind {
+        1 => 0,
+        3 | 4 => 1,
+        9 => 200,
+        _ => 100,
+    }
+}
+
+#[test]
+fn messages_of_the_service_are_read() {
+    for vector in list(&vectors()["toWorker"]) {
+        let name = &vector["name"];
+        let kind = vector["kind"].as_u64().unwrap() as u16;
+        let body = hex(vector["body"].as_str().unwrap());
+        let mut session = if kind == 1 { Session::new() } else { opened() };
+        let message = session
+            .receive(&header(kind, id(kind)), &body)
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .unwrap();
+        let (json, value) = describe(message);
+
+        let mut expected = vector["message"].clone();
+        let place = expected.as_object_mut().unwrap();
+        let input = place.remove("input").or_else(|| place.remove("value"));
+        assert_eq!(json, expected, "{name}");
+        assert_eq!(value, input.as_ref().map(model), "{name}");
+    }
+}
+
+#[test]
+fn wrong_messages_of_the_service_have_the_same_error() {
+    for vector in list(&vectors()["wrongToWorker"]) {
+        let kind = vector["kind"].as_u64().unwrap() as u16;
+        let body = hex(vector["body"].as_str().unwrap());
+        let mut session = if kind == 1 { Session::new() } else { opened() };
+        let error = session.receive(&header(kind, id(kind)), &body).unwrap_err();
+        assert_eq!(error.name(), vector["error"], "{}", vector["name"]);
+    }
+}
+
+fn write(message: &Json) -> Vec<u8> {
+    let str = |json: &'_ Json| json.as_str().unwrap().to_owned();
+    let u32 = |json: &Json| json.as_u64().unwrap() as u32;
+    match message["type"].as_str().unwrap() {
+        "hello" => write_hello(),
+        "unavailable" => {
+            let what = match message["what"].as_str().unwrap() {
+                "sandbox" => Unavailable::Sandbox,
+                _ => Unavailable::Other,
+            };
+            write_unavailable(what, &str(&message["message"]))
+        }
+        "call" => {
+            let value = model(&message["value"]);
+            let (body, size) = write_call(
+                u32(&message["call"]),
+                u32(&message["fn"]),
+                &mut ModelSource::default(),
+                &source(&value),
+                u32::MAX,
+            )
+            .unwrap();
+            assert_eq!(size, message["size"]);
+            body
+        }
+        "ended" => {
+            let outcome = &message["outcome"];
+            let ended = match outcome["type"].as_str().unwrap() {
+                "ok" => {
+                    let value = model(&outcome["value"]);
+                    Ended::ok(&mut ModelSource::default(), &source(&value), u32::MAX).unwrap()
+                }
+                "error" => {
+                    let error = &outcome["error"];
+                    Ended::other(Outcome::Error(ErrorText {
+                        name: error["name"].as_str().unwrap(),
+                        message: error["message"].as_str().unwrap(),
+                        stack: error["stack"].as_str().unwrap(),
+                        code: match &error["code"] {
+                            Json::String(code) => Code::Text(code),
+                            Json::Number(code) => Code::Number(code.as_f64().unwrap()),
+                            _ => Code::None,
+                        },
+                    }))
+                }
+                "limit" => Ended::other(Outcome::Limit(match outcome["limit"].as_str().unwrap() {
+                    "memory" => Limit::Memory,
+                    "cpu" => Limit::Cpu,
+                    "wall" => Limit::Wall,
+                    _ => Limit::Value,
+                })),
+                "cancelled" => Ended::other(Outcome::Cancelled),
+                "input-too-large" => Ended::other(Outcome::InputTooLarge),
+                "limits-too-small" => Ended::other(Outcome::LimitsTooSmall {
+                    heap_mib: u32(&outcome["heapMiB"]),
+                    buffers_mib: u32(&outcome["buffersMiB"]),
+                }),
+                "environment" => Ended::other(Outcome::Environment(&hex(&str(&outcome["state"])))),
+                _ => Ended::other(Outcome::CannotBeKept(&str(&outcome["message"]))),
+            };
+            ended.finish(
+                &hex(&str(&message["stdout"])),
+                &hex(&str(&message["stderr"])),
+                message["truncated"].as_bool().unwrap(),
+                Usage {
+                    wall_ms: message["wallMs"].as_f64().unwrap(),
+                    cpu_ms: message["cpuMs"].as_f64().unwrap(),
+                },
+            )
+        }
+        other => panic!("{other} does not go to the service"),
+    }
+}
+
+#[test]
+fn messages_to_the_service_are_written() {
+    for vector in list(&vectors()["toService"]) {
+        let expected = hex(vector["body"].as_str().unwrap());
+        let written = write(&vector["message"]);
+        assert!(
+            written == expected,
+            "{}: wrote {written:02x?}",
+            vector["name"]
+        );
+    }
+}
+
+#[test]
+fn arguments_and_results_keep_to_their_limit() {
+    let value = Model::Null;
+    let call = |most| {
+        let mut from = ModelSource::default();
+        write_call(1, 0, &mut from, &source(&value), most).map(|(_, size)| size)
+    };
+    let ok = |most| Ended::ok(&mut ModelSource::default(), &source(&value), most).map(|_| ());
+    assert_eq!((call(40), ok(40)), (Ok(40), Ok(())));
+    assert_eq!(call(39), Err(EncodeError::TooLarge));
+    assert_eq!(ok(39), Err(EncodeError::TooLarge));
+}
+
+#[test]
+fn error_texts_are_cut_between_characters() {
+    let body = |message: &str| {
+        let outcome = Outcome::Error(ErrorText {
+            name: "",
+            message,
+            stack: "",
+            code: Code::None,
+        });
+        let usage = Usage {
+            wall_ms: f64::NAN,
+            cpu_ms: -1.0,
+        };
+        Ended::other(outcome).finish(b"", b"", false, usage)
+    };
+    // The end, an empty name, then the length: 8192 units, 8191, and 8192 wide ones.
+    let a = |count| "a".repeat(count);
+    assert_eq!(body(&a(8193))[..6], [1, 0, 0x80, 0x80, 1, b'a']);
+    assert_eq!(body(&(a(8191) + "😀"))[..5], [1, 0, 0xfe, 0x7f, b'a']);
+    assert_eq!(body(&(a(8190) + "😀"))[..7], [1, 0, 0x81, 0x80, 1, 0, b'a']);
+    assert!(
+        body("").ends_with(&[0; 16]),
+        "a time is never NaN or below 0"
+    );
+}
+
+#[test]
+fn nothing_comes_before_the_greeting_and_it_comes_once() {
+    let mut session = Session::new();
+    assert_eq!(session.check(&header(4, 1)), Err(Violation::NoHello));
+    assert_eq!(session.check(&header(1, 0)), Ok(Kind::Hello));
+    session.receive(&header(1, 0), &write_hello()).unwrap();
+    assert_eq!(session.check(&header(1, 0)), Err(Violation::OutOfOrder));
+    assert_eq!(session.check(&header(4, 1)), Ok(Kind::Cancel));
+    for kind in [0, 10, 16, 17, 18, 19, 20, u16::MAX] {
+        assert_eq!(session.check(&header(kind, 1)), Err(Violation::UnknownKind));
+    }
+}
+
+const FAILED: [u8; 2] = [7, 2];
+
+#[test]
+fn an_answer_needs_a_call_that_waits() {
+    let mut session = opened();
+    let answer = header(3, 1);
+    assert_eq!(
+        session.receive(&answer, &FAILED).unwrap_err(),
+        Violation::UnknownCall
+    );
+
+    let mut session = opened();
+    assert!(session.called(1, 7));
+    assert!(!session.called(1, 7), "still waiting");
+    assert!(session.receive(&answer, &FAILED).unwrap().is_some());
+    assert!(session.called(1, 7), "free again");
+    assert!(session.receive(&answer, &FAILED).unwrap().is_some());
+    assert_eq!(
+        session.receive(&answer, &FAILED).unwrap_err(),
+        Violation::UnknownCall
+    );
+}
+
+#[test]
+fn what_comes_after_the_end_of_a_run_goes_nowhere() {
+    let mut session = opened();
+    assert!(session.called(1, 7));
+    assert!(session.ended(1));
+    assert!(!session.ended(1));
+    assert!(!session.called(1, 8));
+    assert!(session.receive(&header(3, 1), &FAILED).unwrap().is_none());
+    assert!(session.receive(&header(4, 1), &[]).unwrap().is_none());
+    // But it is read all the same.
+    assert_eq!(
+        session.receive(&header(4, 1), &[0]).unwrap_err(),
+        Violation::TrailingBytes
+    );
+}
+
+fn start(environment: u8, code: u8, module: u8) -> Vec<u8> {
+    vec![
+        1,
+        environment,
+        8,
+        0,
+        1,
+        1,
+        0,
+        0x80,
+        8,
+        1,
+        code,
+        1,
+        2,
+        b'a',
+        module,
+        0,
+        0,
+    ]
+}
+
+#[test]
+fn a_run_names_objects_that_were_sent() {
+    // `opened` has the texts 1, 5 and 200 and the environment 9.
+    let begin = |body: Vec<u8>| {
+        let mut session = opened();
+        session.receive(&header(7, 6), b"shared").unwrap();
+        session.receive(&header(2, 100), &body).map(|_| ())
+    };
+    assert_eq!(begin(start(0, 1, 5)), Ok(()));
+    assert_eq!(begin(start(9, 1, 1)), Ok(()));
+    for wrong in [
+        start(8, 1, 1),
+        start(1, 1, 1),
+        start(0, 2, 1),
+        start(0, 9, 1),
+        start(0, 6, 1),
+        start(0, 1, 2),
+        start(0, 1, 9),
+        start(0, 0, 1),
+    ] {
+        assert_eq!(begin(wrong), Err(Violation::UnknownObject));
+    }
+}
+
+#[test]
+fn an_id_names_one_thing_at_a_time() {
+    let mut session = opened();
+    for kind in [6, 7, 8] {
+        let body: &[u8] = &[2, b'x'];
+        for taken in [1, 9] {
+            assert_eq!(
+                session.receive(&header(kind, taken), body).unwrap_err(),
+                Violation::ObjectInUse
+            );
+        }
+        assert!(session.receive(&header(9, 1), &[]).unwrap().is_some());
+        assert_eq!(
+            session.receive(&header(9, 1), &[]).unwrap_err(),
+            Violation::UnknownObject
+        );
+        assert!(session.receive(&header(kind, 1), body).unwrap().is_some());
+    }
+    for (kind, body) in [(2, start(0, 5, 5)), (5, vec![8, 0, 1, 1, 0, 0])] {
+        assert_eq!(
+            session.receive(&header(kind, 1), &body).unwrap_err(),
+            Violation::RunInUse
+        );
+    }
+    assert!(session.ended(1));
+    let prepare = [8, 0, 1, 1, 0, 0];
+    assert!(session.receive(&header(5, 1), &prepare).unwrap().is_some());
+    assert!(session.ended(1));
+    assert!(
+        session
+            .receive(&header(2, 1), &start(0, 5, 5))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn damaged_messages_give_a_message_or_an_error() {
+    let vectors = vectors();
+    let bodies: Vec<_> = list(&vectors["toWorker"])
+        .iter()
+        .map(|vector| {
+            let kind = vector["kind"].as_u64().unwrap() as u16;
+            (kind, hex(vector["body"].as_str().unwrap()))
+        })
+        .collect();
+    let (count, mut random) = cases(50_000);
+    for _ in 0..count {
+        let (kind, mut body) = random.pick(&bodies);
+        random.mutate(&mut body);
+        check_message(kind, &body);
+    }
+}

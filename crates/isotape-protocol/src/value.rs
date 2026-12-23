@@ -486,7 +486,12 @@ impl fmt::Debug for EncodedValue<'_> {
 }
 
 impl<'a> EncodedValue<'a> {
-    /// The value that starts at `at` and goes to the end of `message`.
+    pub(crate) fn new(rest: Reader<'a>) -> Self {
+        Self(rest)
+    }
+
+    /// The value that starts at `at` and goes to the end of `message`. For a body that is kept
+    /// while its value waits: [`Self::offset`] says where.
     pub fn at(message: &'a [u8], at: usize) -> Self {
         Self(Reader::at(message, at.min(message.len())))
     }

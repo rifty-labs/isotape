@@ -45,6 +45,94 @@ Why `total` in every frame: the service makes room once, within a limit it set i
 copies to grow. The worker has no such limit for `input`, so it grows with what arrives, to at most
 twice that.
 
+## Messages
+
+| Kind | To the worker | Id | Body |
+|---|---|---|---|
+| 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 1 |
+| 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; one byte 0 if this offset is odd; the input, a value |
+| 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
+| 4 | `cancel` | run | |
+| 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source |
+| 6 | `text` | object | source of a program or module |
+| 7 | `bytes` | object | shared bytes |
+| 8 | `environment` | object | a stored state |
+| 9 | `release` | object | |
+
+| Kind | To the service | Id | Body |
+|---|---|---|---|
+| 1 | `hello` | 0 | the same as above |
+| 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
+| 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
+
+Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
+string, or `2` and a double. The outcomes:
+
+| | Outcome | Content | Of |
+|---|---|---|---|
+| 0 | finished | the result, a value | run |
+| 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
+| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value | both |
+| 3 | cancelled | | run, after `cancel` |
+| 4 | input too large | nothing of the program ran | run |
+| 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
+| 6 | environment | varint length, the state | `prepare` |
+| 7 | cannot be kept | a text: what the setup left | `prepare` |
+
+**Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
+sends more. Greeting and version keep their place in every future version, so that two releases that
+do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
+down: the service closes the pipe between two messages, and the worker ends.
+
+**Objects** are what several runs of a process use: texts, shared bytes, environments. The service
+sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
+have it keep it. An id means the same in every process and names one thing at a time.
+
+**Order.** Frames of different messages may take turns, with three rules for the writer: messages with
+the same id go one after the other; a message that names an object goes after the one that brought it;
+`release` goes after every message that names the object.
+
+What each side holds the other to, before it acts on a message:
+
+| The service (`Session` in `session.ts`) | |
+|---|---|
+| `unknown-run` | the id is of no run that has not ended |
+| `unknown-call` | the run was not given that function |
+| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait |
+| `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run; an outcome of the wrong kind; `cancelled` without `cancel` |
+
+| The worker (`Session` in `session.rs`) | |
+|---|---|
+| `run-in-use`, `unknown-object`, `object-in-use` | an id that is taken, or that names nothing of this kind |
+| `unknown-call` | the call does not wait for an answer |
+| not an error | `answer` and `cancel` for a run that has ended: they were under way |
+
+**Rule for the client:** the last message has to fit into one `total`. Of a run it always does: 1 GiB of
+`valueBytes`, 512 MiB of output and the texts of an error (`ENDED_ROOM`) are well below 4 GiB. A stored
+state is up to `heapMiB + buffersMiB`; so `prepare` refuses more than 4094 of both together with
+`ISOTAPE_BAD_OPTION`, which leaves room for 1 MiB of output and the texts. Otherwise a setup would learn at
+its end that its state cannot be sent.
+
+Both: `no-hello`, `unknown-kind` for a kind that does not go in this direction, and at the end of every
+message `trailing-bytes`. An id of shared bytes inside a value is checked by whoever maps them, the core.
+
+Why like this:
+
+- **Ids for objects, not hashes.** The service must know anyway which process has what. A number costs
+  a byte or two instead of 32, nothing hashes the source at every run, and there is no collision to
+  argue about.
+- **A text is a message of its own**, not a part of the first `start` that needs it. Otherwise all other
+  runs of the same code would wait until the large input behind it had arrived.
+- **The input is written at the call of `run`**, when no process is known yet, and later put behind the
+  rest of `start` without a copy. That is what the even offset is for: its wide strings are aligned in
+  either place.
+- **The end carries output and times**, so that a run without host calls is one message there and one
+  back.
+- **An answer that cannot be sent becomes `failed`**: the program must not learn what your function
+  returned, and the call must not wait forever.
+
 ## Values
 
 One tag byte, then the content. The kinds are the table "Values" in [api.md](api.md#values).
@@ -150,6 +238,9 @@ A small message costs the service no buffer of its own: messages are written int
 slabs. A larger one gets its own, which the writer does not keep. In `isotape-protocol`, writing a value
 into a buffer with room and reading one allocate nothing, except for bigints.
 
+A run without host calls is one message each way, a host call one each way. The first run of a text in a
+process adds one there, with nothing to wait for.
+
 ## The seam to V8
 
 `isotape-protocol` does not know V8. The core gives it two traits. `Source` tells the shape of a
@@ -161,7 +252,9 @@ refusal. No tree is built in between. The tests implement both over a plain Rust
 
 `cargo test` and `pnpm test` check the vectors, random values, and damaged bytes: a fixed number of
 cases from a fixed seed. `tests/differential.rs` sends random and damaged values to Node over a real
-pipe, cut at arbitrary points, and both languages must agree on the value and its size, or on the error's name.
+pipe, cut at arbitrary points, and both languages must agree on the value and its size, or on the error's
+name. `tests/pipe.rs` plays a worker against the service's real `Session` in Node: runs side by side, host
+calls, cancel, a stored state, and damage at the end.
 
 A long run, for a change of the format or its readers: so many times the cases, from another seed.
 
@@ -173,6 +266,7 @@ cargo install cargo-fuzz
 cd crates/isotape-protocol
 cargo fuzz run -s none value -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none frames -- -runs=100000000 -max_len=4096
+cargo fuzz run -s none message -- -runs=100000000 -max_len=4096
 ```
 
 `-s none` lets it build with the stable compiler. The crate has no `unsafe` code for a sanitizer to

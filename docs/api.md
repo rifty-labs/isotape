@@ -377,6 +377,8 @@ export interface Limits {
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
+- For `prepare`, `heapMiB` and `buffersMiB` together may be at most 4094: what it stores, no larger than the
+  two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - **Time limits stop a program within one second.** V8 is told to stop at the limit. A few built-in
   operations, such as filling an enormous array, do not react; after one second isotape ends the
@@ -770,8 +772,8 @@ Counts, not times. They are the design; tests will assert them once the code exi
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects |
-| the first run of a `code` or a module in a process, or the first after it left the store | the same | the source text once more |
-| the first run of a tenant that has no process | the same | a process starts, unless one stood ready; the prepared state goes to it once |
+| the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
+| the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
 | `shareBytes` | one | the bytes: once when you call it, once into the place all runs map |
 | `SharedBytes` in an input | none of its own | none; only pages the program writes to |

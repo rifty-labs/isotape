@@ -1,0 +1,349 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { cutBody, type Frame, MAX_PAYLOAD } from "../../src/protocol/frame.ts";
+import {
+  encodeInput,
+  type FromWorker,
+  ProtocolError,
+  type RunLimits,
+  Session,
+  type Start,
+} from "../../src/protocol/index.ts";
+import { Kind, writeHello } from "../../src/protocol/messages.ts";
+import { writeValue } from "../../src/protocol/value.ts";
+import { HEADER_BYTES, Writer } from "../../src/protocol/wire.ts";
+import { cases } from "./random.ts";
+import { hex, vectors } from "./vectors.ts";
+
+const noSharedBytes = () => undefined;
+const limits: RunLimits = {
+  heapMiB: 8,
+  buffersMiB: 0,
+  cpuMs: 1,
+  wallMs: 1,
+  outputBytes: 10,
+  valueBytes: 1024,
+  hostCalls: 2,
+};
+
+/** Bodies as a worker writes them. */
+function body(write: (writer: Writer) => void): Buffer {
+  const writer = new Writer();
+  writer.begin();
+  write(writer);
+  return writer.finish().subarray(HEADER_BYTES);
+}
+
+const wire = (frames: Frame[]) => Buffer.concat(frames.flat());
+
+function call(run: number, id: number, fn: number, value: unknown = null): Buffer {
+  const bytes = body((writer) => {
+    writer.varint(id);
+    writer.varint(fn);
+    writeValue(writer, value, noSharedBytes);
+  });
+  return wire(cutBody(Kind.call, run, bytes));
+}
+
+const cancelled = hex("03");
+const ok = hex("00 00");
+const failedSetup = hex("01 00 00 00 00");
+const stored = hex("06 01 aa");
+
+function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0): Buffer {
+  const bytes = body((writer) => {
+    writer.raw(outcome);
+    writer.bytes(Buffer.alloc(stdout));
+    writer.bytes(Buffer.alloc(stderr));
+    writer.u8(0);
+    writer.f64(1);
+    writer.f64(1);
+  });
+  return wire(cutBody(Kind.ended, run, bytes));
+}
+
+const hello = wire(cutBody(Kind.hello, 0, body(writeHello)));
+
+function open(): { session: Session; start: (over?: Partial<Start>, limit?: Partial<RunLimits>) => number } {
+  const session = new Session(noSharedBytes);
+  receive(session, hello);
+  session.loadText(1, "x");
+  const start = (over: Partial<Start> = {}, limit: Partial<RunLimits> = {}) =>
+    session.start({
+      tenant: 1,
+      code: 1,
+      modules: [],
+      host: ["f", "g"],
+      input: encodeInput(undefined, noSharedBytes),
+      ...over,
+      limits: { ...limits, ...limit },
+    }).run;
+  return { session, start };
+}
+
+function receive(session: Session, ...chunks: Buffer[]): FromWorker[] {
+  const messages: FromWorker[] = [];
+  for (const chunk of chunks) session.receive(chunk, (message) => messages.push(message));
+  return messages;
+}
+
+function refuses(session: Session, reason: string, ...chunks: Buffer[]): void {
+  assert.throws(() => receive(session, ...chunks), { name: "ProtocolError", reason });
+}
+
+test("a run from start to end", () => {
+  const { session, start } = open();
+  const run = start();
+  assert.deepEqual(receive(session, call(run, 7, 1, "a")), [
+    { type: "call", run, call: 7, fn: 1, value: "a", size: 41 },
+  ]);
+  assert.ok(session.answer(run, 7, { type: "failed" }));
+  const [end] = receive(session, ended(run, ok, 4, 6));
+  assert.equal(end!.type === "ended" && end!.outcome.type, "ok");
+  refuses(session, "unknown-run", ended(run, ok));
+});
+
+test("nothing comes before the greeting, and it comes once", () => {
+  for (const message of [ended(1, ok), call(1, 1, 0), wire(cutBody(99, 0, hello))]) {
+    refuses(new Session(noSharedBytes), "no-hello", message);
+  }
+  refuses(open().session, "out-of-order", hello);
+  refuses(new Session(noSharedBytes), "out-of-order", wire(cutBody(Kind.hello, 1, body(writeHello))));
+});
+
+test("a worker that cannot run programs says so", () => {
+  const { session } = open();
+  const bytes = hex("00 02 78");
+  assert.deepEqual(receive(session, wire(cutBody(Kind.unavailable, 0, bytes))), [
+    { type: "unavailable", what: "sandbox", message: "x" },
+  ]);
+  refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 1, bytes)));
+});
+
+test("kinds that do not go to the service", () => {
+  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 20, 0xffff]) {
+    const { session, start } = open();
+    refuses(session, "unknown-kind", wire(cutBody(kind, start(), ok)));
+  }
+});
+
+test("messages about a run nobody started", () => {
+  const { session, start } = open();
+  refuses(session, "unknown-run", call(start() + 1, 1, 0));
+});
+
+test("a host call keeps to the run's functions, ids and count", () => {
+  const cases: [string, number, number][] = [
+    ["unknown-call", 2, 2],
+    ["call-in-use", 1, 0],
+  ];
+  for (const [reason, id, fn] of cases) {
+    const { session, start } = open();
+    const run = start();
+    receive(session, call(run, 1, 0));
+    refuses(session, reason, call(run, id, fn));
+  }
+  const { session, start } = open();
+  const run = start();
+  receive(session, call(run, 1, 0), call(run, 2, 0));
+  session.answer(run, 1, { type: "failed" });
+  // An answered call gives back its place and its id.
+  receive(session, call(run, 1, 1));
+  refuses(session, "too-many-calls", call(run, 3, 0));
+});
+
+test("the arguments of all calls in flight share `valueBytes`", () => {
+  const text = (units: number) => "x".repeat(units);
+  const { session, start } = open();
+  const run = start();
+  receive(session, call(run, 1, 0, text(984 - 40 - 10)), call(run, 2, 0, text(10)));
+  session.answer(run, 2, { type: "failed" });
+  refuses(session, "too-large", call(run, 2, 0, text(11)));
+
+  const other = open();
+  const next = other.start();
+  receive(other.session, call(next, 1, 0, text(984)));
+  other.session.answer(next, 1, { type: "failed" });
+  receive(other.session, call(next, 1, 0, text(984)));
+});
+
+test("a result over `valueBytes`, and output over `outputBytes`", () => {
+  const result = (units: number) =>
+    body((writer) => {
+      writer.u8(0);
+      writeValue(writer, "x".repeat(units), noSharedBytes);
+    });
+  for (const [reason, outcome, stdout, stderr] of [
+    [undefined, result(984), 5, 5],
+    ["too-large", result(985), 0, 0],
+    ["too-large", ok, 5, 6],
+    ["too-large", ok, 11, 0],
+  ] as const) {
+    const { session, start } = open();
+    const message = ended(start(), outcome, stdout, stderr);
+    if (reason === undefined) assert.equal(receive(session, message).length, 1);
+    else refuses(session, reason, message);
+  }
+});
+
+test("a length over what a run may send gets no memory", (t) => {
+  for (const kind of [Kind.call, Kind.ended]) {
+    const { session, start } = open();
+    const [first] = cutBody(kind, start(), new Uint8Array(100_000));
+    // Not a mock: it would keep what it gave.
+    const allocate = Buffer.allocUnsafeSlow;
+    t.after(() => (Buffer.allocUnsafeSlow = allocate));
+    Buffer.allocUnsafeSlow = () => assert.fail("made room");
+    refuses(session, "too-large", Buffer.from(first![0]!));
+    Buffer.allocUnsafeSlow = allocate;
+  }
+});
+
+test("the last message has room for all the output, and for a state as large as the setup's memory", () => {
+  const { session, start } = open();
+  const outputBytes = 1 << 20;
+  receive(session, ended(start({}, { outputBytes }), ok, outputBytes));
+
+  const end = (stateBytes: number) =>
+    ended(
+      session.prepare({ trustedCode: "x", modules: [], limits }).run,
+      body((writer) => {
+        writer.u8(6);
+        writer.bytes(Buffer.alloc(stateBytes));
+      }),
+      1 << 20,
+    );
+  receive(session, end(8 << 20));
+  refuses(session, "too-large", end((8 << 20) + (1 << 20)));
+});
+
+test("a cancelled end needs a cancel", () => {
+  const { session, start } = open();
+  const run = start();
+  assert.equal(session.cancel(run)!.length, 1);
+  assert.equal(session.cancel(run), undefined);
+  receive(session, ended(run, cancelled));
+  assert.equal(session.cancel(run), undefined);
+  // The program may have ended by itself first.
+  const second = start();
+  session.cancel(second);
+  receive(session, ended(second, ok));
+  refuses(session, "out-of-order", ended(start(), cancelled));
+});
+
+test("a run and a preparation end in their own ways", () => {
+  const prepare = (session: Session) => session.prepare({ trustedCode: "x", modules: [], limits }).run;
+  for (const outcome of [stored, failedSetup]) {
+    const { session } = open();
+    assert.equal(receive(session, ended(prepare(session), outcome)).length, 1);
+  }
+  for (const outcome of [ok, hex("04"), hex("05 01 01")]) {
+    const { session } = open();
+    refuses(session, outcome === ok ? "too-large" : "out-of-order", ended(prepare(session), outcome));
+  }
+  for (const outcome of [stored, hex("07 00")]) {
+    const { session, start } = open();
+    refuses(session, "out-of-order", ended(start(), outcome));
+  }
+  const { session } = open();
+  refuses(session, "too-many-calls", call(prepare(session), 1, 0));
+});
+
+test("a run does not end in the middle of its call", () => {
+  const { session, start } = open();
+  const large = { valueBytes: 1 << 20, outputBytes: 1 << 20 };
+  const [run, other] = [start({}, large), start({}, large)];
+  const message = call(run, 1, 0, "x".repeat(MAX_PAYLOAD));
+  const cut = HEADER_BYTES + MAX_PAYLOAD;
+  assert.equal(receive(session, message.subarray(0, cut), ended(other, ok)).length, 1);
+  refuses(session, "out-of-order", ended(run, ok));
+});
+
+test("the first error is the last word; what came before it stands", () => {
+  const { session, start } = open();
+  const run = start();
+  const messages: FromWorker[] = [];
+  const chunk = Buffer.concat([call(run, 1, 0), hello, ended(run, ok)]);
+  assert.throws(() => session.receive(chunk, (message) => messages.push(message)), ProtocolError);
+  assert.deepEqual(messages.map(({ type }) => type), ["call"]);
+  refuses(session, "out-of-order", ended(run, ok));
+});
+
+test("an answer goes to a call that waits, once", () => {
+  const { session, start } = open();
+  const run = start();
+  receive(session, call(run, 1, 0));
+  // What cannot cross leaves the call waiting, for an answer that says so.
+  assert.throws(() => session.answer(run, 1, { type: "value", value: () => {} }), { name: "ValueError" });
+  assert.ok(session.answer(run, 1, { type: "failed" }));
+  assert.throws(() => session.answer(run, 1, { type: "failed" }), /not waiting/);
+  receive(session, call(run, 2, 0), ended(run, ok));
+  assert.equal(session.answer(run, 2, { type: "failed" }), undefined);
+});
+
+test("objects are sent once and named only while the worker has them", () => {
+  const { session, start } = open();
+  assert.deepEqual([session.has(1), session.has(2)], [true, false]);
+  assert.throws(() => session.loadText(1, "x"), /already/);
+  assert.throws(() => session.shareBytes(1, new Uint8Array(1)), /already/);
+  assert.throws(() => session.loadEnvironment(1, new Uint8Array(1)), /already/);
+  for (const over of [{ code: 2 }, { environment: 2 }, { modules: [["m", 2]] as const }]) {
+    assert.throws(() => start(over), /no object 2/);
+  }
+  session.loadEnvironment(2, new Uint8Array(1));
+  start({ environment: 2, modules: [["m", 1]] });
+  session.release(2);
+  assert.equal(session.has(2), false);
+  assert.throws(() => session.release(2), /no object 2/);
+});
+
+test("run ids start over after 2^32-1", () => {
+  const session = new Session(noSharedBytes, 2 ** 32 - 2);
+  const next = () => session.prepare({ trustedCode: "x", modules: [], limits }).run;
+  assert.deepEqual([next(), next()], [2 ** 32 - 1, 1]);
+});
+
+test("large bytes and inputs are cut without a copy", () => {
+  const { session } = open();
+  const bytes = new Uint8Array(3 * MAX_PAYLOAD);
+  const shared = session.shareBytes(3, bytes);
+  assert.ok(shared.length === 3 && shared.every((frame) => frame.at(-1)!.buffer === bytes.buffer));
+
+  for (const size of [1, MAX_PAYLOAD, 2 * MAX_PAYLOAD]) {
+    const input = encodeInput(bytes.subarray(0, size), noSharedBytes);
+    const { frames } = session.start({ tenant: 1, code: 1, modules: [], host: [], input, limits });
+    // What goes before the input is a frame of its own, unless both fit into one.
+    assert.equal(frames.length, size === 1 ? 1 : 1 + Math.ceil(input.length / MAX_PAYLOAD));
+    const sent = wire(frames);
+    assert.ok(frames.at(-1)!.at(-1)!.buffer === input.buffer);
+    let payload = Buffer.alloc(0);
+    for (let at = 0; at < sent.length; ) {
+      const length = sent.readUInt16LE(at + 2);
+      payload = Buffer.concat([payload, sent.subarray(at + HEADER_BYTES, at + HEADER_BYTES + length)]);
+      at += HEADER_BYTES + length;
+    }
+    const before = payload.length - input.length;
+    assert.equal(before % 2, 0);
+    assert.ok(payload.subarray(before).equals(input));
+  }
+});
+
+test("any messages give an event or a ProtocolError", () => {
+  const { count, random } = cases(20_000);
+  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended];
+  for (let i = 0; i < count; i++) {
+    const { session, start } = open();
+    const run = start();
+    try {
+      for (let step = 0; step < 6; step++) {
+        const kind = random.pick(kinds);
+        const { body: bytes } = random.pick(vectors.toService.filter((vector) => vector.kind === kind));
+        const id = kind === Kind.call || kind === Kind.ended ? run : 0;
+        const message = wire(cutBody(kind, id, hex(bytes)));
+        receive(session, random.below(3) === 0 ? random.mutate(message) : message);
+      }
+    } catch (error) {
+      if (!(error instanceof ProtocolError)) throw error;
+    }
+  }
+});

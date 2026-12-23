@@ -33,10 +33,33 @@ interface WrongVector {
   readonly error: string;
 }
 
+/** A message in the notation of vectors.json: the fields of its type, with values as `Notation`. */
+interface MessageVector {
+  readonly name: string;
+  readonly kind: number;
+  readonly body: string;
+  readonly message: any;
+}
+
+interface WrongMessageVector {
+  readonly name: string;
+  readonly kind: number;
+  readonly body: string;
+  readonly error: string;
+}
+
 /** The file both languages check. */
 export const vectors = JSON.parse(
   readFileSync(new URL("../../../../crates/isotape-protocol/vectors.json", import.meta.url), "utf8"),
-) as { readonly values: SizedVector[]; readonly alsoRead: Vector[]; readonly wrong: WrongVector[] };
+) as {
+  readonly values: SizedVector[];
+  readonly alsoRead: Vector[];
+  readonly wrong: WrongVector[];
+  readonly toWorker: MessageVector[];
+  readonly toService: MessageVector[];
+  readonly wrongToWorker: WrongMessageVector[];
+  readonly wrongToService: WrongMessageVector[];
+};
 
 export function hex(text: string): Buffer {
   return Buffer.from(text.replaceAll(" ", ""), "hex");

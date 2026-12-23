@@ -100,6 +100,11 @@ export class Writer {
     this.#position = this.#buffer.writeDoubleLE(value, this.#position);
   }
 
+  /** Goes to an even offset, where a value written apart may be put: it began at offset 0. */
+  even(): void {
+    if (this.length % 2 === 1) this.u8(0);
+  }
+
   /** Length and content. */
   bytes(value: Uint8Array): void {
     this.varint(byteLength(value));
@@ -196,6 +201,12 @@ export class Reader {
 
   u8(): number {
     return this.buffer[this.take(1)]!;
+  }
+
+  bool(): boolean {
+    const byte = this.u8();
+    if (byte > 1) throw new ProtocolError("bad-field");
+    return byte === 1;
   }
 
   varint(): number {

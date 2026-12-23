@@ -16,14 +16,25 @@ function writeHeader(at: Buffer, kind: number, id: number, length: number, total
   at.writeUInt32LE(total, 8);
 }
 
-/** Cuts a message of the `Writer`, which has room for a header in front. Copies nothing. */
-export function cutMessage(kind: number, id: number, message: Buffer): Frame[] {
-  const total = message.length - HEADER_BYTES;
-  const first = Math.min(total, MAX_PAYLOAD);
+/**
+ * Cuts a message of the `Writer`, which has room for a header in front. `tail` is the rest of the
+ * body, if it was written apart. Copies nothing.
+ */
+export function cutMessage(kind: number, id: number, message: Buffer, tail?: Uint8Array): Frame[] {
+  const body = message.length - HEADER_BYTES;
+  const total = body + (tail?.length ?? 0);
+  if (tail !== undefined && total <= MAX_PAYLOAD) {
+    writeHeader(message, kind, id, total, total);
+    return [[message, tail]];
+  }
+  const first = Math.min(body, MAX_PAYLOAD);
   writeHeader(message, kind, id, first, total);
   if (first === total) return [[message]];
   const end = HEADER_BYTES + first;
-  return [[message.subarray(0, end)], ...cut(kind, id, message.subarray(end), total)];
+  const frames: Frame[] = [[message.subarray(0, end)]];
+  if (end < message.length) frames.push(...cut(kind, id, message.subarray(end), total));
+  if (tail !== undefined) frames.push(...cut(kind, id, tail, total));
+  return frames;
 }
 
 /** Cuts a body without such room, such as shared bytes. Copies nothing. */

@@ -8,11 +8,18 @@
 
 mod error;
 mod frame;
+mod message;
+mod session;
 mod value;
 mod wire;
 
 pub use error::{ReadError, Violation};
 pub use frame::{Frame, FrameReader, HEADER_BYTES, Header, MAX_PAYLOAD, frames};
+pub use message::{
+    Answer, Code, Ended, ErrorText, Kind, Limit, Outcome, PROTOCOL_VERSION, Prepare, SetupLimits,
+    Start, ToWorker, Unavailable, Usage, write_call, write_hello, write_unavailable,
+};
+pub use session::Session;
 pub use value::{
     DecodeError, EncodeError, EncodedValue, MAX_DEPTH, Problem, Refusal, Shape, Sink, Source, Step,
     write_value,

@@ -1,0 +1,409 @@
+use crate::{
+    EncodeError, EncodedValue, Frame, Source, Str, Violation, frames,
+    wire::{Reader, put_bytes, put_text, put_varint},
+    write_value,
+};
+
+/// Raised with every change of the format; both sides must have the same.
+pub const PROTOCOL_VERSION: u32 = 1;
+const GREETING: &[u8; 8] = b"isotape\0";
+
+/// The longest name, message, stack or code of a program's error, in UTF-16 units. The writer
+/// cuts them.
+const MAX_ERROR_TEXT: usize = 8192;
+
+/// What a message is. The numbers are the wire's; docs/protocol.md has the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+#[allow(missing_docs, reason = "the names are those of the messages")]
+pub enum Kind {
+    Hello = 1,
+    Start = 2,
+    Answer = 3,
+    Cancel = 4,
+    Prepare = 5,
+    Text = 6,
+    Bytes = 7,
+    Environment = 8,
+    Release = 9,
+    Unavailable = 17,
+    Call = 18,
+    Ended = 19,
+}
+
+impl Kind {
+    /// The kind of a frame from the service.
+    pub fn to_worker(kind: u16) -> Result<Self, Violation> {
+        Ok(match kind {
+            1 => Self::Hello,
+            2 => Self::Start,
+            3 => Self::Answer,
+            4 => Self::Cancel,
+            5 => Self::Prepare,
+            6 => Self::Text,
+            7 => Self::Bytes,
+            8 => Self::Environment,
+            9 => Self::Release,
+            _ => return Err(Violation::UnknownKind),
+        })
+    }
+
+    /// The frames of a message of this kind, as [`frames`] cuts them.
+    pub fn frames(self, id: u32, body: &[u8]) -> impl Iterator<Item = Frame<'_>> {
+        frames(self as u16, id, body)
+    }
+}
+
+/// A message from the service.
+#[derive(Debug)]
+pub enum ToWorker<'a> {
+    /// The service speaks the same version.
+    Hello,
+    /// Run a program. The id is the run's until [`Session::ended`](crate::Session::ended).
+    Start(Start<'a>),
+    /// What a host function gave back. The call's id is free again.
+    Answer {
+        /// The id [`write_call`] was given.
+        call: u32,
+        /// What to settle the call's promise with.
+        answer: Answer<'a>,
+    },
+    /// Stop the run and end it as cancelled, unless it ends by itself first.
+    Cancel,
+    /// Run setup code and store the state it leaves.
+    Prepare(Prepare<'a>),
+    /// Source text of a program or a module. The id names it from now on.
+    Text(Str<'a>),
+    /// Shared bytes have arrived whole. The id names them from now on.
+    Bytes,
+    /// A stored state has arrived whole. The id names it from now on.
+    Environment,
+    /// Forget the object. Runs that have it already keep it.
+    Release,
+}
+
+/// Limits of any code that runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs, reason = "docs/api.md has the table")]
+pub struct SetupLimits {
+    pub heap_mib: u32,
+    pub buffers_mib: u32,
+    pub cpu_ms: u32,
+    pub wall_ms: u32,
+}
+
+/// Everything a run needs.
+#[derive(Debug)]
+pub struct Start<'a> {
+    /// The same number for two runs of one tenant, different for two tenants.
+    pub tenant: u32,
+    /// The id of a stored state to start from.
+    pub environment: Option<u32>,
+    /// Heap, buffers and time.
+    pub limits: SetupLimits,
+    /// Output kept, both streams together.
+    pub output_bytes: u32,
+    /// The largest size of a result, and of the arguments of all host calls in flight together: see
+    /// [`write_value`].
+    pub value_bytes: u32,
+    /// Host calls in flight at once.
+    pub host_calls: u32,
+    /// The id of the program's text.
+    pub code: u32,
+    /// Modules it may import: exact name, and the id of the text.
+    pub modules: Vec<(Str<'a>, u32)>,
+    /// Names of the host functions. A call refers to one by its place here.
+    pub host: Vec<Str<'a>>,
+    /// The program's first argument.
+    pub input: EncodedValue<'a>,
+}
+
+/// Setup code to run.
+#[derive(Debug)]
+pub struct Prepare<'a> {
+    /// Heap, buffers and time.
+    pub limits: SetupLimits,
+    /// The service's own code.
+    pub trusted_code: Str<'a>,
+    /// Modules it may import, by exact name, with their source.
+    pub modules: Vec<(Str<'a>, Str<'a>)>,
+}
+
+/// The `code` of an error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(missing_docs, reason = "the names say it")]
+pub enum Code<T> {
+    None,
+    Text(T),
+    Number(f64),
+}
+
+/// How a host call ended.
+#[derive(Debug)]
+pub enum Answer<'a> {
+    /// The function returned this.
+    Value(EncodedValue<'a>),
+    /// It threw `ErrorForGuest`.
+    Error {
+        /// The error's message.
+        message: Str<'a>,
+        /// The error's code.
+        code: Code<Str<'a>>,
+    },
+    /// It failed otherwise. The program learns no more than that.
+    Failed,
+}
+
+pub(crate) fn read<'a>(kind: Kind, body: &'a [u8]) -> Result<ToWorker<'a>, Violation> {
+    let mut reader = Reader::at(body, 0);
+    let message = match kind {
+        Kind::Hello => {
+            // Only greeting and version have a fixed place, so that any two releases can tell
+            // each other apart.
+            if reader.take(8) != Ok(GREETING) {
+                return Err(Violation::NoHello);
+            }
+            let version = reader.take(4).map_err(|_| Violation::NoHello)?;
+            if version != PROTOCOL_VERSION.to_le_bytes() {
+                return Err(Violation::WrongVersion);
+            }
+            ToWorker::Hello
+        }
+        Kind::Start => return read_start(reader),
+        Kind::Answer => {
+            let call = reader.varint()?;
+            let answer = match reader.u8()? {
+                0 => {
+                    let answer = Answer::Value(EncodedValue::new(reader));
+                    return Ok(ToWorker::Answer { call, answer });
+                }
+                1 => Answer::Error {
+                    message: reader.string()?,
+                    code: match reader.u8()? {
+                        0 => Code::None,
+                        1 => Code::Text(reader.string()?),
+                        2 => Code::Number(reader.f64()?),
+                        _ => return Err(Violation::BadField),
+                    },
+                },
+                2 => Answer::Failed,
+                _ => return Err(Violation::BadField),
+            };
+            ToWorker::Answer { call, answer }
+        }
+        Kind::Cancel => ToWorker::Cancel,
+        Kind::Prepare => ToWorker::Prepare(Prepare {
+            limits: read_limits(&mut reader)?,
+            trusted_code: reader.string()?,
+            modules: reader.list(2, |reader| Ok((reader.string()?, reader.string()?)))?,
+        }),
+        Kind::Text => ToWorker::Text(reader.string()?),
+        Kind::Bytes => return Ok(ToWorker::Bytes),
+        Kind::Environment => return Ok(ToWorker::Environment),
+        Kind::Release => ToWorker::Release,
+        Kind::Unavailable | Kind::Call | Kind::Ended => return Err(Violation::UnknownKind),
+    };
+    reader.end()?;
+    Ok(message)
+}
+
+fn read_start(mut reader: Reader<'_>) -> Result<ToWorker<'_>, Violation> {
+    Ok(ToWorker::Start(Start {
+        tenant: reader.varint()?,
+        environment: Some(reader.varint()?).filter(|&id| id != 0),
+        limits: read_limits(&mut reader)?,
+        output_bytes: reader.varint()?,
+        value_bytes: reader.varint()?,
+        host_calls: reader.varint()?,
+        code: reader.varint()?,
+        modules: reader.list(2, |reader| Ok((reader.string()?, reader.varint()?)))?,
+        host: reader.list(1, Reader::string)?,
+        input: {
+            reader.even()?;
+            EncodedValue::new(reader)
+        },
+    }))
+}
+
+fn read_limits(reader: &mut Reader<'_>) -> Result<SetupLimits, Violation> {
+    Ok(SetupLimits {
+        heap_mib: reader.varint()?,
+        buffers_mib: reader.varint()?,
+        cpu_ms: reader.varint()?,
+        wall_ms: reader.varint()?,
+    })
+}
+
+/// The first message, before any program runs. Kind [`Kind::Hello`], id 0.
+pub fn write_hello() -> Vec<u8> {
+    [GREETING.as_slice(), &PROTOCOL_VERSION.to_le_bytes()].concat()
+}
+
+/// Why the worker cannot run programs at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The operating system refused the sandbox.
+    Sandbox,
+    /// Anything else.
+    Other,
+}
+
+/// The last message of a worker that cannot run programs. `message` names the missing feature or
+/// has the system's reason. Kind [`Kind::Unavailable`], id 0.
+pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
+    let mut body = vec![what as u8];
+    put_text(&mut body, message, MAX_ERROR_TEXT);
+    body
+}
+
+/// A program calls a host function. Kind [`Kind::Call`], the id is the run's.
+///
+/// `call` is any number no other waiting call of this run has; `function` is the place of the name
+/// in [`Start::host`]. The second number returned is the size of the value. The sizes of all calls
+/// without an answer together have to stay within [`Start::value_bytes`].
+pub fn write_call<S: Source>(
+    call: u32,
+    function: u32,
+    source: &mut S,
+    value: &S::Value,
+    most: u32,
+) -> Result<(Vec<u8>, u32), EncodeError> {
+    let mut body = Vec::new();
+    put_varint(&mut body, call);
+    put_varint(&mut body, function);
+    let size = write_value(&mut body, source, value, most)?;
+    Ok((body, size))
+}
+
+/// Limits that end a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[allow(missing_docs, reason = "docs/api.md has the table")]
+pub enum Limit {
+    Memory = 0,
+    Cpu = 1,
+    Wall = 2,
+    Value = 3,
+}
+
+/// Plain text taken from what a program threw. Longer text is cut.
+#[derive(Debug, Clone, Copy)]
+#[allow(missing_docs, reason = "docs/api.md has them")]
+pub struct ErrorText<'a> {
+    pub name: &'a str,
+    pub message: &'a str,
+    pub stack: &'a str,
+    pub code: Code<&'a str>,
+}
+
+/// How a run or a preparation ended, other than with a value.
+#[derive(Debug, Clone, Copy)]
+pub enum Outcome<'a> {
+    /// The program, or the setup, failed by itself.
+    Error(ErrorText<'a>),
+    /// It reached a limit.
+    Limit(Limit),
+    /// A run that was cancelled. Only after [`ToWorker::Cancel`].
+    Cancelled,
+    /// Nothing of the program ran: the input does not fit into its memory limits.
+    InputTooLarge,
+    /// Nothing of the program ran: the environment needs larger limits.
+    LimitsTooSmall {
+        /// The least `heapMiB` that works.
+        heap_mib: u32,
+        /// The least `buffersMiB` that works.
+        buffers_mib: u32,
+    },
+    /// A preparation succeeded. The state is opaque to the service, and at most as large as the
+    /// setup's heap and buffer limits together.
+    Environment(&'a [u8]),
+    /// The setup left something that cannot be stored. The text says what.
+    CannotBeKept(&'a str),
+}
+
+/// Time a program took, in milliseconds.
+#[derive(Debug, Clone, Copy)]
+#[allow(missing_docs, reason = "docs/api.md has them")]
+pub struct Usage {
+    pub wall_ms: f64,
+    pub cpu_ms: f64,
+}
+
+/// The last message about a run or a preparation, being written. Kind [`Kind::Ended`], the id is
+/// the run's.
+///
+/// The value comes first and the output after it, because a value that cannot cross turns into
+/// another outcome.
+#[derive(Debug)]
+pub struct Ended(Vec<u8>);
+
+impl Ended {
+    /// The program finished with `value`.
+    pub fn ok<S: Source>(source: &mut S, value: &S::Value, most: u32) -> Result<Self, EncodeError> {
+        let mut body = vec![0];
+        write_value(&mut body, source, value, most)?;
+        Ok(Self(body))
+    }
+
+    /// It ended in another way.
+    pub fn other(outcome: Outcome<'_>) -> Self {
+        let mut body = Vec::new();
+        match outcome {
+            Outcome::Error(error) => {
+                body.push(1);
+                for text in [error.name, error.message, error.stack] {
+                    put_text(&mut body, text, MAX_ERROR_TEXT);
+                }
+                match error.code {
+                    Code::None => body.push(0),
+                    Code::Text(code) => {
+                        body.push(1);
+                        put_text(&mut body, code, MAX_ERROR_TEXT);
+                    }
+                    Code::Number(code) => {
+                        body.push(2);
+                        body.extend(code.to_le_bytes());
+                    }
+                }
+            }
+            Outcome::Limit(limit) => body.extend([2, limit as u8]),
+            Outcome::Cancelled => body.push(3),
+            Outcome::InputTooLarge => body.push(4),
+            Outcome::LimitsTooSmall {
+                heap_mib,
+                buffers_mib,
+            } => {
+                body.push(5);
+                put_varint(&mut body, heap_mib);
+                put_varint(&mut body, buffers_mib);
+            }
+            Outcome::Environment(state) => {
+                body.push(6);
+                put_bytes(&mut body, state);
+            }
+            Outcome::CannotBeKept(message) => {
+                body.push(7);
+                put_text(&mut body, message, MAX_ERROR_TEXT);
+            }
+        }
+        Self(body)
+    }
+
+    /// Adds what the program printed, at most [`Start::output_bytes`] together, and its times.
+    pub fn finish(
+        mut self,
+        stdout: &[u8],
+        stderr: &[u8],
+        truncated: bool,
+        usage: Usage,
+    ) -> Vec<u8> {
+        let body = &mut self.0;
+        put_bytes(body, stdout);
+        put_bytes(body, stderr);
+        body.push(u8::from(truncated));
+        for ms in [usage.wall_ms, usage.cpu_ms] {
+            body.extend(ms.max(0.0).to_le_bytes());
+        }
+        self.0
+    }
+}
