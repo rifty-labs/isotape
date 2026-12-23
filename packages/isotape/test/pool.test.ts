@@ -1,8 +1,9 @@
 /** Who runs where, and when: with the real worker. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { Isotape, type Limits } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
@@ -11,6 +12,19 @@ import { until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+
+
+/** Counts the processes this one starts. Node calls `then` in the middle of `spawn`. */
+function spawns(t: TestContext, then = () => {}) {
+  const seen = { count: 0, then };
+  const listener = () => {
+    seen.count++;
+    seen.then();
+  };
+  subscribe("child_process", listener);
+  t.after(() => unsubscribe("child_process", listener));
+  return seen;
+}
 
 test("each tenant has a process of its own, and keeps it", time, async (t) => {
   const { run } = open(t);
@@ -266,6 +280,117 @@ test("a process is not ended while a run of its tenant waits, also with `idlePro
   await b;
   const result = await second;
   assert.ok(result.status === "ok" && result.value === true);
+});
+
+test("a tenant at its own maximum with runs waiting does not hold back the others by its process", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 2, maxRunsPerTenant: 2, idleProcessMs: 100 });
+  // By its limits `a` is idle first, but its next runs came before that of `c`.
+  const a = await held("a", { wallMs: 20_000 });
+  const beside = await held("a", { wallMs: 20_000 });
+  const b = await held("b", { wallMs: 25_000 });
+  const began: string[] = [];
+  const note = (tenant: string) =>
+    run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void began.push(tenant) } });
+  const next = [note("a"), note("a")];
+  const c = note("c");
+  // There is room for it beside the first one, but `c` is to have that process.
+  const later = note("b");
+  b.end();
+  await Promise.all([c, later]);
+  // It took nothing from `a`, whose first runs are still at work.
+  assert.deepEqual(began, ["c", "b"]);
+  a.end();
+  beside.end();
+  await Promise.all(next);
+  await until(() => workers().length === 0);
+});
+
+test("in a shared process, one that is idle ends in time after tenants were at their maximum", time, async (t) => {
+  const { isotape, run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 1, idleProcessMs: 100 });
+  const a = await held("a");
+  const next = [run("a"), run("b"), run("a")];
+  a.end();
+  for (const { status } of await Promise.all(next)) assert.equal(status, "ok");
+  await until(() => workers().length === 0);
+  const last = await held("a");
+  const waiting = [run("a"), run("b")];
+  const closing = isotape.close();
+  last.end();
+  for (const { status } of await Promise.all(waiting)) assert.equal(status, "ok");
+  await closing;
+  assert.deepEqual(workers(), []);
+});
+
+test("a process whose run is cancelled while it starts is the one to be idle first", time, async (t) => {
+  for (const warm of [false, true]) {
+    const { run, held } = open(t, { maxProcesses: 2 });
+    const b = await held("b", { wallMs: 20_000 });
+    // With this one, the process of `a` takes the place of another.
+    if (warm) await run("x");
+    const controller = new AbortController();
+    const a = run("a", { limits: { wallMs: 25_000 }, signal: controller.signal });
+    controller.abort();
+    const began: string[] = [];
+    const note = (tenant: string) =>
+      run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void began.push(tenant) } });
+    const c = note("c");
+    const later = note("a");
+    await c;
+    b.end();
+    assert.equal((await a).status, "cancelled");
+    await later;
+    assert.deepEqual(began, ["c", "a"], warm ? "with a process to replace" : "with a free one");
+  }
+});
+
+test("a run cancelled before its new process starts ends at once, and starts none", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const started = spawns(t);
+  const [controller, other] = [new AbortController(), new AbortController()];
+  const alone = run("b", { signal: controller.signal });
+  controller.abort();
+  assert.equal((await alone).status, "cancelled");
+  assert.equal((await run("c")).status, "ok");
+  assert.equal(started.count, 1);
+
+  // Beside another one that goes on.
+  const both = [run("d", { signal: other.signal }), run("d", { input: 1 })];
+  other.abort();
+  const [first, second] = await Promise.all(both);
+  assert.ok(first!.status === "cancelled" && second!.status === "ok" && second!.value === 1);
+  assert.equal(started.count, 2);
+});
+
+test("a run may be cancelled, started or closed by what listens to the start of a process", time, async (t) => {
+  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const controller = new AbortController();
+  const inner: Promise<unknown>[] = [];
+  const started = spawns(t, () => {
+    if (started.count > 1) return;
+    controller.abort();
+    inner.push(run("b"));
+  });
+  const first = run("a", { signal: controller.signal });
+  assert.equal((await first).status, "cancelled");
+  assert.deepEqual((await Promise.all(inner)).map((result) => (result as { status: string }).status), ["ok"]);
+
+  const { isotape: another, run: runThere } = open(t);
+  started.then = () => void inner.push(another.close({ cancelRuns: true }));
+  assert.equal((await runThere("a")).status, "cancelled");
+  await Promise.all(inner);
+  await isotape.close();
+});
+
+test("an error in the middle of the pool's work reaches the caller, and the pool goes on", time, async (t) => {
+  const { isotape, run } = open(t);
+  const broken = t.mock.method(globalThis, "setInterval", () => {
+    throw new Error("no timer");
+  });
+  await assert.rejects(run("a"), { message: "no timer" });
+  broken.mock.restore();
+  assert.equal((await run("b")).status, "ok");
+  await isotape.close();
 });
 
 test("a process that is to end and still has a run is not taken for room", time, async (t) => {

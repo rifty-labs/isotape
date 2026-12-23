@@ -75,6 +75,8 @@ export class Run {
   /** How many processes it has been given to. */
   handed = 0;
   startedAt = 0;
+  /** When it was cancelled or settled. Its process ends it soon after that. */
+  stoppedAt = Infinity;
   /** When its process is ended if the run has not. */
   deadline = Infinity;
 
@@ -219,6 +221,7 @@ export class Run {
 
   #close(): void {
     this.settled = true;
+    this.stoppedAt = Math.min(this.stoppedAt, performance.now());
     this.listener?.[Symbol.dispose]();
     this.link.cut();
   }

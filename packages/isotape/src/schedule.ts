@@ -32,8 +32,8 @@ export interface State<W, P> {
   readonly places: number;
   /** Whether there may be no more processes. */
   readonly full: boolean;
-  /** What waits to go to this process. */
-  waitingFor(process: P): W | undefined;
+  /** The earliest run that waits to go to this process, also if its tenant is at its maximum. */
+  waitingFor(process: P): { readonly order: number } | undefined;
 }
 
 /** A run to start, and the process that ends for it if there may be no more: the new one takes its place. */

@@ -195,6 +195,37 @@ test("the name of a tenant cut out of a larger text does not keep that", time, a
   assert.ok(grown < 40, `${grown} MiB`);
 });
 
+test("nor while the tenant always has a run, or a function holds its context", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  const contexts: unknown[] = [];
+  const ends: (() => void)[] = [];
+  const code = "export default (_, host) => host.wait()";
+  const once = async (i: number) => {
+    const document = `one of six tenants, number ${i}\n${String.fromCharCode(97 + i).repeat(8 << 20)}`;
+    const began = Promise.withResolvers<void>();
+    const wait = (_: unknown, context: unknown) => {
+      contexts.push(context);
+      began.resolve();
+      return new Promise<void>((resolve) => ends.push(resolve));
+    };
+    void run(document.slice(0, document.indexOf("\n")), { code, host: { wait }, limits: { wallMs: 20_000 } });
+    await began.promise;
+    // This one has a name of its own, and keeps the tenant at work.
+    void run(`one of six tenants, number ${i}`, { code, host: { wait }, limits: { wallMs: 20_000 } });
+    ends[0]!();
+  };
+  for (let i = 0; i < 6; i++) await once(i);
+  await left([]);
+  // All six would be 48 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 24, `${grown} MiB`);
+  assert.ok(contexts.length >= 6);
+  for (const end of ends) end();
+});
+
 test("a host function that goes on after the end keeps nothing of its run", time, async (t) => {
   const { run } = open(t);
   const forever = Promise.withResolvers<void>();

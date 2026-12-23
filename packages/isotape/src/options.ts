@@ -72,7 +72,8 @@ export function readRunOptions(options: RunOptions): RunRequest {
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw wrong("signal", signal, "an AbortSignal");
   const functions = readTable(host, "host", "function", "an object with your functions by name");
   return {
-    tenant,
+    // Kept for as long as the tenant's process, or a function that holds its `context`.
+    tenant: copyOf(tenant),
     code,
     modules: readTable(modules, "modules", "string", "an object with source texts by module name"),
     hostNames: functions.map(([name]) => name),

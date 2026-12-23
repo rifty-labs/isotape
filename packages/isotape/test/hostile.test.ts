@@ -91,8 +91,11 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, gone: () => gone.resolve() };
   const worker = new WorkerProcess(attacker(name), "a", owner);
+  worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
+  // Not every test waits for it.
+  run.result.catch(() => {});
   run.process = worker;
   worker.start(run);
   /** Two looks, half a second apart. */
@@ -192,4 +195,91 @@ test("a run that is cancelled and then handed back is over", time, async (t) => 
   const result = run({ signal: controller.signal });
   controller.abort();
   assert.equal((await result).status, "cancelled");
+});
+
+/** Each phase a process can be in, and when it says it is idle: at the wall limit of its run, or when it was cancelled. */
+const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess; run: Run; until: "limit" | "stop" }>> = {
+  "it waits for the old one to go": async (t) => ({ ...waiting(t), until: "limit" }),
+  "it waits for the old one to go, and the run is cancelled": async (t) => {
+    const { worker, run } = waiting(t);
+    // With another one, or it would be told to end.
+    const other = new Run(request({ limits: { wallMs: 1 } }), 1);
+    other.result.catch(() => {});
+    worker.start(other);
+    await sleep(5);
+    worker.cancel(run);
+    return { worker, run, until: "stop" };
+  },
+  "it is starting": async (t) => ({ ...lone(t, "silent"), until: "limit" }),
+  "it is starting, and the run is cancelled": async (t) => {
+    const { worker, run } = lone(t, "silent");
+    worker.cancel(run);
+    return { worker, run, until: "stop" };
+  },
+  "it is being sent the input": async (t) => {
+    const { worker, run } = lone(t, "deaf", { input: new Uint8Array(10 << 20) });
+    while (run.deadline === Infinity) await sleep(5);
+    assert.equal(run.start!.sent, false);
+    return { worker, run, until: "limit" };
+  },
+  "it is being sent the input, and the run is cancelled": async (t) => {
+    const { worker, run } = lone(t, "deaf", { input: new Uint8Array(10 << 20) });
+    while (run.deadline === Infinity) await sleep(5);
+    worker.cancel(run);
+    return { worker, run, until: "stop" };
+  },
+  "the run is at work": async (t) => {
+    const { worker, run } = lone(t, "endless");
+    while (run.deadline === Infinity) await sleep(5);
+    return { worker, run, until: "limit" };
+  },
+  "the run was at work, and is cancelled": async (t) => {
+    const { worker, run } = lone(t, "endless");
+    while (run.deadline === Infinity) await sleep(5);
+    worker.cancel(run);
+    return { worker, run, until: "stop" };
+  },
+  "the run has ended, and an answer to it is still on its way": async (t) => {
+    const { worker, run } = lone(t, "holds", { host: { ask: () => new Uint8Array(10 << 20) } });
+    await run.result;
+    return { worker, run, until: "stop" };
+  },
+};
+
+/** A process that takes the place of one that does not go. */
+function waiting(t: TestContext) {
+  const { worker: old } = lone(t, "endless");
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, gone() {} };
+  const worker = new WorkerProcess(attacker("endless"), "a", owner);
+  worker.follow(old);
+  t.after(() => worker.end());
+  const run = new Run(request({ limits: { wallMs: 5_000 } }), 0);
+  run.result.catch(() => {});
+  worker.start(run);
+  return { worker, run };
+}
+
+for (const [phase, enter] of Object.entries(phases)) {
+  test(`when a process is idle at the latest: ${phase}`, time, async (t) => {
+    const before = performance.now();
+    const { worker, run, until } = await enter(t);
+    const now = performance.now();
+    assert.equal(worker.idle, false);
+    if (until === "limit") {
+      assert.equal(worker.busyUntil, run.startedAt + 5_000);
+      assert.ok(run.startedAt >= before && run.startedAt <= now);
+    } else assert.ok(worker.busyUntil >= before && worker.busyUntil <= now, `${worker.busyUntil - now} ms from now`);
+  });
+}
+
+test("when a process is idle at the latest: with several runs, when the last one is, and soon if it is leaving", time, async (t) => {
+  const { worker, run } = lone(t, "stays", { limits: { wallMs: 50_000 } });
+  const other = new Run(request({ limits: { wallMs: 100_000 } }), 1);
+  worker.start(other);
+  assert.equal(worker.busyUntil, other.startedAt + 100_000);
+  worker.cancel(other);
+  assert.equal(worker.busyUntil, run.startedAt + 50_000);
+  const before = performance.now();
+  while (!worker.isLeaving) await sleep(5);
+  assert.ok(worker.busyUntil >= before + 10_000 && worker.busyUntil <= performance.now() + 10_000);
 });

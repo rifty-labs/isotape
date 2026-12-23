@@ -106,6 +106,7 @@ export class WorkerProcess {
   /** Runs it was ever given. */
   #given = 0;
   #startedAt = Infinity;
+  #launched = false;
   #ready = false;
   /** Since when it takes no more runs. */
   #leavingSince = Infinity;
@@ -122,19 +123,23 @@ export class WorkerProcess {
   #awake = true;
   #gone = false;
 
-  /** It takes runs at once, but if it takes the place of another one, it starts when that one is gone. */
-  constructor(binary: string, domain: string, owner: Owner, instead?: WorkerProcess) {
+  /** It takes runs at once, and the system starts it with `launch`. */
+  constructor(binary: string, domain: string, owner: Owner) {
     this.domain = domain;
     this.#owner = owner;
     this.#binary = binary;
     this.#outbox.send(this.#session.hello(), []);
-    if (instead === undefined) this.#launch();
-    else instead.#successor = this;
   }
 
-  #launch(): void {
+  /** It takes the place of this one, and is launched when that is gone. */
+  follow(other: WorkerProcess): void {
+    other.#successor = this;
+  }
+
+  launch(): void {
     // It was told to end before it began.
     if (this.#ending) return this.#finish(null, null);
+    this.#launched = true;
     this.#startedAt = performance.now();
     try {
       this.#child = inNoContext(launch, this.#binary);
@@ -168,13 +173,13 @@ export class WorkerProcess {
   }
 
   /**
-   * When it is idle, but for a few seconds: each of its runs has reached its wall limit then or was cancelled, or
-   * the process is ended.
+   * When it is idle, but for a few seconds: each of its runs has reached its wall limit then, or was cancelled or
+   * has ended already, or the process is ended.
    */
   get busyUntil(): number {
     let until = 0;
-    for (const { startedAt, deadline, request } of this.#runs.values()) {
-      until = Math.max(until, Math.min(startedAt + request.limits.wallMs, deadline - LATE_MS));
+    for (const { startedAt, stoppedAt, request } of this.#runs.values()) {
+      until = Math.max(until, Math.min(startedAt + request.limits.wallMs, stoppedAt));
     }
     return Math.min(until, this.#leavingSince + LATE_MS);
   }
@@ -239,6 +244,12 @@ export class WorkerProcess {
 
   cancel(run: Run): void {
     run.cancelled = true;
+    run.stoppedAt = performance.now();
+    if (!this.#launched) {
+      run.endUnstarted();
+      // It need not start only to be told that there is nothing to do.
+      if ([...this.#runs.values()].every(({ settled }) => settled)) return this.end();
+    }
     const frames = this.#session.cancel(run.id);
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
@@ -294,7 +305,7 @@ export class WorkerProcess {
       // Who is forgotten gets a new number, and what was compiled under the old one is not used.
       if (this.#tenants.size === TENANTS) this.#tenants.delete(this.#tenants.keys().next().value!);
       number = this.#lastTenant = (this.#lastTenant % 0xffff_ffff) + 1;
-      this.#tenants.set(copyOf(name), number);
+      this.#tenants.set(name, number);
     }
     return number;
   }
@@ -454,7 +465,7 @@ export class WorkerProcess {
     }
     for (const { id } of this.#texts.values()) this.#owner.ids.free(id);
     this.#owner.gone(this);
-    if (this.#successor !== undefined) this.#successor.#launch();
+    if (this.#successor !== undefined) this.#successor.launch();
   }
 
   #reason(code: number | null, signal: NodeJS.Signals | null): string {

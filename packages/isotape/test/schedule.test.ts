@@ -71,8 +71,10 @@ class Round {
   started = 0;
   waiting: Run[] = [];
   processes: Process[] = [];
-  /** The first in line, since when, and by when it was to have a process at the latest. */
-  first: { order: number; since: number; by: number } | undefined;
+  /** The first in line, and since when. */
+  first: { order: number; since: number } | undefined;
+  /** The first of those that may start now, and by when it was to have a process at the latest. */
+  promised = { order: -1, by: Infinity };
 
   constructor(seed: number) {
     this.random = new Random(seed);
@@ -112,9 +114,10 @@ class Round {
         processes,
         places: this.maxRuns - this.processes.reduce((sum, { runs }) => sum + runs.length, 0),
         full: processes.length >= this.maxProcesses,
-        waitingFor: (process) => waiting.find((run) => run.process === process),
+        waitingFor: (process) =>
+          process.isLeaving ? undefined : this.waiting.find((run) => this.nameOf(run) === process.domain),
       };
-      this.checkWait(waiting[0]);
+      this.checkWait(this.waiting[0]);
       const step = nextStep(state);
       if (step === undefined) {
         if (state.places > 0) checkPassed(waiting, state);
@@ -125,26 +128,30 @@ class Round {
     }
   }
 
-  /** However many come after it: the first run waits for a place, for a process, and for a place again at most. */
-  checkWait(first: Next | undefined): void {
-    if (first?.order !== this.first?.order) {
-      this.first = first && { order: first.order, since: this.now, by: Infinity };
-    }
+  /**
+   * However many come after it: the first run waits for one of its tenant, for a place, for a process, and for a
+   * place again at most.
+   */
+  checkWait(first: Run | undefined): void {
+    if (first?.order !== this.first?.order) this.first = first && { order: first.order, since: this.now };
     if (this.first === undefined) return;
-    assert.ok(this.now - this.first.since <= 3 * LONGEST + LATE, "the first run waits too long");
+    assert.ok(this.now - this.first.since <= 4 * LONGEST + LATE, "the first run waits too long");
   }
 
   /** If no process is idle, the first run gets the one that was to be idle first, or another one before that. */
   checkPromise(first: Next | undefined, state: State<Next, Process>): void {
     if (first === undefined || first.process !== undefined || state.places <= 0) return;
     if (waitsForOwn(first, state)) return;
-    assert.ok(this.now <= this.first!.by + MOMENT, "a process was to be idle by now, and the first run has none");
+    if (first.order !== this.promised.order) this.promised = { order: first.order, by: Infinity };
+    assert.ok(this.now <= this.promised.by + MOMENT, "a process was to be idle by now, and the first run has none");
     for (const process of state.processes) {
-      if (ownOf(state, process) > first.order) this.first!.by = Math.min(this.first!.by, process.busyUntil);
+      if (ownOf(state, process) > first.order) this.promised.by = Math.min(this.promised.by, process.busyUntil);
     }
   }
 
   start({ run: { order, name, process }, instead }: Step<Next, Process>): void {
+    // An earlier one whose tenant was at its maximum may take the process that was to be idle.
+    if (order < this.promised.order) this.promised = { order: -1, by: Infinity };
     if (process === undefined) {
       this.processes.push((process = new Process(name, this.now)));
       if (instead !== undefined) {
@@ -245,7 +252,7 @@ class Round {
   }
 }
 
-/** The order of the run a process stays for. */
+/** The order of the run a process stays for, whether that may start now or not. */
 const ownOf = (state: State<Next, Process>, process: Process) => state.waitingFor(process)?.order ?? Infinity;
 
 function checkStart({ run, instead }: Step<Next, Process>, waiting: Next[], state: State<Next, Process>): void {

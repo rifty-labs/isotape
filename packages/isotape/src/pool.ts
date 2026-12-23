@@ -1,7 +1,7 @@
 import { addAbortListener } from "node:events";
 import { IsotapeError } from "./errors.ts";
 import { Line } from "./line.ts";
-import { cannotCross, copyOf, type PoolOptions, type RunRequest } from "./options.ts";
+import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { inNoContext, ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { Run } from "./run.ts";
 import { nextStep, type Waiting } from "./schedule.ts";
@@ -35,6 +35,15 @@ class Domain implements Waiting<WorkerProcess> {
   /** Its run that is next. None if each tenant with a run waiting is at its maximum. */
   get next(): Run | undefined {
     return this.ready.first?.waiting.first;
+  }
+
+  /** The first of all that wait, also of tenants at their maximum. */
+  get earliest(): Run | undefined {
+    let earliest: Run | undefined;
+    for (const { waiting: { first } } of this.tenants.values()) {
+      if (first !== undefined && first.order < (earliest?.order ?? Infinity)) earliest = first;
+    }
+    return earliest;
   }
 
   /** Of `next`, while there is one. */
@@ -150,10 +159,7 @@ export class Pool implements Owner {
   #domain(run: Run): Domain {
     const name = this.#options.shared ? "" : run.request.tenant;
     let domain = this.#domains.get(name);
-    if (domain === undefined) {
-      domain = new Domain(copyOf(name));
-      this.#domains.set(domain.name, domain);
-    }
+    if (domain === undefined) this.#domains.set(name, (domain = new Domain(name)));
     return domain;
   }
 
@@ -203,11 +209,15 @@ export class Pool implements Owner {
     this.#changed = true;
     if (this.#updating) return;
     this.#updating = true;
-    while (this.#changed) {
-      this.#changed = this.#advance();
-      if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
+    try {
+      while (this.#changed) {
+        this.#changed = this.#advance();
+        if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
+      }
+    } finally {
+      // Whatever fails goes to the caller, and must not be the last thing the pool does.
+      this.#updating = false;
     }
-    this.#updating = false;
     if (this.#runs.size === 0 && this.#processes.size === 0) this.#closing?.resolve();
   }
 
@@ -229,21 +239,24 @@ export class Pool implements Owner {
     for (const process of this.#processes) if (!process.isReplaced) yield process;
   }
 
-  readonly #waitingFor = (process: WorkerProcess): Domain | undefined => {
+  readonly #waitingFor = (process: WorkerProcess): Run | undefined => {
     const domain = this.#domains.get(process.domain);
-    return domain?.process === process && domain.next !== undefined ? domain : undefined;
+    return domain?.process === process ? domain.earliest : undefined;
   };
 
   #start(domain: Domain, instead: WorkerProcess | undefined): void {
     const run = domain.next!;
+    const often = Math.max(LOOK_LEAST_MS, Math.min(LOOK_MS, this.#options.idleProcessMs));
+    this.#timer ??= inNoContext(() => setInterval(this.#look, often).unref());
     let { process } = domain;
+    const isNew = process === undefined;
     if (process === undefined) {
-      if (instead !== undefined) this.#replaced++;
-      domain.process = process = new WorkerProcess(this.#binary, domain.name, this, instead);
-      instead?.end();
+      domain.process = process = new WorkerProcess(this.#binary, domain.name, this);
       this.#processes.add(process);
-      const often = Math.max(LOOK_LEAST_MS, Math.min(LOOK_MS, this.#options.idleProcessMs));
-      this.#timer ??= inNoContext(() => setInterval(this.#look, often).unref());
+      if (instead !== undefined) {
+        process.follow(instead);
+        this.#replaced++;
+      }
     }
     const tenant = domain.tenants.get(run.request.tenant)!;
     tenant.waiting.delete(run);
@@ -259,6 +272,10 @@ export class Pool implements Owner {
       this.#leavePlace(run);
       this.#rest(process);
     }
+    if (!isNew) return;
+    // Last: `spawn` calls what listens to Node's diagnostics, and that may call `run`, `close` or cancel a run.
+    if (instead === undefined) process.launch();
+    else instead.end();
   }
 
   /** What becomes of a process that has nothing to do. */

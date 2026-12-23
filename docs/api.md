@@ -64,8 +64,11 @@ export interface IsotapeOptions {
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait, first come first served; a tenant at its
-  own maximum does not hold back the others. So keep `maxRunsPerTenant` well below `maxRuns`, also when you lower
-  that: if one tenant may take all places, the others wait for its whole queue. The queue has no maximum length, and each run holds
+  own maximum does not hold back the others. **But there are no turns yet:** when places in `maxRuns`, processes or, in
+  `'shared-process'`, the heap that all runs share are short, a tenant with a long queue may make the others
+  wait for all of it, also while it is at its own maximum: a process stays for the runs of its tenant that came
+  first. Keep `maxRunsPerTenant` well below `maxRuns`, also when you lower that, and `maxProcesses`
+  above the number of tenants at work at once. The queue has no maximum length, and each run holds
   its input until it ends: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
   limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
