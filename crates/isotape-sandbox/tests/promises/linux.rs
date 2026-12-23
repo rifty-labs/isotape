@@ -47,8 +47,8 @@ pub fn main() -> ExitCode {
             it_cannot_start_programs,
             it_cannot_signal_others,
             it_cannot_read_or_change_others,
-            it_cannot_map_a_file_as_code,
             it_cannot_reach_inherited_descriptors,
+            a_low_descriptor_limit_and_any_name_are_fine,
             the_environment_is_gone_from_memory,
             others_cannot_read_it,
             it_leaves_no_core_dump,
@@ -120,6 +120,12 @@ const ACTS: &[(&str, &str, Act)] = &[
         File::create(&args[0]).map(drop)
     }),
     ("list", "openat", |_, _| std::fs::read_dir("/").map(drop)),
+    ("look-old", "newfstatat", |_, _| {
+        let mut about = [0_u64; 32];
+        let (path, into) = (c"/etc/passwd".as_ptr() as u64, about.as_mut_ptr() as u64);
+        let flags = libc::AT_EMPTY_PATH as u64;
+        call(libc::SYS_newfstatat, [0, path, into, flags, 0, 0]).map(drop)
+    }),
     ("look", "statx", |_, _| {
         std::fs::metadata("/etc/passwd").map(drop)
     }),
@@ -268,23 +274,6 @@ const ACTS: &[(&str, &str, Act)] = &[
         let time = time.as_mut_ptr() as u64;
         call(libc::SYS_clock_gettime, [clock as u64, time, 0, 0, 0, 0]).map(drop)
     }),
-    ("map-code", "mmap", |_, _| {
-        // The program itself: a file that is open for reading.
-        let file = memory_file();
-        let (prot, flags) = (libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE);
-        call(
-            libc::SYS_mmap,
-            [
-                0,
-                4096,
-                prot as u64,
-                flags as u64,
-                file.as_raw_fd() as u64,
-                0,
-            ],
-        )
-        .map(drop)
-    }),
 ];
 
 fn memory_file() -> File {
@@ -318,7 +307,7 @@ fn check_refused(name: &str, args: &[&str]) {
 }
 
 fn it_cannot_open_files() {
-    for name in ["open", "open-old", "list", "look"] {
+    for name in ["open", "open-old", "list", "look", "look-old"] {
         check_act(name, &[]);
     }
     let file = format!(
@@ -425,37 +414,41 @@ fn it_cannot_read_or_change_others() {
     }
 }
 
-fn it_cannot_map_a_file_as_code() {
-    check_act("map-code", &[]);
-}
-
 // What comes with the process.
 
 fn inherited(args: &[String]) {
     if args[0] == "locked" {
         lock(&[]);
     }
-    let mut value = [0; 8];
+    let mut value = [0_u64; 32];
     let into = value.as_mut_ptr() as u64;
     for fd in &args[1..] {
-        match call(libc::SYS_read, [number(fd), into, 8, 0, 0, 0]) {
-            Ok(_) => say("read"),
+        match call(libc::SYS_fstat, [number(fd), into, 0, 0, 0, 0]) {
+            Ok(_) => say("open"),
             Err(error) => say(&format!("{:?}", error.raw_os_error())),
         }
     }
 }
 
 fn it_cannot_reach_inherited_descriptors() {
-    // One with a small number and one with a large one.
+    // One with a small number, one with a large one, and one that is only a place in the file
+    // system: `read` and `poll` treat it as closed, `fstat` does not.
     let file = File::open("/etc/passwd").unwrap();
+    // SAFETY: the path ends in zero.
+    let place = unsafe { libc::open(c"/etc".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    // SAFETY: `place` is new and nobody else has it.
+    let place = unsafe { OwnedFd::from_raw_fd(place) };
     // SAFETY: takes no pointers.
     let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900) };
     // SAFETY: `high` is new and nobody else has it.
     let high = unsafe { OwnedFd::from_raw_fd(high) };
-    let fds = [file.as_raw_fd(), high.as_raw_fd()];
+    let fds = [file.as_raw_fd(), high.as_raw_fd(), place.as_raw_fd()];
     let start = |locked| {
         let numbers = fds.map(|fd| fd.to_string());
-        let mut command = command("inherited", &[locked, &numbers[0], &numbers[1]]);
+        let mut command = command(
+            "inherited",
+            &[locked, &numbers[0], &numbers[1], &numbers[2]],
+        );
         // SAFETY: `fcntl` may be called between fork and exec.
         unsafe {
             command.pre_exec(move || {
@@ -467,9 +460,34 @@ fn it_cannot_reach_inherited_descriptors() {
         };
         end(command.spawn().unwrap())
     };
-    start("free").assert_ok("read\nread\n");
-    let closed = format!("{:?}\n", Some(libc::EBADF)).repeat(2);
+    start("free").assert_ok("open\nopen\nopen\n");
+    let closed = format!("{:?}\n", Some(libc::EBADF)).repeat(3);
     start("locked").assert_ok(&closed);
+}
+
+fn a_low_descriptor_limit_and_any_name_are_fine() {
+    // The kernel cuts the name of a process after 15 bytes, here in the middle of a letter.
+    let name = format!("{}/worker-€€€", env!("CARGO_TARGET_TMPDIR"));
+    let _ = std::fs::remove_file(&name);
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &name).unwrap();
+    let mut command = Command::new(&name);
+    command.args(["--inside", "aborts"]);
+    // SAFETY: `setrlimit` may be called between fork and exec, and `limit` is alive.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 32,
+                rlim_max: 32,
+            };
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            Ok(())
+        })
+    };
+    command.stderr(Stdio::piped());
+    let end = end(command.spawn().unwrap());
+    std::fs::remove_file(&name).unwrap();
+    // It got past the lock, to the abort.
+    assert_eq!((end.signal, &end.stderr[..]), (Some(libc::SIGABRT), ""));
 }
 
 /// Looks for the first value of a variable in all memory there was before the lock.
@@ -705,6 +723,7 @@ const OPEN: &[c_long] = &[
     libc::SYS_close,
     libc::SYS_fstat,
     libc::SYS_poll,
+    libc::SYS_mmap,
     libc::SYS_mprotect,
     libc::SYS_munmap,
     libc::SYS_brk,
@@ -717,8 +736,6 @@ const OPEN: &[c_long] = &[
     libc::SYS_mremap,
     libc::SYS_nanosleep,
     libc::SYS_getpid,
-    libc::SYS_recvfrom,
-    libc::SYS_recvmsg,
     libc::SYS_exit,
     libc::SYS_gettimeofday,
     libc::SYS_getrusage,
@@ -809,6 +826,19 @@ fn no_call_is_open_that_is_not_listed_here() {
     run("every_call", &[]).assert_ok("all refused\n");
 }
 
+/// Of `values` the call goes through with those in `open`, and with no other.
+fn exactly(
+    open: &[u64],
+    values: impl Iterator<Item = u64>,
+    call: impl Fn(u64) -> (c_long, [u64; 6]),
+) {
+    for value in values {
+        let (number, args) = call(value);
+        let refused = is_refused(number, args);
+        assert_eq!(refused, !open.contains(&value), "{number} with {value:#x}");
+    }
+}
+
 fn arguments(_: &[String]) {
     // SAFETY: neither has a requirement.
     let (own, parent) = unsafe { (libc::getpid() as u64, libc::getppid() as u64) };
@@ -819,34 +849,12 @@ fn arguments(_: &[String]) {
     // Bad addresses and descriptors make sure that what goes through does nothing.
     let none = u64::MAX;
     let refused = [
-        // Mapping files as code, however it is written.
-        (libc::SYS_mmap, [0, 4096, 5, 2, 0, 0]),
-        (libc::SYS_mmap, [0, 4096, 4, 1, 0, 0]),
-        // Merging pages with other processes; damaging pages.
-        (libc::SYS_madvise, [0, 4096, 12, 0, 0, 0]),
-        (libc::SYS_madvise, [0, 4096, 100, 0, 0, 0]),
-        (libc::SYS_madvise, [0, 4096, 9, 0, 0, 0]),
         // An address, even if only in one half.
         (libc::SYS_sendto, [none, 0, 0, 0, 1, 0]),
         (libc::SYS_sendto, [none, 0, 0, 0, HIGH, 0]),
-        // New processes: no thread; a thread with anything unusual.
+        // New processes, the way `fork` and `vfork` make them.
         (libc::SYS_clone, [17, 0, 0, 0, 0, 0]),
         (libc::SYS_clone, [0x4111, 0, 0, 0, 0, 0]),
-        (libc::SYS_clone, [0x3c_0f00, 0, 0, 0, 0, 0]),
-        (libc::SYS_clone, [0x403d_0f00, 0, 0, 0, 0, 0]),
-        (libc::SYS_clone, [0x3d_8f00, 0, 0, 0, 0, 0]),
-        (libc::SYS_clone, [0x3d_1f00, 0, 0, 0, 0, 0]),
-        (libc::SYS_clone, [HIGH | 0x3d_0f00, 0, 0, 0, 0, 0]),
-        // Descriptor flags and owners: F_DUPFD, F_SETFD, F_SETFL, F_SETOWN, F_SETSIG,
-        // F_SETOWN_EX, F_SETLEASE, F_NOTIFY.
-        (libc::SYS_fcntl, [none, 0, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 2, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 4, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 8, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 10, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 15, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 1024, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 1026, 0, 0, 0, 0]),
         // The priority of another process, a group, a user.
         (libc::SYS_setpriority, [0, parent, 19, 0, 0, 0]),
         (libc::SYS_setpriority, [1, 0, 19, 0, 0, 0]),
@@ -898,12 +906,6 @@ fn arguments(_: &[String]) {
     }
     let thread_clock = signed((!(own as i64) << 3) | 6);
     let allowed = [
-        (libc::SYS_mmap, [0, 4096, 7, 0x22, none, 0]),
-        (libc::SYS_mmap, [0, 4096, 3, 2, none, 0]),
-        (libc::SYS_sendto, [none, 0, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 1, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 1033, 0, 0, 0, 0]),
-        (libc::SYS_fcntl, [none, 1034, 0, 0, 0, 0]),
         (libc::SYS_setpriority, [0, 0, 1, 0, 0, 0]),
         (libc::SYS_prctl, [15, none, 0, 0, 0, 0]),
         (libc::SYS_prctl, [0x5356_4d41, 0, 0, 0, 0, 0]),
@@ -922,12 +924,38 @@ fn arguments(_: &[String]) {
         assert!(!is_refused(number, args), "{number} {args:x?} was refused");
     }
     // MADV_DONTNEED, FREE, DONTFORK, HUGEPAGE, NOHUGEPAGE, DONTDUMP, DODUMP, GUARD_INSTALL,
-    // GUARD_REMOVE.
-    for advice in [4, 8, 10, 14, 15, 16, 17, 102, 103] {
-        assert!(
-            !is_refused(libc::SYS_madvise, [0, 0, advice, 0, 0, 0]),
-            "{advice}"
-        );
+    // GUARD_REMOVE. Not MADV_MERGEABLE (12), and none that damages pages.
+    exactly(&[4, 8, 10, 14, 15, 16, 17, 102, 103], 0..256, |advice| {
+        (libc::SYS_madvise, [0, 0, advice, 0, 0, 0])
+    });
+    // F_GETFD, F_ADD_SEALS, F_GET_SEALS. Not F_SETOWN (8) and its kind.
+    exactly(&[1, 1033, 1034], 0..2048, |command| {
+        (libc::SYS_fcntl, [none, command, 0, 0, 0, 0])
+    });
+    // To send MSG_DONTWAIT, MSG_NOSIGNAL; to receive MSG_DONTWAIT, MSG_WAITALL,
+    // MSG_CMSG_CLOEXEC. Not MSG_OOB (1).
+    let bits = || (0..32).map(|bit| 1 << bit);
+    exactly(&[0, 0x40, 0x4000], bits().chain([0]), |flags| {
+        (libc::SYS_sendto, [none, 0, 0, flags, 0, 0])
+    });
+    let receive = [0, 0x40, 0x100, 0x4000_0000];
+    exactly(&receive, bits().chain([0]), |flags| {
+        (libc::SYS_recvfrom, [none, 0, 0, flags, 0, 0])
+    });
+    exactly(&receive, bits().chain([0]), |flags| {
+        (libc::SYS_recvmsg, [none, 0, flags, 0, 0, 0])
+    });
+    // All that C libraries start a thread with. Not one bit of what makes it a thread may be
+    // missing, and no other one may be there. A call that went through would crash this process.
+    const THREAD: u64 = 0x17d_0f00;
+    const NEEDED: u64 = 0x1_0f00;
+    for bit in (0..64).map(|bit| 1 << bit) {
+        if THREAD & bit == 0 || NEEDED & bit != 0 {
+            assert!(
+                is_refused(libc::SYS_clone, [THREAD ^ bit, 0, 0, 0, 0, 0]),
+                "{bit:x}"
+            );
+        }
     }
     // The rule leaves it to the kernel that a thread clock is one of this process.
     let foreign = signed((!(parent as i64) << 3) | 6);
@@ -1133,6 +1161,17 @@ fn libraries(_: &[String]) {
     })
     .join()
     .unwrap();
+    // How the C library asks about an open descriptor in versions 2.33 to 2.36, for example when
+    // a program first prints something. Anything but an open descriptor stays forbidden.
+    let mut about = [0_u64; 32];
+    let (into, empty) = (about.as_mut_ptr() as u64, c"".as_ptr() as u64);
+    let look = |fd| {
+        let flags = libc::AT_EMPTY_PATH as u64;
+        call(libc::SYS_newfstatat, [fd, empty, into, flags, 0, 0])
+    };
+    look(1).unwrap();
+    let error = look(900).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EBADF));
     // SAFETY: `time` is alive during the calls, and the strings end in zero.
     unsafe {
         // Looks for the number of processors.
@@ -1144,6 +1183,7 @@ fn libraries(_: &[String]) {
         assert!(!libc::localtime_r(&0, &mut time).is_null());
         assert_eq!((time.tm_hour, time.tm_gmtoff), (0, 0));
     }
+    assert_ne!(about, [0; 32]);
     say("went on");
 }
 
@@ -1330,7 +1370,7 @@ fn silent(_: &[String]) {
 }
 
 fn a_forbidden_call_is_named() {
-    // A program inherits which signals are blocked, and Node blocks some when it starts one.
+    // A program inherits which signals are blocked.
     let mut command = command("blocked_signal", &[]);
     // SAFETY: `sigprocmask` may be called between fork and exec.
     unsafe {

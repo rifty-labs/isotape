@@ -27,9 +27,13 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
         inside(rest);
         return ExitCode::SUCCESS;
     }
-    // Like the usual test runner: words choose tests, options are for others.
-    let words: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
-    let chosen = |name: &str| words.is_empty() || words.iter().any(|word| name.contains(*word));
+    // Like the usual test runner: words choose tests. It has no options, and to ignore one could
+    // mean to run nothing: in `--test-threads 1` the 1 would be a word.
+    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+        eprintln!("these tests take parts of test names and no options, but got {option}");
+        return ExitCode::FAILURE;
+    }
+    let chosen = |name: &str| args.is_empty() || args.iter().any(|word| name.contains(word));
     let mut failed = 0;
     let mut passed = 0;
     std::thread::scope(|threads| {

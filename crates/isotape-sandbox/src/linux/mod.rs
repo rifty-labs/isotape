@@ -71,36 +71,21 @@ unsafe fn close_all_but(keep: &[BorrowedFd<'_>], mut status: File) -> io::Result
     // read, not when the file is opened.
     let mut text = [0; 4096];
     let len = status.read(&mut text)?;
-    let size: RawFd = str::from_utf8(&text[..len])
-        .ok()
-        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("FDSize:")))
-        .and_then(|size| size.trim().parse().ok())
+    // Not all of it is UTF-8: the kernel cuts the name of the process anywhere.
+    let size: RawFd = text[..len]
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"FDSize:"))
+        .and_then(|size| str::from_utf8(size).ok()?.trim().parse().ok())
         .ok_or_else(|| invalid("/proc/self/status does not say how many descriptors there are"))?;
     drop(status);
 
     // `close_range` would do it in fewer calls, but Linux before 5.9 and older containers do
-    // not have it. `poll` tells which descriptors are open, many at once.
-    let all: Vec<RawFd> = (0..size).collect();
-    for part in all.chunks(256) {
-        let mut open: Vec<_> = part
-            .iter()
-            .map(|fd| libc::pollfd {
-                fd: *fd,
-                events: 0,
-                revents: 0,
-            })
-            .collect();
-        // SAFETY: the pointer and length describe `open`.
-        if unsafe { libc::poll(open.as_mut_ptr(), open.len() as libc::nfds_t, 0) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for libc::pollfd { fd, revents, .. } in open {
-            let kept = keep.iter().any(|kept| kept.as_raw_fd() == fd);
-            if revents & libc::POLLNVAL == 0 && !kept {
-                // SAFETY: by the contract of this function nobody needs `fd`.
-                unsafe { libc::close(fd) };
-            }
-        }
+    // not have it. Asking first which ones are open would take a call for each as well: `poll`
+    // asks about many at once, but calls one opened with O_PATH closed.
+    for fd in (0..size).filter(|fd| keep.iter().all(|kept| kept.as_raw_fd() != *fd)) {
+        // SAFETY: by the contract of this function nobody needs `fd`. Most are not open, and
+        // the kernel says so.
+        unsafe { libc::close(fd) };
     }
     Ok(())
 }

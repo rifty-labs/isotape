@@ -19,9 +19,9 @@ pub(super) fn arguments(context: &libc::ucontext_t) -> [u64; 6] {
     .map(|register| context.uc_mcontext.gregs[register as usize] as u64)
 }
 
-/// Makes the interrupted system call return `errno`.
-pub(super) fn fail_with(context: &mut libc::ucontext_t, errno: c_int) {
-    context.uc_mcontext.gregs[libc::REG_RAX as usize] = -i64::from(errno);
+/// Makes the interrupted system call return `result`: a value, or an error number below zero.
+pub(super) fn answer(context: &mut libc::ucontext_t, result: c_int) {
+    context.uc_mcontext.gregs[libc::REG_RAX as usize] = result.into();
 }
 
 /// Which argument of a call is a path, for the calls libraries look for files with.

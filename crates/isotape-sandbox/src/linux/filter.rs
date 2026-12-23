@@ -72,6 +72,8 @@ const THREAD_OPTIONS: c_int = libc::CLONE_SYSVSEM
     | libc::CLONE_CHILD_CLEARTID
     | libc::CLONE_DETACHED;
 
+const RECEIVE_FLAGS: c_int = libc::MSG_DONTWAIT | libc::MSG_WAITALL | libc::MSG_CMSG_CLOEXEC;
+
 const MADV_GUARD_INSTALL: c_int = 102;
 const MADV_GUARD_REMOVE: c_int = 103;
 const MFD_NOEXEC_SEAL: c_int = 8;
@@ -114,19 +116,27 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
         (libc::SYS_fstat, Allow),
         // The same for a socket. `recvmsg` also takes in descriptors the other side sends.
         // Without an address `sendto` reaches only the other side; `sendmsg` hides the address
-        // from us, so it is not here.
-        (libc::SYS_recvfrom, Allow),
-        (libc::SYS_recvmsg, Allow),
-        (libc::SYS_sendto, AllowIf(vec![vec![is(4, LONG, 0)]])),
-        // Memory. V8 makes its code pages executable with `mprotect`, on memory that is no
-        // file; mapping a file as code is what a program loader does.
+        // from us, so it is not here. Of the flags only the usual ones: MSG_OOB and other rare
+        // ones lead to kernel code that nobody here needs and that has been a way out of
+        // sandboxes (CVE-2025-38236). What Node calls a pipe is a socket.
         (
-            libc::SYS_mmap,
-            AllowIf(vec![
-                vec![only(2, LONG, libc::PROT_READ | libc::PROT_WRITE)],
-                vec![all_set(3, libc::MAP_ANONYMOUS as u32)],
-            ]),
+            libc::SYS_recvfrom,
+            AllowIf(vec![vec![only(3, INT, RECEIVE_FLAGS)]]),
         ),
+        (
+            libc::SYS_recvmsg,
+            AllowIf(vec![vec![only(2, INT, RECEIVE_FLAGS)]]),
+        ),
+        (
+            libc::SYS_sendto,
+            AllowIf(vec![vec![
+                is(4, LONG, 0),
+                only(3, INT, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL),
+            ]]),
+        ),
+        // Memory, also as code: V8 has to write code and run it, so there is nothing to win by
+        // rules about what may be executable.
+        (libc::SYS_mmap, Allow),
         (libc::SYS_munmap, Allow),
         (libc::SYS_mremap, Allow),
         (libc::SYS_mprotect, Allow),

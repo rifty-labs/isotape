@@ -94,11 +94,27 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
             .filter(|path| !path.is_null())
             .map(|path| unsafe { CStr::from_ptr(path) }.to_bytes());
         if path.is_some_and(is_dispensable) {
-            return arch::fail_with(context, libc::EACCES);
+            return arch::answer(context, -libc::EACCES);
+        }
+        // `fstat` in the C library, versions 2.33 to 2.36. Not a rule of the filter, because
+        // that cannot see that the path is empty; with a path this call looks at any file.
+        if call == libc::SYS_newfstatat
+            && path == Some(b"")
+            && arguments[3] == libc::AT_EMPTY_PATH as u64
+        {
+            // SAFETY: the kernel writes to where the refused call wanted the answer, and checks
+            // the address.
+            let result = unsafe { libc::syscall(libc::SYS_fstat, arguments[0], arguments[2]) };
+            let result = match result {
+                0 => 0,
+                // SAFETY: has no requirement.
+                _ => -unsafe { *libc::__errno_location() },
+            };
+            return arch::answer(context, result);
         }
         // The C library asks this way whether it writes to a terminal.
         if call == libc::SYS_ioctl && matches!(arguments[1], libc::TCGETS | TCGETS2) {
-            return arch::fail_with(context, libc::ENOTTY);
+            return arch::answer(context, -libc::ENOTTY);
         }
         line.text(b"it made the system call ");
         line.text(

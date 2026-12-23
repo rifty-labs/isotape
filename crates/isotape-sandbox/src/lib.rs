@@ -33,14 +33,18 @@
 //!
 //! In this order:
 //!
-//! 1. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
+//! 1. Make sure that no signal mask blocks SIGSYS. A program inherits the mask of whoever
+//!    starts it, and a thread that of the thread that made it. Under a blocked SIGSYS a call
+//!    that would be reported, or answered with an error, ends the process without a word.
+//!    [`lock_down`] can unblock it for its own thread only.
+//! 2. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
 //!    it. By default V8 opens `/dev/urandom` for every new isolate. The sandbox forbids that,
 //!    and V8 on its own would take the clock instead and say nothing.
-//! 2. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
+//! 3. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
 //!    covers them. Isolates and more threads can be made later.
-//! 3. Read what has to come from disk, such as a stored snapshot.
-//! 4. Call [`lock_down`], on the main thread.
-//! 5. Only now tell the service that the worker is ready. The service sends no guest code
+//! 4. Read what has to come from disk, such as a stored snapshot.
+//! 5. Call [`lock_down`], on the main thread.
+//! 6. Only now tell the service that the worker is ready. The service sends no guest code
 //!    before that. So no guest byte is there before the lock, and the service was alive when
 //!    the lock tied the worker to it.
 //!
@@ -95,15 +99,19 @@
 //! There are three exceptions. They get an error code, because an honest library asks and does
 //! well without: `clone3` (the C library then uses `clone`), the question whether a descriptor
 //! is a terminal, and opening one of the few files listed in `src/linux/report.rs`, such as the
-//! number of processors. The C library blocks all signals while it starts a program or a
-//! thread. A forbidden call in there ends the process without the line.
+//! number of processors. And one gets its answer: `fstat`, which the C library in versions 2.33
+//! to 2.36 asks for by a call that could also look at any file.
+//!
+//! The C library blocks all signals while it starts a program or a thread. A forbidden call in
+//! there ends the process without the line.
 //!
 //! # What it costs
 //!
-//! One lock is 13 system calls when the process starts, and one more for each descriptor it
-//! closes: 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the
-//! filter, 4 to find the descriptors (more only if there are places for over 256). After that
-//! the kernel runs the filter before each system call. Calling JavaScript makes none.
+//! One lock is 14 system calls when the process starts: 2 to know the thread, 2 settings, 3 to
+//! find the environment, 2 to report forbidden calls, 2 for the filter, 3 to learn how many
+//! places for descriptors there are. Then one for each place whose descriptor is not kept; an
+//! ordinary process has 64 to 256 places. After that the kernel runs the filter before each
+//! system call. Calling JavaScript makes none.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux/mod.rs"]
