@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use crate::allocator::{self, Budget};
 use crate::control::Control;
@@ -29,12 +30,21 @@ use crate::{Error, engine, uncounted};
 /// process with a message. That happens in [`build`](Self::build), which also loads the
 /// snapshot once, and not later in a run.
 ///
+/// The source finds no `SharedArrayBuffer` and no `WebAssembly`: V8 adds them when a program
+/// starts. It must not define them.
+///
 /// A snapshot can only be used by the process that built it. V8 does not check the bytes well
 /// enough to take them from anywhere else, and they fit only this build of isotape.
 #[derive(Clone)]
 pub struct Snapshot {
     bytes: Arc<[u8]>,
-    /// What its `ArrayBuffer`s take in every run.
+    needs: Needs,
+}
+
+/// What a snapshot takes in every run before the program starts.
+#[derive(Clone, Copy, Default)]
+struct Needs {
+    heap_bytes: usize,
     array_buffer_bytes: usize,
 }
 
@@ -65,11 +75,21 @@ impl Snapshot {
         self.bytes.is_empty()
     }
 
-    /// V8 ends the process if it cannot have a buffer of a snapshot, so that must not be tried.
+    /// V8 ends the process if there is no room for a snapshot, so that must not be tried.
     pub(crate) fn check(&self, limits: &Limits) -> Result<(), Error> {
-        if self.array_buffer_bytes > limits.array_buffer_bytes {
+        let Needs {
+            heap_bytes,
+            array_buffer_bytes,
+        } = self.needs;
+        if heap_bytes > limits.old_heap_bytes() {
+            return Err(Error::SnapshotHeap {
+                needed: Limits::heap_bytes_for_old(heap_bytes),
+                limit: limits.heap_bytes,
+            });
+        }
+        if array_buffer_bytes > limits.array_buffer_bytes {
             return Err(Error::SnapshotBuffers {
-                needed: self.array_buffer_bytes,
+                needed: array_buffer_bytes,
                 limit: limits.array_buffer_bytes,
             });
         }
@@ -92,7 +112,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
     isolate::configure(&mut isolate);
     isolate.set_slot(Rejected::default());
 
-    let ran = {
+    let (ran, names_are_free) = {
         v8::scope!(let scope, &mut isolate);
         let default = v8::Context::new(scope, Default::default());
         scope.set_default_context(default);
@@ -100,10 +120,13 @@ fn build(source: &str) -> Result<Snapshot, Error> {
         scope.add_context(context);
         let scope = &mut v8::ContextScope::new(scope, context);
         let ready = uncounted::close_for_snapshot(scope).and_then(|()| ops::install(scope));
-        match ready {
-            Some(()) => run::evaluate(scope, source, &Control::default()).map(|_| ()),
+        let ran = match ready {
+            Some(()) => {
+                run::evaluate(scope, source, "setup.js", &Control::new(Duration::MAX)).map(|_| ())
+            }
             None => Err(Ended::Stopped),
-        }
+        };
+        (ran, uncounted::names_are_free(scope))
     };
     isolate.remove_slot::<Rejected>();
     // V8 wants this call even if the source failed.
@@ -114,17 +137,20 @@ fn build(source: &str) -> Result<Snapshot, Error> {
         Err(Ended::Error(error)) => return Err(Error::SnapshotSource(error)),
         Err(Ended::Stopped | Ended::ResultSize) => return Err(Error::SnapshotNotWritten),
     }
+    if names_are_free != Some(true) {
+        return Err(Error::SnapshotReservedName);
+    }
     let blob = blob.ok_or(Error::SnapshotNotWritten)?;
     let mut snapshot = Snapshot {
         bytes: Arc::from(&blob[..]),
-        array_buffer_bytes: 0,
+        needs: Needs::default(),
     };
-    snapshot.array_buffer_bytes = load(&snapshot)?;
+    snapshot.needs = load(&snapshot)?;
     Ok(snapshot)
 }
 
-/// Starts from `snapshot` once, as a run does, and gives what its `ArrayBuffer`s take.
-fn load(snapshot: &Snapshot) -> Result<usize, Error> {
+/// Starts from `snapshot` once, as a run does, and measures it.
+fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
     let array_buffers = Budget::new(usize::MAX);
     let params = v8::CreateParams::default()
         .external_references(ops::external_references())
@@ -133,10 +159,14 @@ fn load(snapshot: &Snapshot) -> Result<usize, Error> {
         .snapshot_blob(unsafe { snapshot.startup_data() });
     let mut isolate = v8::Isolate::new(params);
     v8::scope!(let scope, &mut isolate);
-    let context =
-        v8::Context::from_snapshot(scope, 0, Default::default()).ok_or(Error::SnapshotNotLoaded)?;
+    let context = v8::Context::from_snapshot(scope, 0, Default::default())
+        .ok_or(Error::SnapshotNotWritten)?;
     let scope = &mut v8::ContextScope::new(scope, context);
     v8::tc_scope!(let caught, scope);
-    uncounted::close_rest(caught).ok_or(Error::SnapshotNotLoaded)?;
-    Ok(array_buffers.used())
+    uncounted::close_rest(caught).ok_or(Error::SnapshotNotWritten)?;
+    Ok(Needs {
+        // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
+        heap_bytes: caught.get_heap_statistics().total_heap_size(),
+        array_buffer_bytes: array_buffers.used(),
+    })
 }

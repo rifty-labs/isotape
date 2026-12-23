@@ -90,7 +90,7 @@ fn in_isolate(
 
     let started = control.attach(handle);
     scope.set_slot(RefCell::new(RunState::new(program, output, started)));
-    let settled = evaluate(scope, &program.source, control)
+    let settled = evaluate(scope, &program.source, "main.js", control)
         .and_then(|value| read_value(scope, value, program.limits.result_bytes));
     // Whatever guest code returned, a limit it reached on the way is the outcome.
     match (control.finish(), settled) {
@@ -112,18 +112,17 @@ pub(crate) enum Ended {
     Stopped,
 }
 
-/// Runs the source and waits for its result.
+/// Runs the source and waits for its result. `name` stands for it in stack traces.
 pub(crate) fn evaluate<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &str,
+    name: &str,
     control: &Control,
 ) -> Result<v8::Local<'s, v8::Value>, Ended> {
     let value = {
         v8::tc_scope!(let caught, scope);
-        let (Some(source), Some(origin)) = (
-            v8::String::new(caught, source),
-            origin(caught, "program.js"),
-        ) else {
+        let (Some(source), Some(origin)) = (v8::String::new(caught, source), origin(caught, name))
+        else {
             return Err(Ended::Error(too_long()));
         };
         let Some(script) = v8::Script::compile(caught, source, Some(&origin)) else {

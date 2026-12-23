@@ -72,7 +72,7 @@ impl Worker {
     /// time and at most [`STOP_GRACE`] more.
     pub fn run(&mut self, program: &Program) -> Result<Report, Error> {
         program.check()?;
-        let control = Arc::new(Control::default());
+        let control = Arc::new(Control::new(program.limits.wall_time));
         let output = SharedOutput::new(program.limits.output_bytes);
         let (reply, reports) = mpsc::sync_channel(1);
         let job = Job {
@@ -87,19 +87,15 @@ impl Worker {
             .send(job)
             .map_err(|_| Error::RunThreadPanicked)?;
 
-        let wall_time = program.limits.wall_time;
-        let mut left = wall_time;
+        // The time counts from the start of the program, which is later than this. We look when
+        // that was only after a first wait, so that a run that ends in time wakes us once.
+        let mut left = control.time_left();
         let received = loop {
             match reports.recv_timeout(left) {
                 Err(RecvTimeoutError::Timeout) => {}
                 received => break received,
             }
-            // The time counts from the start of the program, which was later than ours. We
-            // learn when it was only here, so that a run that ends in time wakes us once.
-            left = match control.started() {
-                Some(started) => wall_time.saturating_sub(started.elapsed()),
-                None => wall_time.max(Duration::from_millis(1)),
-            };
+            left = control.time_left();
             if left.is_zero() {
                 control.stop(Limit::WallTime);
                 break reports.recv_timeout(STOP_GRACE);

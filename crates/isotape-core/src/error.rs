@@ -15,6 +15,9 @@ pub enum Error {
     /// is 4 GiB per process. Each counts with its limit, not with what it uses. Wait until one
     /// ends, lower the limits, or use another process.
     NoHeapLeft { asked: usize, left: usize },
+    /// The snapshot alone does not fit into [`Limits::heap_bytes`]. Allow at least `needed`,
+    /// and more for the program.
+    SnapshotHeap { needed: usize, limit: usize },
     /// The snapshot holds more bytes in `ArrayBuffer`s than
     /// [`Limits::array_buffer_bytes`] allows. Allow at least `needed`.
     SnapshotBuffers { needed: usize, limit: usize },
@@ -24,8 +27,9 @@ pub enum Error {
     SnapshotSource(GuestError),
     /// V8 could not write the snapshot.
     SnapshotNotWritten,
-    /// No program could start from the snapshot.
-    SnapshotNotLoaded,
+    /// The source of the snapshot defined `SharedArrayBuffer` or `WebAssembly`. V8 adds its own
+    /// to every program, next to that one, so a program could get past its limits with it.
+    SnapshotReservedName,
     /// A bug in isotape: the thread of the run ended without a report.
     RunThreadPanicked,
 }
@@ -44,6 +48,11 @@ impl fmt::Display for Error {
                 "this program may need {asked} bytes of heap and this process has {left} left \
                  for its programs; wait until one ends, lower heap_bytes, or use another process"
             ),
+            Error::SnapshotHeap { needed, limit } => write!(
+                f,
+                "heap_bytes is {limit} and the snapshot alone needs {needed}; set it higher \
+                 than that"
+            ),
             Error::SnapshotBuffers { needed, limit } => write!(
                 f,
                 "array_buffer_bytes is {limit} and the ArrayBuffers in the snapshot take \
@@ -57,10 +66,9 @@ impl fmt::Display for Error {
                 "V8 could not write the snapshot; leave out parts of its source to find the \
                  object it cannot store",
             ),
-            Error::SnapshotNotLoaded => f.write_str(
-                "no program could start from the snapshot, because its source defines \
-                 SharedArrayBuffer or WebAssembly as something that cannot be replaced; leave \
-                 those names alone",
+            Error::SnapshotReservedName => f.write_str(
+                "the source of the snapshot defines SharedArrayBuffer or WebAssembly; V8 adds \
+                 those to every program itself, so leave the names alone",
             ),
             Error::RunThreadPanicked => f.write_str(
                 "the thread that ran the program ended without a report; this is a bug in \

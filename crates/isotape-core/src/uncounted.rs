@@ -63,7 +63,8 @@ const CLOSER: &str = r#"
 /// Closes everything in a new context that is about to run a program.
 pub(crate) fn close_all(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     let close = closer(scope)?;
-    for name in ["ArrayBuffer", "SharedArrayBuffer", "WebAssembly"] {
+    call(scope, close, "ArrayBuffer")?;
+    for name in ADDED_LATE {
         call(scope, close, name)?;
     }
     Some(())
@@ -78,16 +79,33 @@ pub(crate) fn close_for_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()>
     (scope.add_context_data(context, close) == CLOSER_INDEX).then_some(())
 }
 
+/// Whether the source of a snapshot left the names alone that V8 adds later. V8 does not look
+/// whether a name is taken: the global object would have it twice, we would close one of them,
+/// and a program that deletes that one would get the other.
+pub(crate) fn names_are_free(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
+    let global = scope.get_current_context().global(scope);
+    for name in ADDED_LATE {
+        let name = v8::String::new(scope, name)?;
+        if global.has_own_property(scope, name.into())? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// Closes the rest in a context that came out of a snapshot.
 pub(crate) fn close_rest(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     let close = scope
         .get_context_data_from_snapshot_once::<v8::Function>(CLOSER_INDEX)
         .ok()?;
-    for name in ["SharedArrayBuffer", "WebAssembly"] {
+    for name in ADDED_LATE {
         call(scope, close, name)?;
     }
     Some(())
 }
+
+/// What V8 adds to a context only when it is about to run programs.
+const ADDED_LATE: [&str; 2] = ["SharedArrayBuffer", "WebAssembly"];
 
 /// Nothing else is put into a snapshot this way.
 const CLOSER_INDEX: usize = 0;

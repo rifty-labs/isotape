@@ -1,7 +1,7 @@
 //! Who stopped a run, and why. One [`Control`] per run, never reused.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::outcome::Limit;
 
@@ -9,8 +9,9 @@ use crate::outcome::Limit;
 ///
 /// Both rules hold because deciding and calling V8's `terminate_execution` happen under one
 /// lock: when `finish` returns, no thread is about to terminate this isolate any more.
-#[derive(Default)]
 pub(crate) struct Control {
+    /// How long guest code may take, from [`attach`](Self::attach) on.
+    wall_time: Duration,
     state: Mutex<State>,
     stopped: Condvar,
 }
@@ -23,6 +24,13 @@ struct State {
     started: Option<Instant>,
 }
 
+impl State {
+    fn time_left(&self, wall_time: Duration) -> Duration {
+        let used = self.started.map_or(Duration::ZERO, |at| at.elapsed());
+        wall_time.saturating_sub(used)
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 enum Phase {
     #[default]
@@ -32,6 +40,14 @@ enum Phase {
 }
 
 impl Control {
+    pub(crate) fn new(wall_time: Duration) -> Self {
+        Self {
+            wall_time,
+            state: Mutex::default(),
+            stopped: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -47,8 +63,9 @@ impl Control {
         *state.started.insert(Instant::now())
     }
 
-    pub(crate) fn started(&self) -> Option<Instant> {
-        self.lock().started
+    /// What is left of the wall time. All of it if guest code does not run yet.
+    pub(crate) fn time_left(&self) -> Duration {
+        self.lock().time_left(self.wall_time)
     }
 
     /// Stops the run because of `limit`, unless it was stopped before or has finished.
@@ -71,11 +88,16 @@ impl Control {
         }
     }
 
-    /// Ends the run. From here on no limit can stop it. Returns the limit that did before.
+    /// Ends the run. From here on no limit can stop it. Returns the limit that did before, or
+    /// the wall time if it is over and the thread that watches it was not quick enough.
     pub(crate) fn finish(&self) -> Option<Limit> {
         let mut state = self.lock();
         match state.phase {
             Phase::Stopped(limit) => Some(limit),
+            Phase::Running if state.time_left(self.wall_time).is_zero() => {
+                state.phase = Phase::Stopped(Limit::WallTime);
+                Some(Limit::WallTime)
+            }
             Phase::Running | Phase::Finished => {
                 state.phase = Phase::Finished;
                 None
@@ -108,7 +130,7 @@ mod tests {
 
     #[test]
     fn the_first_limit_wins() {
-        let control = Control::default();
+        let control = Control::new(Duration::MAX);
         control.stop(Limit::Heap);
         control.stop(Limit::WallTime);
         assert_eq!(control.stopped(), Some(Limit::Heap));
@@ -117,19 +139,26 @@ mod tests {
 
     #[test]
     fn a_finished_run_cannot_be_stopped() {
-        let control = Control::default();
+        let control = Control::new(Duration::MAX);
         assert_eq!(control.finish(), None);
         control.stop(Limit::WallTime);
         assert_eq!(control.stopped(), None);
     }
 
     #[test]
+    fn a_run_that_finishes_too_late_has_not_finished() {
+        let control = Control::new(Duration::ZERO);
+        assert_eq!(control.finish(), Some(Limit::WallTime));
+        assert_eq!(control.stopped(), Some(Limit::WallTime));
+    }
+
+    #[test]
     fn stopping_ends_a_sleep() {
-        let control = Control::default();
+        let control = Control::new(Duration::MAX);
         std::thread::scope(|threads| {
             threads.spawn(|| control.stop(Limit::WallTime));
             // Returns only because of the stop: the due time is a day away.
-            control.sleep_until(Instant::now() + std::time::Duration::from_secs(86_400));
+            control.sleep_until(Instant::now() + Duration::from_secs(86_400));
         });
         assert_eq!(control.stopped(), Some(Limit::WallTime));
     }

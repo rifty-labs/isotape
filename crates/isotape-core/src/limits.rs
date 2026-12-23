@@ -87,4 +87,36 @@ impl Limits {
     pub(crate) fn young_heap_bytes(&self) -> usize {
         (self.heap_bytes / 8).clamp(MIB, 16 * MIB)
     }
+
+    pub(crate) fn old_heap_bytes(&self) -> usize {
+        self.heap_bytes - self.young_heap_bytes()
+    }
+
+    /// The least `heap_bytes` with room for `old` bytes that survived.
+    pub(crate) fn heap_bytes_for_old(old: usize) -> usize {
+        (old + old.div_ceil(7))
+            .min(old + 16 * MIB)
+            .max(Self::MIN_HEAP_BYTES)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_least_heap_has_room_for_what_it_is_for() {
+        for old in [8 * MIB, 50 * MIB + 3, 112 * MIB, 113 * MIB, 900 * MIB + 1] {
+            let heap_bytes = Limits::heap_bytes_for_old(old);
+            let room = |heap_bytes| {
+                let limits = Limits {
+                    heap_bytes,
+                    ..Limits::default()
+                };
+                limits.old_heap_bytes()
+            };
+            assert!(room(heap_bytes) >= old, "{old}");
+            assert!(room(heap_bytes - 2) < old, "{old}");
+        }
+    }
 }

@@ -1,6 +1,8 @@
 //! What ordinary programs give back.
 
-use isotape_core::{Error, GuestErrorKind, Limits, Outcome, Program, Report, Worker};
+use std::time::Duration;
+
+use isotape_core::{Error, GuestErrorKind, Limit, Limits, Outcome, Program, Report, Worker};
 
 fn run(source: &str) -> Report {
     Worker::new().run(&Program::new(source)).unwrap()
@@ -68,16 +70,13 @@ fn errors_say_where_they_come_from() {
         GuestErrorKind::Thrown,
         "TypeError: no",
     );
-    assert_eq!(
-        stack,
-        "at f (program.js:2:9)\nat <anonymous> (program.js:3:1)"
-    );
+    assert_eq!(stack, "at f (main.js:2:9)\nat <anonymous> (main.js:3:1)");
     let stack = assert_error(
         "1;\nlet 2",
         GuestErrorKind::Syntax,
         "SyntaxError: Unexpected number",
     );
-    assert_eq!(stack, "at <anonymous> (program.js:2:5)");
+    assert_eq!(stack, "at <anonymous> (main.js:2:5)");
     assert_error("throw 'text'", GuestErrorKind::Thrown, "text");
     assert_error(
         "10n",
@@ -93,7 +92,7 @@ fn rejections_keep_the_original_error() {
         GuestErrorKind::Thrown,
         "RangeError: far",
     );
-    assert!(stack.starts_with("at f (program.js:1:28)"), "{stack}");
+    assert!(stack.starts_with("at f (main.js:1:28)"), "{stack}");
     assert_error(
         "Promise.reject(new RangeError('lost')); 1",
         GuestErrorKind::UnhandledRejection,
@@ -180,6 +179,32 @@ fn output_keeps_its_bytes_and_streams_apart() {
     assert_eq!(report.output.stdout, b"a\xc3\xa9\xff\x01");
     assert_eq!(report.output.stderr, b"e");
     assert!(!report.output.truncated);
+}
+
+#[test]
+fn what_is_kept_of_the_output_is_its_beginning() {
+    // The é does not fit any more. What comes after it must not take its place.
+    let program =
+        Program::new("isotape.write(1, 'a\\u00e9'); isotape.write(1, 'b')").limits(Limits {
+            output_bytes: 2,
+            ..Limits::default()
+        });
+    let output = Worker::new().run(&program).unwrap().output;
+    assert_eq!(
+        (output.stdout.as_slice(), output.truncated),
+        (&b"a"[..], true)
+    );
+}
+
+#[test]
+fn a_program_without_any_wall_time_is_stopped_before_it_starts() {
+    let program = Program::new("while (true) {}").limits(Limits {
+        wall_time: Duration::ZERO,
+        ..Limits::default()
+    });
+    let report = Worker::new().run(&program).unwrap();
+    assert_eq!(report.outcome, Outcome::Limit(Limit::WallTime));
+    assert!(!report.leaked);
 }
 
 #[test]

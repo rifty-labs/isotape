@@ -32,12 +32,11 @@ impl RunIsolate {
     pub(crate) fn new(program: &Program, control: Arc<Control>) -> Self {
         let limits = &program.limits;
         let array_buffers = Budget::new(limits.array_buffer_bytes);
-        let young = limits.young_heap_bytes();
         let mut params = v8::CreateParams::default()
             .external_references(ops::external_references())
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
-            .set_max_young_generation_size_in_bytes(young)
-            .set_max_old_generation_size_in_bytes(limits.heap_bytes - young);
+            .set_max_young_generation_size_in_bytes(limits.young_heap_bytes())
+            .set_max_old_generation_size_in_bytes(limits.old_heap_bytes());
         if let Some(snapshot) = &program.snapshot {
             // SAFETY: `_snapshot` below keeps the bytes alive until the isolate is gone.
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
@@ -120,8 +119,7 @@ pub(crate) fn guarded<R>(
 /// reports and then sleeps for ever, its isolate with it.
 unsafe extern "C" fn out_of_memory(location: *const c_char, details: &v8::OomDetails) {
     let Ok(Some(waiting)) = WAITING.try_with(RefCell::take) else {
-        // One of V8's own threads, or a snapshot being built: there is nobody to report to
-        // and V8 cannot go on.
+        // One of V8's own threads: there is nobody to report to and V8 cannot go on.
         // SAFETY: V8 passes a valid C string or null.
         let place = (!location.is_null()).then(|| unsafe { CStr::from_ptr(location) });
         eprintln!("isotape: V8 is out of memory outside a run ({place:?}); ending the process");

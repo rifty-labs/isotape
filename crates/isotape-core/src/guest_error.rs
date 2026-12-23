@@ -33,7 +33,9 @@ pub(crate) fn read(
                     line: frame.get_line_number(),
                     column: frame.get_column(),
                 };
-                line.append_to(&mut stack, scope);
+                if !line.append_to(&mut stack, scope) {
+                    break;
+                }
             }
         }
     }
@@ -65,7 +67,8 @@ struct Line<'s> {
 }
 
 impl Line<'_> {
-    fn append_to(self, stack: &mut String, scope: &v8::PinScope<'_, '_>) {
+    /// Whether there was room for the line.
+    fn append_to(self, stack: &mut String, scope: &v8::PinScope<'_, '_>) -> bool {
         let name = |name: Option<v8::Local<v8::String>>| match name {
             Some(name) if name.length() > 0 => cut(scope, name, LONGEST_NAME),
             _ => "<anonymous>".to_owned(),
@@ -78,10 +81,11 @@ impl Line<'_> {
             self.line,
             self.column
         );
-        // Whole lines only, so what is there can be trusted.
-        if stack.len() + line.len() <= LONGEST_TEXT {
+        let fits = stack.len() + line.len() <= LONGEST_TEXT;
+        if fits {
             stack.push_str(&line);
         }
+        fits
     }
 }
 

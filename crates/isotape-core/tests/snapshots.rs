@@ -1,6 +1,6 @@
 //! Programs that start from a snapshot, and bytes that programs share.
 
-use isotape_core::{Error, Limit, Limits, Outcome, Program, SharedBytes, Snapshot, Worker};
+use isotape_core::{Error, Limits, Outcome, Program, SharedBytes, Snapshot, Worker};
 
 #[track_caller]
 fn assert_value(worker: &mut Worker, program: &Program, json: &str) {
@@ -95,6 +95,23 @@ fn memory_that_cannot_be_limited_is_closed_in_a_snapshot_too() {
 }
 
 #[test]
+fn a_stack_tells_the_setup_from_the_program() {
+    let snapshot =
+        Snapshot::build("globalThis.f = function f() { throw new Error('no') }").unwrap();
+    match Worker::new()
+        .run(&Program::new("f()").snapshot(&snapshot))
+        .unwrap()
+        .outcome
+    {
+        Outcome::Error(error) => assert_eq!(
+            error.stack,
+            "at f (setup.js:1:37)\nat <anonymous> (main.js:1:1)"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_source_that_fails_gives_its_error() {
     for (source, expected) in [
         ("throw new Error('no')", "Error: no"),
@@ -112,28 +129,32 @@ fn a_source_that_fails_gives_its_error() {
     }
 }
 
+/// V8 ends the process if the heap is full before a program can run. Strings are loaded with
+/// the isolate, arrays later with the context.
 #[test]
-fn a_snapshot_larger_than_the_heap_limit_is_a_heap_limit() {
-    let snapshot = Snapshot::build(
+fn a_snapshot_larger_than_the_heap_limit_is_refused() {
+    for source in [
         "globalThis.k = []; for (let i = 0; i < 320; i++) k.push(new Array(8000).fill(i + 0.5))",
-    )
-    .unwrap();
-    // It is over the limit before it starts, and is stopped all the same.
-    let small = Program::new("while (true) {}")
-        .snapshot(&snapshot)
-        .limits(Limits {
-            heap_bytes: Limits::MIN_HEAP_BYTES,
-            ..Limits::default()
-        });
-    let mut worker = Worker::new();
-    let report = worker.run(&small).unwrap();
-    assert_eq!(report.outcome, Outcome::Limit(Limit::Heap));
-    assert!(!report.leaked);
-    assert_value(
-        &mut worker,
-        &Program::new("k.length").snapshot(&snapshot),
-        "320",
-    );
+        "globalThis.o = {}; for (let i = 0; i < 160000; i++) o['string_number_' + i + '_'.repeat(20)] = 1",
+        "globalThis.k = 'x'.repeat(3e7) + 1; k.charCodeAt(3)",
+    ] {
+        let snapshot = Snapshot::build(source).unwrap();
+        let with = |heap_bytes| {
+            Program::new("1").snapshot(&snapshot).limits(Limits {
+                heap_bytes,
+                ..Limits::default()
+            })
+        };
+        let mut worker = Worker::new();
+        let refused = worker.run(&with(Limits::MIN_HEAP_BYTES));
+        let Err(Error::SnapshotHeap { needed, .. }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(worker.run(&with(needed - 2)).is_err());
+        // The least that is let through: too little for a program perhaps, but the process lives.
+        worker.run(&with(needed)).unwrap();
+        assert_value(&mut worker, &with(2 * needed), "1");
+    }
 }
 
 /// V8 ends the process if the allocator refuses a buffer of a snapshot.
@@ -160,15 +181,24 @@ fn a_snapshot_with_more_buffers_than_the_limit_is_refused() {
     assert_value(&mut worker, &with(1000), "1000");
 }
 
+/// V8 would add its own next to them, for a program to find once it deletes these.
 #[test]
-fn a_snapshot_no_program_could_start_from_is_refused() {
+fn a_snapshot_that_defines_what_v8_adds_later_is_refused() {
     for name in ["SharedArrayBuffer", "WebAssembly"] {
-        let source = format!("Object.defineProperty(globalThis, '{name}', {{ value: 1 }})");
-        assert!(matches!(
-            Snapshot::build(&source),
-            Err(Error::SnapshotNotLoaded)
-        ));
+        for source in [
+            format!("globalThis.{name} = undefined"),
+            format!("globalThis.{name} ??= class {{}}"),
+            format!("var {name}"),
+            format!("Object.defineProperty(globalThis, '{name}', {{ value: 1 }})"),
+        ] {
+            let built = Snapshot::build(&source);
+            assert!(
+                matches!(built, Err(Error::SnapshotReservedName)),
+                "{source}"
+            );
+        }
     }
+    Snapshot::build("globalThis.WebAssembly = 1; delete globalThis.WebAssembly").unwrap();
 }
 
 #[test]

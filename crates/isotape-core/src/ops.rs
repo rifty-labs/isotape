@@ -43,11 +43,13 @@ impl SharedOutput {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).room
     }
 
-    /// Keeps `bytes` as far as there is room.
+    /// Keeps `bytes` as far as there is room. `all` is false if something behind them was left
+    /// out already. Once something is dropped, so is everything after it: what is kept is the
+    /// beginning of what the program wrote.
     ///
     /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and the handler for
     /// that takes the output too, on the same thread. It would wait for our lock for ever.
-    fn append(&self, stream: Stream, bytes: &[u8]) {
+    fn append(&self, stream: Stream, bytes: &[u8], all: bool) {
         let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Writer { room, output } = &mut *writer;
         let target = match stream {
@@ -57,13 +59,10 @@ impl SharedOutput {
         let taken = &bytes[..bytes.len().min(*room)];
         target.extend_from_slice(taken);
         *room -= taken.len();
-        output.truncated |= taken.len() < bytes.len();
-    }
-
-    /// Says that something was dropped before it got to [`append`](Self::append).
-    fn truncated(&self) {
-        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        writer.output.truncated = true;
+        if !all || taken.len() < bytes.len() {
+            output.truncated = true;
+            *room = 0;
+        }
     }
 }
 
@@ -190,13 +189,10 @@ fn write(
         let mut taken = 0;
         let flags = v8::WriteFlags::kReplaceInvalidUtf8;
         let written = text.write_utf8_v2(scope, &mut buffer, flags, Some(&mut taken));
-        output.append(stream, &buffer[..written]);
-        if taken < text.length() {
-            output.truncated();
-        }
+        output.append(stream, &buffer[..written], taken == text.length());
     } else if let Ok(view) = data.try_cast::<v8::Uint8Array>() {
         let mut small = [0; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
-        output.append(stream, view.get_contents(&mut small));
+        output.append(stream, view.get_contents(&mut small), true);
     } else {
         let message = "isotape.write: the second argument must be a string or a Uint8Array";
         throw(scope, v8::Exception::type_error, message);
