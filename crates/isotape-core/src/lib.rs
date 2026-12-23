@@ -1,30 +1,66 @@
-//! The core of isotape. The only crate that depends on `v8`.
+//! The core of isotape: runs untrusted JavaScript in V8 isolates under hard limits.
+//!
+//! [`Worker::run`] takes a [`Program`] and gives back a [`Report`]: a value, an error of the
+//! program, or the [`Limit`] that stopped it. This is the only crate that depends on `v8`.
+//!
+//! What gets past the limits is described at [`Limits`], and what ends the process at
+//! [`Worker`].
+//!
+//! # What a program finds
+//!
+//! The JavaScript language without `WebAssembly` and resizable buffers, and an object `isotape`
+//! with functions to build a friendlier environment from. They never convert an argument.
+//! One of the wrong type throws a `TypeError`; only `repeat` counts as `false` then, and `id`
+//! as unknown.
+//!
+//! | Function | What it does |
+//! |---|---|
+//! | `write(stream, data)` | Appends a string (as UTF-8) or a `Uint8Array` to stdout, `stream` 1, or stderr, 2. Beyond [`Limits::output_bytes`] it is dropped |
+//! | `now()` | Milliseconds since the program started; never goes back |
+//! | `timeOrigin()` | When the program started, in milliseconds since 1970 |
+//! | `fillRandom(bytes)` | Fills a `Uint8Array` with random bytes fit for secrets |
+//! | `startTimer(callback, ms, repeat)` | Calls `callback` once after `ms` milliseconds, 0 to 2147483647, or again and again if `repeat` is `true`. Returns an id |
+//! | `clearTimer(id)` | Stops a timer. Does nothing for an unknown id |
+//! | `sharedBytes(name)` | The [`SharedBytes`] of that name as a `Uint8Array`, the same one every time, or `undefined` |
+//!
+//! ```
+//! use isotape_core::{Outcome, Program, Worker};
+//!
+//! let program = Program::new(
+//!     "new Promise((done) => isotape.startTimer(() => {
+//!        isotape.write(1, 'waited');
+//!        done(isotape.now() >= 5);
+//!      }, 5))",
+//! );
+//! let report = Worker::new().run(&program)?;
+//! assert_eq!(report.outcome, Outcome::Value(Some("true".into())));
+//! assert_eq!(report.output.stdout, b"waited");
+//! # Ok::<(), isotape_core::Error>(())
+//! ```
 
-/// The version of the V8 this build is linked with.
-///
-/// ```
-/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.23-rusty
-/// ```
-pub fn v8_version() -> &'static str {
-    v8::V8::get_version()
-}
+mod allocator;
+mod control;
+mod engine;
+mod error;
+mod guest_error;
+mod isolate;
+mod limits;
+mod ops;
+mod outcome;
+mod program;
+mod run;
+mod shared_bytes;
+mod snapshot;
+mod sys;
+mod timers;
+mod uncounted;
+mod worker;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn v8_runs_javascript() {
-        v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
-        v8::V8::initialize();
-
-        let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
-        v8::scope!(let scope, isolate);
-        let context = v8::Context::new(scope, Default::default());
-        let scope = &mut v8::ContextScope::new(scope, context);
-
-        let source = v8::String::new(scope, "[1, 2, 3].map((n) => n * 2).join()").unwrap();
-        let script = v8::Script::compile(scope, source, None).unwrap();
-        let result = script.run(scope).unwrap();
-
-        assert_eq!(result.to_rust_string_lossy(scope), "2,4,6");
-    }
-}
+pub use engine::v8_version;
+pub use error::Error;
+pub use limits::{HEAP_CUSHION, Limits};
+pub use outcome::{GuestError, GuestErrorKind, Limit, Outcome, Output, Report};
+pub use program::Program;
+pub use shared_bytes::SharedBytes;
+pub use snapshot::Snapshot;
+pub use worker::{STOP_GRACE, Worker};

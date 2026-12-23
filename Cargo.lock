@@ -273,6 +273,7 @@ dependencies = [
 name = "isotape-core"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "v8",
 ]
 
@@ -297,6 +298,7 @@ name = "isotape-worker"
 version = "0.0.0"
 dependencies = [
  "isotape-core",
+ "serde_json",
 ]
 
 [[package]]
