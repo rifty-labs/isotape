@@ -2,7 +2,7 @@
 //!
 //! V8 ends the process if it finds no room there while it makes an isolate or collects garbage, and
 //! loses a program that gets none for an object. So programs that could need more than there is do not
-//! run at the same time: each has a [`Share`]. V8 keeps its own limit for a heap well, except for three
+//! run at the same time: each has a [`Share`]. V8 keeps its own limit for a heap well, except for four
 //! things, and those are looked at here, where V8 opens and closes pieces of the range:
 //!
 //! - **One object of any size.** V8 lets the first large one among the new objects through, whatever the
@@ -16,6 +16,9 @@
 //!   nobody. When the range gets short, V8 is made to let them go: a program is refused a piece, V8
 //!   then empties this store and asks again. A new isolate cannot be refused anything, so the store is
 //!   emptied before.
+//! - **What a program takes after it is stopped.** V8 could need more to get to where it stops, so its own limit
+//!   is lifted then. Pages are counted here instead. Some functions of V8 go on all the same; whoever grows on in
+//!   one loses its thread.
 //!
 //! What goes on while V8 collects garbage is never refused, and [`SPARE`] is there for it.
 //!
@@ -26,7 +29,6 @@
 //! lock for a few steps only.
 
 use std::cell::Cell;
-use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -61,6 +63,10 @@ const PIECE: usize = 256 * 1024;
 
 /// The least an object has that gets a piece to itself: `kMaxRegularHeapObjectSize`.
 const LARGE_OBJECT: usize = PIECE / 2;
+
+/// What a program that is stopped may still open in pages. [`HEAP_CUSHION`] has room for this and for what V8
+/// passes the limit by before, see [`limit_for_v8`].
+const AFTER_STOP: usize = HEAP_CUSHION / 2;
 
 struct Heap {
     /// Of the runs whose end was not said yet.
@@ -158,6 +164,9 @@ pub(crate) struct Share {
     known_addresses: Cell<usize>,
     /// Pieces opened since then.
     since: Cell<usize>,
+    /// What may survive a collection of all garbage.
+    most_survivors: usize,
+    pages_after_stop: Cell<usize>,
     /// Everything the program starts from is there.
     has_begun: Cell<bool>,
     /// V8 is collecting garbage.
@@ -166,10 +175,19 @@ pub(crate) struct Share {
     account: Arc<Account>,
 }
 
+/// What becomes of a program after V8 has collected garbage.
+pub(crate) enum Then {
+    GoOn,
+    /// It is over its limit.
+    Stop,
+    /// It was stopped and still grows.
+    Lose,
+}
+
 impl Share {
     /// Waits until runs that have ended gave back enough. `None` if the process is about to end.
-    pub(crate) fn take(heap_bytes: usize, account: Arc<Account>) -> Option<Rc<Self>> {
-        let bytes = heap_bytes + HEAP_CUSHION;
+    pub(crate) fn take(limits: &Limits, account: Arc<Account>) -> Option<Rc<Self>> {
+        let bytes = limits.heap_bytes + HEAP_CUSHION;
         let mut heap = lock();
         loop {
             if heap.leaving == Leaving::Said {
@@ -192,6 +210,8 @@ impl Share {
             known_bytes: Cell::new(0),
             known_addresses: Cell::new(0),
             since: Cell::new(0),
+            most_survivors: limits.old_heap_bytes(),
+            pages_after_stop: Cell::new(0),
             has_begun: Cell::new(false),
             is_collecting: Cell::new(false),
             refusal: Refusal::default(),
@@ -203,7 +223,9 @@ impl Share {
     /// Nothing is refused before [`run`](Self::run).
     pub(crate) fn enter(self: &Rc<Self>) -> Inside {
         INSIDE.set(Rc::as_ptr(self));
-        Inside(self.clone())
+        Inside {
+            _share: self.clone(),
+        }
     }
 
     /// Everything the program starts from is on the heap. If that is much, V8 collects garbage before the
@@ -217,17 +239,28 @@ impl Share {
         self.has_begun.get() && !self.is_collecting.get()
     }
 
-    /// Has V8 tell us when it collects garbage.
-    fn watch(self: &Rc<Self>, isolate: &mut v8::Isolate) {
-        if !cfg!(feature = "ptrcomp") {
-            return;
+    /// V8 begins to collect garbage.
+    pub(crate) fn collecting(&self) {
+        self.is_collecting.set(true);
+        self.refusal.collecting();
+    }
+
+    /// V8 has collected garbage, `all` of it or some.
+    pub(crate) fn collected(&self, isolate: &mut v8::Isolate, all: bool) -> Then {
+        let survived = self.count(isolate);
+        self.is_collecting.set(false);
+        if self.account.is_over() {
+            // Some functions of V8 do not stop when told, and what they make gets its pages while garbage is
+            // collected, when nothing can be refused.
+            let most = self.bytes + self.more.get() + AFTER_STOP;
+            if self.known_addresses.get() > most {
+                return Then::Lose;
+            }
+        } else if all && survived > self.most_survivors {
+            // V8's own limit is a little higher, see `limit_for_v8`.
+            return Then::Stop;
         }
-        let data = Rc::as_ptr(self).cast_mut().cast();
-        let collections = v8::GCType::kGCTypeScavenge
-            | v8::GCType::kGCTypeMinorMarkSweep
-            | v8::GCType::kGCTypeMarkSweepCompact;
-        isolate.add_gc_prologue_callback(collecting, data, collections);
-        isolate.add_gc_epilogue_callback(collected, data, collections);
+        Then::GoOn
     }
 
     /// See [`Refusal::is_last_try`].
@@ -254,11 +287,17 @@ impl Share {
     }
 
     fn may_hold(&self, len: usize) -> bool {
-        // V8 keeps its limit for all that fits into one piece.
-        if len <= PIECE {
-            return true;
-        }
         let more = self.since.get() + len;
+        if len <= PIECE {
+            // V8 keeps its limit for these until the program is stopped. From then on it has none, and the
+            // program needs a few to get to where V8 can stop it.
+            if !self.account.is_over() {
+                return true;
+            }
+            let pages = self.pages_after_stop.get() + len;
+            self.pages_after_stop.set(pages);
+            return pages <= AFTER_STOP;
+        }
         if self.known_bytes.get() + more > self.bytes && !self.account.is_over() {
             if !self.refusal.is_last() {
                 // Some of it may be garbage. V8 collects that and asks again.
@@ -290,14 +329,18 @@ impl Share {
         true
     }
 
-    /// Asks V8 what is on the heap.
-    fn count(&self, isolate: &mut v8::Isolate) {
-        let (mut bytes, mut large) = (0, 0);
+    /// Asks V8 what is on the heap. Returns the size of what is not in the space for new objects.
+    fn count(&self, isolate: &mut v8::Isolate) -> usize {
+        let (mut bytes, mut large, mut survived) = (0, 0, 0);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
                 continue;
             };
-            match space.space_name().to_bytes() {
+            let name = space.space_name().to_bytes();
+            if !name.starts_with(b"new_") && name != b"read_only_space" {
+                survived += space.space_size();
+            }
+            match name {
                 // Not in this range, or shared by all.
                 b"code_space" | b"code_large_object_space" | b"read_only_space" => continue,
                 b"new_large_object_space"
@@ -313,9 +356,11 @@ impl Share {
         self.known_addresses
             .set(bytes - large + addresses_of(large, &IN_LONG_PIECES[self.slot]));
         self.since.set(0);
-        if !self.hold(self.known_addresses.get()) {
+        // A program that is stopped takes no more, except for the object it is at.
+        if !self.account.is_over() && !self.hold(self.known_addresses.get()) {
             self.account.stop();
         }
+        survived
     }
 }
 
@@ -350,32 +395,6 @@ fn addresses_of(bytes: usize, long: &AtomicU64) -> usize {
     steps * PIECE + bytes.saturating_sub(in_long).div_ceil(LARGE_OBJECT) * PIECE
 }
 
-unsafe extern "C" fn collecting(
-    _: v8::UnsafeRawIsolatePtr,
-    _: v8::GCType,
-    _: v8::GCCallbackFlags,
-    share: *mut c_void,
-) {
-    // SAFETY: `Inside` keeps the share until the isolate is gone, and V8 calls this on its thread.
-    let share = unsafe { &*share.cast::<Share>() };
-    share.is_collecting.set(true);
-    share.refusal.collecting();
-}
-
-unsafe extern "C" fn collected(
-    isolate: v8::UnsafeRawIsolatePtr,
-    _: v8::GCType,
-    _: v8::GCCallbackFlags,
-    share: *mut c_void,
-) {
-    // SAFETY: as in `collecting`.
-    let share = unsafe { &*share.cast::<Share>() };
-    // SAFETY: V8 passes the isolate that calls, and lets it be asked for its figures here.
-    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
-    share.count(&mut isolate);
-    share.is_collecting.set(false);
-}
-
 thread_local! {
     // Constant and without a destructor, so that the hooks can read it at any time.
     /// The share of the program whose isolate lives on this thread, or null.
@@ -390,14 +409,27 @@ pub(crate) fn fits(bytes: usize) -> bool {
     share.is_none_or(|share| bytes <= share.bytes - HEAP_CUSHION)
 }
 
-/// See [`Share::enter`].
-pub(crate) struct Inside(Rc<Share>);
+/// The limit V8 gets for what survives. If more than ours survives, [`Share::collected`] stops the program right
+/// after a collection of all garbage. At its own limit V8 would first collect up to seven times more, which
+/// nothing can interrupt. V8 begins to collect all garbage when what survived and the space for new objects
+/// together reach its limit, so that is still about ours.
+pub(crate) fn limit_for_v8(limits: &Limits) -> usize {
+    limits.old_heap_bytes() + limits.young_heap_bytes() * 3 / 2
+}
 
-impl Inside {
-    /// `isolate` is made. It must go before this does.
-    pub(crate) fn watch(&self, isolate: &mut v8::Isolate) {
-        self.0.watch(isolate);
+/// The limit for V8 once the program is stopped. A table that grows needs its old size and twice that at the same
+/// time. V8 has to let that through, or the thread is lost: here it is counted, see [`Share::may_open`].
+pub(crate) fn limit_after_stop(initial: usize) -> usize {
+    if cfg!(feature = "ptrcomp") {
+        RANGE_BYTES
+    } else {
+        initial + HEAP_CUSHION
     }
+}
+
+/// See [`Share::enter`].
+pub(crate) struct Inside {
+    _share: Rc<Share>,
 }
 
 impl Drop for Inside {
@@ -575,7 +607,11 @@ mod tests {
     /// A program in a range that is made up. V8 is not there, and nothing is really opened.
     fn program() -> Rc<Share> {
         START.store(RANGE_BYTES, Ordering::Relaxed);
-        Share::take(64 * MIB, Arc::default()).unwrap()
+        let limits = Limits {
+            heap_bytes: 64 * MIB,
+            ..Limits::default()
+        };
+        Share::take(&limits, Arc::default()).unwrap()
     }
 
     #[test]
@@ -618,13 +654,7 @@ mod tests {
         }
         let program = program();
         assert!(!program.may_open(200 * MIB));
-        let (kind, flags) = (
-            v8::GCType::kGCTypeMarkSweepCompact,
-            v8::GCCallbackFlags::kNoGCCallbackFlags,
-        );
-        let data = Rc::as_ptr(&program).cast_mut().cast();
-        // SAFETY: `data` is a share, as V8 would pass it, and the isolate is not looked at.
-        unsafe { collecting(v8::UnsafeRawIsolatePtr::null(), kind, flags, data) };
+        program.collecting();
         assert!(!program.is_last_try());
     }
 }

@@ -14,8 +14,7 @@ use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::engine;
-use crate::heap::{self, Share};
-use crate::limits::HEAP_CUSHION;
+use crate::heap::{self, Share, Then};
 use crate::malloc;
 use crate::modules;
 use crate::ops;
@@ -53,7 +52,7 @@ impl RunIsolate {
             .external_references(ops::external_references())
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
             .set_max_young_generation_size_in_bytes(limits.young_heap_bytes())
-            .set_max_old_generation_size_in_bytes(limits.old_heap_bytes());
+            .set_max_old_generation_size_in_bytes(heap::limit_for_v8(limits));
         if let Some(snapshot) = &program.snapshot {
             // SAFETY: `_snapshot` below keeps the bytes alive until the isolate is gone.
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
@@ -62,7 +61,6 @@ impl RunIsolate {
         // Loading a snapshot is no act of the program: see `Limits::heap_bytes`.
         let heap = share.enter();
         let mut isolate = malloc::uncounted(|| v8::Isolate::new(params));
-        heap.watch(&mut isolate);
         // Only now: what V8 reserves for an isolate is no buffer of the program.
         let pages = pages::Owner::enter(array_buffers.clone());
         isolate.set_oom_error_handler(out_of_memory);
@@ -76,6 +74,7 @@ impl RunIsolate {
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         isolate.add_gc_prologue_callback(collecting, data, v8::GCType::kGCTypeAll);
+        isolate.add_gc_epilogue_callback(collected, data, v8::GCType::kGCTypeAll);
         configure(&mut isolate);
         // Not in `configure`: V8 cannot write it into a snapshot.
         isolate.add_message_listener(nobody_hears);
@@ -116,11 +115,9 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         // of the range calls `out_of_memory`.
         return current;
     }
-    watched.running.control.stop(Stop::Limit(Limit::Memory));
-    watched.share.stopped();
-    // Always the same number: the first call makes room to stop the program in, later calls
-    // give nothing more, so a program cannot grow through repeated calls.
-    initial + HEAP_CUSHION
+    watched.stop();
+    // The same number each time, so a program cannot grow through repeated calls.
+    heap::limit_after_stop(initial)
 }
 
 /// V8 calls this before it collects garbage.
@@ -133,6 +130,34 @@ unsafe extern "C" fn collecting(
     // SAFETY: as in `near_heap_limit`.
     let watched = unsafe { &*data.cast::<Watched>() };
     watched.array_buffers.collecting();
+    watched.share.collecting();
+}
+
+/// And this after it.
+unsafe extern "C" fn collected(
+    isolate: v8::UnsafeRawIsolatePtr,
+    kind: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as in `near_heap_limit`.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    // SAFETY: V8 passes the isolate that calls, and lets it be asked for its figures here.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    let all = kind == v8::GCType::kGCTypeMarkSweepCompact;
+    match watched.share.collected(&mut isolate, all) {
+        Then::GoOn => {}
+        Then::Stop => watched.stop(),
+        Then::Lose => lose_this_thread("a program goes on growing after it was stopped"),
+    }
+}
+
+impl Watched {
+    /// The program has reached the limit of its heap.
+    fn stop(&self) {
+        self.running.control.stop(Stop::Limit(Limit::Memory));
+        self.share.stopped();
+    }
 }
 
 thread_local! {

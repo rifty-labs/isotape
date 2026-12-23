@@ -395,8 +395,9 @@ export interface Limits {
   refused. After one second the run reports its limit
   all the same, and its process takes no new runs. The others in it have 10 seconds to finish; those that do
   not are `'lost'`. Until then the program may go on, but only inside its isolate.
-- **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
-  `WebAssembly.Table` of ten million functions, can leave V8 no way to stop
+- **Memory limits are checked as memory is taken.** Some work of V8 cannot be
+  stopped half way, such as `JSON.parse` of a text with millions of arrays, or making a
+  `WebAssembly.Table` of ten million functions. If it passes the limit, V8 has no way to stop
   the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
   until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
@@ -409,7 +410,8 @@ export interface Limits {
   the program already holds ends the run with `'memory'`, also if the program would drop it at once. With the
   default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
   of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
-  at the same time: a `Map` of numbers has room for 4 million entries. If your programs need more, raise
+  at the same time: a `Map` of numbers has room for 4 million entries. A program that goes on adding to an object,
+  an array or a `Map` ends with `'memory'` too, and its process keeps running. If your programs need more, raise
   `heapMiB`.
 - **Strings and arrays of 128 to 256 KiB each take 256 KiB** of the 4 GiB that the
   [heaps of a process](#placement) share. A program that holds very many of them can end with `'memory'` below its `heapMiB`

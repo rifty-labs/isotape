@@ -6,7 +6,8 @@ use crate::Error;
 
 const MIB: usize = 1024 * 1024;
 
-/// How far V8 may go over [`Limits::heap_bytes`] while it stops a program that reached it.
+/// How far V8 may go over [`Limits::heap_bytes`] while it stops a program that reached it. One large object
+/// can pass it by more, see there.
 ///
 /// With less, V8 runs out of memory for good while it is still collecting garbage, and the process
 /// has to end: see [`Outlet::leaving`](crate::Outlet::leaving).

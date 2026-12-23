@@ -226,7 +226,7 @@ const SMALL: usize = 512;
 /// The whole life of a run.
 fn on_thread(program: Program, running: Arc<Running>) {
     let memory = running.control.memory.clone();
-    let Some(share) = Share::take(program.limits.heap_bytes, memory) else {
+    let Some(share) = Share::take(&program.limits, memory) else {
         if let Some(finish) = running.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
             let outcome = match finish.stopped {
@@ -635,7 +635,7 @@ pub(crate) mod tests {
         on_a_thread(move |running| {
             let program = Program::new("");
             let memory = running.control.memory.clone();
-            let share = Share::take(program.limits.heap_bytes, memory).unwrap();
+            let share = Share::take(&program.limits, memory).unwrap();
             let mut isolate = RunIsolate::new(&program, running.clone(), share);
             take(250 << 20);
             v8::scope!(let scope, &mut isolate.isolate);

@@ -37,21 +37,32 @@ pub fn lost(wall_ms: u32, source: &str) -> Ended {
 }
 
 pub fn lost_job(job: &Job) -> Ended {
+    lost_beside(&[128], job)
+}
+
+/// Beside it is a run for each of `heaps`, with a heap of that many MiB.
+pub fn lost_beside(heaps: &[u32], job: &Job) -> Ended {
     let mut service = Service::new();
-    let beside = service.start(&Job {
-        host: &["wait"],
-        ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
-    });
-    let call = service.call_of(beside);
+    let mut beside = Vec::new();
+    for &heap_mib in heaps {
+        let run = service.start(&Job {
+            heap_mib,
+            host: &["wait"],
+            ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
+        });
+        beside.push((run, service.call_of(run)));
+    }
     let first = service.start(job);
     service.leaving_with(first);
     let first = service.end_of(first);
     let next = service.run(&Job::script(NEXT));
     assert_eq!(next.outcome, Outcome::NotBegun);
-    service.answer(&call, &string("waited"));
-    service
-        .end_of(beside)
-        .assert_value(r#"["waited","undefined"]"#);
+    for (run, call) in beside {
+        service.answer(&call, &string("waited"));
+        service
+            .end_of(run)
+            .assert_value(r#"["waited","undefined"]"#);
+    }
     service
         .close()
         .assert_said(0, "a program did not stop when told, or V8 could not go on");

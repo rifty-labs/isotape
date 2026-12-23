@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::hostile::{hostile, hostile_job, lost, lost_job};
+use service::hostile::{hostile, hostile_job, lost, lost_beside, lost_job};
 use service::{Job, LONG, Message, Model, Outcome, Service, string};
 
 const SHORT: u32 = 300;
@@ -192,19 +192,34 @@ fn a_leaked_program_keeps_what_it_wrote() {
     assert_eq!(report.stdout, b"before");
 }
 
-/// Flattening the string needs heap, so V8 runs out of it in the middle of the write. The
-/// handler for that takes the output too: a lock held by the write would hang the caller.
+/// Flattening the string needs 256 MiB of heap in the middle of the write.
+const WRITE_TOO_LONG: &str = "isotape.write(1, 'before');
+    const long = 'ab'.repeat(2 ** 27), a = [];
+    for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
+    isotape.write(1, long)";
+
+/// The runs beside it leave no room for the string, so V8 runs out of heap inside the write. The handler
+/// for that takes the output too: a lock held by the write would hang the caller.
 #[test]
 fn running_out_of_heap_inside_a_write_ends_the_run() {
-    let report = lost(
-        LONG,
-        "isotape.write(1, 'before');
-         const long = 'ab'.repeat(2 ** 27), a = [];
-         for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
-         isotape.write(1, long)",
+    let report = lost_beside(
+        &[2048, 1024, 128],
+        &Job {
+            wall_ms: LONG,
+            ..Job::script(WRITE_TOO_LONG)
+        },
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
+}
+
+/// With room for the string, V8 makes it and stops the program after the write.
+#[cfg(feature = "ptrcomp")]
+#[test]
+fn reaching_the_heap_limit_inside_a_write_stops_the_program_alone() {
+    let report = hostile(LONG, WRITE_TOO_LONG);
+    report.assert_limit("memory");
+    assert!(report.stdout.starts_with(b"beforeabab"));
 }
 
 /// V8 wants to end the process here, and asks nobody. We hear of it because it prints first, see

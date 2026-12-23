@@ -262,6 +262,33 @@ scenes! {
         assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
+    /// An ordinary mistake in a program: it ends that program and leaves the process to the next one. V8 needs the
+    /// old table and one of twice the size at the same time, which is far more than the limit.
+    fn what_grows_without_end_costs_no_thread() {
+        for code in [
+            "const all = {}; for (let i = 0;; i++) all['k' + i] = i",
+            "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
+            "const all = []; for (;;) all.push([])",
+            "const all = []; for (let i = 0;; i++) all.push(i)",
+        ] {
+            assert_eq!(Actor::start(128 * MIB, code).end(), ended("memory"), "{code}");
+            assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+        }
+    }
+
+    /// `JSON.parse` does not stop when told. The 25 million arrays here would take more than 1 GiB.
+    fn what_does_not_stop_does_not_go_on_growing() {
+        let neighbour = Actor::start(64 * MIB, "await host.go(); return 'still here'");
+        let call = neighbour.waits().unwrap();
+        let code = "JSON.parse('[' + '[],'.repeat(25_000_000) + '[]]')";
+        let program = Actor::start(128 * MIB, code);
+        let end = program.end();
+        assert_eq!((&*end.outcome, end.was_lost), ("memory", true));
+        assert!(isotape_core::heap_range().1 < 500 * MIB);
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("\"still here\""));
+    }
+
     fn an_answer_larger_than_the_heap_ends_the_program() {
         let program = Actor::start(16 * MIB, "return (await host.go()).length");
         let call = program.waits().unwrap();
