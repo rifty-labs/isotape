@@ -51,18 +51,10 @@ impl Side for IsotapeCore {
         Self { snapshot, shared }
     }
 
-    /// A program is a module here. Its result leaves as JSON text, like that of the baseline.
     /// Shared bytes come as its input.
     fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
-        let module = match (program.source.as_str(), &self.shared) {
-            ("", _) => "export default undefined".into(),
-            (expression, None) => format!("export default JSON.stringify({expression})"),
-            (expression, Some(_)) => {
-                format!("export default (shared) => JSON.stringify({expression})")
-            }
-        };
         let shared = program.shared;
-        let mut program = Program::new(module).limits(Limits {
+        let mut program = Program::new(program.source.as_str()).limits(Limits {
             heap_bytes: scenario.heap_bytes,
             // The limits are on, and far enough away for a debug build on a busy machine.
             wall_time: Duration::from_secs(60),

@@ -1,7 +1,9 @@
 # isotape
 
-> **This API is being built and does not run yet.** There is no package to install. The text below is
-> what the code is being written to, and the right moment to say that something reads badly.
+> **This API is being built.** There is no package to install. The first two examples below run from this
+> repository; `prepare`, `shareBytes`, and `console` and timers in programs do not exist yet, and each run
+> compiles its program anew. The text is what the code is being written to, and now is the right moment to say
+> that something reads badly.
 
 isotape runs JavaScript you did not write and do not trust, from inside your Node service. You give it
 a program; you get back its result, its error, or the limit it reached.
@@ -274,7 +276,8 @@ On Linux:
 cargo test                    # the Rust crates, against real V8
 cargo run -- --version        # the worker, and the V8 inside it
 pnpm install
-pnpm typecheck && pnpm test   # the npm package
+cargo build -p isotape-worker # the npm package runs this one
+pnpm typecheck && pnpm test   # the npm package, and the first examples above
 ```
 
 CI also runs the two checks below. The second one also fails on an `unsafe` block without a

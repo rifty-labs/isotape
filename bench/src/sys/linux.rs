@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::Path;
 use std::thread;
 
 use crate::machine::{Machine, Ticks};
@@ -15,7 +16,11 @@ pub fn facts() -> Result<Machine, String> {
     Ok(Machine {
         processor: models.next().unwrap_or_else(|| "unknown".into()),
         processors: thread::available_parallelism().map_or(1, usize::from),
-        power: power(|file| fs::read_to_string(format!("/sys/devices/system/cpu/{file}")).ok()),
+        power: [
+            power(|file| fs::read_to_string(format!("/sys/devices/system/cpu/{file}")).ok()),
+            supplies(Path::new("/sys/class/power_supply")),
+        ]
+        .concat(),
         system: format!("Linux {}", read("/proc/sys/kernel/osrelease")?.trim()),
     })
 }
@@ -44,7 +49,33 @@ fn power(read: impl Fn(&str) -> Option<String>) -> String {
     told.join(", ")
 }
 
-/// How the processors are set is in the facts.
+/// Whether the machine has mains power and what its batteries do, in the words of Linux. Nothing for
+/// a machine without either. The battery of a mouse or a keyboard has the scope `Device`.
+fn supplies(directory: &Path) -> String {
+    let mut told: Vec<String> = fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(|supply| {
+            let supply = supply.ok()?;
+            let read = |file| fs::read_to_string(supply.path().join(file)).ok();
+            let says = match read("type")?.trim() {
+                "Mains" => "online",
+                "Battery" if read("scope").is_none_or(|of| of.trim() != "Device") => "status",
+                _ => return None,
+            };
+            let name = supply.file_name();
+            Some(format!(
+                ", power_supply/{}/{says} {}",
+                name.to_string_lossy(),
+                read(says)?.trim()
+            ))
+        })
+        .collect();
+    told.sort();
+    told.concat()
+}
+
+/// How the processors are set, and what feeds them, is in the facts.
 pub fn obstacle() -> Result<Option<String>, String> {
     Ok(None)
 }
@@ -132,6 +163,8 @@ impl SharedBytes {
 
 #[cfg(test)]
 mod tests {
+    use std::process;
+
     use super::*;
 
     /// A power profile turns boost off for each processor and leaves the setting for all alone.
@@ -147,6 +180,29 @@ mod tests {
              cpu0/cpufreq/energy_performance_preference 1, cpu0/cpufreq/scaling_max_freq 1, \
              cpu0/cpufreq/boost 0, cpufreq/boost 1, intel_pstate/no_turbo 1"
         );
+    }
+
+    #[test]
+    fn a_result_says_what_feeds_a_laptop() {
+        let directory = std::env::temp_dir().join(format!("isotape-supplies-{}", process::id()));
+        for (supply, files) in [
+            ("BAT0", [("type", "Battery\n"), ("status", "Discharging\n")]),
+            ("AC", [("type", "Mains\n"), ("online", "0\n")]),
+            ("mouse", [("type", "Battery\n"), ("scope", "Device\n")]),
+            ("ucsi", [("type", "USB\n"), ("online", "1\n")]),
+        ] {
+            fs::create_dir_all(directory.join(supply)).unwrap();
+            for (file, text) in files {
+                fs::write(directory.join(supply).join(file), text).unwrap();
+            }
+        }
+        let told = supplies(&directory);
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            told,
+            ", power_supply/AC/online 0, power_supply/BAT0/status Discharging"
+        );
+        assert_eq!(supplies(&directory), "", "a machine without any");
     }
 
     #[test]
