@@ -129,7 +129,7 @@ fn compile<'s>(
             let thrown = caught.exception().filter(|_| !caught.has_terminated());
             let place = caught
                 .message()
-                .and_then(|message| guest_error::place_of(caught, message));
+                .and_then(|message| guest_error::place_in_words(caught, message));
             let thrown = thrown.map(|thrown| v8::Global::new(caught, thrown));
             let mut end = why(caught);
             if let (End::Error(error), Some(place)) = (&mut end, place) {

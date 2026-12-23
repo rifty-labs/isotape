@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
-use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 use isotape_core::{Answer, Input, Limits, Outlet, Program, Run, Text};
@@ -20,8 +21,17 @@ use crate::outbox::Outbox;
 /// How long the other runs may go on after a program that did not stop. docs/protocol.md has it too.
 const LEAVE_WITHIN: Duration = Duration::from_secs(10);
 
+/// A program is lost: `Worker::leave` ends the process [`LEAVE_WITHIN`] after this.
+static LEAVES: AtomicBool = AtomicBool::new(false);
+
+/// `Worker::leave` runs. A thread allocates while it starts, and a lost program can make that
+/// impossible.
+static READY: Barrier = Barrier::new(2);
+
 /// What the thread that reads the pipe and the threads of the runs share.
 struct Worker {
+    /// Is there from the start, and touches nothing that others can hold.
+    leave: Thread,
     open: Mutex<Open>,
     outbox: Outbox,
 }
@@ -56,21 +66,11 @@ impl Outlet for Line {
     }
 
     fn leaving(&self) {
-        static LEAVES: Once = Once::new();
         // First of all, and without a lock: the lost thread may hold one of V8's, and others may
-        // wait for it with one of ours. This thread touches neither.
-        LEAVES.call_once(|| {
-            let leave = thread::Builder::new()
-                .name("isotape-leave".into())
-                .stack_size(64 * 1024)
-                .spawn(|| {
-                    thread::sleep(LEAVE_WITHIN);
-                    exit(1)
-                });
-            if let Err(error) = leave {
-                end(&format!("the system refused a thread: {error}"));
-            }
-        });
+        // wait for it with one of ours. It may also hold the one of `malloc`, so nothing up to here
+        // may allocate. Starting a thread would.
+        LEAVES.store(true, Ordering::Release);
+        self.worker.leave.unpark();
         let mut open = self.worker.lock();
         if open.session.leave() {
             self.worker.outbox.send_first(Kind::Leaving, 0);
@@ -114,7 +114,21 @@ pub fn serve() -> ! {
     // file or a thread with descriptors of its own.
     let locked =
         unsafe { isotape_sandbox::lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    let leave = thread::Builder::new()
+        .name("isotape-leave".into())
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            READY.wait();
+            while !LEAVES.load(Ordering::Acquire) {
+                thread::park();
+            }
+            thread::sleep(LEAVE_WITHIN);
+            exit(1)
+        })
+        .unwrap_or_else(|error| end(&format!("the system refused a thread: {error}")));
+    READY.wait();
     let worker: &'static Worker = Box::leak(Box::new(Worker {
+        leave: leave.thread().clone(),
         open: Mutex::default(),
         outbox: Outbox::new(output),
     }));

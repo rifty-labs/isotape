@@ -116,21 +116,25 @@ fn place(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value>) -> Option<S
     Some(cut(scope, place, LONGEST_TEXT))
 }
 
-/// The place in the source that `message` is about, as a line of a stack.
-pub(crate) fn place_of(
-    scope: &v8::PinScope<'_, '_>,
-    message: v8::Local<v8::Message>,
-) -> Option<String> {
-    let line = Line {
+/// The place in the source that `message` is about.
+fn place_of<'s>(message: v8::Local<v8::Message>, scope: &v8::PinScope<'s, '_>) -> Option<Line<'s>> {
+    Some(Line {
         function: None,
         script: message
             .get_script_resource_name(scope)
             .and_then(|name| name.try_cast().ok()),
         line: message.get_line_number(scope).filter(|&line| line > 0)?,
         column: message.get_start_column() + 1,
-    };
+    })
+}
+
+/// The same as a line of a stack.
+pub(crate) fn place_in_words(
+    scope: &v8::PinScope<'_, '_>,
+    message: v8::Local<v8::Message>,
+) -> Option<String> {
     let mut place = String::new();
-    line.append_to(&mut place, scope);
+    place_of(message, scope)?.append_to(&mut place, scope);
     Some(place)
 }
 
@@ -139,24 +143,32 @@ fn stack(
     thrown: v8::Local<v8::Value>,
     message: v8::Local<v8::Message>,
 ) -> String {
-    let mut stack = place(scope, thrown).unwrap_or_default();
+    let mut calls = Vec::new();
     if let Some(trace) = message.get_stack_trace(scope) {
         for index in 0..trace.get_frame_count() {
             if let Some(frame) = trace.get_frame(scope, index) {
-                let line = Line {
+                calls.push(Line {
                     function: frame.get_function_name(scope),
                     script: frame.get_script_name(scope),
                     line: frame.get_line_number(),
                     column: frame.get_column(),
-                };
-                if !line.append_to(&mut stack, scope) {
-                    break;
-                }
+                });
             }
         }
     }
-    if stack.is_empty() {
-        return place_of(scope, message).unwrap_or_default();
+    let mut stack = String::new();
+    if let Some(place) = place(scope, thrown) {
+        stack = place;
+    } else if let Some(place) = place_of(message, scope)
+        // A mistake in a text that the program compiles is not where the calls begin.
+        && calls.first().is_none_or(|first| !first.is_at(&place))
+    {
+        place.append_to(&mut stack, scope);
+    }
+    for call in calls {
+        if !call.append_to(&mut stack, scope) {
+            break;
+        }
     }
     stack
 }
@@ -169,6 +181,14 @@ struct Line<'s> {
 }
 
 impl Line<'_> {
+    fn is_at(&self, other: &Self) -> bool {
+        let is_same_script = match (self.script, other.script) {
+            (Some(one), Some(other)) => one.strict_equals(other.into()),
+            (one, other) => one.is_none() && other.is_none(),
+        };
+        is_same_script && (self.line, self.column) == (other.line, other.column)
+    }
+
     /// Whether there was room for the line.
     fn append_to(self, stack: &mut String, scope: &v8::PinScope<'_, '_>) -> bool {
         let name = |name: Option<v8::Local<v8::String>>| match name {

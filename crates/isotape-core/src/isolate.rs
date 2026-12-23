@@ -5,8 +5,8 @@ use std::ffi::{c_char, c_void};
 use std::io;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -123,6 +123,7 @@ unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
 /// The run whose thread came to the end of its stack, on its way to [`report_overflows`].
 static OVERFLOWED: AtomicPtr<Running> = AtomicPtr::new(ptr::null_mut());
 static HANDED_OVER: Semaphore = Semaphore::new();
+static READY: Barrier = Barrier::new(2);
 
 /// Some functions of V8 call themselves without a look at the stack. Linking modules is one: it
 /// follows the names that modules export from each other, and one module can have a hundred
@@ -138,7 +139,12 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
     thread::Builder::new()
         .name("isotape-lost".into())
         .stack_size(256 * 1024)
-        .spawn(report_overflows)?;
+        .spawn(|| {
+            READY.wait();
+            report_overflows()
+        })?;
+    // A thread allocates while it starts, and once a stack is full that may be impossible.
+    READY.wait();
     sys::catch_overflows(hand_over)
 }
 

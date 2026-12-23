@@ -234,6 +234,26 @@ fn errors_say_where_they_come_from() {
     let error = run("1;\nvar a 2");
     let error = error.assert_error("SyntaxError: Unexpected number");
     assert_eq!(error.stack, "at <anonymous> (main.js:2:7)");
+    // The mistake is in a text that the program compiles: first its place there, then the calls.
+    for (code, call) in [
+        ("(0, eval)(text)", "at <anonymous> (main.js:2:10)"),
+        ("new Function(text)", "at <anonymous> (main.js:2:1)"),
+    ] {
+        let error = run(&format!("const text = '1;\\nvar a 2';\n{code}"));
+        let error = error.assert_error("SyntaxError: Unexpected number");
+        // V8 puts the text into a function of its own, two lines further down.
+        let line = if code.starts_with("new") { 4 } else { 2 };
+        let expected = format!("at <anonymous> (<anonymous>:{line}:7)\n{call}");
+        assert_eq!(error.stack, expected, "{code}");
+    }
+    let error = run("JSON.parse('[1,')")
+        .assert_error("SyntaxError: ")
+        .stack
+        .clone();
+    assert_eq!(
+        error,
+        "at <anonymous> (<anonymous>:1:4)\nat <anonymous> (main.js:1:6)"
+    );
     let error = run("throw 'text'");
     assert_eq!(error.assert_error("text").name, "");
 }

@@ -93,6 +93,8 @@ The other runs go on. A `start` or `prepare` that was under way when the worker 
 worker does not begin it and ends it as "not begun", and the service gives it to another process, which nobody
 notices. The service ends the process as soon as nothing is left in it. The worker does not do that itself, since
 more may be under way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
+A program whose stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not
+come, nor anything else, and the process ends after the same 10 seconds.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
@@ -276,10 +278,14 @@ pipe, cut at arbitrary points, and both languages must agree on the value and it
 name. `tests/pipe.rs` plays a worker against the service's real `Session` in Node: runs side by side, host
 calls, cancel, a stored state, and damage at the end.
 
+`tests/pipe.rs` of `isotape-worker` sends damaged sessions to the real worker while programs run in it: it
+goes on, or ends with the error's name.
+
 A long run, for a change of the format or its readers: so many times the cases, from another seed.
 
 ```sh
 ISOTAPE_TIMES=500 ISOTAPE_SEED=7 cargo test --release -p isotape-protocol
+ISOTAPE_TIMES=50 ISOTAPE_SEED=7 cargo test --release -p isotape-worker --test pipe
 (cd packages/isotape && ISOTAPE_TIMES=100 ISOTAPE_SEED=7 pnpm test)
 
 cargo install cargo-fuzz
@@ -287,6 +293,7 @@ cd crates/isotape-protocol
 cargo fuzz run -s none value -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none frames -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none message -- -runs=100000000 -max_len=4096
+cargo fuzz run -s none session -- -runs=100000000 -max_len=4096
 ```
 
 `-s none` lets it build with the stable compiler. The crate has no `unsafe` code for a sanitizer to

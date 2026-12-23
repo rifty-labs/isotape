@@ -64,7 +64,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// on, and those that start end as "not begun". Comes before `ended`, and only then.
     ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
-    /// anything else here, and on a thread that neither uses V8 nor waits for one that does.
+    /// anything else here, and on a thread that neither uses V8 nor waits for one that does. It may
+    /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
     fn leaving(&self);
 
     /// The last call. `body` is a complete message `ended`. None of the program runs any more, or it

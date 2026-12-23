@@ -9,6 +9,9 @@
 
 mod service;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
 use service::{Ended, Job, LONG, Outcome, Service, string};
 
 /// Fails if anything of the program before it is still there.
@@ -255,6 +258,58 @@ fn a_full_stack_loses_the_program_and_not_its_neighbours() {
     .assert_limit("memory");
 }
 
+/// Now and then V8 takes memory on this way, and if the stack is full just there, the lost thread
+/// keeps the lock of `malloc`, which all threads need. The process can say nothing more then, but it
+/// ends. Which length meets that differs from build to build: of these, 34 and 35 did in a debug
+/// build and 13 to 15 in a release build.
+#[test]
+fn a_full_stack_inside_malloc_ends_the_process() {
+    const NAMES: usize = 26_000;
+    let renames: String = (0..NAMES)
+        .map(|i| format!("export {{ x{} as x{i} }} from 'names';", i + 1))
+        .collect();
+    let renames = renames + &format!("export let x{NAMES}");
+    let next = AtomicUsize::new(0);
+    let try_lengths = || {
+        loop {
+            let length = next.fetch_add(1, Ordering::Relaxed);
+            if length >= 60 {
+                return;
+            }
+            let names: Vec<String> = (0..length).map(|i| format!("m{i}")).collect();
+            let texts: Vec<String> = ["names"]
+                .into_iter()
+                .chain(names.iter().map(String::as_str))
+                .map(|name| format!("export * from '{name}'"))
+                .collect();
+            let mut modules = vec![("names", renames.as_str())];
+            modules.extend(
+                names
+                    .iter()
+                    .map(String::as_str)
+                    .zip(texts.iter().map(String::as_str)),
+            );
+            let last = modules.last().unwrap().0;
+            let mut service = Service::new();
+            service.start(&Job {
+                modules: &modules,
+                ..Job::new(&format!("import {{ x0 }} from '{last}'"))
+            });
+            let end = if service.leaves() {
+                service.close()
+            } else {
+                service.end()
+            };
+            assert_eq!(end.signal, None, "{length}: {end:?}");
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(try_lengths);
+        }
+    });
+}
+
 /// The stack V8 watches itself: an exception, and nothing is lost.
 #[test]
 fn a_long_chain_of_modules_is_an_error_of_the_program() {
@@ -288,6 +343,8 @@ fn no_words_of_a_program_end_the_process() {
         "Object.assign(new Error(), { stack: 'Fatal' })",
         "(function Fatal() { return new Error('no') })()",
         "'Fatal JavaScript invalid size error 5'",
+        // V8 prints a long text in pieces, and one begins with the word.
+        "'Fatal'.repeat(1e5)",
         "'\\n\\n#\\n# Fatal error with no security impact:\\n# '",
         "{ toString() { return 'Fatal' } }",
         "Symbol('Fatal')",

@@ -25,10 +25,10 @@ use run_end::{Reader, model};
 
 const HELLO: u16 = 1;
 pub const START: u16 = 2;
-const ANSWER: u16 = 3;
-const CANCEL: u16 = 4;
-const TEXT: u16 = 6;
-const RELEASE: u16 = 9;
+pub const ANSWER: u16 = 3;
+pub const CANCEL: u16 = 4;
+pub const TEXT: u16 = 6;
+pub const RELEASE: u16 = 9;
 
 /// More than any program here needs, so that a slow machine does not change an outcome.
 pub const LONG: u32 = 120_000;
@@ -320,6 +320,15 @@ impl Service {
             .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
     }
 
+    /// Whether the worker says that it is leaving. If not, it ended without a word.
+    pub fn leaves(&mut self) -> bool {
+        match self.messages.recv() {
+            Ok(Message::Leaving) => true,
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => false,
+        }
+    }
+
     /// The first message that `wanted` takes. The others are kept.
     #[track_caller]
     fn wait<T>(&mut self, wanted: impl Fn(Message) -> Result<T, Message>) -> T {
@@ -419,7 +428,7 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
     }
 }
 
-fn put_varint(body: &mut Vec<u8>, mut number: u32) {
+pub fn put_varint(body: &mut Vec<u8>, mut number: u32) {
     while number >= 0x80 {
         body.push(number as u8 | 0x80);
         number >>= 7;
@@ -427,7 +436,7 @@ fn put_varint(body: &mut Vec<u8>, mut number: u32) {
     body.push(number as u8);
 }
 
-fn put_string(body: &mut Vec<u8>, text: &str) {
+pub fn put_string(body: &mut Vec<u8>, text: &str) {
     let units = model::units(text);
     let wide = units.iter().any(|&unit| unit > 0xff);
     put_varint(body, units.len() as u32 * 2 + u32::from(wide));
