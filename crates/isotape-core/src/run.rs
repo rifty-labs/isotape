@@ -71,9 +71,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// processor time without full collections of garbage, or for
     /// [`LOST_AFTER`](crate::LOST_AFTER): a long one, such as
     /// `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
-    /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop. Just below the heap limit very short ones can be
-    /// enough, such as `new Array(3000).fill(1.5)`: V8 collects garbage so often there. Such a
-    /// thread may be busy for minutes, and may end.
+    /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop.
+    /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
+    /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
     /// anything else here, and on a thread that neither uses V8 nor waits for one that does. It may
