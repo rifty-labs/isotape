@@ -33,14 +33,17 @@ Four things to know:
 - **`code` is a JavaScript module.** Its default export is called with your `input`, and what it returns
   (or what its promise resolves to) is `result.value`.
 - **`tenant` says whose code it is.** Programs of different tenants never share a process unless you ask
-  for that. Use an account id. One fixed name for all customers would put them all in one process.
+  for that. Use an account id, unique across your whole service. One fixed name for all customers, or a
+  name two of them can both have, would put them in one process.
 - **Limits are always on.** With nothing set, a program gets 128 MiB for objects, 128 MiB for binary data,
   1 second of processor time and 10 seconds in all.
-- **The program starts with nothing.** It has the JavaScript language, `console` and timers. It has no
-  files, no network, no `require`, and nothing of your service.
+- **The program starts with nothing.** It has the JavaScript language, `console`, timers and
+  [a few basics](docs/api.md#what-a-program-finds). It has no files, no network, no `require`, and nothing of
+  your service.
 
-Plain values cross in both directions: strings, numbers, dates, arrays, plain objects, `Uint8Array`.
-They are copied. Anything else is refused with an error that names the place.
+Plain values cross in both directions: strings, numbers, booleans, `null`, `undefined`, bigints, dates,
+arrays, plain objects, `Uint8Array`. They are copied. Anything else is refused with an error that names the
+place.
 
 ## Run your customers' functions
 
@@ -57,7 +60,7 @@ const prices = new Map([['tea', 4], ['coffee', 6]]);
 const customerCode = `
   export default async (order, host) => {
     const price = await host.getPrice(order.item);
-    return { total: price * order.quantity };
+    return price * order.quantity;
   }
 `;
 
@@ -78,19 +81,20 @@ export async function priceOrder(customerId: string, order: { item: string; quan
   });
 
   switch (result.status) {
-    case 'ok':
+    case 'ok': // The program chose this value too.
+      if (typeof result.value !== 'number') return { http: 422, body: 'expected a number' };
       return { http: 200, body: result.value };
-    case 'error': // It threw, or did not compile. If a function of ours failed, look there first.
-      if (result.hostErrors.length > 0) return { http: 500, body: 'our fault' };
+    case 'error': // It threw, or did not compile. If a function of ours failed too, look there first.
+      if (result.hostErrors.length > 0) return { http: 500, body: 'something failed on our side' };
       return { http: 422, body: result.error.message };
-    case 'limit': // 'heap', 'buffers', 'cpu', 'wall' or 'value'
+    case 'limit': // 'memory', 'cpu', 'wall' or 'value'
       if (result.limit === 'wall' && result.waitingFor.length > 0)
-        return { http: 504, body: 'our function was slow' };
+        return { http: 504, body: 'timed out waiting for us' };
       return { http: 422, body: `your function reached its ${result.limit} limit` };
-    case 'cancelled': // Only when we pass a signal and abort it.
+    case 'cancelled': // We aborted a signal we passed, or closed isotape.
       return { http: 499, body: 'cancelled' };
     case 'lost': // The process ended under the program. It may have called getPrice already.
-      return { http: 503, body: 'try again' };
+      return { http: 503, body: 'could not finish' };
   }
 }
 ```
@@ -102,13 +106,15 @@ fit, no process.
 What your function throws stays with you, in `result.hostErrors`; the program only learns that it failed.
 `ErrorForGuest` is for messages the program may read.
 
+Do not repeat a `'lost'` run in a loop: a program that crashes its process does so every time.
+
 Call `run` with the same `code` as often as you like. Every call gets fresh memory and fresh globals; the
 compiled code is kept for that tenant.
 
 ## Run an agent, turn after turn
 
-Each turn is a program of its own. Set up once what every turn needs, carry over what should last, and let
-the turns of one agent share an isolate (a private JavaScript heap):
+Each turn is a program of its own, with fresh memory and fresh globals. Set up once what every turn needs,
+and carry over what should last:
 
 ```ts
 import { Isotape } from 'isotape';
@@ -126,11 +132,10 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
   let memory: unknown = {};
   for (const code of turns) {
     const result = await isotape.run({
-      tenant: agentId,
+      tenant: agentId, // unique across all your customers, not only within one
       environment,
       code, // for example: export default (memory) => ({ ...memory, mean: average([1, 2, 3]) })
       input: memory,
-      reuseIsolate: true,
       signal,
     });
     if (result.status === 'cancelled') break;
@@ -142,9 +147,10 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
 ```
 
 - `prepare` takes **your** code, never a customer's or an agent's: it runs ahead of every tenant's programs.
-  Put no secrets in it; every program can read what it leaves.
-- `reuseIsolate: true` makes each turn cheaper: it gets new globals but not a new heap. Leave it out where the
-  runs of one tenant must be kept apart from each other.
+  Never build that text out of data either, such as a customer's name: a quote in it becomes code. Data goes
+  in the `input` of a run.
+- Put no secrets in it; every program can read what it leaves.
+- A turn starts from the prepared state without running the setup again, so a fresh start costs little.
 
 ## Bring a runtime of your own
 
@@ -212,9 +218,10 @@ Nothing else in your code changes between the two.
 In both placements a program cannot:
 
 - run in your service's process, or crash it;
-- run forever, or keep more memory than its limits by more than a documented margin;
+- run forever, or pass its memory limits by more than a stated margin (the figure comes with the first release);
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox;
+- read or signal any other process;
 - call anything of yours but the functions in `host`;
 - change what another run sees: globals, prepared environments and shared bytes are private to each run.
 
@@ -223,15 +230,15 @@ What a serious bug in V8 could still do depends on the placement:
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs by crashing | no | yes; one huge allocation can be enough, without any bug |
+| End other tenants' runs by crashing | no | yes; one huge allocation, or one long built-in operation, can be enough without any bug |
 
 What isotape does **not** protect against:
 
 - **What your host functions do.** A function that fetches any URL gives the program your network.
 - **What you do with results.** Values, errors and output are the program's text.
 - **Secrets you hand over.** A program can read its input and everything in the prepared environment.
-- **Many runs.** isotape limits each run and how many run at once. How many a customer may start is yours to
-  decide.
+- **Many runs, and many calls.** isotape limits each run and how many run at once. How many a customer may
+  start, and how often a program may call your functions, is yours to decide.
 - **Bugs in the operating system's kernel, and all processor side channels.** If you need a barrier against
   those, run the whole service in a virtual machine per customer.
 
