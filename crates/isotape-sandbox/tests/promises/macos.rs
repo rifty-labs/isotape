@@ -1069,6 +1069,13 @@ fn libraries(_: &[String]) {
             thread::spawn(|| {
                 let mut blocks: Vec<Vec<u8>> = (0..2000).map(|size| vec![1; size * 100]).collect();
                 while blocks.pop().is_some() {}
+                // Grows to 64 MB and shrinks again: macOS moves large blocks in ways of their own.
+                let mut block = vec![1_u8; 1000];
+                for size in (10..=26).chain((10..=25).rev()).map(|power| 1 << power) {
+                    block.resize(size, 1);
+                    block.shrink_to_fit();
+                }
+                assert!(block.iter().all(|byte| *byte == 1));
             })
         })
         .collect();
