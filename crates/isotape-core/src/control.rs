@@ -2,7 +2,7 @@
 //! [`Control`] per run, never reused.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,10 +13,46 @@ use crate::program::Answer;
 use crate::sys::ThreadClock;
 use crate::watchdog;
 
-/// How long a program may take to stop once it was told to. V8 stops JavaScript at once, but a few
-/// of its own functions, such as `indexOf` on an object that claims a length of 2^53, loop without
-/// ever looking.
+/// The end of a run is said this long after its program was told to stop, whether it did or not.
+/// V8 stops JavaScript at once, but a few of its own functions, such as `indexOf` on an object that
+/// claims a length of 2^53, loop without ever looking.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// A thread that still does not come back is lost at the latest this long after the stop.
+pub const LOST_AFTER: Duration = Duration::from_secs(5);
+
+/// When to stop waiting for a program that was told to stop.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Grace {
+    /// Its end is said.
+    pub(crate) end: Duration,
+    /// It has worked so long, by [`Control::worked`], that it will not come back. Only time it had a
+    /// processor counts, since on a busy machine it may have to wait for one. And not the time of full
+    /// collections: when the heap is full V8 makes up to seven before it looks whether it should
+    /// stop, and with a large heap that takes seconds.
+    pub(crate) work: Duration,
+    /// It will not come back, whatever it does.
+    pub(crate) wall: Duration,
+}
+
+impl Grace {
+    pub(crate) const USUAL: Self = Self {
+        end: STOP_GRACE,
+        // A little less than `end`: then the service hears of most lost programs before their
+        // end, and does not give the process one more run.
+        work: Duration::from_millis(900),
+        wall: LOST_AFTER,
+    };
+}
+
+/// A program whose processor time is nearly over, but which waits, would be looked at again and
+/// again.
+const OFTEN: Duration = Duration::from_millis(5);
+
+/// 584 years fit.
+fn nanos(time: Duration) -> u64 {
+    time.as_nanos() as u64
+}
 
 /// The first reason to stop a run wins, nothing can stop it once it has finished, and it ends
 /// once: [`finish`](Self::finish) and [`give_up`](Self::give_up) exclude each other.
@@ -26,6 +62,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(1);
 pub(crate) struct Control {
     wall_time: Duration,
     cpu_time: Duration,
+    grace: Grace,
+    worked: Worked,
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
@@ -62,15 +100,36 @@ impl Started {
     }
 }
 
+/// What a run's thread has worked, in nanoseconds of its own clock, without what full collections
+/// took. No lock: V8 calls us in the middle of its work, and a thread that is lost there would
+/// keep it.
+#[derive(Default)]
+struct Worked {
+    /// In a full collection: what it had worked when that began. Else 0.
+    until: AtomicU64,
+    /// What the collections took that are over.
+    collected: AtomicU64,
+}
+
 #[derive(Default, Clone, Copy)]
 enum Phase {
     #[default]
     Running,
     Stopped {
         why: Stop,
-        at: Instant,
+        told: Told,
     },
+    /// Its end was said, but its thread is not back.
+    Overdue(Told),
     Finished,
+}
+
+/// The order to stop.
+#[derive(Clone, Copy)]
+struct Told {
+    at: Instant,
+    /// See [`Control::worked`].
+    worked: Duration,
 }
 
 /// Why a run was stopped.
@@ -94,9 +153,20 @@ pub(crate) struct Finish {
 pub(crate) enum Look {
     /// Look again then.
     Later(Instant),
+    /// Say its end, and look again then.
+    Overdue(Instant),
     /// It does not stop.
     Stuck,
     Finished,
+}
+
+/// What [`Control::give_up`] found.
+pub(crate) enum GivenUp {
+    /// The thread is back, or was given up before.
+    Finished,
+    /// The end was said before.
+    Overdue,
+    Now(Finish),
 }
 
 /// Why [`Control::wait`] returned.
@@ -114,10 +184,17 @@ impl Control {
         Self {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
+            grace: Grace::USUAL,
+            worked: Worked::default(),
             state: Mutex::default(),
             news: Condvar::new(),
             is_stopped: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_grace(self, grace: Grace) -> Self {
+        Self { grace, ..self }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -146,7 +223,7 @@ impl Control {
         let now = Instant::now();
         if self.stop_in(&mut self.lock(), why, now) {
             // Without the lock: the watchdog takes ours while it holds its own.
-            watchdog::look_by(now + STOP_GRACE);
+            watchdog::look_by(now + self.grace.end);
         }
     }
 
@@ -154,7 +231,11 @@ impl Control {
         if !matches!(state.phase, Phase::Running) {
             return false;
         }
-        state.phase = Phase::Stopped { why, at };
+        // Before the start nobody watches it.
+        let worked = state.started.map(|started| self.worked(started.clock));
+        let worked = worked.unwrap_or_default();
+        let told = Told { at, worked };
+        state.phase = Phase::Stopped { why, told };
         self.is_stopped.store(true, Ordering::Relaxed);
         if let Some(isolate) = &state.isolate {
             isolate.terminate_execution();
@@ -180,19 +261,64 @@ impl Control {
         self.is_stopped.load(Ordering::Relaxed)
     }
 
+    /// A full collection begins, on the run's own thread.
+    pub(crate) fn collection_begins(&self) {
+        let worked = self.worked(ThreadClock::of_this_thread());
+        self.worked.until.store(nanos(worked), Ordering::Release);
+    }
+
+    /// It is over.
+    pub(crate) fn collection_ends(&self) {
+        let Worked { until, collected } = &self.worked;
+        let worked = until.load(Ordering::Relaxed);
+        if worked != 0 {
+            let now = nanos(ThreadClock::of_this_thread().now());
+            collected.store(now - worked, Ordering::Release);
+            until.store(0, Ordering::Release);
+        }
+    }
+
+    /// Processor time of the run's thread, whose clock this is, outside full collections. Only the
+    /// difference of two such times means something.
+    pub(crate) fn worked(&self, clock: ThreadClock) -> Duration {
+        let Worked { until, collected } = &self.worked;
+        loop {
+            let worked = until.load(Ordering::Acquire);
+            if worked != 0 {
+                return Duration::from_nanos(worked);
+            }
+            let before = collected.load(Ordering::Acquire);
+            let now = nanos(clock.now());
+            // Else one has begun meanwhile, and maybe ended.
+            if until.load(Ordering::Acquire) == 0 && collected.load(Ordering::Acquire) == before {
+                return Duration::from_nanos(now.saturating_sub(before));
+            }
+        }
+    }
+
     /// For the watchdog: stops the run if one of its times is over.
     pub(crate) fn look(&self, now: Instant) -> Look {
-        /// Near the end of its processor time a program that waits would be looked at again and
-        /// again.
-        const OFTEN: Duration = Duration::from_millis(5);
         let mut state = self.lock();
         let Some(started) = state.started else {
             return Look::Finished;
         };
         match state.phase {
             Phase::Finished => return Look::Finished,
-            Phase::Stopped { at, .. } if now >= at + STOP_GRACE => return Look::Stuck,
-            Phase::Stopped { at, .. } => return Look::Later(at + STOP_GRACE),
+            Phase::Stopped { told, .. } if now < told.at + self.grace.end => {
+                return Look::Later(told.at + self.grace.end);
+            }
+            Phase::Stopped { told, .. } => {
+                return match self.lost_by(now, told, started.clock) {
+                    Some(at) => Look::Overdue(at),
+                    None => Look::Stuck,
+                };
+            }
+            Phase::Overdue(told) => {
+                return match self.lost_by(now, told, started.clock) {
+                    Some(at) => Look::Later(at),
+                    None => Look::Stuck,
+                };
+            }
             Phase::Running => {}
         }
         let over = started.at + self.wall_time;
@@ -206,7 +332,15 @@ impl Control {
             return Look::Later(over.min(now + cpu_left.max(OFTEN)));
         };
         self.stop_in(&mut state, Stop::Limit(limit), now);
-        Look::Later(now + STOP_GRACE)
+        Look::Later(now + self.grace.end)
+    }
+
+    /// When to look again whether the thread is lost. `None`: it is.
+    fn lost_by(&self, now: Instant, told: Told, clock: ThreadClock) -> Option<Instant> {
+        let last = told.at + self.grace.wall;
+        let worked = self.worked(clock).saturating_sub(told.worked);
+        let left = self.grace.work.saturating_sub(worked);
+        (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
 
     /// Ends the run, on its own thread. From here on nothing can stop it. `None` if it was given up:
@@ -216,6 +350,10 @@ impl Control {
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
         let stopped = match (state.phase, usage) {
             (Phase::Finished, _) => return None,
+            (Phase::Overdue(_), _) => {
+                state.phase = Phase::Finished;
+                return None;
+            }
             (Phase::Stopped { why, .. }, _) => Some(why),
             // The watchdog was not quick enough.
             (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
@@ -229,17 +367,33 @@ impl Control {
         Some(state.finish(stopped, usage))
     }
 
-    /// Ends a run whose thread will not. `None` if it has ended.
-    pub(crate) fn give_up(&self) -> Option<Finish> {
+    /// The end of a run that was stopped and whose thread is still busy. `None` if it is back.
+    pub(crate) fn overdue(&self) -> Option<Finish> {
+        let mut state = self.lock();
+        let Phase::Stopped { why, told } = state.phase else {
+            return None;
+        };
+        let usage = state.started.map(|started| (started.wall(), started.cpu()));
+        let finish = state.finish(Some(why), usage);
+        state.phase = Phase::Overdue(told);
+        Some(finish)
+    }
+
+    /// Ends a run whose thread will not.
+    pub(crate) fn give_up(&self) -> GivenUp {
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
         let stopped = match state.phase {
-            Phase::Finished => return None,
+            Phase::Finished => return GivenUp::Finished,
+            Phase::Overdue(_) => {
+                state.phase = Phase::Finished;
+                return GivenUp::Overdue;
+            }
             Phase::Stopped { why, .. } => why,
             Phase::Running => Stop::Limit(Limit::Memory),
         };
         self.is_stopped.store(true, Ordering::Relaxed);
-        Some(state.finish(Some(stopped), usage))
+        GivenUp::Now(state.finish(Some(stopped), usage))
     }
 
     /// Gives the program what a host function answered. Dropped if the run is over.
@@ -349,9 +503,93 @@ mod tests {
     #[test]
     fn a_run_ends_once() {
         let control = endless();
-        assert!(control.give_up().is_some());
+        assert!(matches!(control.give_up(), GivenUp::Now(_)));
         assert!(control.finish().is_none());
-        assert!(control.give_up().is_none());
+        assert!(matches!(control.give_up(), GivenUp::Finished));
+    }
+
+    /// So long that no test gets there.
+    const HOURS: Duration = Duration::from_secs(10_000);
+
+    /// Uses `time` of the processor.
+    fn work(time: Duration) {
+        let clock = ThreadClock::of_this_thread();
+        let end = clock.now() + time;
+        while clock.now() < end {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// The control of a run on this thread.
+    fn started(grace: Grace) -> Control {
+        crate::engine::start(crate::engine::abort);
+        let isolate = v8::Isolate::new(Default::default());
+        let control = endless().with_grace(grace);
+        control.attach(isolate.thread_safe_handle()).unwrap();
+        control
+    }
+
+    #[test]
+    fn a_thread_that_waits_is_overdue_and_then_lost() {
+        let control = started(Grace {
+            work: HOURS,
+            ..Grace::USUAL
+        });
+        let before = Instant::now();
+        control.stop(Stop::Cancelled);
+        let after = Instant::now();
+        assert!(matches!(control.look(after), Look::Later(at) if at >= before + STOP_GRACE));
+        let Look::Overdue(at) = control.look(after + STOP_GRACE) else {
+            panic!("the end is not due");
+        };
+        assert!(at >= before + LOST_AFTER && at <= after + LOST_AFTER);
+        let finish = control.overdue().unwrap();
+        assert_eq!(finish.stopped, Some(Stop::Cancelled));
+        // Said once, but still looked at.
+        assert!(control.overdue().is_none());
+        assert!(matches!(control.look(after + STOP_GRACE), Look::Later(_)));
+        assert!(matches!(control.look(after + LOST_AFTER), Look::Stuck));
+        assert!(matches!(control.give_up(), GivenUp::Overdue));
+        assert!(matches!(control.look(after + LOST_AFTER), Look::Finished));
+        assert!(control.finish().is_none());
+    }
+
+    #[test]
+    fn a_thread_that_comes_back_after_its_end_was_said_is_not_lost() {
+        let control = started(Grace::USUAL);
+        control.stop(Stop::Cancelled);
+        assert!(control.overdue().is_some());
+        assert!(control.finish().is_none());
+        let late = Instant::now() + LOST_AFTER;
+        assert!(matches!(control.look(late), Look::Finished));
+        assert!(matches!(control.give_up(), GivenUp::Finished));
+    }
+
+    #[test]
+    fn a_thread_that_works_on_is_lost_and_full_collections_are_no_work() {
+        const WORK: Duration = Duration::from_millis(20);
+        let control = started(Grace {
+            end: Duration::ZERO,
+            work: WORK,
+            wall: HOURS,
+        });
+        let is_lost = || matches!(control.look(Instant::now()), Look::Stuck);
+        // Before the stop nothing counts. The order comes in the middle of a collection.
+        work(WORK);
+        control.collection_begins();
+        work(WORK);
+        control.stop(Stop::Cancelled);
+        assert!(!is_lost());
+        work(WORK);
+        assert!(!is_lost());
+        control.collection_ends();
+        control.collection_begins();
+        work(WORK);
+        assert!(!is_lost());
+        control.collection_ends();
+        assert!(!is_lost());
+        work(WORK);
+        assert!(is_lost());
     }
 
     #[test]

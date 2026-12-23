@@ -118,8 +118,8 @@ promise. Changing them afterwards has no effect, also when the run is still wait
 connected.
 
 When `run` settles, the program has stopped: none of its code runs any more. The one exception is a
-program that V8 cannot stop, see [limits](#limits): it may stay busy until its process ends, 10 seconds later at the
-latest. It cannot call your functions any more, nor write output.
+program that V8 cannot stop, see [limits](#limits): it may stay busy until its process ends, 15 seconds after the
+stop at the latest. It cannot call your functions any more, nor write output.
 
 `tenant` is any non-empty string: an account id, a session id. Two calls with the same string say
 "these two may share a process". It has to be unique across your whole service: if agents are numbered
@@ -386,8 +386,12 @@ export interface Limits {
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
   operations, such as filling an enormous array, do not react. After one second the run reports its limit
-  all the same, and its process takes no new runs. The others in it have 10 seconds to finish; those that do
-  not are `'lost'`. Until then the program may go on, but only inside its isolate.
+  all the same. Until its thread is back, the program may go on, but only inside its isolate, and no other run
+  begins in its process. If the thread is not back 5 seconds after the stop, or is known to be stuck before that,
+  the process takes no new runs. The others in it have 10 seconds to finish; those that do not are `'lost'`. So a
+  stopped program can keep a processor and its heap for 15 seconds at most.
+- **A run that waits for such a thread** begins when it is back, or in another process: 4 seconds later at most. This
+  wait is not in `wallMs`, and not in `waitedMs` either.
 - **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
   the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain

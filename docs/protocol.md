@@ -87,14 +87,22 @@ sends more. Greeting and version keep their place in every future version, so th
 do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
 down: the service closes the pipe between two messages, and the worker ends.
 
-**Leaving.** A program that does not stop when told keeps its thread for good, so its process has to end.
-The worker first says `leaving`: give me nothing more. Then comes the `ended` of that run, with its limit.
-The other runs go on. A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the
-worker does not begin it and ends it as "not begun", and the service gives it to another process, which nobody
-notices. The service ends the process as soon as nothing is left in it. The worker does not do that itself, since
-more may be under way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
-A program whose stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not
-come, nor anything else, and the process ends after the same 10 seconds.
+**Heap.** The service may count the heap of a run as free once it has read the `ended`. The isolate is still there
+then. So a run can wait in the worker before it begins, and its times start after that. Runs get their heap in the
+order of their `start`: a run waits only for isolates of runs that had ended before its `start` was read. That is a
+moment, or up to 4 seconds if the thread of such a run did not stop when told. A `cancel` ends the wait at once.
+
+**Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
+limit. Mostly its thread comes back: V8 was collecting garbage, or the machine was busy. Until then no run begins
+whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
+seconds since, full collections of garbage not counted, is lost, and its process has to end. The worker says
+`leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
+A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
+it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service
+ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
+way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost. A program whose
+stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not come, nor
+anything else, and the process ends after the same 10 seconds.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that

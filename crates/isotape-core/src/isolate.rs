@@ -61,6 +61,10 @@ impl RunIsolate {
         // pointers into it invalid.
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        // From the start: the order to stop may come from another thread in the middle of a collection,
+        // and only this thread can add them.
+        isolate.add_gc_prologue_callback(collection_begins, data, FULL_COLLECTION);
+        isolate.add_gc_epilogue_callback(collection_ends, data, FULL_COLLECTION);
         configure(&mut isolate);
         if program.snapshot.is_none() {
             // A snapshot brings it along: V8 keeps it on the heap.
@@ -99,6 +103,32 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // Always the same number: the first call makes room to stop the program in, later calls
     // give nothing more, so a program cannot grow through repeated calls.
     initial + HEAP_CUSHION
+}
+
+const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
+
+/// V8 calls this on the isolate's own thread before each full collection.
+unsafe extern "C" fn collection_begins(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is the `Watched` of this isolate, which outlives it.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    watched.running.control.collection_begins();
+}
+
+/// And this after it.
+unsafe extern "C" fn collection_ends(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as above.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    watched.running.control.collection_ends();
 }
 
 thread_local! {

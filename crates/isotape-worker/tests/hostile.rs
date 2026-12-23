@@ -63,14 +63,16 @@ fn lose(job: &Job) -> Option<Ended> {
     });
     let call = service.call_of(beside);
     let first = service.start(job);
-    if !service.leaves() {
+    let Some(first) = service.end_of_if_alive(first) else {
         let end = service.end();
         assert_eq!((end.code, &*end.said), (Some(1), ""));
         return None;
-    }
-    let first = service.end_of(first);
+    };
+    // On a busy machine the end may come before the worker knows that the program is lost. A run waits
+    // until it does.
     let next = service.run(&Job::script(NEXT));
     assert_eq!(next.outcome, Outcome::NotBegun);
+    service.leaving();
     service.answer(&call, &string("waited"));
     service
         .end_of(beside)
@@ -178,10 +180,8 @@ fn a_thread_that_goes_on_after_the_wall_time_has_an_end() {
         wall_ms: SHORT,
         ..Job::script("while (true) [].indexOf.call({ length: 2 ** 33 }, 1, 2 ** 33 - 2 ** 30)")
     });
-    // First this, and then the end: whoever hears of the end may start the next run at once.
-    let first = service.next();
-    assert!(matches!(first, Message::Leaving), "{first:?}");
     service.end_of(endless).assert_limit("wall");
+    service.leaving();
     service.answer(&call, &string("go on"));
     service.end_of(beside).assert_value("\"finished\"");
     service
