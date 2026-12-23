@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 
 use common::{Random, cases, check_frames};
 use isotape_protocol::{FrameReader, HEADER_BYTES, MAX_PAYLOAD, ReadError, Violation, frames};
@@ -18,6 +18,29 @@ impl Read for Pieces {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
         let most = into.len().min(1 + self.random.below(self.most));
         self.bytes.read(&mut into[..most])
+    }
+}
+
+/// Takes at most `room` bytes, a few at a time, and is interrupted every other call.
+struct ShortWrites {
+    bytes: Vec<u8>,
+    room: usize,
+    calls: usize,
+}
+
+impl Write for ShortWrites {
+    fn write(&mut self, from: &[u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if self.calls % 2 == 1 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let most = from.len().min(5).min(self.room - self.bytes.len());
+        self.bytes.extend(&from[..most]);
+        Ok(most)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -102,6 +125,29 @@ fn cutting_copies_nothing() {
         at = at.wrapping_add(frame.payload.len());
     }
     assert_eq!(at, body.as_ptr_range().end);
+}
+
+#[test]
+fn a_pipe_that_takes_a_few_bytes_at_a_time_gets_the_whole_frame() {
+    let frame = frames(1, 2, b"0123456789").next().unwrap();
+    let whole = [&frame.header[..], frame.payload].concat();
+    let mut pipe = ShortWrites {
+        bytes: Vec::new(),
+        room: whole.len(),
+        calls: 0,
+    };
+    frame.write_to(&mut pipe).unwrap();
+    assert_eq!(pipe.bytes, whole);
+
+    for room in [0, 5, whole.len() - 1] {
+        let mut full = ShortWrites {
+            bytes: Vec::new(),
+            room,
+            calls: 0,
+        };
+        let error = frame.write_to(&mut full).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
 }
 
 #[test]
@@ -223,6 +269,9 @@ fn a_pipe_that_ends_inside_a_frame_is_an_error() {
             Violation::Truncated
         );
     }
+    // Nor may it end between two frames of one message.
+    let piece = [header(1, 3, 1, 4), b"abc".to_vec()].concat();
+    assert_eq!(violation(piece, 100), Violation::Truncated);
     // Skipping does not hide it either.
     let mut reader = FrameReader::new(Cursor::new(&frame[..HEADER_BYTES + 1]));
     reader.next_frame().unwrap();
@@ -230,4 +279,18 @@ fn a_pipe_that_ends_inside_a_frame_is_an_error() {
         reader.next_frame(),
         Err(ReadError::Violation(Violation::Truncated))
     ));
+}
+
+/// Else the rest would pass for the whole message.
+#[test]
+#[should_panic(expected = "a message is taken with `body` from its first byte")]
+fn a_body_whose_first_frame_was_skipped_is_not_given() {
+    let mut wire = Vec::new();
+    for frame in frames(1, 1, &vec![7; MAX_PAYLOAD + 1]) {
+        frame.write_to(&mut wire).unwrap();
+    }
+    let mut reader = FrameReader::new(Cursor::new(wire));
+    reader.next_frame().unwrap();
+    let last = reader.next_frame().unwrap().unwrap();
+    let _ = reader.body(last, u32::MAX);
 }

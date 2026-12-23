@@ -97,8 +97,12 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
   get the same number; the vectors hold it.
 - **No kind takes more bytes in the message than its charge.** So a body is never longer than its value
   is large, and `valueBytes` also bounds the frame's `total`.
-- An object with a key that starts with a digit is made to keep a table for such keys. Otherwise V8 makes
+- An object with an array index as a key is made to keep a table for such keys. Otherwise V8 makes
   room for every index below, and a lone key `"1000"` takes 12 KiB.
+- `valueBytes` is at most 1 GiB. An object with more than 2²³ names takes V8 seconds for each further
+  one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
+- The size is what the value takes once it is there. While a bigint of more than one word is read, a copy
+  of its words exists beside it, one bigint at a time.
 
 `node --expose-gc packages/isotape/test/protocol/memory.ts` compares the charges with the real heap for
 the worst shapes known. Run it after a change of the charges or the reader, and for a new Node version.
@@ -118,11 +122,22 @@ Why like this:
 
 | | Writing | Reading |
 |---|---|---|
-| Service | value → message, once. Cutting copies nothing | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
-| Worker | V8's heap → message, once. Cutting copies nothing | pipe → body, or straight to where shared bytes belong. Then body → V8's heap, once |
+| Service | value → message, once, and growth. Cutting copies nothing | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
+| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body, or straight to where shared bytes belong; growth, when the body has several frames. Then body → V8's heap, once |
+
+On top of that:
+
+- **Growth.** A buffer that is too small is replaced by one twice as large, and what is in it copied: less
+  than twice the message's length in all. In the service it starts with 64 KiB; in the worker the core can
+  give one that has room.
+- **The worker reads the pipe through a buffer of 16 KiB.** What arrives together with a header, so a small
+  message as a whole and up to 16 KiB of a full frame, is copied once more out of it.
+- **Bigints** go through a copy of their words: in the worker both ways, in the service when read, and as
+  hexadecimal text when the service writes one.
 
 A small message costs the service no buffer of its own: messages are written into shared 64 KiB
-slabs. Reading a value allocates nothing in `isotape-protocol` except for bigints.
+slabs. In `isotape-protocol`, writing a value into a buffer with room and reading one allocate nothing,
+except for bigints.
 
 ## The seam to V8
 

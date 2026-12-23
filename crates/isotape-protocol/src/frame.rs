@@ -115,7 +115,7 @@ impl<R: Read> FrameReader<R> {
         }
     }
 
-    /// The next frame, or `None` when the other side closed the pipe between two frames. A payload
+    /// The next frame, or `None` when the other side closed the pipe between two messages. A payload
     /// nobody took is skipped.
     pub fn next_frame(&mut self) -> Result<Option<Header>, ReadError> {
         if self.left > 0 {
@@ -132,7 +132,11 @@ impl<R: Read> FrameReader<R> {
             }
         };
         if ended {
-            return Ok(None);
+            return if self.parts.is_empty() {
+                Ok(None)
+            } else {
+                Err(Violation::Truncated.into())
+            };
         }
         let mut bytes = [0; HEADER_BYTES];
         self.pipe
@@ -185,6 +189,10 @@ impl<R: Read> FrameReader<R> {
 
     /// Takes the payload of the frame `header`, the one [`Self::next_frame`] just gave. Gives the
     /// message's body once this was its last frame. `most` is the largest body it may have.
+    ///
+    /// # Panics
+    ///
+    /// If an earlier frame of this message was skipped or taken through [`Read`].
     pub fn body(&mut self, header: Header, most: u32) -> Result<Option<Vec<u8>>, ReadError> {
         if header.total > most {
             return Err(Violation::TooLarge.into());
@@ -199,6 +207,11 @@ impl<R: Read> FrameReader<R> {
         if self.left > 0 {
             return Err(Violation::Truncated.into());
         }
+        assert_eq!(
+            body.len(),
+            header.offset as usize + usize::from(header.length),
+            "a message is taken with `body` from its first byte to its last"
+        );
         if header.is_last() {
             return Ok(Some(body));
         }

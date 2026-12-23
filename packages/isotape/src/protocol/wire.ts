@@ -12,6 +12,14 @@ const NOT_LATIN1 = /[^\x00-\xff]/;
 /** Below this length a loop in JavaScript is faster than a call into Node. */
 const SHORT = 24;
 
+const lengthOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length")!
+  .get as (this: Uint8Array) => number;
+
+/** Not `bytes.length`: an own property of that name would send what the buffer held before. */
+export function byteLength(bytes: Uint8Array): number {
+  return lengthOf.call(bytes);
+}
+
 /**
  * Writes messages one after another into shared slabs, so that a small message costs one view and
  * no allocation of its own. Bytes given out are never written again.
@@ -77,14 +85,15 @@ export class Writer {
 
   /** Length and content. */
   bytes(value: Uint8Array): void {
-    this.varint(value.length);
+    this.varint(byteLength(value));
     this.raw(value);
   }
 
   raw(value: Uint8Array): void {
-    this.#reserve(value.length);
+    const length = byteLength(value);
+    this.#reserve(length);
     this.#buffer.set(value, this.#position);
-    this.#position += value.length;
+    this.#position += length;
   }
 
   string(value: string): void {

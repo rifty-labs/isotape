@@ -136,6 +136,25 @@ fn the_hot_path_allocates_only_the_message() {
     assert_eq!((calls, largest), (1, bytes.len()), "receiving one frame");
     assert_eq!(body, bytes);
 
+    // A long one grows by doubling, not frame by frame.
+    let mut wire = Vec::new();
+    let long = vec![0; 40 * MAX_PAYLOAD];
+    for frame in frames(1, 1, &long) {
+        frame.write_to(&mut wire).unwrap();
+    }
+    let (body, calls, _) = count(|| {
+        let mut reader = FrameReader::new(Cursor::new(&wire));
+        loop {
+            let header = reader.next_frame().unwrap().unwrap();
+            if let Some(body) = reader.body(header, u32::MAX).unwrap() {
+                break body;
+            }
+        }
+    });
+    assert_eq!(body.len(), long.len());
+    // The read buffer, the table of unfinished messages, and 7 for the body: 1, 2, 4 … 40 frames.
+    assert_eq!(calls, 9, "receiving 40 frames");
+
     // A header is free to announce 4 GiB. Room is made for what arrives.
     let large = vec![0; 5 * MAX_PAYLOAD];
     let mut wire = Vec::new();
@@ -147,7 +166,8 @@ fn the_hot_path_allocates_only_the_message() {
     }
     let mut reader = FrameReader::new(Cursor::new(&wire));
     let (_, _, largest) = count(|| {
-        while let Some(header) = reader.next_frame().unwrap() {
+        for _ in 0..4 {
+            let header = reader.next_frame().unwrap().unwrap();
             assert!(reader.body(header, u32::MAX).unwrap().is_none());
         }
     });

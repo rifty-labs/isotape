@@ -370,7 +370,7 @@ export interface Limits {
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
 | `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
-| `valueBytes` | 1 KiB to 4 GiB − 1 | a result: the run ends, `limit: 'value'`. A host call: that call rejects with a `RangeError`, the run goes on |
+| `valueBytes` | 1 KiB to 1 GiB | a result: the run ends, `limit: 'value'`. A host call: that call rejects with a `RangeError`, the run goes on |
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
@@ -774,7 +774,8 @@ Counts, not times. They are the design; tests will assert them once the code exi
 | `SharedBytes` in an input | none of its own | none; only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 
-A message over 64 KiB, or one the pipe delivers in pieces, costs one more copy in your service.
+In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
+twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 

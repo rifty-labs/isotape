@@ -32,6 +32,13 @@ function receive(chunks: readonly Buffer[], limit = Infinity): Message[] {
   return messages;
 }
 
+/** Not `deepEqual` for the bodies: when large ones differ, building its message takes gigabytes. */
+function assertSame(arrived: readonly Message[], sent: readonly Message[]): void {
+  const outline = (messages: readonly Message[]) => messages.map(([kind, id, body]) => [kind, id, body.length]);
+  assert.deepEqual(outline(arrived), outline(sent));
+  assert.ok(arrived.every(([, , body], i) => body.equals(sent[i]![2])), "a body changed on the way");
+}
+
 function cutAnywhere(wire: Buffer, random: Random): Buffer[] {
   const chunks: Buffer[] = [];
   for (let start = 0; start < wire.length; ) {
@@ -60,7 +67,7 @@ test("messages in turns and in pieces arrive whole", () => {
       else wire.push(...frame);
     }
     const arrived = receive(cutAnywhere(Buffer.concat(wire), random));
-    assert.deepEqual(arrived.sort((a, b) => a[1] - b[1]), messages);
+    assertSame(arrived.sort((a, b) => a[1] - b[1]), messages);
   }
 });
 
@@ -81,7 +88,9 @@ test("a message in one chunk is not copied, any other is copied once", (t) => {
   const small = Buffer.concat([header(1, 3, 1, 3), Buffer.from("abc"), header(1, 0, 2, 0)]);
   const allocate = t.mock.method(Buffer, "allocUnsafeSlow");
   const [first, second] = receive([small]);
+  // The place too: small buffers of Node's all share one `buffer`.
   assert.equal(first![2].buffer, small.buffer);
+  assert.equal(first![2].byteOffset, small.byteOffset + HEADER_BYTES);
   assert.equal(second![2].length, 0);
   assert.equal(allocate.mock.callCount(), 0);
 
@@ -99,7 +108,7 @@ test("a message in one chunk is not copied, any other is copied once", (t) => {
 test("one long message after another may have the same name", () => {
   const bodies = [1, 2].map((byte) => Buffer.alloc(MAX_PAYLOAD + byte, byte));
   const wire = Buffer.concat(bodies.flatMap((body) => cutBody(1, 1, body)).flat());
-  assert.deepEqual(receive([wire]).map(([, , body]) => body), bodies);
+  assertSame(receive([wire]), bodies.map((body) => [1, 1, body]));
 });
 
 test("a small message overtakes a large one, also one of the same name", () => {

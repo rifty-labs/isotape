@@ -1,13 +1,14 @@
 import { Buffer } from "node:buffer";
 import { types } from "node:util";
+import { deserialize } from "node:v8";
 import { ProtocolError, ValueError } from "./errors.ts";
-import { MAX_U32, type Reader, type Writer } from "./wire.ts";
+import { byteLength, MAX_U32, type Reader, type Writer } from "./wire.ts";
 
 const MAX_DEPTH = 100;
 /** V8's own limit for a bigint: 2^30 bits. */
 const MAX_BIGINT_WORDS = 2 ** 24;
 const MAX_DATE = 8.64e15;
-const HIGHEST_INDEX = "4294967294";
+const HIGHEST_INDEX = 2 ** 32 - 2;
 
 const Tag = {
   undefined: 0,
@@ -31,6 +32,12 @@ const Tag = {
  * takes in the message, so that a message is never longer than its value is large.
  */
 const Charge = { other: 40, key: 128, object: 160, bytes: 256 } as const;
+
+/**
+ * The most `valueBytes` may be. Past 2^23 names in one object V8 takes seconds for each further one;
+ * by the charges above no value of this size has so many.
+ */
+export const MAX_VALUE_BYTES = 2 ** 30;
 
 /** The id the worker knows these shared bytes by, or undefined if `value` is something else. */
 export type SharedBytesId = (value: object) => number | undefined;
@@ -82,7 +89,7 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     if (prototype !== Buffer.prototype && !Object.hasOwn(prototype!, "BYTES_PER_ELEMENT")) {
       throw refused(path, `is ${describe(value)}`);
     }
-    if (value.length > MAX_U32) throw new ValueError(show(path), "is larger than 4 GiB.");
+    if (byteLength(value) > MAX_U32) throw new ValueError(show(path), "is larger than 4 GiB.");
     writer.u8(Tag.bytes);
     return writer.bytes(value);
   }
@@ -170,11 +177,21 @@ function readBigInt(reader: Reader): bigint {
   const start = reader.take(words * 8);
   const last = reader.buffer.readBigUInt64LE(reader.position - 8);
   if (last === 0n) throw new ProtocolError("bad-bigint");
-  const magnitude =
-    words === 1
-      ? last
-      : BigInt(`0x${Buffer.from(reader.buffer.subarray(start, reader.position)).reverse().toString("hex")}`);
-  return head % 2 === 1 ? -magnitude : magnitude;
+  if (words === 1) return head % 2 === 1 ? -last : last;
+  return makeBigInt(head % 2 === 1, reader.buffer.subarray(start, reader.position));
+}
+
+/**
+ * Through V8's own format, which holds the same words: by way of hexadecimal text a bigint takes six
+ * times its size for a moment. These few bytes are ours, not the worker's, and every newer V8 reads
+ * version 15.
+ */
+function makeBigInt(negative: boolean, words: Buffer): bigint {
+  const head = [0xff, 15, "Z".charCodeAt(0)];
+  let rest = words.length * 2 + (negative ? 1 : 0);
+  for (; rest > 0x7f; rest >>>= 7) head.push((rest & 0x7f) | 0x80);
+  head.push(rest);
+  return deserialize(Buffer.concat([Buffer.from(head), words])) as bigint;
 }
 
 /**
@@ -244,10 +261,9 @@ function read(reader: Reader, depth: number): unknown {
         reader.paid(2);
         const key = reader.key(Charge.key);
         const value = read(reader, depth + 1);
-        const first = key.charCodeAt(0);
-        if (!sparse && first >= 0x30 && first <= 0x39) {
-          // An array index, perhaps. V8 would make room for all indexes below it: 12 KiB for a lone
-          // "1000". Having once had the highest index, the object keeps a table instead, for good.
+        if (!sparse && isIndex(key)) {
+          // V8 would make room for all indexes below it: 12 KiB for a lone "1000". Having once had
+          // the highest index, the object keeps a table instead, for good.
           define(object, HIGHEST_INDEX, undefined);
           delete object[HIGHEST_INDEX];
           sparse = true;
@@ -270,7 +286,14 @@ function read(reader: Reader, depth: number): unknown {
   }
 }
 
-function define(object: object, key: string, value: unknown): void {
+function isIndex(key: string): boolean {
+  const first = key.charCodeAt(0);
+  if (!(first >= 0x30 && first <= 0x39)) return false;
+  const index = Number(key);
+  return index <= HIGHEST_INDEX && String(index) === key;
+}
+
+function define(object: object, key: string | number, value: unknown): void {
   Object.defineProperty(object, key, { value, writable: true, enumerable: true, configurable: true });
 }
 

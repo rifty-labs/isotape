@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { runInNewContext } from "node:vm";
 import { ProtocolError, ValueError } from "../../src/protocol/errors.ts";
-import { readValue, writeValue } from "../../src/protocol/value.ts";
+import { MAX_VALUE_BYTES, readValue, writeValue } from "../../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../../src/protocol/wire.ts";
 import { cases } from "./random.ts";
 import { build, hex, vectors } from "./vectors.ts";
@@ -133,6 +134,12 @@ test("a high index does not make V8 make room for the lower ones", () => {
   }
 });
 
+test("a name that only starts with a digit makes no table for indexes", () => {
+  for (const key of ["0a", "01", "4294967295", "100000000000"]) {
+    assert.equal(elsewhere({ [key]: 0 }, "", "%HasDictionaryElements(value)", "--allow-natives-syntax"), "false");
+  }
+});
+
 test("values of another realm are plain too", () => {
   const foreign: unknown = runInNewContext("({ list: [1], at: new Date(5), raw: new Uint8Array([7]) })");
   assert.deepEqual(decode(encode(foreign)), { list: [1], at: new Date(5), raw: new Uint8Array([7]) });
@@ -153,6 +160,7 @@ test("a refusal names the place and what is there", () => {
   assert.equal(refusal([new Order()]), `\`[0]\` is an instance of Order. ${convert}`);
   assert.equal(refusal({ "a b": () => 1 }), `\`["a b"]\` is a function. ${convert}`);
   assert.equal(refusal({ a: [1, Symbol()] }), `\`a[1]\` is a symbol. ${convert}`);
+  assert.equal(refusal([[[1]], new Map()]), `\`[1]\` is a Map. ${convert}`);
   assert.equal(refusal({ a: { b: 1 }, c: Promise.resolve() }), `\`c\` is a Promise. ${convert}`);
   assert.equal(refusal(new Float64Array(1)), `The value is an instance of Float64Array. ${convert}`);
   assert.equal(refusal(new (class extends Array {})()), `The value is an instance of Array. ${convert}`);
@@ -236,11 +244,65 @@ test("a value over its limit is refused, to the byte", () => {
   }
 });
 
+test("text and bytes over the limit are not made", (t) => {
+  const text = encode("x".repeat(100));
+  const wide = encode("Ω".repeat(100));
+  const raw = encode(new Uint8Array(100));
+  const strings = t.mock.method(Buffer.prototype, "toString");
+  const arrays = t.mock.method(globalThis, "Uint8Array");
+  for (const bytes of [text, wide, raw]) assert.throws(() => readValue(new Reader(bytes), 100), { reason: "too-large" });
+  assert.equal(strings.mock.callCount(), 0);
+  assert.equal(arrays.mock.callCount(), 0);
+  // The mocks do see what is made.
+  for (const bytes of [text, wide, raw]) readValue(new Reader(bytes), 1000);
+  assert.equal(strings.mock.callCount(), 2);
+  assert.equal(arrays.mock.callCount(), 1);
+});
+
+test("no value within the largest limit has more names than V8 bears in one object", () => {
+  const name = measure(encode({ a: undefined })).size - measure(encode({})).size;
+  assert.ok(MAX_VALUE_BYTES / name < 2 ** 23);
+});
+
+test("a long message makes the buffer grow by doubling", (t) => {
+  const writer = new Writer();
+  writer.begin();
+  // Not a mock: it keeps every buffer it gave, which takes all memory when this fails.
+  const allocate = Buffer.allocUnsafeSlow;
+  t.after(() => (Buffer.allocUnsafeSlow = allocate));
+  let calls = 0;
+  Buffer.allocUnsafeSlow = (size) => {
+    assert.ok(++calls <= 4, "a fifth buffer");
+    return allocate(size);
+  };
+  writeValue(writer, new Array(100_000).fill(0.5), () => undefined);
+  // 900 kB from 64 KiB: 128, 256, 512, 1024.
+  assert.equal(calls, 4);
+});
+
+test("bytes have their real length, whatever `length` says", () => {
+  // The buffer still holds text of the message before: none of it may go out.
+  assert.throws(() => encode({ text: "x".repeat(100), bad: new Map() }), ValueError);
+  for (const length of [1, 40]) {
+    const raw = Object.defineProperty(new Uint8Array([4, 5, 6]), "length", { value: length });
+    assert.equal(encode(raw).toString("hex"), "0903040506");
+  }
+});
+
+test("a bigint is not read by way of text, which takes six times its size", (t) => {
+  const values = [1n << 64n, -(1n << 64n), (1n << 1000n) - 1n, -(1n << 100_000n)];
+  const encoded = values.map(encode);
+  const strings = t.mock.method(Buffer.prototype, "toString");
+  assert.deepEqual(encoded.map(decode), values);
+  assert.equal(strings.mock.callCount(), 0);
+});
+
 test("bytes over 4 GiB are refused", () => {
   assert.equal(refusal({ raw: new Uint8Array(2 ** 32) }), "`raw` is larger than 4 GiB.");
 });
 
 test("large values cross", () => {
   const value = { text: "x".repeat(1e6), wide: "Ω".repeat(1e6), raw: new Uint8Array(3e6).fill(7), big: 1n << 100_000n };
-  assert.deepEqual(decode(encode(value)), value);
+  // Not `deepEqual`: for a value of this size its message takes gigabytes.
+  assert.ok(isDeepStrictEqual(decode(encode(value)), value));
 });
