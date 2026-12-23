@@ -88,13 +88,6 @@ export class Pool implements Owner {
 
   run(request: RunRequest): Promise<RunResult> {
     const run = new Run(request, this.#accepted++);
-    // After the promise, which can call hooks of the service. One that closes the pool must find the run in `#runs`,
-    // or have the run refused.
-    if (this.#closing !== undefined) {
-      throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
-    }
-    this.#runs.add(run);
-    this.#ask(() => this.#enqueue(run));
     const { signal } = request;
     if (signal !== undefined) {
       run.listener = addAbortListener(signal, () => {
@@ -102,8 +95,17 @@ export class Pool implements Owner {
         // Many may be cancelled at once, and one look is enough for all.
         this.#updateSoon ??= setImmediate(() => this.#update());
       });
-      if (signal.aborted) this.#ask(() => this.#cancel(run));
     }
+    const aborted = signal?.aborted;
+    // All before this can throw, or call hooks of the service. One that closes the pool must find the run in
+    // `#runs`, or have the run refused. From here on the run is accepted, and the caller gets its promise.
+    if (this.#closing !== undefined) {
+      run.listener?.[Symbol.dispose]();
+      throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
+    }
+    this.#runs.add(run);
+    this.#ask(() => this.#enqueue(run));
+    if (aborted) this.#ask(() => this.#cancel(run));
     this.#update();
     return run.result;
   }
@@ -117,7 +119,8 @@ export class Pool implements Owner {
   }
 
   #cancel(run: Run): void {
-    if (!run.settled) this.#drop(run);
+    // One that is not accepted yet looks at its signal itself.
+    if (!run.settled && this.#runs.has(run)) this.#drop(run);
   }
 
   /** Nothing of it runs from now on. If it was rejected, that stands. */
@@ -158,11 +161,21 @@ export class Pool implements Owner {
 
   gone(process: WorkerProcess): void {
     this.#processes.delete(process);
-    const { successor } = process;
+    const { predecessor, successor } = process;
     if (successor !== undefined) {
       this.#replaced--;
+      successor.predecessor = undefined;
       this.#ask(() => successor.launch());
     }
+    if (predecessor !== undefined) {
+      // It ended before it began. The next one may have the place.
+      this.#replaced--;
+      predecessor.successor = undefined;
+    }
+    this.#update();
+  }
+
+  moved(): void {
     this.#update();
   }
 
@@ -294,6 +307,7 @@ export class Pool implements Owner {
       this.#processes.add(process);
       if (instead !== undefined) {
         instead.successor = process;
+        process.predecessor = instead;
         this.#replaced++;
       }
     }
@@ -311,7 +325,7 @@ export class Pool implements Owner {
       this.#leavePlace(run);
       this.#rest(process);
     }
-    if (!isNew) return;
+    if (!isNew || process.isEnding) return;
     if (instead === undefined) process.launch();
     else instead.end();
   }

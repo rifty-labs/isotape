@@ -9,7 +9,7 @@ import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { left } from "./garbage.ts";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
@@ -122,12 +122,13 @@ test("a run cancelled before it was sent is never sent, and its text stays no lo
   await cancelled("export default 1");
   await run("a");
   assert.deepEqual(take().sent, ["text", "start"]);
-  // Nothing names this one any more, so it leaves at once.
+  // The store has no room for this one and no run names it, so it is not sent either.
   await cancelled(`export default 2; //${"x".repeat(9 << 20)}`);
   await run("a");
-  const { sent } = take();
-  // It is large, so the run after it may overtake it.
-  await until(() => sent.push(...take().sent) > 0 && sent.filter((kind) => kind === "release").length === 3);
+  assert.deepEqual(take().sent, ["release", "release", "text", "start"]);
+  // As large, so whatever still waited would come before the end of it.
+  await run("a", { input: new Uint8Array(12 << 20) });
+  assert.deepEqual(take().sent, ["start"]);
 
   // The same while the process has yet to start, beside a run that goes on.
   await run("b");

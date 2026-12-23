@@ -1,5 +1,6 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -103,7 +104,7 @@ test("a run that every process hands back is given up after the third", time, as
 function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, gone: () => gone.resolve() };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone: () => gone.resolve() };
   const worker = new WorkerProcess(attacker(name), "a", owner);
   worker.launch();
   t.after(() => worker.end());
@@ -170,6 +171,23 @@ test("a process that takes its time to read a run cannot put off the end of it",
     assert.equal((await run.result).status, "lost");
     await gone;
   }
+});
+
+test("a run cancelled behind a text that nobody reads keeps its place, and the process has 10 seconds", time, async (t) => {
+  const { worker, run, early, late, gone } = lone(t, "deaf", { limits: { wallMs: 100_000 } });
+  while (run.deadline === Infinity) await sleep(5);
+  // Larger than a pipe holds.
+  const second = new Run(request({ code: "x".repeat(10 << 20), limits: { wallMs: 100_000, heapMiB: 2048 } }), 1);
+  worker.start(second);
+  await new Promise((resolve) => setImmediate(resolve));
+  worker.cancel(second);
+  assert.equal(second.start!.sent, false);
+  // Otherwise runs without number could come and go, and each leave its text in the memory of the service.
+  assert.equal(worker.fits(second), false);
+  early(9_000);
+  late(10_100);
+  assert.equal((await second.result).status, "lost");
+  await gone;
 });
 
 test("a run that has ended does not keep its place by answers nobody reads", time, async (t) => {
@@ -265,7 +283,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 /** A process that takes the place of one that does not go. */
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, gone() {} };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone() {} };
   const worker = new WorkerProcess(attacker("endless"), "a", owner);
   old.successor = worker;
   t.after(() => worker.end());
@@ -313,10 +331,51 @@ test("a run cancelled while its process hands out the news of its end leaves onc
   };
   worker.start(second);
   worker.end();
-  worker.launch();
   await assert.rejects(run.result, { code: "ISOTAPE_WORKER_START_FAILED" });
   assert.equal((await second.result).status, "cancelled");
   assert.deepEqual(left.map(({ order }) => order), [0, 1]);
+  let started = 0;
+  const count = () => void started++;
+  subscribe("child_process", count);
+  t.after(() => unsubscribe("child_process", count));
+  worker.launch();
+  assert.equal(started, 0);
+});
+
+test("a process with an ended run and an answer on its way is the one to be idle first", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 2 }), attacker("holds"));
+  t.after(() => pool.close(true));
+  const starts = t.mock.method(WorkerProcess.prototype, "start");
+  const run = (tenant: string, wallMs: number, ask: () => unknown) => {
+    const result = pool.run(readRunOptions({ tenant, code: "", host: { ask }, limits: { wallMs } }));
+    result.catch(() => {});
+    return result;
+  };
+  const never = () => new Promise(() => {});
+  void run("a", 50_000, never);
+  const answer = Promise.withResolvers<Uint8Array>();
+  const b = run("b", 100_000, () => answer.promise);
+  // It waits for the process of `a`, which gets no new run meanwhile.
+  void run("c", 1_000, never);
+  void run("a", 1_000, never);
+  const tenants = () => starts.mock.calls.map(({ arguments: [{ request }] }) => request.tenant);
+  await sleep(50);
+  assert.deepEqual(tenants(), ["a", "b"]);
+  answer.resolve(new Uint8Array(10 << 20));
+  assert.equal((await b).status, "ok");
+  assert.deepEqual(tenants(), ["a", "b", "a"]);
+});
+
+test("a run whose signal cannot be listened to is rejected, and does not run later", time, async (t) => {
+  const pool = new Pool(readPoolOptions({}), attacker("holds"));
+  const { signal } = new AbortController();
+  signal.addEventListener = () => {
+    throw new Error("no listener");
+  };
+  const starts = t.mock.method(WorkerProcess.prototype, "start");
+  assert.throws(() => pool.run(request({ signal })), { message: "no listener" });
+  await pool.close(false);
+  assert.equal(starts.mock.callCount(), 0);
 });
 
 test("a second cancel changes nothing about when a process is idle", time, async (t) => {

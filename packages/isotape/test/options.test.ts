@@ -32,6 +32,7 @@ test("`run` rejects a wrong option, and starts no process for it", async () => {
     [{ tenant: 42 }, "`tenant` is 42. Allowed: a string that is not empty."],
     [{ code: undefined }, "`code` is missing. Allowed: a string, the source text of an ES module."],
     [{ signal: {} }, "`signal` is an object. Allowed: an AbortSignal."],
+    [{ signal: Object.create(AbortSignal.prototype) }, "`signal` is an object. Allowed: an AbortSignal."],
     [{ timeout: 5 }, "`timeout` is not an option. Allowed: tenant, code, modules, input, host, limits, environment, signal."],
     [{ environment: {} }, "`environment` is not built yet. This version of isotape runs programs without it."],
     [{ modules: { a: 1 } }, '`modules["a"]` is 1. Allowed: a string.'],

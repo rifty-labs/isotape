@@ -69,7 +69,7 @@ export function readRunOptions(options: RunOptions): RunRequest {
   if (typeof tenant !== "string" || tenant === "") throw wrong("tenant", tenant, "a string that is not empty");
   if (typeof code !== "string") throw wrong("code", code, "a string, the source text of an ES module");
   if (environment !== undefined) throw notYet("`environment`");
-  if (signal !== undefined && !(signal instanceof AbortSignal)) throw wrong("signal", signal, "an AbortSignal");
+  if (signal !== undefined && !isSignal(signal)) throw wrong("signal", signal, "an AbortSignal");
   const functions = readTable(host, "host", "function", "an object with your functions by name");
   return {
     // Kept for as long as the tenant's process, or a function that holds its `context`.
@@ -83,6 +83,18 @@ export function readRunOptions(options: RunOptions): RunRequest {
     input: copyInput(input),
     signal,
   };
+}
+
+const { get: isAborted } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted")!;
+
+/** Not `instanceof`: that is also true for an object that only has the prototype, and nothing can listen to it. */
+function isSignal(value: unknown): boolean {
+  try {
+    isAborted!.call(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function readLimits(limits: Limits): RunLimits {

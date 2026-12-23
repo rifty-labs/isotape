@@ -72,6 +72,8 @@ export interface Owner {
   handBack(run: Run): void;
   /** The process takes no more runs. Those in it may still end. */
   leaving(process: WorkerProcess): void;
+  /** Its `busyUntil` is another one now. */
+  moved(): void;
   /** The process has ended, and every run in it is settled. */
   gone(process: WorkerProcess): void;
 }
@@ -85,8 +87,9 @@ export class WorkerProcess {
   readonly domain: string;
   /** Nothing runs in it since then. */
   idleSince = performance.now();
-  /** For its owner: the one that takes its place when it is gone. */
+  /** For its owner: the one that takes its place when it is gone, and the one whose place it takes. */
   successor: WorkerProcess | undefined;
+  predecessor: WorkerProcess | undefined;
 
   readonly #owner: Owner;
   readonly #binary: string;
@@ -132,8 +135,8 @@ export class WorkerProcess {
   }
 
   launch(): void {
-    // It was told to end before it began.
-    if (this.#ending) return this.#finish(null, null);
+    // It ended before it began, and nobody would end it again.
+    if (this.#ending) return;
     this.#launched = true;
     this.#startedAt = performance.now();
     try {
@@ -240,7 +243,9 @@ export class WorkerProcess {
     if (run.cancelled) return;
     run.cancelled = true;
     run.stoppedAt = performance.now();
-    if (this.#outbox.withdraw(run.start!)) {
+    // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
+    // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
+    if (this.#outbox.fullSince === undefined && this.#outbox.withdraw(run.start!)) {
       // The worker never hears of it.
       this.#given--;
       this.#session.forget(run.id);
@@ -253,7 +258,7 @@ export class WorkerProcess {
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
     this.#outbox.send(frames, [run.start]);
-    this.#setDeadline(run);
+    this.#moved([run]);
   }
 
   /** Ends the process now. Runs in it are lost, for the reason given. */
@@ -263,6 +268,7 @@ export class WorkerProcess {
     this.#why = why;
     this.#outbox.close();
     this.#leave();
+    if (!this.#launched) return this.#finish(null, null);
     const child = this.#child;
     if (child?.pid === undefined) return;
     // What waits for its end keeps the service alive.
@@ -288,6 +294,12 @@ export class WorkerProcess {
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     return undefined;
+  }
+
+  /** After each change of `startedAt` or `stoppedAt` in a run that stays: the process is idle at another time. */
+  #moved(runs: Iterable<Run>): void {
+    for (const run of runs) this.#setDeadline(run);
+    this.#owner.moved();
   }
 
   /** Again after each step of the run. A worker that reads slowly must not put it off. */
@@ -345,7 +357,8 @@ export class WorkerProcess {
       this.#texts.delete(text.key);
       this.#recent = [];
       this.#textBytes -= text.size;
-      this.#outbox.send(this.#session.release(text.id), [text.message]);
+      const release = this.#session.release(text.id);
+      if (!this.#outbox.withdraw(text.message)) this.#outbox.send(release, [text.message]);
       this.#owner.ids.free(text.id);
       if (this.#textBytes <= TEXT_BYTES) return;
     }
@@ -366,10 +379,8 @@ export class WorkerProcess {
       case "ready": {
         this.#ready = true;
         const now = performance.now();
-        for (const run of this.#runs.values()) {
-          run.startedAt = now;
-          this.#setDeadline(run);
-        }
+        for (const run of this.#runs.values()) run.startedAt = now;
+        this.#moved(this.#runs.values());
         return;
       }
       case "unavailable":
@@ -400,8 +411,8 @@ export class WorkerProcess {
       this.#free(run);
       return;
     }
-    if (run.unsent === 0) this.#free(run);
-    else this.#setDeadline(run);
+    if (run.unsent === 0) return this.#free(run);
+    this.#moved([run]);
   };
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {

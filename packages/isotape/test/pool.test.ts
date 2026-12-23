@@ -2,12 +2,14 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { Isotape, type Limits } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import { WorkerProcess } from "../src/process.ts";
+import { Session } from "../src/protocol/index.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
 
@@ -370,6 +372,7 @@ test("a run cancelled before its new process starts ends at once, and starts non
 test("thousands of runs cancelled while they wait for the same place", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1, maxRuns: 1_000_000 });
   const started = spawns(t);
+  const gone = t.mock.method(Pool.prototype, "gone");
   await run("a");
   // Each gets the place that the one before it gives up, and all of it before the first process has ended.
   const cancelled = Array.from({ length: 10_000 }, (_, i) => {
@@ -378,9 +381,41 @@ test("thousands of runs cancelled while they wait for the same place", time, asy
     controller.abort();
     return result;
   });
+  // None of them leaves a process that the later ones would have to look at.
+  assert.equal(gone.mock.callCount(), 10_000);
   assert.deepEqual(new Set((await Promise.all(cancelled)).map(({ status }) => status)), new Set(["cancelled"]));
   assert.equal((await run("b")).status, "ok");
   assert.equal(started.count, 2);
+});
+
+test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 2 });
+  for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
+  for (const worker of workers()) process.kill(worker, "SIGKILL");
+  await until(() => workers().length === 0);
+  const both = [await held("f"), await held("g")];
+  assert.equal(workers().length, 2);
+  for (const { end } of both) end();
+});
+
+test("a run that cannot be sent starts no process, and ends none", time, async (t) => {
+  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const started = spawns(t);
+  // Such as one of 4 GiB, which no test machine should have to hold.
+  const fail = () => t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  }, { times: 1 });
+  const refused = { code: "ISOTAPE_VALUE_CANNOT_CROSS" };
+  fail();
+  await assert.rejects(run("a"), refused);
+  assert.equal(started.count, 0);
+  await run("a");
+  const [first] = workers();
+  fail();
+  await assert.rejects(run("b"), refused);
+  await run("a");
+  assert.deepEqual(workers(), [first]);
+  await isotape.close();
 });
 
 test("a run may be cancelled, started or closed by what listens to the start of a process", time, async (t) => {
@@ -417,6 +452,26 @@ test("an error in the middle of the pool's work reaches the caller, and the pool
   await isotape.close();
   // The caller may have tried it again.
   assert.equal(began, 0);
+});
+
+test("a process that begins later than another one makes room instead of it, as soon as it is ready", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 2 });
+  const starts = t.mock.method(WorkerProcess.prototype, "start");
+  const a = await held("a", { wallMs: 20_000 });
+  const process = starts.mock.calls[0]!.this as WorkerProcess;
+  // Idle before `a` by its limit, as long as that counts from now.
+  const b = held("b", { wallMs: Math.floor(process.busyUntil - performance.now()) - 100 });
+  const c = run("c");
+  const next = run("b");
+  assert.equal(starts.mock.callCount(), 2);
+  const later = performance.now() + 200;
+  while (performance.now() < later);
+  // Its time counts from when it is ready. So `a` is the one that `c` waits for now, and `b` takes its next run.
+  const { end, result } = await b;
+  assert.deepEqual(starts.mock.calls.map(({ arguments: [{ request }] }) => request.tenant), ["a", "b", "b"]);
+  a.end();
+  end();
+  for (const one of [a.result, result, c, next]) assert.equal((await one).status, "ok");
 });
 
 test("a process that is to end and still has a run is not taken for room", time, async (t) => {
@@ -531,7 +586,9 @@ test("`close` lets accepted runs finish, waiting ones too, and leaves no process
   const runs = [busy("a", 200), run("a", { input: 1 }), run("b", { input: 2 })];
   let closed = false;
   const closing = [isotape.close(), isotape.close()].map((close) => close.then(() => (closed = true)));
-  await assert.rejects(run("a"), { code: "ISOTAPE_CLOSED" });
+  const { signal } = new AbortController();
+  await assert.rejects(run("a", { signal }), { code: "ISOTAPE_CLOSED" });
+  assert.equal(getEventListeners(signal, "abort").length, 0);
   const results = await Promise.all(runs);
   assert.deepEqual(results.map(({ status }) => status), ["limit", "ok", "ok"]);
   await Promise.all(closing);
