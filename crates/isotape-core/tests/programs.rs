@@ -129,6 +129,41 @@ fn modules_are_found_by_their_exact_name() {
            await import(name).then(() => out.push('ok'), (e) => out.push(e.name));
          export default out")
     .assert_value(r#"["Error","Error","SyntaxError","RangeError","ok"]"#);
+    let error = run("const it = import('broken'); export default await it");
+    let error = error.assert_error("SyntaxError: Unexpected token ']'");
+    assert_eq!(
+        error.stack,
+        "at <anonymous> (broken:1:16)\nat <anonymous> (main.js:1:12)"
+    );
+}
+
+/// V8 ends the process if it is asked to run a module that is running.
+#[test]
+fn a_module_may_import_one_that_is_running() {
+    let run = |code: &str, a: &str, b: &str| {
+        try_run(program(code).module("a", a).module("b", b)).unwrap()
+    };
+    for (a, b) in [
+        ("import('a'); export default 1", ""),
+        ("import('b'); export default 1", "import 'a'"),
+        ("import 'b'; export default 1", "import 'a'; import('a')"),
+        ("await 0; import('a'); export default 1", ""),
+    ] {
+        run("import v from 'a'; export default v", a, b).assert_value("1");
+        run("export default (await import('a')).default", a, b).assert_value("1");
+    }
+    run(
+        "globalThis.load = () => import('a'); export default (await load()).default",
+        "export const again = load(); export default 1",
+        "",
+    )
+    .assert_value("1");
+    run(
+        "globalThis.seen = []; const b = import('b'); seen.push('after'); await b; export default seen",
+        "",
+        "seen.push('b')",
+    )
+    .assert_value(r#"["after","b"]"#);
 }
 
 /// They would mean something else than the import they look like.

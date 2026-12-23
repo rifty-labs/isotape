@@ -88,26 +88,21 @@ fn data<'s>(
 }
 
 fn stack(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> String {
-    let mut stack = String::new();
+    let mut lines = Vec::new();
     if let Some(trace) = message.get_stack_trace(scope) {
         for index in 0..trace.get_frame_count() {
             if let Some(frame) = trace.get_frame(scope, index) {
-                let line = Line {
+                lines.push(Line {
                     function: frame.get_function_name(scope),
                     script: frame.get_script_name(scope),
                     line: frame.get_line_number(),
                     column: frame.get_column(),
-                };
-                if !line.append_to(&mut stack, scope) {
-                    break;
-                }
+                });
             }
         }
     }
-    if stack.is_empty()
-        && let Some(line @ 1..) = message.get_line_number(scope)
-    {
-        let line = Line {
+    if let Some(line @ 1..) = message.get_line_number(scope) {
+        let place = Line {
             function: None,
             script: message
                 .get_script_resource_name(scope)
@@ -115,7 +110,22 @@ fn stack(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> Strin
             line,
             column: message.get_start_column() + 1,
         };
-        line.append_to(&mut stack, scope);
+        // If `import()` cannot compile a module, the calls begin at the `import()`, and only this
+        // names the module.
+        let is_known = match (lines.first().map(|first| first.script), place.script) {
+            (None, _) => false,
+            (Some(Some(first)), Some(script)) => first.strict_equals(script.into()),
+            _ => true,
+        };
+        if !is_known {
+            lines.insert(0, place);
+        }
+    }
+    let mut stack = String::new();
+    for line in lines {
+        if !line.append_to(&mut stack, scope) {
+            break;
+        }
     }
     stack
 }

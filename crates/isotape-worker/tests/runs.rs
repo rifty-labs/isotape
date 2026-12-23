@@ -267,6 +267,28 @@ fn code_that_an_answer_sets_off_stays_within_the_limits() {
     }
 }
 
+/// The order to stop comes while a module runs that `import()` brought in. Nothing after it may run.
+#[test]
+fn a_program_that_is_stopped_in_an_import_stays_stopped() {
+    for module in [
+        "Promise.resolve().then(() => { while (true) {} }); while (true) {}",
+        // The language calls it: what `import()` gives is the result of a promise.
+        "export function then() { Promise.resolve().then(() => { while (true) {} }); while (true) {} }",
+    ] {
+        let mut service = Service::new();
+        service
+            .run(&Job {
+                wall_ms: 300,
+                modules: &[("m", module)],
+                ..Job::new(
+                    "import('m').catch(() => { while (true) {} }); await new Promise(() => {})",
+                )
+            })
+            .assert_limit("wall");
+        assert_next_works(service);
+    }
+}
+
 #[test]
 fn timers_and_answers_do_not_hold_up_each_other() {
     let mut service = Service::new();
