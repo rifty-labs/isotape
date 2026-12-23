@@ -650,7 +650,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_run_over_its_mark_neither_begins_nor_succeeds() {
-        if !is_alone("a_run_over_its_mark_neither_begins_nor_succeeds") {
+        if !is_alone("run::tests::a_run_over_its_mark_neither_begins_nor_succeeds") {
             return;
         }
         let before = with_6_mib_left(|scope, control| {
