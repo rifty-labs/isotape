@@ -77,7 +77,7 @@ thread.
 | `empty` | An isolate and a context from nothing | |
 | `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
-| `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where most of isotape's flags matter | |
+| `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `isotape.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
 | `shared-bytes` | One `isotape.sharedBytes(name)` for 512 KiB and the read of one byte, out of 64; and the unmapping | The isolate, as above; storing the bytes, once per process; handing the 64 names to each run, which isotape copies and bare V8 does not have; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1` | The end of the process |
