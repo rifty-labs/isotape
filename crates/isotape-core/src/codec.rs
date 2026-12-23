@@ -49,6 +49,8 @@ pub(crate) fn walk<R>(
         walking.called.set(false);
     };
     set(scope, true);
+    // The scopes inside take it over. Without it each call into V8 looks it up, for one more handle.
+    scope.get_current_context();
     let result = {
         v8::scope!(let scope, scope);
         // Takes the exceptions of refused getters.
@@ -233,10 +235,11 @@ impl<'s> Values<'_, 's, '_> {
     fn has_value(
         &mut self,
         object: v8::Local<'s, v8::Object>,
-        key: v8::Local<'s, v8::Value>,
+        key: impl for<'k> FnOnce(&v8::PinScope<'k, '_>) -> v8::Local<'k, v8::Value>,
     ) -> Result<(), Problem> {
-        // Of its own, so that a long array does not keep all of this on the program's heap.
+        // Of its own, so that a long array does not keep all of this on the program's account.
         v8::scope!(let scope, &mut *self.scope);
+        let key = key(scope);
         let found = key.to_string(scope).and_then(|key| {
             // An object V8 made just now, with properties of its own; nothing of the program's.
             let found = object.get_own_property_descriptor(scope, key.into())?;
@@ -366,8 +369,9 @@ impl<'s> Source for Values<'_, 's, '_> {
         let array = array.cast::<v8::Object>();
         let element = self.read(array.get_index(self.scope, index))?;
         if element.is_undefined() || self.arrays_inherit() {
-            let index = v8::Integer::new_from_unsigned(self.scope, index);
-            self.has_value(array, index.into())?;
+            self.has_value(array, |scope| {
+                v8::Integer::new_from_unsigned(scope, index).into()
+            })?;
         }
         Ok(element)
     }
@@ -391,7 +395,7 @@ impl<'s> Source for Values<'_, 's, '_> {
         let object = object.cast::<v8::Object>();
         let value = self.read(object.get(self.scope, *key))?;
         if value.is_undefined() {
-            self.has_value(object, *key)?;
+            self.has_value(object, |scope| v8::Local::new(scope, *key))?;
         }
         match object.get_property_attributes(self.scope, *key) {
             Some(attributes) if !attributes.is_dont_enum() => Ok(value),

@@ -472,12 +472,15 @@ pub trait Sink {
     ) -> Result<Self::Value, DecodeError<Self::Error>>;
 }
 
+const AFTER_AN_ERROR: &str = "the sink went on after an error";
+
 /// The elements of an array that is being read.
 ///
 /// The sink asks for them, so it can make each part of a value in a place of its own, such as a
 /// `v8::HandleScope`, and give that back before the next part.
 pub struct Elements<'r, 'a> {
-    reader: &'r mut Reader<'a>,
+    /// `None` after an error: the rest cannot be read then.
+    reader: Option<&'r mut Reader<'a>>,
     left: u32,
     depth: usize,
 }
@@ -488,7 +491,7 @@ impl Elements<'_, '_> {
         self.left
     }
 
-    /// Makes the next one in `sink`. `None` after the last.
+    /// Makes the next one in `sink`. `None` after the last. Panics if called again after an error.
     pub fn next<S: Sink>(
         &mut self,
         sink: &mut S,
@@ -496,8 +499,10 @@ impl Elements<'_, '_> {
         let Some(left) = self.left.checked_sub(1) else {
             return Ok(None);
         };
-        self.reader.paid(1);
-        let value = read(self.reader, sink, self.depth)?;
+        let reader = self.reader.take().expect(AFTER_AN_ERROR);
+        reader.paid(1);
+        let value = read(reader, sink, self.depth)?;
+        self.reader = Some(reader);
         self.left = left;
         Ok(Some(value))
     }
@@ -505,7 +510,8 @@ impl Elements<'_, '_> {
 
 /// The properties of an object that is being read, as [`Elements`] are those of an array.
 pub struct Members<'r, 'a> {
-    reader: &'r mut Reader<'a>,
+    /// `None` after an error: the rest cannot be read then.
+    reader: Option<&'r mut Reader<'a>>,
     left: u32,
     depth: usize,
 }
@@ -516,7 +522,8 @@ impl<'a> Members<'_, 'a> {
         self.left
     }
 
-    /// The next key, and its value made in `sink`. `None` after the last.
+    /// The next key, and its value made in `sink`. `None` after the last. Panics if called again
+    /// after an error.
     #[allow(clippy::type_complexity, reason = "it is what the text says")]
     pub fn next<S: Sink>(
         &mut self,
@@ -525,9 +532,11 @@ impl<'a> Members<'_, 'a> {
         let Some(left) = self.left.checked_sub(1) else {
             return Ok(None);
         };
-        self.reader.paid(2);
-        let key = self.reader.name()?;
-        let value = read(self.reader, sink, self.depth)?;
+        let reader = self.reader.take().expect(AFTER_AN_ERROR);
+        reader.paid(2);
+        let key = reader.name()?;
+        let value = read(reader, sink, self.depth)?;
+        self.reader = Some(reader);
         self.left = left;
         Ok(Some((key, value)))
     }
@@ -642,7 +651,7 @@ fn read<S: Sink>(
             }
             let mut elements = Elements {
                 left: reader.count(1)?,
-                reader,
+                reader: Some(reader),
                 depth: depth + 1,
             };
             let array = sink.array(&mut elements)?;
@@ -655,7 +664,7 @@ fn read<S: Sink>(
             }
             let mut members = Members {
                 left: reader.count(2)?,
-                reader,
+                reader: Some(reader),
                 depth: depth + 1,
             };
             let object = sink.object(&mut members)?;

@@ -310,7 +310,8 @@ fn weight(scattered: u64, size: usize) -> usize {
 }
 
 const SHARDS: usize = 256;
-/// Per shard. All together have room for 8 GiB of blocks of `GRAIN` bytes.
+/// Per shard, three quarters of them used at most: all together have room for 6 GiB of blocks of
+/// `GRAIN` bytes.
 const SLOTS: usize = 8192;
 
 #[derive(Clone, Copy)]
