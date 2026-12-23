@@ -69,6 +69,7 @@ impl RunIsolate {
         // pointers into it invalid.
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        isolate.add_gc_prologue_callback(collecting, data, v8::GCType::kGCTypeAll);
         configure(&mut isolate);
         // Not in `configure`: V8 cannot write it into a snapshot.
         isolate.add_message_listener(nobody_hears);
@@ -111,6 +112,18 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // Always the same number: the first call makes room to stop the program in, later calls
     // give nothing more, so a program cannot grow through repeated calls.
     initial + HEAP_CUSHION
+}
+
+/// V8 calls this before it collects garbage.
+unsafe extern "C" fn collecting(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as in `near_heap_limit`.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    watched.array_buffers.collecting();
 }
 
 thread_local! {

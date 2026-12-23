@@ -36,6 +36,33 @@ fn a_program_without_a_default_export_says_so() {
     run("export const a = 1").assert_error("SyntaxError: The program has no default export.");
 }
 
+/// V8 gives a resizable buffer whole pages, and we do not hear of it when it takes them back.
+#[test]
+fn a_resizable_buffer_counts_in_pages_and_for_the_most_it_held() {
+    // More than a page on any machine we run on.
+    const LIMIT: usize = 64 * 1024;
+    let tries = |code: &str| {
+        let code = format!(
+            "const fits = (len) => {{ try {{ new ArrayBuffer(len); return true }} catch {{ return false }} }};
+             const max = {{ maxByteLength: {LIMIT} }};
+             export default (() => {{ {code} }})()"
+        );
+        let limits = Limits {
+            array_buffer_bytes: LIMIT,
+            ..small()
+        };
+        try_run(program(&code).limits(limits)).unwrap()
+    };
+    tries(&format!(
+        "const small = new ArrayBuffer(1, max); return [fits({LIMIT} - 1), fits(1000), small.byteLength]"
+    ))
+    .assert_value("[false,true,1]");
+    tries(&format!(
+        "const large = new ArrayBuffer({LIMIT}, max); large.resize(0); return [fits(1), large.byteLength]"
+    ))
+    .assert_value("[false,0]");
+}
+
 #[test]
 fn values_come_back_as_they_are() {
     run("export default { a: [1, 'é', null, undefined, -0, 2n, 1.5], ['__proto__']: true,

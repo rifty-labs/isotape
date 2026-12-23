@@ -30,7 +30,7 @@ pub(crate) struct Budget {
     addresses: AtomicUsize,
 }
 
-/// The last request was granted, or refused for good.
+/// The last request was granted, or refused for good, or V8 has collected garbage since.
 const NONE: u8 = 0;
 /// V8 collects garbage and asks again, perhaps several times.
 const RETRYING: u8 = 1;
@@ -49,7 +49,7 @@ impl Budget {
     }
 
     /// V8 announces its last collection of garbage. Whether that is for a request that was
-    /// refused, rather than for the heap. True once per request: what V8 announces while it
+    /// refused, rather than for the heap. True once per refusal: what V8 announces while it
     /// is at it is about the heap again.
     pub(crate) fn is_last_try(&self) -> bool {
         self.refusal
@@ -63,34 +63,42 @@ impl Budget {
 
     fn reserve(&self, len: usize) -> bool {
         if len > LARGEST_BUFFER {
-            self.refused_with_retry();
+            self.refused();
             return false;
         }
-        self.charge(len, true)
+        self.charge(len)
     }
 
-    /// Counts `len` bytes more, or refuses them. `retried`: V8 collects garbage after a refusal and
-    /// asks again.
-    pub(crate) fn charge(&self, len: usize, retried: bool) -> bool {
+    /// Counts `len` bytes more, or refuses them.
+    pub(crate) fn charge(&self, len: usize) -> bool {
         // Buffers are freed on V8's own threads, so the count is atomic. It guards no other
         // memory, so relaxed ordering is enough.
         let granted = add_up_to(&self.used, len, self.limit);
         if granted {
             self.refusal.store(NONE, Ordering::Relaxed);
-        } else if retried {
-            self.refused_with_retry();
+        } else {
+            self.refused();
         }
         granted
     }
 
-    /// A request was refused, and V8 will collect garbage and ask again unless this was the last try.
-    pub(crate) fn refused_with_retry(&self) {
+    /// A request was refused. V8 may collect garbage and ask again, unless this was the last try.
+    pub(crate) fn refused(&self) {
         let refusal = if self.refusal.load(Ordering::Relaxed) == LAST_TRY {
             NONE
         } else {
             RETRYING
         };
         self.refusal.store(refusal, Ordering::Relaxed);
+    }
+
+    /// V8 collects garbage. What it announces next is about a refused request only if that is refused once
+    /// more: V8 asks after each collection, and announces the last one right after a refusal. When the heap
+    /// is full, a collection comes in between. So a request V8 has given up can not be taken for one it is at.
+    pub(crate) fn collecting(&self) {
+        let _ = self
+            .refusal
+            .compare_exchange(RETRYING, NONE, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     pub(crate) fn release(&self, len: usize) {
@@ -200,6 +208,20 @@ mod tests {
         }
         assert!(!budget.reserve(11));
         assert!(budget.reserve(10));
+        assert!(!budget.is_last_try());
+    }
+
+    #[test]
+    fn a_request_v8_has_given_up_is_forgotten() {
+        let budget = Budget::new(10);
+        assert!(!budget.reserve(11));
+        budget.collecting();
+        assert!(!budget.is_last_try());
+        // V8 is still at it.
+        assert!(!budget.reserve(11));
+        assert!(budget.is_last_try());
+        budget.collecting();
+        assert!(!budget.reserve(11));
         assert!(!budget.is_last_try());
     }
 

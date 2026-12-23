@@ -211,7 +211,7 @@ pub(crate) fn may_reserve(len: usize) -> bool {
     };
     match slot {
         Some(slot) => PENDING.set(slot),
-        None => owner.refused_with_retry(),
+        None => owner.refused(),
     }
     slot.is_some()
 }
@@ -225,7 +225,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
     if start == 0 {
         table().give_slot(pending);
         owner.release_addresses(len);
-        owner.refused_with_retry();
+        owner.refused();
         return;
     }
     let owner: *const Budget = owner;
@@ -256,9 +256,7 @@ pub(crate) fn may_open(start: usize, len: usize) -> bool {
     };
     // SAFETY: the table holds a count of this budget while the buffer is in it.
     let owner = unsafe { &*buffer.owner };
-    // A buffer that has never been open is being made: V8 collects garbage and asks again. One
-    // that grows is asked for once.
-    let granted = owner.charge(more, buffer.charged == 0);
+    let granted = owner.charge(more);
     if granted {
         buffer.charged = len;
     }

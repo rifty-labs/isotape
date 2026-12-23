@@ -143,6 +143,28 @@ fn growing_past_the_limit_is_refused_and_growing_up_to_it_is_not() {
     }
 }
 
+/// V8 asks once for a buffer that grows, and again and again for one it makes. If we took the first for the
+/// second, V8's next word about a full heap would not stop the program, and its process would be lost.
+#[test]
+fn a_refused_buffer_does_not_hide_a_full_heap() {
+    for refused in [
+        "new ArrayBuffer(0, { maxByteLength: 1 << 30 }).resize(1 << 30)",
+        "new SharedArrayBuffer(0, { maxByteLength: 1 << 30 }).grow(1 << 30)",
+        "new WebAssembly.Memory({ initial: 0 }).grow(16384)",
+        "new ArrayBuffer(1 << 30, { maxByteLength: 1 << 30 })",
+        "new ArrayBuffer(1 << 30)",
+    ] {
+        run(&format!(
+            "for (let i = 0; i < 3; i++) {{
+               if (!String(attempt(() => {refused})).startsWith('RangeError')) throw 'not refused';
+             }}
+             const kept = [];
+             for (;;) kept.push([kept.length])"
+        ))
+        .assert_limit("memory");
+    }
+}
+
 #[test]
 fn two_programs_are_charged_each_for_its_own() {
     let mut service = Service::new();
@@ -224,6 +246,28 @@ fn web_assembly_works() {
              new WebAssembly.Tag({ parameters: ['i32'] }) instanceof WebAssembly.Tag];
          })()")
     .assert_value(r#"[3,true,true,5,7,true,false,"CompileError","TypeError","TypeError",true]"#);
+}
+
+/// The order of V8's own `instantiate`: is it a module, are the imports an object, and only then the bytes.
+#[test]
+fn instantiate_takes_what_v8s_own_takes() {
+    run("(async () => {
+           // A section without a name: V8 gives a copy of it to who asks for that name.
+           const module = new WebAssembly.Module(cat(empty, section(0, [0], Array(1000).fill(7))));
+           const fails = (...args) => WebAssembly.instantiate(...args).then(() => 'fine', (error) => error.name);
+           let asked = 0;
+           const options = { get builtins() { asked++ } };
+           const bad = [];
+           for (const imports of [null, 1, 'x']) {
+             bad.push(await fails(new Uint8Array(3), imports, options), await fails(module, imports));
+           }
+           const good = [await fails(empty, () => 0), await fails(empty, {}), await fails(empty)];
+           const kept = [];
+           count(() => kept.push(new ArrayBuffer(1 << 20)));
+           count(() => kept.push(new ArrayBuffer(100)));
+           return [new Set(bad).size, bad[0], asked, good, await fails(module)];
+         })()")
+    .assert_value(r#"[1,"TypeError",0,["fine","fine","fine"],"fine"]"#);
 }
 
 #[test]
@@ -382,7 +426,7 @@ fn many_types_are_refused_before_v8_reads_them() {
     ] {
         service
             .run(&job(&format!("attempt(() => {make})")))
-            .assert_value("\"RangeError: too many WebAssembly types: V8 keeps them for the whole process, so a program can define about 26,000\"");
+            .assert_value("\"RangeError: too many WebAssembly types: V8 keeps them for the whole process, so a program can define about 26,000, or 1,008 tags\"");
     }
     let tags = "const [made, error] = count(() => new WebAssembly.Tag({ parameters: ['i32'] }));
          [made, error.startsWith('RangeError: too many WebAssembly types')]";

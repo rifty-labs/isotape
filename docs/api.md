@@ -394,6 +394,9 @@ export interface Limits {
   until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
+- **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
+  WebAssembly memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until
+  the program lets go of it.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize` and `JSON.parse`. isotape counts it for each program, and the bounds are fixed: a program that
   holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below:
@@ -735,8 +738,9 @@ It works as in a browser, with these differences:
   [Limits](#limits). A module that would not fit is refused with a `RangeError`. If the machine code
   grows past it later, the run ends with `limit: 'memory'`.
 - **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types. One
-  more is a `RangeError` that says which. `WebAssembly.validate` counts as compiling, and those that are gone
-  still count.
+  more is a `RangeError` that says which. Attempts count: `WebAssembly.validate` as compiling, a module or an
+  instance that failed, and those that are gone. The types of a module count each time it is compiled. A
+  `WebAssembly.Tag` counts as 25 types, so a program that defines nothing else can make 1,008.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A
   memory without a `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a

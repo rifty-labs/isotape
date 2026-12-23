@@ -41,17 +41,19 @@ const OPENER: &str = r#"
 (() => {
   "use strict";
   const global = globalThis;
+  const { Error, Object, Proxy, TypeError } = global;
   const { construct, defineProperty } = Reflect;
   const { freeze } = Object;
-  const { Error, Proxy } = global;
   let Module, Instance, CompileError, customSections;
 
+  // V8 looks whether it has a module before it asks for the text of a name. So it never comes to copying
+  // sections, for which there may be no room.
+  const name = { __proto__: null, toString() { throw name; } };
   const isModule = (value) => {
     try {
-      customSections(value, "");
-      return true;
-    } catch {
-      return false;
+      customSections(value, name);
+    } catch (error) {
+      return error === name;
     }
   };
   const functions = {
@@ -59,6 +61,9 @@ const OPENER: &str = r#"
       return new Module(bytes, options);
     },
     async instantiate(source, imports = undefined, options = undefined) {
+      if (imports !== undefined && Object(imports) !== imports) {
+        throw new TypeError("WebAssembly.instantiate(): Argument 1 must be an object");
+      }
       if (isModule(source)) return new Instance(source, imports);
       const module = new Module(source, options);
       await undefined;
@@ -185,7 +190,8 @@ const _: () = assert!(
         && (MAX_PROGRAMS + 1) * (crate::Limits::MIN_HEAP_BYTES + crate::HEAP_CUSHION) > 3584 << 20
 );
 
-/// What a tag counts for: a type with the most parameters V8 allows, a byte for each.
+/// What a tag counts for: a type with the most parameters V8 allows, a byte for each. So a program can make
+/// 1,008.
 const TAG: usize = wasm_size::type_weight(1, 1000);
 
 /// What one program did here. Lives in a slot of the isolate.
@@ -391,7 +397,7 @@ impl Gate {
         if types > MAX_TYPES {
             return Err(
                 "too many WebAssembly types: V8 keeps them for the whole process, so a program can \
-                 define about 26,000"
+                 define about 26,000, or 1,008 tags"
                     .into(),
             );
         }
