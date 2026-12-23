@@ -1,0 +1,16 @@
+[package]
+name = "isotape-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["ptrcomp"]
+# V8 with pointer compression: smaller heaps, but all isolates of a process share 4 GB of
+# heap. When it runs out, V8 aborts the process, even if no isolate reached its own limit.
+ptrcomp = ["v8/v8_enable_pointer_compression"]
+
+[dependencies]
+v8.workspace = true
