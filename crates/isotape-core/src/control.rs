@@ -18,7 +18,7 @@ use crate::watchdog;
 /// ever looking.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
-/// The first reason to stop a run wins, nothing can stop it once it has finished, and it ends
+/// The first reason to stop a run wins, but a limit goes before an exception. Nothing can stop it once it has finished, and it ends
 /// once: [`finish`](Self::finish) and [`give_up`](Self::give_up) exclude each other.
 ///
 /// These hold because deciding and calling V8's `terminate_execution` happen under one lock: when
@@ -199,20 +199,23 @@ impl Control {
     pub(crate) fn finish(&self) -> Option<Finish> {
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match (std::mem::take(&mut state.phase), usage) {
-            (Phase::Finished, _) => {
+        let stopped = match std::mem::take(&mut state.phase) {
+            Phase::Finished => {
                 state.phase = Phase::Finished;
                 return None;
             }
-            (Phase::Stopped { why, .. }, _) => Some(why),
-            // The watchdog was not quick enough.
-            (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
+            Phase::Stopped { why, .. } => Some(why),
+            Phase::Running => None,
+        };
+        let stopped = match (stopped, usage) {
+            // An exception that left a job is an end like any other. The watchdog was not quick enough.
+            (None | Some(Stop::Error(_)), Some((wall, _))) if wall >= self.wall_time => {
                 Some(Stop::Limit(Limit::Wall))
             }
-            (Phase::Running, Some((_, cpu))) if cpu >= self.cpu_time => {
+            (None | Some(Stop::Error(_)), Some((_, cpu))) if cpu >= self.cpu_time => {
                 Some(Stop::Limit(Limit::Cpu))
             }
-            (Phase::Running, _) => None,
+            (stopped, _) => stopped,
         };
         Some(state.finish(stopped, usage))
     }
@@ -301,6 +304,24 @@ mod tests {
         control.stop(Stop::Cancelled);
         let finish = control.finish().unwrap();
         assert_eq!(finish.stopped, Some(Stop::Limit(Limit::Memory)));
+    }
+
+    #[test]
+    fn a_limit_reached_before_the_end_goes_before_an_exception() {
+        crate::engine::start(crate::engine::abort);
+        let ends = |wall_time, cpu_time| {
+            let control = Control::new(wall_time, cpu_time);
+            let isolate = &mut v8::Isolate::new(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            control.stop(Stop::Error(GuestError::ours("Error", "left a job".into())));
+            control.finish().unwrap().stopped.unwrap()
+        };
+        assert_eq!(
+            ends(Duration::ZERO, Duration::MAX),
+            Stop::Limit(Limit::Wall)
+        );
+        assert_eq!(ends(Duration::MAX, Duration::ZERO), Stop::Limit(Limit::Cpu));
+        assert!(matches!(ends(Duration::MAX, Duration::MAX), Stop::Error(_)));
     }
 
     #[test]

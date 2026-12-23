@@ -327,6 +327,27 @@ fn a_rejected_promise_that_was_exported_for_a_while_is_not_forgotten() {
     }
 }
 
+/// Its result is what it exports when its own code is done, whatever a handler does after that.
+#[test]
+fn a_handler_of_rejections_does_not_change_the_result() {
+    for export in [
+        "let x = Promise.reject('original')",
+        "let reject, x = new Promise((_, no) => { reject = no })",
+    ] {
+        let ended = run(&format!(
+            "{export}; export {{ x as default }};
+             isotape.onUnhandledRejection((reason) => {{
+                 console.log(reason);
+                 x = 42;
+                 if (typeof reject === 'function') reject('original');
+             }});
+             Promise.reject('other');"
+        ));
+        ended.assert_error("original");
+        assert_eq!(ended.stdout, b"other\n");
+    }
+}
+
 /// V8 calls functions of the program's own when a promise is settled, if it has a class of its own.
 #[test]
 fn an_exception_that_leaves_a_promise_job_ends_the_run() {

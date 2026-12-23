@@ -1106,15 +1106,13 @@ fn console_stays_within_the_limits() {
     assert!(ended.truncated);
     assert_eq!(ended.stdout.len() + ended.stderr.len(), 1 << 20);
 
-    // With room for all of it, time is the limit.
+    // With room for all of it, time is the limit. One such object is shown too soon on a fast machine.
+    let many = "console.log(...new Array(50).fill({ a, b: [a, a], c: [a] }))";
     for (source, limit) in [
-        (
-            format!("{ENDLESS} console.log({{ a, b: [a, a], c: [a] }})"),
-            "wall",
-        ),
+        (format!("{ENDLESS} {many}"), "wall"),
         ("while (true) console.log({ a: 1 }, ['b'])".into(), "wall"),
         ("while (true) console.log()".into(), "wall"),
-        ("console.log(7n ** (2n ** 26n))".into(), "wall"),
+        ("console.log(1n << (2n ** 27n))".into(), "wall"),
     ] {
         let ended = hostile_job(&Job {
             wall_ms: SHORT,

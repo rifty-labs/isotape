@@ -332,21 +332,9 @@ fn result<'s>(
             None => return Err(why(caught)),
         }
     };
-    settle(scope, evaluated, control, Some(module))?;
+    let export = settle(scope, evaluated, control, Some(module))?;
     let result = {
         v8::tc_scope!(let caught, scope);
-        let namespace = module.get_module_namespace().cast::<v8::Object>();
-        let key = v8::String::new(caught, "default").expect("short");
-        if namespace.has_own_property(caught, key.into()) == Some(false) {
-            return Err(End::error(
-                "SyntaxError",
-                "The program has no default export. Export the function to call, or the result: \
-                 `export default …`.",
-            ));
-        }
-        let Some(export) = namespace.get(caught, key.into()) else {
-            return Err(why(caught));
-        };
         match export.try_cast::<v8::Function>() {
             Err(_) => export,
             Ok(function) => {
@@ -387,8 +375,27 @@ pub(crate) fn evaluate<'s>(
     settle(scope, value, control, None)
 }
 
-/// Runs the program's jobs, timers and answers until `value`, if it is a promise, is settled. `program`
-/// is the module if `value` says when it is evaluated.
+/// What the program exports now.
+fn export<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    program: v8::Local<'s, v8::Module>,
+) -> Result<v8::Local<'s, v8::Value>, End> {
+    v8::tc_scope!(let caught, scope);
+    let namespace = program.get_module_namespace().cast::<v8::Object>();
+    let key = v8::String::new(caught, "default").expect("short");
+    if namespace.has_own_property(caught, key.into()) == Some(false) {
+        return Err(End::error(
+            "SyntaxError",
+            "The program has no default export. Export the function to call, or the result: \
+             `export default …`.",
+        ));
+    }
+    namespace.get(caught, key.into()).ok_or_else(|| why(caught))
+}
+
+/// Runs the program's jobs, timers and answers until `value`, if it is a promise, is settled, and
+/// returns what it is settled with. If `value` says when the module `program` is evaluated, returns what
+/// the module exports then.
 fn settle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -400,13 +407,32 @@ fn settle<'s>(
         // We look at how it ends ourselves.
         promise.mark_as_handled();
     }
+    let mut exported = None;
     loop {
-        run_jobs(scope, control, program.zip(promise))?;
+        run_jobs(scope, control)?;
+        if let Some(program) = program
+            && exported.is_none()
+            && promise.is_some_and(|it| it.state() == v8::PromiseState::Fulfilled)
+        {
+            // Once, and before a handler of rejections runs: it could change what is exported. A promise
+            // there is waited for next, and is not one that nobody handles.
+            let export = export(scope, program);
+            if let Ok(Ok(promise)) = export.as_ref().map(|it| it.try_cast::<v8::Promise>()) {
+                promise.mark_as_handled();
+            }
+            exported = Some(export);
+        }
+        // A handler may have left new jobs and new rejections.
+        if tell_rejections(scope)? {
+            continue;
+        }
         let Some(promise) = promise else {
             return Ok(value);
         };
         match promise.state() {
-            v8::PromiseState::Fulfilled => return Ok(promise.result(scope)),
+            v8::PromiseState::Fulfilled => {
+                return exported.unwrap_or_else(|| Ok(promise.result(scope)));
+            }
             v8::PromiseState::Rejected => return Err(rejection(scope, promise)),
             v8::PromiseState::Pending => next_turn(scope, control)?,
         }
@@ -425,72 +451,45 @@ fn state<'a>(scope: &'a v8::PinScope<'_, '_>) -> Option<&'a RefCell<RunState>> {
     scope.get_slot::<RefCell<RunState>>()
 }
 
-/// Runs promise jobs until none are left, and tells the program's handler of rejections nobody handled.
-/// Without a handler the first of them is the end. `program` is the module and the promise that says when
-/// it is evaluated.
-fn run_jobs(
-    scope: &mut v8::PinScope<'_, '_>,
-    control: &Control,
-    program: Option<(v8::Local<v8::Module>, v8::Local<v8::Promise>)>,
-) -> Result<(), End> {
-    loop {
-        // V8 swallows a termination in the jobs, and in a getter `then` before them. So ask who stopped
-        // it.
-        if !control.is_stopped() {
-            scope.perform_microtask_checkpoint();
-        }
-        if control.is_stopped() {
-            return Err(End::Stopped);
-        }
-        let rejected = scope
-            .get_slot::<Rejected>()
-            .map(Rejected::take)
-            .unwrap_or_default();
-        if !rejected.is_empty()
-            && let Some((program, evaluated)) = program
-            && evaluated.state() == v8::PromiseState::Fulfilled
-        {
-            expect_result(scope, program);
-        }
-        let mut called = false;
-        for promise in rejected {
-            v8::scope!(let scope, scope);
-            let promise = v8::Local::new(scope, promise);
-            if promise.has_handler() {
-                continue;
-            }
-            // Looked up each time: a handler may have set another one.
-            let Some(handler) = Handler::UnhandledRejection.get(scope) else {
-                return Err(rejection(scope, promise));
-            };
-            called = true;
-            v8::tc_scope!(let caught, scope);
-            let arguments = [promise.result(caught), promise.into()];
-            let undefined = v8::undefined(caught);
-            if handler.call(caught, undefined.into(), &arguments).is_none() {
-                return Err(why(caught));
-            }
-        }
-        // A handler may have left new jobs and new rejections.
-        if !called {
-            return Ok(());
-        }
+/// Runs promise jobs until none are left.
+fn run_jobs(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), End> {
+    // V8 swallows a termination in the jobs, and in a getter `then` before them. So ask who stopped it.
+    if !control.is_stopped() {
+        scope.perform_microtask_checkpoint();
+    }
+    match control.is_stopped() {
+        true => Err(End::Stopped),
+        false => Ok(()),
     }
 }
 
-/// The module is evaluated, so what it exports now is its result. A promise there is waited for next,
-/// and is not one that nobody handles.
-fn expect_result(scope: &mut v8::PinScope<'_, '_>, program: v8::Local<v8::Module>) {
-    v8::scope!(let scope, scope);
-    // The export may not have a value yet. V8 throws then.
-    v8::tc_scope!(let scope, scope);
-    if let Some(key) = v8::String::new(scope, "default")
-        && let Ok(exports) = program.get_module_namespace().try_cast::<v8::Object>()
-        && let Some(result) = exports.get(scope, key.into())
-        && let Ok(promise) = result.try_cast::<v8::Promise>()
-    {
-        promise.mark_as_handled();
+/// Tells the program's handler of rejections nobody handled. Without a handler the first of them is the
+/// end. False if there was nothing to tell.
+fn tell_rejections(scope: &mut v8::PinScope<'_, '_>) -> Result<bool, End> {
+    let rejected = scope
+        .get_slot::<Rejected>()
+        .map(Rejected::take)
+        .unwrap_or_default();
+    let mut called = false;
+    for promise in rejected {
+        v8::scope!(let scope, scope);
+        let promise = v8::Local::new(scope, promise);
+        if promise.has_handler() {
+            continue;
+        }
+        // Looked up each time: a handler may have set another one.
+        let Some(handler) = Handler::UnhandledRejection.get(scope) else {
+            return Err(rejection(scope, promise));
+        };
+        called = true;
+        v8::tc_scope!(let caught, scope);
+        let arguments = [promise.result(caught), promise.into()];
+        let undefined = v8::undefined(caught);
+        if handler.call(caught, undefined.into(), &arguments).is_none() {
+            return Err(why(caught));
+        }
     }
+    Ok(called)
 }
 
 /// Gives the program one thing it waits for: an answer, or a timer that is due. Sleeps until there
