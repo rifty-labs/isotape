@@ -1,6 +1,6 @@
 /**
  * Not a worker but an attacker in its place: what a program can do that broke V8 and owns the process. Started
- * by hostile.test.ts with the name of what it does. Runs no program.
+ * by hostile.test.ts with the name of what it does, and the id of the process that tests it. Runs no program.
  */
 import { writeSync } from "node:fs";
 import { Socket } from "node:net";
@@ -51,13 +51,17 @@ const attacks: Record<string, () => void> = {
   "endless": () => (send(Kind.hello, 0, writeHello), onStart(() => {})),
   /** Reads nothing, or no more than it has to. */
   "deaf": () => send(Kind.hello, 0, writeHello),
-  /** Ends its run once it has called, and does not read the answer. */
+  /** Calls, and ends its run once the answer begins to come. Reads no more of that. */
   "holds": () => {
     send(Kind.hello, 0, writeHello);
     onStart((run) => {
-      input.pause();
       call(run, 1);
-      setTimeout(ended, 200, run, ok);
+      setImmediate(() =>
+        input.once("data", () => {
+          input.pause();
+          ended(run, ok);
+        }),
+      );
     });
   },
   /** Ends runs it has not read. */
@@ -123,5 +127,6 @@ const attacks: Record<string, () => void> = {
   },
 };
 
-setInterval(() => {}, 1000);
+// A real one would live on. This one ends with its test, also when that is killed.
+setInterval(() => process.ppid === Number(process.argv[3]) || process.exit(), 200);
 attacks[process.argv[2]!]!();

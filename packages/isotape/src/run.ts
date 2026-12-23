@@ -9,6 +9,45 @@ import type { HostContext, HostError, Output, RunResult } from "./types.ts";
 const MAX_HOST_ERRORS = 16;
 const noOutput: Output = { stdout: "", stderr: "", truncated: false };
 
+/**
+ * All that a host function and what waits for it hold of a run. A function may go on for long after the end of
+ * the run, and must not keep its input and its result until then.
+ */
+export class Link {
+  /** Until it is settled. */
+  run: Run | undefined;
+  #abort: AbortController | undefined;
+
+  constructor(run: Run) {
+    this.run = run;
+  }
+
+  /** Most functions do not look at it, and making one costs more than the rest of a call. */
+  get signal(): AbortSignal {
+    if (this.#abort === undefined) {
+      this.#abort = new AbortController();
+      if (this.run === undefined) this.#abort.abort();
+    }
+    return this.#abort.signal;
+  }
+
+  cut(): void {
+    this.run = undefined;
+    const abort = this.#abort;
+    // Later, because it runs code of the service, which may call `run` or `close`.
+    if (abort !== undefined) queueMicrotask(() => abort.abort());
+  }
+}
+
+function contextOf(tenant: string, link: Link): HostContext {
+  return Object.freeze({
+    tenant,
+    get signal() {
+      return link.signal;
+    },
+  });
+}
+
 /** One call of `run`, from the queue to its result. Settles its promise once. */
 export class Run {
   readonly request: RunRequest;
@@ -44,8 +83,8 @@ export class Run {
   readonly #hostErrors: HostError[] = [];
   /** The caller's `AsyncLocalStorage`: the pipe is read in that of another run, or of none. */
   readonly #inContext: ReturnType<typeof AsyncLocalStorage.snapshot> | undefined;
+  readonly link = new Link(this);
   #context: HostContext | undefined;
-  #abort: AbortController | undefined;
 
   constructor(request: RunRequest, order: number) {
     this.request = request;
@@ -71,35 +110,14 @@ export class Run {
   }
 
   /** Calls the host function. Never throws. */
-  async answer({ fn, value }: Call): Promise<Answer> {
-    this.#context ??= this.#makeContext();
-    try {
-      return { type: "value", value: await this.#inContext!(this.request.hostFunctions[fn]!, value, this.#context) };
-    } catch (error) {
-      return this.#failed(this.request.hostNames[fn]!, error);
-    }
+  invoke({ fn, value }: Call): Promise<unknown> {
+    const context = (this.#context ??= contextOf(this.request.tenant, this.link));
+    return new Promise((resolve) => resolve(this.#inContext!(this.request.hostFunctions[fn]!, value, context)));
   }
 
-  #makeContext(): HostContext {
-    // Most functions do not look at the signal, and making one costs more than the rest of a call.
-    const signal = () => this.#signal();
-    return Object.freeze({
-      tenant: this.request.tenant,
-      get signal() {
-        return signal();
-      },
-    });
-  }
-
-  #signal(): AbortSignal {
-    if (this.#abort === undefined) {
-      this.#abort = new AbortController();
-      if (this.settled) this.#abort.abort();
-    }
-    return this.#abort.signal;
-  }
-
-  #failed(name: string, error: unknown): Answer {
+  /** What the program gets for what the function threw. */
+  failed(fn: number, error: unknown): Answer {
+    const name = this.request.hostNames[fn]!;
     if (error instanceof ErrorForGuest) {
       const { message, code } = error;
       const hasCode = typeof code === "string" || typeof code === "number";
@@ -110,7 +128,7 @@ export class Run {
   }
 
   /** The function gave back what cannot be sent. */
-  answerCannotCross({ fn }: Call, error: unknown): void {
+  answerCannotCross(fn: number, error: unknown): void {
     const name = this.request.hostNames[fn]!;
     this.#note(name, cannotCross(`What the host function ${JSON.stringify(name)} returned cannot be sent to the program.`, error));
   }
@@ -198,8 +216,6 @@ export class Run {
   #close(): void {
     this.settled = true;
     this.listener?.[Symbol.dispose]();
-    const abort = this.#abort;
-    // Later, because it runs code of the service, which may call `run` or `close`.
-    if (abort !== undefined) queueMicrotask(() => abort.abort());
+    this.link.cut();
   }
 }

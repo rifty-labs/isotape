@@ -194,8 +194,9 @@ export class Pool implements Owner {
     this.#updating = true;
     while (this.#changed) {
       this.#changed = false;
-      this.#startRuns();
+      // First, or a later run would take the process that an earlier one needs the room of.
       this.#makeRoom();
+      this.#startRuns();
       if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
     }
     this.#updating = false;
@@ -213,6 +214,7 @@ export class Pool implements Owner {
       }
       if (first === undefined) return;
       this.#start(first, first.next!);
+      this.#changed = true;
     }
   }
 
@@ -243,26 +245,32 @@ export class Pool implements Owner {
   /**
    * When runs wait for a process and there may be no more: ends the one idle longest. If none is idle, one
    * gets no new runs until it is. Otherwise tenants that always have a next run would keep theirs for ever.
+   * But a process stays for a run of its own that came before the one that needs room: that one goes first.
    */
   #makeRoom(): void {
     const full = this.#processes.size >= this.#options.maxProcesses;
-    let wanted = full ? this.#unhoused.size : 0;
-    if (this.#draining === 0 && wanted === 0) return;
+    if (this.#draining === 0 && (!full || this.#unhoused.size === 0)) return;
+    const waiting = this.#unhoused[Symbol.iterator]();
+    let first = full ? waiting.next().value : undefined;
     const rest: WorkerProcess[] = [];
     for (const process of this.#processes) {
-      if (process.isLeaving) wanted--;
-      else rest.push(process);
+      if (!process.isLeaving) rest.push(process);
+      else if (first !== undefined) first = waiting.next().value;
     }
+    const ends: WorkerProcess[] = [];
     // Chosen anew each time: another one may have become idle before the one that was to make room.
     for (const process of rest.sort(roomSooner)) {
-      const goes = wanted-- > 0;
-      if (goes && process.idle) process.end();
+      const own = this.#domains.get(process.domain)!.next;
+      const goes = first !== undefined && (own === undefined || own.order > first.next!.order);
+      if (goes) first = waiting.next().value;
+      if (goes && process.idle) ends.push(process);
       else if (goes !== process.draining) {
         process.draining = goes;
         this.#draining += goes ? 1 : -1;
-        this.#changed = true;
       }
     }
+    // It changes who waits.
+    for (const process of ends) process.end();
   }
 
   /** What becomes of a process that has nothing to do. */

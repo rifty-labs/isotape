@@ -121,6 +121,60 @@ test("the first process that becomes idle makes room, also if another one was to
   assert.equal((await a.result).status, "ok");
 });
 
+test("a tenant that waits for room is not passed by a later run of the one that makes it", time, async (t) => {
+  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 2, maxRunsPerTenant: 1 });
+  const a = await held("a", { wallMs: 20_000 });
+  const b = await held("b", { wallMs: 25_000 });
+  const ended: string[] = [];
+  const note = (name: string) => run(name).then(() => ended.push(name));
+  // `b` has a next run each time it ends one.
+  const others = [note("c"), note("b"), note("b")];
+  b.end();
+  await Promise.all(others);
+  assert.deepEqual(ended, ["c", "b", "b"]);
+  a.end();
+  await a.result;
+});
+
+test("a process that need not make room any more takes runs again", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 1 });
+  const a = await held("a");
+  const controller = new AbortController();
+  const b = run("b", { signal: controller.signal });
+  controller.abort();
+  assert.equal((await b).status, "cancelled");
+  assert.equal((await run("a")).status, "ok");
+  a.end();
+  await a.result;
+});
+
+test("the process whose runs end first makes room, whatever it ran before", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 2 });
+  // All longer than this test may take: only the choice decides.
+  const b = await held("b", { wallMs: 80_000 });
+  const long = await held("a", { wallMs: 90_000 });
+  const a = await held("a", { wallMs: 70_000 });
+  long.end();
+  await long.result;
+  const c = run("c");
+  // `a` is to end first, so it gets nothing new, and `b` does.
+  assert.equal((await run("b")).status, "ok");
+  a.end();
+  assert.equal((await c).status, "ok");
+  b.end();
+  await b.result;
+});
+
+test("a process stays for its tenant's runs that came before those of another", time, async (t) => {
+  const { run } = open(t, { maxRuns: 1, maxProcesses: 1 });
+  const seen: string[] = [];
+  const note = (tenant: string) =>
+    run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void seen.push(`${tenant} ${workers()}`) } });
+  await Promise.all(["a", "a", "a", "b", "a"].map(note));
+  assert.deepEqual(seen.map((line) => line[0]), ["a", "a", "a", "b", "a"]);
+  assert.equal(new Set(seen).size, 3, seen.join());
+});
+
 test("an idle process ends after `idleProcessMs`, at once with 0", time, async (t) => {
   const { run } = open(t, { idleProcessMs: 0 });
   await run("a");

@@ -2,14 +2,13 @@
 import assert from "node:assert/strict";
 import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
 import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
+import { left } from "./garbage.ts";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
@@ -120,6 +119,25 @@ test("a text larger than the store does not stay in it", time, async (t) => {
   }
 });
 
+test("no source text is searched for by a name that V8 hashes by its length alone", time, async (t) => {
+  const { run } = open(t);
+  const long = (i: number) => `export default ${i}; //${"x".repeat(20_000)}`;
+  const code = "import a from 'a'; import b from 'b'; export default [a, b]";
+  let longest = 0;
+  for (const name of ["get", "set", "delete"] as const) {
+    const method = Map.prototype[name] as (...args: unknown[]) => unknown;
+    t.mock.method(Map.prototype, name, function (this: Map<unknown, unknown>, ...args: unknown[]) {
+      if (typeof args[0] === "string") longest = Math.max(longest, args[0].length);
+      return method.apply(this, args);
+    } as never);
+  }
+  for (const [a, b] of [[1, 2], [1, 2], [2, 1]] as const) {
+    const result = await run("a", { code, modules: { a: long(a), b: long(b) } });
+    assert.deepEqual(result.status === "ok" && result.value, [a, b]);
+  }
+  assert.ok(longest > 0 && longest <= 16_383, `${longest}`);
+});
+
 test("a text does not leave before the `start` that names it", time, async (t) => {
   const { run } = open(t);
   const code = (i: number) => `export default ${i}; //${"x".repeat(5 << 20)}`;
@@ -127,9 +145,32 @@ test("a text does not leave before the `start` that names it", time, async (t) =
   assert.deepEqual([first.status, second.status], ["ok", "ok"]);
 });
 
+test("a host function that goes on after the end keeps nothing of its run", time, async (t) => {
+  const { run } = open(t);
+  const forever = Promise.withResolvers<void>();
+  const contexts: unknown[] = [];
+  const once = async () => {
+    const kept: WeakRef<object>[] = [];
+    const host = {
+      slow: (argument: unknown, context: unknown) => {
+        kept.push(new WeakRef(argument as object));
+        contexts.push(context);
+        return forever.promise;
+      },
+      quick: () => 1,
+    };
+    const code = "export default async (x, host) => { host.slow(x); await host.quick(); return x; }";
+    const result = await run("a", { code, input: { large: true }, host });
+    assert.equal(result.status, "ok");
+    return [...kept, new WeakRef(result), new WeakRef(host)];
+  };
+  const kept = await once();
+  assert.equal(await left(kept), 0);
+  assert.equal((contexts[0] as { signal: AbortSignal }).signal.aborted, true);
+  forever.resolve();
+});
+
 test("a text that stays keeps nothing of the runs that used it", time, async (t) => {
-  setFlagsFromString("--expose-gc");
-  const collect = runInNewContext("gc") as () => void;
   const { run } = open(t);
   const first = async () => {
     const host = { unused: () => 1 };
@@ -137,6 +178,6 @@ test("a text that stays keeps nothing of the runs that used it", time, async (t)
     return new WeakRef(host.unused);
   };
   const kept = await first();
-  await until(() => (collect(), kept.deref() === undefined));
+  assert.equal(await left([kept]), 0);
   assert.equal(workers().length, 1);
 });

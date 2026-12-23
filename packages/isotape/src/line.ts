@@ -21,6 +21,21 @@ export class Line<T> {
     return this.#heap.length;
   }
 
+  /** In order, at the cost of a few steps for each that is taken. Nothing may change meanwhile. */
+  *[Symbol.iterator](): Generator<T, undefined> {
+    const next = new Line<Place<T>>();
+    let place: Place<T> | undefined = this.#heap[0];
+    while (place !== undefined) {
+      for (const at of [2 * place.at + 1, 2 * place.at + 2]) {
+        const below: Place<T> | undefined = this.#heap[at];
+        if (below !== undefined) next.set(below, below.order);
+      }
+      yield place.item;
+      place = next.first;
+      if (place !== undefined) next.delete(place);
+    }
+  }
+
   /** Adds it, or moves it to this order. */
   set(item: T, order: number): void {
     let place = this.#places.get(item);

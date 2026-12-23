@@ -18,7 +18,7 @@ after(() => rmSync(folder, { recursive: true }));
 function attacker(name: string): string {
   const file = join(folder, name.replace(" ", "-"));
   // The process starts with an empty environment, so nothing can look for `node`.
-  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}'\n`);
+  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}' ${process.pid}\n`);
   chmodSync(file, 0o755);
   return file;
 }
@@ -93,6 +93,7 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const worker = new WorkerProcess(attacker(name), "a", owner);
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
+  run.process = worker;
   worker.start(run);
   /** Two looks, half a second apart. */
   const look = (ms: number) => {
@@ -138,13 +139,12 @@ test("a process that does not end its run is ended 10 seconds after the wall lim
 test("a process that takes its time to read a run cannot put off the end of it", time, async (t) => {
   const input = new Uint8Array(10 << 20);
   for (const [cancel, ms] of [[false, 45_000], [true, 10_000]] as const) {
+    const begun = performance.now();
     const { worker, run, look, gone } = lone(t, "deaf", { input });
     while (run.deadline === Infinity) await sleep(5);
     if (cancel) worker.cancel(run);
-    // Not by the pipe, which has been full for less than 30 seconds of the time of `now`.
-    const now = performance.now() + ms;
     assert.equal(run.start!.sent, false);
-    assert.ok(run.deadline <= now && run.deadline > now - 1_500, `${run.deadline - now}`);
+    assert.ok(run.deadline >= begun + ms && run.deadline <= performance.now() + ms);
     look(ms + 100);
     assert.equal((await run.result).status, "lost");
     await gone;

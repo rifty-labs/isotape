@@ -86,7 +86,8 @@ string, or `2` and a double. The outcomes:
 sends more. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
-between or in the middle of messages, and the worker ends.
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
+kills it: the worker asked for this at its start.
 
 **The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
 only `TZ` and `LC_ALL`. Descriptor 2 is for people, one line about why the process ends. The service reads it
@@ -122,7 +123,8 @@ read.
 - `release` goes after every message that names the object.
 
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
-Node holds less than 64 KiB. What waits before that can still be overtaken.
+Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
+What waits before that can still be overtaken.
 
 What each side holds the other to, before it acts on a message:
 

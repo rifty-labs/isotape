@@ -21,5 +21,6 @@ test("whatever comes, moves and leaves: the first is the one with the lowest ord
     const [lowest] = [...orders].sort(([, a], [, b]) => a - b);
     assert.equal(line.first, lowest?.[0]);
     assert.equal(line.size, orders.size);
+    if (i % 20 === 0) assert.deepEqual([...line], [...orders].sort(([, a], [, b]) => a - b).map(([item]) => item));
   }
 });

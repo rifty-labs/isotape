@@ -192,9 +192,8 @@ test("a stopped process with large answers: they wait here, and the socket holds
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 
 test("a program that ignores its stop costs its process, but not the runs beside it or after it", time, async (t) => {
-  const { run } = open(t);
-  const slow = () => sleep(2_500, "beside");
-  const beside = run("a", { code: CALL, host: { call: slow } });
+  const { run, held } = open(t);
+  const beside = await held("a");
   const limits = { wallMs: 200 };
   const deaf = run("a", { code: DEAF, limits });
   // They come at every moment, also while the worker says that it is leaving.
@@ -211,8 +210,8 @@ test("a program that ignores its stop costs its process, but not the runs beside
   stop = true;
   await Promise.all(chains);
   assert.ok(others.length > 0 && others.every((status) => status === "ok"));
-  const last = await beside;
-  assert.ok(last.status === "ok" && last.value === "beside");
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
   await until(() => workers().length === 1);
 });
 

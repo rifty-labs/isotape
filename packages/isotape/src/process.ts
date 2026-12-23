@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ChildProcess, spawn } from "node:child_process";
+import { hash } from "node:crypto";
 import type { Socket } from "node:net";
 import { IsotapeError } from "./errors.ts";
 import { Outbox, type Outgoing } from "./outbox.ts";
-import { type Answer, type Call, type FromWorker, ProtocolError, Session, type Unavailable } from "./protocol/index.ts";
-import type { Run } from "./run.ts";
+import { type Answer, type FromWorker, ProtocolError, Session, type Unavailable } from "./protocol/index.ts";
+import { MAX_KEY_UNITS } from "./protocol/names.ts";
+import type { Link, Run } from "./run.ts";
 
 /** What all heaps of one process may take together; docs/protocol.md, "Heap". */
 const HEAP_MIB = 3584;
@@ -31,6 +33,8 @@ const NOTE_KEPT = 1024;
 const NOTE_SHOWN = 300;
 
 interface Text {
+  /** Its name in the store. */
+  readonly key: string;
   readonly id: number;
   readonly source: string;
   readonly size: number;
@@ -80,8 +84,6 @@ export class WorkerProcess {
   draining = false;
   /** Nothing runs in it since then. */
   idleSince = performance.now();
-  /** When its last run reaches its wall limit, if each began at once. */
-  busyUntil = 0;
 
   readonly #owner: Owner;
   readonly #child: ChildProcess | undefined;
@@ -91,7 +93,8 @@ export class WorkerProcess {
   readonly #runs = new Map<number, Run>();
   readonly #texts = new Map<string, Text>();
   #textBytes = 0;
-  #latest: Text | undefined;
+  /** Those of the last run, by their place in it: the next one often has the same. */
+  #recent: Text[] = [];
   readonly #tenants = new Map<string, number>();
   #lastTenant = 0;
   #heapMiB = 0;
@@ -148,6 +151,13 @@ export class WorkerProcess {
     return this.#runs.size === 0;
   }
 
+  /** When the last of its runs reaches its wall limit. */
+  get busyUntil(): number {
+    let until = 0;
+    for (const { startedAt, request } of this.#runs.values()) until = Math.max(until, startedAt + request.limits.wallMs);
+    return until;
+  }
+
   /** Whether it will take no more runs, ever. */
   get isLeaving(): boolean {
     return this.#leavingSince < Infinity;
@@ -160,8 +170,8 @@ export class WorkerProcess {
 
   start(run: Run): void {
     const { tenant, code, modules, hostNames, input, limits } = run.request;
-    const texts = [this.#text(code)];
-    for (const [, source] of modules) texts.push(this.#text(source));
+    const texts = [code, ...modules.map(([, source]) => source)].map((source, place) => this.#text(source, place));
+    this.#recent = texts;
     const { run: id, frames } = this.#session.start({
       tenant: this.#tenant(tenant),
       code: texts[0]!.id,
@@ -178,7 +188,6 @@ export class WorkerProcess {
     this.#heapMiB += heapOf(run);
     const now = performance.now();
     run.startedAt = now;
-    this.busyUntil = Math.max(this.busyUntil, now + limits.wallMs);
     for (const text of texts) text.unsent++;
     run.start = this.#outbox?.send(frames, texts.map((text) => text.message), () => {
       for (const text of texts) text.unsent--;
@@ -259,23 +268,24 @@ export class WorkerProcess {
     return number;
   }
 
-  #text(source: string): Text {
-    if (this.#latest?.source === source) return this.#latest;
-    let text = this.#texts.get(source);
+  #text(source: string, place: number): Text {
+    const recent = this.#recent[place];
+    const key = recent?.source === source ? recent.key : keyOf(source);
+    let text = this.#texts.get(key);
     if (text === undefined) {
       const id = this.#owner.ids.take();
       const frames = this.#session.loadText(id, source);
       let size = TEXT_OVERHEAD;
       for (const frame of frames) for (const piece of frame) size += piece.length;
       const message = this.#outbox?.send(frames, []) ?? { sent: false };
-      text = { id, source, size, message, unsent: 0 };
+      text = { key, id, source, size, message, unsent: 0 };
       this.#textBytes += size;
     } else {
       // The map is in the order of use, the longest unused first.
-      this.#texts.delete(source);
+      this.#texts.delete(key);
     }
-    this.#texts.set(source, text);
-    return (this.#latest = text);
+    this.#texts.set(key, text);
+    return text;
   }
 
   #dropTexts(): void {
@@ -283,8 +293,8 @@ export class WorkerProcess {
     for (const text of this.#texts.values()) {
       // A run on its way still names it. Runs that have begun keep what they need.
       if (text.unsent > 0) continue;
-      this.#texts.delete(text.source);
-      if (this.#latest === text) this.#latest = undefined;
+      this.#texts.delete(text.key);
+      this.#recent = [];
       this.#textBytes -= text.size;
       this.#outbox?.send(this.#session.release(text.id), [text.message]);
       this.#owner.ids.free(text.id);
@@ -330,7 +340,9 @@ export class WorkerProcess {
       // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.
       if (run.openCalls > run.request.limits.hostCalls) throw new ProtocolError("too-many-calls");
       // Later, because it runs code of the service, which may call `run` or `close`.
-      queueMicrotask(() => void this.#answer(run, message));
+      queueMicrotask(() => {
+        if (!run.settled && !this.#ending) answerLater(run.link, message.call, message.fn, run.invoke(message));
+      });
       return;
     }
     if (message.outcome.type !== "not-begun") run.end(message);
@@ -343,12 +355,9 @@ export class WorkerProcess {
     else this.#setDeadline(run);
   };
 
-  async #answer(run: Run, call: Call): Promise<void> {
-    if (run.settled || this.#ending) return;
-    const answer = await run.answer(call);
-    if (run.settled) return;
-    const frames = this.#encode(run, call, answer);
-    run.answered(call.call);
+  answer(run: Run, call: number, fn: number, answer: Answer): void {
+    const frames = this.#encode(run, call, fn, answer);
+    run.answered(call);
     if (frames === undefined || this.#ending) return;
     run.unsent++;
     run.lastAnswer = this.#outbox!.send(frames, [run.lastAnswer], () => {
@@ -357,12 +366,12 @@ export class WorkerProcess {
     });
   }
 
-  #encode(run: Run, call: Call, answer: Answer): ReturnType<Session["answer"]> {
+  #encode(run: Run, call: number, fn: number, answer: Answer): ReturnType<Session["answer"]> {
     try {
-      return this.#session.answer(run.id, call.call, answer);
+      return this.#session.answer(run.id, call, answer);
     } catch (error) {
-      run.answerCannotCross(call, error);
-      return this.#session.answer(run.id, call.call, { type: "failed" });
+      run.answerCannotCross(fn, error);
+      return this.#session.answer(run.id, call, { type: "failed" });
     }
   }
 
@@ -439,6 +448,22 @@ export class WorkerProcess {
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);
     return new IsotapeError("ISOTAPE_WORKER_START_FAILED", `A worker process could not start. ${why}`);
   }
+}
+
+/**
+ * V8 hashes a longer string by its length alone: a tenant with many modules of one length would make each search
+ * compare them all, on the event loop of the service. UTF-16, because UTF-8 makes different lone surrogates one.
+ */
+function keyOf(source: string): string {
+  return source.length > MAX_KEY_UNITS ? hash("sha256", Buffer.from(source, "utf16le"), "base64") : source;
+}
+
+/** Apart from the rest, so that the functions made here hold nothing but these. */
+function answerLater(link: Link, call: number, fn: number, value: Promise<unknown>): void {
+  void value.then(
+    (value) => link.run?.process!.answer(link.run, call, fn, { type: "value", value }),
+    (error) => link.run?.process!.answer(link.run, call, fn, link.run.failed(fn, error)),
+  );
 }
 
 function launch(binary: string): ChildProcess {

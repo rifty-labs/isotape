@@ -5,6 +5,7 @@ import type { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { Outbox } from "../src/outbox.ts";
 import { cutBody, FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
+import { left } from "./garbage.ts";
 import { until } from "./processes.ts";
 
 const FRAME = 64 * 1024;
@@ -73,6 +74,21 @@ test("a message counts as sent when the pipe has been given all of it, not befor
   assert.deepEqual([large.sent, sent], [false, 0]);
   await read(1);
   assert.deepEqual([large.sent, sent], [true, 1]);
+});
+
+test("a message that was sent keeps neither its bytes nor those of what followed it", { timeout: 20_000 }, async (t) => {
+  const { outbox, read } = open(t);
+  // In a function, so that nothing here holds the frames.
+  const send = () => {
+    const [own, later] = [message(1, 1, 2), message(2, 1, 2)];
+    const text = outbox.send(own, []);
+    outbox.send(later, [text]);
+    return { text, kept: [new WeakRef(own), new WeakRef(later)] };
+  };
+  const { text, kept } = send();
+  await read(2);
+  assert.equal(await left(kept), 0);
+  assert.equal(text.sent, true);
 });
 
 test("what is sent in one go is one write", { timeout: 20_000 }, async (t) => {

@@ -81,7 +81,8 @@ export interface IsotapeOptions {
   `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When a new tenant needs a process and `maxProcesses` exist, the longest idle one is ended; if none is
-  idle, the run waits. If you have more active tenants than `maxProcesses`, many runs pay for starting a
+  idle, the run waits. While it waits for a process to end, others may use the free place in `maxRuns`.
+  If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
@@ -402,7 +403,7 @@ Whole numbers:
   operations, such as filling an enormous array, do not react. After one second the run reports its limit
   all the same, and its process takes no new runs: the next ones go to a new process. The others in it have 10
   seconds to finish; those that do not are `'lost'`. Until then the program may go on, but only inside its isolate.
-- **Your service does not rely on the worker process for that.** One that does not end a run within 10 seconds
+- **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. It
   has 30 seconds more while it has not read all of the `input`.
 - **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
@@ -694,9 +695,12 @@ export interface CloseOptions {
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
   handed to it go to a new process. Nothing has to be reset.
-- **Your service dies.** The worker processes notice the closed pipe and end, programs included.
-- **In a worker thread of Node** an `Isotape` works too. Node ends its processes together with the thread; so
-  `close` it before the thread ends if its runs should finish.
+- **Your service dies**, or is killed. The operating system then ends the worker processes, programs included. A
+  program cannot prevent that, not even one that broke V8.
+- **In a worker thread of Node** an `Isotape` works too. Its worker processes belong to that thread: when the thread
+  ends, they are ended with everything in them, also while the rest of your service goes on. So always `await` its
+  `close` before the thread ends: that lets its runs finish, and without it the system keeps an entry of each ended
+  process until your service ends.
 - **Ctrl+C in a terminal** goes to your service only, so that it can still `close` in peace.
 
 ```ts
