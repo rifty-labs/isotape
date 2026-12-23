@@ -52,6 +52,10 @@ impl Setup {
 ///
 /// **The setup is trusted.** What it leaves is there in every program that starts from the state.
 ///
+/// It finds what a program finds, except for what V8 adds when a program starts. Its clocks count from its
+/// own start. Handlers it sets with `isotape.onUnhandledRejection` and `isotape.onMissingImport` are called
+/// while it runs and stay set in every program.
+///
 /// **It needs a process of its own**, one that runs no program:
 ///
 /// - V8 cannot store everything, and ends the process over most of what it cannot. The reason that is
@@ -74,6 +78,10 @@ pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
 const CANNOT_KEEP: &str = "V8 cannot keep what the setup left. The usual cause is an `Intl` object, such as an \
      `Intl.NumberFormat`, or a `FinalizationRegistry` with an object that is gone. Create it on first use \
      instead. V8 says";
+
+/// Programs count the ids of their timers from 1. What the setup left may still know an id of its own, and
+/// must not clear a timer of the program with it. A program would first have to start as many as this.
+const TIMER_IDS: u32 = 1 << 30;
 
 /// What the setup left.
 enum Left {
@@ -190,13 +198,10 @@ fn evaluate(
         return Some((control.finish()?, nothing));
     };
     watchdog::add(running, started);
-    scope.set_slot(RefCell::new(RunState::new(
-        &setup.limits,
-        // It shares its process with nobody.
-        false,
-        running.clone(),
-        started,
-    )));
+    // It shares its process with nobody, so its clocks need not be coarse.
+    let mut state = RunState::new(&setup.limits, false, running.clone(), started);
+    state.timers.count_from(TIMER_IDS);
+    scope.set_slot(RefCell::new(state));
     let left = match run_code(scope, setup, control) {
         Ok(()) => what_it_left(scope, added_late),
         Err(End::Error(error)) => Left::Failed(error),

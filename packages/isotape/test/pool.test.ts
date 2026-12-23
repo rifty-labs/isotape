@@ -57,6 +57,30 @@ test("in `shared-process` all have one", time, async (t) => {
   assert.equal(workers().length, 1);
 });
 
+test("only in `shared-process` all clocks of a program go in steps of 0.1 ms, also from a prepared state", time, async (t) => {
+  const setup = `
+    const { performance } = globalThis;
+    globalThis.fine = () => {
+      let fine = 0;
+      for (let i = 0; i < 1000; i++) {
+        if (Temporal.Now.instant().epochNanoseconds % 100000n) fine++;
+        const now = performance.now();
+        if (Math.round(now * 10) / 10 !== now) fine++;
+      }
+      return fine > 0;
+    };`;
+  for (const placement of ["process-per-tenant", "shared-process"] as const) {
+    const { isotape, run } = open(t, { placement });
+    const environment = await isotape.prepare({ trustedCode: setup });
+    const results = [
+      await run("a", { code: `${setup} export default fine()` }),
+      await run("b", { code: "export default fine()", environment }),
+    ];
+    const isFine = placement === "process-per-tenant";
+    assert.deepEqual(results.map((result) => result.status === "ok" && result.value), [isFine, isFine], placement);
+  }
+});
+
 test("more runs than fit into one process all come through", time, async (t) => {
   const { run } = open(t, { placement: "shared-process", maxRuns: 40 });
   const results = await Promise.all(Array.from({ length: 40 }, (_, i) => run(`tenant ${i}`)));

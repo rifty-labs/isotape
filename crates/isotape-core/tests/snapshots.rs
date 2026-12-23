@@ -165,6 +165,52 @@ fn handlers_the_setup_has_set_stay_set_in_every_run() {
     }
 }
 
+/// The same as in a program, and told while the setup runs.
+#[test]
+fn a_setup_has_all_that_a_program_finds() {
+    let ended = prepare(
+        Setup::new(
+            "isotape.onUnhandledRejection((reason) => console.log('rejected', reason));
+             isotape.onMissingImport((name) => console.warn('missing', name));
+             Promise.reject(1);
+             await import('nothing').catch(() => {});
+             await new Promise((resolve) => setTimeout(resolve, 2));
+             await new Promise(queueMicrotask);
+             console.log(performance.now() >= 2, Date.now() - performance.timeOrigin < 60000);
+             console.log(crypto.getRandomValues(new Uint8Array(9)).some((byte) => byte > 0));
+             console.log(new TextDecoder().decode(new TextEncoder().encode('é')));",
+        )
+        .limits(small()),
+    );
+    assert!(
+        matches!(ended.outcome, Outcome::Environment(_)),
+        "{ended:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ended.stdout),
+        "rejected 1\ntrue true\ntrue\né\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&ended.stderr), "missing nothing\n");
+}
+
+/// A helper that waits a moment before it does something clears the last timer it has started, also when
+/// that one was the setup's and is long over.
+#[test]
+fn a_timer_of_the_setup_has_the_id_of_none_in_a_program() {
+    let snapshot = state(
+        "let last;
+         globalThis.later = (job) => { clearTimeout(last); last = setTimeout(job, 0); };
+         await new Promise(later);",
+    );
+    let program = Program::new(
+        "const own = new Promise((resolve) => setTimeout(resolve, 1, 'own'));
+         const none = new Promise((resolve) => setTimeout(resolve, 50, 'cleared'));
+         later(() => {});
+         export default await Promise.race([own, none])",
+    );
+    assert_value(&program.snapshot(&snapshot), "\"own\"");
+}
+
 #[test]
 fn a_setup_that_fails_gives_its_error() {
     for (source, expected) in [

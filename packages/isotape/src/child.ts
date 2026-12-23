@@ -39,6 +39,7 @@ export class Child {
 
   readonly #owner: ChildOwner;
   readonly #binary: string;
+  readonly #shared: boolean;
   readonly #noteShown: number;
   /** None before its start, or if the system refused it. */
   #process: ChildProcess | undefined;
@@ -57,9 +58,14 @@ export class Child {
   #noteBytes = 0;
   #gone = false;
 
-  /** It can be given messages at once, and the system starts it with `launch`. `noteShown` is how much of its last line may stand in a reason. */
-  constructor(binary: string, owner: ChildOwner, noteShown = NOTE_SHOWN) {
+  /**
+   * It can be given messages at once, and the system starts it with `launch`. `shared` says that tenants who do not
+   * trust each other will have programs in it: the worker gives those coarse clocks. `noteShown` is how much of its
+   * last line may stand in a reason.
+   */
+  constructor(binary: string, shared: boolean, owner: ChildOwner, noteShown = NOTE_SHOWN) {
     this.#binary = binary;
+    this.#shared = shared;
     this.#owner = owner;
     this.#noteShown = noteShown;
     this.outbox.send(this.session.hello(), []);
@@ -71,7 +77,7 @@ export class Child {
     this.#launched = true;
     this.#startedAt = performance.now();
     try {
-      this.#process = inNoContext(launch, this.#binary);
+      this.#process = inNoContext(launch, this.#binary, this.#shared);
     } catch (error) {
       this.#failed(error);
       return;
@@ -226,8 +232,8 @@ export class Child {
   }
 }
 
-function launch(binary: string): ChildProcess {
-  return spawn(binary, ["serve"], {
+function launch(binary: string, shared: boolean): ChildProcess {
+  return spawn(binary, shared ? ["serve", "--shared-process"] : ["serve"], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { TZ: "UTC", LC_ALL: "en_US.UTF-8" },
     cwd: "/",

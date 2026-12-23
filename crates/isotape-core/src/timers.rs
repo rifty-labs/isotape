@@ -44,6 +44,11 @@ impl<T: Clone> Timers<T> {
         }
     }
 
+    /// The next timers get ids above `id`.
+    pub(crate) fn count_from(&mut self, id: u32) {
+        self.last_id = id;
+    }
+
     pub(crate) fn start(
         &mut self,
         due: Instant,

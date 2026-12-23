@@ -1,11 +1,10 @@
 # API reference
 
 This API is being built. `run`, `prepare` and `close` work from this repository; there is no package to install.
-Not there yet: `shareBytes`, `cacheDirectory`, and in the program `console`, timers
-and the rest of [what a program finds](#what-a-program-finds). The service refuses its part of these with
-`ISOTAPE_BAD_OPTION`. Also not there yet: isotape does not watch how much memory a worker process keeps or how far
-it grows, and starts none ahead of time; and it keeps the source texts of programs, but not their compiled form, so
-each run compiles its own. For a first look, read the [README](../README.md).
+Not there yet: `shareBytes` and `cacheDirectory`; the service refuses them with `ISOTAPE_BAD_OPTION`. Also not
+there yet: isotape does not watch how much memory a worker process keeps or how far it grows, and starts none ahead
+of time; and it keeps the source texts of programs, but not their compiled form, so each run compiles its own. For a
+first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -591,7 +590,9 @@ const result = await isotape.run({
   `modules` of the run. So import in the setup what your functions need.
 - A program can change its copy, for instance replace `formatPrice` or `Array.prototype.map`. The
   next run gets the original again.
-- Setup may use `await` at the top level. It has no `host` and no `input`. Of what it prints, 1 MiB is kept.
+- Setup may use `await` at the top level. It has no `host` and no `input`. It finds
+  [what a program finds](#what-a-program-finds), except for the names below: also `console`, timers, clocks and
+  random numbers. Of what it prints, 1 MiB is kept.
   If the setup fails, that is in `output` of the error, unless the process ended with it; the message says so then.
 - **What setup does not have:** `WebAssembly`, `SharedArrayBuffer`, `Temporal`, `Date.prototype.toTemporalInstant`,
   and the newest functions of iterators: `Iterator.concat`, `Iterator.zip`, `Iterator.zipKeyed`,
@@ -621,8 +622,9 @@ const result = await isotape.run({
   each run then takes its own copy inside its `heapMiB` and `buffersMiB`. Limits too small for that reject
   `ISOTAPE_BAD_OPTION` with the least that works. Loading the copy happens before the program starts: it
   counts toward no time limit, and `usage` does not show it.
-- What setup computes from the clock or from randomness is the same in every run. The functions
-  themselves (`Date.now`, `Math.random`) work afresh in each run, also where setup kept a reference.
+- What setup computes from the clock or from randomness is the same in every run: a key from
+  `crypto.getRandomValues` too, and every tenant can read it. The functions themselves (`Date.now`, `Math.random`,
+  `performance.now`, `crypto.getRandomValues`) work afresh in each run, also where setup kept a reference.
 - An environment belongs to the `Isotape` that made it. Another one refuses it with `ISOTAPE_BAD_OPTION`.
 - `close()` lets setups finish, waiting ones too. With `cancelRuns: true` it ends all of them, and `prepare` rejects
   `ISOTAPE_CLOSED`.
@@ -777,7 +779,7 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 | `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep and the first 100 entries of each, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
 | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before, but does not wait for what an `async` callback awaits. At most 10 000 wait at a time, one more is a `RangeError` |
 | `queueMicrotask` | an exception in the callback ends the run with that error; it is not a rejection |
-| `performance.now()`, `performance.timeOrigin` | counted from the start of the program. In `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
+| `performance.now()`, `performance.timeOrigin` | counted from the start of the program, or of the setup while that runs. In `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
 | `crypto.getRandomValues()` | fit for secrets, for an array of any size; `Math.random()` never is |
 | `TextEncoder`, `TextDecoder` | UTF-8 only; another encoding is a `RangeError` |
 | `isotape` | see below |

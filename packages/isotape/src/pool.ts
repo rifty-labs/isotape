@@ -303,7 +303,7 @@ export class Pool implements Owner, StateOwner {
     let process = this.#turns.open.get(domain);
     const isNew = process === undefined;
     if (process === undefined) {
-      process = new WorkerProcess(this.#binary, domain, this);
+      process = new WorkerProcess(this.#binary, this.#options.shared, domain, this);
       this.#turns.open.set(domain, process);
       this.#processes.add(process);
       if (instead !== undefined) {

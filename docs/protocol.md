@@ -90,7 +90,8 @@ between or in the middle of messages, and the worker ends. Should a program that
 kills it: the worker asked for this at its start.
 
 **The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
-only `TZ` and `LC_ALL`. Descriptor 2 is for people, one line about why the process ends. The service reads it
+only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
+their clocks go in steps of 0.1 ms. A setup is sent to one without it. Descriptor 2 is for people, one line about why the process ends. The service reads it
 as hostile text, and kills a process that writes more than 64 KiB there.
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond it

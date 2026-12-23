@@ -1,9 +1,8 @@
 # isotape
 
 > **This API is being built.** There is no package to install. The first three examples below run from this
-> repository; `shareBytes`, and `console` and timers in programs do not exist yet, and each run compiles its
-> program anew. The text is what the code is being written to, and now is the right moment to say
-> that something reads badly.
+> repository; `shareBytes` does not exist yet, and each run compiles its program anew. The text is what the
+> code is being written to, and now is the right moment to say that something reads badly.
 
 isotape runs JavaScript you did not write and do not trust, from inside your Node service. You give it
 a program; you get back its result, its error, or the limit it reached.

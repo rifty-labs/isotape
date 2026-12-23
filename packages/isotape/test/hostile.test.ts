@@ -116,7 +116,7 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone: () => gone.resolve() };
-  const worker = new WorkerProcess(attacker(name), "a", owner);
+  const worker = new WorkerProcess(attacker(name), false, "a", owner);
   worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
@@ -407,7 +407,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
   const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone() {} };
-  const worker = new WorkerProcess(attacker("endless"), "a", owner);
+  const worker = new WorkerProcess(attacker("endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 } }), 0);

@@ -93,10 +93,10 @@ export class WorkerProcess implements ChildOwner, Place {
   #awake = true;
 
   /** It takes runs at once, and the system starts it with `launch`. */
-  constructor(binary: string, domain: string, owner: Owner) {
+  constructor(binary: string, shared: boolean, domain: string, owner: Owner) {
     this.domain = domain;
     this.#owner = owner;
-    this.#child = new Child(binary, this);
+    this.#child = new Child(binary, shared, this);
   }
 
   launch(): void {
