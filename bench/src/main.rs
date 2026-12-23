@@ -14,7 +14,7 @@ use std::process::{ExitCode, Stdio};
 
 use driver::{Engine, Plan, SIDES};
 use machine::{Load, Others, ask, ask_all, command, hand_on};
-use report::{Build, FORMAT, Measured, Report, Side};
+use report::{Build, FORMAT, Limits, Measured, Report, Side};
 use scenarios::Scenario;
 
 const USAGE: &str = "\
@@ -117,8 +117,8 @@ const TRIAL: Plan = Plan {
     ..FULL
 };
 
-/// A run gives up when this many launches were disturbed.
-const MOST_THROWN_AWAY: usize = 20;
+/// So many launches may be disturbed and done again. One more ends the run without a result.
+pub const MOST_THROWN_AWAY: usize = 20;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -156,7 +156,7 @@ fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
 /// A strict run writes a valid result or none. The other kind always says why it is not valid.
 fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), String> {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    let started = ask("date", &["-u", "+%Y-%m-%dT%H%MZ"])?;
+    let started = ask("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"])?;
     let commit = ask("git", &["rev-parse", "HEAD"])?;
     let mut complaints = Vec::new();
     if let Some(complaint) = changed_files()? {
@@ -169,6 +169,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             file.display()
         ));
     }
+    // Before the builds, which take minutes.
+    complaints.extend(sys::obstacle()?);
     if strict && !complaints.is_empty() {
         return Err(complaints.join("; "));
     }
@@ -199,12 +201,16 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                     launches: Vec::new(),
                 })
                 .collect();
+            let mut samples_per_launch = 0;
             let mut number = 0;
             while number < plan.launches {
                 let before = sys::ticks()?;
                 let launch = driver::launch(program, scenario, &plan, number)?;
                 let others = sys::ticks()?.others_since(&before);
-                let trouble = sys::trouble()?;
+                let slowed_down = match sys::obstacle()? {
+                    Some(obstacle) => Some(obstacle),
+                    None => sys::heat()?,
+                };
                 for identity in &launch.identities {
                     driver::verify(identity, v8.features.contains(&"ptrcomp"))?;
                 }
@@ -212,9 +218,9 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                 {
                     return Err("V8 or its flags changed during the run".into());
                 }
-                if others.is_too_much() || trouble.is_some() {
-                    let reason = match &trouble {
-                        Some(trouble) => trouble.clone(),
+                if others.is_too_much() || slowed_down.is_some() {
+                    let reason = match &slowed_down {
+                        Some(reason) => reason.clone(),
                         None => format!("others took {others}"),
                     };
                     thrown_away += 1;
@@ -226,7 +232,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                     }
                     if strict {
                         eprintln!("{reason}; once more");
-                        if trouble.is_some() {
+                        if slowed_down.is_some() {
                             // It does not go away while we work.
                             machine::wait_for_quiet()?;
                         }
@@ -234,6 +240,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                     }
                 }
                 others_at_most = others_at_most.or_worse(others);
+                samples_per_launch = launch.samples;
                 for (side, median) in sides.iter_mut().zip(launch.medians) {
                     side.launches.push(median);
                 }
@@ -242,6 +249,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             measured.push(Measured {
                 id: scenario.id.clone(),
                 title: scenario.title.clone(),
+                samples_per_launch,
                 sides,
             });
         }
@@ -275,6 +283,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         platform: platform.clone(),
         rustc: ask("rustc", &["--version"])?,
         machine: sys::facts()?,
+        plan,
+        limits: Limits::now(),
         load,
         launches_thrown_away: thrown_away,
         others_at_most,
@@ -287,7 +297,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         target_directory()
     };
     let name = if strict {
-        format!("{started}-{platform}-{}", &commit[..8])
+        // Not every system takes a colon in the name of a file.
+        format!("{}-{platform}-{}", started.replace(':', ""), &commit[..8])
     } else {
         "trial".into()
     };

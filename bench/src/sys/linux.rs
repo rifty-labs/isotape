@@ -12,19 +12,45 @@ pub fn facts() -> Result<Machine, String> {
         let (key, value) = line.split_once(':')?;
         (key.trim() == "model name").then(|| value.trim().to_owned())
     });
-    // Virtual machines often have none.
-    let governor = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
-    let governor = governor.map_or_else(|_| "unknown".into(), |text| text.trim().to_owned());
     Ok(Machine {
         processor: models.next().unwrap_or_else(|| "unknown".into()),
         processors: thread::available_parallelism().map_or(1, usize::from),
-        power: format!("governor {governor}"),
+        power: power(|file| fs::read_to_string(format!("/sys/devices/system/cpu/{file}")).ok()),
         system: format!("Linux {}", read("/proc/sys/kernel/osrelease")?.trim()),
     })
 }
 
-/// The governor is in the facts. Heat is not looked at: Linux has no one answer for it.
-pub fn trouble() -> Result<Option<String>, String> {
+/// How the processors are set: what Linux says, under its own names, and not what we make of it.
+/// The same word means different things with different drivers, and one setting can overrule
+/// another. `cpu0` stands for all processors.
+fn power(read: impl Fn(&str) -> Option<String>) -> String {
+    let settings = [
+        "cpu0/cpufreq/scaling_driver",
+        "cpu0/cpufreq/scaling_governor",
+        "cpu0/cpufreq/energy_performance_preference",
+        "cpu0/cpufreq/scaling_max_freq",
+        "cpu0/cpufreq/boost",
+        "cpufreq/boost",
+        "intel_pstate/no_turbo",
+    ];
+    let told = settings
+        .iter()
+        .filter_map(|file| Some(format!("{file} {}", read(file)?.trim())));
+    let told: Vec<String> = told.collect();
+    if told.is_empty() {
+        // Virtual machines often have none.
+        return "unknown".into();
+    }
+    told.join(", ")
+}
+
+/// How the processors are set is in the facts.
+pub fn obstacle() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+/// Not looked at: Linux has no one answer for it.
+pub fn heat() -> Result<Option<String>, String> {
     Ok(None)
 }
 
@@ -107,6 +133,21 @@ impl SharedBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A power profile turns boost off for each processor and leaves the setting for all alone.
+    #[test]
+    fn a_result_has_every_setting_under_the_name_linux_gives_it() {
+        let power = power(|file| {
+            let off = file == "cpu0/cpufreq/boost";
+            Some(if off { "0\n" } else { "1\n" }.into())
+        });
+        assert_eq!(
+            power,
+            "cpu0/cpufreq/scaling_driver 1, cpu0/cpufreq/scaling_governor 1, \
+             cpu0/cpufreq/energy_performance_preference 1, cpu0/cpufreq/scaling_max_freq 1, \
+             cpu0/cpufreq/boost 0, cpufreq/boost 1, intel_pstate/no_turbo 1"
+        );
+    }
 
     #[test]
     fn work_of_others_is_what_is_busy_and_not_ours() {
