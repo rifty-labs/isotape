@@ -592,6 +592,7 @@ const result = await isotape.run({
   when the setup deleted them. Look them up on first use; to take them away from programs, delete them in
   the run, before the program's code. Do not assign to these names in the setup. V8 adds its own all the
   same: a program can still reach the real `WebAssembly`, and a filled-in `Iterator` function makes V8 fail.
+- Setup can have 128 resizable `ArrayBuffer`s at a time, like a program. One more is a `RangeError`.
 - **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`, an
   `ArrayBuffer` with a `maxByteLength` of 4 GiB or more, timers still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error`, `Iterator`,
   `Iterator.prototype` or `globalThis`. Do those on first use too. V8 has more it cannot keep, and it

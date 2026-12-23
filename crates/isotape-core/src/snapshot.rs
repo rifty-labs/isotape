@@ -17,8 +17,9 @@ use crate::{Error, engine, pages, wasm};
 /// The state of a context after some source ran in it. Programs start from it instead of
 /// running that source again. Cheap to clone.
 ///
-/// The source is trusted: it runs without limits, and whatever it leaves behind is there in
-/// every program that starts from the snapshot.
+/// The source is trusted: it runs without limits of time or memory, and whatever it leaves behind is there in
+/// every program that starts from the snapshot. One limit is that of programs: 128 resizable `ArrayBuffer`s at
+/// a time, and 1 TiB of addresses for them together. One more is a `RangeError`.
 ///
 /// ```
 /// use isotape_core::{Program, Snapshot};
