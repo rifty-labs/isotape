@@ -62,7 +62,8 @@ export interface IsotapeOptions {
 - The constructor starts nothing. The first `run`, `prepare` or `shareBytes` starts a process.
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
-  `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
+  `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
+  Apple silicon.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
   the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
   the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for

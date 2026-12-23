@@ -2,12 +2,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunResult } from "isotape";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { isKnown, until, workers } from "./processes.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
@@ -49,7 +48,7 @@ test("a process killed while idle is not noticed", time, async (t) => {
   await run("a");
   const worker = kill();
   // Until this process, its parent, has looked.
-  await until(() => !existsSync(`/proc/${worker}`));
+  await until(() => !isKnown(worker));
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -247,12 +246,5 @@ test("the worker processes end with the service, also one with a program in a lo
   const ids = line.toString().trim().split(",").map(Number);
   assert.equal(ids.length, 2);
   service.kill("SIGKILL");
-  const lives = (id: number) => {
-    try {
-      return process.kill(id, 0);
-    } catch {
-      return false;
-    }
-  };
-  await until(() => !ids.some(lives));
+  await until(() => !ids.some(isKnown));
 });

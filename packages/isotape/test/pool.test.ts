@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
-import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { Isotape, type IsotapeOptions, type Limits, type RunOptions } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -11,7 +10,7 @@ import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { groupOf, until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
@@ -44,8 +43,7 @@ test("each tenant has a process of its own, and keeps it", time, async (t) => {
 test("a process is in a group of its own, so Ctrl+C in a terminal does not reach it", time, async (t) => {
   await open(t).run("a");
   const [worker] = workers();
-  // `pid (name) state parent group …`
-  assert.equal(readFileSync(`/proc/${worker}/stat`, "utf8").split(") ")[1]!.split(" ")[2], String(worker));
+  assert.equal(groupOf(worker!), worker);
 });
 
 test("in `shared-process` all have one", time, async (t) => {

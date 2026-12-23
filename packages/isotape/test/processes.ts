@@ -1,20 +1,57 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
+interface Process {
+  id: number;
+  program: string;
+  parent: number;
+  group: number;
+}
+
+/** The processes there are. One that has ended is none, even if its parent has not looked yet. */
+function processes(): Process[] {
+  if (process.platform === "linux") return readdirSync("/proc").flatMap((name) => (/^\d+$/.test(name) ? look(name) : []));
+  const lines = execFileSync("/bin/ps", ["-Axo", "pid=,ppid=,pgid=,stat=,ucomm="], { encoding: "utf8" });
+  return lines.split("\n").flatMap((line) => {
+    const [, id, parent, group, state, program] = /^ *(\d+) +(\d+) +(\d+) +(\S+) +(.*?) *$/.exec(line) ?? [];
+    if (program === undefined || state!.startsWith("Z")) return [];
+    return [{ id: Number(id), program, parent: Number(parent), group: Number(group) }];
+  });
+}
+
+/** Without starting `ps`: that takes longer than some of what the tests look at. */
+function look(id: string): Process[] {
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${id}/stat`, "utf8");
+  } catch {
+    return []; // It ended meanwhile.
+  }
+  // `pid (name) state parent group …`. One that is just ending has the group -1.
+  const [, program, state, parent, group] = /^\d+ \((.*)\) (\S) (\d+) (-?\d+)/s.exec(stat)!;
+  return state === "Z" ? [] : [{ id: Number(id), program: program!, parent: Number(parent), group: Number(group) }];
+}
+
 /** The ids of the worker processes this process has started and that have not ended. */
 export function workers(): number[] {
-  return readdirSync("/proc").flatMap((name) => {
-    if (!/^\d+$/.test(name)) return [];
-    let stat: string;
-    try {
-      stat = readFileSync(`/proc/${name}/stat`, "utf8");
-    } catch {
-      return []; // It ended meanwhile.
-    }
-    // `pid (name) state parent …`. A zombie has ended: only its parent has not looked yet.
-    const [, program, state, parent] = /^\d+ \((.*)\) (\S) (\d+)/s.exec(stat)!;
-    return program === "isotape-worker" && state !== "Z" && Number(parent) === process.pid ? [Number(name)] : [];
-  });
+  return processes()
+    .filter(({ program, parent }) => program === "isotape-worker" && parent === process.pid)
+    .map(({ id }) => id);
+}
+
+/** The group a process is in. */
+export function groupOf(id: number): number | undefined {
+  return processes().find((one) => one.id === id)?.group;
+}
+
+/** Whether the system still knows a process. It does until the parent has looked how it ended. */
+export function isKnown(id: number): boolean {
+  try {
+    return process.kill(id, 0);
+  } catch {
+    return false;
+  }
 }
 
 /** Resolves when `reached` is true. A test that waits in vain ends by its own time limit. */
