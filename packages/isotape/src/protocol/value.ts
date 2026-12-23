@@ -48,10 +48,15 @@ type Path = (string | number)[];
 
 /**
  * Appends `value` to the message. Throws `ValueError` for anything outside the table "Values" in
- * docs/api.md, and runs no getter of the value.
+ * docs/api.md, and runs no getter of the value. After an error the message is dropped.
  */
 export function writeValue(writer: Writer, value: unknown, sharedBytesId: SharedBytesId): void {
-  write(writer, value, sharedBytesId, []);
+  try {
+    write(writer, value, sharedBytesId, []);
+  } catch (error) {
+    writer.drop();
+    throw error;
+  }
 }
 
 function write(writer: Writer, value: unknown, shared: SharedBytesId, path: Path): void {

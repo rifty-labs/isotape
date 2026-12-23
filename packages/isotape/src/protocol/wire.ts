@@ -33,10 +33,15 @@ export class Writer {
 
   /** Starts a message. One that was started and not finished is dropped. */
   begin(): void {
-    this.#dropLarge();
-    this.#position = this.#start;
+    this.drop();
     this.#reserve(HEADER_BYTES);
     this.#position += HEADER_BYTES;
+  }
+
+  /** Forgets the message that was started. */
+  drop(): void {
+    this.#dropLarge();
+    this.#position = this.#start;
   }
 
   /** The message, with `HEADER_BYTES` of room in front. */

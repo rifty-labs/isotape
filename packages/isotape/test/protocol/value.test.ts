@@ -297,29 +297,37 @@ test("a message grown by uneven pieces is copied less than twice", (t) => {
   for (const [i, size] of sizes.entries()) assert.ok(size >= 2 * (sizes[i - 1] ?? 65_536), sizes.join(" "));
 });
 
-test("the buffer of a large message is not kept", async () => {
+test("the buffer of a large message is not kept", async (t) => {
+  const allocate = Buffer.allocUnsafeSlow;
+  t.after(() => (Buffer.allocUnsafeSlow = allocate));
+  const buffers: WeakRef<ArrayBufferLike>[] = [];
+  Buffer.allocUnsafeSlow = (size) => {
+    const buffer = allocate(size);
+    if (size > 65_536) buffers.push(new WeakRef(buffer.buffer));
+    return buffer;
+  };
   const writer = new Writer();
-  const next = () => {
+  const large = new Array(100_000).fill(0.5);
+  const write = () => {
     writer.begin();
-    writeValue(writer, 1, () => undefined);
-    return writer.finish().buffer.byteLength;
+    writeValue(writer, large, () => undefined);
+    writer.finish();
   };
-  const large = () => {
+  const refuse = () => {
     writer.begin();
-    writeValue(writer, new Array(100_000).fill(0.5), () => undefined);
-    return new WeakRef(writer.finish().buffer);
+    assert.throws(() => writeValue(writer, [large, new Map()], () => undefined), ValueError);
   };
-  // Not even until the next message: there may be none for long.
-  const buffer = large();
-  await new Promise((resolve) => setImmediate(resolve));
   setFlagsFromString("--expose-gc");
-  (runInNewContext("gc") as () => void)();
-  assert.ok(buffer.deref() === undefined, "the writer keeps it");
-  assert.equal(next(), 65_536);
-  // Nor that of one that was refused.
-  writer.begin();
-  assert.throws(() => writeValue(writer, [new Uint8Array(100_000), new Map()], () => undefined), ValueError);
-  assert.equal(next(), 65_536);
+  const gc = runInNewContext("gc") as () => void;
+  for (const work of [write, refuse]) {
+    buffers.length = 0;
+    work();
+    // Not even until the next message: there may be none for long.
+    await new Promise((resolve) => setImmediate(resolve));
+    gc();
+    assert.equal(buffers.length, 4);
+    assert.ok(buffers.every((buffer) => buffer.deref() === undefined), `kept after ${work.name}`);
+  }
 });
 
 test("bytes have their real length, whatever `length` says", () => {
