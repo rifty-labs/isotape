@@ -1,6 +1,7 @@
 # A run is dear by how often it does these, so each is counted: `src/counts.rs` calls them.
 disallowed-methods = [
     { path = "v8::Isolate::new", reason = "use `counts::isolate`" },
+    { path = "v8::Isolate::new_with_group", reason = "count it in `counts`" },
     { path = "v8::Isolate::snapshot_creator", reason = "use `counts::snapshot_creator`" },
     { path = "v8::Isolate::snapshot_creator_from_existing_snapshot", reason = "count it in `counts`" },
     { path = "v8::Context::new", reason = "use `counts::context`" },

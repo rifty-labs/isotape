@@ -93,12 +93,7 @@ pub fn launch(
             for sample in 0..=plan.processes_per_turn {
                 let started = Instant::now();
                 let mut engine = Engine::start(program, SIDES[side].engine, scenario)?;
-                let taken = engine.samples(1)?;
-                // A service is up long before. It says itself how long a first run took it.
-                let elapsed = match SIDES[side].engine {
-                    CLIENT => taken[0],
-                    _ => started.elapsed().as_nanos() as f64,
-                };
+                let elapsed = engine.first_run(started)?;
                 let identity = engine.identity()?;
                 engine.finish()?;
                 if *identities[side].get_or_insert_with(|| identity.clone()) != identity {
@@ -201,6 +196,8 @@ fn describe(identity: &Identity) -> String {
 /// A running engine. See `engine/mod.rs` for what it understands.
 pub struct Engine {
     name: String,
+    /// A service is up long before, so its engine says itself how long a first run took.
+    times_first_run: bool,
     process: Child,
     commands: Option<ChildStdin>,
     answers: BufReader<ChildStdout>,
@@ -231,6 +228,7 @@ impl Engine {
         let answers = process.stdout.take().expect("asked for a pipe above");
         let mut engine = Self {
             name: format!("{side} in \"{}\"", scenario.title),
+            times_first_run: side == CLIENT,
             process,
             commands,
             answers: BufReader::new(answers),
@@ -247,6 +245,17 @@ impl Engine {
         } else {
             Err(format!("{} gave a wrong number of samples", self.name))
         }
+    }
+
+    /// The nanoseconds up to the end of the first run, since `started`: just before this engine was.
+    pub fn first_run(&mut self, started: Instant) -> Result<f64, String> {
+        let taken = self.samples(1)?;
+        if self.times_first_run {
+            return Ok(taken[0]);
+        }
+        // The answer comes after more than the run: the isolate may have been taken down since.
+        let late: f64 = self.ask("late")?;
+        Ok(started.elapsed().as_nanos() as f64 - late)
     }
 
     pub fn identity(&mut self) -> Result<Identity, String> {
