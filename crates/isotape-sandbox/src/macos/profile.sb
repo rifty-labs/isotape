@@ -70,6 +70,8 @@
   ; Carries the routines below. It could carry a message to anyone this process has a right to send
   ; to, so there must be none: `ports.rs`.
   MSC_mach_msg2_trap
+  ; `malloc`, for the memory it lends the kernel: see the routines below.
+  MSC_mach_vm_reclaim_update_kernel_accounting_trap
   MSC_swtch_pri MSC_syscall_thread_switch))
 
 ; Routines of the kernel that are called by message.
