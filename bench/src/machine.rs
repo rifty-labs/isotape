@@ -1,5 +1,6 @@
 //! What the machine is, and whether anything else runs on it.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::process::Command;
@@ -197,16 +198,36 @@ pub fn wait_for_quiet() -> Result<Load, String> {
     }
 }
 
-/// The first line a command prints.
-pub fn ask(command: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(command)
+/// What a program started by the harness gets of the caller's environment. A result would not
+/// show the rest, and much of it changes what is measured: `RUSTFLAGS`, `V8_FORCE_DEBUG`,
+/// `GIT_DIR`, `LD_PRELOAD`.
+const KEPT: [&str; 5] = [
+    "PATH",
+    "HOME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+];
+
+/// How the harness starts every other program.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let kept = KEPT.iter();
+    let kept = kept.filter_map(|name| Some((name, std::env::var_os(name)?)));
+    let mut command = Command::new(program);
+    command.env_clear().envs(kept);
+    command
+}
+
+/// The first line a program prints.
+pub fn ask(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = command(program)
         .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
-        .map_err(|error| format!("cannot start {command}: {error}"))?;
+        .map_err(|error| format!("cannot start {program}: {error}"))?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("{command} {} failed: {why}", args.join(" ")));
+        return Err(format!("{program} {} failed: {why}", args.join(" ")));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(text.lines().next().unwrap_or_default().into())
@@ -239,6 +260,20 @@ mod tests {
         );
         let others = after.others_since(&before);
         assert_eq!((others.busy, others.stolen), (0.5, 0.1));
+    }
+
+    #[test]
+    fn a_program_gets_nothing_else_of_the_environment() {
+        // Cargo gives this test many variables of its own.
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        let output = command("env").output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let names: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.split('=').next())
+            .collect();
+        assert!(names.contains(&"PATH"), "{names:?}");
+        assert!(names.iter().all(|name| KEPT.contains(name)), "{names:?}");
     }
 
     #[test]

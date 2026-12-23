@@ -2,10 +2,11 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::Instant;
 
 use crate::engine::Identity;
+use crate::machine::command;
 use crate::scenarios::{Measure, Scenario};
 use crate::stats::median;
 
@@ -152,7 +153,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(program: &Path, side: &str, scenario: &Scenario) -> Result<Self, String> {
-        let mut process = Command::new(program)
+        let mut process = command(program)
             .args(["engine", side])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

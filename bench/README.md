@@ -12,7 +12,8 @@ It is not part of the test suite. CI only checks that it compiles and that every
 cargo run -p isotape-bench
 ```
 
-Needs linux-x64, a commit without local changes, and a quiet machine: close everything else first. It
+Needs linux-x64, a commit without local changes, no `config.toml` for cargo outside the repository (such as
+`~/.cargo/config.toml`), and a quiet machine: close everything else first. It
 builds isotape as it is released, once with pointer compression in V8 and once without, measures all
 scenarios for some minutes, prints the table and writes it to `results/`.
 
@@ -97,6 +98,8 @@ What the baseline does:
   one processor. Others are all other processes and, on a virtual machine, the time its host gave to somebody
   else ("stolen"). The harness waits up to 5 minutes for that, then gives up. What others take is checked again for
   every start. A disturbed one is thrown away and repeated; after 20 of them the run ends without a result.
+- **The build it says.** Compilers, git and the measured processes get none of your environment variables but the
+  few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
   version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants about 4. The
   run stops if the sides differ or if the answer does not fit the build. This matters because the `v8` crate keeps

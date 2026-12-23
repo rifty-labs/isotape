@@ -7,13 +7,12 @@ mod report;
 mod scenarios;
 mod stats;
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{ExitCode, Stdio};
 
 use driver::{Engine, Plan, SIDES};
-use machine::{Load, Machine, Others, Ticks, ask};
+use machine::{Load, Machine, Others, Ticks, ask, command};
 use report::{Build, FORMAT, Measured, Report, Side};
 use scenarios::Scenario;
 
@@ -82,6 +81,13 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     let mut complaints = Vec::new();
     if let Some(complaint) = changed_files()? {
         complaints.push(complaint);
+    }
+    if let Some(file) = cargo_settings(cargo_directories()) {
+        complaints.push(format!(
+            "cargo takes settings from {}, which can change the build and are not in the \
+             commit; move the file away for the run",
+            file.display()
+        ));
     }
     if strict && !complaints.is_empty() {
         return Err(complaints.join("; "));
@@ -236,9 +242,7 @@ fn build(features: &[&str]) -> Result<PathBuf, String> {
     };
     let directory = target_directory().join(name);
     eprintln!("building into {}", directory.display());
-    let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    as_released(&mut cargo, std::env::vars_os().map(|(name, _)| name));
-    let output = cargo
+    let output = command(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args(["build", "--locked", "--release", "--no-default-features"])
         .args([
             "-p",
@@ -264,16 +268,22 @@ fn build(features: &[&str]) -> Result<PathBuf, String> {
     programs.next_back().ok_or("cargo built no program".into())
 }
 
-/// Keeps the caller's own compiler settings out of the build: a result would not show them.
-fn as_released(cargo: &mut Command, environment: impl IntoIterator<Item = OsString>) {
-    // Cargo takes the first source of flags it finds. This is the first, before `RUSTFLAGS` and
-    // the configuration files.
-    cargo.env("CARGO_ENCODED_RUSTFLAGS", "");
-    for name in environment {
-        if name.to_string_lossy().starts_with("CARGO_PROFILE_") {
-            cargo.env_remove(name);
-        }
-    }
+/// Where cargo looks for settings outside the repository. Those inside belong to the commit.
+fn cargo_directories() -> impl Iterator<Item = PathBuf> {
+    let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let default = std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo"));
+    // The first two are bench/ and the root of the repository.
+    let above = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().skip(2);
+    let above = above.map(|directory| directory.join(".cargo"));
+    home.or(default).into_iter().chain(above)
+}
+
+/// The first file with settings for cargo in one of these directories.
+fn cargo_settings(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut files = directories
+        .into_iter()
+        .flat_map(|directory| ["config.toml", "config"].map(|name| directory.join(name)));
+    files.find(|file| file.exists())
 }
 
 fn show(file: &str) -> Result<(), String> {
@@ -312,36 +322,46 @@ fn check() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A new directory, gone again with all that is in it when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let name = format!("isotape-bench-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn a_new_file_is_a_change_even_if_git_is_set_to_hide_it() {
-        let repository = std::env::temp_dir().join(format!("bench-git-{}", std::process::id()));
-        fs::create_dir_all(&repository).unwrap();
+        let repository = Scratch::new("git");
         let git = |args: &[&str]| {
-            let mut git = Command::new("git");
-            let output = git.args(args).current_dir(&repository).output().unwrap();
+            let mut git = command("git");
+            let output = git.args(args).current_dir(&repository.0).output().unwrap();
             assert!(output.status.success(), "{output:?}");
             String::from_utf8(output.stdout).unwrap()
         };
         git(&["init", "--quiet"]);
         git(&["config", "status.showUntrackedFiles", "no"]);
-        fs::write(repository.join("build.rs"), "").unwrap();
-        let changes = git(CHANGES);
-        fs::remove_dir_all(&repository).unwrap();
-        assert_eq!(changes, "?? build.rs\n");
+        fs::write(repository.0.join("build.rs"), "").unwrap();
+        assert_eq!(git(CHANGES), "?? build.rs\n");
     }
 
     #[test]
-    fn a_build_takes_no_compiler_settings_from_the_environment() {
-        let mut cargo = Command::new("cargo");
-        let names = ["CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_HOME"];
-        as_released(&mut cargo, names.map(Into::into));
-        let changed: Vec<_> = cargo.get_envs().collect();
-        assert_eq!(
-            changed,
-            [
-                ("CARGO_ENCODED_RUSTFLAGS".as_ref(), Some("".as_ref())),
-                ("CARGO_PROFILE_RELEASE_OPT_LEVEL".as_ref(), None),
-            ]
-        );
+    fn settings_for_cargo_are_found_in_every_directory() {
+        let directory = Scratch::new("cargo");
+        let directories = || ["/nowhere".into(), directory.0.clone()];
+        assert_eq!(cargo_settings(directories()), None);
+        let file = directory.0.join("config.toml");
+        fs::write(&file, "").unwrap();
+        assert_eq!(cargo_settings(directories()), Some(file));
     }
 }
