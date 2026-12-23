@@ -154,10 +154,17 @@ fn a_flood_of_rejected_promises_reaches_the_heap_limit() {
 /// the wall time ends it: how full a heap is does not depend on how long collecting takes.
 #[test]
 fn garbage_just_below_the_heap_limit_reaches_the_wall_time() {
+    // Without pointer compression each object takes twice the room.
+    let groups = if cfg!(feature = "ptrcomp") {
+        57300
+    } else {
+        28100
+    };
     let report = hostile(
         "3000",
-        "const kept = [];
-         for (let i = 0; i < 57300; i++) {
+        &(format!("const groups = {groups};")
+            + "const kept = [];
+         for (let i = 0; i < groups; i++) {
            const part = [];
            for (let j = 0; j < 32; j++) part.push({ a: i, b: j, c: null });
            kept.push(part);
@@ -165,7 +172,7 @@ fn garbage_just_below_the_heap_limit_reaches_the_wall_time() {
          while (true) {
            const passing = [];
            for (let i = 0; i < 20000; i++) passing.push({ value: i });
-         }",
+         }"),
     );
     assert_limit(&report, "wall-time");
 }

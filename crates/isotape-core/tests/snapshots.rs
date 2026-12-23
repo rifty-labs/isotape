@@ -143,8 +143,8 @@ fn a_snapshot_larger_than_the_heap_limit_is_refused() {
     }
 }
 
-/// Loading this one, V8 collects garbage so often that by its own rule on time it may call the
-/// heap full below the limit. Writing it takes V8 a while.
+/// Loading this one, V8 collects garbage so often that by its default rule on time, which
+/// `engine.rs` turns off, it may call the heap full below the limit. Writing it takes V8 a while.
 #[test]
 fn a_very_large_snapshot_starts_with_what_it_needs() {
     assert_starts_with_what_it_needs(

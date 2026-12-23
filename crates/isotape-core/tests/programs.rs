@@ -226,17 +226,25 @@ fn a_program_without_any_wall_time_is_stopped_before_it_starts() {
 }
 
 /// It keeps about 97% of what the limit leaves for objects that stay, and goes on working. V8's
-/// own rule on time spent collecting garbage would end it.
+/// own rule on time spent collecting garbage, which `engine.rs` turns off, ends it in nearly
+/// every run.
 #[test]
 fn a_program_that_just_fits_its_heap_is_not_ended() {
-    let source = "const kept = [];
-         for (let i = 0; i < 114600; i++) {
+    // Without pointer compression each object takes twice the room.
+    let groups = if cfg!(feature = "ptrcomp") {
+        114600
+    } else {
+        57100
+    };
+    let source = format!("const groups = {groups};")
+        + "const kept = [];
+         for (let i = 0; i < groups; i++) {
            const part = [];
            for (let j = 0; j < 32; j++) part.push({ a: i, b: j, c: null });
            kept.push(part);
          }
          let sum = 0;
-         for (let round = 0; round < 30; round++) {
+         for (let round = 0; round < 100; round++) {
            const passing = [];
            for (let i = 0; i < 20000; i++) passing.push({ value: i });
            for (const { value } of passing) sum += value;
@@ -248,7 +256,7 @@ fn a_program_that_just_fits_its_heap_is_not_ended() {
         ..Limits::default()
     });
     let report = Worker::new().run(&program).unwrap();
-    assert_eq!(report.outcome, Outcome::Value(Some("5999700000".into())));
+    assert_eq!(report.outcome, Outcome::Value(Some("19999000000".into())));
 }
 
 #[test]
