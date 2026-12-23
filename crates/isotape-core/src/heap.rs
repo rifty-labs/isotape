@@ -167,6 +167,8 @@ pub(crate) struct Share {
     /// What may survive a collection of all garbage.
     most_survivors: usize,
     pages_after_stop: Cell<usize>,
+    /// The addresses it took when V8 first collected garbage after the stop.
+    at_stop: Cell<Option<usize>>,
     /// Everything the program starts from is there.
     has_begun: Cell<bool>,
     /// V8 is collecting garbage.
@@ -212,6 +214,7 @@ impl Share {
             since: Cell::new(0),
             most_survivors: limits.old_heap_bytes(),
             pages_after_stop: Cell::new(0),
+            at_stop: Cell::new(None),
             has_begun: Cell::new(false),
             is_collecting: Cell::new(false),
             refusal: Refusal::default(),
@@ -250,10 +253,7 @@ impl Share {
         let survived = self.count(isolate);
         self.is_collecting.set(false);
         if self.account.is_over() {
-            // Some functions of V8 do not stop when told, and what they make gets its pages while garbage is
-            // collected, when nothing can be refused.
-            let most = self.bytes + self.more.get() + AFTER_STOP;
-            if self.known_addresses.get() > most {
+            if self.has_begun.get() && self.has_grown_since_the_stop() {
                 return Then::Lose;
             }
         } else if all && survived > self.most_survivors {
@@ -261,6 +261,16 @@ impl Share {
             return Then::Stop;
         }
         Then::GoOn
+    }
+
+    /// Some functions of V8 do not stop when told, and what they make gets its pages while garbage is
+    /// collected, when nothing can be refused. Loading what a program starts from does not stop either. That is no
+    /// act of the program, so it is part of what was there at the stop.
+    fn has_grown_since_the_stop(&self) -> bool {
+        let now = self.known_addresses.get();
+        let at_stop = self.at_stop.get().unwrap_or(now);
+        self.at_stop.set(Some(at_stop));
+        now > at_stop.max(self.bytes + self.more.get()) + AFTER_STOP
     }
 
     /// See [`Refusal::is_last_try`].
