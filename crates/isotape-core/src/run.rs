@@ -564,38 +564,71 @@ mod tests {
     /// stack must not decide whether the other programs live.
     #[test]
     fn a_thread_can_be_lost_with_hardly_any_stack_left() {
-        const ALONE: &str = "ISOTAPE_TEST_ALONE";
-        if std::env::var_os(ALONE).is_none() {
-            // In a process of its own: nothing begins any more in one that has lost a thread, and
-            // other tests of this file's process want to run programs.
-            let name = "run::tests::a_thread_can_be_lost_with_hardly_any_stack_left";
-            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
-            let ended = alone
-                .args(["--exact", name])
-                .env(ALONE, "1")
-                .output()
-                .unwrap();
-            assert!(ended.status.success(), "{ended:?}");
-            let said = String::from_utf8_lossy(&ended.stdout).into_owned();
-            assert!(said.contains("1 passed"), "{said}");
+        if !is_alone("a_thread_can_be_lost_with_hardly_any_stack_left") {
             return;
         }
-        engine::start(engine::abort);
         for stack_left in (0..2000).step_by(16).chain((2000..8000).step_by(200)) {
-            let (said, hears) = mpsc::channel();
-            let limits = Limits::default();
-            let running = Arc::new(Running {
-                control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
-                output: SharedOutput::new(0),
-                claim: heap::Claim::new(limits.heap_bytes).unwrap(),
-                outlet: Box::new(Line(said)),
-            });
-            threads::run(Box::new(move || {
-                isolate::guarded(&running, || lose_with(stack_left));
-            }))
-            .unwrap();
+            let hears = on_a_thread(move |_| lose_with(stack_left));
             assert_eq!(hears.recv(), Ok("leaving"), "{stack_left}");
             assert_eq!(hears.recv(), Ok("ended"), "{stack_left}");
         }
+    }
+
+    /// `Intl.ListFormat` copies a list so, one small block for each text, and never looks whether it
+    /// should stop. With a ceiling for large blocks only, a heap of 64 MiB was enough to take 4 GB.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn small_blocks_have_a_ceiling_too() {
+        if !is_alone("small_blocks_have_a_ceiling_too") {
+            return;
+        }
+        for size in [100, 4000] {
+            let hears = on_a_thread(move |running| {
+                let _owner = malloc::Owner::enter(running.control.memory.clone());
+                for _ in 0..(700 << 20) / size {
+                    // SAFETY: plain use of `malloc`. The blocks stay, like the thread.
+                    black_box(unsafe { libc::malloc(size) });
+                }
+            });
+            // If the loop came to its end, there is nobody left to say anything.
+            assert_eq!(hears.recv(), Ok("leaving"), "{size}");
+            assert_eq!(hears.recv(), Ok("ended"), "{size}");
+        }
+    }
+
+    /// Whether this is a process for the test `name` alone. If not, runs it in one: nothing begins any
+    /// more in a process that has lost a thread, and other tests of this one want to run programs.
+    fn is_alone(name: &str) -> bool {
+        const ALONE: &str = "ISOTAPE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            engine::start(engine::abort);
+            return true;
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("run::tests::{name}")])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        assert!(ended.status.success(), "{ended:?}");
+        let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+        assert!(said.contains("1 passed"), "{said}");
+        false
+    }
+
+    /// Runs `body` where a program would run. What is said of the run can be heard.
+    fn on_a_thread(body: impl FnOnce(&Running) + Send + 'static) -> mpsc::Receiver<&'static str> {
+        let (said, hears) = mpsc::channel();
+        let limits = Limits::default();
+        let running = Arc::new(Running {
+            control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
+            output: SharedOutput::new(0),
+            claim: heap::Claim::new(limits.heap_bytes).unwrap(),
+            outlet: Box::new(Line(said)),
+        });
+        threads::run(Box::new(move || {
+            isolate::guarded(&running, || body(&running));
+        }))
+        .unwrap();
+        hears
     }
 }

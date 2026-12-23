@@ -38,7 +38,7 @@ pub struct Limits {
     /// `Atomics.waitAsync`, what is kept for each promise that was rejected and not handled, and
     /// about 100 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
     /// 256 MiB of it is stopped, as if it had reached this limit. If V8 does not stop it before it
-    /// asks for more than 512 MiB, the program is lost: see
+    /// asks for more than 512 MiB, or 576 in blocks of less than 8 KiB, the program is lost: see
     /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
     /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
     /// the largest first, until the others fit.

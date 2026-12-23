@@ -60,9 +60,13 @@ const STOP_AT: usize = 256 * MIB;
 /// The distance to `STOP_AT` lets a compilation end that is nearly done.
 const LOSE_AT: usize = 512 * MIB;
 
-/// Smaller blocks are never refused. What takes much memory asks for larger ones, and small ones
-/// are asked for more often while V8 or we hold a lock that others need.
+/// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
+/// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
 const LARGE: usize = 8 * 1024;
+
+/// How far past [`LOSE_AT`] and [`PROCESS_LOSE_AT`] small blocks are given. Some programs take nothing
+/// else: `Intl.ListFormat` copies a list of texts so.
+const SMALL_MORE: usize = 64 * MIB;
 
 const GRAIN: usize = 4096;
 
@@ -70,7 +74,7 @@ const GRAIN: usize = 4096;
 /// eight programs reach it that stay below their own mark.
 const PROCESS_STOP_AT: usize = 2048 * MIB;
 
-/// Past this, a program that is over its mark is lost at its next large block. The others may still
+/// Past this, a program that is over its mark is lost at its next block. The others may still
 /// grow up to `PROCESS_STOP_AT`.
 const PROCESS_LOSE_AT: usize = 3072 * MIB;
 
@@ -132,11 +136,12 @@ impl Account {
         TOTAL.fetch_sub(before / 2, Ordering::Relaxed);
     }
 
-    /// Whether the program may have `size` bytes more.
+    /// Whether the program may have a block of `size` bytes more.
     fn has_room(&self, size: usize) -> bool {
-        self.held().saturating_add(size) <= LOSE_AT
+        let more = if size < LARGE { SMALL_MORE } else { 0 };
+        self.held().saturating_add(size) <= LOSE_AT + more
             && !(self.is_over()
-                && TOTAL.load(Ordering::Relaxed).saturating_add(size) > PROCESS_LOSE_AT)
+                && TOTAL.load(Ordering::Relaxed).saturating_add(size) > PROCESS_LOSE_AT + more)
     }
 }
 
@@ -485,7 +490,7 @@ fn admit(size: usize) {
         return;
     };
     reach_ahead();
-    if size >= LARGE && !account.has_room(size) {
+    if !account.has_room(size) {
         isolate::lose_in_malloc();
     }
 }
@@ -551,8 +556,8 @@ mod tests {
 
         // The one that is over has no room once there is far too much in all; the others do.
         TOTAL.fetch_add(PROCESS_LOSE_AT - PROCESS_STOP_AT, Ordering::Relaxed);
-        assert!(!accounts[2].has_room(1));
-        assert!(accounts[1].has_room(1));
+        assert!(!accounts[2].has_room(LARGE));
+        assert!(accounts[1].has_room(LARGE));
         TOTAL.fetch_sub(PROCESS_LOSE_AT - PROCESS_STOP_AT, Ordering::Relaxed);
         assert!(accounts[2].has_room(LOSE_AT - 256 * MIB));
         assert!(!accounts[2].has_room(LOSE_AT - 256 * MIB + 1));

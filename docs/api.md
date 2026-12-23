@@ -66,7 +66,7 @@ export interface IsotapeOptions {
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
   collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
   that a process has used and you have not released; the shared bytes that runs write to, up to
-  `byteLength` for each handle in each run, in whole memory pages; the working memory of V8, up to 512 MiB
+  `byteLength` for each handle in each run, in whole memory pages; the working memory of V8, up to 576 MiB
   for a program and rarely more than a few; and the margin by which a program can pass its
   [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
@@ -406,9 +406,10 @@ export interface Limits {
   whoever took the last of it. In the default placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
-  bound, and one of the eight ends. Only a tenant who holds less than another is safe from that.
+  bound, and one of the eight ends.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
-  inside one of them cannot go on. Its run reports `'memory'`, and its process ends as above.
+  (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, and its
+  process ends as above.
 - Starting from the state of an `environment` takes working memory that is not counted: about as much
   again as the state itself, until your code starts.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
