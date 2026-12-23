@@ -34,7 +34,7 @@ test("`run` rejects a wrong option, and starts no process for it", async () => {
     [{ signal: {} }, "`signal` is an object. Allowed: an AbortSignal."],
     [{ signal: Object.create(AbortSignal.prototype) }, "`signal` is an object. Allowed: an AbortSignal."],
     [{ timeout: 5 }, "`timeout` is not an option. Allowed: tenant, code, modules, input, host, limits, environment, signal."],
-    [{ environment: {} }, "`environment` is not built yet. This version of isotape runs programs without it."],
+    [{ environment: {} }, "`environment` is an object. Allowed: what `prepare` resolved with."],
     [{ modules: { a: 1 } }, '`modules["a"]` is 1. Allowed: a string.'],
     [
       { modules: new Map([["a", ""]]) },
@@ -81,6 +81,24 @@ test("`run` rejects a wrong option, and starts no process for it", async () => {
   assert.deepEqual(workers(), []);
 });
 
+test("`prepare` rejects a wrong option, and starts no process for it", async () => {
+  const isotape = new Isotape();
+  const cases: [object | undefined, string][] = [
+    [undefined, "The options of `prepare` must be an object, not missing."],
+    [{ code: "" }, "`code` is not an option. Allowed: trustedCode, modules, limits."],
+    [{}, "`trustedCode` is missing. Allowed: a string, the source text of an ES module."],
+    [{ trustedCode: "", modules: { a: 1 } }, '`modules["a"]` is 1. Allowed: a string.'],
+    [{ trustedCode: "", limits: { hostCalls: 1 } }, "`limits.hostCalls` is not an option. Allowed: heapMiB, buffersMiB, cpuMs, wallMs."],
+    [{ trustedCode: "", limits: { heapMiB: 4 } }, "`limits.heapMiB` is 4. Allowed: a whole number from 8 to 2048."],
+    [
+      { trustedCode: "", limits: { heapMiB: 2048, buffersMiB: 0 } },
+      "`limits.heapMiB` and `limits.buffersMiB` are 2048 together. Allowed for a setup: at most 2032 together.",
+    ],
+  ];
+  for (const [options, message] of cases) await assert.rejects(isotape.prepare(anything(options)), bad(message));
+  assert.deepEqual(workers(), []);
+});
+
 test("an input that cannot cross is refused with its place", async () => {
   const isotape = new Isotape();
   const run = (input: unknown) => isotape.run({ tenant: "t", code: "", input });
@@ -102,7 +120,6 @@ test("an input that cannot cross is refused with its place", async () => {
 test("what is not built yet says so", async () => {
   const isotape = new Isotape();
   const message = (name: string) => bad(`\`${name}\` is not built yet. This version of isotape runs programs without it.`);
-  await assert.rejects(isotape.prepare({ trustedCode: "" }), message("prepare"));
   await assert.rejects(isotape.shareBytes(new Uint8Array(1)), message("shareBytes"));
 });
 

@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { ProtocolError, ValueError } from "./errors.ts";
-import { byteLength, HEADER_BYTES, MAX_U32 } from "./wire.ts";
+import { byteLength, HEADER_BYTES, MAX_BODY, TOO_LARGE } from "./wire.ts";
 
 /** Where a longer message is cut, so that with its header a frame is 64 KiB. */
 export const MAX_PAYLOAD = 64 * 1024 - HEADER_BYTES;
@@ -9,7 +9,7 @@ export const MAX_PAYLOAD = 64 * 1024 - HEADER_BYTES;
 export type Frame = readonly Uint8Array[];
 
 function writeHeader(at: Buffer, kind: number, id: number, length: number, total: number): void {
-  if (total > MAX_U32) throw new ValueError("", "is larger than 4 GiB.");
+  if (total > MAX_BODY) throw new ValueError("", TOO_LARGE);
   at.writeUInt16LE(kind, 0);
   at.writeUInt16LE(length, 2);
   at.writeUInt32LE(id, 4);

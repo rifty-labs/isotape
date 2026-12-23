@@ -44,6 +44,11 @@ impl<T: Clone> Timers<T> {
         }
     }
 
+    /// The next timers get ids above `id`.
+    pub(crate) fn count_from(&mut self, id: u32) {
+        self.last_id = id;
+    }
+
     pub(crate) fn start(
         &mut self,
         due: Instant,
@@ -76,6 +81,11 @@ impl<T: Clone> Timers<T> {
         if let Some(key) = self.keys.remove(&id) {
             self.due.remove(&key);
         }
+    }
+
+    /// How many are waiting.
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
     }
 
     pub(crate) fn next_due(&self) -> Option<Instant> {

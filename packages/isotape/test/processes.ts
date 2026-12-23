@@ -54,6 +54,16 @@ export function isKnown(id: number): boolean {
   }
 }
 
+/** Whether a worker process has begun its setup: only then it has a thread for programs. What it said before that is on its way to us. */
+export function hasBegunSetup(worker: number): boolean {
+  try {
+    const threads = readdirSync(`/proc/${worker}/task`);
+    return threads.some((id) => readFileSync(`/proc/${worker}/task/${id}/comm`, "utf8") === "isotape-run\n");
+  } catch {
+    return false; // One of them ended meanwhile.
+  }
+}
+
 /** Resolves when `reached` is true. A test that waits in vain ends by its own time limit. */
 export async function until(reached: () => boolean): Promise<void> {
   while (!reached()) await sleep(5);

@@ -258,17 +258,20 @@ test("the last message has room for all the output, and for a state as large as 
   const outputBytes = 1 << 20;
   receive(session, ended(start({}, { outputBytes }), ok, outputBytes));
 
-  const end = (stateBytes: number) =>
+  const end = (stateBytes: number, output = 1 << 20, over = session) =>
     ended(
-      session.prepare({ trustedCode: "x", modules: [], limits }).run,
+      over.prepare({ trustedCode: "x", modules: [], limits }).run,
       body((writer) => {
         writer.u8(6);
         writer.bytes(Buffer.alloc(stateBytes));
       }),
-      1 << 20,
+      output,
     );
   receive(session, end(8 << 20));
   refuses(session, "too-large", end((8 << 20) + (1 << 20)));
+  // Not in the room for output either.
+  const { session: other } = open();
+  refuses(other, "too-large", end((8 << 20) + 1, 0, other));
 });
 
 test("a preparation sends at most 1 MiB of output", () => {
@@ -376,8 +379,8 @@ test("an answer goes to a call that waits, once", () => {
 test("what is too large to send changes nothing", (t) => {
   const { session, start } = open();
   // Never touched, so the system gives no memory for it.
-  const large = new Uint8Array(2 ** 32);
-  const tooLarge = { name: "ValueError", message: /4 GiB/ };
+  const large = new Uint8Array(2032 * 2 ** 20 + 1);
+  const tooLarge = { name: "ValueError", message: /2032 MiB/ };
   assert.throws(() => session.shareBytes(3, large), tooLarge);
   assert.throws(() => session.loadEnvironment(3, large), tooLarge);
   assert.equal(session.has(3), false);
@@ -387,9 +390,12 @@ test("what is too large to send changes nothing", (t) => {
   assert.equal(session.cancel(run + 1), undefined);
 
   receive(session, call(run, 1, 0));
-  // Node must not really copy 4 GiB: that would take the memory.
+  // Node must not really copy 2 GiB: that would take the memory.
   const copyNothing = t.mock.method(Buffer.prototype, "set", () => {});
   assert.throws(() => session.answer(run, 1, { type: "value", value: large.subarray(1) }), tooLarge);
+  // Six bytes say what follows and how much. They count too.
+  assert.equal(encodeInput(large.subarray(7), noSharedBytes).length, 2032 * 2 ** 20);
+  assert.throws(() => encodeInput(large.subarray(6), noSharedBytes), tooLarge);
   copyNothing.mock.restore();
   assert.ok(session.answer(run, 1, { type: "failed" }));
 });

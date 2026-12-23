@@ -1,5 +1,6 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,11 +8,12 @@ import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunOptions } from "isotape";
-import { readPoolOptions, readRunOptions } from "../src/options.ts";
+import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
 import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
+import { Setup } from "../src/setup.ts";
 import { watchSteps } from "./holds.ts";
 import { until } from "./processes.ts";
 
@@ -129,7 +131,7 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone: () => gone.resolve() };
-  const worker = new WorkerProcess(attacker(name), "a", owner);
+  const worker = new WorkerProcess(attacker(name), false, "a", owner);
   worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
@@ -180,6 +182,61 @@ test("a process that does not end its run is ended 10 seconds after the wall lim
     assert.equal(result.reason, "isotape ended the worker process. A program in it did not stop.");
     await gone;
   }
+});
+
+/** The process of a setup is trusted, but V8 in it may fail in any way. */
+test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
+  const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });
+  const start = (name: string) => {
+    const gone = Promise.withResolvers<void>();
+    const setup = new Setup(attacker(name), request, () => gone.resolve());
+    setup.start();
+    t.after(() => setup.cancel());
+    return { setup, gone: gone.promise };
+  };
+  const cases: [string, number, string, RegExp][] = [
+    ["silent", 30_100, "ISOTAPE_WORKER_START_FAILED", /It was not ready in time\.$/],
+    ["endless", 165_100, "ISOTAPE_SETUP_FAILED", /isotape ended the worker process\. The setup did not stop\. What the setup printed is lost\.$/],
+  ];
+  for (const [name, ms, code, message] of cases) {
+    const { setup, gone } = start(name);
+    if (name === "endless") while (setup.deadline === Infinity) await sleep(5);
+    const rejects = assert.rejects(setup.result, { code, message });
+    const kills = t.mock.method(ChildProcess.prototype, "kill");
+    for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
+    assert.equal(kills.mock.callCount(), 0);
+    for (const late of [ms, ms + 500]) setup.check(performance.now() + late);
+    assert.equal(kills.mock.callCount(), 1);
+    kills.mock.restore();
+    await rejects;
+    await gone;
+  }
+  const unlocked = start("no sandbox");
+  await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
+  const early = start("early");
+  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. / });
+  await Promise.all([unlocked.gone, early.gone]);
+});
+
+test("a pool looks after its setups: one whose process is never ready rejects", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ idleProcessMs: 10 }), attacker("silent"));
+  t.after(() => pool.close(true));
+  // Each look at the clock is a second later.
+  let now = performance.now();
+  t.mock.method(performance, "now", () => (now += 1000));
+  await assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /It was not ready in time\.$/,
+  });
+});
+
+test("a worker's program that is not there rejects", time, async () => {
+  const pool = new Pool(readPoolOptions({}), join(folder, "nothing"));
+  await assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /ENOENT/,
+  });
+  await pool.close(false);
 });
 
 test("a process that takes its time to read a run cannot put off the end of it", time, async (t) => {
@@ -365,7 +422,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
   const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone() {} };
-  const worker = new WorkerProcess(attacker("endless"), "a", owner);
+  const worker = new WorkerProcess(attacker("endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 } }), 0);

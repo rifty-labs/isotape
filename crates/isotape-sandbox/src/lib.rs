@@ -211,7 +211,6 @@ use std::os::fd::BorrowedFd;
 /// The descriptors that this process inherited are closed. Only [`close_inherited`] makes one, and
 /// [`lock_down`] takes it.
 #[derive(Debug)]
-#[must_use = "`lock_down` needs it"]
 pub struct Closed(());
 
 /// Closes every descriptor but those in `keep`. This comes first, while the process has one thread:

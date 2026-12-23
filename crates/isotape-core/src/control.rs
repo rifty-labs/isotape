@@ -90,6 +90,13 @@ pub(crate) struct Finish {
     pub(crate) usage: Option<Usage>,
 }
 
+impl Finish {
+    /// Whether the run did not come to its own end.
+    pub(crate) fn is_early(&self) -> bool {
+        self.stopped.is_some() || self.thrown.is_some()
+    }
+}
+
 /// What [`Control::look`] found.
 pub(crate) enum Look {
     /// Look again then.
