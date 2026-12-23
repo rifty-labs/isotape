@@ -93,8 +93,6 @@ The other runs go on. A `start` or `prepare` that was under way when the worker 
 worker does not begin it and ends it as "not begun", and the service gives it to another process, which nobody
 notices. The service ends the process as soon as nothing is left in it. The worker does not do that itself, since
 more may be under way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
-A program whose stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not
-come, nor anything else, and the process ends after the same 10 seconds.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
