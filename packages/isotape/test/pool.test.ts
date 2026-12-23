@@ -126,6 +126,19 @@ test("`run` has copied its input when it returns, also for a run that waits", ti
   assert.deepEqual(result.status === "ok" && result.value, [{ list: [1], raw: new Uint8Array([1]) }, "before"]);
 });
 
+test("a getter in an input that starts another run mixes nothing up", time, async (t) => {
+  const { run } = open(t);
+  let inner: ReturnType<typeof run> | undefined;
+  const list: unknown[] = ["before", 0, "after"];
+  // Larger than one frame, so that it would show in the outer message.
+  const input = "inner".repeat(30_000);
+  Object.defineProperty(list, 1, { get: () => ((inner ??= run("b", { input })), "mid") });
+  const outer = await run("a", { input: list });
+  assert.deepEqual(outer.status === "ok" && outer.value, ["before", "mid", "after"]);
+  const result = await inner!;
+  assert.equal(result.status === "ok" && result.value, input);
+});
+
 test("a run cancelled before it starts resolves at once", time, async (t) => {
   const { busy, run } = open(t, { maxRuns: 1 });
   const nothing = { stdout: "", stderr: "", truncated: false };
