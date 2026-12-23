@@ -1,0 +1,156 @@
+//! The `ArrayBuffer` allocator: counts what a program holds and refuses what goes over. After
+//! a refusal V8 collects garbage and asks again; if that does not help, the program gets a
+//! `RangeError`.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+// V8 can be built to keep small typed arrays on its heap and to move them out when a program
+// asks for `.buffer`. If the allocator refuses then, V8 gives up on the isolate instead of
+// throwing. This build of V8 does not do that; with one that does, small requests must always
+// be granted.
+const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
+
+pub(crate) struct Budget {
+    limit: usize,
+    used: AtomicUsize,
+    /// How far V8 is with a request that was refused, one of the values below. Only the
+    /// isolate's own thread asks for memory, so it is atomic only for `Sync`.
+    refusal: AtomicU8,
+}
+
+/// The last request was granted, or refused for good.
+const NONE: u8 = 0;
+/// V8 collects garbage and asks again, perhaps several times.
+const RETRYING: u8 = 1;
+/// V8 has said that it will collect garbage for the last time. The next request is the last.
+const LAST_TRY: u8 = 2;
+
+impl Budget {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicUsize::new(0),
+            refusal: AtomicU8::new(NONE),
+        })
+    }
+
+    /// V8 announces its last collection of garbage. Whether that is for a request that was
+    /// refused, rather than for the heap. True once per request: what V8 announces while it
+    /// is at it is about the heap again.
+    pub(crate) fn is_last_try(&self) -> bool {
+        self.refusal
+            .compare_exchange(RETRYING, LAST_TRY, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn reserve(&self, len: usize) -> bool {
+        // Buffers are freed on V8's own threads, so the count is atomic. It guards no other
+        // memory, so relaxed ordering is enough.
+        let granted = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                let total = used.checked_add(len)?;
+                (total <= self.limit).then_some(total)
+            })
+            .is_ok();
+        let refusal = if granted || self.refusal.load(Ordering::Relaxed) == LAST_TRY {
+            NONE
+        } else {
+            RETRYING
+        };
+        self.refusal.store(refusal, Ordering::Relaxed);
+        granted
+    }
+
+    fn release(&self, len: usize) {
+        self.used.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    fn allocate(&self, len: usize, get: impl FnOnce(usize) -> *mut c_void) -> *mut c_void {
+        if !self.reserve(len) {
+            return std::ptr::null_mut();
+        }
+        let data = get(len.max(1));
+        if data.is_null() {
+            self.release(len);
+        }
+        data
+    }
+}
+
+/// An allocator for one isolate, bounded by `budget`.
+pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
+    unsafe extern "C" fn allocate(budget: &Budget, len: usize) -> *mut c_void {
+        // SAFETY: `calloc` takes any size and returns zeroed memory or null.
+        budget.allocate(len, |size| unsafe { libc::calloc(size, 1) })
+    }
+    unsafe extern "C" fn allocate_uninitialized(budget: &Budget, len: usize) -> *mut c_void {
+        // SAFETY: `malloc` takes any size. V8 calls this only for buffers it fills itself
+        // before the program can read them.
+        budget.allocate(len, |size| unsafe { libc::malloc(size) })
+    }
+    unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
+        // SAFETY: V8 passes back exactly what `allocate*` returned, once, with its length.
+        unsafe { libc::free(data) };
+        budget.release(len);
+    }
+    unsafe extern "C" fn drop_handle(budget: *const Budget) {
+        // SAFETY: the pointer came from `Arc::into_raw` below; V8 drops its handle once,
+        // after the last buffer that came from this allocator is freed.
+        unsafe { drop(Arc::from_raw(budget)) };
+    }
+
+    static VTABLE: v8::RustAllocatorVtable<Budget> = v8::RustAllocatorVtable {
+        allocate,
+        allocate_uninitialized,
+        free,
+        drop: drop_handle,
+        max_allocation_size: None,
+    };
+
+    // SAFETY: the handle is a live `Budget` whose reference count V8's allocator now holds,
+    // and every function in the table takes a `Budget`.
+    unsafe { v8::new_rust_allocator(Arc::into_raw(budget), &VTABLE) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_over_the_limit_is_refused_and_not_counted() {
+        let budget = Budget::new(1000);
+        assert!(budget.reserve(900));
+        assert!(!budget.reserve(101));
+        budget.release(900);
+        assert!(budget.reserve(1000));
+        assert!(!budget.reserve(1));
+    }
+
+    #[test]
+    fn a_last_try_belongs_to_one_refused_request() {
+        let budget = Budget::new(10);
+        assert!(!budget.is_last_try());
+        for _ in 0..2 {
+            assert!(!budget.reserve(11));
+            assert!(!budget.reserve(11));
+            assert!(budget.is_last_try());
+            assert!(!budget.is_last_try());
+            // Refused for good: what comes next is not about it.
+            assert!(!budget.reserve(11));
+            assert!(!budget.is_last_try());
+        }
+        assert!(!budget.reserve(11));
+        assert!(budget.reserve(10));
+        assert!(!budget.is_last_try());
+    }
+
+    #[test]
+    fn a_huge_request_does_not_wrap_the_count() {
+        let budget = Budget::new(usize::MAX);
+        assert!(budget.reserve(1000));
+        assert!(!budget.reserve(usize::MAX));
+    }
+}

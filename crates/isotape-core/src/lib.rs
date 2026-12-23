@@ -1,30 +1,31 @@
-//! The core of isotape. The only crate that depends on `v8`.
+//! The core of isotape: runs untrusted JavaScript in V8 isolates under hard limits.
+//!
+//! [`Worker::run`] takes a [`Program`] and gives back a [`Report`]: a value, an error of the
+//! program, or the [`Limit`] that stopped it. This is the only crate that depends on `v8`.
 
-/// The version of the V8 this build is linked with.
-///
-/// ```
-/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.23-rusty
-/// ```
-pub fn v8_version() -> &'static str {
-    v8::V8::get_version()
-}
+mod allocator;
+mod control;
+mod engine;
+mod error;
+mod guest_error;
+mod isolate;
+mod limits;
+mod ops;
+mod outcome;
+mod program;
+mod run;
+mod shared_bytes;
+mod snapshot;
+mod sys;
+mod timers;
+mod uncounted;
+mod worker;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn v8_runs_javascript() {
-        v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
-        v8::V8::initialize();
-
-        let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
-        v8::scope!(let scope, isolate);
-        let context = v8::Context::new(scope, Default::default());
-        let scope = &mut v8::ContextScope::new(scope, context);
-
-        let source = v8::String::new(scope, "[1, 2, 3].map((n) => n * 2).join()").unwrap();
-        let script = v8::Script::compile(scope, source, None).unwrap();
-        let result = script.run(scope).unwrap();
-
-        assert_eq!(result.to_rust_string_lossy(scope), "2,4,6");
-    }
-}
+pub use engine::v8_version;
+pub use error::Error;
+pub use limits::{HEAP_CUSHION, Limits};
+pub use outcome::{GuestError, GuestErrorKind, Limit, Outcome, Output, Report};
+pub use program::Program;
+pub use shared_bytes::SharedBytes;
+pub use snapshot::Snapshot;
+pub use worker::{STOP_GRACE, Worker};

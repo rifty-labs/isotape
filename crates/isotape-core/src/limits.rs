@@ -1,0 +1,87 @@
+//! What a program may use.
+
+use std::time::Duration;
+
+use crate::Error;
+
+const MIB: usize = 1024 * 1024;
+
+/// How far V8 may go over [`Limits::heap_bytes`] while it stops a program that reached it.
+///
+/// With less, V8 runs out of memory for good while it is still collecting garbage, and the
+/// report comes back [`leaked`](crate::Report::leaked).
+pub const HEAP_CUSHION: usize = 48 * MIB;
+
+/// Limits for one run.
+///
+/// ```
+/// use isotape_core::Limits;
+///
+/// let limits = Limits {
+///     heap_bytes: 32 * 1024 * 1024,
+///     ..Limits::default()
+/// };
+/// # assert_eq!(limits.wall_time.as_secs(), 5);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// JavaScript objects, strings and compiled code. A program that reaches it is stopped
+    /// and cannot catch that. From [`Limits::MIN_HEAP_BYTES`] to [`Limits::MAX_HEAP_BYTES`].
+    /// Default: 128 MiB.
+    ///
+    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
+    /// string or array that is larger than the whole limit through once, up to 1 GiB. It does
+    /// not count what it keeps outside the heap: the parser's and compiler's working memory
+    /// (30 times the source and more) and `Intl` objects.
+    pub heap_bytes: usize,
+    /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
+    /// `RangeError`, which the program may catch. Default: 128 MiB.
+    ///
+    /// What we cannot count yet is not available: `WebAssembly` and resizable buffers throw
+    /// an error that says so.
+    pub array_buffer_bytes: usize,
+    /// From the call until the result is ready, start of the isolate included. A program that
+    /// is not done is stopped and cannot catch that. Default: 5 s.
+    pub wall_time: Duration,
+    /// What `isotape.write` keeps, stdout and stderr together. More is dropped and
+    /// [`Output::truncated`](crate::Output::truncated) is set. Default: 1 MiB.
+    pub output_bytes: usize,
+    /// The result as JSON text. A longer one ends the run without it. Default: 1 MiB.
+    pub result_bytes: usize,
+    /// Timers waiting at the same time. One more makes `isotape.startTimer` throw a
+    /// `RangeError`. Default: 10 000.
+    pub timers: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            heap_bytes: 128 * MIB,
+            array_buffer_bytes: 128 * MIB,
+            wall_time: Duration::from_secs(5),
+            output_bytes: MIB,
+            result_bytes: MIB,
+            timers: 10_000,
+        }
+    }
+}
+
+impl Limits {
+    /// V8 cannot start with much less.
+    pub const MIN_HEAP_BYTES: usize = 8 * MIB;
+    /// With pointer compression all heaps in the process share 4 GiB.
+    pub const MAX_HEAP_BYTES: usize = 2048 * MIB;
+
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if (Self::MIN_HEAP_BYTES..=Self::MAX_HEAP_BYTES).contains(&self.heap_bytes) {
+            Ok(())
+        } else {
+            Err(Error::HeapLimit(self.heap_bytes))
+        }
+    }
+
+    /// The part of the heap for new objects; the rest is for those that survived.
+    pub(crate) fn young_heap_bytes(&self) -> usize {
+        (self.heap_bytes / 8).clamp(MIB, 16 * MIB)
+    }
+}
