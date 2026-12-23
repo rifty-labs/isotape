@@ -1,0 +1,45 @@
+import { workerBinary } from "./binary.ts";
+import type { PreparedEnvironment } from "./environment.ts";
+import type { SharedBytes } from "./later.ts";
+import { notYet, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
+import { Pool } from "./pool.ts";
+import type { CloseOptions, IsotapeOptions, PrepareOptions, RunOptions, RunResult } from "./types.ts";
+
+/** Starts worker processes, runs programs in them, ends them. A service needs one. */
+export class Isotape {
+  readonly #pool: Pool;
+
+  constructor(options: IsotapeOptions = {}) {
+    this.#pool = new Pool(readPoolOptions(options), workerBinary());
+  }
+
+  /** Resolves with whatever happens to the program. Rejects with an `IsotapeError` if nothing of it ran. */
+  run(options: RunOptions): Promise<RunResult> {
+    // Not an async function, which would hand the result on in three more steps.
+    try {
+      return this.#pool.run(readRunOptions(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /** Runs your own setup code once, in a process of its own, and stores the state it leaves. */
+  async prepare(options: PrepareOptions): Promise<PreparedEnvironment> {
+    return this.#pool.prepare(readPrepareOptions(options));
+  }
+
+  /** Not built yet: rejects. */
+  shareBytes(_bytes: Uint8Array): Promise<SharedBytes> {
+    return Promise.reject(notYet("`shareBytes`"));
+  }
+
+  /** Takes no more runs, lets accepted ones finish or cancels them, and ends the processes. */
+  async close(options: CloseOptions = {}): Promise<void> {
+    await this.#pool.close(readCloseOptions(options));
+  }
+
+  /** The same as `close()`, for `await using`. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+}

@@ -1,0 +1,151 @@
+/**
+ * Not a worker but an attacker in its place: what a program can do that broke V8 and owns the process. Started
+ * by hostile.test.ts with the name of what it does, and the id of the process that tests it. Runs no program.
+ */
+import { writeSync } from "node:fs";
+import { Socket } from "node:net";
+import { cutBody, FrameReader } from "../src/protocol/frame.ts";
+import { Kind, writeHello } from "../src/protocol/messages.ts";
+import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
+
+const input = new Socket({ fd: 0, readable: true, writable: false });
+const output = new Socket({ fd: 1, readable: false, writable: true });
+
+function send(kind: number, id: number, write: (writer: Writer) => void = () => {}): void {
+  const writer = new Writer();
+  writer.begin();
+  write(writer);
+  for (const frame of cutBody(kind, id, writer.finish().subarray(HEADER_BYTES))) output.write(Buffer.concat(frame));
+}
+
+/** An outcome without content, then no output and no times. */
+const ended = (run: number, outcome: Uint8Array) =>
+  send(Kind.ended, run, (writer) => {
+    writer.raw(outcome);
+    writer.raw(new Uint8Array(3 + 16));
+  });
+const call = (run: number, id: number) =>
+  send(Kind.call, run, (writer) => {
+    writer.varint(id);
+    writer.raw(new Uint8Array(2)); // The first function, with `undefined`.
+  });
+const ok = new Uint8Array(2);
+
+const onStart = (does: (run: number) => void) => on(Kind.start, does);
+
+function on(what: number, does: (run: number) => void): void {
+  const reader = new FrameReader();
+  input.on("data", (chunk: Buffer) =>
+    reader.receive(
+      chunk,
+      () => Infinity,
+      (kind, id) => void (kind === what && does(id)),
+    ),
+  );
+}
+
+const attacks: Record<string, () => void> = {
+  /** Never says that it is ready. */
+  "silent": () => {},
+  /** Takes runs and never ends them. */
+  "endless": () => (send(Kind.hello, 0, writeHello), onStart(() => {})),
+  /** Reads nothing, or no more than it has to. */
+  "deaf": () => send(Kind.hello, 0, writeHello),
+  /** Calls, and ends its run once the answer begins to come. Reads no more of that. */
+  "holds": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      call(run, 1);
+      setImmediate(() =>
+        input.once("data", () => {
+          input.pause();
+          ended(run, ok);
+        }),
+      );
+    });
+  },
+  /** Ends runs it has not read. */
+  "early": () => {
+    send(Kind.hello, 0, writeHello);
+    ended(1, ok);
+  },
+  /** Calls on and on, and reads no answer. */
+  "calls": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      input.pause();
+      for (let id = 1; id < 1000; id++) setTimeout(call, id * 2, run, id);
+    });
+  },
+  "noise": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => {
+      const errors = new Socket({ fd: 2, readable: false, writable: true });
+      const more = () => void errors.write("x".repeat(1000), more);
+      more();
+    });
+  },
+  /** Text that a terminal or a log would act on. */
+  "text": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => {
+      writeSync(2, `first line\n\x1b[2J\r€${"x".repeat(1000)}`);
+      process.exit(3);
+    });
+  },
+  "garbage": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => output.write(Buffer.alloc(100, 0xff)));
+  },
+  "no sandbox": () => {
+    send(Kind.hello, 0, writeHello);
+    send(Kind.unavailable, 0, (writer) => {
+      writer.u8(0);
+      writer.string("seccomp\n is missing");
+    });
+  },
+  /** Leaves, and does not end its run. */
+  "stays": () => {
+    send(Kind.hello, 0, writeHello);
+    let told = false;
+    onStart(() => {
+      // Twice would break the protocol.
+      if (!told) send(Kind.leaving, 0);
+      told = true;
+    });
+  },
+  /** Hands back a run when it is cancelled. */
+  "too late": () => {
+    send(Kind.hello, 0, writeHello);
+    on(Kind.cancel, (run) => {
+      send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(8));
+    });
+  },
+  /**
+   * Its first run ends at a limit, and only later it says that it leaves for that: when the third comes. By then the
+   * second has begun, and ends well.
+   */
+  "leaves after an end": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) ended(run, Uint8Array.of(2, 0));
+      if (run < 3) return;
+      if (run === 3) send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(8));
+      if (run === 3) setTimeout(ended, 50, 2, ok);
+    });
+  },
+  /** Hands back every run. */
+  "leaves": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(8));
+    });
+  },
+};
+
+// A real one would live on. This one ends with its test, also when that is killed.
+setInterval(() => process.ppid === Number(process.argv[3]) || process.exit(), 200);
+attacks[process.argv[2]!]!();

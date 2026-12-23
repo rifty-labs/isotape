@@ -14,7 +14,8 @@ use std::os::fd::BorrowedFd;
 use isotape_sandbox::Unavailable;
 
 fn main() {
-    serve::serve(lock_if_there_is_one)
+    let shared = std::env::args().any(|argument| argument == "--shared-process");
+    serve::serve(lock_if_there_is_one, shared)
 }
 
 /// Where isotape has a sandbox this takes it, and refuses to go on if it fails.

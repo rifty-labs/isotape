@@ -24,7 +24,7 @@ fn a_run_gets_the_heap_of_the_one_that_ended() {
     let rest = ALL - largest - 2 * HEAP_CUSHION;
     let mut old = Vec::new();
     for _ in 0..20 {
-        let waits = "await new Promise((done) => isotape.startTimer(done, 1e9))";
+        let waits = "await new Promise((done) => setTimeout(done, 1e9))";
         let large = start(with_heap(waits, largest)).unwrap();
         let small = start(with_heap(waits, rest)).unwrap();
         // Not a byte is left.

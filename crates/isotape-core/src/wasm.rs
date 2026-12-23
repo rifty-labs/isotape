@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::outcome::GuestError;
-use crate::run::{self, Running};
+use crate::run::Running;
 use crate::{malloc, wasm_size};
 
 /// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
@@ -125,7 +125,7 @@ const OPENER: &str = r#"
 
 /// Opens `WebAssembly` in a new context that did not come out of a snapshot.
 pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
-    let opener = opener(scope)?;
+    let opener = evaluate(scope, OPENER)?;
     call(scope, opener)
 }
 
@@ -133,7 +133,7 @@ pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
 /// snapshot. So the snapshot gets the function that opens it. It holds on to everything it uses, so nothing
 /// the snapshot's source does to the globals can break it.
 pub(crate) fn prepare_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
-    let opener = opener(scope)?;
+    let opener = evaluate(scope, OPENER)?;
     let context = scope.get_current_context();
     (scope.add_context_data(context, opener) == OPENER_INDEX).then_some(())
 }
@@ -146,28 +146,20 @@ pub(crate) fn open_in_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     call(scope, opener)
 }
 
-/// Whether the source of a snapshot left the names alone that V8 adds later. V8 does not look whether a
-/// name is taken: the global object would have it twice, and a program would find V8's own
-/// `WebAssembly` once it deletes the other.
-pub(crate) fn names_are_free(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
-    let global = scope.get_current_context().global(scope);
-    for name in ["SharedArrayBuffer", "WebAssembly"] {
-        let name = v8::String::new(scope, name)?;
-        if global.has_own_property(scope, name.into())? {
-            return Some(false);
-        }
-    }
-    Some(true)
-}
-
 /// Nothing else is put into a snapshot this way.
 const OPENER_INDEX: usize = 0;
 
-fn opener<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
-    let source = v8::String::new(scope, OPENER)?;
-    let origin = run::origin(scope, "isotape")?;
-    let opener = v8::Script::compile(scope, source, Some(&origin))?.run(scope)?;
-    opener.try_cast().ok()
+/// Runs a script of ours, whose result is a function.
+pub(crate) fn evaluate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let source = v8::String::new(scope, source)?;
+    let name = v8::String::new(scope, "isotape")?.into();
+    let origin =
+        v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+    let result = v8::Script::compile(scope, source, Some(&origin))?.run(scope)?;
+    result.try_cast().ok()
 }
 
 fn call(scope: &mut v8::PinScope<'_, '_>, opener: v8::Local<v8::Function>) -> Option<()> {

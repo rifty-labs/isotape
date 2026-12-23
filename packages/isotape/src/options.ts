@@ -1,0 +1,238 @@
+import { type State, stateOf } from "./environment.ts";
+import { badOption, IsotapeError } from "./errors.ts";
+import { encodeInput, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
+import { MAX_VALUE_BYTES } from "./protocol/names.ts";
+import { isPlain } from "./protocol/value.ts";
+import { MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
+import type { CloseOptions, HostFunction, IsotapeOptions, Limits, PrepareOptions, RunOptions } from "./types.ts";
+
+/** The longest a timer of Node can wait. */
+const MAX_MS = 2 ** 31 - 1;
+
+/** Standard value, least, most. */
+type Range = readonly number[];
+
+const poolRanges = {
+  maxRuns: [32, 1, MAX_MS],
+  maxRunsPerTenant: [8, 1, MAX_MS],
+  maxProcesses: [64, 1, MAX_MS],
+  idleProcessMs: [30_000, 0, MAX_MS],
+} satisfies { readonly [name in keyof IsotapeOptions]?: readonly number[] };
+
+const setupLimitRanges = {
+  heapMiB: [128, 8, 2048],
+  buffersMiB: [128, 0, 65_536],
+  cpuMs: [1000, 1, MAX_MS],
+  wallMs: [10_000, 1, MAX_MS],
+} satisfies { readonly [name in keyof SetupLimits]: readonly number[] };
+
+const limitRanges = {
+  ...setupLimitRanges,
+  outputBytes: [1024 * 1024, 0, MAX_STRING_UNITS],
+  valueBytes: [8 * 1024 * 1024, 1024, MAX_VALUE_BYTES],
+  hostCalls: [64, 1, 1024],
+} satisfies { readonly [name in keyof Limits]-?: readonly number[] };
+
+const poolNames = [...Object.keys(poolRanges), "placement", "cacheDirectory"];
+const runNames = ["tenant", "code", "modules", "input", "host", "limits", "environment", "signal"];
+const prepareNames = ["trustedCode", "modules", "limits"];
+const limitNames = Object.keys(limitRanges);
+const setupLimitNames = Object.keys(setupLimitRanges);
+
+export type PoolOptions = { readonly shared: boolean } & { readonly [name in keyof typeof poolRanges]: number };
+
+/** All that `run` was given, read, checked and copied. */
+export interface RunRequest {
+  readonly tenant: string;
+  readonly code: string;
+  readonly modules: readonly (readonly [name: string, source: string])[];
+  readonly environment: State | undefined;
+  readonly hostNames: readonly string[];
+  readonly hostFunctions: readonly HostFunction[];
+  readonly limits: RunLimits;
+  readonly input: Uint8Array;
+  readonly signal: AbortSignal | undefined;
+}
+
+export function readPoolOptions(options: IsotapeOptions): PoolOptions {
+  checkNames(options, "The options of `new Isotape`", "", poolNames);
+  const { placement = "process-per-tenant" } = options;
+  if (placement !== "process-per-tenant" && placement !== "shared-process") {
+    throw wrong("placement", placement, "'process-per-tenant' or 'shared-process'");
+  }
+  if (options.cacheDirectory !== undefined) throw notYet("`cacheDirectory`");
+  return { shared: placement === "shared-process", ...readNumbers(options, "", poolRanges) };
+}
+
+export function readCloseOptions(options: CloseOptions): boolean {
+  checkNames(options, "The options of `close`", "", ["cancelRuns"]);
+  const { cancelRuns = false } = options;
+  if (typeof cancelRuns !== "boolean") throw wrong("cancelRuns", cancelRuns, "true or false");
+  return cancelRuns;
+}
+
+export function readRunOptions(options: RunOptions): RunRequest {
+  checkNames(options, "The options of `run`", "", runNames);
+  const { tenant, code, modules, input, host, limits, environment, signal } = options;
+  if (typeof tenant !== "string" || tenant === "") throw wrong("tenant", tenant, "a string that is not empty");
+  if (typeof code !== "string") throw wrong("code", code, "a string, the source text of an ES module");
+  const state = stateOf(environment);
+  if (environment !== undefined && state === undefined) throw wrong("environment", environment, "what `prepare` resolved with");
+  if (signal !== undefined && !isSignal(signal)) throw wrong("signal", signal, "an AbortSignal");
+  const functions = readTable(host, "host", "function", "an object with your functions by name");
+  return {
+    // Kept for as long as the tenant's process, or a function that holds its `context`.
+    tenant: copyOf(tenant),
+    code,
+    modules: readModules(modules),
+    environment: state,
+    hostNames: functions.map(([name]) => name),
+    hostFunctions: functions.map(([, fn]) => fn),
+    limits: limits === undefined ? standardLimits : readLimits(limits),
+    // Last: it can be large, and a wrong option should cost nothing.
+    input: copyInput(input),
+    signal,
+  };
+}
+
+const { get: isAborted } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted")!;
+
+/** Not `instanceof`: that is also true for an object that only has the prototype, and nothing can listen to it. */
+function isSignal(value: unknown): boolean {
+  try {
+    isAborted!.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readPrepareOptions(options: PrepareOptions): Prepare {
+  checkNames(options, "The options of `prepare`", "", prepareNames);
+  const { trustedCode, modules, limits = {} } = options;
+  if (typeof trustedCode !== "string") {
+    throw wrong("trustedCode", trustedCode, "a string, the source text of an ES module");
+  }
+  checkNames(limits, "`limits`", "limits.", setupLimitNames);
+  const numbers = readNumbers(limits, "limits.", setupLimitRanges);
+  const { heapMiB, buffersMiB } = numbers;
+  // The state is no larger than the two, and has to fit into one message to a worker.
+  if (heapMiB + buffersMiB > MAX_BODY_MIB) {
+    throw badOption(
+      `\`limits.heapMiB\` and \`limits.buffersMiB\` are ${heapMiB + buffersMiB} together. ` +
+        `Allowed for a setup: at most ${MAX_BODY_MIB} together.`,
+    );
+  }
+  return { trustedCode, modules: readModules(modules), limits: numbers };
+}
+
+function readModules(modules: RunOptions["modules"]): (readonly [name: string, source: string])[] {
+  return readTable(modules, "modules", "string", "an object with source texts by module name");
+}
+
+function readLimits(limits: Limits): RunLimits {
+  checkNames(limits, "`limits`", "limits.", limitNames);
+  return readNumbers(limits, "limits.", limitRanges);
+}
+
+const standardLimits = readLimits({});
+
+function copyInput(input: unknown): Uint8Array {
+  try {
+    return encodeInput(input, () => undefined);
+  } catch (error) {
+    throw cannotCross("The input cannot be sent to the program.", error);
+  }
+}
+
+/** For what is kept longer than a run: a string cut out of a larger one keeps all of that in memory. */
+export function copyOf(text: string): string {
+  return structuredClone(text);
+}
+
+/** Not only of a `ValueError`: a getter of the service at an array index can throw what it likes. */
+export function cannotCross(what: string, error: unknown): IsotapeError {
+  const code = "ISOTAPE_VALUE_CANNOT_CROSS";
+  if (error instanceof ValueError) return new IsotapeError(code, `${what} ${error.message}`);
+  return new IsotapeError(code, `${what} Reading it failed; \`cause\` has the error.`, { cause: error });
+}
+
+export function notYet(what: string): IsotapeError {
+  return badOption(`${what} is not built yet. This version of isotape runs programs without it.`);
+}
+
+function checkNames(options: object, what: string, prefix: string, allowed: readonly string[]): void {
+  if (typeof options !== "object" || options === null) throw badOption(`${what} must be an object, not ${show(options)}.`);
+  // The names in a `Map` or an array would not be seen, and a limit in it ignored.
+  if (!isPlain(Object.getPrototypeOf(options))) throw badOption(`${what} must be a plain object, like \`{}\`.`);
+  for (const name of Object.keys(options)) {
+    if (!allowed.includes(name)) {
+      throw badOption(`\`${prefix}${cut(name)}\` is not an option. Allowed: ${allowed.join(", ")}.`);
+    }
+  }
+}
+
+function readNumbers<Name extends string>(
+  options: object,
+  prefix: string,
+  ranges: { readonly [name in Name]: Range },
+): { readonly [name in Name]: number } {
+  const numbers = {} as { [name in Name]: number };
+  for (const name in ranges) {
+    const [standard, least, most] = ranges[name] as [number, number, number];
+    const { [name]: value = standard } = options as { readonly [name: string]: unknown };
+    if (!Number.isInteger(value) || (value as number) < least || (value as number) > most) {
+      throw wrong(prefix + name, value, `a whole number from ${least} to ${most}`);
+    }
+    numbers[name] = value as number;
+  }
+  return numbers;
+}
+
+interface Kinds {
+  readonly string: string;
+  readonly function: HostFunction;
+}
+
+function readTable<Kind extends keyof Kinds>(
+  table: Readonly<Record<string, Kinds[Kind]>> | undefined,
+  option: string,
+  kind: Kind,
+  allowed: string,
+): (readonly [name: string, value: Kinds[Kind]])[] {
+  if (table === undefined) return [];
+  // Of a class instance the methods would be missing, of a `Map` everything.
+  if (typeof table !== "object" || table === null || !isPlain(Object.getPrototypeOf(table))) {
+    throw wrong(option, table, `${allowed}, as a plain object`);
+  }
+  const entries = Object.entries(table);
+  for (const [name, value] of entries) {
+    if (typeof value !== kind) throw wrong(`${option}[${JSON.stringify(cut(name))}]`, value, `a ${kind}`);
+  }
+  return entries;
+}
+
+function wrong(option: string, got: unknown, allowed: string): IsotapeError {
+  return badOption(`\`${option}\` is ${show(got)}. Allowed: ${allowed}.`);
+}
+
+/** What was given, short. Runs no code of the value. */
+function show(value: unknown): string {
+  switch (typeof value) {
+    case "string":
+      return JSON.stringify(cut(value));
+    case "undefined":
+      return "missing";
+    case "number":
+    case "boolean":
+      return String(value);
+    case "object":
+      return value === null ? "null" : Array.isArray(value) ? "an array" : "an object";
+    default:
+      return `a ${typeof value}`;
+  }
+}
+
+function cut(text: string): string {
+  return text.length <= 50 ? text : `${text.slice(0, 50)}…`;
+}

@@ -352,7 +352,7 @@ fn timers_and_answers_do_not_hold_up_each_other() {
             "export default (_, { ask }) => new Promise((done) => {
                let turns = 0, answers = 0;
                const look = () => { if (turns > 20 && answers > 20) done('both') };
-               isotape.startTimer(() => { turns++; look() }, 0, true);
+               setInterval(() => { turns++; look() }, 0);
                const again = () => ask().then(() => { answers++; look(); again() });
                again(); again();
              })",
@@ -391,7 +391,7 @@ fn answers_that_come_early_wait_for_the_program() {
         ..Job::new(
             "export default (_, { ask }) => {
                const calls = [ask(1), ask(2), ask(3)];
-               return calls[0].then(() => new Promise((done) => isotape.startTimer(done, 1)))
+               return calls[0].then(() => new Promise((done) => setTimeout(done, 1)))
                  .then(() => Promise.all(calls)).then((all) => all.join());
              }",
         )
@@ -412,7 +412,12 @@ fn cancel_stops_a_program_wherever_it_is() {
         "ask(); while (true) {}",
         "ask(); while (true) try { while (true) {} } catch {}",
         "ask(); while (true) await 0",
-        "ask(); return new Promise(() => isotape.startTimer(() => {}, 1e8))",
+        "ask(); return new Promise(() => setTimeout(() => {}, 1e8))",
+        // The cancel comes while a timer is called, or between two of them.
+        "setInterval(() => {}, 0); ask(); return new Promise(() => {})",
+        "for (let i = 0; i < 9999; i++) setInterval(() => {}, 0); ask(); return new Promise(() => {})",
+        "setTimeout(() => { ask(); while (true) try { while (true) {} } catch {} }, 0); return new Promise(() => {})",
+        "setTimeout(() => { ask(); while (true) console.log() }, 0); return new Promise(() => {})",
     ] {
         let mut service = Service::new();
         let run = service.start(&Job {
@@ -573,8 +578,7 @@ fn a_wrong_message_ends_the_process_with_the_name_of_the_error() {
             service.send(6, 5, &[0]);
         }),
         ("run-in-use", |service| {
-            let text =
-                service.text("export default new Promise((d) => isotape.startTimer(d, 1e8))");
+            let text = service.text("export default new Promise((d) => setTimeout(d, 1e8))");
             let body = service.start_body(text, &Job::default());
             service.send(START, 7, &body);
             service.send(START, 7, &body);
@@ -619,7 +623,7 @@ fn a_wrong_message_ends_the_process_with_the_name_of_the_error() {
             for _ in 0..2 {
                 service.start(&Job {
                     heap_mib: 2048,
-                    ..Job::new("export default new Promise((d) => isotape.startTimer(d, 1e8))")
+                    ..Job::new("export default new Promise((d) => setTimeout(d, 1e8))")
                 });
             }
         }),
@@ -644,15 +648,15 @@ fn a_service_of_another_release_is_refused() {
     }
 }
 
-/// Each is a loud error until it works.
+/// A loud error until it works.
 #[test]
 fn what_does_not_work_yet_says_so() {
-    for (kind, name) in [(5, "prepare"), (7, "bytes"), (8, "environment")] {
-        let mut service = Service::new();
-        service.send(kind, 1, &[0; 10]);
-        let why = format!("not-supported: this version cannot take the message `{name}`");
-        service.end().assert_said(1, &why);
-    }
+    let mut service = Service::new();
+    service.send(7, 1, &[0; 10]);
+    service.end().assert_said(
+        1,
+        "not-supported: this version cannot take the message `bytes`",
+    );
 }
 
 #[test]
@@ -730,6 +734,72 @@ fn assert_refuses(command: Command) {
     };
     assert!(why.starts_with("the sandbox for the worker process is not available"));
     service.end().assert_said(1, &why);
+}
+
+/// The lock reports a forbidden call by SIGSYS. Whoever starts the service may have blocked it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_blocked_signal_does_not_hide_a_forbidden_call() {
+    use std::os::unix::process::CommandExt;
+
+    fn block() -> std::io::Result<()> {
+        // SAFETY: both calls get a set that lives as long as they run, and the first one fills it.
+        unsafe {
+            let mut signals = std::mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGSYS);
+            libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+        }
+        Ok(())
+    }
+    let mut command = command();
+    // SAFETY: between fork and exec this makes a system call and touches only its own stack.
+    unsafe { command.pre_exec(block) };
+    let mut service = Service::with(command);
+    service.run(&Job::new("export default 1")).assert_value("1");
+    let mut threads = 0;
+    for thread in std::fs::read_dir(format!("/proc/{}/task", service.id())).unwrap() {
+        assert_unblocks_sigsys(&thread.unwrap().path().join("status"));
+        threads += 1;
+    }
+    assert!(
+        threads > 2,
+        "V8's threads and that of the run are among them"
+    );
+    service.close().assert_quiet();
+}
+
+/// V8 does not wait for its threads to be ready, so one may still be starting. It blocks the signal for a
+/// moment then, three times: the C library starts a thread with all signals blocked, V8's allocator
+/// blocks them all while it holds its lock, and the kernel blocks SIGSYS while our handler answers a call.
+/// So this waits for the thread itself. If it sleeps with SIGSYS alone blocked, it will stay so.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn assert_unblocks_sigsys(status: &std::path::Path) {
+    const SIGSYS_BIT: u64 = 1 << (libc::SIGSYS - 1);
+    let mut asleep_since = None;
+    loop {
+        let status = std::fs::read_to_string(status).unwrap();
+        let value = |key| {
+            let mut lines = status.lines();
+            lines
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap()
+                .trim()
+        };
+        let blocked = u64::from_str_radix(value("SigBlk:"), 16).unwrap();
+        if blocked & SIGSYS_BIT == 0 {
+            return;
+        }
+        // The kernel writes these lines one after another, and the thread may wake up between them. If this
+        // number is the same in two texts, it has slept from one to the other.
+        let sleeps = value("voluntary_ctxt_switches:").to_owned();
+        let is_asleep = value("State:").starts_with('S') && blocked == SIGSYS_BIT;
+        let asleep = is_asleep.then_some(sleeps);
+        assert!(asleep.is_none() || asleep != asleep_since, "{status}");
+        asleep_since = asleep;
+        std::thread::yield_now();
+    }
 }
 
 #[cfg(target_os = "linux")]

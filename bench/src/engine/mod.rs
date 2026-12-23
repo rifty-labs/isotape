@@ -27,7 +27,7 @@ trait Side: Sized {
     /// scenario of a new process.
     fn start(scenario: &Scenario) -> Self;
 
-    fn program(&self, scenario: &Scenario, source: &str) -> Self::Program;
+    fn program(&self, scenario: &Scenario, program: &Program) -> Self::Program;
 
     /// The measured part. The isolate is gone when it returns the result as JSON, `None` for
     /// `undefined`.
@@ -94,7 +94,7 @@ struct Sampler<S: Side> {
 impl<S: Side> Sampler<S> {
     fn new(side: &S, scenario: &Scenario) -> Self {
         let make = |program: &Program| {
-            let made = side.program(scenario, &program.source);
+            let made = side.program(scenario, program);
             (made, program.result.clone())
         };
         Self {
