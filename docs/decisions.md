@@ -18,3 +18,12 @@ differences.
 
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
 default pays a process per tenant; spare isolates are not shared between tenants.
+
+## 2026-12-23 What V8 takes from `malloc` is counted, through a hook in V8's own archive
+
+Manager. One function of 20 KB can make V8's compilers take gigabytes that no limit of V8 counts, so
+isotape counts every program's share where the memory is asked for. The prebuilt V8 with pointer
+compression brings its own `malloc`, PartitionAlloc, with a hook. Cost: each allocation on a program's
+thread passes through isotape; a program far past the bound takes its process with it, because V8 cannot
+be refused memory; and with a V8 that has no hook no program runs, so linux-arm64 and Alpine need another
+way to count first.

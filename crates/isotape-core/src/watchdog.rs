@@ -1,15 +1,15 @@
-//! One thread for all runs of the process. It stops programs whose time is over, and reports for
-//! those that do not stop.
+//! One thread for all runs of the process. It stops programs whose time is over or that hold too much
+//! memory outside the heap, and reports for those that do not stop.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
 use crate::control::Look;
+use crate::malloc::{self, Account};
 use crate::run::Running;
 
 struct Watched {
-    started: bool,
     runs: Vec<Arc<Running>>,
     /// When the thread wakes by itself. Runs that end leave it as it is: waking once for nothing
     /// is cheaper than a call to the system for each run.
@@ -17,11 +17,10 @@ struct Watched {
 }
 
 static WATCHED: Mutex<Watched> = Mutex::new(Watched {
-    started: false,
     runs: Vec::new(),
     wakes: None,
 });
-static EARLIER: Condvar = Condvar::new();
+static THREAD: OnceLock<Thread> = OnceLock::new();
 
 fn lock() -> MutexGuard<'static, Watched> {
     WATCHED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -29,13 +28,13 @@ fn lock() -> MutexGuard<'static, Watched> {
 
 /// Starts the thread, if there is none yet.
 pub(crate) fn start() -> std::io::Result<()> {
-    let mut watched = lock();
-    if !watched.started {
-        thread::Builder::new()
+    let _alone = lock();
+    if THREAD.get().is_none() {
+        let started = thread::Builder::new()
             .name("isotape-watch".into())
             .stack_size(256 * 1024)
             .spawn(watch)?;
-        watched.started = true;
+        THREAD.get_or_init(|| started.thread().clone());
     }
     Ok(())
 }
@@ -43,7 +42,8 @@ pub(crate) fn start() -> std::io::Result<()> {
 /// Watches `run`, whose guest code is about to start, until it is [`forget`]-ed or given up.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     let mut watched = lock();
-    watched.runs.push(run.clone());
+    // Others wait for the lock.
+    malloc::uncounted(|| watched.runs.push(run.clone()));
     if let Look::Later(at) = run.control.look(now) {
         wake_by(&mut watched, at);
     }
@@ -61,46 +61,56 @@ pub(crate) fn look_by(at: Instant) {
 fn wake_by(watched: &mut Watched, at: Instant) {
     if watched.wakes.is_none_or(|wakes| at < wakes) {
         watched.wakes = Some(at);
-        EARLIER.notify_one();
+        wake();
+    }
+}
+
+/// Looks at all runs soon. Called inside `malloc`, under any lock of V8, so it only wakes the thread:
+/// that neither allocates nor takes a lock.
+pub(crate) fn wake() {
+    if let Some(thread) = THREAD.get() {
+        thread.unpark();
     }
 }
 
 fn watch() {
-    let mut watched = lock();
     loop {
-        let now = Instant::now();
-        watched = match watched.wakes {
-            None => EARLIER
-                .wait(watched)
-                .unwrap_or_else(PoisonError::into_inner),
-            Some(at) if at > now => {
-                EARLIER
-                    .wait_timeout(watched, at - now)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0
-            }
-            Some(_) => {
-                let mut stuck = Vec::new();
-                let mut next: Option<Instant> = None;
-                watched.runs.retain(|run| match run.control.look(now) {
-                    Look::Later(at) => {
-                        next = Some(next.map_or(at, |next| next.min(at)));
-                        true
-                    }
-                    Look::Stuck => {
-                        stuck.push(run.clone());
-                        false
-                    }
-                    Look::Finished => false,
-                });
-                watched.wakes = next;
-                // Reporting takes locks of others, who may be waiting for ours.
-                drop(watched);
-                for run in stuck {
-                    run.give_up();
-                }
-                lock()
-            }
-        };
+        let (stuck, next) = look_at_all(&mut lock());
+        // Reporting takes locks of others, who may be waiting for ours.
+        for run in stuck {
+            run.give_up();
+        }
+        // Whoever has woken this thread meanwhile keeps it from sleeping.
+        match next {
+            None => thread::park(),
+            Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
+        }
     }
+}
+
+/// Stops the runs that have to, and returns those that do not stop, and when to look again.
+fn look_at_all(watched: &mut Watched) -> (Vec<Arc<Running>>, Option<Instant>) {
+    /// While all programs together hold too much. Another one may pass the first in the meantime.
+    const OFTEN: Duration = Duration::from_millis(5);
+    let now = Instant::now();
+    let accounts: Vec<&Account> = watched
+        .runs
+        .iter()
+        .map(|run| &*run.control.memory)
+        .collect();
+    let mut next = malloc::stop_largest(&accounts).then_some(now + OFTEN);
+    let mut stuck = Vec::new();
+    watched.runs.retain(|run| match run.control.look(now) {
+        Look::Later(at) => {
+            next = Some(next.map_or(at, |next| next.min(at)));
+            true
+        }
+        Look::Stuck => {
+            stuck.push(run.clone());
+            false
+        }
+        Look::Finished => false,
+    });
+    watched.wakes = next;
+    (stuck, next)
 }

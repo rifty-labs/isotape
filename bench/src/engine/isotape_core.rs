@@ -38,6 +38,9 @@ impl Side for IsotapeCore {
     type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
+        // One of the builds has nothing to count with. The report says so.
+        #[cfg(not(feature = "ptrcomp"))]
+        isotape_core::allow_uncounted_malloc();
         let snapshot = scenario
             .snapshot
             .as_ref()

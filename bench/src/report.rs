@@ -42,6 +42,9 @@ pub struct Build {
     pub v8_archive_sha256: String,
     /// The V8 of each side, in the order of the sides in every scenario.
     pub v8: Vec<Identity>,
+    /// What V8 takes from `malloc` was not counted in this build and had no limit. isotape runs
+    /// programs so for measurements only, and counting takes time that is missing here.
+    pub uncounted_malloc: bool,
     pub scenarios: Vec<Measured>,
 }
 
@@ -125,6 +128,12 @@ impl fmt::Display for Report {
                 build.v8_archive_sha256,
                 baseline.flags.join(" ")
             )?;
+            if build.uncounted_malloc {
+                writeln!(
+                    f,
+                    "what V8 takes from `malloc` is not counted here; isotape does not run so"
+                )?;
+            }
             let sides = build.scenarios.first().map_or(&[][..], |one| &one.sides);
             for (side, v8) in sides.iter().zip(&build.v8) {
                 if v8.flags != baseline.flags {

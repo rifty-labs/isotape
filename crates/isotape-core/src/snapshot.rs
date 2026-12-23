@@ -8,6 +8,7 @@ use crate::allocator::{self, Budget};
 use crate::control::Control;
 use crate::isolate;
 use crate::limits::Limits;
+use crate::malloc::Account;
 use crate::ops::{self, Rejected};
 use crate::program::Program;
 use crate::run::{self, End, Outlet};
@@ -185,7 +186,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
                 scope,
                 source,
                 "setup.js",
-                &Control::new(Duration::MAX, Duration::MAX),
+                &Control::new(Duration::MAX, Duration::MAX, Account::default()),
             )
             .map(|_| ()),
             None => Err(End::Stopped),

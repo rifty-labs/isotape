@@ -74,6 +74,9 @@ mod heap;
 mod host;
 mod isolate;
 mod limits;
+// Without a way to count, most of it has no use: see `malloc/none.rs`.
+#[cfg_attr(not(feature = "ptrcomp"), allow(dead_code))]
+mod malloc;
 mod modules;
 mod ops;
 mod outcome;
@@ -89,7 +92,7 @@ mod uncounted;
 mod watchdog;
 
 pub use control::STOP_GRACE;
-pub use engine::{V8_FLAGS, start as start_v8, v8_version};
+pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version};
 pub use error::Error;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use outcome::GuestError;

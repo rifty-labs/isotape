@@ -66,8 +66,9 @@ export interface IsotapeOptions {
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
   collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
   that a process has used and you have not released; the shared bytes that runs write to, up to
-  `byteLength` for each handle in each run, in whole memory pages; and the margin by which a
-  program can pass its [limits](#limits).
+  `byteLength` for each handle in each run, in whole memory pages; the working memory of V8, up to 512 MiB
+  for a program and rarely more than a few; and the margin by which a program can pass its
+  [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. What your
   functions keep comes on top, and so does an argument they attach to an error they throw, because
@@ -372,7 +373,7 @@ export interface Limits {
 | Limit | Allowed | When a program reaches it |
 |---|---|---|
 | `heapMiB` | 8 to 2048 | the run ends, `limit: 'memory'` |
-| `buffersMiB` | 0 to 65 536 | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
+| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` holds at most 2032 MiB | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
 | `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
@@ -395,7 +396,24 @@ export interface Limits {
   a chain that long gets a `RangeError`. How far
   memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
-- V8 also holds memory neither limit counts, such as compiled WebAssembly. A process that grows far
+- **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
+  `normalize` and `JSON.parse`. isotape counts it for each program, and the bounds are fixed: a program that
+  holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below:
+  running the 9 MB TypeScript compiler takes 20 to 30 MiB. One thing can surprise you: a single function
+  that is very large and runs often. V8 takes four times the memory to compile one twice the size. A
+  generated function with 500 variables and as many `if`s took 160 MiB, and one with 1000 more than is
+  allowed. Split such a function.
+- **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
+  `'memory'` until the others fit: those of the tenant who holds the most, the largest first. In
+  `'shared-process'` that can still be a tenant who did nothing wrong, if many others each hold a little
+  less. In the default placement all programs of a process are one tenant's.
+- Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
+  inside one of them cannot go on. Its run reports `'memory'`, and its process ends as above.
+- Starting from the state of an `environment` takes working memory that is not counted: about as much
+  again as the state itself, until your code starts.
+- What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
+  program that asked for it has ended.
+- V8 also holds memory that is not counted, such as compiled WebAssembly. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
   `'lost'`.

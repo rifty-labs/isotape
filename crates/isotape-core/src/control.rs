@@ -3,11 +3,12 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use isotape_protocol::Usage;
 
+use crate::malloc::Account;
 use crate::outcome::Limit;
 use crate::program::Answer;
 use crate::sys::ThreadClock;
@@ -26,6 +27,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(1);
 pub(crate) struct Control {
     wall_time: Duration,
     cpu_time: Duration,
+    /// What V8 holds for the run outside its heap.
+    pub(crate) memory: Arc<Account>,
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
@@ -103,12 +106,13 @@ pub(crate) enum News {
 }
 
 impl Control {
-    pub(crate) fn new(wall_time: Duration, cpu_time: Duration) -> Self {
+    pub(crate) fn new(wall_time: Duration, cpu_time: Duration, memory: Account) -> Self {
         /// About 136 years. The clock can count that far from now.
         const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
         Self {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
+            memory: Arc::new(memory),
             state: Mutex::default(),
             news: Condvar::new(),
             is_stopped: AtomicBool::new(false),
@@ -163,7 +167,7 @@ impl Control {
         self.is_stopped.load(Ordering::Relaxed)
     }
 
-    /// For the watchdog: stops the run if one of its times is over.
+    /// For the watchdog: stops the run if it holds too much memory or one of its times is over.
     pub(crate) fn look(&self, now: Instant) -> Look {
         /// Near the end of its processor time a program that waits would be looked at again and
         /// again.
@@ -181,7 +185,9 @@ impl Control {
         let over = started.at + self.wall_time;
         // One thread cannot use more processor time than time passes.
         let cpu_left = self.cpu_time.saturating_sub(started.cpu());
-        let limit = if now >= over {
+        let limit = if self.memory.is_over() {
+            Limit::Memory
+        } else if now >= over {
             Limit::Wall
         } else if cpu_left.is_zero() {
             Limit::Cpu
@@ -201,6 +207,7 @@ impl Control {
             (Phase::Finished, _) => return None,
             (Phase::Stopped { why, .. }, _) => Some(why),
             // The watchdog was not quick enough.
+            (Phase::Running, Some(_)) if self.memory.is_over() => Some(Stop::Limit(Limit::Memory)),
             (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
                 Some(Stop::Limit(Limit::Wall))
             }
@@ -283,7 +290,7 @@ mod tests {
     use super::*;
 
     fn endless() -> Control {
-        Control::new(Duration::MAX, Duration::MAX)
+        Control::new(Duration::MAX, Duration::MAX, Account::default())
     }
 
     #[test]

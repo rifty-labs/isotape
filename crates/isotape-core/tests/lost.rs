@@ -1,9 +1,8 @@
 //! The ways a program can take its thread with it, all at once. Alone in its file, and so in its
 //! process: nothing begins there any more afterwards.
 //!
-//! One is missing, the full stack. A program that fills it may do so inside `malloc`, and then
-//! nothing here would go on (<https://github.com/rifty-labs/isotape/issues/34>). A test in `run.rs`
-//! fills it where that cannot be, and `hostile.rs` of the worker does it with programs.
+//! One is missing, the full stack. A test in `run.rs` fills it, and `hostile.rs` of the worker does it
+//! with programs.
 
 mod common;
 

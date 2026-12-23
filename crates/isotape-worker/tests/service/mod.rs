@@ -52,6 +52,7 @@ pub struct Call {
 
 /// What a run gets. The defaults suit a small program that must not reach a limit.
 pub struct Job<'a> {
+    pub tenant: u32,
     pub code: &'a str,
     pub modules: &'a [(&'a str, &'a str)],
     pub host: &'a [&'a str],
@@ -68,6 +69,7 @@ pub struct Job<'a> {
 impl Default for Job<'_> {
     fn default() -> Self {
         Self {
+            tenant: 1,
             code: "",
             modules: &[],
             host: &[],
@@ -249,7 +251,7 @@ impl Service {
             .collect();
         let mut body = Vec::new();
         for number in [
-            1, // tenant
+            job.tenant,
             0, // no environment
             job.heap_mib,
             job.buffers_mib,
@@ -318,15 +320,6 @@ impl Service {
         self.messages
             .recv()
             .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
-    }
-
-    /// Whether the worker says that it is leaving. If not, it ended without a word.
-    pub fn leaves(&mut self) -> bool {
-        match self.messages.recv() {
-            Ok(Message::Leaving) => true,
-            Ok(other) => panic!("{other:?}"),
-            Err(_) => false,
-        }
     }
 
     /// The first message that `wanted` takes. The others are kept.

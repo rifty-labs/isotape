@@ -5,7 +5,8 @@ use isotape_protocol::{Code, ErrorText};
 /// The limit a run was stopped at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Limit {
-    /// [`Limits::heap_bytes`](crate::Limits::heap_bytes), or the system had no more memory.
+    /// [`Limits::heap_bytes`](crate::Limits::heap_bytes), the bound on what V8 keeps outside the
+    /// heap, or the system had no more memory.
     Memory,
     /// [`Limits::cpu_time`](crate::Limits::cpu_time).
     Cpu,

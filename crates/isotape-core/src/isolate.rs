@@ -15,6 +15,7 @@ use crate::codec::Walking;
 use crate::control::Stop;
 use crate::engine;
 use crate::limits::HEAP_CUSHION;
+use crate::malloc;
 use crate::modules;
 use crate::ops;
 use crate::outcome::Limit;
@@ -35,11 +36,13 @@ pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     _watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
+    _memory: malloc::Owner,
 }
 
 impl RunIsolate {
     pub(crate) fn new(program: &Program, running: Arc<Running>) -> Self {
         let limits = &program.limits;
+        let memory = malloc::Owner::enter(running.control.memory.clone());
         let array_buffers = Budget::new(limits.array_buffer_bytes);
         let mut params = v8::CreateParams::default()
             .external_references(ops::external_references())
@@ -51,7 +54,8 @@ impl RunIsolate {
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
         }
 
-        let mut isolate = v8::Isolate::new(params);
+        // Loading a snapshot is no act of the program: see `Limits::heap_bytes`.
+        let mut isolate = malloc::uncounted(|| v8::Isolate::new(params));
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
             running,
@@ -71,6 +75,7 @@ impl RunIsolate {
             isolate,
             _watched: watched,
             _snapshot: program.snapshot.clone(),
+            _memory: memory,
         }
     }
 }
@@ -120,7 +125,7 @@ unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
     lose_this_thread("V8 is out of memory");
 }
 
-/// The run whose thread cannot go on, on its way to [`report_lost`].
+/// The run whose thread cannot go on and may not even say so, on its way to [`report_lost`].
 static LOST: AtomicPtr<Running> = AtomicPtr::new(ptr::null_mut());
 static HANDED_OVER: Semaphore = Semaphore::new();
 static READY: Barrier = Barrier::new(2);
@@ -148,8 +153,8 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
     sys::catch_overflows(hand_over)
 }
 
-/// Runs in a signal handler, so it only passes on whose thread this is. Can come twice for one
-/// thread: [`lose_this_thread`] is no safer from the end of the stack than others.
+/// Runs in a signal handler or inside `malloc`, so it only passes on whose thread this is. Can come
+/// twice for one thread: [`lose_this_thread`] is no safer from the end of the stack than others.
 fn hand_over() {
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
@@ -186,10 +191,21 @@ fn report_lost() {
             continue;
         }
         if running == nobody() {
-            engine::die("the stack is full, outside any program");
+            engine::die("the stack or the memory is full, outside any program");
         }
         // SAFETY: `hand_over` made it of an `Arc` and left it to us.
         unsafe { Arc::from_raw(running) }.lose();
+    }
+}
+
+/// The program on this thread asks for memory it must not have, in a place that cannot refuse. Its
+/// thread stays here for ever, whatever lock it holds.
+///
+/// Called inside `malloc`, so nothing here allocates.
+pub(crate) fn lose_in_malloc() -> ! {
+    hand_over();
+    loop {
+        thread::sleep(Duration::MAX);
     }
 }
 

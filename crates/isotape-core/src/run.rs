@@ -10,6 +10,7 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violatio
 use crate::codec::{self, Maker, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
 use crate::isolate::{self, RunIsolate};
+use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
 use crate::ops::{self, Rejected, SharedOutput};
 use crate::outcome::GuestError;
@@ -113,7 +114,11 @@ pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
     watchdog::start().map_err(|error| Error::System("a thread", error))?;
     let limits = &program.limits;
     let running = Arc::new(Running {
-        control: Control::new(limits.wall_time, limits.cpu_time),
+        control: Control::new(
+            limits.wall_time,
+            limits.cpu_time,
+            Account::of(program.tenant),
+        ),
         output: SharedOutput::new(limits.output_bytes),
         claim: heap::Claim::new(limits.heap_bytes)?,
         outlet: Box::new(outlet),
@@ -168,18 +173,16 @@ impl Running {
             wall_ms: 0.0,
             cpu_ms: 0.0,
         };
-        ended.finish(
-            &output.stdout,
-            &output.stderr,
-            output.truncated,
-            finish.usage.unwrap_or(nothing),
-        );
+        let (stdout, stderr) = (&output.stdout, &output.stderr);
+        let usage = finish.usage.unwrap_or(nothing);
+        malloc::uncounted(|| ended.finish(stdout, stderr, output.truncated, usage));
     }
 
     fn say_end(&self, body: Vec<u8>) {
         // First: whoever hears of the end may start the next run at once.
         self.claim.release();
-        self.outlet.ended(body);
+        // Under a lock that all runs share.
+        malloc::uncounted(|| self.outlet.ended(body));
     }
 }
 
@@ -232,8 +235,10 @@ fn in_isolate(
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
     let context = match program.snapshot {
-        Some(_) => v8::Context::from_snapshot(scope, 0, Default::default())
-            .expect("a snapshot has a context at index 0"),
+        Some(_) => malloc::uncounted(|| {
+            v8::Context::from_snapshot(scope, 0, Default::default())
+                .expect("a snapshot has a context at index 0")
+        }),
         None => v8::Context::new(scope, Default::default()),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
@@ -576,7 +581,7 @@ mod tests {
             let (said, hears) = mpsc::channel();
             let limits = Limits::default();
             let running = Arc::new(Running {
-                control: Control::new(limits.wall_time, limits.cpu_time),
+                control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
                 output: SharedOutput::new(0),
                 claim: heap::Claim::new(limits.heap_bytes).unwrap(),
                 outlet: Box::new(Line(said)),

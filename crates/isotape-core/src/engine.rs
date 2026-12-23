@@ -1,9 +1,11 @@
 //! V8 itself: started once per process, never shut down.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
 use crate::isolate;
+use crate::malloc;
 use crate::sys;
 
 /// The flags isotape starts V8 with. They hold for the whole process.
@@ -39,6 +41,22 @@ pub const V8_FLAGS: &[&str] = &[
 
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
+static UNCOUNTED_MALLOC: AtomicBool = AtomicBool::new(false);
+
+/// For measurements only: lets programs run also where what V8 takes from `malloc` cannot be counted,
+/// which is without the feature `ptrcomp`. A small program can fill the memory of the machine there.
+/// Where it can be counted, this changes nothing.
+///
+/// Call it before [`start`]. Without it, that ends the process there.
+///
+/// ```
+/// isotape_core::allow_uncounted_malloc();
+/// isotape_core::start_v8(|why| panic!("{why}"));
+/// ```
+pub fn allow_uncounted_malloc() {
+    UNCOUNTED_MALLOC.store(true, Ordering::Relaxed);
+}
+
 /// Starts V8 if this process has not done so yet. The first run does it by itself; call this if
 /// V8 has to be up before that, such as before a process gives up its access to files.
 ///
@@ -56,6 +74,13 @@ pub fn start(die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
         DIE.set(die).expect("only this sets it");
+        // Before V8 allocates anything.
+        if !malloc::install() && !UNCOUNTED_MALLOC.load(Ordering::Relaxed) {
+            die(
+                "what V8 takes from `malloc` cannot be counted with this build of V8, so no \
+                 program could be kept within its limits; build isotape with the feature `ptrcomp`",
+            );
+        }
         // By default V8 opens a file for each isolate, and takes the clock if it cannot.
         v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
         v8::icu::set_default_locale("en-US");

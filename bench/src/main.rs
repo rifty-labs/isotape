@@ -250,6 +250,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             v8_crate: v8.archive(&platform)?.version.into(),
             v8_archive_sha256: v8.archive(&platform)?.sha256.into(),
             v8: identities.ok_or("nothing was measured")?,
+            uncounted_malloc: !v8.features.contains(&"ptrcomp"),
             scenarios: measured,
         });
     }

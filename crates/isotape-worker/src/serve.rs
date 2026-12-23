@@ -276,6 +276,7 @@ fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, texts: &HashMap<u32, Text>) -
     };
     // The session has checked that these texts are there.
     let mut program = Program::new(texts[&start.code].clone())
+        .tenant(start.tenant)
         .limits(limits)
         .input(Input::in_message(body, start.input.offset()));
     for (name, text) in &start.modules {
