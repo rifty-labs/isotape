@@ -160,9 +160,12 @@
 //!
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
 //!
-//! A forbidden act ends the process by SIGSYS and one line, as on Linux, but the line has no path. The
-//! sandbox is not asked about a few system calls, such as `kill` and `link`; their acts are refused by
-//! rules for signals and files. For a process that does not exist `kill` answers that, as on Linux.
+//! A forbidden call ends the process by SIGSYS and one line, as on Linux. The line has no path, and it can
+//! be wrong about the call: macOS tells the main thread, whichever thread it was. The log of the system
+//! has it right: `log show --last 5m --predicate 'eventMessage CONTAINS "deny("'`. Some acts only get an
+//! error, because the call itself is needed or macOS does not ask about it by its number: a signal to
+//! another process, a link to a file, a question about another process. For a process that does not
+//! exist `kill` answers just that, as on Linux.
 //!
 //! It costs once per process: compiling the rules, one question for the open descriptors and one call to
 //! close each that is not kept, one question for the rights and one for each of them, one thread. After

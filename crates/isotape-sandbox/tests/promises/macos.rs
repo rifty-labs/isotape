@@ -21,6 +21,7 @@ pub fn main() -> ExitCode {
         named![
             act,
             victim,
+            stays,
             inherited,
             neighbours,
             environment,
@@ -43,6 +44,7 @@ pub fn main() -> ExitCode {
             it_cannot_read_or_change_others,
             it_cannot_share_memory_by_name,
             it_cannot_reach_services_of_the_system,
+            a_question_about_its_rights_does_not_end_it,
             it_cannot_reach_inherited_descriptors,
             the_neighbours_of_a_kept_descriptor_are_closed,
             others_cannot_read_its_environment,
@@ -114,6 +116,7 @@ unsafe extern "C" {
     fn notify_post(name: *const c_char) -> u32;
     fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
     fn notify_check(token: c_int, came: *mut c_int) -> u32;
+    fn sandbox_check(process: c_int, act: *const c_char, about: c_int, ...) -> c_int;
     fn bootstrap_look_up(launchd: u32, name: *const c_char, port: *mut u32) -> c_int;
     static bootstrap_port: u32;
     static mach_task_self_: u32;
@@ -142,7 +145,11 @@ fn act(args: &[String]) {
 
 type Act = fn(&UdpSocket, &[String]) -> io::Result<()>;
 
-/// Name, what the sandbox names, the act.
+/// The call is allowed or not asked about in the lists of calls. Another rule refuses the act, without
+/// a signal.
+const ERROR: &str = "Operation not permitted (os error 1)";
+
+/// Name, what the sandbox names or [`ERROR`], the act.
 const ACTS: &[(&str, &str, Act)] = &[
     ("open", "system call open", |_, _| {
         File::open("/etc/passwd").map(drop)
@@ -163,8 +170,8 @@ const ACTS: &[(&str, &str, Act)] = &[
     ("remove", "system call unlink", |_, args| {
         std::fs::remove_file(&args[0])
     }),
-    // The sandbox does not ask its list of calls about these two, but its rules for files.
-    ("link", "system call link", |_, args| {
+    // The sandbox does not ask its list of calls about these, but its rules for files.
+    ("link", ERROR, |_, args| {
         call(
             9,
             [
@@ -178,7 +185,7 @@ const ACTS: &[(&str, &str, Act)] = &[
         )
         .map(drop)
     }),
-    ("link-at", "system call linkat", |_, args| {
+    ("link-at", ERROR, |_, args| {
         const HERE: u64 = libc::AT_FDCWD as u64;
         let (from, to) = (path(&args[0]), path(&args[1]));
         call(
@@ -187,7 +194,7 @@ const ACTS: &[(&str, &str, Act)] = &[
         )
         .map(drop)
     }),
-    ("clone-file", "system call clonefileat", |_, args| {
+    ("clone-file", ERROR, |_, args| {
         // SAFETY: both paths end in zero and are alive.
         check(unsafe { libc::clonefile(path(&args[0]).as_ptr(), path(&args[1]).as_ptr(), 0) })
     }),
@@ -241,20 +248,16 @@ const ACTS: &[(&str, &str, Act)] = &[
         }
     }),
     // Not asked about in the list either: a rule of its own.
-    ("kill", "system call kill", |_, args| {
+    ("kill", ERROR, |_, args| {
         // SAFETY: takes no pointers.
         check(unsafe { libc::kill(number(&args[0]), libc::SIGTERM) })
     }),
-    (
-        "terminate",
-        "system call terminate_with_payload",
-        |_, args| {
-            // SAFETY: there is no payload, and the text ends in zero.
-            check(unsafe {
-                terminate_with_payload(number(&args[0]), 1, 1, ptr::null(), 0, c"test".as_ptr(), 0)
-            })
-        },
-    ),
+    ("terminate", ERROR, |_, args| {
+        // SAFETY: there is no payload, and the text ends in zero.
+        check(unsafe {
+            terminate_with_payload(number(&args[0]), 1, 1, ptr::null(), 0, c"test".as_ptr(), 0)
+        })
+    }),
     // The kernel sends the signal, once data comes in.
     ("owner", "system call fcntl", |socket, args| {
         let fd = socket.as_raw_fd();
@@ -265,10 +268,10 @@ const ACTS: &[(&str, &str, Act)] = &[
         }
         socket.send_to(b"x", socket.local_addr()?).map(drop)
     }),
-    ("arguments", "system call sysctl", |_, args| {
+    ("arguments", ERROR, |_, args| {
         arguments_of(number(&args[0])).map(drop)
     }),
-    ("about", "system call proc_info", |_, args| {
+    ("about", ERROR, |_, args| {
         // SAFETY: all zeros is a valid value, and the kernel writes at most its size.
         let len = unsafe {
             let mut about: libc::proc_taskallinfo = std::mem::zeroed();
@@ -286,7 +289,7 @@ const ACTS: &[(&str, &str, Act)] = &[
             Err(io::Error::last_os_error())
         }
     }),
-    ("all-processes", "system call proc_info", |_, _| {
+    ("all-processes", ERROR, |_, _| {
         let mut all = [0_i32; 4096];
         // SAFETY: the kernel writes at most the size of `all`.
         let found =
@@ -297,7 +300,7 @@ const ACTS: &[(&str, &str, Act)] = &[
             Err(io::Error::last_os_error())
         }
     }),
-    ("signature", "system call csops", |_, args| {
+    ("signature", ERROR, |_, args| {
         let mut flags = 0_u32;
         // SAFETY: 0 asks for the flags, 4 bytes, which are alive.
         check(unsafe { csops(number(&args[0]), 0, (&raw mut flags).cast(), 4) })
@@ -368,6 +371,9 @@ fn check_act(name: &str, args: &[&str]) {
 fn check_refused(name: &str, args: &[&str]) {
     let (_, refused, _) = ACTS.iter().find(|(known, _, _)| *known == name).unwrap();
     let locked = run("act", &[&[name, "locked"], args].concat());
+    if *refused == ERROR {
+        return locked.assert_ok(&format!("ready\n{ERROR}\n"));
+    }
     assert_eq!(
         (&locked.stdout[..], locked.signal),
         ("ready\n", Some(libc::SIGSYS)),
@@ -569,6 +575,34 @@ fn inherited(args: &[String]) {
             Err(error) => say(&format!("{:?}", error.raw_os_error())),
         }
     }
+}
+
+fn stays(_: &[String]) {
+    lock(&[]);
+    say("ready");
+    wait_for_test();
+    say("still here");
+}
+
+/// Services of the system ask the kernel what a process may do before they do something for it.
+fn a_question_about_its_rights_does_not_end_it() {
+    let mut child = command("stays", &[]).spawn().unwrap();
+    let mut ready = [0; 6];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    const PATH: c_int = 1;
+    let process = child.id() as c_int;
+    for act in [c"file-read-data", c"file-write-data"] {
+        // SAFETY: both texts end in zero, and after `PATH` comes a path.
+        let refused =
+            unsafe { sandbox_check(process, act.as_ptr(), PATH, c"/etc/passwd".as_ptr()) };
+        assert_eq!(refused, 1, "{act:?}");
+    }
+    end(child).assert_ok("still here\n");
 }
 
 fn it_cannot_reach_inherited_descriptors() {
@@ -813,11 +847,17 @@ fn late_thread(_: &[String]) {
         .unwrap();
 }
 
+/// The line cannot name what another thread did, only that it may have been one.
 fn threads_from_before_and_after_are_locked() {
-    run("early_thread", &[]).assert_forbidden("open");
-    let end = run("late_thread", &[]);
-    assert_eq!(end.stdout, "threads\n", "{end:?}");
-    end.assert_forbidden("open");
+    let early = run("early_thread", &[]);
+    let late = run("late_thread", &[]);
+    assert_eq!(late.stdout, "threads\n", "{late:?}");
+    for end in [early, late] {
+        assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
+        let line = end.stderr.lines().last().unwrap();
+        assert!(line.contains("the sandbox forbids"), "{end:?}");
+        assert!(line.contains("or on another thread"), "{end:?}");
+    }
 }
 
 // The whole list.
@@ -875,8 +915,8 @@ const OPEN: &[u64] = &[
 ];
 
 /// The sandbox does not ask its list of calls about these. The acts above show that `kill`, `link`,
-/// `linkat`, `clonefileat` and `terminate_with_payload` are refused by another rule when they could do
-/// something.
+/// `linkat`, `clonefileat`, `csops` and `terminate_with_payload` are refused by another rule when they
+/// could do something.
 const NOT_ASKED: &[u64] = &[
     9,   // link
     24,  // getuid
@@ -884,6 +924,9 @@ const NOT_ASKED: &[u64] = &[
     47,  // getgid
     60,  // umask: only for files it cannot make
     165, // quotactl
+    169, // csops
+    170, // csops_audittoken: the same, by another name of the process
+    205, // undelete: for a kind of file system that macOS no longer has
     462, // clonefileat
     471, // linkat
     517, // fclonefileat

@@ -1,6 +1,10 @@
 //! What a forbidden act ends in: a line on stderr that names the system call, and the end of the
 //! process by SIGSYS.
 //!
+//! macOS sends the signal to the process and not to the thread. The main thread gets it, whichever thread
+//! did it, and the other one goes on for a moment, with an error in its hands. So the line can only name
+//! what the main thread was doing.
+//!
 //! The sandbox has refused the act before anything here runs. So this file is about finding mistakes,
 //! not about safety: a guest that owns the process may replace the handler, and gets nothing for it.
 //!
@@ -64,21 +68,22 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         line.number(sender as u64, 10);
         line.text(b" sent it SIGSYS");
     } else {
+        line.text(b"it did something the sandbox forbids, in ");
         // A system call has its number here. A negative one is for the Mach part of the kernel.
         let call = registers[16] as i64;
         if call < 0 {
-            line.text(b"it called the kernel's Mach part (number ");
+            line.text(b"a call to the kernel's Mach part");
         } else {
-            line.text(b"it made the system call ");
+            line.text(b"the system call ");
             line.text(
                 names::name(call as u64)
                     .unwrap_or("without a known name")
                     .as_bytes(),
             );
-            line.text(b" (number ");
         }
+        line.text(b" (number ");
         line.number(call.unsigned_abs(), 10);
-        line.text(b"), which the sandbox forbids; arguments");
+        line.text(b") or on another thread. The log of macOS names it; arguments");
         // The first one is overwritten by the answer.
         for argument in &registers[1..6] {
             line.text(b" 0x");

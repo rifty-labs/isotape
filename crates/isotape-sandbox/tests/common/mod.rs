@@ -131,7 +131,12 @@ impl End {
     #[track_caller]
     pub fn assert_forbidden(&self, call: &str) {
         assert_eq!(self.signal, Some(libc::SIGSYS), "{self:?}");
-        let said = format!("isotape: the worker process ends: it made the system call {call} (");
+        let how = if cfg!(target_os = "macos") {
+            "did something the sandbox forbids, in"
+        } else {
+            "made"
+        };
+        let said = format!("isotape: the worker process ends: it {how} the system call {call} (");
         assert!(self.stderr.contains(&said), "no {call} in {self:?}");
     }
 }

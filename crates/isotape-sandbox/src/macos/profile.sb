@@ -1,5 +1,9 @@
-; What a locked worker may do on macOS. Everything that is not allowed here is refused, and the
-; process gets SIGSYS for it (`report.rs`).
+; What a locked worker may do on macOS. Everything that is not allowed here is refused. For a call that
+; is not in one of the three lists below the process also gets SIGSYS (`report.rs`).
+;
+; The other rules only refuse. Services of the system ask the kernel, too, what a process may do, and
+; with a signal in these rules the question alone ends the process. notifyd does it: `tzset` has asked it
+; to watch the file of the time zone, so it looks whether the process may read that.
 ;
 ; The language is Apple's and not documented. The names after `syscall-number`, `machtrap-number` and
 ; `kernel-mig-routine` are those of the kernel's sources. A name the system does not know makes
@@ -9,17 +13,13 @@
 ; and 27, and adding what they cannot do without.
 
 (version 1)
-(deny default (with send-signal SIGSYS))
+(deny default)
 
 ; "deny default" leaves these open, some of them with holes: a process could read the arguments and
 ; the environment of every other process of the user (`sysctl*`, `process-info*`).
 (deny process-info* sysctl* mach* ipc* system* nvram* iokit-get-properties file-map-executable
   file-ioctl socket-ioctl socket-option* darwin-notification-post distributed-notification-post
-  user-preference* load-unsigned-code
-  (with send-signal SIGSYS))
-; macOS asks about these itself while it takes the profile, and would end the process here. The calls that
-; ask for such a port are refused below, with the signal.
-(deny mach-priv*)
+  user-preference* load-unsigned-code)
 
 ; A thread gives itself a name.
 (allow process-info-setcontrol (target self))

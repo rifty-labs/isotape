@@ -762,7 +762,13 @@ fn assert_refuses(command: Command) {
         panic!("it went on without the lock");
     };
     assert!(why.starts_with("the sandbox for the worker process is not available"));
-    service.end().assert_said(1, &why);
+    let mut end = service.end();
+    if cfg!(target_os = "macos") {
+        // The library of macOS that sets the sandbox up has a line of its own.
+        let theirs = "sandbox initialization failed: Operation not permitted\n";
+        end.said = end.said.strip_prefix(theirs).unwrap().into();
+    }
+    end.assert_said(1, &why);
 }
 
 #[cfg(target_os = "linux")]
