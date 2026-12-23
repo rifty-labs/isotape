@@ -139,21 +139,33 @@ fn a_snapshot_larger_than_the_heap_limit_is_refused() {
         "globalThis.o = {}; for (let i = 0; i < 160000; i++) o['string_number_' + i + '_'.repeat(20)] = 1",
         "globalThis.k = 'x'.repeat(3e7) + 1; k.charCodeAt(3)",
     ] {
-        let snapshot = Snapshot::build(source).unwrap();
-        let with = |heap_bytes| {
-            Program::new("1").snapshot(&snapshot).limits(Limits {
-                heap_bytes,
-                ..Limits::default()
-            })
-        };
-        let mut worker = Worker::new();
-        let refused = worker.run(&with(Limits::MIN_HEAP_BYTES));
-        let Err(Error::SnapshotHeap { needed, .. }) = refused else {
-            panic!("{refused:?}");
-        };
-        assert!(worker.run(&with(needed - 1)).is_err());
-        assert_value(&mut worker, &with(needed), "1");
+        assert_starts_with_what_it_needs(source);
     }
+}
+
+/// V8 reports a full heap for this one long before the limit. Writing it takes V8 a while.
+#[test]
+fn a_very_large_snapshot_starts_with_what_it_needs() {
+    assert_starts_with_what_it_needs(
+        "globalThis.k = []; for (let i = 0; i < 6400000; i++) k.push({ a: i, b: { c: i } })",
+    );
+}
+
+fn assert_starts_with_what_it_needs(source: &str) {
+    let snapshot = Snapshot::build(source).unwrap();
+    let with = |heap_bytes| {
+        Program::new("1").snapshot(&snapshot).limits(Limits {
+            heap_bytes,
+            ..Limits::default()
+        })
+    };
+    let mut worker = Worker::new();
+    let refused = worker.run(&with(Limits::MIN_HEAP_BYTES));
+    let Err(Error::SnapshotHeap { needed, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(worker.run(&with(needed - 1)).is_err());
+    assert_value(&mut worker, &with(needed), "1");
 }
 
 /// V8 ends the process if the allocator refuses a buffer of a snapshot.

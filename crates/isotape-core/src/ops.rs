@@ -232,16 +232,9 @@ fn fill_random(
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    let stopped = with_state(scope, "fillRandom", |state| state.control.stopped());
-    let Some(stopped) = stopped else {
+    let Some(control) = with_state(scope, "fillRandom", |state| state.control.clone()) else {
         return;
     };
-    if stopped.is_some() {
-        // V8 looks for the stop only after many turns of a loop. If each filled a large array,
-        // the program would go on for seconds.
-        let message = "isotape.fillRandom: the program was stopped";
-        return throw(scope, v8::Exception::error, message);
-    }
     let Ok(view) = args.get(0).try_cast::<v8::Uint8Array>() else {
         let message = "isotape.fillRandom: the argument must be a Uint8Array";
         return throw(scope, v8::Exception::type_error, message);
@@ -253,9 +246,18 @@ fn fill_random(
     // SAFETY: `data` moves a small array off V8's heap, so the bytes stay where they are.
     // `len` bytes from there belong to the array, and no JavaScript runs until we return.
     let bytes = unsafe { std::slice::from_raw_parts_mut(view.data().cast::<u8>(), len) };
-    if let Err(error) = sys::fill_random(bytes) {
-        let message = format!("isotape.fillRandom: the system has no random bytes: {error}");
-        throw(scope, v8::Exception::error, &message);
+    // V8 cannot stop the program in here, and in a loop around this call it looks for the stop
+    // only after many turns. So we look, often enough for a large array and for such a loop.
+    const PIECE: usize = 1024 * 1024;
+    for piece in bytes.chunks_mut(PIECE) {
+        if control.stopped().is_some() {
+            let message = "isotape.fillRandom: the program was stopped";
+            return throw(scope, v8::Exception::error, message);
+        }
+        if let Err(error) = sys::fill_random(piece) {
+            let message = format!("isotape.fillRandom: the system has no random bytes: {error}");
+            return throw(scope, v8::Exception::error, &message);
+        }
     }
 }
 

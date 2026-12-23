@@ -150,10 +150,6 @@ fn a_flood_of_rejected_promises_reaches_the_heap_limit() {
     assert_limit(&report, "heap");
 }
 
-/// These fill the heap inside one call of V8's own code, with a single large piece or with
-/// many small ones. V8 stops programs only between calls and cannot throw there, so it gives
-/// up on the isolate, and nothing lets us avoid that: the thread is lost. The process and
-/// the next program are not.
 /// Without the compiler flags in `engine.rs` this fails about one time in four, not always:
 /// V8's own threads must find the heap full at the moment they finish. Hence the many programs,
 /// each with a little more on its heap.
@@ -196,6 +192,10 @@ fn compiling_at_the_heap_limit_does_not_end_the_process() {
     }
 }
 
+/// These fill the heap inside one call of V8's own code, with a single large piece or with
+/// many small ones. V8 stops programs only between calls and cannot throw there, so it gives
+/// up on the isolate, and nothing lets us avoid that: the thread is lost. The process and
+/// the next program are not.
 #[test]
 fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
     for source in [
@@ -478,6 +478,16 @@ fn filling_random_bytes_in_a_loop_can_be_stopped() {
          while (true) try { isotape.fillRandom(bytes) } catch {}",
     );
     assert_limit(&report, "wall-time");
+}
+
+/// One array so large that filling it takes longer than the grace.
+#[test]
+fn filling_one_huge_array_with_random_bytes_can_be_stopped() {
+    let program = file("isotape.fillRandom(new Uint8Array(2 ** 30))");
+    let limits = ["--array-buffer-mib", "1024", "--wall-ms", SHORT];
+    let output = worker(&limits).arg(&program).output().unwrap();
+    std::fs::remove_file(program).unwrap();
+    assert_limit(&reports(&output)[0], "wall-time");
 }
 
 // Stack.

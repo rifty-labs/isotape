@@ -7,7 +7,10 @@ use crate::control::Control;
 use crate::isolate;
 use crate::limits::Limits;
 use crate::ops::{self, Rejected};
+use crate::outcome::{Limit, Outcome};
+use crate::program::Program;
 use crate::run::{self, Ended};
+use crate::worker::Worker;
 use crate::{Error, engine, uncounted};
 
 /// The state of a context after some source ran in it. Programs start from it instead of
@@ -53,11 +56,14 @@ impl Snapshot {
     /// Runs `source` and keeps the state it leaves.
     ///
     /// The operations on `isotape` can be stored in it but not called: they belong to a run.
+    ///
+    /// Then it runs an empty program from the snapshot, to be sure that programs can start. That
+    /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`].
     pub fn build(source: &str) -> Result<Self, Error> {
         engine::start();
         // On a thread of its own: V8 wants isolates on one thread to nest, and the caller may
         // be inside another one.
-        thread::scope(|threads| {
+        let mut snapshot = thread::scope(|threads| {
             thread::Builder::new()
                 .name("isotape-snapshot".into())
                 .stack_size(4 * 1024 * 1024)
@@ -65,7 +71,32 @@ impl Snapshot {
                 .map_err(|error| Error::System("a thread", error))?
                 .join()
                 .map_err(|_| Error::RunThreadPanicked)?
-        })
+        })?;
+        snapshot.prove_needs()?;
+        Ok(snapshot)
+    }
+
+    /// Runs an empty program with the least heap [`check`](Self::check) accepts, and raises
+    /// that until it starts. V8 can report a full heap before the limit is reached if it has
+    /// spent much time collecting garbage, so a number alone is not enough.
+    fn prove_needs(&mut self) -> Result<(), Error> {
+        loop {
+            let limits = Limits {
+                heap_bytes: Limits::heap_bytes_for_old(self.needs.heap_bytes),
+                array_buffer_bytes: self.needs.array_buffer_bytes,
+                wall_time: Duration::MAX,
+                ..Limits::default()
+            };
+            if limits.heap_bytes > Limits::MAX_HEAP_BYTES {
+                // No run can have that much, and `check` says so.
+                return Ok(());
+            }
+            let empty = Program::new("").snapshot(self).limits(limits);
+            match Worker::new().run(&empty)?.outcome {
+                Outcome::Limit(Limit::Heap) => self.needs.heap_bytes += self.needs.heap_bytes / 16,
+                _ => return Ok(()),
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -151,7 +182,8 @@ fn build(source: &str) -> Result<Snapshot, Error> {
 }
 
 /// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
-/// begun. Measured: up to 1.2 MiB.
+/// begun. Measured: up to 1.2 MiB, but more for snapshots of 250 MiB. A first guess for
+/// [`Snapshot::prove_needs`].
 const START_ROOM: usize = 2 * 1024 * 1024;
 
 /// Starts from `snapshot` once, as a run does, and measures it.

@@ -34,6 +34,10 @@ pub(crate) fn start() {
 ///
 /// Given back on drop, that is, when the heap is gone. A program that could not be stopped
 /// keeps its share.
+///
+/// Machine code has 512 MiB of its own for all programs together, which nobody counts yet: if
+/// it is full, a regular expression ends its program as if the heap were full.
+/// <https://github.com/rifty-labs/isotape/issues/3>
 pub(crate) struct HeapShare(usize);
 
 /// What limits are checked against: 4 GiB less room for what V8 itself keeps there.
