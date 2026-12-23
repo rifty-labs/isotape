@@ -36,19 +36,20 @@ Four things to know:
   for that. Use an account id, unique across your whole service. One fixed name for all customers, or a
   name two of them can both have, would put them in one process.
 - **Limits are always on.** With nothing set, a program gets 128 MiB for objects, 128 MiB for binary data,
-  1 second of processor time and 10 seconds in all.
+  1 second of processor time and 10 seconds from its start. Too much binary data throws a `RangeError` inside
+  the program; the other limits end the run.
 - **The program starts with nothing.** It has the JavaScript language, `console`, timers and
   [a few basics](docs/api.md#what-a-program-finds). It has no files, no network, no `require`, and nothing of
   your service.
 
 Plain values cross in both directions: strings, numbers, booleans, `null`, `undefined`, bigints, dates,
 arrays, plain objects, `Uint8Array`. They are copied. Anything else is refused with an error that names the
-place.
+place. A result may take up to 1 MiB unless you raise `limits.valueBytes`.
 
 ## Run your customers' functions
 
 A customer's function usually needs something from you. Pass functions of yours in `host`; the program
-gets them as its second argument and awaits them.
+gets them as its second argument and awaits them. Each takes one value.
 
 ```ts
 import { ErrorForGuest, Isotape } from 'isotape';
@@ -78,6 +79,7 @@ export async function priceOrder(customerId: string, order: { item: string; quan
       },
     },
     limits: { cpuMs: 50, wallMs: 2_000 },
+    signal: AbortSignal.timeout(5_000), // Also covers waiting for a free place, which no limit counts.
   });
 
   switch (result.status) {
@@ -91,8 +93,8 @@ export async function priceOrder(customerId: string, order: { item: string; quan
       if (result.limit === 'wall' && result.waitingFor.length > 0)
         return { http: 504, body: 'timed out waiting for us' };
       return { http: 422, body: `your function reached its ${result.limit} limit` };
-    case 'cancelled': // We aborted a signal we passed, or closed isotape.
-      return { http: 499, body: 'cancelled' };
+    case 'cancelled': // Our signal: the 5 seconds went by.
+      return { http: 503, body: 'busy' };
     case 'lost': // The process ended under the program. It may have called getPrice already.
       return { http: 503, body: 'could not finish' };
   }
@@ -176,6 +178,7 @@ const environment = await isotape.prepare({
 });
 
 // Stored once. Each run sees the bytes as its own: a write is visible to that run only.
+// Pages a run writes to are copied, and that memory comes on top of its limits.
 const cities = await isotape.shareBytes(await readFile('cities.json'));
 
 export function runScript(tenant: string, program: string) {
@@ -218,7 +221,8 @@ Nothing else in your code changes between the two.
 In both placements a program cannot:
 
 - run in your service's process, or crash it;
-- run forever, or pass its memory limits by more than a stated margin (the figure comes with the first release);
+- run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
+  release) and the shared bytes you give it;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox;
 - read or signal any other process;
@@ -230,7 +234,8 @@ What a serious bug in V8 could still do depends on the placement:
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs by crashing | no | yes; one huge allocation, or one long built-in operation, can be enough without any bug |
+| End other tenants' runs by crashing | no | yes; one huge allocation, one long built-in operation, or memory no limit counts can be enough without any bug |
+| Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
 

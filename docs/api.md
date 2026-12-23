@@ -58,10 +58,10 @@ export interface IsotapeOptions {
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait, first come first served; a tenant at
   its own maximum does not hold back the others. The queue has no maximum length: to give up on a
   waiting run, pass a `signal`. Waiting never counts against the program's limits.
-- **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults
-  32 × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the shared bytes
-  that runs write to, up to `byteLength` for each handle in each run; and the margin by which a program
-  can pass its [limits](#limits).
+- **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
+  × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the shared bytes that
+  runs write to, up to `byteLength` for each handle in each run, in whole memory pages; and the margin
+  by which a program can pass its [limits](#limits).
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When a new tenant needs a process and `maxProcesses` exist, the longest idle one is ended; if none is
   idle, the run waits. If you have more active tenants than `maxProcesses`, many runs pay for starting a
@@ -184,13 +184,15 @@ return.
 | `undefined`, `null`, booleans, numbers (also `NaN`, `-0`), bigints, strings | the same |
 | `Date` | a new `Date` |
 | `Uint8Array`, `Buffer` | a new `Uint8Array` with those bytes only |
-| arrays | a new array |
+| arrays | a new array with the same elements |
 | plain objects, also ones without a prototype | a new plain object with the same string keys |
 | [`SharedBytes`](#shared-bytes), only from the service to the program | a `Uint8Array` |
 
 Everything else is refused, never dropped or converted: functions, symbols (as values or keys),
 `Map`, `Set`, class instances, other typed arrays, promises, proxies, getters and setters, arrays
-with holes, cycles, and nesting deeper than 100. The refusal names the place: `` `orders[3].total`
+with holes, cycles, and nesting deeper than 100. There are two exceptions. Named properties of an array,
+such as `index` on the result of `match`, stay behind without an error. And in your service a getter at an
+array index is read; in the program it is refused. A refusal names the place: `` `orders[3].total`
 is a Map. Only plain values cross; convert it first ``.
 
 | Refused | What happens |
@@ -312,13 +314,15 @@ These are hints, not proof. A program can call your function with an argument it
 call open and wait for the time to run out. Do not bill anybody on them.
 
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
-  crashed it or drove it past its limits, or the operating system ended it. In `'shared-process'` any tenant's program may have
-  done that, unless `alone` is true. isotape never repeats a lost run by itself, because the
-  program may already have called your functions. If you repeat it, do so once: a program that crashes
-  its process does so every time.
+  crashed it or drove it past its limits, or the operating system ended it. In `'shared-process'` any
+  tenant's program may have done that, unless `alone` is true. isotape never repeats a lost run by
+  itself, because the program may already have called your functions. If you repeat it, do so once: a
+  program that crashes its process does so every time. In `'shared-process'`, repeat on a second
+  `Isotape` with `maxRuns: 1`: alone there, the program at fault does no harm to the others.
 - A program can throw anything. `name`, `message` and `stack` are always strings, and they and a `code`
-  that is a string are cut at 8 KiB each; for a thrown value that is not an error, `name` is `''` and
-  `message` is its text. They are the program's text: escape them before you show them on a page.
+  that is a string are cut at 8 192 UTF-16 units each; for a thrown value that is not an error, `name`
+  is `''` and `message` is its text. They are the program's text: escape them before you show them on a
+  page.
 - A `SyntaxError` has the position of the mistake in `stack`.
 - `output` has everything written until the end, whatever the status. For `'lost'` it may be
   incomplete, or empty.
@@ -328,13 +332,13 @@ call open and wait for the time to run out. Do not bill anybody on them.
 
 ```ts signature
 export interface Limits {
-  /** JavaScript objects, strings and compiled code. Default 128. */
+  /** JavaScript objects, strings and compiled JavaScript. Default 128. */
   readonly heapMiB?: number;
   /** Bytes in `ArrayBuffer`s and WebAssembly memories, which live outside the heap. Default 128. */
   readonly buffersMiB?: number;
   /** Processor time. Default 1 000. */
   readonly cpuMs?: number;
-  /** Time from the start of the program, waiting included. Default 10 000. */
+  /** Time from the start of the program, whatever it waits for included. Default 10 000. */
   readonly wallMs?: number;
   /** Output kept, `stdout` and `stderr` together. Default 1 048 576. */
   readonly outputBytes?: number;
@@ -348,11 +352,11 @@ export interface Limits {
 | Limit | Allowed | When a program reaches it |
 |---|---|---|
 | `heapMiB` | 8 to 2048 | the run ends, `limit: 'memory'` |
-| `buffersMiB` | 0 to 65 536 | the allocation throws a `RangeError`, as in Node; the run goes on |
+| `buffersMiB` | 0 to 65 536 | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
-| `outputBytes` | 0 and up | the rest is dropped, `output.truncated` is `true`, the run goes on |
-| `valueBytes` | 1 KiB and up | a result: the run ends, `limit: 'value'`. A host call: that call rejects with a `RangeError`, the run goes on |
+| `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
+| `valueBytes` | 1 KiB to 4 GiB − 1 | a result: the run ends, `limit: 'value'`. A host call: that call rejects with a `RangeError`, the run goes on |
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
@@ -364,21 +368,22 @@ export interface Limits {
   process before V8 can stop the program alone. The run still reports `'memory'`; other runs in that
   process are `'lost'`. How far memory can pass the limit is not written here yet: it will be, as a
   measured bound, before the first release.
-- V8 also needs memory neither limit counts, for instance while it compiles. A process that grows far
+- V8 also holds memory neither limit counts, such as compiled WebAssembly. A process that grows far
   past the limits of its runs is ended. A run that was alone in it reports `'memory'`; if there were
   several, isotape cannot tell which it was, and all are `'lost'`.
 - `cpuMs` counts the thread the program runs on. V8's own background threads, which compile and
   collect garbage, are not in it.
 - `valueBytes` bounds how long one value can hold up your event loop: a value is decoded there. It counts
-  the value as it is sent: its text and bytes, and a few bytes for every value and key. The arguments of
+  the encoded size of the value: its text and bytes, and a few bytes for every value and key. The arguments of
   all host calls in flight together stay under it too; a call that would pass it waits, as with
   `hostCalls`. **It does not bound the sum:** a program that sends one value after another keeps your
   event loop busy until it reaches its processor time, and other runs feel it.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory. An answer whose bytes do not fit `buffersMiB` makes that call reject with a
   `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
-- `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB`
-  too small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least that works.
+- `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
+  `buffersMiB` too small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least
+  that works.
 
 ## Host functions
 
@@ -468,7 +473,7 @@ export class PreparedEnvironment {
   private constructor();
   /** What the setup code printed. */
   readonly output: Output;
-  /** Free its memory. Runs already started keep it; later ones reject `ISOTAPE_RELEASED`. */
+  /** Free its memory. Runs already called keep it, waiting ones too; later ones reject `ISOTAPE_RELEASED`. */
   release(): void;
 }
 ```
@@ -508,11 +513,14 @@ const result = await isotape.run({
   next run gets the original again.
 - Setup may use `await` at the top level. It has no `host` and no `input`.
 - **What setup does not have:** `WebAssembly`, `SharedArrayBuffer` and `Temporal`. V8 adds them when a
-  program starts. Look them up on first use, not in the setup.
-- **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`, and
-  timers still pending. Create those on first use too. V8 has more objects it cannot store, and it ends
-  the process when it meets one. `prepare` then rejects `ISOTAPE_SETUP_FAILED`, as it does for an error in
-  the setup and for a limit it reached; the message says as much as V8 told.
+  program starts, also when the setup deleted or replaced them. Look them up on first use; to take them
+  away from programs, delete them in the run, before the program's code.
+- **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`, timers
+  still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error` or `globalThis`. Do
+  those on first use too. V8 has more it cannot keep, and it ends the process when it meets one, some only
+  when it loads the state again. So `prepare` also loads the state once. It rejects
+  `ISOTAPE_SETUP_FAILED` for all of these, for an error in the setup, and for a limit it reached; the
+  message says as much as V8 told.
 - What setup computes from the clock or from randomness is the same in every run. The functions
   themselves (`Date.now`, `Math.random`) work afresh in each run, also where setup kept a reference.
 - An environment belongs to the `Isotape` that made it. Another one refuses it.
@@ -525,7 +533,7 @@ export class SharedBytes {
   #private; // no other object fits this type
   private constructor();
   readonly byteLength: number;
-  /** Free the bytes. Runs already started keep them; later ones reject `ISOTAPE_RELEASED`. */
+  /** Free the bytes. Runs already called with them keep them, waiting ones too; later ones reject `ISOTAPE_RELEASED`. */
   release(): void;
 }
 ```
@@ -561,18 +569,19 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 - **Once per run.** The same handle again in one run, in `input` or from a host function, gives the program
   the same `Uint8Array`, with whatever it has written there.
 - The bytes do not count toward `buffersMiB`. A program that writes all over them uses up to
-  `byteLength` more memory than its limits say, for each handle you give it; plan for it. Make handles
-  ahead of time, not one per host call.
+  `byteLength` more memory than its limits say, for each handle you give it, in whole memory pages; plan
+  for it. Make handles ahead of time, not one per host call.
+- A host function that returns a released handle has failed, as if its value could not cross.
 - `shareBytes` copies your array when you call it. Changing the array afterwards has no effect.
 - Only runs you give the handle to can read the bytes.
 - The program cannot return them by reference: a result is a copy and counts toward `valueBytes`.
 
 ## Calling the same function many times
 
-Call `run` with the same `code` each time. isotape recognizes the text: a worker process gets it once
-and keeps the compiled form for that tenant. There is no separate "compile" step and nothing to free: the
-store has a fixed size, and texts not used for the longest time leave it first. One that comes back is sent
-and compiled again.
+Call `run` with the same `code` and `modules` each time. isotape recognizes each text: a worker process
+gets it once and keeps the compiled form for that tenant. There is no separate "compile" step and
+nothing to free: the store has a fixed size, and texts not used for the longest time leave it first. One
+that comes back is sent and compiled again.
 
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
@@ -591,7 +600,7 @@ next `input`.
 |---|---|---|
 | Who shares a worker process | runs with the same `tenant` | all runs |
 | Between tenants stands | the operating system's process boundary, and the isolate | the isolate only |
-| A security hole in V8 | exposes only that tenant's own runs | can expose every tenant's data in the process |
+| A security hole in V8 | exposes only that tenant's own runs | can expose every tenant's data in the process, call your functions and forge results in their name |
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant | one process |
@@ -623,10 +632,12 @@ export interface CloseOptions {
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
-  stopped as for a time limit, and resolves when it has stopped, within one second. If the run had
-  already ended, its result stands.
-- **A crashed worker process.** Every run in it resolves `'lost'`. Runs that had not started move to a new
-  process. The next run of that tenant starts a new process; nothing has to be reset.
+  stopped as for a time limit, within one second, and resolves when it has stopped and your event loop is
+  free. If the run had already ended, its result stands.
+- **A worker process that ended.** A run known to have caused it reports its limit; every other run that
+  had started in it resolves `'lost'`. Runs that had not started move to a new process, once; if that
+  one ends before they start, they reject `ISOTAPE_WORKER_START_FAILED`. The next run of that tenant
+  starts a new process; nothing has to be reset.
 - **Your service dies.** The worker processes notice the closed pipe and end, programs included.
 
 ```ts
@@ -668,8 +679,8 @@ The time zone is always UTC and the default locale `en-US`. All of these run in 
 without asking your service.
 
 **For those who bring a runtime of their own**, the global `isotape` has three functions below the level
-of `console`. They are there during `prepare` too. A setup that does not want programs to have them deletes
-the global after taking what it needs.
+of `console`. They are there during `prepare` too, and a handler set there stays set in every
+run. A setup that does not want programs to have them deletes the global after taking what it needs.
 
 ```ts guest-signature
 declare const isotape: {
@@ -735,12 +746,14 @@ Counts, not times. They are the design; tests will assert them once the code exi
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects |
-| the first run of a `code` in a process, or the first after it left the store | the same | the source text once more |
+| the first run of a `code` or a module in a process, or the first after it left the store | the same | the source text once more |
 | the first run of a tenant that has no process | the same | a process starts, unless one stood ready; the prepared state goes to it once |
 | each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
 | `shareBytes` | one | the bytes, once |
 | `SharedBytes` in an input | none of its own | none; only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
+
+A message over 64 KiB, or one the pipe delivers in pieces, costs one more copy in your service.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 
