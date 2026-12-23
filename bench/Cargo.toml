@@ -1,0 +1,19 @@
+[package]
+name = "isotape-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["ptrcomp"]
+# One feature for both sides: bare V8 and isotape are linked into one binary, with one V8.
+ptrcomp = ["isotape-core/ptrcomp"]
+
+[dependencies]
+isotape-core.workspace = true
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+v8.workspace = true

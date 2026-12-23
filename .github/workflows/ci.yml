@@ -37,6 +37,12 @@ jobs:
       - run: cargo test --locked
       - name: The fuzz targets build
         run: cargo check --locked --manifest-path crates/isotape-protocol/fuzz/Cargo.toml
+      # Looks at no time: that is measured apart, on a quiet machine.
+      - name: The bench harness compiles, and its scenarios run once
+        run: |
+          cargo clippy --locked -p isotape-bench --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+          cargo test --locked -p isotape-bench
+          cargo run --locked -p isotape-bench -- check
 
   typescript:
     runs-on: ubuntu-24.04

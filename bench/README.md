@@ -1,0 +1,121 @@
+# bench: what isotape costs over bare V8
+
+The harness runs the same program twice: with the least code around V8 that gives the result, and with
+isotape. What isotape takes longer is its **overhead**. That is the figure to look at. The milliseconds
+themselves say something about one machine only.
+
+It is not part of the test suite. CI only checks that it compiles and that every scenario runs.
+
+## Run it
+
+```sh
+cargo run -p isotape-bench
+```
+
+Needs linux-x64, a commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or
+`.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first. It
+builds isotape as it is released, once with pointer compression in V8 and once without, measures all
+scenarios for some minutes, prints the table and writes it to `results/`.
+
+```sh
+cargo run -p isotape-bench -- try              # any machine, short, never valid
+cargo run -p isotape-bench -- try empty        # one scenario
+cargo run -p isotape-bench -- show FILE.json   # print a result again
+```
+
+A GitHub-hosted runner will not do: a process of the runner's own wakes up whenever isolates or processes are
+made and takes a good part of the machine. The harness refuses such a machine, and it is right to.
+
+Use `try` while you work on the harness. Every line with a time ends in `[NOT VALID]`, and it writes to
+`target/bench/`, not to `results/`. Do not quote its figures.
+
+## Read a line
+
+The numbers here are invented:
+
+```text
+  fresh isolate, empty program
+    bare V8           5.000 ms
+    isotape-core      6.000 ms   overhead +1.010 ms (1.20x), spread 0.100 ms
+```
+
+- **5.000 ms, 6.000 ms**: how long the scenario takes on each side.
+- **overhead +1.010 ms (1.20x)**: isotape takes 1.01 ms longer than bare V8, which is 1.20 times as long. Both
+  numbers are taken within each start first, and then the middle one of all starts is given. So they can differ
+  a little from what the two times above give; the overhead is the one to use.
+- **spread 0.100 ms**: all sides were started 12 times over. In the start that differs most from the others,
+  the overhead was 0.1 ms away from the figure given. If bare V8 differed from itself by more than that in any
+  start, that larger difference is the spread.
+
+Three other endings:
+
+- **no difference found: it is within the spread**: the starts do not agree well enough to name an overhead.
+  There may be one, smaller than the spread. This is not the same as "no overhead".
+- **no result: bare V8 measured twice differs from itself**: bare V8 is measured against itself in every
+  scenario. If that shows a difference, the method failed there, and nothing is said about isotape.
+- **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong.
+
+Compare the two sides of one scenario. Do not compare lines of two results: another day, another commit, or
+another machine is another run. For a before and after, run both commits on the same machine, one right after
+the other, and compare their overheads.
+
+## The scenarios
+
+Both sides run the same source text, and every result is checked. Unless it says otherwise, the time goes
+from handing over the program to holding its result as JSON text. It includes making the isolate and its
+context, compiling, running, and taking the isolate down again. V8 is already started, and so is isotape's
+thread.
+
+| Scenario | What it includes | What it leaves out |
+|---|---|---|
+| `empty` | An isolate and a context from nothing | |
+| `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
+| `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
+| `native-call` | One call of `isotape.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
+| `shared-bytes` | One `isotape.sharedBytes(name)` for 512 KiB and the read of one byte, out of 64; and the unmapping | The isolate, as above; storing the bytes, once per process; handing the 64 names to each run, which isotape copies and bare V8 does not have; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
+| `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1` | The end of the process |
+
+What the baseline does:
+
+- It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
+- V8 is set up as isotape sets it up: the same flags, platform and heap sizes. Flags and sizes are read from
+  `isotape-core`, so the two cannot drift apart. One of the flags makes a program wait while V8 compiles its hot
+  functions, for safety. Both sides pay for that, so **the overhead does not show it**.
+- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
+  `WebAssembly`. isotape has all of them, and they are part of its overhead.
+- Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
+  less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
+- It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a
+  machine with few free processors this may make isotape look slower than it is. How much is not measured yet.
+- It ignores the name in `sharedBytes(name)`. Finding bytes by name counts as isotape's.
+
+## Why a result can be trusted
+
+- **Same conditions.** Each of the 12 starts runs every side in a process of its own. The sides take turns, 10
+  runs each, first in one order and then in the other. Only one is at work at a time; the others wait. All warm up
+  with the same number of runs.
+- **A quiet machine.** Before the run the load average must be at most 1, and others may take at most a quarter of
+  one processor. Others are all other processes and, on a virtual machine, the time its host gave to somebody
+  else ("stolen"). The harness waits up to 5 minutes for that, then gives up. What others take is checked again for
+  every start. A disturbed one is thrown away and repeated; after 20 of them the run ends without a result.
+- **The build it says.** Compilers, git and the measured processes get none of your environment variables but the
+  few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing.
+- **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
+  version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants about 4. The
+  run stops if the sides differ or if the answer does not fit the build. This matters because the `v8` crate keeps
+  the libraries of all feature sets in one file: two builds in one target directory can link the wrong one without
+  a word. Each build here has its own directory.
+
+## Results
+
+`results/<UTC time>-<commit>.json` holds the median of every start for every side, with the commit, the V8 version,
+its features and flags, the processor and the kernel. The `.txt` next to it is the table, made from the `.json`.
+Commit both, unedited, in a commit of their own. `src/report.rs` describes the fields.
+
+## Add to it
+
+- **A scenario**: an entry in `src/scenarios.rs`. It is plain data: source text, the expected result, what is
+  prepared.
+- **A layer of isotape**: an engine, and its line in `SIDES` in `src/driver.rs`. An engine is a process that reads
+  the scenario as one line of JSON and then answers commands, one line each; `src/engine/mod.rs` lists them. It
+  needs no Rust.

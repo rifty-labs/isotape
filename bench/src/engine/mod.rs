@@ -1,0 +1,142 @@
+//! The measured process: one side, one scenario. It reads the scenario as the first line of
+//! stdin and then one command per line, and answers each with one line of JSON:
+//!
+//! - a number `n`: takes `n` samples and gives them as nanoseconds;
+//! - `identity`: says which V8 this process runs.
+
+mod bare;
+mod isotape_core;
+
+use std::hint::black_box;
+use std::io::{self, BufRead, Write};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::scenarios::{Measure, Program, Scenario};
+
+/// One way to run programs.
+trait Side: Sized {
+    type Program;
+
+    /// Everything a consumer does once, not per run. Nothing here is measured, except in the
+    /// scenario of a new process.
+    fn start(scenario: &Scenario) -> Self;
+
+    fn program(&self, scenario: &Scenario, source: &str) -> Self::Program;
+
+    /// The measured part. The isolate is gone when it returns the result as JSON, `None` for
+    /// `undefined`.
+    fn run(&mut self, program: &Self::Program) -> Option<String>;
+}
+
+/// Which V8 a process runs, asked of V8 itself.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub version: String,
+    /// What V8 stamps a code cache with. It differs when the version, the processor features V8
+    /// uses, or a flag that changes compiled code differ, but not for every flag.
+    pub cache_tag: u32,
+    /// What V8 grants when asked for a heap of 16 GiB: about 4 GiB with pointer compression.
+    pub heap_ceiling: usize,
+}
+
+pub fn serve(side: &str) -> Result<(), String> {
+    match side {
+        "bare" => serve_as::<bare::Bare>(),
+        "isotape-core" => serve_as::<isotape_core::IsotapeCore>(),
+        _ => Err(format!("there is no engine {side}")),
+    }
+}
+
+fn serve_as<S: Side>() -> Result<(), String> {
+    let broken = |error: io::Error| format!("the driver is gone: {error}");
+    let mut lines = io::stdin().lock().lines();
+    let first = lines
+        .next()
+        .ok_or("no scenario on stdin")?
+        .map_err(broken)?;
+    let scenario: Scenario = serde_json::from_str(&first).map_err(|error| error.to_string())?;
+
+    let mut side = S::start(&scenario);
+    let mut sampler = Sampler::new(&side, &scenario);
+    for line in lines {
+        let line = line.map_err(broken)?;
+        let answer = if line == "identity" {
+            serde_json::to_string(&identity())
+        } else {
+            let count = line.parse().map_err(|_| format!("no command: {line}"))?;
+            let samples: Vec<f64> = (0..count).map(|_| sampler.sample(&mut side)).collect();
+            serde_json::to_string(&samples)
+        };
+        let answer = answer.map_err(|error| error.to_string())?;
+        writeln!(io::stdout(), "{answer}").map_err(broken)?;
+    }
+    Ok(())
+}
+
+struct Sampler<S: Side> {
+    program: (S::Program, Value),
+    without: Option<(u32, (S::Program, Value))>,
+    /// Which of the two programs of a sample goes first, in turns.
+    without_first: bool,
+}
+
+impl<S: Side> Sampler<S> {
+    fn new(side: &S, scenario: &Scenario) -> Self {
+        let make = |program: &Program| {
+            let made = side.program(scenario, &program.source);
+            (made, program.result.clone())
+        };
+        Self {
+            program: make(&scenario.program),
+            without: match &scenario.measure {
+                Measure::PerOperation { count, without } => Some((*count, make(without))),
+                Measure::Run | Measure::NewProcess => None,
+            },
+            without_first: false,
+        }
+    }
+
+    fn sample(&mut self, side: &mut S) -> f64 {
+        let Some((count, without)) = &self.without else {
+            return time(side, &self.program);
+        };
+        self.without_first = !self.without_first;
+        let (with, less) = if self.without_first {
+            let less = time(side, without);
+            (time(side, &self.program), less)
+        } else {
+            let with = time(side, &self.program);
+            (with, time(side, without))
+        };
+        (with - less) / f64::from(*count)
+    }
+}
+
+/// Nanoseconds for one run. The result is checked after the clock has stopped, so neither side
+/// can leave out work or fail unseen.
+fn time<S: Side>(side: &mut S, (program, expected): &(S::Program, Value)) -> f64 {
+    let started = Instant::now();
+    let result = black_box(side.run(black_box(program)));
+    let elapsed = started.elapsed();
+
+    let value: Value = result.as_deref().map_or(Value::Null, |json| {
+        serde_json::from_str(json).expect("a result is JSON")
+    });
+    assert_eq!(&value, expected, "the program gave another result");
+    elapsed.as_nanos() as f64
+}
+
+/// The driver asks after a run, so the side has started V8 with its own flags by then.
+fn identity() -> Identity {
+    const ASKED: usize = 16 * 1024 * 1024 * 1024;
+    let params = v8::CreateParams::default().heap_limits(0, ASKED);
+    let mut isolate = v8::Isolate::new(params);
+    Identity {
+        version: v8::V8::get_version().into(),
+        cache_tag: v8::script_compiler::cached_data_version_tag(),
+        heap_ceiling: isolate.get_heap_statistics().heap_size_limit(),
+    }
+}
