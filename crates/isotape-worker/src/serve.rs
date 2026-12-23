@@ -102,8 +102,30 @@ impl Outlet for Line {
 /// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
 pub type Lock = unsafe fn(&[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable>;
 
-/// `shared` if tenants that do not trust each other share this process.
-pub fn serve(lock_down: Lock, shared: bool) -> ! {
+/// What the service wants the process for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum For {
+    /// Programs of one tenant that waits for it, or a setup.
+    Tenant,
+    /// Programs of one tenant that is not there yet.
+    Later,
+    /// Programs of tenants that do not trust each other.
+    All,
+}
+
+impl For {
+    /// By the options after `serve`.
+    pub fn read(options: &[&str]) -> Option<Self> {
+        match options {
+            [] => Some(Self::Tenant),
+            ["--ahead"] => Some(Self::Later),
+            ["--shared-process"] => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+pub fn serve(lock_down: Lock, whom: For) -> ! {
     allow_reports();
     std::panic::set_hook(Box::new(|panic| {
         end(&format!(
@@ -151,7 +173,13 @@ pub fn serve(lock_down: Lock, shared: bool) -> ! {
     begin("isotape-write", || worker.outbox.write_out());
     begin("isotape-late", || worker.late.look());
     worker.outbox.send(Kind::Hello, 0, &mut write_hello());
-    read(worker, input, shared)
+    // After the greeting: a tenant may come meanwhile, and its run goes on beside this.
+    if whom == For::Later
+        && let Err(error) = isotape_core::warm_up()
+    {
+        end(&format!("V8 could not be warmed up: {error}"));
+    }
+    read(worker, input, whom == For::All)
 }
 
 /// A thread for as long as the process lives.

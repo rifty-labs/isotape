@@ -83,7 +83,7 @@ test("a process killed in the middle of a call, and of an answer", time, async (
 });
 
 test("cancel during a loop, during a call, and as the run ends", time, async (t) => {
-  const { run, busy } = open(t);
+  const { run, busy } = open(t, { maxProcesses: 1 });
   const cancelled = async (start: (signal: AbortSignal) => Promise<RunResult>, ms: number) => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), ms);
@@ -169,7 +169,7 @@ test("a cancel is not held up by a large answer", time, async (t) => {
 });
 
 test("a run after a large answer that nobody read has a clean pipe", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   const result = await run("a", {
     code: "export default async (_, host) => { host.large(); await host.small(); return 1; }",
     host: { large: () => new Uint8Array(50 << 20), small: () => 1 },
@@ -207,8 +207,9 @@ test("a stopped process with large answers: they wait here, and the socket holds
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 
 test("a program that ignores its stop costs its process, but not the runs beside it or after it", time, async (t) => {
-  const { run, held } = open(t);
+  const { run, held } = open(t, { maxProcesses: 2 });
   const beside = await held("a");
+  const [left] = workers();
   const limits = { wallMs: 200 };
   const deaf = run("a", { code: DEAF, limits });
   // They come at every moment, also while the worker says that it is leaving.
@@ -227,7 +228,7 @@ test("a program that ignores its stop costs its process, but not the runs beside
   assert.ok(others.length > 0 && others.every((status) => status === "ok"));
   beside.end();
   assert.equal((await beside.result).status, "ok");
-  await until(() => workers().length === 1);
+  await until(() => !workers().includes(left!));
 });
 
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
