@@ -22,7 +22,9 @@ impl Outlet for End {
         unreachable!("no scenario has host functions");
     }
     fn leaving(&self) {
-        panic!("a program does not stop");
+        // A panic would end only the thread that reports, and `run` would wait for ever.
+        eprintln!("a program did not stop, or V8 could not go on with it");
+        std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
         self.0.send(body).expect("`run` waits");
