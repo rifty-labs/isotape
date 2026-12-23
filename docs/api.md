@@ -80,8 +80,9 @@ export interface IsotapeOptions {
   a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
-  When a new tenant needs a process and `maxProcesses` exist, the longest idle one is ended; if none is
-  idle, the run waits. While it waits for a process to end, others may use the free place in `maxRuns`.
+  When the next run needs a new process and `maxProcesses` exist, an idle one is ended: the longest idle of those
+  no run waits for, or else the one whose next run came last, if that is later than this one. If there is
+  none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back

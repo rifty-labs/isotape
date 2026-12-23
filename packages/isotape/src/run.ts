@@ -117,13 +117,16 @@ export class Run {
 
   /** What the program gets for what the function threw. */
   failed(fn: number, error: unknown): Answer {
-    const name = this.request.hostNames[fn]!;
-    if (error instanceof ErrorForGuest) {
-      const { message, code } = error;
-      const hasCode = typeof code === "string" || typeof code === "number";
-      if (typeof message === "string") return { type: "error", message, code: hasCode ? code : undefined };
+    try {
+      if (error instanceof ErrorForGuest) {
+        const { message, code } = error;
+        const hasCode = typeof code === "string" || typeof code === "number";
+        if (typeof message === "string") return { type: "error", message, code: hasCode ? code : undefined };
+      }
+    } catch {
+      // A getter of it threw. Nobody would catch that, and it would end the service.
     }
-    this.#note(name, error);
+    this.#note(this.request.hostNames[fn]!, error);
     return { type: "failed" };
   }
 

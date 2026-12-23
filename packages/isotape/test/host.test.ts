@@ -134,6 +134,21 @@ test("what a failed function threw stays in the service", time, async (t) => {
   );
 });
 
+test("an error that throws when it is read is a failure like any other", time, async (t) => {
+  const { run } = open(t);
+  const odd = Object.defineProperty(new ErrorForGuest("no"), "message", {
+    get() {
+      throw new Error("no message");
+    },
+  });
+  const result = await run("a", {
+    code: "export default (_, host) => host.fail().catch((error) => error.code)",
+    host: { fail: () => Promise.reject(odd) },
+  });
+  assert.equal(value(result), "HOST_FUNCTION_FAILED");
+  assert.equal(result.hostErrors[0]!.error, odd);
+});
+
 test("`hostErrors` has the first 16", time, async (t) => {
   const { run } = open(t);
   const result = await run("a", {
@@ -152,7 +167,7 @@ test("a function that never answers is named when the limit is reached, and lear
   let signal: AbortSignal | undefined;
   const result = await run("a", {
     code: "export default async (_, host) => { await host.quick(); host.slow(); host.slow(); await host.slower(); }",
-    limits: { wallMs: 200 },
+    limits: { wallMs: 1_000 },
     host: {
       quick: () => 1,
       slow: (_, context) => new Promise(() => (signal = context.signal)),

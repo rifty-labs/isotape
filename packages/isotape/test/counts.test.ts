@@ -1,5 +1,6 @@
 /** What a run costs, as docs/api.md counts it: messages, and what a process is sent once. Real worker, real pipe. */
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { FrameReader } from "../src/protocol/frame.ts";
@@ -138,11 +139,44 @@ test("no source text is searched for by a name that V8 hashes by its length alon
   assert.ok(longest > 0 && longest <= 16_383, `${longest}`);
 });
 
+test("a program is never taken for another, whatever its text", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  const long = (i: number) => `export default ${i}; //${"x".repeat(20_000)}`;
+  /** Every way to write a digest that a store could have as its name. */
+  const digests = (text: string) =>
+    ["utf16le", "utf8", "latin1"].flatMap((encoding) => {
+      const hex = hash("sha256", Buffer.from(text, encoding as BufferEncoding), "hex");
+      return [hex, `0x${hex}`, String(BigInt(`0x${hex}`)), Buffer.from(hex, "hex").toString("base64")];
+    });
+  const status = async (code: string) => (await run("a", { code })).status;
+  assert.equal(await status(long(1)), "ok");
+  for (const code of digests(long(1))) assert.notEqual(await status(`${code}`), "ok");
+  for (const code of digests(long(2))) assert.notEqual(await status(code), "ok");
+  const result = await run("b", { code: long(2) });
+  assert.equal(result.status === "ok" && result.value, 2);
+});
+
 test("a text does not leave before the `start` that names it", time, async (t) => {
   const { run } = open(t);
   const code = (i: number) => `export default ${i}; //${"x".repeat(5 << 20)}`;
   const [first, second] = await Promise.all([run("a", { code: code(1), input: new Uint8Array(50 << 20) }), run("a", { code: code(2) })]);
   assert.deepEqual([first.status, second.status], ["ok", "ok"]);
+});
+
+test("a program cut out of a larger text does not keep that", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  const once = async (i: number) => {
+    const document = `export default "one of ten programs" + ${i};\n${String.fromCharCode(97 + i).repeat(8 << 20)}`;
+    assert.equal((await run("a", { code: document.slice(0, document.indexOf("\n")) })).status, "ok");
+  };
+  for (let i = 0; i < 10; i++) await once(i);
+  await left([]);
+  // All ten would be 80 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 40, `${grown} MiB`);
 });
 
 test("a host function that goes on after the end keeps nothing of its run", time, async (t) => {

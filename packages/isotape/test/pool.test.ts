@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Isotape } from "isotape";
+import { Isotape, type Limits } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
+const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+
 test("each tenant has a process of its own, and keeps it", time, async (t) => {
   const { run } = open(t);
   await run("a");
@@ -33,6 +35,12 @@ test("in `shared-process` all have one", time, async (t) => {
   const results = await Promise.all(["a", "b", "c", "a"].map((tenant) => run(tenant, { input: tenant })));
   assert.deepEqual(results.map((result) => result.status === "ok" && result.value), ["a", "b", "c", "a"]);
   assert.equal(workers().length, 1);
+});
+
+test("more runs than fit into one process all come through", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process", maxRuns: 40 });
+  const results = await Promise.all(Array.from({ length: 40 }, (_, i) => run(`tenant ${i}`)));
+  assert.deepEqual(new Set(results.map(({ status }) => status)), new Set(["ok"]));
 });
 
 test("runs over `maxRuns` wait, first come first served", time, async (t) => {
@@ -165,6 +173,59 @@ test("the process whose runs end first makes room, whatever it ran before", time
   await b.result;
 });
 
+test("of two runs that could start at once, the later one waits if a tenant before it needs the room", time, async (t) => {
+  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 1 });
+  const large = { heapMiB: 2048 };
+  const first = await held("a", large);
+  const ended: string[] = [];
+  const note = (name: string, limits: Limits) => run(name[0]!, { limits }).then(() => ended.push(name));
+  // The first two of `a` do not fit side by side; the third would beside the second.
+  const others = [note("a2", large), note("b", {}), note("a3", {})];
+  first.end();
+  await Promise.all(others);
+  assert.deepEqual(ended, ["a2", "b", "a3"]);
+});
+
+test("no process is ended for a run that could not start yet, then the one no run waits for", time, async (t) => {
+  const { run, held } = open(t, { maxRuns: 1, maxProcesses: 2 });
+  await run("a");
+  const [a] = workers();
+  const b = await held("b");
+  const ended: string[] = [];
+  const others = ["c", "a"].map((name) => run(name).then(() => ended.push(name)));
+  b.end();
+  await Promise.all(others);
+  assert.deepEqual(ended, ["c", "a"]);
+  assert.ok(workers().includes(a!));
+});
+
+test("a process that is to end and still has a run is not taken for room", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 2 });
+  await run("a");
+  const beside = await held("b");
+  // V8 cannot stop this, so its process gets no new runs. After some seconds it is ended with all it runs.
+  const deaf = await run("b", { code: DEAF, limits: { wallMs: 100, cpuMs: 100 } });
+  assert.equal(deaf.status, "limit");
+  assert.equal((await run("c")).status, "ok");
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+});
+
+test("a process that an earlier run waits for is not the one to make room", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 2 });
+  // By its limit it would be idle first, but its tenant's next run waits for the heap.
+  const a = await held("a", { heapMiB: 2048, wallMs: 20_000 });
+  const next = run("a", { limits: { heapMiB: 2048 } });
+  const b = await held("b", { wallMs: 25_000 });
+  const ended: string[] = [];
+  const others = ["c", "b"].map((name) => run(name).then(() => ended.push(name)));
+  b.end();
+  await Promise.all(others);
+  assert.deepEqual(ended, ["c", "b"]);
+  a.end();
+  assert.equal((await next).status, "ok");
+});
+
 test("a process stays for its tenant's runs that came before those of another", time, async (t) => {
   const { run } = open(t, { maxRuns: 1, maxProcesses: 1 });
   const seen: string[] = [];
@@ -282,6 +343,8 @@ test("idle processes do not keep the service alive", time, () => {
   const script = `
     import { Isotape } from "isotape";
     const isotape = new Isotape();
+    await isotape.run({ tenant: "a", code: "export default 6" });
+    // In the same process, which kept nothing alive until now.
     const { value } = await isotape.run({ tenant: "a", code: "export default 7" });
     process.on("exit", () => console.log(value));
   `;

@@ -43,12 +43,9 @@ export class Pool implements Owner {
   readonly #options: PoolOptions;
   readonly #binary: string;
   readonly #domains = new Map<string, Domain>();
-  /** Those with a `next` and a process: no more than there may be processes. */
-  readonly #housed = new Set<Domain>();
-  /** Those with a `next` and no process, in the order of `next`. There may be any number. */
-  readonly #unhoused = new Line<Domain>();
+  /** Those with a `next`, in the order of that run. */
+  readonly #ready = new Line<Domain>();
   readonly #processes = new Set<WorkerProcess>();
-  #draining = 0;
   /** Accepted and not settled. */
   readonly #runs = new Set<Run>();
   #accepted = 0;
@@ -133,7 +130,6 @@ export class Pool implements Owner {
 
   gone(process: WorkerProcess): void {
     this.#processes.delete(process);
-    if (process.draining) this.#draining--;
     this.#update();
   }
 
@@ -166,10 +162,8 @@ export class Pool implements Owner {
   /** After a change of its `next` or its process. */
   #sort(domain: Domain): void {
     const { next, process } = domain;
-    if (next !== undefined && process !== undefined) this.#housed.add(domain);
-    else this.#housed.delete(domain);
-    if (next !== undefined && process === undefined) this.#unhoused.set(domain, next.order);
-    else this.#unhoused.delete(domain);
+    if (next !== undefined) this.#ready.set(domain, next.order);
+    else this.#ready.delete(domain);
     if (domain.tenants.size === 0 && process === undefined) this.#domains.delete(domain.name);
   }
 
@@ -193,29 +187,73 @@ export class Pool implements Owner {
     if (this.#updating) return;
     this.#updating = true;
     while (this.#changed) {
-      this.#changed = false;
-      // First, or a later run would take the process that an earlier one needs the room of.
-      this.#makeRoom();
-      this.#startRuns();
+      this.#changed = this.#advance();
       if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
     }
     this.#updating = false;
     if (this.#runs.size === 0 && this.#processes.size === 0) this.#closing?.resolve();
   }
 
-  #startRuns(): void {
-    while (this.#running < this.#options.maxRuns) {
-      let first = this.#processes.size < this.#options.maxProcesses ? this.#unhoused.first : undefined;
-      for (const domain of this.#housed) {
-        const { process, next } = domain;
-        if (first !== undefined && first.next!.order < next!.order) continue;
-        // A run that has to wait for heap holds back the later ones, or it might wait for ever.
-        if (!process!.draining && process!.fits(next!)) first = domain;
+  /**
+   * Goes through the waiting runs in their order and does the first thing that helps one: starts it, or ends an
+   * idle process to make room for it. Whether it did. All is decided anew each time, so a later run gets
+   * only what those before it leave:
+   * - one that waits for a process that is about to end keeps its place in `maxRuns`: that takes a moment;
+   * - one for which no process is idle is promised one that gets no new runs until it is. Otherwise tenants that
+   *   always have a next run would keep theirs for ever. Its place is free for others meanwhile;
+   * - one that waits for heap holds back the later ones of its process, or it might wait for ever.
+   */
+  #advance(): boolean {
+    let places = this.#options.maxRuns - this.#running;
+    const full = this.#processes.size >= this.#options.maxProcesses;
+    const promised = new Set<WorkerProcess>();
+    let room: { ending: number; others: WorkerProcess[] } | undefined;
+    for (const domain of this.#ready) {
+      if (places <= 0) return false;
+      const { process } = domain;
+      const next = domain.next!;
+      if (process === undefined ? !full : !promised.has(process) && process.fits(next)) {
+        this.#start(domain, next);
+        return true;
       }
-      if (first === undefined) return;
-      this.#start(first, first.next!);
-      this.#changed = true;
+      if (process !== undefined) continue;
+      room ??= this.#room();
+      if (room.ending > 0) {
+        room.ending--;
+        places--;
+        continue;
+      }
+      // A process stays for a run of its own that came before this one.
+      let other = room.others.shift();
+      while (other !== undefined && this.#nextOrder(other) < next.order) other = room.others.shift();
+      // Then every process is promised or stays for an earlier run, and no later run can start.
+      if (other === undefined) return false;
+      if (other.idle) {
+        other.end();
+        return true;
+      }
+      promised.add(other);
     }
+    return false;
+  }
+
+  /** How many processes are about to end, and the others: first the one to give up first. */
+  #room(): { ending: number; others: WorkerProcess[] } {
+    const others = [...this.#processes].filter((process) => !process.isEnding);
+    const ending = this.#processes.size - others.length;
+    others.sort((a, b) => {
+      if (a.idle !== b.idle) return a.idle ? -1 : 1;
+      // Of the idle ones that whose next run is last or not there, then the longest idle.
+      if (a.idle) return this.#nextOrder(b) - this.#nextOrder(a) || a.idleSince - b.idleSince;
+      return a.busyUntil - b.busyUntil;
+    });
+    return { ending, others };
+  }
+
+  /** The order of the run that waits to go to this process. Above all orders if there is none. */
+  #nextOrder(process: WorkerProcess): number {
+    const domain = this.#domains.get(process.domain);
+    return (domain?.process === process ? domain.next?.order : undefined) ?? Number.MAX_SAFE_INTEGER;
   }
 
   #start(domain: Domain, run: Run): void {
@@ -235,68 +273,35 @@ export class Pool implements Owner {
       process.start(run);
       this.#refresh(domain, run);
     } catch (error) {
-      // Such as a message of 4 GiB. The process has not been sent anything of it.
+      // Such as a message of 4 GiB. The process has been sent nothing but texts.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#leavePlace(run);
       this.#rest(process);
     }
   }
 
-  /**
-   * When runs wait for a process and there may be no more: ends the one idle longest. If none is idle, one
-   * gets no new runs until it is. Otherwise tenants that always have a next run would keep theirs for ever.
-   * But a process stays for a run of its own that came before the one that needs room: that one goes first.
-   */
-  #makeRoom(): void {
-    const full = this.#processes.size >= this.#options.maxProcesses;
-    if (this.#draining === 0 && (!full || this.#unhoused.size === 0)) return;
-    const waiting = this.#unhoused[Symbol.iterator]();
-    let first = full ? waiting.next().value : undefined;
-    const rest: WorkerProcess[] = [];
-    for (const process of this.#processes) {
-      if (!process.isLeaving) rest.push(process);
-      else if (first !== undefined) first = waiting.next().value;
-    }
-    const ends: WorkerProcess[] = [];
-    // Chosen anew each time: another one may have become idle before the one that was to make room.
-    for (const process of rest.sort(roomSooner)) {
-      const own = this.#domains.get(process.domain)!.next;
-      const goes = first !== undefined && (own === undefined || own.order > first.next!.order);
-      if (goes) first = waiting.next().value;
-      if (goes && process.idle) ends.push(process);
-      else if (goes !== process.draining) {
-        process.draining = goes;
-        this.#draining += goes ? 1 : -1;
-      }
-    }
-    // It changes who waits.
-    for (const process of ends) process.end();
-  }
-
   /** What becomes of a process that has nothing to do. */
   #rest(process: WorkerProcess): void {
     if (!process.idle || process.isLeaving) return;
-    const waited = this.#domains.get(process.domain)?.next !== undefined;
-    if (!waited && (this.#closing !== undefined || this.#options.idleProcessMs === 0)) process.end();
-    else process.sleep();
+    const idleMs = this.#closing === undefined ? this.#options.idleProcessMs : 0;
+    if (!this.#endIfUnused(process, idleMs)) process.sleep();
+  }
+
+  /** Not one whose tenant has a run waiting, such as for a place in `maxRuns`. */
+  #endIfUnused(process: WorkerProcess, idleMs: number): boolean {
+    if (!process.idle || process.isLeaving || performance.now() - process.idleSince < idleMs) return false;
+    if (this.#nextOrder(process) < Number.MAX_SAFE_INTEGER) return false;
+    process.end();
+    return true;
   }
 
   readonly #look = (): void => {
     const now = performance.now();
     for (const process of this.#processes) {
-      if (process.idle && !process.isLeaving && now - process.idleSince >= this.#options.idleProcessMs) process.end();
-      else process.check(now);
+      if (!this.#endIfUnused(process, this.#options.idleProcessMs)) process.check(now);
     }
     if (this.#processes.size > 0) return;
     clearInterval(this.#timer);
     this.#timer = undefined;
   };
-}
-
-/** First the longest idle, then those that get no new runs already, then the one that will be idle first. */
-function roomSooner(a: WorkerProcess, b: WorkerProcess): number {
-  if (a.idle !== b.idle) return a.idle ? -1 : 1;
-  if (a.idle) return a.idleSince - b.idleSince;
-  if (a.draining !== b.draining) return a.draining ? -1 : 1;
-  return a.busyUntil - b.busyUntil;
 }

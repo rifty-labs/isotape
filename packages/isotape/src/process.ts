@@ -33,8 +33,7 @@ const NOTE_KEPT = 1024;
 const NOTE_SHOWN = 300;
 
 interface Text {
-  /** Its name in the store. */
-  readonly key: string;
+  readonly key: TextKey;
   readonly id: number;
   readonly source: string;
   readonly size: number;
@@ -42,6 +41,9 @@ interface Text {
   /** Runs that name it, whose `start` has not gone out. */
   unsent: number;
 }
+
+/** The name of a text in the store: itself if it is short, a number made of it if not. So none is taken for another. */
+type TextKey = string | bigint;
 
 /** Numbers from 1 to 2^32-1 that name one thing at a time, in all processes. */
 export class ObjectIds {
@@ -80,8 +82,6 @@ export const inNoContext = AsyncLocalStorage.snapshot();
 export class WorkerProcess {
   /** For its owner: whom it runs programs for. */
   readonly domain: string;
-  /** For its owner: it gets no new runs, so that it becomes idle and makes room. */
-  draining = false;
   /** Nothing runs in it since then. */
   idleSince = performance.now();
 
@@ -91,7 +91,7 @@ export class WorkerProcess {
   readonly #session = new Session(() => undefined);
   /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
-  readonly #texts = new Map<string, Text>();
+  readonly #texts = new Map<TextKey, Text>();
   #textBytes = 0;
   /** Those of the last run, by their place in it: the next one often has the same. */
   #recent: Text[] = [];
@@ -151,16 +151,21 @@ export class WorkerProcess {
     return this.#runs.size === 0;
   }
 
-  /** When the last of its runs reaches its wall limit. */
+  /** When it is idle, but for a few seconds: the last of its runs is at its wall limit then, or it is ended. */
   get busyUntil(): number {
     let until = 0;
     for (const { startedAt, request } of this.#runs.values()) until = Math.max(until, startedAt + request.limits.wallMs);
-    return until;
+    return Math.min(until, this.#leavingSince + LATE_MS);
   }
 
   /** Whether it will take no more runs, ever. */
   get isLeaving(): boolean {
     return this.#leavingSince < Infinity;
+  }
+
+  /** Whether it is about to be gone. One that is leaving may first go on for seconds with the runs it has. */
+  get isEnding(): boolean {
+    return this.#ending || (this.isLeaving && this.idle);
   }
 
   /** Whether the heap that all programs of a process share has room for this one. */
@@ -278,13 +283,15 @@ export class WorkerProcess {
       let size = TEXT_OVERHEAD;
       for (const frame of frames) for (const piece of frame) size += piece.length;
       const message = this.#outbox?.send(frames, []) ?? { sent: false };
-      text = { key, id, source, size, message, unsent: 0 };
+      // A copy: a string cut out of a larger one keeps all of that in memory.
+      const own = structuredClone(source);
+      text = { key: typeof key === "string" ? own : key, id, source: own, size, message, unsent: 0 };
       this.#textBytes += size;
     } else {
       // The map is in the order of use, the longest unused first.
       this.#texts.delete(key);
     }
-    this.#texts.set(key, text);
+    this.#texts.set(text.key, text);
     return text;
   }
 
@@ -454,8 +461,9 @@ export class WorkerProcess {
  * V8 hashes a longer string by its length alone: a tenant with many modules of one length would make each search
  * compare them all, on the event loop of the service. UTF-16, because UTF-8 makes different lone surrogates one.
  */
-function keyOf(source: string): string {
-  return source.length > MAX_KEY_UNITS ? hash("sha256", Buffer.from(source, "utf16le"), "base64") : source;
+function keyOf(source: string): TextKey {
+  if (source.length <= MAX_KEY_UNITS) return source;
+  return BigInt(`0x${hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */
