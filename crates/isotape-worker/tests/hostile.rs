@@ -862,7 +862,12 @@ fn reading_an_error_runs_no_guest_code() {
 
 #[test]
 fn a_huge_error_is_not_copied_out() {
-    let report = hostile(LONG, "throw 'é' + 'ab'.repeat(2 ** 28 - 100)");
+    let mut service = Service::new();
+    // The text alone takes 512 MiB.
+    let report = service.run(&Job {
+        heap_mib: 512,
+        ..Job::script("throw 'é' + 'ab'.repeat(2 ** 28 - 100)")
+    });
     let text = format!("é{}", "ab".repeat(4096));
     assert_eq!(
         report.assert_error("").message,

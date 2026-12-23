@@ -14,6 +14,7 @@ use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::engine;
+use crate::heap::{self, Share};
 use crate::limits::HEAP_CUSHION;
 use crate::malloc;
 use crate::modules;
@@ -29,6 +30,7 @@ use crate::sys::{self, Semaphore};
 struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
+    share: Rc<Share>,
 }
 
 /// Fields drop in this order: the isolate goes first, while everything it points into is
@@ -38,11 +40,12 @@ pub(crate) struct RunIsolate {
     _watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
     _pages: pages::Owner,
+    _heap: heap::Inside,
     _memory: malloc::Owner,
 }
 
 impl RunIsolate {
-    pub(crate) fn new(program: &Program, running: Arc<Running>) -> Self {
+    pub(crate) fn new(program: &Program, running: Arc<Running>, share: Rc<Share>) -> Self {
         let limits = &program.limits;
         let memory = malloc::Owner::enter(running.control.memory.clone());
         let array_buffers = Budget::new(limits.array_buffer_bytes);
@@ -57,13 +60,16 @@ impl RunIsolate {
         }
 
         // Loading a snapshot is no act of the program: see `Limits::heap_bytes`.
+        let heap = share.enter();
         let mut isolate = malloc::uncounted(|| v8::Isolate::new(params));
+        heap.watch(&mut isolate);
         // Only now: what V8 reserves for an isolate is no buffer of the program.
         let pages = pages::Owner::enter(array_buffers.clone());
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
             running,
             array_buffers,
+            share,
         });
         // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes
         // pointers into it invalid.
@@ -80,6 +86,7 @@ impl RunIsolate {
             _watched: watched,
             _snapshot: program.snapshot.clone(),
             _pages: pages,
+            _heap: heap,
             _memory: memory,
         }
     }
@@ -98,16 +105,18 @@ pub(crate) fn configure(isolate: &mut v8::Isolate) {
 unsafe extern "C" fn nobody_hears(_: v8::Local<v8::Message>, _: v8::Local<v8::Value>) {}
 
 /// V8 calls this when it is about to go over the heap limit, and also when the allocator has
-/// refused an `ArrayBuffer` and V8 is about to collect garbage for it a last time.
+/// or `heap` has refused memory and V8 is about to collect garbage for it a last time.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
     // SAFETY: `data` is the `Watched` of this isolate, which outlives it; V8 calls this on
     // the isolate's own thread.
     let watched = unsafe { &*data.cast::<Watched>() };
-    if watched.array_buffers.is_last_try() {
-        // The heap is fine. V8 throws a `RangeError` if collecting does not help.
+    if watched.array_buffers.is_last_try() || watched.share.is_last_try() {
+        // The heap is fine. If collecting does not help, V8 throws a `RangeError` for a buffer, and for a piece
+        // of the range calls `out_of_memory`.
         return current;
     }
     watched.running.control.stop(Stop::Limit(Limit::Memory));
+    watched.share.stopped();
     // Always the same number: the first call makes room to stop the program in, later calls
     // give nothing more, so a program cannot grow through repeated calls.
     initial + HEAP_CUSHION

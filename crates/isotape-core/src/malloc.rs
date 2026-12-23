@@ -107,6 +107,13 @@ impl Account {
         self.over.load(Ordering::Relaxed)
     }
 
+    /// Its program has to stop. Called under V8's locks.
+    pub(crate) fn stop(&self) {
+        if !self.over.swap(true, Ordering::Relaxed) {
+            watchdog::wake();
+        }
+    }
+
     fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed) / 2
     }

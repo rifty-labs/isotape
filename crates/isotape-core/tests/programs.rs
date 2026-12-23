@@ -79,9 +79,10 @@ fn an_input_without_room_is_not_the_programs_fault() {
         array_buffer_bytes: 1000,
         ..small()
     };
-    // Many small objects, not one large string: V8 lets a single one through.
     let small = Model::Array((0..300_000).map(|i| Model::Date(i.into())).collect());
-    for value in [Model::Bytes(vec![0; 1001]), small] {
+    // V8 itself would let a single string through.
+    let large = Model::String(vec![b'a'.into(); limits.heap_bytes + 1]);
+    for value in [Model::Bytes(vec![0; 1001]), small, large] {
         let runs = program("export default 1")
             .input(input(&value))
             .limits(limits.clone());

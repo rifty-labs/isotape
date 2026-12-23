@@ -9,6 +9,7 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violatio
 
 use crate::codec::{self, Maker, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
+use crate::heap::{self, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
@@ -16,8 +17,9 @@ use crate::ops::{self, Rejected, SharedOutput};
 use crate::outcome::GuestError;
 use crate::program::{Answer, Program};
 use crate::shared_bytes::SharedBytes;
+use crate::snapshot::Snapshot;
 use crate::timers::Timers;
-use crate::{Error, engine, guest_error, heap, host, threads, wasm, watchdog};
+use crate::{Error, engine, guest_error, host, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -221,7 +223,8 @@ const SMALL: usize = 512;
 
 /// The whole life of a run.
 fn on_thread(program: Program, running: Arc<Running>) {
-    let Some(share) = heap::Share::take(program.limits.heap_bytes) else {
+    let memory = running.control.memory.clone();
+    let Some(share) = Share::take(program.limits.heap_bytes, memory) else {
         if let Some(finish) = running.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
             let outcome = match finish.stopped {
@@ -234,8 +237,9 @@ fn on_thread(program: Program, running: Arc<Running>) {
         return;
     };
     isolate::guarded(&running, || {
-        let mut isolate = RunIsolate::new(&program, running.clone());
-        let ended = in_isolate(&mut isolate.isolate, &program, &running);
+        let room = Room::make(program.snapshot.as_ref().map_or(0, Snapshot::heap_bytes));
+        let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
+        let ended = in_isolate(&mut isolate.isolate, &program, &running, &share, room);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -249,6 +253,8 @@ fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &Program,
     running: &Arc<Running>,
+    share: &Share,
+    room: Room,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
@@ -260,6 +266,8 @@ fn in_isolate(
         }),
         None => v8::Context::new(scope, Default::default()),
     };
+    share.run(scope, program.snapshot.is_some());
+    drop(room);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
     match program.snapshot {

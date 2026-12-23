@@ -6,6 +6,7 @@ use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
 use crate::control::Control;
+use crate::heap::Room;
 use crate::isolate;
 use crate::limits::Limits;
 use crate::malloc::Account;
@@ -128,6 +129,11 @@ impl Snapshot {
         }
     }
 
+    /// What is on the heap once it is loaded, and a little more.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.needs.heap_bytes
+    }
+
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -169,7 +175,9 @@ impl Snapshot {
 }
 
 fn build(source: &str) -> Result<Snapshot, Error> {
+    let room = Room::make(0);
     let mut isolate = v8::Isolate::snapshot_creator(Some(ops::external_references()), None);
+    drop(room);
     isolate::configure(&mut isolate);
     isolate.set_slot(Rejected::default());
 
@@ -245,6 +253,8 @@ fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
         .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
         // SAFETY: the isolate is gone when this function returns, `snapshot` is not.
         .snapshot_blob(unsafe { snapshot.startup_data() });
+    // Not known yet. On the heap a snapshot is larger than in its bytes, but not twice as large.
+    let _room = Room::make(2 * snapshot.len());
     let mut isolate = v8::Isolate::new(params);
     v8::scope!(let scope, &mut isolate);
     let context = v8::Context::from_snapshot(scope, 0, Default::default())

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
+use crate::heap;
 use crate::isolate;
 use crate::malloc;
 use crate::platform;
@@ -103,9 +104,6 @@ fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
 /// in any state, and other threads still run programs. The first `start` decides; a run without one
 /// writes the line to stderr and aborts.
 ///
-/// One case is no fault of V8: a program starts while others fill the 4 GiB all heaps share. It takes four
-/// that hold a string of 1 GiB each (<https://github.com/rifty-labs/isotape/issues/3>).
-///
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
 /// nowhere. Rust's `eprintln` is not affected.
 pub fn start(die: fn(&str) -> !) {
@@ -120,6 +118,9 @@ pub fn start(die: fn(&str) -> !) {
             );
         }
         configure(V8_FLAGS, platform::new());
+        if !heap::is_known() {
+            die("this build of V8 keeps its heaps where isotape cannot count them");
+        }
         v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(

@@ -11,6 +11,7 @@ use std::cell::Cell;
 use isotape_protocol::{Problem, Shape, Sink, Source, Str};
 
 use crate::control::Control;
+use crate::heap;
 use crate::malloc;
 
 /// Longer names of classes are cut in the text of a refusal.
@@ -498,6 +499,10 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn string(&mut self, value: Str<'_>) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
+        let (Str::OneByte(bytes) | Str::TwoByte(bytes)) = value;
+        if !heap::fits(bytes.len()) {
+            return Err(NoRoom::Heap);
+        }
         let value = string(self.scope, value, v8::NewStringType::Normal);
         Ok(value.ok_or(NoRoom::Heap)?.into())
     }

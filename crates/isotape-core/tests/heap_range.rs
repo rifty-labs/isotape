@@ -1,0 +1,384 @@
+//! All heaps of a process share 4 GiB of addresses. V8 ends the process when it finds no room there at
+//! a bad moment, so each test here runs in a process of its own, one after another: they take gigabytes.
+#![cfg(feature = "ptrcomp")]
+
+mod common;
+
+use std::process::Command;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::Duration;
+
+use common::{Ended, Outcome, show, string};
+use isotape_core::{Answer, Limits, Outlet, Program, Run, Snapshot};
+use isotape_protocol::Violation;
+
+const MIB: usize = 1 << 20;
+
+/// Runs `scene` in a process of its own.
+fn alone(name: &str, scene: fn()) {
+    const CHILD: &str = "ISOTAPE_SCENE";
+    if std::env::var(CHILD).is_ok_and(|it| it == name) {
+        return scene();
+    }
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let ended = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    assert!(
+        ended.status.success(),
+        "{}: {}{}",
+        ended.status,
+        String::from_utf8_lossy(&ended.stdout),
+        String::from_utf8_lossy(&ended.stderr)
+    );
+}
+
+macro_rules! scenes {
+    ($($(#[$doc:meta])* fn $name:ident() $body:block)*) => {$(
+        $(#[$doc])*
+        #[test]
+        fn $name() {
+            alone(stringify!($name), || $body);
+        }
+    )*};
+}
+
+enum Said {
+    Call(u32),
+    Leaving,
+    Ended(Ended),
+}
+
+struct Line(mpsc::Sender<Said>);
+
+impl Outlet for Line {
+    fn call(&self, call: u32, _: &mut Vec<u8>) {
+        let _ = self.0.send(Said::Call(call));
+    }
+    fn leaving(&self) {
+        let _ = self.0.send(Said::Leaving);
+    }
+    fn ended(&self, body: Vec<u8>) {
+        let _ = self.0.send(Said::Ended(Ended::read(&body)));
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("{violation}")
+    }
+}
+
+/// A program that may wait for the test with `await host.go()`.
+struct Actor {
+    run: Run,
+    says: mpsc::Receiver<Said>,
+}
+
+fn program(heap_bytes: usize, body: &str) -> Program {
+    let code = format!("export default async (_, host) => {{ {body} }}");
+    let long = Duration::from_secs(120);
+    Program::new(code).host_function("go").limits(Limits {
+        heap_bytes,
+        wall_time: long,
+        cpu_time: long,
+        ..Limits::default()
+    })
+}
+
+/// How a program ended, and whether its thread was lost with it.
+#[derive(Debug, PartialEq)]
+struct End {
+    outcome: String,
+    was_lost: bool,
+}
+
+impl Actor {
+    fn start(heap_bytes: usize, body: &str) -> Self {
+        Self::of(program(heap_bytes, body))
+    }
+
+    fn of(program: Program) -> Self {
+        let (line, says) = mpsc::channel();
+        let run = isotape_core::start(program, Line(line)).unwrap();
+        Self { run, says }
+    }
+
+    /// Waits until the program waits for the test, or ends.
+    fn waits(&self) -> Result<u32, End> {
+        let mut was_lost = false;
+        loop {
+            match self.says.recv().unwrap() {
+                Said::Leaving => was_lost = true,
+                Said::Call(call) => return Ok(call),
+                Said::Ended(ended) => {
+                    let outcome = match &ended.outcome {
+                        Outcome::Ok(value) => show(value),
+                        Outcome::Limit(limit) => (*limit).to_owned(),
+                        other => format!("{other:?}"),
+                    };
+                    return Err(End { outcome, was_lost });
+                }
+            }
+        }
+    }
+
+    fn go(&self, call: u32) {
+        let value = Answer::Value(common::input(&string("go")));
+        self.run.answer(call, value);
+    }
+
+    fn end(&self) -> End {
+        self.waits().expect_err("it waits for the test")
+    }
+
+    /// The isolate is gone too.
+    fn gone(self) {
+        drop(self.run);
+        while self.says.recv().is_ok() {}
+    }
+}
+
+fn ended(outcome: &str) -> End {
+    End {
+        outcome: outcome.to_owned(),
+        was_lost: false,
+    }
+}
+
+/// Three of these have most of the range.
+const THIRD: usize = 1090 * MIB;
+
+/// 950 MiB in pages of 256 KiB, which V8 keeps for others when a program ends.
+const IN_PAGES: &str = "const all = [];
+    for (let i = 0; i < 118; i++) {
+        const some = new Array(1024);
+        for (let j = 0; j < 1024; j++) some[j] = new Array(1000).fill(1.5);
+        all.push(some);
+    }";
+
+/// 880 MiB in pieces of 8 MiB.
+const IN_PIECES: &str = "const all = [];
+    for (let i = 0; i < 110; i++) all.push(new Array(1 << 20).fill(1.5));";
+
+/// 2.6 GiB that belong to nobody.
+fn fill_with_pages_of_ended_programs() {
+    let programs: Vec<_> = (0..3)
+        .map(|_| Actor::start(THIRD, &format!("{IN_PAGES} return all.length")))
+        .collect();
+    for program in programs {
+        assert_eq!(program.end(), ended("118"));
+        program.gone();
+    }
+    assert!(isotape_core::heap_range().1 > 2000 * MIB);
+}
+
+scenes! {
+    /// V8 keeps the pages of programs that have ended for up to 16 s. They are nobody's.
+    fn pages_of_ended_programs_are_no_neighbours_loss() {
+        fill_with_pages_of_ended_programs();
+        let next: Vec<_> = (0..3)
+            .map(|_| Actor::start(THIRD, &format!("{IN_PIECES} await host.go(); return all.length")))
+            .collect();
+        let calls: Vec<_> = next.iter().map(|program| program.waits().unwrap()).collect();
+        for (program, call) in next.iter().zip(calls) {
+            program.go(call);
+            assert_eq!(program.end(), ended("110"));
+        }
+    }
+
+    /// An array of 132 KiB takes 256 KiB of addresses, and V8 counts 132 against the limit.
+    fn who_wastes_addresses_leaves_the_others_theirs() {
+        let neighbour = Actor::start(THIRD, &format!("await host.go(); {IN_PIECES} return all.length"));
+        let call = neighbour.waits().unwrap();
+        // 940 MiB each, and 1750 MiB of addresses.
+        let wasteful = "const all = [];
+            for (let i = 0; i < 7000; i++) all.push(new Array(16_800).fill(1.5));
+            await host.go(); return all.length";
+        let wasteful: Vec<_> = (0..2).map(|_| Actor::start(THIRD, wasteful)).collect();
+        for program in &wasteful {
+            if let Err(end) = program.waits() {
+                assert_eq!(end, ended("memory"));
+            }
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("110"));
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// Alone there is room enough for that.
+    fn a_program_alone_may_waste_addresses() {
+        let program = Actor::start(256 * MIB, "const all = [];
+            for (let i = 0; i < 1500; i++) all.push('x'.repeat(150_000 + i));
+            for (const text of all) text.indexOf('y');
+            return all.length");
+        assert_eq!(program.end(), ended("1500"));
+    }
+
+    /// What is on the heap may be garbage. V8 collects it before a program is stopped for a large object.
+    fn garbage_does_not_count_against_a_large_object() {
+        let program = Actor::start(
+            64 * MIB,
+            "let all = Array.from({ length: 900_000 }, (_, i) => ({ i, next: i + 0.5 }));
+            const length = all.length;
+            all = undefined;
+            const text = 'a'.repeat(90 << 20);
+            text.indexOf('b');
+            return length",
+        );
+        assert_eq!(program.end(), ended("900000"));
+    }
+
+    /// V8 lets one object through whatever the limit is.
+    fn one_large_object_past_the_limit_ends_the_program_and_nothing_else() {
+        let neighbour = Actor::start(64 * MIB, "await host.go(); return 'still here'");
+        let call = neighbour.waits().unwrap();
+        for code in [
+            "const text = 'a'.repeat(2 ** 28); text.indexOf('b'); await host.go()",
+            "const map = new Map(); for (let i = 0;; i++) map.set(i, i)",
+        ] {
+            assert_eq!(Actor::start(64 * MIB, code).end(), ended("memory"), "{code}");
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("\"still here\""));
+    }
+
+    fn an_answer_larger_than_the_heap_ends_the_program() {
+        let program = Actor::start(16 * MIB, "return (await host.go()).length");
+        let call = program.waits().unwrap();
+        let text = "a".repeat(17 * MIB);
+        program.run.answer(call, Answer::Value(common::input(&string(&text))));
+        assert_eq!(program.end(), ended("memory"));
+    }
+
+    /// Four strings of 1 GiB. Without a count they fill the range, and whoever starts next ends the process.
+    fn strings_of_a_gib_leave_room_for_others() {
+        let neighbour = Actor::start(64 * MIB, "await host.go(); return 'still here'");
+        let call = neighbour.waits().unwrap();
+        let text = "const text = '\\u1234'.repeat(2 ** 29 - 30); text.indexOf('b'); await host.go()";
+        let programs: Vec<_> = (0..4).map(|_| Actor::start(64 * MIB, text)).collect();
+        for program in &programs {
+            // Lost or not: that long a copy may take more than the second a program has to stop.
+            assert_eq!(program.waits().unwrap_err().outcome, "memory");
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("\"still here\""));
+    }
+
+    /// Nothing can be refused to an isolate that is being made.
+    fn isolates_begin_while_the_range_is_full() {
+        // 240 MiB in pieces of 8 MiB, which V8 cannot take from the pages it keeps.
+        let state = "globalThis.all = [];
+            for (let i = 0; i < 30; i++) all.push(new Array(1 << 20).fill(1.5));";
+        let state = Snapshot::build(state).unwrap();
+        fill_with_pages_of_ended_programs();
+        let filler = Actor::start(
+            1500 * MIB,
+            "const all = [];
+            for (;;) { await host.go(); all.push(new Array(1 << 20).fill(1.5)) }",
+        );
+        let mut call = filler.waits().unwrap();
+        // The last 128 MiB are not for programs.
+        while isotape_core::heap_range().1 < 3960 * MIB {
+            filler.go(call);
+            call = filler.waits().unwrap();
+        }
+        let open = isotape_core::heap_range().1;
+        assert!(open <= 3968 * MIB, "{open}");
+        let plain: Vec<_> = (0..8).map(|_| Actor::start(16 * MIB, "return 1")).collect();
+        for program in plain {
+            assert_eq!(program.end(), ended("1"));
+        }
+        assert!(isotape_core::heap_range().1 >= 3900 * MIB, "it was not full any more");
+        let large: Vec<_> = (0..2)
+            .map(|_| {
+                let program = program(600 * MIB, "return all.length + all[29][7]").snapshot(&state);
+                Actor::of(program)
+            })
+            .collect();
+        for program in large {
+            assert_eq!(program.end(), ended("31.5"));
+        }
+        filler.go(call);
+        filler.waits().unwrap();
+    }
+
+    /// Programs leave the range full of holes, none of them large enough. That costs a neighbour who needs more
+    /// in one piece, but not the process.
+    fn holes_cost_one_program_and_not_the_process() {
+        let holes = "const pins = [];
+            for (let size = 1 << 19; size <= 1 << 23; size *= 2) {
+                let all = [];
+                for (let i = 0; i < 800 / (size >> 17); i++) {
+                    all.push(new Array(size).fill(1.5));
+                    pins.push(new Array(16_800).fill(1.5));
+                }
+            }
+            await host.go(); return pins.length";
+        // Both begin before: nothing does any more once a program is lost.
+        let waits = |code: &str| {
+            let program = Actor::start(100 * MIB, &format!("await host.go(); {code}"));
+            let call = program.waits().unwrap();
+            (program, call)
+        };
+        let (large, go_large) = waits("return new Array(12 << 20).fill(1.5).length");
+        let (small, go_small) = waits("return Array.from({ length: 1e6 }, (_, i) => ({ i })).length");
+        let programs: Vec<_> = (0..3).map(|_| Actor::start(1000 * MIB, holes)).collect();
+        for program in &programs {
+            // They may well meet the holes themselves.
+            let _ = program.waits();
+        }
+        assert!(isotape_core::heap_range().1 < 3 << 30);
+        large.go(go_large);
+        assert_eq!(large.end().outcome, "memory");
+        small.go(go_small);
+        assert_eq!(small.end(), ended("1000000"));
+    }
+
+    /// What we count is what the system has open.
+    fn the_count_is_right() {
+        // V8 makes the piece of an array longer in place if it can.
+        let growing = "const all = Array.from({ length: 20 }, () => []);
+            for (const some of all) for (let i = 0; i < 1e6; i++) some.push(i + 0.5);";
+        let programs: Vec<_> = [IN_PIECES, IN_PAGES, growing]
+            .iter()
+            .map(|code| Actor::start(1000 * MIB, &format!("{code} await host.go(); return 1")))
+            .collect();
+        let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
+        check_the_count(1800 * MIB);
+        for (program, call) in programs.into_iter().zip(calls) {
+            program.go(call);
+            assert_eq!(program.end(), ended("1"));
+            program.gone();
+        }
+        check_the_count(0);
+    }
+}
+
+/// `least`: that much has to be open.
+#[cfg(target_os = "linux")]
+fn check_the_count(least: usize) {
+    let (start, counted) = isotape_core::heap_range();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let mut steps = std::collections::HashSet::new();
+    for line in maps.lines() {
+        let (addresses, rest) = line.split_once(' ').unwrap();
+        let (from, to) = addresses.split_once('-').unwrap();
+        let address = |hex| usize::from_str_radix(hex, 16).unwrap();
+        let (from, to) = (address(from), address(to));
+        if rest.starts_with("r") && from >= start && from < start + (1 << 32) {
+            steps.extend((from >> 18)..(to.div_ceil(1 << 18)));
+        }
+    }
+    let open = steps.len() << 18;
+    assert!(open >= least, "{open} open");
+    assert!(
+        counted.abs_diff(open) <= MIB,
+        "{open} open, {counted} counted"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_the_count(least: usize) {
+    assert!(isotape_core::heap_range().1 >= least);
+}
