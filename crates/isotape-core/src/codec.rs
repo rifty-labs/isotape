@@ -1,0 +1,520 @@
+//! Values between V8's heap and a message. The format is `isotape-protocol`'s; here are the two
+//! ends of it that know V8's handles.
+//!
+//! Reading a value out runs no code of the program. Three things see to it: a Proxy is refused
+//! before anything is asked of it; the whole walk happens where V8 throws instead of entering
+//! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
+//! at [`Walking`] and do nothing.
+
+use std::cell::Cell;
+
+use isotape_protocol::{Problem, Shape, Sink, Source, Str};
+
+use crate::control::Control;
+
+/// Longer names of classes are cut in the text of a refusal.
+const LONGEST_NAME: usize = 100;
+
+/// Set in a slot of the isolate while a value is read out. A native function that is called then
+/// was put there as a getter.
+#[derive(Default)]
+pub(crate) struct Walking {
+    now: Cell<bool>,
+    called: Cell<bool>,
+}
+
+impl Walking {
+    /// Every native function asks this first and returns at once if it is true.
+    pub(crate) fn is_getter(scope: &v8::PinScope<'_, '_>) -> bool {
+        let Some(walking) = scope.get_slot::<Self>() else {
+            return false;
+        };
+        if walking.now.get() {
+            walking.called.set(true);
+        }
+        walking.now.get()
+    }
+}
+
+/// Lets `read` look at values of the program without running any of its code.
+pub(crate) fn walk<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    control: &Control,
+    read: impl FnOnce(&mut Values<'_, '_, '_>) -> R,
+) -> R {
+    let set = |scope: &v8::PinScope<'_, '_>, now| {
+        let walking = scope.get_slot::<Walking>().expect("set with the isolate");
+        walking.now.set(now);
+        walking.called.set(false);
+    };
+    set(scope, true);
+    let result = {
+        v8::scope!(let scope, scope);
+        // Takes the exceptions of refused getters.
+        v8::tc_scope!(let caught, scope);
+        v8::disallow_javascript_execution_scope!(
+            let scope, caught, v8::OnFailure::ThrowOnFailure
+        );
+        read(&mut Values {
+            scope,
+            control,
+            prototypes: [None; 4],
+            holes: Vec::new(),
+        })
+    };
+    set(scope, false);
+    result
+}
+
+/// Whose own instances cross.
+#[derive(Clone, Copy)]
+enum Class {
+    Object,
+    Array,
+    Date,
+    Uint8Array,
+}
+
+/// The program's values, for the codec to read.
+pub(crate) struct Values<'a, 's, 'i> {
+    scope: &'a v8::PinScope<'s, 'i>,
+    control: &'a Control,
+    /// See [`Self::is_direct`]. Looked up when first needed.
+    prototypes: [Option<v8::Local<'s, v8::Value>>; 4],
+    /// Arrays with a hole, and where it is. Writing ends there, so few are ever here.
+    holes: Vec<(v8::Local<'s, v8::Value>, u32)>,
+}
+
+impl<'s> Values<'_, 's, '_> {
+    /// Handles of the program live in outer scopes; the walk needs its own.
+    pub(crate) fn own(&self, value: v8::Local<'_, v8::Value>) -> v8::Local<'s, v8::Value> {
+        v8::Local::new(self.scope, value)
+    }
+
+    fn object(&mut self, value: v8::Local<'s, v8::Value>) -> Shape<v8::Local<'s, v8::Array>> {
+        if value.is_proxy() {
+            return refused("a Proxy");
+        }
+        if value.is_function() {
+            return refused("a function");
+        }
+        let object = value.cast::<v8::Object>();
+        let Some(prototype) = object.get_prototype(self.scope) else {
+            return refused("not a plain object");
+        };
+        if prototype.is_null() || self.is_direct(prototype, Class::Object) {
+            return self.plain(object);
+        }
+        if let Ok(array) = value.try_cast::<v8::Array>()
+            && self.is_direct(prototype, Class::Array)
+        {
+            return self.array(array);
+        }
+        if let Ok(bytes) = value.try_cast::<v8::Uint8Array>()
+            && self.is_direct(prototype, Class::Uint8Array)
+        {
+            return Shape::Bytes(bytes.byte_length());
+        }
+        if let Ok(date) = value.try_cast::<v8::Date>()
+            && self.is_direct(prototype, Class::Date)
+        {
+            return Shape::Date(date.value_of());
+        }
+        self.instance(object)
+    }
+
+    /// Whether an object with this prototype is of the class itself, not of a subclass. Asks a new
+    /// object: V8 takes its prototype from where the program cannot change it.
+    fn is_direct(&mut self, prototype: v8::Local<'s, v8::Value>, class: Class) -> bool {
+        let scope = self.scope;
+        let known = self.prototypes[class as usize].get_or_insert_with(|| {
+            let new: Option<v8::Local<v8::Object>> = match class {
+                Class::Object => Some(v8::Object::new(scope)),
+                Class::Array => Some(v8::Array::new(scope, 0).into()),
+                Class::Date => v8::Date::new(scope, 0.0).map(Into::into),
+                Class::Uint8Array => v8::ArrayBuffer::maybe_new(scope, 0)
+                    .and_then(|buffer| v8::Uint8Array::new(scope, buffer, 0, 0))
+                    .map(Into::into),
+            };
+            new.and_then(|new| new.get_prototype(scope))
+                .unwrap_or_else(|| v8::undefined(scope).into())
+        });
+        *known == prototype
+    }
+
+    fn plain(&mut self, object: v8::Local<'s, v8::Object>) -> Shape<v8::Local<'s, v8::Array>> {
+        // Objects with content that is not in their properties, whose prototype was changed.
+        if object.is_map()
+            || object.is_set()
+            || object.is_promise()
+            || object.is_native_error()
+            || object.is_array()
+            || object.is_date()
+            || object.is_reg_exp()
+            || object.is_array_buffer_view()
+            || object.is_array_buffer()
+            || object.is_shared_array_buffer()
+            || object.is_weak_map()
+            || object.is_weak_set()
+            || object.is_weak_ref()
+            || object.is_generator_object()
+            || object.is_map_iterator()
+            || object.is_set_iterator()
+            || object.is_module_namespace_object()
+            || object.is_arguments_object()
+            || object.is_string_object()
+            || object.is_number_object()
+            || object.is_boolean_object()
+            || object.is_big_int_object()
+            || object.is_symbol_object()
+        {
+            return self.instance(object);
+        }
+        let keys = object.get_own_property_names(
+            self.scope,
+            v8::GetPropertyNamesArgs {
+                mode: v8::KeyCollectionMode::OwnOnly,
+                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+                index_filter: v8::IndexFilter::IncludeIndices,
+                key_conversion: v8::KeyConversionMode::ConvertToString,
+            },
+        );
+        match keys {
+            Some(keys) => Shape::Object {
+                count: keys.length(),
+                keys,
+            },
+            None => refused("not readable"),
+        }
+    }
+
+    fn array(&mut self, array: v8::Local<'s, v8::Array>) -> Shape<v8::Local<'s, v8::Array>> {
+        let length = array.length();
+        let keys = array.get_own_property_names(
+            self.scope,
+            v8::GetPropertyNamesArgs {
+                mode: v8::KeyCollectionMode::OwnOnly,
+                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+                index_filter: v8::IndexFilter::IncludeIndices,
+                key_conversion: v8::KeyConversionMode::KeepNumbers,
+            },
+        );
+        let Some(keys) = keys else {
+            return refused("not readable");
+        };
+        // The keys that are numbers come first, in their order. Without a hole each is at its own
+        // place.
+        let in_place = |index: u32| {
+            let key = keys.get_index(self.scope, index);
+            key.and_then(|key| key.try_cast::<v8::Uint32>().ok())
+                .is_some_and(|key| key.value() == index)
+        };
+        if length > 0 && !in_place(length - 1) {
+            let (mut whole, mut end) = (0, length);
+            while whole < end {
+                let middle = whole + (end - whole) / 2;
+                if in_place(middle) {
+                    whole = middle + 1;
+                } else {
+                    end = middle;
+                }
+            }
+            self.holes.push((array.into(), whole));
+        }
+        Shape::Array { length }
+    }
+
+    /// Names the class without running code: V8 looks at data properties only.
+    fn instance(&self, object: v8::Local<'s, v8::Object>) -> Shape<v8::Local<'s, v8::Array>> {
+        if object.is_map() {
+            return refused("a Map");
+        }
+        if object.is_set() {
+            return refused("a Set");
+        }
+        if object.is_promise() {
+            return refused("a Promise");
+        }
+        let name = object.get_constructor_name();
+        let mut units = [0; LONGEST_NAME];
+        let length = name.length().min(LONGEST_NAME);
+        name.write_v2(self.scope, 0, &mut units[..length], v8::WriteFlags::empty());
+        let name = String::from_utf16_lossy(&units[..length]);
+        Shape::Refused(Problem::NotPlain(format!("an instance of {name}").into()))
+    }
+
+    /// The exception of a getter that was refused is of no use to anybody.
+    fn read(
+        &self,
+        value: Option<v8::Local<'s, v8::Value>>,
+    ) -> Result<v8::Local<'s, v8::Value>, Problem> {
+        let walking = self.scope.get_slot::<Walking>();
+        match value {
+            Some(value) if !walking.is_some_and(|walking| walking.called.get()) => Ok(value),
+            _ => Err(Problem::Accessor),
+        }
+    }
+}
+
+fn refused<Keys>(what: &'static str) -> Shape<Keys> {
+    Shape::Refused(Problem::NotPlain(what.into()))
+}
+
+impl<'s> Source for Values<'_, 's, '_> {
+    type Value = v8::Local<'s, v8::Value>;
+    type Keys = v8::Local<'s, v8::Array>;
+
+    fn shape(&mut self, value: &Self::Value) -> Shape<Self::Keys> {
+        let value = *value;
+        if self.control.is_stopped() {
+            // The outcome is known already, and a large value would keep it waiting.
+            return refused("left behind");
+        }
+        if let Ok(text) = value.try_cast::<v8::String>() {
+            return Shape::String {
+                units: text.length(),
+                two_byte: !text.is_onebyte(),
+            };
+        }
+        if let Ok(int) = value.try_cast::<v8::Int32>() {
+            return Shape::Int(int.value());
+        }
+        if let Ok(number) = value.try_cast::<v8::Number>() {
+            return Shape::Number(number.value());
+        }
+        if value.is_undefined() {
+            return Shape::Undefined;
+        }
+        if value.is_null() {
+            return Shape::Null;
+        }
+        if value.is_boolean() {
+            return Shape::Bool(value.is_true());
+        }
+        if let Ok(int) = value.try_cast::<v8::BigInt>() {
+            let words = int.word_count();
+            return Shape::BigInt {
+                negative: int.to_words_array(&mut []).0,
+                words,
+            };
+        }
+        if value.is_symbol() {
+            return refused("a symbol");
+        }
+        self.object(value)
+    }
+
+    fn copy_bigint(&mut self, value: &Self::Value, into: &mut [u64]) {
+        value.cast::<v8::BigInt>().to_words_array(into);
+    }
+
+    fn copy_string(&mut self, value: &Self::Value, into: &mut [u8]) {
+        let text = value.cast::<v8::String>();
+        let flags = v8::WriteFlags::empty();
+        if into.len() == text.length() {
+            return text.write_one_byte_v2(self.scope, 0, into, flags);
+        }
+        // SAFETY: any two bytes are a `u16`; the parts that are not aligned come apart.
+        let (before, units, after) = unsafe { into.align_to_mut::<u16>() };
+        if before.is_empty() && after.is_empty() {
+            return text.write_v2(self.scope, 0, units, flags);
+        }
+        // The message itself begins at an odd address. No allocator does that.
+        let mut units = vec![0; text.length()];
+        text.write_v2(self.scope, 0, &mut units, flags);
+        for (pair, unit) in into.as_chunks_mut::<2>().0.iter_mut().zip(units) {
+            *pair = unit.to_ne_bytes();
+        }
+    }
+
+    fn copy_bytes(&mut self, value: &Self::Value, into: &mut [u8]) {
+        value.cast::<v8::Uint8Array>().copy_contents(into);
+    }
+
+    fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
+        if self.holes.contains(&(*array, index)) {
+            return Err(Problem::Hole);
+        }
+        let element = array.cast::<v8::Object>().get_index(self.scope, index);
+        self.read(element)
+    }
+
+    fn key(&mut self, keys: &Self::Keys, index: u32) -> Self::Value {
+        keys.get_index(self.scope, index)
+            .expect("an array V8 made has all its elements")
+    }
+
+    fn property(
+        &mut self,
+        object: &Self::Value,
+        key: &Self::Value,
+    ) -> Result<Self::Value, Problem> {
+        let object = object.cast::<v8::Object>();
+        let value = self.read(object.get(self.scope, *key))?;
+        match object.get_property_attributes(self.scope, *key) {
+            Some(attributes) if !attributes.is_dont_enum() => Ok(value),
+            _ => Err(Problem::NotEnumerable),
+        }
+    }
+}
+
+/// Why a value from the service was not made.
+#[derive(Debug)]
+pub(crate) enum NoRoom {
+    /// The heap is full; the run is being stopped, or V8 cannot make anything that long.
+    Heap,
+    /// Its bytes do not fit into the limit for `ArrayBuffer`s.
+    Buffers,
+    /// The service named shared bytes it has not sent.
+    UnknownBytes,
+}
+
+/// An array V8 can make; it ends the process if asked for a longer one.
+const LONGEST_ARRAY: u32 = 128 * 1024 * 1024;
+
+/// Makes the program's values from a message.
+pub(crate) struct Maker<'a, 's, 'i> {
+    pub(crate) scope: &'a v8::PinScope<'s, 'i>,
+    pub(crate) control: &'a Control,
+}
+
+impl Maker<'_, '_, '_> {
+    /// V8 goes a little over its limit while it stops, and must not be asked for more then.
+    fn go_on(&self) -> Result<(), NoRoom> {
+        if self.control.is_stopped() {
+            Err(NoRoom::Heap)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// `None` if it is longer than V8 can make.
+pub(crate) fn string<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    text: Str<'_>,
+    kind: v8::NewStringType,
+) -> Option<v8::Local<'s, v8::String>> {
+    let bytes = match text {
+        Str::OneByte(bytes) => return v8::String::new_from_one_byte(scope, bytes, kind),
+        Str::TwoByte(bytes) => bytes,
+    };
+    // SAFETY: any two bytes are a `u16`; the parts that are not aligned come apart.
+    let (before, units, after) = unsafe { bytes.align_to::<u16>() };
+    if before.is_empty() && after.is_empty() {
+        return v8::String::new_from_two_byte(scope, units, kind);
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&pair| u16::from_ne_bytes(pair))
+        .collect();
+    v8::String::new_from_two_byte(scope, &units, kind)
+}
+
+#[cfg(target_endian = "big")]
+compile_error!("messages hold UTF-16 in little-endian order, and it goes to V8 as it is");
+
+impl<'s> Sink for Maker<'_, 's, '_> {
+    type Value = v8::Local<'s, v8::Value>;
+    type Array = Vec<v8::Local<'s, v8::Value>>;
+    type Object = v8::Local<'s, v8::Object>;
+    type Error = NoRoom;
+
+    fn undefined(&mut self) -> Self::Value {
+        v8::undefined(self.scope).into()
+    }
+
+    fn null(&mut self) -> Self::Value {
+        v8::null(self.scope).into()
+    }
+
+    fn bool(&mut self, value: bool) -> Self::Value {
+        v8::Boolean::new(self.scope, value).into()
+    }
+
+    fn int(&mut self, value: i32) -> Self::Value {
+        v8::Integer::new(self.scope, value).into()
+    }
+
+    fn number(&mut self, value: f64) -> Self::Value {
+        v8::Number::new(self.scope, value).into()
+    }
+
+    fn bigint(&mut self, negative: bool, words: &[u64]) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        let value = v8::BigInt::new_from_words(self.scope, negative, words);
+        Ok(value.ok_or(NoRoom::Heap)?.into())
+    }
+
+    fn string(&mut self, value: Str<'_>) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        let value = string(self.scope, value, v8::NewStringType::Normal);
+        Ok(value.ok_or(NoRoom::Heap)?.into())
+    }
+
+    fn date(&mut self, time: f64) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        Ok(v8::Date::new(self.scope, time).ok_or(NoRoom::Heap)?.into())
+    }
+
+    fn bytes(&mut self, value: &[u8]) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        let buffer = v8::ArrayBuffer::maybe_new(self.scope, value.len()).ok_or(NoRoom::Buffers)?;
+        if let Some(data) = buffer.data() {
+            // SAFETY: the new buffer has `value.len()` bytes there, and nobody else knows it yet.
+            unsafe {
+                std::ptr::copy_nonoverlapping(value.as_ptr(), data.as_ptr().cast(), value.len());
+            }
+        }
+        let array = v8::Uint8Array::new(self.scope, buffer, 0, value.len());
+        Ok(array.ok_or(NoRoom::Buffers)?.into())
+    }
+
+    fn shared_bytes(&mut self, _: u32) -> Result<Self::Value, NoRoom> {
+        Err(NoRoom::UnknownBytes)
+    }
+
+    fn array(&mut self, length: u32) -> Result<Self::Array, NoRoom> {
+        self.go_on()?;
+        if length > LONGEST_ARRAY {
+            return Err(NoRoom::Heap);
+        }
+        Ok(Vec::with_capacity(length as usize))
+    }
+
+    fn push(&mut self, array: &mut Self::Array, value: Self::Value) -> Result<(), NoRoom> {
+        array.push(value);
+        Ok(())
+    }
+
+    fn end_array(&mut self, array: Self::Array) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        Ok(v8::Array::new_with_elements(self.scope, &array).into())
+    }
+
+    fn object(&mut self, _: u32) -> Result<Self::Object, NoRoom> {
+        self.go_on()?;
+        Ok(v8::Object::new(self.scope))
+    }
+
+    fn set(
+        &mut self,
+        object: &mut Self::Object,
+        key: Str<'_>,
+        value: Self::Value,
+    ) -> Result<(), NoRoom> {
+        self.go_on()?;
+        let key = string(self.scope, key, v8::NewStringType::Internalized).ok_or(NoRoom::Heap)?;
+        // Defines it, whatever setters there are, and whatever its name is.
+        match object.create_data_property(self.scope, key.into(), value) {
+            Some(true) => Ok(()),
+            _ => Err(NoRoom::Heap),
+        }
+    }
+
+    fn end_object(&mut self, object: Self::Object) -> Result<Self::Value, NoRoom> {
+        Ok(object.into())
+    }
+}

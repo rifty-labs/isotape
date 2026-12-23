@@ -1,0 +1,294 @@
+//! What a run ends in, read out of the message `ended` by code of its own, and a way to run a
+//! program in this process and wait for it.
+#![allow(dead_code, reason = "each test uses a part")]
+
+#[path = "../../../isotape-protocol/tests/common/mod.rs"]
+pub mod model;
+
+use std::sync::Arc;
+use std::sync::mpsc;
+
+use isotape_core::{Error, Input, Limits, Outlet, Program};
+use isotape_protocol::Violation;
+use model::Model;
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Ok(Model),
+    Error(Failure),
+    Limit(&'static str),
+    Cancelled,
+    InputTooLarge,
+    NotBegun,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Failure {
+    pub name: String,
+    pub message: String,
+    pub stack: String,
+    /// `undefined` if there is none.
+    pub code: Model,
+}
+
+#[derive(Debug)]
+pub struct Ended {
+    pub outcome: Outcome,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+    pub wall_ms: f64,
+    pub cpu_ms: f64,
+}
+
+impl Ended {
+    pub fn read(body: &[u8]) -> Self {
+        let mut reader = Reader(body, 0);
+        let outcome = match reader.u8() {
+            0 => Outcome::Ok(reader.value()),
+            1 => Outcome::Error(Failure {
+                name: reader.text(),
+                message: reader.text(),
+                stack: reader.text(),
+                code: match reader.u8() {
+                    0 => Model::Undefined,
+                    1 => Model::String(reader.string()),
+                    2 => Model::Number(reader.f64()),
+                    other => panic!("no code starts with {other}"),
+                },
+            }),
+            2 => Outcome::Limit(["memory", "cpu", "wall", "value"][reader.u8() as usize]),
+            3 => Outcome::Cancelled,
+            4 => Outcome::InputTooLarge,
+            8 => Outcome::NotBegun,
+            other => panic!("no outcome of a run is {other}"),
+        };
+        let mut output = || {
+            let length = reader.varint() as usize;
+            reader.take(length).to_vec()
+        };
+        let (stdout, stderr) = (output(), output());
+        let ended = Self {
+            outcome,
+            stdout,
+            stderr,
+            truncated: reader.u8() == 1,
+            wall_ms: reader.f64(),
+            cpu_ms: reader.f64(),
+        };
+        assert_eq!(reader.1, body.len(), "bytes after the end");
+        ended
+    }
+
+    /// The value as JavaScript would write it.
+    #[track_caller]
+    pub fn assert_value(&self, expected: &str) {
+        match &self.outcome {
+            Outcome::Ok(value) => assert_eq!(show(value), expected),
+            _ => panic!("not a value: {self:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub fn assert_limit(&self, limit: &str) {
+        assert!(
+            matches!(self.outcome, Outcome::Limit(reached) if reached == limit),
+            "not {limit}: {self:?}"
+        );
+    }
+
+    /// `text` is the name and the beginning of the message.
+    #[track_caller]
+    pub fn assert_error(&self, text: &str) -> &Failure {
+        let Outcome::Error(failure) = &self.outcome else {
+            panic!("not an error: {self:?}");
+        };
+        let said = match failure.name.as_str() {
+            "" => failure.message.clone(),
+            name => format!("{name}: {}", failure.message),
+        };
+        assert!(said.starts_with(text), "not {text:?}: {self:?}");
+        failure
+    }
+}
+
+/// Bytes and the place in them.
+pub struct Reader<'a>(pub &'a [u8], pub usize);
+
+impl<'a> Reader<'a> {
+    pub fn take(&mut self, length: usize) -> &'a [u8] {
+        let taken = &self.0[self.1..][..length];
+        self.1 += length;
+        taken
+    }
+
+    fn u8(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+
+    pub fn varint(&mut self) -> u32 {
+        let mut value = 0;
+        for shift in (0..).step_by(7) {
+            let byte = self.u8();
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                break;
+            }
+        }
+        value
+    }
+
+    fn f64(&mut self) -> f64 {
+        f64::from_le_bytes(self.take(8).try_into().unwrap())
+    }
+
+    fn string(&mut self) -> Vec<u16> {
+        let head = self.varint() as usize;
+        let units = head / 2;
+        if head.is_multiple_of(2) {
+            return self.take(units).iter().map(|&byte| byte.into()).collect();
+        }
+        if self.1 % 2 == 1 {
+            assert_eq!(self.u8(), 0);
+        }
+        let pairs = self.take(units * 2).as_chunks().0;
+        pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect()
+    }
+
+    pub fn text(&mut self) -> String {
+        String::from_utf16_lossy(&self.string())
+    }
+
+    pub fn value(&mut self) -> Model {
+        match self.u8() {
+            0 => Model::Undefined,
+            1 => Model::Null,
+            2 => Model::Bool(false),
+            3 => Model::Bool(true),
+            4 => {
+                let n = self.varint();
+                Model::Number(((n >> 1) as i32 ^ -((n & 1) as i32)).into())
+            }
+            5 => Model::Number(self.f64()),
+            6 => {
+                let head = self.varint();
+                let words = (0..head / 2)
+                    .map(|_| u64::from_le_bytes(self.take(8).try_into().unwrap()))
+                    .collect();
+                Model::BigInt(head % 2 == 1, words)
+            }
+            7 => Model::String(self.string()),
+            8 => Model::Date(self.f64()),
+            9 => {
+                let length = self.varint() as usize;
+                Model::Bytes(self.take(length).to_vec())
+            }
+            10 => Model::Array((0..self.varint()).map(|_| self.value()).collect()),
+            11 => Model::Object(
+                (0..self.varint())
+                    .map(|_| (self.string(), self.value()))
+                    .collect(),
+            ),
+            tag => panic!("no value has the tag {tag}"),
+        }
+    }
+}
+
+pub fn show(value: &Model) -> String {
+    let text = |units: &[u16]| format!("{:?}", String::from_utf16_lossy(units));
+    let list = |parts: Vec<String>| parts.join(",");
+    match value {
+        Model::Undefined => "undefined".into(),
+        Model::Null => "null".into(),
+        Model::Bool(value) => value.to_string(),
+        Model::Number(value) => value.to_string(),
+        Model::BigInt(negative, words) => {
+            let low = words.first().copied().unwrap_or(0);
+            assert!(words.len() < 2, "not needed so far");
+            format!("{}{low}n", if *negative { "-" } else { "" })
+        }
+        Model::String(units) => text(units),
+        Model::Date(time) => format!("Date({time})"),
+        Model::Bytes(bytes) => format!("bytes{bytes:?}"),
+        Model::Array(elements) => format!("[{}]", list(elements.iter().map(show).collect())),
+        Model::Object(entries) => {
+            let entries = entries
+                .iter()
+                .map(|(key, value)| format!("{}:{}", text(key), show(value)));
+            format!("{{{}}}", list(entries.collect()))
+        }
+        Model::Bad(_) => unreachable!("does not cross"),
+    }
+}
+
+pub fn string(text: &str) -> Model {
+    Model::String(model::units(text))
+}
+
+pub fn input(value: &Model) -> Input {
+    let message = model::encode(value, u32::MAX).unwrap();
+    Input::in_message(&Arc::new(message), 0)
+}
+
+/// For programs that call no host functions.
+pub struct Quiet(mpsc::Sender<Vec<u8>>);
+
+impl Outlet for Quiet {
+    fn call(&self, _: u32, _: &mut Vec<u8>) {
+        unreachable!("no host functions");
+    }
+    fn leaving(&self) {
+        panic!("a program did not stop; such tests need a process of their own");
+    }
+    fn ended(&self, body: Vec<u8>) {
+        self.0.send(body).unwrap();
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("{violation}")
+    }
+}
+
+/// A run in this process.
+pub struct Running(mpsc::Receiver<Vec<u8>>);
+
+pub fn start(program: Program) -> Result<Running, Error> {
+    let (ended, end) = mpsc::channel();
+    isotape_core::start(program, Quiet(ended))?;
+    Ok(Running(end))
+}
+
+impl Running {
+    /// The end of the run. Its isolate may still be there.
+    pub fn end(&self) -> Ended {
+        Ended::read(&self.0.recv().unwrap())
+    }
+
+    /// Waits until the isolate is gone too: V8 must have nothing to do when the process ends.
+    pub fn gone(self) {
+        assert!(self.0.recv().is_err(), "a run ends once");
+    }
+}
+
+pub fn try_run(program: Program) -> Result<Ended, Error> {
+    let running = start(program)?;
+    let ended = running.end();
+    running.gone();
+    Ok(ended)
+}
+
+/// The default limits, but with room for as many programs at once as there are tests.
+pub fn small() -> Limits {
+    Limits {
+        heap_bytes: 16 << 20,
+        ..Limits::default()
+    }
+}
+
+/// The module `code` with [`small`] limits.
+pub fn program(code: &str) -> Program {
+    Program::new(code).limits(small())
+}
+
+pub fn run(code: &str) -> Ended {
+    try_run(program(code)).unwrap()
+}

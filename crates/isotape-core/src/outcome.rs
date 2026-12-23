@@ -1,120 +1,118 @@
 //! What a run ends in.
 
-use std::fmt;
-
-/// Everything the host gets back from one run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Report {
-    pub outcome: Outcome,
-    pub output: Output,
-    /// V8 could not stop this program cleanly. Its thread and its memory stay taken until the
-    /// process ends, and the thread may be busy. Other programs go on, but replace the process
-    /// when it suits you.
-    ///
-    /// Two kinds of program do this: one that fills the heap inside a single call of V8's own
-    /// code, such as `Array.from({ length: 2 ** 30 })` or `JSON.parse` of a very long text,
-    /// and one that is busy in such calls for longer than [`STOP_GRACE`](crate::STOP_GRACE):
-    /// a long one, such as `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones,
-    /// such as `while (true) bytes.fill(1)`. V8 looks for the stop only after many turns of a
-    /// loop, so that thread does end, but maybe many seconds later.
-    /// If they add up, [`Error::NoHeapLeft`](crate::Error::NoHeapLeft) is what comes next.
-    pub leaked: bool,
-}
-
-/// How a run ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// The program finished. The text is what `JSON.stringify` gives for its result, or
-    /// `None` where JSON has no text for it (`undefined`, a function, a symbol).
-    Value(Option<String>),
-    /// The program failed by itself.
-    Error(GuestError),
-    /// The program was stopped because it reached a limit.
-    Limit(Limit),
-}
+use isotape_protocol::{Code, ErrorText};
 
 /// The limit a run was stopped at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Limit {
-    /// [`Limits::heap_bytes`](crate::Limits::heap_bytes).
-    Heap,
+pub(crate) enum Limit {
+    /// [`Limits::heap_bytes`](crate::Limits::heap_bytes), or the system had no more memory.
+    Memory,
+    /// [`Limits::cpu_time`](crate::Limits::cpu_time).
+    Cpu,
     /// [`Limits::wall_time`](crate::Limits::wall_time).
-    WallTime,
-    /// [`Limits::result_bytes`](crate::Limits::result_bytes).
-    ResultSize,
-    /// The process could not get more memory from the system while this program ran. This
-    /// program is not necessarily the one that used it up.
-    ProcessMemory,
+    Wall,
 }
 
 impl Limit {
-    /// A fixed name, for logs and for the worker's output.
-    pub fn name(self) -> &'static str {
+    pub(crate) fn on_the_wire(self) -> isotape_protocol::Limit {
         match self {
-            Limit::Heap => "heap",
-            Limit::WallTime => "wall-time",
-            Limit::ResultSize => "result-size",
-            Limit::ProcessMemory => "process-memory",
+            Self::Memory => isotape_protocol::Limit::Memory,
+            Self::Cpu => isotape_protocol::Limit::Cpu,
+            Self::Wall => isotape_protocol::Limit::Wall,
         }
     }
 }
 
-/// An error the program did not catch.
+/// Whether this message says that the heap was full, before the program began or later.
+pub(crate) fn is_out_of_memory(ended: &[u8]) -> bool {
+    // The outcomes `limit`, with the limit `memory`, and `input too large`.
+    matches!(ended, [2, 0, ..] | [4, ..])
+}
+
+/// The longest text read from an error, in UTF-16 units.
+pub(crate) const LONGEST_TEXT: usize = 8192;
+
+/// An error the program did not catch, or one we give it.
 ///
 /// It is read without running guest code: getters, `toString` and Proxy traps on the thrown
 /// value are not called.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GuestError {
-    pub kind: GuestErrorKind,
-    /// For example `TypeError: x is not a function`. Cut at 8192 UTF-16 units.
+    pub name: String,
     pub message: String,
     /// One `at function (file:line:column)` per line, innermost first. Empty if V8 has none.
-    /// The outermost lines are left out if it gets longer than 8192 bytes.
     pub stack: String,
+    pub code: Code<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuestErrorKind {
-    /// The source is not valid JavaScript.
-    Syntax,
-    /// The program threw, or the promise it returned was rejected.
-    Thrown,
-    /// Some other promise was rejected and nothing handled it.
-    UnhandledRejection,
-    /// The program returned a promise that nothing is left to settle. Only timers and promise
-    /// jobs count: a program that waits with `Atomics.waitAsync` ends in this too, because
-    /// nothing here wakes such a wait yet: <https://github.com/rifty-labs/isotape/issues/12>.
-    NeverSettles,
-}
-
-impl GuestErrorKind {
-    /// A fixed name, for logs and for the worker's output.
-    pub fn name(self) -> &'static str {
-        match self {
-            GuestErrorKind::Syntax => "syntax",
-            GuestErrorKind::Thrown => "thrown",
-            GuestErrorKind::UnhandledRejection => "unhandled-rejection",
-            GuestErrorKind::NeverSettles => "never-settles",
+impl GuestError {
+    pub(crate) fn ours(name: &str, message: String) -> Self {
+        Self {
+            name: name.into(),
+            message,
+            stack: String::new(),
+            code: Code::None,
         }
+    }
+
+    pub(crate) fn with_code(name: &str, message: String, code: &str) -> Self {
+        Self {
+            code: Code::Text(code.into()),
+            ..Self::ours(name, message)
+        }
+    }
+
+    pub(crate) fn as_text(&self) -> ErrorText<'_> {
+        ErrorText {
+            name: &self.name,
+            message: &self.message,
+            stack: &self.stack,
+            code: match &self.code {
+                Code::None => Code::None,
+                Code::Text(text) => Code::Text(text),
+                Code::Number(number) => Code::Number(*number),
+            },
+        }
+    }
+
+    /// The error as the program can catch it.
+    pub(crate) fn to_exception<'s>(
+        &self,
+        scope: &v8::PinScope<'s, '_>,
+    ) -> Option<v8::Local<'s, v8::Value>> {
+        let message = v8::String::new(scope, &self.message)?;
+        let error = match self.name.as_str() {
+            "TypeError" => v8::Exception::type_error(scope, message),
+            "RangeError" => v8::Exception::range_error(scope, message),
+            "SyntaxError" => v8::Exception::syntax_error(scope, message),
+            _ => v8::Exception::error(scope, message),
+        };
+        let code: v8::Local<v8::Value> = match &self.code {
+            Code::None => return Some(error),
+            Code::Text(text) => v8::String::new(scope, text)?.into(),
+            Code::Number(number) => v8::Number::new(scope, *number).into(),
+        };
+        set_code(scope, error, code)
     }
 }
 
-impl fmt::Display for GuestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)?;
-        if !self.stack.is_empty() {
-            write!(f, "\n{}", self.stack)?;
-        }
-        Ok(())
-    }
+pub(crate) fn set_code<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    error: v8::Local<'s, v8::Value>,
+    code: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let key = v8::String::new(scope, "code")?;
+    let object = error.cast::<v8::Object>();
+    object.create_data_property(scope, key.into(), code)?;
+    Some(error)
 }
 
 /// What the program wrote with `isotape.write`, kept whatever the outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Output {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+pub(crate) struct Output {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
     /// The program wrote more than [`Limits::output_bytes`](crate::Limits::output_bytes);
     /// the rest was dropped.
-    pub truncated: bool,
+    pub(crate) truncated: bool,
 }

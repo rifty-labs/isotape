@@ -206,7 +206,11 @@ fn write(message: &Json) -> Vec<u8> {
                 "environment" => {
                     Ended::other(to, Outcome::Environment(&hex(&str(&outcome["state"]))))
                 }
-                _ => Ended::other(to, Outcome::CannotBeKept(&str(&outcome["message"]))),
+                "cannot-be-kept" => {
+                    Ended::other(to, Outcome::CannotBeKept(&str(&outcome["message"])))
+                }
+                "not-begun" => Ended::other(to, Outcome::NotBegun),
+                other => panic!("{other} is no outcome"),
             };
             ended.finish(
                 &hex(&str(&message["stdout"])),
@@ -219,6 +223,7 @@ fn write(message: &Json) -> Vec<u8> {
             );
             body
         }
+        "leaving" => Vec::new(),
         other => panic!("{other} does not go to the service"),
     }
 }
@@ -412,6 +417,17 @@ fn an_id_names_one_thing_at_a_time() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn a_process_says_once_that_it_is_leaving_and_still_ends_what_was_under_way() {
+    let mut session = opened();
+    assert!(session.leave());
+    assert!(!session.leave());
+    let start = start(0, 1, 5);
+    let under_way = session.receive(&header(2, 100), &start).unwrap();
+    assert!(matches!(under_way, Some(ToWorker::Start(_))));
+    assert!(session.ended(100));
 }
 
 #[test]

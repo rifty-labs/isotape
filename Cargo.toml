@@ -12,6 +12,8 @@ publish = false
 
 [workspace.dependencies]
 isotape-core = { path = "crates/isotape-core", default-features = false }
+isotape-protocol = { path = "crates/isotape-protocol" }
+isotape-sandbox = { path = "crates/isotape-sandbox" }
 v8 = "158.1.0"
 
 [profile.release]

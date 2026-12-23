@@ -1,11 +1,13 @@
 //! Programs that start from a snapshot, and bytes that programs share.
 
-use isotape_core::{Error, Limits, Outcome, Program, SharedBytes, Snapshot, Worker};
+mod common;
+
+use common::try_run;
+use isotape_core::{Error, Limits, Program, SharedBytes, Snapshot};
 
 #[track_caller]
-fn assert_value(worker: &mut Worker, program: &Program, json: &str) {
-    let report = worker.run(program).unwrap();
-    assert_eq!(report.outcome, Outcome::Value(Some(json.into())));
+fn assert_value(program: &Program, expected: &str) {
+    try_run(program.clone()).unwrap().assert_value(expected);
 }
 
 #[test]
@@ -17,22 +19,20 @@ fn every_program_starts_from_the_same_state() {
     )
     .unwrap();
     let program = Program::new(
-        "log(1, 'x'); table.get('a')[0]++; [++count, table.get('a')[0], typeof isotape.now()]",
+        "log(1, 'x'); table.get('a')[0]++; export default [++count, table.get('a')[0], typeof isotape.now()]",
     )
     .snapshot(&snapshot);
-    let mut worker = Worker::new();
     for _ in 0..3 {
-        assert_value(&mut worker, &program, r#"[1,2,"number"]"#);
+        assert_value(&program, r#"[1,2,"number"]"#);
     }
 }
 
 #[test]
 fn random_numbers_are_not_part_of_the_snapshot() {
     let snapshot = Snapshot::build("Math.random()").unwrap();
-    let program = Program::new("Math.random()").snapshot(&snapshot);
-    let mut worker = Worker::new();
-    let first = worker.run(&program).unwrap().outcome;
-    assert_ne!(worker.run(&program).unwrap().outcome, first);
+    let program = Program::new("export default Math.random()").snapshot(&snapshot);
+    let first = try_run(program.clone()).unwrap().outcome;
+    assert_ne!(try_run(program.clone()).unwrap().outcome, first);
 }
 
 /// V8 shares its read-only heap between all isolates of a process. With its default flags
@@ -51,17 +51,16 @@ fn different_snapshots_and_none_work_side_by_side() {
         for thread in 0..4 {
             let snapshots = &snapshots;
             threads.spawn(move || {
-                let mut worker = Worker::new();
                 for round in 0..20 {
                     let source = "const made = []; for (let i = 0; i < 1e5; i++) made.push({ i });
-                         [globalThis.id ?? 0, Object.keys(globalThis.o ?? {}).length, 'k'.repeat(3)]";
+                         export default [globalThis.id ?? 0, Object.keys(globalThis.o ?? {}).length, 'k'.repeat(3)]";
                     let n = (thread + round) % 4;
                     let mut program = Program::new(source);
                     if n > 0 {
                         program = program.snapshot(&snapshots[n - 1]);
                     }
                     let expected = format!("[{n},{},\"kkk\"]", n * 50);
-                    assert_value(&mut worker, &program, &expected);
+                    assert_value(&program, &expected);
                 }
             });
         }
@@ -87,10 +86,10 @@ fn memory_that_cannot_be_limited_is_closed_in_a_snapshot_too() {
                () => new (globalThis.buffer ?? new ArrayBuffer(8)).constructor(8, options),
                () => new WebAssembly.Memory({ initial: 1 }),
              ].map((attempt) => { try { return attempt().byteLength } catch (e) { return /cannot limit (its|their) memory yet$/.test(e.message) } });
-             [...new Set(attempts)]",
+             export default [...new Set(attempts)]",
         )
         .snapshot(&Snapshot::build(source).unwrap());
-        assert_value(&mut Worker::new(), &program, "[true]");
+        assert_value(&program, "[true]");
     }
 }
 
@@ -98,27 +97,30 @@ fn memory_that_cannot_be_limited_is_closed_in_a_snapshot_too() {
 fn a_stack_tells_the_setup_from_the_program() {
     let snapshot =
         Snapshot::build("globalThis.f = function f() { throw new Error('no') }").unwrap();
-    match Worker::new()
-        .run(&Program::new("f()").snapshot(&snapshot))
-        .unwrap()
-        .outcome
-    {
-        Outcome::Error(error) => assert_eq!(
-            error.stack,
-            "at f (setup.js:1:37)\nat <anonymous> (main.js:1:1)"
-        ),
-        other => panic!("{other:?}"),
-    }
+    let ended = try_run(Program::new("export default f()").snapshot(&snapshot)).unwrap();
+    let error = ended.assert_error("Error: no");
+    assert_eq!(
+        error.stack,
+        "at f (setup.js:1:37)\nat <anonymous> (main.js:1:16)"
+    );
+}
+
+/// The setup has none either, and none comes back when V8 loads the state.
+#[test]
+fn there_is_no_console_in_a_snapshot() {
+    let snapshot = Snapshot::build("globalThis.had = typeof console").unwrap();
+    let program = Program::new("export default [had, typeof console]").snapshot(&snapshot);
+    assert_value(&program, r#"["undefined","undefined"]"#);
 }
 
 #[test]
 fn a_source_that_fails_gives_its_error() {
     for (source, expected) in [
-        ("throw new Error('no')", "Error: no"),
-        ("Promise.reject(new Error('later')); 1", "Error: later"),
+        ("throw new Error('no')", "no"),
+        ("Promise.reject(new Error('later')); 1", "later"),
         (
             "isotape.now()",
-            "Error: isotape.now works only in a running program, not while a snapshot is built",
+            "isotape.now works only in a running program, not while a snapshot is built",
         ),
     ] {
         match Snapshot::build(source) {
@@ -154,18 +156,19 @@ fn a_very_large_snapshot_starts_with_what_it_needs() {
 fn assert_starts_with_what_it_needs(source: &str) {
     let snapshot = Snapshot::build(source).unwrap();
     let with = |heap_bytes| {
-        Program::new("1").snapshot(&snapshot).limits(Limits {
-            heap_bytes,
-            ..Limits::default()
-        })
+        Program::new("export default 1")
+            .snapshot(&snapshot)
+            .limits(Limits {
+                heap_bytes,
+                ..Limits::default()
+            })
     };
-    let mut worker = Worker::new();
-    let refused = worker.run(&with(Limits::MIN_HEAP_BYTES));
+    let refused = try_run(with(Limits::MIN_HEAP_BYTES));
     let Err(Error::SnapshotHeap { needed, .. }) = refused else {
         panic!("{refused:?}");
     };
-    assert!(worker.run(&with(needed - 1)).is_err());
-    assert_value(&mut worker, &with(needed), "1");
+    assert!(try_run(with(needed - 1)).is_err());
+    assert_value(&with(needed), "1");
 }
 
 /// V8 ends the process if the allocator refuses a buffer of a snapshot.
@@ -173,15 +176,14 @@ fn assert_starts_with_what_it_needs(source: &str) {
 fn a_snapshot_with_more_buffers_than_the_limit_is_refused() {
     let snapshot = Snapshot::build("globalThis.table = new Uint8Array(1000)").unwrap();
     let with = |array_buffer_bytes| {
-        Program::new("table.length")
+        Program::new("export default table.length")
             .snapshot(&snapshot)
             .limits(Limits {
                 array_buffer_bytes,
                 ..Limits::default()
             })
     };
-    let mut worker = Worker::new();
-    let refused = worker.run(&with(999));
+    let refused = try_run(with(999));
     assert!(matches!(
         refused,
         Err(Error::SnapshotBuffers {
@@ -189,7 +191,7 @@ fn a_snapshot_with_more_buffers_than_the_limit_is_refused() {
             limit: 999
         })
     ));
-    assert_value(&mut worker, &with(1000), "1000");
+    assert_value(&with(1000), "1000");
 }
 
 /// V8 would add its own next to them, for a program to find once it deletes these.
@@ -218,15 +220,14 @@ fn writes_to_shared_bytes_stay_in_the_run() {
     let program = Program::new(
         "const b = isotape.sharedBytes('b'), before = [b[0], b[9999], b.length];
          b.fill(1);
-         [before, b[0], isotape.sharedBytes('b') === b, isotape.sharedBytes('c') === undefined]",
+         export default [before, b[0], isotape.sharedBytes('b') === b, isotape.sharedBytes('c') === undefined]",
     )
     .shared_bytes("b", &bytes);
     std::thread::scope(|threads| {
         for _ in 0..4 {
             threads.spawn(|| {
-                let mut worker = Worker::new();
                 for _ in 0..5 {
-                    assert_value(&mut worker, &program, "[[7,7,10000],1,true,true]");
+                    assert_value(&program, "[[7,7,10000],1,true,true]");
                 }
             });
         }
@@ -238,9 +239,11 @@ fn shared_bytes_may_be_empty_and_outlive_their_handle() {
     let program = {
         let some = SharedBytes::new(b"abc").unwrap();
         let none = SharedBytes::new(b"").unwrap();
-        Program::new("[isotape.sharedBytes('some')[2], isotape.sharedBytes('none').length]")
-            .shared_bytes("some", &some)
-            .shared_bytes("none", &none)
+        Program::new(
+            "export default [isotape.sharedBytes('some')[2], isotape.sharedBytes('none').length]",
+        )
+        .shared_bytes("some", &some)
+        .shared_bytes("none", &none)
     };
-    assert_value(&mut Worker::new(), &program, "[99,0]");
+    assert_value(&program, "[99,0]");
 }

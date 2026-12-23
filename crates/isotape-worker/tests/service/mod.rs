@@ -1,0 +1,442 @@
+//! Plays the service: starts the real worker process and speaks the protocol with it over real
+//! pipes. Messages to the worker are written with code of its own, and those from it read so.
+#![allow(dead_code, reason = "each test uses a part")]
+#![allow(
+    clippy::result_large_err,
+    reason = "`Err` hands a message back that is kept for later"
+)]
+
+#[path = "../../../isotape-core/tests/common/mod.rs"]
+pub mod run_end;
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::thread::{self, JoinHandle};
+
+use isotape_protocol::{FrameReader, frames, write_hello};
+#[allow(unused_imports, reason = "each test uses a part")]
+pub use run_end::model::{Model, object};
+#[allow(unused_imports, reason = "each test uses a part")]
+pub use run_end::{Ended, Outcome, show, string};
+use run_end::{Reader, model};
+
+const HELLO: u16 = 1;
+pub const START: u16 = 2;
+const ANSWER: u16 = 3;
+const CANCEL: u16 = 4;
+const TEXT: u16 = 6;
+const RELEASE: u16 = 9;
+
+/// More than any program here needs, so that a slow machine does not change an outcome.
+pub const LONG: u32 = 120_000;
+
+#[derive(Debug)]
+pub enum Message {
+    Hello,
+    Unavailable(String),
+    Call(Call),
+    Ended(u32, Ended),
+    Leaving,
+}
+
+#[derive(Debug)]
+pub struct Call {
+    pub run: u32,
+    pub call: u32,
+    pub function: u32,
+    pub value: Model,
+}
+
+/// What a run gets. The defaults suit a small program that must not reach a limit.
+pub struct Job<'a> {
+    pub code: &'a str,
+    pub modules: &'a [(&'a str, &'a str)],
+    pub host: &'a [&'a str],
+    pub input: Model,
+    pub heap_mib: u32,
+    pub buffers_mib: u32,
+    pub cpu_ms: u32,
+    pub wall_ms: u32,
+    pub output_bytes: u32,
+    pub value_bytes: u32,
+    pub host_calls: u32,
+}
+
+impl Default for Job<'_> {
+    fn default() -> Self {
+        Self {
+            code: "",
+            modules: &[],
+            host: &[],
+            input: Model::Undefined,
+            heap_mib: 64,
+            buffers_mib: 64,
+            cpu_ms: LONG,
+            wall_ms: LONG,
+            output_bytes: 1 << 20,
+            value_bytes: 8 << 20,
+            host_calls: 8,
+        }
+    }
+}
+
+impl<'a> Job<'a> {
+    pub fn new(code: &'a str) -> Self {
+        Self {
+            code,
+            ..Self::default()
+        }
+    }
+
+    /// An old-style script, whose result is its last expression.
+    pub fn script(source: &str) -> Self {
+        Self {
+            input: string(source),
+            ..Self::new("export default (script) => (0, eval)(script)")
+        }
+    }
+}
+
+pub struct Service {
+    child: Child,
+    input: Option<ChildStdin>,
+    messages: Receiver<Message>,
+    /// Came while a test waited for another one.
+    kept: VecDeque<Message>,
+    errors: JoinHandle<String>,
+    last_run: u32,
+    last_text: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct End {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    /// What the process said on descriptor 2.
+    pub said: String,
+}
+
+impl End {
+    /// It ended because the service closed the pipe, and had nothing to say.
+    #[track_caller]
+    pub fn assert_quiet(&self) {
+        assert_eq!((self.code, self.said.as_str()), (Some(0), ""), "{self:?}");
+    }
+
+    /// It ended by itself, and one line says why.
+    #[track_caller]
+    pub fn assert_said(&self, code: i32, why: &str) {
+        let line = self
+            .said
+            .strip_prefix("isotape: the worker process ends: ")
+            .unwrap_or_else(|| panic!("{self:?}"));
+        assert!(line.contains(why), "no {why:?} in {self:?}");
+        assert_eq!(self.said.lines().count(), 1, "{self:?}");
+        assert_eq!(self.code, Some(code), "{self:?}");
+    }
+}
+
+pub fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_isotape-worker"));
+    command
+        .arg("serve")
+        .env_clear()
+        .envs([("TZ", "UTC"), ("LC_ALL", "en_US.UTF-8")]);
+    command
+}
+
+impl Service {
+    /// A worker that has said hello.
+    pub fn new() -> Self {
+        let mut service = Self::with(command());
+        let first = service.next();
+        assert!(matches!(first, Message::Hello), "{first:?}");
+        service
+    }
+
+    pub fn with(command: Command) -> Self {
+        let mut service = Self::silent(command);
+        service.send(HELLO, 0, &write_hello());
+        service
+    }
+
+    /// Has said nothing yet.
+    pub fn silent(mut command: Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let mut errors = child.stderr.take().unwrap();
+        let (sender, messages) = channel();
+        thread::spawn(move || {
+            let mut reader = FrameReader::new(output);
+            while let Some(header) = reader.next_frame().unwrap_or(None) {
+                let Ok(body) = reader.body(header, u32::MAX) else {
+                    return;
+                };
+                if let Some(body) = body
+                    && sender.send(read(header.kind, header.id, &body)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let errors = thread::spawn(move || {
+            let mut said = Vec::new();
+            errors.read_to_end(&mut said).unwrap();
+            String::from_utf8_lossy(&said).into_owned()
+        });
+        Self {
+            input: child.stdin.take(),
+            child,
+            messages,
+            kept: VecDeque::new(),
+            errors,
+            last_run: 0,
+            last_text: 0,
+        }
+    }
+
+    /// The worker may have ended already: whoever cares looks at its end.
+    pub fn write(&mut self, bytes: &[u8]) {
+        let _ = self.input.as_mut().unwrap().write_all(bytes);
+    }
+
+    pub fn send(&mut self, kind: u16, id: u32, body: &[u8]) {
+        let mut bytes = Vec::with_capacity(body.len() + 100);
+        for frame in frames(kind, id, body) {
+            frame.write_to(&mut bytes).unwrap();
+        }
+        self.write(&bytes);
+    }
+
+    pub fn text(&mut self, text: &str) -> u32 {
+        self.last_text += 1;
+        let mut body = Vec::new();
+        put_string(&mut body, text);
+        self.send(TEXT, self.last_text, &body);
+        self.last_text
+    }
+
+    pub fn release(&mut self, text: u32) {
+        self.send(RELEASE, text, &[]);
+    }
+
+    pub fn start(&mut self, job: &Job) -> u32 {
+        let code = self.text(job.code);
+        self.start_text(code, job)
+    }
+
+    /// Runs a text the worker has, instead of the job's.
+    pub fn start_text(&mut self, code: u32, job: &Job) -> u32 {
+        let body = self.start_body(code, job);
+        self.last_run += 1;
+        self.send(START, self.last_run, &body);
+        self.last_run
+    }
+
+    pub fn start_body(&mut self, code: u32, job: &Job) -> Vec<u8> {
+        let modules: Vec<(&str, u32)> = job
+            .modules
+            .iter()
+            .map(|(name, source)| (*name, self.text(source)))
+            .collect();
+        let mut body = Vec::new();
+        for number in [
+            1, // tenant
+            0, // no environment
+            job.heap_mib,
+            job.buffers_mib,
+            job.cpu_ms,
+            job.wall_ms,
+            job.output_bytes,
+            job.value_bytes,
+            job.host_calls,
+            code,
+            modules.len() as u32,
+        ] {
+            put_varint(&mut body, number);
+        }
+        for (name, text) in modules {
+            put_string(&mut body, name);
+            put_varint(&mut body, text);
+        }
+        put_varint(&mut body, job.host.len() as u32);
+        for name in job.host {
+            put_string(&mut body, name);
+        }
+        if body.len() % 2 == 1 {
+            body.push(0);
+        }
+        body.extend(model::encode(&job.input, u32::MAX).unwrap());
+        body
+    }
+
+    pub fn answer(&mut self, call: &Call, value: &Model) {
+        let mut body = Vec::new();
+        put_varint(&mut body, call.call);
+        body.push(0);
+        // Strings are aligned by their place in the message, so the value cannot be made apart.
+        model::encode_into(&mut body, value, u32::MAX).unwrap();
+        self.send(ANSWER, call.run, &body);
+    }
+
+    pub fn answer_error(&mut self, call: &Call, message: &str, code: &str) {
+        let mut body = Vec::new();
+        put_varint(&mut body, call.call);
+        body.push(1);
+        put_string(&mut body, message);
+        body.push(1);
+        put_string(&mut body, code);
+        self.send(ANSWER, call.run, &body);
+    }
+
+    pub fn answer_failed(&mut self, call: &Call) {
+        let mut body = Vec::new();
+        put_varint(&mut body, call.call);
+        body.push(2);
+        self.send(ANSWER, call.run, &body);
+    }
+
+    pub fn cancel(&mut self, run: u32) {
+        self.send(CANCEL, run, &[]);
+    }
+
+    #[track_caller]
+    pub fn next(&mut self) -> Message {
+        self.kept.pop_front().unwrap_or_else(|| self.receive())
+    }
+
+    #[track_caller]
+    fn receive(&mut self) -> Message {
+        self.messages
+            .recv()
+            .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
+    }
+
+    /// The first message that `wanted` takes. The others are kept.
+    #[track_caller]
+    fn wait<T>(&mut self, wanted: impl Fn(Message) -> Result<T, Message>) -> T {
+        for _ in 0..self.kept.len() {
+            match wanted(self.kept.pop_front().unwrap()) {
+                Ok(found) => {
+                    // What is left of this round keeps its order only within the round.
+                    return found;
+                }
+                Err(other) => self.kept.push_back(other),
+            }
+        }
+        loop {
+            match wanted(self.receive()) {
+                Ok(found) => return found,
+                Err(other) => self.kept.push_back(other),
+            }
+        }
+    }
+
+    #[track_caller]
+    pub fn end_of(&mut self, run: u32) -> Ended {
+        self.wait(|message| match message {
+            Message::Ended(id, ended) if id == run => Ok(ended),
+            other => Err(other),
+        })
+    }
+
+    #[track_caller]
+    pub fn call_of(&mut self, run: u32) -> Call {
+        self.wait(|message| match message {
+            Message::Call(call) if call.run == run => Ok(call),
+            Message::Ended(id, ended) if id == run => panic!("no call: {ended:?}"),
+            other => Err(other),
+        })
+    }
+
+    #[track_caller]
+    pub fn leaving(&mut self) {
+        self.wait(|message| match message {
+            Message::Leaving => Ok(()),
+            other => Err(other),
+        });
+    }
+
+    #[track_caller]
+    pub fn run(&mut self, job: &Job) -> Ended {
+        let run = self.start(job);
+        self.end_of(run)
+    }
+
+    /// Closes the pipe.
+    pub fn close(mut self) -> End {
+        self.input = None;
+        self.end()
+    }
+
+    /// Waits until the worker ends by itself.
+    pub fn end(mut self) -> End {
+        let status = self.child.wait().unwrap();
+        End {
+            code: status.code(),
+            signal: status.signal(),
+            said: self.errors.join().unwrap(),
+        }
+    }
+}
+
+fn read(kind: u16, id: u32, body: &[u8]) -> Message {
+    match kind {
+        1 => {
+            assert_eq!(body, write_hello());
+            Message::Hello
+        }
+        17 => {
+            assert_eq!((id, body[0]), (0, 0), "not the sandbox");
+            let text = Reader(body, 1).text();
+            Message::Unavailable(text)
+        }
+        18 => {
+            let mut reader = Reader(body, 0);
+            let call = Call {
+                run: id,
+                call: reader.varint(),
+                function: reader.varint(),
+                value: reader.value(),
+            };
+            assert_eq!(reader.1, body.len(), "bytes after the end");
+            Message::Call(call)
+        }
+        19 => Message::Ended(id, Ended::read(body)),
+        20 => {
+            assert_eq!((id, body.len()), (0, 0));
+            Message::Leaving
+        }
+        other => panic!("no message to the service has the kind {other}"),
+    }
+}
+
+fn put_varint(body: &mut Vec<u8>, mut number: u32) {
+    while number >= 0x80 {
+        body.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    body.push(number as u8);
+}
+
+fn put_string(body: &mut Vec<u8>, text: &str) {
+    let units = model::units(text);
+    let wide = units.iter().any(|&unit| unit > 0xff);
+    put_varint(body, units.len() as u32 * 2 + u32::from(wide));
+    if !wide {
+        body.extend(units.iter().map(|&unit| unit as u8));
+        return;
+    }
+    if body.len() % 2 == 1 {
+        body.push(0);
+    }
+    body.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+}

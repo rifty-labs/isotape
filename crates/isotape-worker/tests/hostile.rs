@@ -1,17 +1,15 @@
 //! Hostile programs against the real worker process.
 //!
-//! Tests that use `hostile` run one hostile program and then an ordinary one on the same worker.
-//! They pin what the first one ends in and that the second one is not affected.
+//! Most run on [`hostile`]: one hostile program and then an ordinary one in the same process. The
+//! tests pin what the first one ends in and that the second one is not affected. [`lost`] is for
+//! programs that take their process with them.
 //!
-//! No test measures time or memory. A program that must reach a limit other than wall time
-//! gets a wall time it cannot need, so that a slow machine does not change the outcome.
+//! No test measures time or memory. A program that must reach a limit other than time gets times it
+//! cannot need, so that a slow machine does not change the outcome.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod service;
 
-use serde_json::{Value, json};
+use service::{Ended, Job, LONG, Outcome, Service, string};
 
 /// Fails if anything of the program before it is still there.
 const NEXT: &str = "
@@ -19,87 +17,52 @@ const NEXT: &str = "
     for (let i = 0; i < 1000; i++) kept.push({ text: 'x'.repeat(100) });
     [6 * 7, [3, 1, 2].sort(), Object.keys(globalThis), {}.poison, new Uint8Array(1 << 20).length,
      new ArrayBuffer(8) instanceof ArrayBuffer, String(new Error('e')), kept.length]";
-const NEXT_RESULT: &str = r#"[42,[1,2,3],[],null,1048576,true,"Error: e",1000]"#;
+const NEXT_RESULT: &str = r#"[42,[1,2,3],[],undefined,1048576,true,"Error: e",1000]"#;
 
-const LONG: &str = "120000";
-const SHORT: &str = "300";
+const SHORT: u32 = 300;
 
-fn worker(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_isotape-worker"));
-    command.arg("run").args(args);
-    command
-}
-
-fn file(source: &str) -> PathBuf {
-    static FILES: AtomicUsize = AtomicUsize::new(0);
-    let name = format!(
-        "{}-{}.js",
-        std::process::id(),
-        FILES.fetch_add(1, Ordering::Relaxed)
-    );
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::write(&path, source).unwrap();
-    path
-}
-
-fn reports(output: &Output) -> Vec<Value> {
-    assert!(output.status.success(), "the worker died: {output:?}");
-    let text = std::str::from_utf8(&output.stdout).unwrap();
-    text.lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-/// Runs `source`, then [`NEXT`], on one worker. Checks the second and returns the report on
+/// Runs the script `source`, then [`NEXT`], in one process. Checks the second and returns the end of
 /// the first.
-fn hostile(wall_ms: &str, source: &str) -> Value {
-    let files = [file(source), file(NEXT)];
-    let limits = [
-        "--heap-mib",
-        "64",
-        "--array-buffer-mib",
-        "64",
-        "--wall-ms",
+fn hostile(wall_ms: u32, source: &str) -> Ended {
+    hostile_job(&Job {
         wall_ms,
-    ];
-    let output = worker(&limits).args(&files).output().unwrap();
-    for file in files {
-        std::fs::remove_file(file).unwrap();
-    }
-    let mut reports = reports(&output).into_iter();
-    let (Some(first), Some(next), None) = (reports.next(), reports.next(), reports.next()) else {
-        panic!("not two reports: {output:?}");
-    };
-    assert_eq!(next["json"], NEXT_RESULT, "the next program: {next}");
-    assert_eq!(next["leaked"], false, "the next program: {next}");
+        ..Job::script(source)
+    })
+}
+
+fn hostile_job(job: &Job) -> Ended {
+    let mut service = Service::new();
+    let first = service.run(job);
+    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
+    service.close().assert_quiet();
     first
 }
 
-#[track_caller]
-fn assert_limit(report: &Value, limit: &str) {
-    assert_eq!(report["limit"], limit, "{report}");
-    assert_eq!(report["leaked"], false, "{report}");
-}
-
-/// The limit held, but V8 could not stop the program: the thread is lost.
-#[track_caller]
-fn assert_limit_leaked(report: &Value, limit: &str) {
-    assert_eq!(report["limit"], limit, "{report}");
-    assert_eq!(report["leaked"], true, "{report}");
-}
-
-#[track_caller]
-fn assert_value(report: &Value, json: &str) {
-    assert_eq!(report["json"], json, "{report}");
-    assert_eq!(report["leaked"], false, "{report}");
-}
-
-#[track_caller]
-fn assert_error(report: &Value, kind: &str, message: &str) {
-    assert_eq!(report["kind"], kind, "{report}");
-    let got = report["message"].as_str().unwrap();
-    assert!(got.starts_with(message), "{report}");
-    assert_eq!(report["leaked"], false, "{report}");
+/// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
+/// finishes, and the next one is handed back.
+fn lost(wall_ms: u32, source: &str) -> Ended {
+    let mut service = Service::new();
+    let beside = service.start(&Job {
+        host: &["wait"],
+        ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
+    });
+    let call = service.call_of(beside);
+    let first = service.start(&Job {
+        wall_ms,
+        ..Job::script(source)
+    });
+    service.leaving();
+    let first = service.end_of(first);
+    let next = service.run(&Job::script(NEXT));
+    assert_eq!(next.outcome, Outcome::NotBegun);
+    service.answer(&call, &string("waited"));
+    service
+        .end_of(beside)
+        .assert_value(r#"["waited","undefined"]"#);
+    service
+        .close()
+        .assert_said(0, "a program did not stop when told, or V8 could not go on");
+    first
 }
 
 // Heap.
@@ -110,7 +73,7 @@ fn many_small_objects_reach_the_heap_limit() {
         LONG,
         "const a = []; while (true) a.push({ x: 'a'.repeat(1024) })",
     );
-    assert_limit(&report, "heap");
+    report.assert_limit("memory");
 }
 
 #[test]
@@ -121,18 +84,18 @@ fn a_program_cannot_catch_the_heap_limit() {
          function grow() { try { while (true) a.push({ x: 'a'.repeat(1024) }) } finally { grow() } }
          while (true) try { grow() } catch {}",
     );
-    assert_limit(&report, "heap");
+    report.assert_limit("memory");
 }
 
 #[test]
 fn growing_one_array_or_one_map_reaches_the_heap_limit() {
     let report = hostile(LONG, "const a = []; while (true) a.push(1)");
-    assert_limit(&report, "heap");
+    report.assert_limit("memory");
     let report = hostile(
         LONG,
         "const m = new Map(); let i = 0; while (true) m.set(i++, i)",
     );
-    assert_limit(&report, "heap");
+    report.assert_limit("memory");
 }
 
 #[test]
@@ -141,13 +104,13 @@ fn a_promise_chain_that_grows_reaches_the_heap_limit() {
         LONG,
         "(function f() { return Promise.resolve().then(f) })()",
     );
-    assert_limit(&report, "heap");
+    report.assert_limit("memory");
 }
 
 #[test]
 fn a_flood_of_rejected_promises_reaches_the_heap_limit() {
     let report = hostile(LONG, "while (true) Promise.reject(1)");
-    assert_limit(&report, "heap");
+    report.assert_limit("memory");
 }
 
 /// Without the compiler flags in `engine.rs` this fails about one time in four, not always:
@@ -155,41 +118,39 @@ fn a_flood_of_rejected_promises_reaches_the_heap_limit() {
 /// each with a little more on its heap.
 #[test]
 fn compiling_at_the_heap_limit_does_not_end_the_process() {
-    let files: Vec<_> = (196..=218)
-        .step_by(2)
-        .map(|arrays| {
-            file(&format!(
-                "const kept = [];
-                 for (let i = 0; i < {arrays}; i++) kept.push(new Array(32000).fill(i + 0.5));
-                 const o = {{ x0: 1, x1: 2, x2: 3, x3: 4, x4: 5, x5: 6, x6: 7, y: 'q' }};
-                 let n = 0;
-                 while (true) {{
-                   const hot = [];
-                   for (let i = 0; i < 40; i++) {{
-                     n++;
-                     hot.push(new Function('a', 'b', `let s = ${{n}}.5;
-                       for (let i = 0; i < 40; i++) {{
-                         s += a.x${{n % 7}} * ${{n}}.25 + b[i & 3] / ${{n}}.125;
-                         if (s > 1e9) s = a.y + '${{n}}';
-                       }}
-                       return s`));
-                   }}
-                   for (let round = 0; round < 600; round++) for (const f of hot) f(o, [1, 2, 3, 4]);
-                 }}"
-            ))
-        })
-        .collect();
-    let limits = ["--heap-mib", "64", "--wall-ms", "500"];
-    let output = worker(&limits).args(&files).output().unwrap();
-    for file in &files {
-        std::fs::remove_file(file).unwrap();
+    let mut service = Service::new();
+    for arrays in (196..=218).step_by(2) {
+        let ended = service.run(&Job {
+            wall_ms: 500,
+            ..Job::script(&compiles_and_holds(arrays))
+        });
+        let limit = matches!(ended.outcome, Outcome::Limit("memory" | "wall"));
+        assert!(limit, "{ended:?}");
     }
-    let reports = reports(&output);
-    assert_eq!(reports.len(), files.len());
-    for report in reports {
-        let limit = report["limit"].as_str();
-        assert!(matches!(limit, Some("heap" | "wall-time")), "{report}");
-    }
+    service.close().assert_quiet();
+}
+
+/// Makes and runs new functions for ever, with so many arrays of 256 KB on the heap.
+fn compiles_and_holds(arrays: u32) -> String {
+    format!(
+        "const kept = [];
+         for (let i = 0; i < {arrays}; i++) kept.push(new Array(32000).fill(i + 0.5));
+         const o = {{ x0: 1, x1: 2, x2: 3, x3: 4, x4: 5, x5: 6, x6: 7, y: 'q' }};
+         let n = 0;
+         while (true) {{
+           const hot = [];
+           for (let i = 0; i < 40; i++) {{
+             n++;
+             hot.push(new Function('a', 'b', `let s = ${{n}}.5;
+               for (let i = 0; i < 40; i++) {{
+                 s += a.x${{n % 7}} * ${{n}}.25 + b[i & 3] / ${{n}}.125;
+                 if (s > 1e9) s = a.y + '${{n}}';
+               }}
+               return s`));
+           }}
+           for (let round = 0; round < 600; round++) for (const f of hot) f(o, [1, 2, 3, 4]);
+         }}"
+    )
 }
 
 /// These fill the heap inside one call of V8's own code, with a single large piece or with
@@ -204,48 +165,85 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
         "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
         "JSON.parse('[' + '[],'.repeat(1e7) + '0]').length",
     ] {
-        assert_limit_leaked(&hostile(LONG, source), "heap");
+        lost(LONG, source).assert_limit("memory");
     }
 }
 
 #[test]
 fn a_leaked_program_keeps_what_it_wrote() {
-    let report = hostile(
+    let report = lost(
         LONG,
         "isotape.write(1, 'before'); new Array(2 ** 28).fill(0)",
     );
-    assert_limit_leaked(&report, "heap");
-    assert_eq!(report["stdout"], "before");
+    report.assert_limit("memory");
+    assert_eq!(report.stdout, b"before");
 }
 
 /// Flattening the string needs heap, so V8 runs out of it in the middle of the write. The
 /// handler for that takes the output too: a lock held by the write would hang the caller.
 #[test]
 fn running_out_of_heap_inside_a_write_ends_the_run() {
-    let report = hostile(
+    let report = lost(
         LONG,
         "isotape.write(1, 'before');
          const long = 'ab'.repeat(2 ** 27), a = [];
          for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
          isotape.write(1, long)",
     );
-    assert_limit_leaked(&report, "heap");
-    assert_eq!(report["stdout"], "before");
+    report.assert_limit("memory");
+    assert_eq!(report.stdout, b"before");
 }
 
-/// V8 ends the process here and nothing can stop it, see `Worker`. When this test fails, say so
-/// there and in the issue: https://github.com/rifty-labs/isotape/issues/11
+/// V8 wants to end the process here, and asks nobody. We hear of it because it prints first, see
+/// `printed` in `engine.rs`. If this fails after an update of V8, look there: its words have changed,
+/// and the process ends at once. https://github.com/rifty-labs/isotape/issues/11
 #[test]
-fn an_array_longer_than_v8_can_make_ends_the_process() {
-    let file = file("'a'.repeat(2 ** 28).split('')");
-    let output = worker(&["--heap-mib", "64"]).arg(&file).output().unwrap();
-    std::fs::remove_file(file).unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        said.contains("Fatal JavaScript invalid size error"),
-        "{said}"
-    );
+fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
+    for source in [
+        "'a'.repeat(2 ** 28).split('')",
+        "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')",
+    ] {
+        lost(LONG, source).assert_limit("memory");
+    }
+}
+
+/// The thread that is lost may hold a lock of V8's. Whether it does or not, everything beside it
+/// has an end: runs finish or the process ends by itself, though this service never closes the pipe.
+#[test]
+fn nothing_beside_a_lost_program_waits_without_an_end() {
+    let mut service = Service::new();
+    let busy = compiles_and_holds(20);
+    let start = |service: &mut Service, source: &str| {
+        service.start(&Job {
+            heap_mib: 32,
+            wall_ms: 3000,
+            ..Job::script(source)
+        })
+    };
+    for _ in 0..4 {
+        start(&mut service, &busy);
+        start(&mut service, "while (true) new Uint8Array(1 << 20)");
+        start(
+            &mut service,
+            "let a; while (true) a = { a: [a?.b, 'x'.repeat(100)] }",
+        );
+    }
+    let lost = start(&mut service, "'a'.repeat(2 ** 28).split('')");
+    // New isolates, before and after.
+    let mut last = 0;
+    for _ in 0..100 {
+        last = service.start(&Job::script("[1, 2].map((n) => n * 2)"));
+        let ended = service.end_of(last);
+        if ended.outcome == Outcome::NotBegun {
+            break;
+        }
+        ended.assert_value("[2,4]");
+    }
+    service.end_of(lost).assert_limit("memory");
+    for run in (1..last).filter(|&run| run <= 12) {
+        service.end_of(run).assert_limit("wall");
+    }
+    service.end().assert_said(1, "V8 could not go on");
 }
 
 // ArrayBuffers.
@@ -259,11 +257,7 @@ fn array_buffers_over_the_limit_throw_a_range_error() {
         "const a = []; while (true) a.push(new Uint8Array(1 << 20).slice())",
     ] {
         let report = hostile(LONG, source);
-        assert_error(
-            &report,
-            "thrown",
-            "RangeError: Array buffer allocation failed",
-        );
+        report.assert_error("RangeError: Array buffer allocation failed");
     }
 }
 
@@ -276,7 +270,7 @@ fn a_program_goes_on_after_a_refused_array_buffer() {
          a = null;
          [n, error instanceof RangeError, new Uint8Array(1 << 20).length]",
     );
-    assert_value(&report, "[64,true,1048576]");
+    report.assert_value("[64,true,1048576]");
 }
 
 #[test]
@@ -293,7 +287,7 @@ fn what_a_timer_returns_is_not_kept() {
            isotape.startTimer(tick, 0);
          })",
     );
-    assert_value(&report, "\"done\"");
+    report.assert_value("\"done\"");
 }
 
 #[test]
@@ -308,7 +302,7 @@ fn a_rejection_that_was_handled_is_not_kept() {
            return 'done';
          })()",
     );
-    assert_value(&report, "\"done\"");
+    report.assert_value("\"done\"");
     // Also while another one waits for its handler.
     let report = hostile(
         LONG,
@@ -321,7 +315,7 @@ fn a_rejection_that_was_handled_is_not_kept() {
            return length;
          })()",
     );
-    assert_value(&report, "41943040");
+    report.assert_value("41943040");
 }
 
 /// If each handler meant a search through all rejections, this would reach the wall time.
@@ -333,7 +327,7 @@ fn many_rejections_handled_late_take_no_longer_each() {
          batch.forEach((promise, i) => { if (i !== 1000 && i !== 2000) promise.catch(() => {}) })",
     );
     // The first one without a handler is the one reported.
-    assert_error(&report, "unhandled-rejection", "1000");
+    report.assert_error("1000");
 }
 
 #[test]
@@ -342,7 +336,7 @@ fn array_buffers_nobody_holds_do_not_count() {
         LONG,
         "for (let i = 0; i < 1000; i++) new Uint8Array(1 << 20); 'done'",
     );
-    assert_value(&report, "\"done\"");
+    report.assert_value("\"done\"");
 }
 
 #[test]
@@ -355,7 +349,7 @@ fn refused_array_buffers_do_not_hide_the_heap_limit() {
                  const a = []; while (true) a.push({{ x: 'a'.repeat(1024) }})"
             ),
         );
-        assert_limit(&report, "heap");
+        report.assert_limit("memory");
     }
 }
 
@@ -372,7 +366,7 @@ fn no_way_leads_to_a_resizable_buffer() {
         "Reflect.construct(ArrayBuffer, [8, options], Object)",
     ] {
         let source = format!("const options = {{ maxByteLength: 16 }}; {expression}");
-        assert_error(&hostile(LONG, &source), "thrown", "RangeError: resizable ");
+        hostile(LONG, &source).assert_error("RangeError: resizable ");
     }
 }
 
@@ -392,7 +386,7 @@ fn a_stack_trace_does_not_open_resizable_buffers() {
                  [seen.length > 4, seen.filter((x) => x !== undefined && x !== globalThis).length]"
             ),
         );
-        assert_value(&report, "[true,0]");
+        report.assert_value("[true,0]");
     }
 }
 
@@ -405,7 +399,7 @@ fn tricks_do_not_open_resizable_buffers() {
          const options = { get maxByteLength() { return n++ ? 1 << 20 : undefined } };
          new ArrayBuffer(8, options).resizable",
     );
-    assert_value(&report, "false");
+    report.assert_value("false");
     // Traps on `Object.prototype` see what our Proxy hides, if it looks for them there.
     let report = hostile(
         LONG,
@@ -417,14 +411,14 @@ fn tricks_do_not_open_resizable_buffers() {
          Object.keys(ArrayBuffer); new ArrayBuffer(8);
          seen.length",
     );
-    assert_value(&report, "0");
+    report.assert_value("0");
     // An option that comes out of `Array.prototype`.
     let report = hostile(
         LONG,
         "Object.defineProperty(Array.prototype, 1, { get: () => ({ maxByteLength: 1 << 20 }) });
          new ArrayBuffer(8).resizable",
     );
-    assert_value(&report, "false");
+    report.assert_value("false");
 }
 
 /// Closed for the same reason. A program must not take it for a V8 without WebAssembly and
@@ -437,8 +431,8 @@ fn web_assembly_is_closed_with_an_error_that_says_so() {
         "const { Module } = WebAssembly",
     ] {
         let report = hostile(LONG, source);
-        assert_error(&report, "thrown", "Error: WebAssembly.");
-        let message = report["message"].as_str().unwrap();
+        report.assert_error("Error: WebAssembly.");
+        let message = &report.assert_error("Error: ").message;
         assert!(message.ends_with("is not available: isotape cannot limit its memory yet"));
     }
     // Nothing leads from the object to the real one.
@@ -446,7 +440,7 @@ fn web_assembly_is_closed_with_an_error_that_says_so() {
         LONG,
         "[Reflect.ownKeys(WebAssembly).length, Object.getPrototypeOf(WebAssembly)]",
     );
-    assert_value(&report, "[0,null]");
+    report.assert_value("[0,null]");
 }
 
 // Time.
@@ -465,7 +459,7 @@ fn endless_programs_reach_the_wall_time() {
         "new Promise(() => isotape.startTimer(() => {}, 0, true))",
         "new Promise(() => (function f() { isotape.startTimer(f, 0) })())",
     ] {
-        assert_limit(&hostile(SHORT, source), "wall-time");
+        hostile(SHORT, source).assert_limit("wall");
     }
 }
 
@@ -473,12 +467,12 @@ fn endless_programs_reach_the_wall_time() {
 /// anyway, after the grace period.
 #[test]
 fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
-    let report = hostile(
+    let report = lost(
         SHORT,
         "isotape.write(1, 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
     );
-    assert_limit_leaked(&report, "wall-time");
-    assert_eq!(report["stdout"], "before");
+    report.assert_limit("wall");
+    assert_eq!(report.stdout, b"before");
 }
 
 /// V8 looks for the stop only after many turns of a loop. Filling 4 MiB in each takes far
@@ -490,17 +484,18 @@ fn filling_random_bytes_in_a_loop_can_be_stopped() {
         "const bytes = new Uint8Array(4 << 20);
          while (true) try { isotape.fillRandom(bytes) } catch {}",
     );
-    assert_limit(&report, "wall-time");
+    report.assert_limit("wall");
 }
 
 /// One array so large that filling it takes longer than the grace.
 #[test]
 fn filling_one_huge_array_with_random_bytes_can_be_stopped() {
-    let program = file("isotape.fillRandom(new Uint8Array(2 ** 30))");
-    let limits = ["--array-buffer-mib", "1024", "--wall-ms", SHORT];
-    let output = worker(&limits).arg(&program).output().unwrap();
-    std::fs::remove_file(program).unwrap();
-    assert_limit(&reports(&output)[0], "wall-time");
+    hostile_job(&Job {
+        buffers_mib: 1024,
+        wall_ms: SHORT,
+        ..Job::script("isotape.fillRandom(new Uint8Array(2 ** 30))")
+    })
+    .assert_limit("wall");
 }
 
 // Stack.
@@ -515,11 +510,7 @@ fn deep_recursion_is_an_error_of_the_program() {
         "const p = new Proxy({}, {}); Object.setPrototypeOf(p, p); p.x",
     ] {
         let report = hostile(LONG, source);
-        assert_error(
-            &report,
-            "thrown",
-            "RangeError: Maximum call stack size exceeded",
-        );
+        report.assert_error("RangeError: Maximum call stack size exceeded");
     }
 }
 
@@ -540,7 +531,7 @@ fn a_poisoned_global_does_not_reach_the_next_program() {
          Object.freeze(globalThis);
          ({}).poison",
     );
-    assert_value(&report, "1");
+    report.assert_value("1");
 }
 
 // Guest code while the host reads.
@@ -591,14 +582,14 @@ fn reading_an_error_runs_no_guest_code() {
             format!("(async () => {{ {TRAP} {source} }})()"),
         ] {
             let report = hostile(LONG, &thrown);
-            assert_error(&report, "thrown", message);
-            assert_eq!(report["stderr"], "", "{source}");
+            report.assert_error(message);
+            assert_eq!(report.stderr, b"", "{source}");
         }
         // As a rejection nobody handles.
         let unhandled = format!("(async () => {{ {TRAP} {source} }})(); 1");
         let report = hostile(LONG, &unhandled);
-        assert_error(&report, "unhandled-rejection", message);
-        assert_eq!(report["stderr"], "", "{source}");
+        report.assert_error(message);
+        assert_eq!(report.stderr, b"", "{source}");
     }
 }
 
@@ -606,7 +597,11 @@ fn reading_an_error_runs_no_guest_code() {
 fn a_huge_error_is_not_copied_out() {
     let report = hostile(LONG, "throw 'é' + 'ab'.repeat(2 ** 28 - 100)");
     let text = format!("é{}", "ab".repeat(4096));
-    assert_eq!(report["message"], text[..=8192], "cut, not replaced");
+    assert_eq!(
+        report.assert_error("").message,
+        text[..=8192],
+        "cut, not replaced"
+    );
     for source in [
         "throw 'a'.repeat(2 ** 20)",
         "throw new Error('a'.repeat(2 ** 20))",
@@ -615,33 +610,132 @@ fn a_huge_error_is_not_copied_out() {
         "const f = { ['a'.repeat(2 ** 20)]() { throw 'x'.repeat(2 ** 20) } }; Object.values(f)[0]()",
     ] {
         let report = hostile(LONG, source);
-        assert_eq!(report["outcome"], "error", "{report}");
-        assert!(report.to_string().len() < 20_000, "{source}");
+        let error = report.assert_error("");
+        let longest = [&error.name, &error.message, &error.stack].map(|text| text.len());
+        assert!(longest.iter().all(|&length| length <= 8192), "{source}");
     }
 }
 
-/// `toJSON` and getters on the result do run. They are part of the program, with its limits.
+/// Every way a program could get its code to run while its result is read: none of them runs. Each trap
+/// would write and then never return.
 #[test]
-fn reading_the_result_stays_within_the_limits() {
-    let report = hostile(SHORT, "({ toJSON() { while (true) {} } })");
-    assert_limit(&report, "wall-time");
-    // V8 forgets that it stopped a program once its promise jobs are left.
-    let report = hostile(
-        SHORT,
-        "Promise.resolve().then(() => { while (true) {} }); ({ toJSON() { while (true) {} } })",
-    );
-    assert_limit(&report, "wall-time");
-    let report = hostile(SHORT, "({ get a() { while (true) {} } })");
-    assert_limit(&report, "wall-time");
-    let report = hostile(
-        LONG,
-        "new Proxy({}, { ownKeys() { const a = []; while (true) a.push({ x: 'a'.repeat(1024) }) } })",
-    );
-    assert_limit(&report, "heap");
-    let report = hostile(LONG, "({ toJSON() { throw new TypeError('mine') } })");
-    assert_error(&report, "thrown", "TypeError: mine");
-    let report = hostile(LONG, "'a'.repeat(2 ** 21)");
-    assert_limit(&report, "result-size");
+fn reading_the_result_runs_no_guest_code() {
+    const TRAP: &str = "const trap = () => { isotape.write(2, 'ran'); while (true) {} };
+         const set = (o, key) => Object.defineProperty(o, key, { get: trap, set: trap });";
+    for (source, value) in [
+        ("({ toJSON: 1, valueOf: 2, a: 1 })", r#"{"toJSON":1,"valueOf":2,"a":1}"#),
+        (
+            "for (const key of ['0', 'a', 'length', 'toJSON', 'then', 'constructor'])
+               set(Object.prototype, key);
+             ({ __proto__: null, a: [1, , 2].filter(() => true), b: {} })",
+            r#"{"a":[1,2],"b":{}}"#,
+        ),
+        (
+            "set(Array.prototype, Symbol.iterator); set(Array.prototype, 'constructor');
+             set(Array, Symbol.species); Array.prototype.map = Array.prototype.push = trap;
+             [1, [2]]",
+            "[1,[2]]",
+        ),
+        (
+            "const part = new Uint8Array([1, 2, 3]).subarray(1);
+             for (const key of ['length', 'buffer', 'byteLength', 'byteOffset', 'constructor'])
+               set(Uint8Array.prototype, key);
+             set(Object.getPrototypeOf(Uint8Array), Symbol.species);
+             part",
+            "bytes[2, 3]",
+        ),
+        (
+            "Date.prototype.valueOf = Date.prototype.getTime = Date.prototype.toISOString = trap;
+             Date.prototype[Symbol.toPrimitive]; set(Date.prototype, 'constructor'); new Date(7)",
+            "Date(7)",
+        ),
+        (
+            "String.prototype.toString = String.prototype.valueOf = BigInt.prototype.toString = trap;
+             Object.keys = Reflect.ownKeys = Object.entries = trap; ['a', 5n]",
+            r#"["a",5n]"#,
+        ),
+        (
+            "class C extends Promise { static get [Symbol.species]() { return trap() } }
+             Promise.prototype.then = trap; set(Promise.prototype, 'constructor');
+             new C((done) => done(1))",
+            "1",
+        ),
+    ] {
+        let ended = hostile(LONG, &format!("{TRAP} {source}"));
+        ended.assert_value(value);
+        assert_eq!(ended.stderr, b"", "{source}");
+    }
+    for (source, message) in [
+        ("({ get a() { return trap() } })", "`a` is a getter"),
+        ("[set([1], 0)][0]", "`[0]` is a getter"),
+        ("set([1, 2, 3], 1)", "`[1]` is a getter"),
+        (
+            "[new Proxy([], { get: trap, ownKeys: trap, getPrototypeOf: trap })]",
+            "`[0]` is a Proxy.",
+        ),
+        (
+            "new Proxy(() => {}, { get: trap, apply: trap })",
+            "The value is a Proxy.",
+        ),
+        (
+            "Object.create(new Proxy({}, { get: trap, getPrototypeOf: trap }))",
+            "The value is an instance of ",
+        ),
+        (
+            "set(Object.create({}), 'constructor')",
+            "The value is an instance of ",
+        ),
+        (
+            "({ __proto__: { get constructor() { return trap() } } })",
+            "The value is an instance of ",
+        ),
+        (
+            "Object.setPrototypeOf([1], Object.prototype)",
+            "The value is an instance of ",
+        ),
+        ("set(Array.prototype, 1); [0, , 2]", "`[1]` "),
+        // V8 stops JavaScript in a getter, but not its own functions or ours.
+        (
+            "Object.defineProperty({}, 'a', { get: isotape.now, enumerable: true })",
+            "`a` is a getter",
+        ),
+        (
+            "Object.defineProperty({}, 'a', { get: isotape.write.bind(null, 2, 'ran'), enumerable: true })",
+            "`a` is a getter",
+        ),
+    ] {
+        let ended = hostile(LONG, &format!("{TRAP} {source}"));
+        ended.assert_error(&format!("TypeError: {message}"));
+        assert_eq!(ended.stderr, b"", "{source}");
+    }
+}
+
+#[test]
+fn a_value_may_be_as_large_as_the_limit_and_no_larger() {
+    // A string costs 40 and its bytes, an array 160.
+    for (length, fits) in [(1024 - 200, true), (1024 - 199, false)] {
+        let ended = hostile_job(&Job {
+            value_bytes: 1024,
+            ..Job::script(&format!("['x'.repeat({length})]"))
+        });
+        match fits {
+            true => ended.assert_value(&format!("[{:?}]", "x".repeat(length))),
+            false => ended.assert_limit("value"),
+        }
+    }
+    // Far over it, in many ways. It is not copied first.
+    for source in [
+        "'a'.repeat(2 ** 28)",
+        "new Uint8Array(1 << 25)",
+        "Array.from({ length: 1e6 }, () => 1)",
+        "const o = {}; for (let i = 0; i < 1e5; i++) o['k' + i] = i; o",
+        "let a = 1; for (let i = 0; i < 60; i++) a = [a, a]; a",
+        "2n ** (2n ** 27n)",
+    ] {
+        hostile(LONG, source).assert_limit("value");
+    }
+    // As long as an array can be without a single element.
+    hostile(LONG, "new Array(2 ** 32 - 1)").assert_error("TypeError: `[0]` ");
 }
 
 #[test]
@@ -650,8 +744,8 @@ fn a_thenable_result_is_not_called() {
         LONG,
         "({ then() { isotape.write(2, 'ran'); while (true) {} }, a: 1 })",
     );
-    assert_value(&report, "{\"a\":1}");
-    assert_eq!(report["stderr"], "");
+    report.assert_error("TypeError: `then` is a function.");
+    assert_eq!(report.stderr, b"");
 }
 
 // Floods.
@@ -663,10 +757,9 @@ fn output_over_the_limit_is_dropped_and_said_so() {
         "for (let i = 0; i < 5000; i++) { isotape.write(1, 'x'.repeat(1000)); isotape.write(2, 'é') }
          isotape.write(1, new Uint8Array(1 << 21)); 'done'",
     );
-    assert_value(&report, "\"done\"");
-    assert_eq!(report["truncated"], true);
-    let kept = |stream: &str| report[stream].as_str().unwrap().len();
-    assert_eq!(kept("stdout") + kept("stderr"), 1 << 20);
+    report.assert_value("\"done\"");
+    assert!(report.truncated);
+    assert_eq!(report.stdout.len() + report.stderr.len(), 1 << 20);
 }
 
 /// These strings are put together from parts. V8 would lay out each in the heap to write it.
@@ -679,30 +772,26 @@ fn output_that_is_dropped_takes_no_heap() {
          for (const part of parts) isotape.write(2, part);
          parts.length",
     );
-    assert_value(&report, "8");
-    assert_eq!(report["stderr"], "");
+    report.assert_value("8");
+    assert_eq!(report.stderr, b"");
 }
 
 #[test]
 fn an_endless_flood_of_output_reaches_the_wall_time() {
     let report = hostile(SHORT, "while (true) isotape.write(1, 'x'.repeat(1000))");
-    assert_limit(&report, "wall-time");
+    report.assert_limit("wall");
 }
 
 #[test]
 fn one_timer_too_many_throws() {
     let report = hostile(LONG, "while (true) isotape.startTimer(() => {}, 1e6)");
-    assert_error(
-        &report,
-        "thrown",
-        "RangeError: isotape.startTimer: 10000 timers",
-    );
+    report.assert_error("RangeError: isotape.startTimer: 10000 timers");
     // Cleared ones do not count.
     let report = hostile(
         LONG,
         "for (let i = 0; i < 30000; i++) isotape.clearTimer(isotape.startTimer(() => {}, 1e6)); 1",
     );
-    assert_value(&report, "1");
+    report.assert_value("1");
 }
 
 #[test]
@@ -721,44 +810,5 @@ fn operations_convert_nothing_and_refuse_what_they_do_not_take() {
          isotape.clearTimer(bad); isotape.clearTimer(-1); isotape.clearTimer(4e9);
          [new Set(errors).size, errors[0], isotape.sharedBytes('none') === undefined]",
     );
-    assert_value(&report, "[1,\"TypeError\",true]");
-}
-
-// The command itself.
-
-#[test]
-fn a_program_can_come_from_stdin() {
-    let mut child = worker(&[])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let source = b"isotape.write(1, 'out'); ({ a: [1, 2] })";
-    child.stdin.take().unwrap().write_all(source).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(
-        reports(&output),
-        [json!({
-            "outcome": "value",
-            "json": "{\"a\":[1,2]}",
-            "stdout": "out",
-            "stderr": "",
-            "truncated": false,
-            "leaked": false,
-        })]
-    );
-}
-
-#[test]
-fn a_wrong_option_is_refused() {
-    for (args, message) in [
-        (["--heap-mb", "64"], "there is no option --heap-mb"),
-        (["--heap-mib", "lots"], "--heap-mib needs a whole number"),
-        (["--heap-mib", "1"], "heap"),
-    ] {
-        let output = worker(&args).stdin(Stdio::null()).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        let said = String::from_utf8(output.stderr).unwrap();
-        assert!(said.contains(message), "{said}");
-    }
+    report.assert_value("[1,\"TypeError\",true]");
 }

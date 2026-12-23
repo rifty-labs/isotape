@@ -1,0 +1,303 @@
+//! The modules a program may import: found by their exact name, compiled when first needed.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use isotape_protocol::Str;
+
+use crate::codec;
+use crate::outcome::GuestError;
+use crate::run::{End, why};
+use crate::text::Text;
+
+/// Lives in a slot of the isolate.
+pub(crate) struct Modules {
+    texts: HashMap<Name, Text>,
+    compiled: RefCell<HashMap<Name, v8::Global<v8::Module>>>,
+}
+
+/// UTF-16, so that two names are the same exactly when JavaScript says so.
+type Name = Box<[u16]>;
+
+fn name_of(text: Str<'_>) -> Name {
+    match text {
+        Str::OneByte(bytes) => bytes.iter().map(|&byte| byte.into()).collect(),
+        Str::TwoByte(bytes) => bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .collect(),
+    }
+}
+
+impl Modules {
+    pub(crate) fn new(texts: &[(Text, Text)]) -> Self {
+        Self {
+            texts: texts
+                .iter()
+                .map(|(name, text)| (name_of(name.as_str()), text.clone()))
+                .collect(),
+            compiled: RefCell::default(),
+        }
+    }
+
+    fn compiled<'s>(
+        &self,
+        scope: &v8::PinScope<'s, '_>,
+        name: &Name,
+    ) -> Option<v8::Local<'s, v8::Module>> {
+        let compiled = self.compiled.borrow();
+        compiled
+            .get(name)
+            .map(|module| v8::Local::new(scope, module))
+    }
+
+    /// No name of a module is longer; a longer one is not copied out of the heap to look.
+    fn longest(&self) -> usize {
+        self.texts.keys().map(|name| name.len()).max().unwrap_or(0)
+    }
+}
+
+fn modules<'a>(scope: &'a v8::PinScope<'_, '_>) -> &'a Modules {
+    scope
+        .get_slot()
+        .expect("set before the program is compiled")
+}
+
+/// Compiles the program and all it imports. Nothing has run then.
+pub(crate) fn load_program<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    code: &Text,
+) -> Result<v8::Local<'s, v8::Module>, End> {
+    let name = Text::from("main.js");
+    let module = compile(scope, code, &name)?;
+    load_imports(scope, module, name)?;
+    Ok(module)
+}
+
+fn compile<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    text: &Text,
+    name: &Text,
+) -> Result<v8::Local<'s, v8::Module>, End> {
+    v8::tc_scope!(let caught, scope);
+    // Both are strings of the message format, which has none longer than V8 can make.
+    let (Some(source), Some(name)) = (
+        codec::string(caught, text.as_str(), v8::NewStringType::Normal),
+        codec::string(caught, name.as_str(), v8::NewStringType::Normal),
+    ) else {
+        return Err(End::error(
+            "RangeError",
+            "the source is longer than V8 can take",
+        ));
+    };
+    let origin = v8::ScriptOrigin::new(
+        caught,
+        name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        true,
+        None,
+    );
+    let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+    match v8::script_compiler::compile_module(caught, &mut source) {
+        Some(module) => Ok(module),
+        None => Err(why(caught)),
+    }
+}
+
+/// Compiles what `module`, whose name is `name`, imports, and what that imports, and so on.
+fn load_imports(
+    scope: &mut v8::PinScope<'_, '_>,
+    module: v8::Local<v8::Module>,
+    name: Text,
+) -> Result<(), End> {
+    v8::scope!(let scope, scope);
+    let mut seen = HashSet::new();
+    let mut waiting = vec![(v8::Local::new(scope, module), name)];
+    while let Some((module, name)) = waiting.pop() {
+        let requests = module.get_module_requests();
+        for index in 0..requests.length() {
+            let request = requests
+                .get(scope, index)
+                .expect("the index is below the length")
+                .cast::<v8::ModuleRequest>();
+            let wanted = plain_import(
+                request.get_phase(),
+                request.get_import_attributes().length(),
+            )
+            .and_then(|()| find(scope, request.get_specifier()));
+            let (key, text) = wanted.map_err(|mut error| {
+                let place = module.source_offset_to_location(request.get_source_offset());
+                error.stack = format!(
+                    "at {name}:{}:{}",
+                    place.get_line_number() + 1,
+                    place.get_column_number() + 1
+                );
+                End::Error(error)
+            })?;
+            let name = in_text(scope, request.get_specifier());
+            let module = compile_once(scope, &key, &text, &name)?;
+            // An earlier `import()` may have compiled it and then failed at what it imports.
+            if module.get_status() == v8::ModuleStatus::Uninstantiated && seen.insert(key) {
+                waiting.push((module, name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compile_once<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    key: &Name,
+    text: &Text,
+    name: &Text,
+) -> Result<v8::Local<'s, v8::Module>, End> {
+    if let Some(module) = modules(scope).compiled(scope, key) {
+        return Ok(module);
+    }
+    let module = compile(scope, text, name)?;
+    let kept = v8::Global::new(scope, module);
+    let mut compiled = modules(scope).compiled.borrow_mut();
+    compiled.insert(key.clone(), kept);
+    Ok(module)
+}
+
+fn in_text(scope: &v8::PinScope<'_, '_>, name: v8::Local<v8::String>) -> Text {
+    Text::from(name.to_rust_string_lossy(scope))
+}
+
+/// The text of the module a program asks for.
+fn find(
+    scope: &v8::PinScope<'_, '_>,
+    specifier: v8::Local<v8::String>,
+) -> Result<(Name, Text), GuestError> {
+    let modules = modules(scope);
+    let length = specifier.length();
+    if length <= modules.longest() {
+        let name = units(scope, specifier);
+        if let Some(text) = modules.texts.get(&name) {
+            return Ok((name, text.clone()));
+        }
+    }
+    let mut start = vec![0; length.min(200)];
+    specifier.write_v2(scope, 0, &mut start, v8::WriteFlags::empty());
+    let cut = if length > start.len() { "…" } else { "" };
+    Err(GuestError::ours(
+        "Error",
+        format!(
+            "Cannot find the module \"{}{cut}\". A program can import only what `modules` holds, \
+             by its exact name.",
+            String::from_utf16_lossy(&start)
+        ),
+    ))
+}
+
+fn units(scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>) -> Name {
+    let mut units = vec![0; text.length()].into_boxed_slice();
+    text.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    units
+}
+
+/// `import … with { … }`, `import source` and `import defer` would mean something else than the
+/// import they look like.
+fn plain_import(phase: v8::ModuleImportPhase, attributes: usize) -> Result<(), GuestError> {
+    if phase == v8::ModuleImportPhase::kEvaluation && attributes == 0 {
+        return Ok(());
+    }
+    Err(GuestError::ours(
+        "SyntaxError",
+        "Only plain imports work here: no `with { … }`, no `import source` and no `import defer`."
+            .into(),
+    ))
+}
+
+/// Links the modules. All of them were compiled by [`load_imports`].
+pub(crate) fn instantiate(
+    scope: &mut v8::PinScope<'_, '_>,
+    module: v8::Local<v8::Module>,
+) -> Result<(), End> {
+    v8::tc_scope!(let caught, scope);
+    match module.instantiate_module(caught, resolve) {
+        Some(true) => Ok(()),
+        _ => Err(why(caught)),
+    }
+}
+
+fn resolve<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    _: v8::Local<'s, v8::FixedArray>,
+    _: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // SAFETY: V8 calls this with the context it links the modules in.
+    v8::callback_scope!(unsafe scope, context);
+    let name = units(scope, specifier);
+    modules(scope).compiled(scope, &name)
+}
+
+/// `import()`. Loading fails or not at once; what it gives is a promise all the same.
+pub(crate) fn import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _: v8::Local<'s, v8::Data>,
+    _: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    match start_import(scope, specifier, attributes.length()) {
+        Ok(promise) => Some(promise),
+        // V8 goes on with the termination.
+        Err(End::Stopped | End::TooLarge) => None,
+        Err(End::Error(error)) => {
+            let resolver = v8::PromiseResolver::new(scope)?;
+            let error = error.to_exception(scope)?;
+            resolver.reject(scope, error)?;
+            Some(resolver.get_promise(scope))
+        }
+    }
+}
+
+fn start_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: usize,
+) -> Result<v8::Local<'s, v8::Promise>, End> {
+    plain_import(v8::ModuleImportPhase::kEvaluation, attributes).map_err(End::Error)?;
+    let (key, text) = find(scope, specifier).map_err(End::Error)?;
+    let name = in_text(scope, specifier);
+    let module = compile_once(scope, &key, &text, &name)?;
+    if module.get_status() == v8::ModuleStatus::Uninstantiated {
+        load_imports(scope, module, name)?;
+        instantiate(scope, module)?;
+    }
+    v8::tc_scope!(let caught, scope);
+    let evaluated = module
+        .evaluate(caught)
+        .and_then(|promise| promise.try_cast::<v8::Promise>().ok());
+    let namespace = module.get_module_namespace();
+    // V8's own `then`: it calls nothing the program put on `Promise.prototype`.
+    let promise = evaluated.and_then(|evaluated| {
+        let give = v8::Function::builder(give_data)
+            .data(namespace)
+            .build(caught)?;
+        evaluated.then(caught, give)
+    });
+    match promise {
+        Some(promise) => Ok(promise),
+        None => Err(why(caught)),
+    }
+}
+
+fn give_data(
+    _: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut result: v8::ReturnValue,
+) {
+    result.set(args.data());
+}

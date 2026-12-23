@@ -1,23 +1,26 @@
 //! One isolate for one run, with its limits in place.
 
 use std::cell::RefCell;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use crate::allocator::{self, Budget};
-use crate::control::Control;
+use crate::codec::Walking;
+use crate::control::Stop;
+use crate::engine;
 use crate::limits::HEAP_CUSHION;
+use crate::modules;
 use crate::ops;
-use crate::outcome::{Limit, Outcome, Report};
+use crate::outcome::Limit;
 use crate::program::Program;
+use crate::run::Running;
 use crate::snapshot::Snapshot;
 
 /// What the callbacks below need. They get a raw pointer to it.
 struct Watched {
-    control: Arc<Control>,
+    running: Arc<Running>,
     array_buffers: Arc<Budget>,
 }
 
@@ -30,7 +33,7 @@ pub(crate) struct RunIsolate {
 }
 
 impl RunIsolate {
-    pub(crate) fn new(program: &Program, control: Arc<Control>) -> Self {
+    pub(crate) fn new(program: &Program, running: Arc<Running>) -> Self {
         let limits = &program.limits;
         let array_buffers = Budget::new(limits.array_buffer_bytes);
         let mut params = v8::CreateParams::default()
@@ -46,7 +49,7 @@ impl RunIsolate {
         let mut isolate = v8::Isolate::new(params);
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
-            control,
+            running,
             array_buffers,
         });
         // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes
@@ -55,6 +58,8 @@ impl RunIsolate {
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         configure(&mut isolate);
         isolate.set_slot(ops::Rejected::default());
+        isolate.set_slot(Walking::default());
+        isolate.set_host_import_module_dynamically_callback(modules::import);
         Self {
             isolate,
             _watched: watched,
@@ -81,66 +86,40 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         // The heap is fine. V8 throws a `RangeError` if collecting does not help.
         return current;
     }
-    watched.control.stop(Limit::Heap);
+    watched.running.control.stop(Stop::Limit(Limit::Memory));
     // Always the same number: the first call makes room to stop the program in, later calls
     // give nothing more, so a program cannot grow through repeated calls.
     initial + HEAP_CUSHION
 }
 
-/// Who waits for the run on this thread. The out-of-memory handler gets no pointer to it
-/// from V8, so it is kept here.
-struct Waiting {
-    control: Arc<Control>,
-    output: ops::SharedOutput,
-    reply: SyncSender<Report>,
-}
-
 thread_local! {
-    static WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
+    /// The run on this thread. V8's handlers for the worst get no pointer to it, so it is here.
+    static RUNNING: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
 }
 
-/// While `body` runs, an out-of-memory in V8 on this thread ends in a report to `reply`.
-pub(crate) fn guarded<R>(
-    control: &Arc<Control>,
-    output: &ops::SharedOutput,
-    reply: &SyncSender<Report>,
-    body: impl FnOnce() -> R,
-) -> R {
-    WAITING.set(Some(Waiting {
-        control: control.clone(),
-        output: output.clone(),
-        reply: reply.clone(),
-    }));
-    let result = body();
-    WAITING.set(None);
-    result
+/// If V8 cannot go on in `body`, the end of `running` is reported.
+pub(crate) fn guarded(running: &Arc<Running>, body: impl FnOnce()) {
+    RUNNING.set(Some(running.clone()));
+    body();
+    RUNNING.set(None);
 }
 
-/// V8 calls this when an allocation failed for good. It must not return, and V8's frames
-/// cannot be unwound. Ending the process would end every other program in it, so this thread
-/// reports and then sleeps for ever, its isolate with it.
-unsafe extern "C" fn out_of_memory(location: *const c_char, details: &v8::OomDetails) {
-    let Ok(Some(waiting)) = WAITING.try_with(RefCell::take) else {
-        // One of V8's own threads: there is nobody to report to and V8 cannot go on.
-        // SAFETY: V8 passes a valid C string or null.
-        let place = (!location.is_null()).then(|| unsafe { CStr::from_ptr(location) });
-        eprintln!("isotape: V8 is out of memory outside a run ({place:?}); ending the process");
-        std::process::abort();
+/// V8 calls this when an allocation failed for good.
+unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
+    lose_this_thread("V8 is out of memory");
+}
+
+/// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end
+/// every other program in it, so this thread reports and then sleeps for ever, its isolate with it,
+/// until the process ends for this reason. If it is not the thread of a run, there is nobody to
+/// report to, and the process ends for the reason `why`.
+pub(crate) fn lose_this_thread(why: &str) -> ! {
+    let running = RUNNING.try_with(RefCell::take).ok().flatten();
+    let Some(running) = running else {
+        engine::die(&format!("{why}, outside any program"));
     };
-    waiting.control.stop(if details.is_heap_oom {
-        Limit::Heap
-    } else {
-        Limit::ProcessMemory
-    });
-    let limit = waiting.control.stopped().unwrap_or(Limit::Heap);
-    let report = Report {
-        outcome: Outcome::Limit(limit),
-        output: waiting.output.take(),
-        leaked: true,
-    };
-    // If nobody waits any more there is nobody to tell.
-    let _ = waiting.reply.send(report);
-    drop(waiting);
+    running.lose();
+    drop(running);
     loop {
         thread::park();
     }

@@ -14,13 +14,24 @@ use crate::sys::SharedMemory;
 /// they were given under.
 ///
 /// ```
-/// use isotape_core::{Outcome, Program, SharedBytes, Worker};
+/// use isotape_core::{Program, SharedBytes};
 ///
+/// # use std::sync::mpsc;
+/// # struct End(mpsc::Sender<Vec<u8>>);
+/// # impl isotape_core::Outlet for End {
+/// #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
+/// #     fn leaving(&self) {}
+/// #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
+/// #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
+/// # }
+/// # let (end, ended) = mpsc::channel();
 /// let words = SharedBytes::new(b"hello")?;
-/// let program = Program::new("isotape.sharedBytes('words').length").shared_bytes("words", &words);
-/// let report = Worker::new().run(&program)?;
-/// assert_eq!(report.outcome, Outcome::Value(Some("5".into())));
-/// # Ok::<(), isotape_core::Error>(())
+/// let program = Program::new("export default isotape.sharedBytes('words').length")
+///     .shared_bytes("words", &words);
+/// isotape_core::start(program, End(end))?; // `End` as in the example of the crate
+/// // Finished, with the whole number 5.
+/// assert_eq!(ended.recv()?[..3], [0, 4, 10]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone)]
 pub struct SharedBytes {

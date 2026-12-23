@@ -1,28 +1,93 @@
 //! Reads an uncaught error without running guest code.
 //!
 //! V8 describes a thrown value for its own messages without calling getters, `toString` or
-//! Proxy traps, and keeps the stack as data. Everything here is read from there.
+//! Proxy traps, and keeps the stack as data. The parts of a real error are read from data
+//! properties only.
 
-use crate::outcome::{GuestError, GuestErrorKind};
+use isotape_protocol::Code;
 
-/// Longer text is cut, in UTF-16 units: a program could make the host hold a lot of it.
-const LONGEST_TEXT: usize = 8192;
+use crate::outcome::{GuestError, LONGEST_TEXT};
+
 const LONGEST_NAME: usize = 256;
 
 /// V8 puts it before the text of every error.
 const PREFIX: &str = "Uncaught ";
 
+const UNREADABLE: &str = "<an error whose message cannot be read without running its code>";
+
 pub(crate) fn read(
     scope: &v8::PinScope<'_, '_>,
-    kind: GuestErrorKind,
+    thrown: v8::Local<v8::Value>,
     message: v8::Local<v8::Message>,
 ) -> GuestError {
+    let stack = stack(scope, message);
+    if thrown.is_native_error() {
+        let error = thrown.cast::<v8::Object>();
+        let text = |key| match data(scope, error, key) {
+            Some(value) => value
+                .try_cast::<v8::String>()
+                .ok()
+                .map(|text| cut(scope, text, LONGEST_TEXT)),
+            None => None,
+        };
+        let code = match data(scope, error, "code") {
+            Some(code) if code.is_string() => {
+                Code::Text(cut(scope, code.cast::<v8::String>(), LONGEST_TEXT))
+            }
+            Some(code) if code.is_number() => Code::Number(code.cast::<v8::Number>().value()),
+            _ => Code::None,
+        };
+        return GuestError {
+            name: text("name").unwrap_or_default(),
+            message: text("message").unwrap_or_else(|| UNREADABLE.into()),
+            stack,
+            code,
+        };
+    }
     let text = cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT);
     let text = match text.strip_prefix(PREFIX).unwrap_or(&text) {
-        "" => "<an error whose message cannot be read without running its code>".to_owned(),
-        text => text.to_owned(),
+        "" if thrown.is_object() => UNREADABLE,
+        text => text,
     };
+    GuestError {
+        name: String::new(),
+        message: text.to_owned(),
+        stack,
+        code: Code::None,
+    }
+}
 
+/// The value of a data property of `object` or of what it inherits from. `None` if there is
+/// none, or if looking would run code.
+fn data<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    key: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    /// A chain of classes is short; a program can make one of any length.
+    const LONGEST_CHAIN: usize = 100;
+    let key = v8::String::new(scope, key)?;
+    let value = v8::String::new(scope, "value")?;
+    let mut object = object;
+    for _ in 0..LONGEST_CHAIN {
+        if object.is_proxy() {
+            return None;
+        }
+        // An object V8 made just now, with properties of its own; nothing of the program's.
+        let found = object.get_own_property_descriptor(scope, key.into())?;
+        if let Ok(found) = found.try_cast::<v8::Object>() {
+            // A getter has no `value`, and `get` would go on to `Object.prototype`.
+            return match found.has_own_property(scope, value.into()) {
+                Some(true) => found.get(scope, value.into()),
+                _ => None,
+            };
+        }
+        object = object.get_prototype(scope)?.try_cast().ok()?;
+    }
+    None
+}
+
+fn stack(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> String {
     let mut stack = String::new();
     if let Some(trace) = message.get_stack_trace(scope) {
         for index in 0..trace.get_frame_count() {
@@ -52,11 +117,7 @@ pub(crate) fn read(
         };
         line.append_to(&mut stack, scope);
     }
-    GuestError {
-        kind,
-        message: text,
-        stack,
-    }
+    stack
 }
 
 struct Line<'s> {
@@ -91,7 +152,11 @@ impl Line<'_> {
 
 /// The first `longest` UTF-16 units of `text`. Does not flatten a longer text, which would
 /// need heap that the program may have used up.
-fn cut(scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>, longest: usize) -> String {
+pub(crate) fn cut(
+    scope: &v8::PinScope<'_, '_>,
+    text: v8::Local<v8::String>,
+    longest: usize,
+) -> String {
     if text.length() <= longest {
         return text.to_rust_string_lossy(scope);
     }

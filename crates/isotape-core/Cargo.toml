@@ -13,5 +13,6 @@ default = ["ptrcomp"]
 ptrcomp = ["v8/v8_enable_pointer_compression"]
 
 [dependencies]
+isotape-protocol.workspace = true
 libc = "0.2"
 v8.workspace = true

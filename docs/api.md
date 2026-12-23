@@ -392,8 +392,8 @@ export interface Limits {
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
   `'lost'`.
-- `cpuMs` counts the thread the program runs on. V8's own background threads, which compile and
-  collect garbage, are not in it.
+- `cpuMs` counts the thread the program runs on. Compiling its JavaScript happens there and counts. V8's own
+  background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each

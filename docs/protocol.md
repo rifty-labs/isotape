@@ -65,6 +65,7 @@ twice that.
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
+| 20 | `leaving` | 0 | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -79,11 +80,19 @@ string, or `2` and a double. The outcomes:
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
+| 8 | not begun | nothing of it has begun or will | both, after `leaving` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
 down: the service closes the pipe between two messages, and the worker ends.
+
+**Leaving.** A program that does not stop when told keeps its thread for good, so its process has to end.
+The worker first says `leaving`: give me nothing more. Then comes the `ended` of that run, with its limit.
+The other runs go on. A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the
+worker does not begin it and ends it as "not begun", and the service gives it to another process, which nobody
+notices. The service ends the process as soon as nothing is left in it. The worker does not do that itself, since
+more may be under way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
@@ -107,7 +116,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5) after a `call`; `unavailable` after a `call` or `ended`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving`; a second `leaving`; `unavailable` after a `call`, `ended` or `leaving`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`) | |
 |---|---|
@@ -235,6 +244,10 @@ On top of that:
   does not fit into the rest of it.
 - **The worker reads the pipe through a buffer of 16 KiB.** What it asks of the pipe in smaller pieces is
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
+- **A call that has to wait** for `hostCalls` or `valueBytes` is copied twice more: as a message onto the
+  program's heap, so that it counts toward its limit, and out of it when its turn comes.
+- **Output** is collected in a buffer of the run, outside the program's heap, and copied from there into
+  `ended`.
 - **Bigints** go through a copy of their words: in the worker both ways, in the service when read, and as
   hexadecimal text when the service writes one.
 - **Zeros.** The worker fills the place of a string or of bytes with zeros before V8 writes there. A known gap:

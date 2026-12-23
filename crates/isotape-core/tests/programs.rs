@@ -1,156 +1,267 @@
 //! What ordinary programs give back.
 
+mod common;
+
 use std::time::Duration;
 
-use isotape_core::{Error, GuestErrorKind, Limit, Limits, Outcome, Program, Report, Worker};
+use common::model::{Model, object};
+use common::{Outcome, input, program, run, small, string, try_run};
+use isotape_core::{Error, Limits};
 
-fn run(source: &str) -> Report {
-    Worker::new().run(&Program::new(source)).unwrap()
-}
-
-#[track_caller]
-fn assert_value(source: &str, json: &str) {
-    assert_eq!(
-        run(source).outcome,
-        Outcome::Value(Some(json.into())),
-        "{source}"
-    );
-}
-
-#[track_caller]
-fn assert_error(source: &str, kind: GuestErrorKind, message: &str) -> String {
-    match run(source).outcome {
-        Outcome::Error(error) => {
-            assert_eq!((error.kind, error.message.as_str()), (kind, message));
-            error.stack
-        }
-        other => panic!("{source}: {other:?}"),
+#[test]
+fn the_default_export_is_the_result_or_gives_it() {
+    for (code, value) in [
+        ("export default 6 * 7", "42"),
+        ("export default undefined", "undefined"),
+        ("export default () => 'text'", "\"text\""),
+        ("export default async () => { await 0; return 7 }", "7"),
+        ("export default Promise.resolve(7)", "7"),
+        (
+            "const x = await Promise.resolve(2); export default x + 1",
+            "3",
+        ),
+        ("export { a as default }; const a = 5", "5"),
+        (
+            "export default function () { return this === undefined }",
+            "true",
+        ),
+        ("let a = 1; export { a as default }; await 0; a = 2", "2"),
+    ] {
+        run(code).assert_value(value);
     }
 }
 
 #[test]
-fn a_result_comes_back_as_json() {
-    assert_value(
-        "({ a: [1, 'é', null, undefined], b: undefined })",
-        r#"{"a":[1,"é",null,null]}"#,
-    );
-    assert_value("'undefined'", r#""undefined""#);
-    assert_value("NaN", "null");
-    assert_value("(async () => { await 0; return 7 })()", "7");
-    assert_value("({ toJSON: () => 'mine' })", r#""mine""#);
-    assert_value("Object.assign(() => {}, { toJSON: () => 1 })", "1");
-    // Half of a surrogate pair has no UTF-8. JSON escapes it.
-    assert_value(r"'\ud800'", r#""\ud800""#);
+fn a_program_without_a_default_export_says_so() {
+    run("export const a = 1").assert_error("SyntaxError: The program has no default export.");
 }
 
 #[test]
-fn a_result_json_has_no_text_for_is_no_value() {
-    for source in [
-        "undefined",
-        "",
-        "() => 1",
-        "Symbol()",
-        "({ toJSON() {} })",
-        "Promise.resolve()",
+fn values_come_back_as_they_are() {
+    run("export default { a: [1, 'é', null, undefined, -0, 2n, 1.5], ['__proto__']: true,
+         d: new Date(5), b: new Uint8Array([1, 2]), 7: 'x' }")
+    .assert_value(
+        r#"{"7":"x","a":[1,"é",null,undefined,-0,2n,1.5],"__proto__":true,"d":Date(5),"b":bytes[1, 2]}"#,
+    );
+    // Half of a surrogate pair survives.
+    let half = run(r"export default '\ud800'").outcome;
+    assert_eq!(half, Outcome::Ok(Model::String(vec![0xd800])));
+}
+
+#[test]
+fn the_input_is_the_first_argument() {
+    let value = object(vec![
+        ("wide", string("Ж€")),
+        (
+            "list",
+            Model::Array(vec![Model::Number(1.0), Model::Undefined]),
+        ),
+        ("bytes", Model::Bytes(vec![1, 2, 255])),
+        ("__proto__", Model::BigInt(true, vec![7])),
+    ]);
+    let runs = program("export default (input) => input").input(input(&value));
+    assert_eq!(try_run(runs).unwrap().outcome, Outcome::Ok(value));
+    // Real objects of the program's own world.
+    let kinds = "export default (i) => [i.list instanceof Array, i.bytes instanceof Uint8Array,
+        i.constructor === Object, i.bytes.buffer.byteLength]";
+    let value = object(vec![
+        ("list", Model::Array(vec![])),
+        ("bytes", Model::Bytes(vec![1, 2, 255])),
+    ]);
+    let runs = program(kinds).input(input(&value));
+    try_run(runs).unwrap().assert_value("[true,true,true,3]");
+}
+
+#[test]
+fn an_input_without_room_is_not_the_programs_fault() {
+    let limits = Limits {
+        heap_bytes: Limits::MIN_HEAP_BYTES,
+        array_buffer_bytes: 1000,
+        ..small()
+    };
+    // Many small objects, not one large string: V8 lets a single one through.
+    let small = Model::Array((0..300_000).map(|i| Model::Date(i.into())).collect());
+    for value in [Model::Bytes(vec![0; 1001]), small] {
+        let runs = program("export default 1")
+            .input(input(&value))
+            .limits(limits.clone());
+        assert_eq!(try_run(runs).unwrap().outcome, Outcome::InputTooLarge);
+    }
+}
+
+#[test]
+fn modules_are_found_by_their_exact_name() {
+    let with = |code: &str| {
+        program(code)
+            .module(
+                "math",
+                "import { one } from './Ж'; export const two = one + one",
+            )
+            .module(
+                "./Ж",
+                "globalThis.count = (globalThis.count ?? 0) + 1; export const one = 1",
+            )
+            .module("bad", "import 'nothing'")
+            .module("broken", "export default ][")
+            .module("throws", "throw new RangeError('at the top')")
+    };
+    let run = |code| try_run(with(code)).unwrap();
+    run("import { two } from 'math'; export default two").assert_value("2");
+    run("export default (await import('math')).two").assert_value("2");
+    run(
+        "import 'math'; import './Ж'; const again = await import('./Ж');
+         export default [count, again.one]",
+    )
+    .assert_value("[1,1]");
+    let error = run("\nimport 'Math'");
+    let error = error.assert_error("Error: Cannot find the module \"Math\".");
+    assert_eq!(error.stack, "at main.js:2:8");
+    let error = run("import 'bad'");
+    let error = error.assert_error("Error: Cannot find the module \"nothing\".");
+    assert_eq!(error.stack, "at bad:1:8");
+    let error = run("import 'broken'");
+    let error = error.assert_error("SyntaxError: Unexpected token ']'");
+    assert_eq!(error.stack, "at <anonymous> (broken:1:16)");
+    run("import 'throws'; export default 1").assert_error("RangeError: at the top");
+    // `import()` rejects, and the program goes on.
+    run("const out = [];
+         for (const name of ['nothing', 'bad', 'broken', 'throws', 'math'])
+           await import(name).then(() => out.push('ok'), (e) => out.push(e.name));
+         export default out")
+    .assert_value(r#"["Error","Error","SyntaxError","RangeError","ok"]"#);
+}
+
+/// They would mean something else than the import they look like.
+#[test]
+fn only_plain_imports_work() {
+    let with = |code: &str| try_run(program(code).module("m", "export default 1")).unwrap();
+    for code in [
+        "import m from 'm' with { type: 'json' }; export default m",
+        "import defer * as m from 'm'; export default m",
+        "import source m from 'm'; export default m",
+        "export default (await import('m', { with: { type: 'json' } })).default",
     ] {
-        // No text is not a text that is too long.
-        let program = Program::new(source).limits(Limits {
-            result_bytes: 0,
-            ..Limits::default()
-        });
-        let report = Worker::new().run(&program).unwrap();
-        assert_eq!(report.outcome, Outcome::Value(None), "{source}");
+        with(code).assert_error("SyntaxError: ");
     }
 }
 
 #[test]
 fn errors_say_where_they_come_from() {
-    let stack = assert_error(
-        "function f() {\n  throw new TypeError('no') }\nf()",
-        GuestErrorKind::Thrown,
-        "TypeError: no",
+    let error = run("function f() {\n  throw new TypeError('no') }\nexport default f()");
+    let error = error.assert_error("TypeError: no");
+    assert_eq!(
+        error.stack,
+        "at f (main.js:2:9)\nat <anonymous> (main.js:3:16)"
     );
-    assert_eq!(stack, "at f (main.js:2:9)\nat <anonymous> (main.js:3:1)");
-    let stack = assert_error(
-        "1;\nlet 2",
-        GuestErrorKind::Syntax,
-        "SyntaxError: Unexpected number",
-    );
-    assert_eq!(stack, "at <anonymous> (main.js:2:5)");
-    assert_error("throw 'text'", GuestErrorKind::Thrown, "text");
-    assert_error(
-        "10n",
-        GuestErrorKind::Thrown,
-        "TypeError: Do not know how to serialize a BigInt",
-    );
+    let error = run("1;\nvar a 2");
+    let error = error.assert_error("SyntaxError: Unexpected number");
+    assert_eq!(error.stack, "at <anonymous> (main.js:2:7)");
+    let error = run("throw 'text'");
+    assert_eq!(error.assert_error("text").name, "");
 }
 
 #[test]
-fn rejections_keep_the_original_error() {
-    let stack = assert_error(
-        "async function f() { throw new RangeError('far') } f()",
-        GuestErrorKind::Thrown,
-        "RangeError: far",
-    );
-    assert!(stack.starts_with("at f (main.js:1:28)"), "{stack}");
-    assert_error(
-        "Promise.reject(new RangeError('lost')); 1",
-        GuestErrorKind::UnhandledRejection,
-        "RangeError: lost",
-    );
-    // From a timer, while the result is still pending.
-    assert_error(
-        "new Promise(() => isotape.startTimer(() => { Promise.reject(new Error('late')) }, 0))",
-        GuestErrorKind::UnhandledRejection,
-        "Error: late",
-    );
-    assert_error(
-        "new Promise(() => isotape.startTimer(() => { throw new Error('timer') }, 0))",
-        GuestErrorKind::Thrown,
-        "Error: timer",
-    );
-}
-
-#[test]
-fn a_rejection_handled_in_the_same_turn_is_no_error() {
-    assert_value("const p = Promise.reject(1); p.catch(() => {}); 7", "7");
-    assert_value(
-        "const p = Promise.reject(1); Promise.resolve().then(() => p.catch(() => {})); 7",
-        "7",
-    );
-}
-
-/// `toJSON` and getters are part of the program, so an error in them is not lost either.
-#[test]
-fn a_rejection_while_the_result_is_read_is_an_error() {
-    assert_error(
-        "({ toJSON() { Promise.reject(new Error('report failed')); return 42 } })",
-        GuestErrorKind::UnhandledRejection,
-        "Error: report failed",
-    );
-    assert_value(
-        "({ toJSON() {
-           const p = Promise.reject(1);
-           Promise.resolve().then(() => p.catch(() => {}));
-           return 42;
-         } })",
-        "42",
-    );
-}
-
-#[test]
-fn a_promise_nothing_can_settle_ends_the_run() {
-    match run("new Promise(() => {})").outcome {
-        Outcome::Error(error) => assert_eq!(error.kind, GuestErrorKind::NeverSettles),
-        other => panic!("{other:?}"),
+fn an_error_keeps_its_parts_apart() {
+    for (code, expected) in [
+        ("'E_MINE'", string("E_MINE")),
+        ("7", Model::Number(7.0)),
+        ("{}", Model::Undefined),
+        ("undefined", Model::Undefined),
+    ] {
+        let code = format!(
+            "class MyError extends Error {{ name = 'MyError' }}
+             throw Object.assign(new MyError('mine'), {{ code: {code} }})"
+        );
+        let ended = run(&code);
+        let error = ended.assert_error("MyError: mine");
+        assert_eq!(error.code, expected);
     }
 }
 
 #[test]
+fn rejections_keep_the_original_error() {
+    let error = run("async function f() { throw new RangeError('far') } export default f");
+    let error = error.assert_error("RangeError: far");
+    assert!(error.stack.starts_with("at f (main.js:1:28)"), "{error:?}");
+    run("Promise.reject(new RangeError('lost')); export default 1")
+        .assert_error("RangeError: lost");
+    // From a timer, while the result is still pending.
+    run("export default new Promise(() =>
+           isotape.startTimer(() => { Promise.reject(new Error('late')) }, 0))")
+    .assert_error("Error: late");
+    run("export default new Promise(() =>
+           isotape.startTimer(() => { throw new Error('timer') }, 0))")
+    .assert_error("Error: timer");
+}
+
+#[test]
+fn a_rejection_handled_in_the_same_turn_is_no_error() {
+    run("const p = Promise.reject(1); p.catch(() => {}); export default 7").assert_value("7");
+    run(
+        "const p = Promise.reject(1); Promise.resolve().then(() => p.catch(() => {}));
+         export default 7",
+    )
+    .assert_value("7");
+}
+
+#[test]
+fn a_promise_nothing_can_settle_ends_the_run() {
+    for code in [
+        "export default new Promise(() => {})",
+        "await new Promise(() => {})",
+        "export default () => new Promise(() => {})",
+    ] {
+        run(code).assert_error("Error: The program waits for a promise that nothing can settle");
+    }
+}
+
+#[test]
+fn what_cannot_cross_is_refused_with_its_place() {
+    for (value, message) in [
+        (
+            "{ orders: [1, { total: new Map() }] }",
+            "`orders[1].total` is a Map.",
+        ),
+        ("[, 1]", "`[0]` "),
+        ("() => () => 1", "The value is a function."),
+        ("() => Symbol()", "The value is a symbol."),
+        (
+            "new (class Thing {})()",
+            "The value is an instance of Thing.",
+        ),
+        (
+            "new (class extends Array {})()",
+            "The value is an instance of ",
+        ),
+        (
+            "new Float64Array(1)",
+            "The value is an instance of Float64Array.",
+        ),
+        ("[Promise.resolve()]", "`[0]` is a Promise."),
+        ("new Proxy({}, {})", "The value is a Proxy."),
+        ("{ get a() { return 1 } }", "`a` is a getter or setter."),
+        ("Object.defineProperty({}, 'a', { value: 1 })", "`a` "),
+        ("{ [Symbol.iterator]: 1 }", ""),
+        ("new Error('e')", "The value is an instance of Error."),
+        (
+            "{ __proto__: { a: 1 } }",
+            "The value is an instance of Object.",
+        ),
+    ] {
+        run(&format!("export default {value}")).assert_error(&format!("TypeError: {message}"));
+    }
+    run("const a = []; a.push(a); export default a").assert_error("TypeError: ");
+}
+
+#[test]
+fn there_is_no_console_yet_and_a_program_hears_about_it() {
+    run("console.log(1)").assert_error("ReferenceError: console is not defined");
+}
+
+#[test]
 fn timers_run_in_the_order_they_are_due() {
-    assert_value(
-        "const seen = [], { startTimer, clearTimer } = isotape;
-         new Promise((done) => {
+    run("const seen = [], { startTimer, clearTimer } = isotape;
+         export default new Promise((done) => {
            startTimer(() => seen.push('first'), 0);
            startTimer(() => { seen.push('second'); Promise.resolve().then(() => seen.push('job')) }, 0);
            clearTimer(startTimer(() => seen.push('cleared'), 0));
@@ -159,87 +270,98 @@ fn timers_run_in_the_order_they_are_due() {
              seen.push(left);
              if (--left === 0) { clearTimer(id); done(seen) }
            }, 0, true);
-         })",
-        r#"["first","second","job",3,2,1]"#,
-    );
+         })")
+    .assert_value(r#"["first","second","job",3,2,1]"#);
 }
 
 #[test]
 fn timers_nobody_waits_for_are_dropped() {
-    assert_value(
-        "isotape.startTimer(() => { throw 1 }, 1e6); 'done'",
-        r#""done""#,
-    );
+    run("isotape.startTimer(() => { throw 1 }, 1e6); export default 'done'")
+        .assert_value(r#""done""#);
 }
 
 #[test]
 fn clocks_and_random_numbers_are_real() {
-    assert_value(
+    run(
         "const a = isotape.now(), b = isotape.now(), random = new Uint8Array(64);
          isotape.fillRandom(random);
-         [a >= 0, b >= a, isotape.timeOrigin() > 1.7e12, new Set(random).size > 8]",
-        "[true,true,true,true]",
-    );
+         export default [a >= 0, b >= a, isotape.timeOrigin() > 1.7e12, new Set(random).size > 8]",
+    )
+    .assert_value("[true,true,true,true]");
 }
 
 #[test]
 fn random_numbers_differ_between_runs() {
-    let mut worker = Worker::new();
-    let program = Program::new("Math.random()");
-    let first = worker.run(&program).unwrap().outcome;
-    assert_ne!(worker.run(&program).unwrap().outcome, first);
+    let random = || run("export default Math.random()").outcome;
+    assert_ne!(random(), random());
 }
 
 #[test]
 fn output_keeps_its_bytes_and_streams_apart() {
-    let report = run("isotape.write(1, 'a\\u00e9'); isotape.write(2, 'e');
-         isotape.write(1, new Uint8Array([0, 255, 1]).subarray(1))");
-    assert_eq!(report.output.stdout, b"a\xc3\xa9\xff\x01");
-    assert_eq!(report.output.stderr, b"e");
-    assert!(!report.output.truncated);
+    let ended = run("isotape.write(1, 'a\\u00e9'); isotape.write(2, 'e');
+         isotape.write(1, new Uint8Array([0, 255, 1]).subarray(1)); export default 1");
+    assert_eq!(ended.stdout, b"a\xc3\xa9\xff\x01");
+    assert_eq!(ended.stderr, b"e");
+    assert!(!ended.truncated);
 }
 
 #[test]
 fn what_is_kept_of_the_output_is_its_beginning() {
     // The é does not fit any more. What comes after it must not take its place.
-    let program =
-        Program::new("isotape.write(1, 'a\\u00e9'); isotape.write(1, 'b')").limits(Limits {
-            output_bytes: 2,
-            ..Limits::default()
+    let code = "isotape.write(1, 'a\\u00e9'); isotape.write(1, 'b'); export default 1";
+    let runs = program(code).limits(Limits {
+        output_bytes: 2,
+        ..small()
+    });
+    let ended = try_run(runs).unwrap();
+    assert_eq!((ended.stdout, ended.truncated), (b"a".to_vec(), true));
+}
+
+#[test]
+fn a_program_without_any_time_is_stopped() {
+    for (wall_time, cpu_time, limit) in [
+        (Duration::ZERO, Duration::MAX, "wall"),
+        (Duration::MAX, Duration::ZERO, "cpu"),
+    ] {
+        let runs = program("while (true) {}").limits(Limits {
+            wall_time,
+            cpu_time,
+            ..small()
         });
-    let output = Worker::new().run(&program).unwrap().output;
-    assert_eq!(
-        (output.stdout.as_slice(), output.truncated),
-        (&b"a"[..], true)
+        try_run(runs).unwrap().assert_limit(limit);
+    }
+}
+
+#[test]
+fn the_end_says_what_the_program_took() {
+    let ended =
+        run("const end = isotape.now() + 20; while (isotape.now() < end); export default 1");
+    assert!(ended.wall_ms >= 20.0, "{ended:?}");
+    assert!(
+        ended.cpu_ms > 0.0 && ended.cpu_ms <= ended.wall_ms,
+        "{ended:?}"
     );
 }
 
 #[test]
-fn a_program_without_any_wall_time_is_stopped_before_it_starts() {
-    let program = Program::new("while (true) {}").limits(Limits {
-        wall_time: Duration::ZERO,
-        ..Limits::default()
-    });
-    let report = Worker::new().run(&program).unwrap();
-    assert_eq!(report.outcome, Outcome::Limit(Limit::WallTime));
-    assert!(!report.leaked);
-}
-
-#[test]
-fn a_heap_limit_v8_cannot_work_with_is_refused() {
+fn limits_no_program_can_run_with_are_refused() {
+    let with = |limits| try_run(program("export default 1").limits(limits));
     for heap_bytes in [0, Limits::MIN_HEAP_BYTES - 1, Limits::MAX_HEAP_BYTES + 1] {
-        let program = Program::new("1").limits(Limits {
+        let refused = with(Limits {
             heap_bytes,
-            ..Limits::default()
+            ..small()
         });
-        let refused = Worker::new().run(&program);
         assert!(matches!(refused, Err(Error::HeapLimit(asked)) if asked == heap_bytes));
     }
-    // The largest is tried in `heap_share.rs`: here other tests hold a part of the heap.
-    let smallest = Program::new("1").limits(Limits {
-        heap_bytes: Limits::MIN_HEAP_BYTES,
-        ..Limits::default()
+    let refused = with(Limits {
+        host_calls: 0,
+        ..small()
     });
-    let report = Worker::new().run(&smallest).unwrap();
-    assert_eq!(report.outcome, Outcome::Value(Some("1".into())));
+    assert!(matches!(refused, Err(Error::NoHostCalls)));
+    // The largest is tried in `heap_share.rs`: here other tests hold a part of the heap.
+    let smallest = with(Limits {
+        heap_bytes: Limits::MIN_HEAP_BYTES,
+        ..small()
+    });
+    smallest.unwrap().assert_value("1");
 }

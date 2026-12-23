@@ -5,12 +5,15 @@ use crate::limits::Limits;
 use crate::outcome::GuestError;
 
 /// The host's side failed: the program did not run, or its outcome is not known. What a
-/// program does by itself is never an `Error`, it is an [`Outcome`](crate::Outcome).
+/// program does by itself is never an `Error`, it is in the message its
+/// [`Outlet`](crate::Outlet) gets.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// [`Limits::heap_bytes`] is out of range.
     HeapLimit(usize),
+    /// [`Limits::host_calls`] is 0. A call would wait for ever.
+    NoHostCalls,
     /// The programs running in this process could need all the memory V8 has for heaps, which
     /// is 4 GiB per process. Each counts with its limit, not with what it uses. Wait until one
     /// ends, lower the limits, or use another process.
@@ -34,8 +37,8 @@ pub enum Error {
     /// The source of the snapshot defined `SharedArrayBuffer` or `WebAssembly`. V8 adds its own
     /// to every program, next to that one, so a program could get past its limits with it.
     SnapshotReservedName,
-    /// A bug in isotape: the thread of the run ended without a report.
-    RunThreadPanicked,
+    /// A bug in isotape: a thread of its own failed.
+    ThreadPanicked,
 }
 
 impl fmt::Display for Error {
@@ -47,6 +50,7 @@ impl fmt::Display for Error {
                 Limits::MIN_HEAP_BYTES,
                 Limits::MAX_HEAP_BYTES
             ),
+            Error::NoHostCalls => f.write_str("host_calls is 0; set it to 1 or more"),
             Error::NoHeapLeft { asked, left } => write!(
                 f,
                 "this program may need {asked} bytes of heap and this process has {left} left \
@@ -70,7 +74,11 @@ impl fmt::Display for Error {
             ),
             Error::System(what, error) => write!(f, "the system refused {what}: {error}"),
             Error::SnapshotSource(error) => {
-                write!(f, "the source of the snapshot failed: {error}")
+                write!(
+                    f,
+                    "the source of the snapshot failed: {}: {}\n{}",
+                    error.name, error.message, error.stack
+                )
             }
             Error::SnapshotNotWritten => f.write_str(
                 "V8 could not write the snapshot; leave out parts of its source to find the \
@@ -80,9 +88,9 @@ impl fmt::Display for Error {
                 "the source of the snapshot defines SharedArrayBuffer or WebAssembly; V8 adds \
                  those to every program itself, so leave the names alone",
             ),
-            Error::RunThreadPanicked => f.write_str(
-                "the thread that ran the program ended without a report; this is a bug in \
-                 isotape, please report it with the program",
+            Error::ThreadPanicked => f.write_str(
+                "a thread of isotape failed; this is a bug in isotape, please report it with the \
+                 program",
             ),
         }
     }

@@ -126,7 +126,9 @@
     {"name": "input too large", "kind": 19, "body": "04 01 6f 00 00 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "input-too-large"}, "stdout": "6f", "stderr": "", "truncated": false, "wallMs": 2.5, "cpuMs": 1}},
     {"name": "limits too small", "kind": 19, "body": "05 c8 01 01 01 6f 00 00 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "limits-too-small", "heapMiB": 200, "buffersMiB": 1}, "stdout": "6f", "stderr": "", "truncated": false, "wallMs": 2.5, "cpuMs": 1}},
     {"name": "environment", "kind": 19, "body": "06 03 01 02 ff 01 6f 00 00 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "environment", "state": "0102ff"}, "stdout": "6f", "stderr": "", "truncated": false, "wallMs": 2.5, "cpuMs": 1}},
-    {"name": "cannot be kept", "kind": 19, "body": "07 0e 61 20 74 69 6d 65 72 01 6f 00 00 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "cannot-be-kept", "message": "a timer"}, "stdout": "6f", "stderr": "", "truncated": false, "wallMs": 2.5, "cpuMs": 1}}
+    {"name": "cannot be kept", "kind": 19, "body": "07 0e 61 20 74 69 6d 65 72 01 6f 00 00 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "cannot-be-kept", "message": "a timer"}, "stdout": "6f", "stderr": "", "truncated": false, "wallMs": 2.5, "cpuMs": 1}},
+    {"name": "not begun", "kind": 19, "body": "08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "message": {"type": "ended", "outcome": {"type": "not-begun"}, "stdout": "", "stderr": "", "truncated": false, "wallMs": 0, "cpuMs": 0}},
+    {"name": "leaving", "kind": 20, "body": "", "message": {"type": "leaving"}}
   ],
   "wrongToWorker": [
     {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 01 00 00 00", "error": "no-hello"},
@@ -157,7 +159,7 @@
     {"name": "unavailable with more", "kind": 17, "body": "00 00 00", "error": "trailing-bytes"},
     {"name": "call without a value", "kind": 18, "body": "00 00", "error": "truncated"},
     {"name": "call with two values", "kind": 18, "body": "00 00 01 01", "error": "trailing-bytes"},
-    {"name": "an end there is not", "kind": 19, "body": "08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
+    {"name": "an end there is not", "kind": 19, "body": "09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "a limit there is not", "kind": 19, "body": "02 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "an error code of a kind there is not", "kind": 19, "body": "01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "truncated is neither 0 nor 1", "kind": 19, "body": "03 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
