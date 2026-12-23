@@ -7,18 +7,19 @@ use std::fmt;
 pub struct Report {
     pub outcome: Outcome,
     pub output: Output,
-    /// V8 could not stop this program cleanly. Its thread and its memory stay taken until the
-    /// process ends, and the thread may be busy. Other programs go on, but replace the process
-    /// when it suits you.
+    /// V8 could not stop this program cleanly. Its thread and its memory may stay taken until
+    /// the process ends, and the thread may be busy. Other programs go on, but replace the
+    /// process when it suits you.
     ///
     /// Two kinds of program do this: one that fills the heap inside a single call of V8's own
     /// code, such as `Array.from({ length: 2 ** 30 })` or `JSON.parse` of a very long text,
     /// and one that is busy in such calls for longer than [`STOP_GRACE`](crate::STOP_GRACE):
     /// a long one, such as `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones,
     /// such as `while (true) bytes.fill(1)`. V8 looks for the stop only after many turns of a
-    /// loop, so that thread does end, but maybe many seconds later. Just below the heap limit a
-    /// loop of very short calls is enough, such as `while (true) new Array(3000).fill(1.5)`,
-    /// since V8 may collect garbage in every turn.
+    /// loop, so that thread does end, but maybe minutes later. Just below the heap limit a loop
+    /// of very short calls can be enough, such as `while (true) new Array(3000).fill(1.5)`,
+    /// since V8 collects garbage so often there.
+    ///
     /// If they add up, [`Error::NoHeapLeft`](crate::Error::NoHeapLeft) is what comes next.
     pub leaked: bool,
 }
