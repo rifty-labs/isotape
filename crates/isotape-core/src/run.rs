@@ -1,48 +1,39 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
 
+use crate::clock::{self, Clock};
 use crate::codec::{self, Maker, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
 use crate::isolate::{self, RunIsolate};
 use crate::modules::{self, Modules};
-use crate::ops::{self, Rejected, SharedOutput};
+use crate::ops::{self, Handler, Rejected, Uncaught};
 use crate::outcome::GuestError;
+use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
-use crate::shared_bytes::SharedBytes;
-use crate::timers::Timers;
+use crate::shared_bytes::Shared;
+use crate::timers::{Callback, Timers};
 use crate::{Error, engine, guest_error, heap, host, threads, uncounted, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
     pub(crate) running: Arc<Running>,
-    pub(crate) started: Instant,
-    /// Since 1970.
-    pub(crate) time_origin: Duration,
-    pub(crate) timers: Timers<v8::Global<v8::Function>>,
+    pub(crate) clock: Clock,
+    pub(crate) timers: Timers<Callback>,
     pub(crate) max_timers: usize,
-    pub(crate) shared_bytes: HashMap<Arc<str>, SharedBytes>,
-    /// Shared bytes the program has asked for already.
-    pub(crate) mapped: HashMap<String, v8::Global<v8::Uint8Array>>,
 }
 
 impl RunState {
     fn new(program: &Program, running: Arc<Running>, started: Instant) -> Self {
         Self {
             running,
-            started,
-            time_origin: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default(),
+            clock: Clock::new(started, program.coarse_clock),
             timers: Timers::new(program.limits.timers),
             max_timers: program.limits.timers,
-            shared_bytes: program.shared_bytes.clone(),
-            mapped: HashMap::new(),
         }
     }
 
@@ -127,7 +118,7 @@ pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
 /// What others than the run's own thread know of it.
 pub(crate) struct Running {
     pub(crate) control: Control,
-    output: SharedOutput,
+    pub(crate) output: SharedOutput,
     claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
 }
@@ -243,6 +234,14 @@ fn in_isolate(
     }
     .expect("no program has run in this context yet that could make this fail");
 
+    if program.coarse_clock {
+        // Not part of a snapshot: V8 adds `Temporal` only now.
+        let clock = clock::coarse_nanoseconds;
+        scope
+            .get_current_context()
+            .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
+    }
+    scope.set_slot(Shared::new(&program.shared_bytes));
     scope.set_slot(Modules::new(&program.modules));
     let mut body = Vec::with_capacity(SMALL);
     let input = program.input.value().read(&mut Maker { scope, control });
@@ -331,7 +330,7 @@ fn result<'s>(
             None => return Err(why(caught)),
         }
     };
-    settle(scope, evaluated, control)?;
+    settle(scope, evaluated, control, Some(module))?;
     let result = {
         v8::tc_scope!(let caught, scope);
         let namespace = module.get_module_namespace().cast::<v8::Object>();
@@ -357,7 +356,7 @@ fn result<'s>(
             }
         }
     };
-    settle(scope, result, control)
+    settle(scope, result, control, None)
 }
 
 /// Runs a classic script and waits for its result. `name` stands for it in stack traces.
@@ -383,14 +382,16 @@ pub(crate) fn evaluate<'s>(
             None => return Err(why(caught)),
         }
     };
-    settle(scope, value, control)
+    settle(scope, value, control, None)
 }
 
-/// Runs the program's jobs, timers and answers until `value`, if it is a promise, is settled.
+/// Runs the program's jobs, timers and answers until `value`, if it is a promise, is settled. `program`
+/// is the module while it is still being evaluated.
 fn settle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     control: &Control,
+    program: Option<v8::Local<'s, v8::Module>>,
 ) -> Result<v8::Local<'s, v8::Value>, End> {
     let promise = value.try_cast::<v8::Promise>().ok();
     if let Some(promise) = promise {
@@ -398,7 +399,7 @@ fn settle<'s>(
         promise.mark_as_handled();
     }
     loop {
-        run_jobs(scope, control)?;
+        run_jobs(scope, control, program)?;
         let Some(promise) = promise else {
             return Ok(value);
         };
@@ -422,27 +423,73 @@ fn state<'a>(scope: &'a v8::PinScope<'_, '_>) -> Option<&'a RefCell<RunState>> {
     scope.get_slot::<RefCell<RunState>>()
 }
 
-/// Runs promise jobs until none are left, then looks for rejections nobody handled.
-fn run_jobs(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), End> {
-    // V8 swallows a termination in the jobs, and in a getter `then` before them. So ask who stopped it.
-    if !control.is_stopped() {
-        scope.perform_microtask_checkpoint();
-    }
-    if control.is_stopped() {
-        return Err(End::Stopped);
-    }
-    let rejected = scope
-        .get_slot::<Rejected>()
-        .map(Rejected::take)
-        .unwrap_or_default();
-    v8::scope!(let scope, scope);
-    for promise in rejected {
-        let promise = v8::Local::new(scope, promise);
-        if !promise.has_handler() {
-            return Err(rejection(scope, promise));
+/// Runs promise jobs until none are left, and tells the program's handler of rejections nobody handled.
+/// Without a handler the first of them is the end.
+fn run_jobs(
+    scope: &mut v8::PinScope<'_, '_>,
+    control: &Control,
+    program: Option<v8::Local<v8::Module>>,
+) -> Result<(), End> {
+    loop {
+        // V8 swallows a termination in the jobs, and in a getter `then` before them. So ask who stopped
+        // it.
+        if !control.is_stopped() {
+            scope.perform_microtask_checkpoint();
+        }
+        if control.is_stopped() {
+            return Err(End::Stopped);
+        }
+        if let Some(error) = scope.get_slot::<Uncaught>().and_then(Uncaught::take) {
+            return Err(End::Error(error));
+        }
+        let rejected = scope
+            .get_slot::<Rejected>()
+            .map(Rejected::take)
+            .unwrap_or_default();
+        if !rejected.is_empty()
+            && let Some(program) = program
+        {
+            expect_result(scope, program);
+        }
+        let mut called = false;
+        for promise in rejected {
+            v8::scope!(let scope, scope);
+            let promise = v8::Local::new(scope, promise);
+            if promise.has_handler() {
+                continue;
+            }
+            // Looked up each time: a handler may have set another one.
+            let Some(handler) = Handler::UnhandledRejection.get(scope) else {
+                return Err(rejection(scope, promise));
+            };
+            called = true;
+            v8::tc_scope!(let caught, scope);
+            let arguments = [promise.result(caught), promise.into()];
+            let undefined = v8::undefined(caught);
+            if handler.call(caught, undefined.into(), &arguments).is_none() {
+                return Err(why(caught));
+            }
+        }
+        // A handler may have left new jobs and new rejections.
+        if !called {
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+/// A promise the program exports as its result is waited for, but only once the module is evaluated.
+/// Rejected before that, it is not one that nobody handles.
+fn expect_result(scope: &mut v8::PinScope<'_, '_>, program: v8::Local<v8::Module>) {
+    v8::scope!(let scope, scope);
+    // The export may not have a value yet. V8 throws then.
+    v8::tc_scope!(let scope, scope);
+    if let Some(key) = v8::String::new(scope, "default")
+        && let Ok(exports) = program.get_module_namespace().try_cast::<v8::Object>()
+        && let Some(result) = exports.get(scope, key.into())
+        && let Ok(promise) = result.try_cast::<v8::Promise>()
+    {
+        promise.mark_as_handled();
+    }
 }
 
 /// Gives the program one thing it waits for: an answer, or a timer that is due. Sleeps until there
@@ -477,17 +524,28 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
 
 /// False if no timer is due.
 fn call_due_timer(scope: &mut v8::PinScope<'_, '_>) -> Result<bool, End> {
-    let callback =
-        state(scope).and_then(|state| state.borrow_mut().timers.take_due(Instant::now()));
+    let callback = state(scope).and_then(|state| {
+        let RunState { timers, clock, .. } = &mut *state.borrow_mut();
+        let now = Instant::now();
+        timers.take_due(now, |every| clock.due(now, every))
+    });
     let Some(callback) = callback else {
         return Ok(false);
     };
     // Without a scope of its own, what the callback returns would stay until the run ends.
     v8::scope!(let scope, scope);
     v8::tc_scope!(let caught, scope);
-    let callback = v8::Local::new(caught, callback);
+    let function = v8::Local::new(caught, callback.function);
+    let mut arguments = Vec::new();
+    if let Some(list) = callback.arguments {
+        let list = v8::Local::new(caught, list);
+        for index in 0..list.length() {
+            let argument = list.get_index(caught, index);
+            arguments.push(argument.expect("a list V8 made has all its elements"));
+        }
+    }
     let undefined = v8::undefined(caught);
-    match callback.call(caught, undefined.into(), &[]) {
+    match function.call(caught, undefined.into(), &arguments) {
         Some(_) => Ok(true),
         None => Err(why(caught)),
     }
@@ -551,36 +609,46 @@ mod tests {
         black_box(());
     }
 
+    /// Whether this process is there for the test `name` alone. If not, runs it in one that is: nothing
+    /// begins any more in a process that has lost a thread, and other tests here want to run programs.
+    fn is_alone(name: &str) -> bool {
+        const ALONE: &str = "ISOTAPE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("run::tests::{name}")])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        assert!(ended.status.success(), "{ended:?}");
+        let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+        assert!(said.contains("1 passed"), "{said}");
+        false
+    }
+
+    fn running() -> (Arc<Running>, mpsc::Receiver<&'static str>) {
+        let (said, hears) = mpsc::channel();
+        let limits = Limits::default();
+        let running = Arc::new(Running {
+            control: Control::new(limits.wall_time, limits.cpu_time),
+            output: SharedOutput::new(0),
+            claim: heap::Claim::new(limits.heap_bytes).unwrap(),
+            outlet: Box::new(Line(said)),
+        });
+        (running, hears)
+    }
+
     /// V8 can run out of memory deep inside functions that call themselves. What is left of the
     /// stack must not decide whether the other programs live.
     #[test]
     fn a_thread_can_be_lost_with_hardly_any_stack_left() {
-        const ALONE: &str = "ISOTAPE_TEST_ALONE";
-        if std::env::var_os(ALONE).is_none() {
-            // In a process of its own: nothing begins any more in one that has lost a thread, and
-            // other tests of this file's process want to run programs.
-            let name = "run::tests::a_thread_can_be_lost_with_hardly_any_stack_left";
-            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
-            let ended = alone
-                .args(["--exact", name])
-                .env(ALONE, "1")
-                .output()
-                .unwrap();
-            assert!(ended.status.success(), "{ended:?}");
-            let said = String::from_utf8_lossy(&ended.stdout).into_owned();
-            assert!(said.contains("1 passed"), "{said}");
+        if !is_alone("a_thread_can_be_lost_with_hardly_any_stack_left") {
             return;
         }
         engine::start(engine::abort);
         for stack_left in (0..2000).step_by(16).chain((2000..8000).step_by(200)) {
-            let (said, hears) = mpsc::channel();
-            let limits = Limits::default();
-            let running = Arc::new(Running {
-                control: Control::new(limits.wall_time, limits.cpu_time),
-                output: SharedOutput::new(0),
-                claim: heap::Claim::new(limits.heap_bytes).unwrap(),
-                outlet: Box::new(Line(said)),
-            });
+            let (running, hears) = running();
             threads::run(Box::new(move || {
                 isolate::guarded(&running, || lose_with(stack_left));
             }))
@@ -588,5 +656,34 @@ mod tests {
             assert_eq!(hears.recv(), Ok("leaving"), "{stack_left}");
             assert_eq!(hears.recv(), Ok("ended"), "{stack_left}");
         }
+    }
+
+    /// The isolate is taken down after the end was reported, and V8 may fail there too. No program is
+    /// known that makes it, so the test does it in its place.
+    #[test]
+    fn a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end() {
+        if !is_alone("a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end")
+        {
+            return;
+        }
+        engine::start(engine::abort);
+        let (running, hears) = running();
+        let ours = running.clone();
+        threads::run(Box::new(move || {
+            isolate::guarded(&running, || {
+                running.control.finish().unwrap();
+                running.say_end(Vec::new());
+                isolate::lose_this_thread("this is a test");
+            });
+        }))
+        .unwrap();
+        assert_eq!(hears.recv(), Ok("ended"));
+        assert_eq!(hears.recv(), Ok("leaving"));
+        // The thread that reports lets go of the run when it has said everything. The lost one keeps two
+        // for ever: its own and that for V8's handlers.
+        while Arc::strong_count(&ours) > 3 {
+            std::thread::yield_now();
+        }
+        assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 }

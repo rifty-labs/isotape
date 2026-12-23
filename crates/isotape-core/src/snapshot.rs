@@ -8,7 +8,7 @@ use crate::allocator::{self, Budget};
 use crate::control::Control;
 use crate::isolate;
 use crate::limits::Limits;
-use crate::ops::{self, Rejected};
+use crate::ops::{self, Rejected, Uncaught};
 use crate::program::Program;
 use crate::run::{self, End, Outlet};
 use crate::{Error, engine, uncounted};
@@ -39,6 +39,10 @@ use crate::{Error, engine, uncounted};
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
+/// It finds what a program finds. A handler set with `isotape.onUnhandledRejection` or
+/// `isotape.onMissingImport` stays set in every program. What belongs to a running program, such as
+/// timers, output and the clock, throws an error here.
+///
 /// V8 cannot store everything. When it meets something it cannot store or load again, such as
 /// an `Intl` object, a frozen `globalThis` or a changed `Error.stackTraceLimit`, it ends the
 /// process with a message. That happens in [`build`](Self::build), which also starts
@@ -66,7 +70,8 @@ struct Needs {
 impl Snapshot {
     /// Runs `source` and keeps the state it leaves.
     ///
-    /// The operations on `isotape` can be stored in it but not called: they belong to a run.
+    /// Output, timers, clocks and random numbers can be stored in it but not used: they belong to a
+    /// run.
     ///
     /// Then it runs an empty program from the snapshot, to be sure that programs can start. That
     /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`].
@@ -171,6 +176,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
     let mut isolate = v8::Isolate::snapshot_creator(Some(ops::external_references()), None);
     isolate::configure(&mut isolate);
     isolate.set_slot(Rejected::default());
+    isolate.set_slot(Uncaught::default());
 
     let (ran, names_are_free) = {
         v8::scope!(let scope, &mut isolate);
@@ -193,6 +199,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
         (ran, uncounted::names_are_free(scope))
     };
     isolate.remove_slot::<Rejected>();
+    isolate.remove_slot::<Uncaught>();
     // V8 wants this call even if the source failed.
     let blob = isolate.create_blob(v8::FunctionCodeHandling::Keep);
 

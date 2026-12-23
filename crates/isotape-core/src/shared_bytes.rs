@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
 use std::sync::Arc;
@@ -7,14 +9,16 @@ use crate::sys::SharedMemory;
 
 /// Bytes that many programs read without a copy each.
 ///
-/// A program gets them with `isotape.sharedBytes(name)` as a `Uint8Array`. It may write to
-/// them: only the pages it writes to are copied, and nobody else sees the change. They do not
+/// A program finds a `Uint8Array` where its input or an answer names them, by the id of
+/// [`Program::shared_bytes`](crate::Program::shared_bytes). It may write to them: only the pages it writes to are copied, and nobody else sees the change. They do not
 /// count against [`Limits::array_buffer_bytes`](crate::Limits::array_buffer_bytes), so a
-/// program that writes to all of them takes that much memory on top of its limits, for each name
+/// program that writes to all of them takes that much memory on top of its limits, for each id
 /// they were given under.
 ///
 /// ```
-/// use isotape_core::{Program, SharedBytes};
+/// use std::sync::Arc;
+///
+/// use isotape_core::{Input, Program, SharedBytes};
 ///
 /// # use std::sync::mpsc;
 /// # struct End(mpsc::Sender<Vec<u8>>);
@@ -26,8 +30,11 @@ use crate::sys::SharedMemory;
 /// # }
 /// # let (end, ended) = mpsc::channel();
 /// let words = SharedBytes::new(b"hello")?;
-/// let program = Program::new("export default isotape.sharedBytes('words').length")
-///     .shared_bytes("words", &words);
+/// // The value "shared bytes with the id 7", as docs/protocol.md writes it.
+/// let input = Input::in_message(&Arc::new(vec![12, 7]), 0);
+/// let program = Program::new("export default (words) => words.length")
+///     .shared_bytes(7, &words)
+///     .input(input);
 /// isotape_core::start(program, End(end))?; // `End` as in the example of the crate
 /// // Finished, with the whole number 5.
 /// assert_eq!(ended.recv()?[..3], [0, 4, 10]);
@@ -82,5 +89,47 @@ impl SharedBytes {
                 std::ptr::null_mut(),
             )
         })
+    }
+}
+
+/// The shared bytes a run may name. Lives in a slot of the isolate.
+pub(crate) struct Shared {
+    bytes: HashMap<u32, SharedBytes>,
+    /// One mapping per id and run: otherwise every mention would be a copy to write to.
+    mapped: RefCell<HashMap<u32, v8::Global<v8::Uint8Array>>>,
+}
+
+/// Why there is no array.
+pub(crate) enum NotShared {
+    /// The run was given nothing with this id.
+    Unknown,
+    /// The system, or the program's heap, has no room.
+    NoRoom,
+}
+
+impl Shared {
+    pub(crate) fn new(bytes: &HashMap<u32, SharedBytes>) -> Self {
+        Self {
+            bytes: bytes.clone(),
+            mapped: RefCell::default(),
+        }
+    }
+
+    /// The same array every time.
+    pub(crate) fn array<'s>(
+        &self,
+        scope: &v8::PinScope<'s, '_>,
+        id: u32,
+    ) -> Result<v8::Local<'s, v8::Uint8Array>, NotShared> {
+        if let Some(array) = self.mapped.borrow().get(&id) {
+            return Ok(v8::Local::new(scope, array));
+        }
+        let bytes = self.bytes.get(&id).ok_or(NotShared::Unknown)?;
+        let store = bytes.backing_store().map_err(|_| NotShared::NoRoom)?;
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.make_shared());
+        let array = v8::Uint8Array::new(scope, buffer, 0, bytes.len()).ok_or(NotShared::NoRoom)?;
+        let kept = v8::Global::new(scope, array);
+        self.mapped.borrow_mut().insert(id, kept);
+        Ok(array)
     }
 }

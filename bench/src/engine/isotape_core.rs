@@ -1,17 +1,17 @@
 //! isotape's core, called from Rust as a consumer would.
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use isotape_core::{Limits, Outlet, Program, SharedBytes, Snapshot};
+use isotape_core::{Input, Limits, Outlet, Program, SharedBytes, Snapshot};
 use isotape_protocol::Violation;
 
 use super::Side;
-use crate::scenarios::Scenario;
+use crate::scenarios::{self, Scenario};
 
 pub struct IsotapeCore {
     snapshot: Option<Snapshot>,
-    shared: Vec<(String, SharedBytes)>,
+    shared: Option<SharedBytes>,
 }
 
 /// Gone when nothing of the run is left, its isolate included.
@@ -42,23 +42,24 @@ impl Side for IsotapeCore {
             .snapshot
             .as_ref()
             .map(|source| Snapshot::build(source).expect("the snapshot can be built"));
-        let shared = scenario.shared_bytes.as_ref().map(|shared| {
-            let bytes = SharedBytes::new(&vec![1; shared.len]).expect("the bytes can be shared");
-            let names = 0..shared.names;
-            names.map(|n| (format!("b{n}"), bytes.clone())).collect()
-        });
-        Self {
-            snapshot,
-            shared: shared.unwrap_or_default(),
-        }
+        let shared = scenario
+            .shared_bytes
+            .as_ref()
+            .map(|shared| SharedBytes::new(&vec![1; shared.len]).expect("the bytes can be shared"));
+        Self { snapshot, shared }
     }
 
     /// A program is a module here. Its result leaves as JSON text, like that of the baseline.
-    fn program(&self, scenario: &Scenario, source: &str) -> Program {
-        let module = match source {
-            "" => "export default undefined".into(),
-            expression => format!("export default JSON.stringify({expression})"),
+    /// Shared bytes come as its input.
+    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
+        let module = match (program.source.as_str(), &self.shared) {
+            ("", _) => "export default undefined".into(),
+            (expression, None) => format!("export default JSON.stringify({expression})"),
+            (expression, Some(_)) => {
+                format!("export default (shared) => JSON.stringify({expression})")
+            }
         };
+        let shared = program.shared;
         let mut program = Program::new(module).limits(Limits {
             heap_bytes: scenario.heap_bytes,
             // The limits are on, and far enough away for a debug build on a busy machine.
@@ -69,8 +70,11 @@ impl Side for IsotapeCore {
         if let Some(snapshot) = &self.snapshot {
             program = program.snapshot(snapshot);
         }
-        for (name, bytes) in &self.shared {
-            program = program.shared_bytes(name.as_str(), bytes);
+        if let Some(bytes) = &self.shared {
+            program = program.input(array_of_shared(shared));
+            for id in 0..shared {
+                program = program.shared_bytes(id, bytes);
+            }
         }
         program
     }
@@ -83,6 +87,17 @@ impl Side for IsotapeCore {
         ended.recv().expect_err("a run has one end");
         json(&body)
     }
+}
+
+/// An array of the shared bytes 0, 1 and so on. See docs/protocol.md.
+fn array_of_shared(count: u32) -> Input {
+    const ARRAY: u8 = 10;
+    const SHARED: u8 = 12;
+    let below_128 = |number: u32| u8::try_from(number).ok().filter(|&byte| byte < 128);
+    let one_byte = |number| below_128(number).expect("no scenario has more");
+    let mut value = vec![ARRAY, one_byte(count)];
+    value.extend((0..count).flat_map(|id| [SHARED, one_byte(id)]));
+    Input::in_message(&Arc::new(value), 0)
 }
 
 /// The value in a message `ended`: a string, or `undefined`. See docs/protocol.md.

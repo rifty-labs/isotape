@@ -699,11 +699,11 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 
 | Global | Notes |
 |---|---|
-| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`. One line per call. Objects are printed readably, not exactly as Node prints them |
-| `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before |
-| `queueMicrotask` | |
-| `performance.now()`, `performance.timeOrigin` | counted from the start of the program. In `'shared-process'` in steps of 0.1 ms, to make timing attacks on other tenants harder |
-| `crypto.getRandomValues()` | fit for secrets; `Math.random()` never is |
+| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep and the first 100 entries of each, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
+| `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before. At most 10 000 wait at a time, one more is a `RangeError` |
+| `queueMicrotask` | an exception in the callback ends the run with that error; it is not a rejection |
+| `performance.now()`, `performance.timeOrigin` | counted from the start of the program. In `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
+| `crypto.getRandomValues()` | fit for secrets, for an array of any size; `Math.random()` never is |
 | `TextEncoder`, `TextDecoder` | UTF-8 only; another encoding is a `RangeError` |
 | `isotape` | see below |
 
@@ -712,7 +712,7 @@ in a [prepared environment](#prepared-environment) or as a host function. `eval`
 they give a program no more than it has.
 
 The time zone is always UTC and the default locale `en-US`. All of these run in the worker process
-without asking your service.
+without asking your service. A program can replace any of them for itself; that changes none of its limits.
 
 **For those who bring a runtime of their own**, the global `isotape` has three functions below the level
 of `console`. They are there during `prepare` too, and a handler set there stays set in every
@@ -724,7 +724,7 @@ declare const isotape: {
   write(stream: 'stdout' | 'stderr', data: Uint8Array | string): void;
   /** Called with each rejection that would end the run, instead of ending it. The last handler set counts. */
   onUnhandledRejection(handler: (reason: unknown, promise: Promise<unknown>) => void): void;
-  /** Called when `import()` names a module that is not in `modules`, before its promise rejects. The last handler set counts. */
+  /** Called when `import()` names a module that is not in `modules`, before its promise rejects. If it throws, the promise rejects with that instead. The last handler set counts. */
   onMissingImport(handler: (name: string) => void): void;
 };
 ```

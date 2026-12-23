@@ -3,7 +3,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-/// `T` is what to call: a JavaScript function in a run, a plain value in the tests.
+/// What a timer calls.
+#[derive(Clone)]
+pub(crate) struct Callback {
+    pub(crate) function: v8::Global<v8::Function>,
+    /// A list on the program's heap that it cannot reach.
+    pub(crate) arguments: Option<v8::Global<v8::Array>>,
+}
+
+/// `T` is what to call: a [`Callback`] in a run, a plain value in the tests.
 pub(crate) struct Timers<T> {
     max: usize,
     last: u64,
@@ -38,9 +46,8 @@ impl<T: Clone> Timers<T> {
 
     pub(crate) fn start(
         &mut self,
-        now: Instant,
-        delay: Duration,
-        repeat: bool,
+        due: Instant,
+        every: Option<Duration>,
         callback: T,
     ) -> Result<u32, TooManyTimers> {
         if self.keys.len() >= self.max {
@@ -54,9 +61,8 @@ impl<T: Clone> Timers<T> {
             }
         }
         let id = self.last_id;
-        let every = repeat.then_some(delay);
         self.insert(
-            now + delay,
+            due,
             Timer {
                 id,
                 callback,
@@ -77,8 +83,12 @@ impl<T: Clone> Timers<T> {
     }
 
     /// The callback of the earliest timer due at `now`. A repeating timer is set again first,
-    /// so its callback can clear it.
-    pub(crate) fn take_due(&mut self, now: Instant) -> Option<T> {
+    /// so its callback can clear it; `due` says when it comes again.
+    pub(crate) fn take_due(
+        &mut self,
+        now: Instant,
+        due: impl FnOnce(Duration) -> Instant,
+    ) -> Option<T> {
         let entry = self.due.first_entry()?;
         if entry.key().0 > now {
             return None;
@@ -87,7 +97,7 @@ impl<T: Clone> Timers<T> {
         self.keys.remove(&timer.id);
         let callback = timer.callback.clone();
         if let Some(every) = timer.every {
-            self.insert(now + every, timer);
+            self.insert(due(every), timer);
         }
         Some(callback)
     }
@@ -110,15 +120,18 @@ mod tests {
     fn fires_by_due_time_then_by_start_order() {
         let now = Instant::now();
         let mut timers = Timers::new(10);
-        timers.start(now, 2 * MS, false, "late").unwrap();
-        timers.start(now, MS, false, "first").unwrap();
-        timers.start(now, MS, false, "second").unwrap();
+        timers.start(now + 2 * MS, None, "late").unwrap();
+        timers.start(now + MS, None, "first").unwrap();
+        timers.start(now + MS, None, "second").unwrap();
 
-        assert_eq!(timers.take_due(now), None);
+        assert_eq!(timers.take_due(now, |every| now + every), None);
         let later = now + 5 * MS;
-        assert_eq!(timers.take_due(later), Some("first"));
-        assert_eq!(timers.take_due(later), Some("second"));
-        assert_eq!(timers.take_due(later), Some("late"));
+        assert_eq!(timers.take_due(later, |every| later + every), Some("first"));
+        assert_eq!(
+            timers.take_due(later, |every| later + every),
+            Some("second")
+        );
+        assert_eq!(timers.take_due(later, |every| later + every), Some("late"));
         assert_eq!(timers.next_due(), None);
     }
 
@@ -126,9 +139,9 @@ mod tests {
     fn a_repeating_timer_can_be_cleared_from_its_callback() {
         let now = Instant::now();
         let mut timers = Timers::new(10);
-        let id = timers.start(now, Duration::ZERO, true, ()).unwrap();
+        let id = timers.start(now, Some(Duration::ZERO), ()).unwrap();
         for _ in 0..3 {
-            assert_eq!(timers.take_due(now), Some(()));
+            assert_eq!(timers.take_due(now, |every| now + every), Some(()));
             assert_eq!(timers.next_due(), Some(now));
         }
         timers.clear(id);
@@ -140,8 +153,8 @@ mod tests {
         let now = Instant::now();
         let mut timers = Timers::new(1);
         for _ in 0..100 {
-            let id = timers.start(now, MS, false, ()).unwrap();
-            assert_eq!(timers.start(now, MS, false, ()), Err(TooManyTimers));
+            let id = timers.start(now + MS, None, ()).unwrap();
+            assert_eq!(timers.start(now + MS, None, ()), Err(TooManyTimers));
             timers.clear(id);
         }
         assert!(timers.due.is_empty() && timers.keys.is_empty());

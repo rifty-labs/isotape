@@ -14,9 +14,8 @@ pub struct Scenario {
     /// Trusted source. The engine runs it once, keeps the state as a startup snapshot, and
     /// starts every program from it.
     pub snapshot: Option<String>,
-    /// What the engine provides on a global object `isotape`: `now()`, milliseconds on a clock
-    /// that never goes back, and `sharedBytes(name)`, see [`SharedBytes`].
-    pub operations: Vec<String>,
+    /// The program calls `performance.now()`: milliseconds on a clock that never goes back.
+    pub has_clock: bool,
     pub shared_bytes: Option<SharedBytes>,
     /// The JavaScript heap a program may use.
     pub heap_bytes: usize,
@@ -30,6 +29,8 @@ pub struct Scenario {
 pub struct Program {
     pub source: String,
     pub result: Value,
+    /// How many [`SharedBytes`] it finds, as an array `shared`.
+    pub shared: u32,
 }
 
 /// How one sample is taken.
@@ -46,17 +47,16 @@ pub enum Measure {
     NewProcess,
 }
 
-/// The same `len` bytes, each of them 1, under the names `b0`, `b1` and so on. A program gets
-/// them as a `Uint8Array` that is its own to write to.
+/// The same `len` bytes, each of them 1, as often as a program wants them. Each time they are a
+/// `Uint8Array` of its own that the program may write to.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SharedBytes {
-    pub names: u32,
     pub len: usize,
 }
 
 const NATIVE_CALLS: u32 = 100_000;
-const SHARED_NAMES: u32 = 64;
-/// Small enough that all names together stay under the 64 MiB of buffers at which V8 begins to
+const SHARED_ARRAYS: u32 = 64;
+/// Small enough that all arrays together stay under the 64 MiB of buffers at which V8 begins to
 /// collect garbage because of them. The time to map does not depend on it.
 const SHARED_BYTES: usize = 512 * 1024;
 
@@ -66,7 +66,7 @@ pub fn all() -> Vec<Scenario> {
         title: title.into(),
         measure: Measure::Run,
         snapshot: None,
-        operations: Vec::new(),
+        has_clock: false,
         shared_bytes: None,
         heap_bytes: 128 * 1024 * 1024,
         program: program(source, result),
@@ -81,7 +81,7 @@ pub fn all() -> Vec<Scenario> {
             "(() => {{
                let last = 0, back = 0;
                for (let i = 0; i < {count}; i++) {{
-                 const now = isotape.now();
+                 const now = performance.now();
                  if (now < last) back++;
                  last = now;
                }}
@@ -89,15 +89,11 @@ pub fn all() -> Vec<Scenario> {
              }})()"
         )
     };
-    // The program keeps the arrays, as isotape does. Otherwise only the baseline could free them
-    // during the run, and a collection of garbage would cost it less.
-    let attach = |count: u32| {
-        format!(
-            "(() => {{
-               const all = [];
-               for (let i = 0; i < {count}; i++) all.push(isotape.sharedBytes('b' + i));
-               return all.reduce((sum, bytes) => sum + bytes[0], 0);
-             }})()"
+    let read = |shared: u32| Program {
+        shared,
+        ..program(
+            "shared.reduce((sum, bytes) => sum + bytes[0], 0)",
+            &shared.to_string(),
         )
     };
 
@@ -125,7 +121,7 @@ pub fn all() -> Vec<Scenario> {
             include_str!("../scenarios/sales-report.result.json"),
         ),
         Scenario {
-            operations: vec!["now".into()],
+            has_clock: true,
             measure: Measure::PerOperation {
                 count: NATIVE_CALLS,
                 without: program(&calls(0), "[false, 0]"),
@@ -138,20 +134,17 @@ pub fn all() -> Vec<Scenario> {
             )
         },
         Scenario {
-            operations: vec!["sharedBytes".into()],
-            shared_bytes: Some(SharedBytes {
-                names: SHARED_NAMES,
-                len: SHARED_BYTES,
-            }),
+            shared_bytes: Some(SharedBytes { len: SHARED_BYTES }),
             measure: Measure::PerOperation {
-                count: SHARED_NAMES,
-                without: program(&attach(0), "0"),
+                count: SHARED_ARRAYS,
+                without: read(0),
             },
+            program: read(SHARED_ARRAYS),
             ..run(
                 "shared-bytes",
                 "512 KiB of shared bytes made visible, one byte read",
-                &attach(SHARED_NAMES),
-                &SHARED_NAMES.to_string(),
+                "",
+                "null",
             )
         },
         Scenario {
@@ -165,5 +158,6 @@ fn program(source: &str, result: &str) -> Program {
     Program {
         source: source.into(),
         result: serde_json::from_str(result).expect("the results above are JSON"),
+        shared: 0,
     }
 }
