@@ -2,7 +2,7 @@ use std::{borrow::Cow, fmt};
 
 use crate::{
     Str, Violation,
-    wire::{Reader, put_varint},
+    wire::{Reader, name_charge, put_varint},
 };
 
 /// Arrays and objects one inside the other, at most.
@@ -32,13 +32,8 @@ mod tag {
 /// takes in the message, so that a message is never longer than its value is large.
 mod charge {
     pub const OTHER: u32 = 40;
-    pub const KEY: u32 = 128;
     pub const OBJECT: u32 = 160;
     pub const BYTES: u32 = 256;
-    /// The longest name V8 hashes by its text. Longer ones have one hash for each length, and V8
-    /// compares each with all before it. Their text counts so many times that this stays short.
-    pub const HASHED_UNITS: usize = 16_383;
-    pub const LONG_KEY_TIMES: usize = 64;
 }
 
 /// What a value of a [`Source`] is, and how much room its content needs.
@@ -115,6 +110,8 @@ pub enum Problem {
     NotEnumerable,
     /// The object has a symbol as a key.
     SymbolKey,
+    /// The object has a key that V8 would not hash by its text.
+    LongKey,
     /// Deeper than [`MAX_DEPTH`], which a cycle always is.
     TooDeep,
 }
@@ -129,6 +126,7 @@ impl fmt::Display for Problem {
             Self::Accessor => "is a getter or setter. Pass its value instead.",
             Self::NotEnumerable => "is not enumerable. Only ordinary properties cross.",
             Self::SymbolKey => "has a symbol as a key. Only string keys cross.",
+            Self::LongKey => "has a key longer than 16,383 characters. Put long text in a value.",
             Self::TooDeep => "is nested deeper than 100, or contains itself.",
         })
     }
@@ -321,7 +319,8 @@ impl<S: Source> Encoder<'_, S> {
                     let Shape::String { units, two_byte } = self.source.shape(&key) else {
                         return Err(Problem::SymbolKey.into());
                     };
-                    self.charge_key(units, two_byte)?;
+                    let size = name_charge(units, two_byte).ok_or(Problem::LongKey)?;
+                    self.charge(0, size)?;
                     self.text(&key, units, two_byte);
                     let written = self
                         .source
@@ -383,15 +382,6 @@ impl<S: Source> Encoder<'_, S> {
 
     fn charge_text(&mut self, fixed: u32, units: usize, two_byte: bool) -> Result<(), EncodeError> {
         self.charge(fixed, if two_byte { units * 2 } else { units })
-    }
-
-    fn charge_key(&mut self, units: usize, two_byte: bool) -> Result<(), EncodeError> {
-        let times = if units > charge::HASHED_UNITS {
-            charge::LONG_KEY_TIMES
-        } else {
-            1
-        };
-        self.charge_text(charge::KEY, units * times, two_byte)
     }
 
     /// Before anything of this size is written: lengths that pass fit in 32 bits.
@@ -586,7 +576,7 @@ fn read<S: Sink>(
             let mut object = sink.object(count).map_err(DecodeError::Sink)?;
             for _ in 0..count {
                 reader.paid(2);
-                let key = reader.string()?;
+                let key = reader.name()?;
                 let value = read(reader, sink, depth + 1)?;
                 sink.set(&mut object, key, value)
                     .map_err(DecodeError::Sink)?;

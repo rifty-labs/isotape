@@ -35,7 +35,7 @@ violations! {
     TooLarge "too-large" "the message or value is larger than its limit",
     UnknownTag "unknown-tag" "no value starts with this byte",
     TooDeep "too-deep" "arrays and objects are nested deeper than 100",
-    TooLong "too-long" "a string is longer than V8 allows",
+    TooLong "too-long" "a string is longer than V8 allows, or a key longer than 16,383 characters",
     BadBigInt "bad-bigint" "a bigint is too long or not in its shortest form",
     BadDate "bad-date" "a date is outside the range of `Date`",
 }

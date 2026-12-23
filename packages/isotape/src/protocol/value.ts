@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { types } from "node:util";
 import { deserialize } from "node:v8";
 import { ProtocolError, ValueError } from "./errors.ts";
+import { HIGHEST_INDEX, isIndex, nameCharge } from "./names.ts";
 import { byteLength, MAX_U32, type Reader, type Writer } from "./wire.ts";
 
 const MAX_DEPTH = 100;
@@ -10,7 +11,6 @@ const MAX_BIGINT_WORDS = 2 ** 24;
 /** Up to this length shifting word by word is faster than a call into V8. It is quadratic. */
 const SHORT_BIGINT_WORDS = 8;
 const MAX_DATE = 8.64e15;
-const HIGHEST_INDEX = 2 ** 32 - 2;
 
 const Tag = {
   undefined: 0,
@@ -30,16 +30,10 @@ const Tag = {
 
 /**
  * What a value takes in the service's memory, roughly and never much less: the unit of
- * `valueBytes`. Text and bytes count as they are on top of these. Each is at least what the kind
- * takes in the message, so that a message is never longer than its value is large.
+ * `valueBytes`. Text and bytes count as they are on top of these; names are in names.ts. Each is at least
+ * what the kind takes in the message, so that a message is never longer than its value is large.
  */
-const Charge = { other: 40, key: 128, object: 160, bytes: 256 } as const;
-
-/**
- * The most `valueBytes` may be. Past 2^23 names in one object V8 is far slower for each further one;
- * by the charges above no value of this size has so many. The charge for long names counts on it too.
- */
-export const MAX_VALUE_BYTES = 2 ** 30;
+const Charge = { other: 40, object: 160, bytes: 256 } as const;
 
 /** The id the worker knows these shared bytes by, or undefined if `value` is something else. */
 export type SharedBytesId = (value: object) => number | undefined;
@@ -146,6 +140,10 @@ function writeEntries(writer: Writer, value: object, shared: SharedBytesId, path
   writer.u8(Tag.object);
   writer.varint(keys.length);
   for (const key of keys) {
+    if (nameCharge(key.length, false) === undefined) {
+      path.length = depth;
+      throw new ValueError(show(path), "has a key longer than 16,383 characters. Put long text in a value.");
+    }
     path[depth] = key;
     // The descriptor, not `value[key]`: a getter must be refused, not run.
     const property = Object.getOwnPropertyDescriptor(value, key)!;
@@ -269,11 +267,10 @@ function read(reader: Reader, depth: number): unknown {
       let sparse = false;
       for (let left = reader.count(2); left > 0; left--) {
         reader.paid(2);
-        const key = reader.key(Charge.key);
+        const key = reader.name();
         const value = read(reader, depth + 1);
         if (!sparse && isIndex(key)) {
-          // V8 would make room for all indexes below it: 12 KiB for a lone "1000". Having once had
-          // the highest index, the object keeps a table instead, for good.
+          // Having once had the highest index, the object keeps a table for them, for good.
           define(object, HIGHEST_INDEX, undefined);
           delete object[HIGHEST_INDEX];
           sparse = true;
@@ -294,15 +291,6 @@ function read(reader: Reader, depth: number): unknown {
     default:
       throw new ProtocolError("unknown-tag");
   }
-}
-
-/** Whether `key` is written as V8 writes an array index: "7", but not "07", "7.5" or "7a". */
-function isIndex(key: string): boolean {
-  const first = key.charCodeAt(0);
-  if (!(first >= 0x30 && first <= 0x39)) return false;
-  // `>>> 0` gives a whole number of 32 bits, whatever `key` is.
-  const index = Number(key) >>> 0;
-  return index <= HIGHEST_INDEX && String(index) === key;
 }
 
 function define(object: object, key: string | number, value: unknown): void {

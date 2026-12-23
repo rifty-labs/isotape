@@ -5,7 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProtocolError, ValueError } from "../../src/protocol/errors.ts";
-import { MAX_VALUE_BYTES, readValue, writeValue } from "../../src/protocol/value.ts";
+import { MAX_VALUE_BYTES } from "../../src/protocol/names.ts";
+import { readValue, writeValue } from "../../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../../src/protocol/wire.ts";
 import { cases } from "./random.ts";
 import { build, hex, vectors } from "./vectors.ts";
@@ -260,14 +261,13 @@ test("text and bytes over the limit are not made", (t) => {
   assert.equal(arrays.mock.callCount(), 1);
 });
 
-test("the text of a name counts 64 times when it is too long for V8 to hash", () => {
-  const size = (name: string) => measure(encode({ [name]: null })).size - 160 - 128 - 40;
-  assert.equal(size("a".repeat(16_383)), 16_383);
-  assert.equal(size("a".repeat(16_384)), 64 * 16_384);
-  assert.equal(size("Ω".repeat(16_383)), 2 * 16_383);
-  assert.equal(size("Ω".repeat(16_384)), 64 * 2 * 16_384);
-  // Only that of names.
-  assert.equal(measure(encode("a".repeat(16_384))).size, 40 + 16_384);
+test("a key longer than 16,383 characters does not cross", () => {
+  for (const char of ["a", "Ω"]) {
+    const longest = { [char.repeat(16_383)]: 1 };
+    assert.deepEqual(decode(encode(longest)), longest);
+    const problem = "has a key longer than 16,383 characters. Put long text in a value.";
+    assert.equal(refusal({ a: 0, list: [{ b: 0, [char.repeat(16_384)]: 1 }] }), `\`list[0]\` ${problem}`);
+  }
 });
 
 test("no value within the largest limit has more names than V8 bears in one object", () => {

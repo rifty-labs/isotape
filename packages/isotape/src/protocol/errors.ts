@@ -8,7 +8,7 @@ const reasons = {
   "too-large": "the message or value is larger than its limit",
   "unknown-tag": "no value starts with this byte",
   "too-deep": "arrays and objects are nested deeper than 100",
-  "too-long": "a string is longer than V8 allows",
+  "too-long": "a string is longer than V8 allows, or a key longer than 16,383 characters",
   "bad-bigint": "a bigint is too long or not in its shortest form",
   "bad-date": "a date is outside the range of `Date`",
   "bad-shared-bytes": "shared bytes stand where they may not",

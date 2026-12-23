@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { ProtocolError } from "./errors.ts";
+import { nameCharge } from "./names.ts";
 
 /** Before each message the writer keeps room for the header of its first frame. */
 export const HEADER_BYTES = 12;
@@ -10,12 +11,6 @@ export const MAX_U32 = 0xffff_ffff;
 const SLAB_BYTES = 64 * 1024;
 const NOTHING = Buffer.alloc(0);
 const NOT_LATIN1 = /[^\x00-\xff]/;
-/**
- * The longest name V8 hashes by its text. Longer ones have one hash for each length, and V8 compares each
- * with all before it. Their text counts so many times that this stays short.
- */
-const HASHED_UNITS = 16_383;
-const LONG_KEY_TIMES = 64;
 /** Below this length a loop in JavaScript is faster than a call into Node. */
 const SHORT = 24;
 
@@ -230,12 +225,16 @@ export class Reader {
   }
 
   /** `overhead` is charged on top of the text. */
-  string(overhead: number, isKey = false): string {
+  string(overhead: number): string {
     const head = this.varint();
     const units = Math.floor(head / 2);
     if (units > MAX_STRING_UNITS) throw new ProtocolError("too-long");
-    const times = isKey && units > HASHED_UNITS ? LONG_KEY_TIMES : 1;
-    this.charge(overhead + (head % 2 === 0 ? units : units * 2) * times);
+    this.charge(overhead + (head % 2 === 0 ? units : units * 2));
+    return this.#text(head);
+  }
+
+  #text(head: number): string {
+    const units = Math.floor(head / 2);
     if (head % 2 === 0) {
       const start = this.take(units);
       return this.buffer.toString("latin1", start, start + units);
@@ -249,24 +248,32 @@ export class Reader {
    * A string that names a property. Objects of one shape repeat their names, so the last ones read
    * are kept and compared byte by byte, which is cheaper than asking V8 for the string again.
    */
-  key(overhead: number): string {
+  name(): string {
     const { buffer, position } = this;
     const head = position < buffer.length ? buffer[position]! : 1;
     const units = head >> 1;
     // Wide names, and those of 64 units and more, set one of the two bits.
-    if ((head & 0x81) !== 0 || units === 0) return this.string(overhead, true);
+    if ((head & 0x81) !== 0 || units === 0) return this.#newName();
     const slot = (buffer[position + 1]! * 31 + buffer[position + units]! * 7 + units) & (KEYS - 1);
     const known = keys[slot]!;
     if (known.length === units) {
       let i = 0;
       while (i < units && known.charCodeAt(i) === buffer[position + 1 + i]) i++;
       if (i === units) {
-        this.charge(overhead + units);
+        this.charge(nameCharge(units, false)!);
         this.position = position + 1 + units;
         return known;
       }
     }
-    return (keys[slot] = this.string(overhead, true));
+    return (keys[slot] = this.#newName());
+  }
+
+  #newName(): string {
+    const head = this.varint();
+    const charge = nameCharge(Math.floor(head / 2), head % 2 === 1);
+    if (charge === undefined) throw new ProtocolError("too-long");
+    this.charge(charge);
+    return this.#text(head);
   }
 
   end(): void {

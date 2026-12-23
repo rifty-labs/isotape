@@ -86,7 +86,13 @@ impl<'a> Source for ModelSource<'a> {
                 Model::Undefined => Shape::Undefined,
                 Model::Null => Shape::Null,
                 Model::Bool(value) => Shape::Bool(*value),
-                Model::Number(value) => Shape::Number(*value),
+                // V8 knows some whole numbers as such; the bytes are the same. Here the even ones.
+                Model::Number(value) => match *value as i32 {
+                    int if int % 2 == 0 && f64::from(int).to_bits() == value.to_bits() => {
+                        Shape::Int(int)
+                    }
+                    _ => Shape::Number(*value),
+                },
                 Model::BigInt(negative, words) => Shape::BigInt {
                     negative: *negative,
                     words: words.len(),

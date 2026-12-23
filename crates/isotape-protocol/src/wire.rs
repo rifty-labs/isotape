@@ -3,6 +3,15 @@ use crate::Violation;
 /// The longest string V8 can make, in UTF-16 units.
 pub const MAX_STRING_UNITS: usize = (1 << 29) - 24;
 
+/// What a property name takes, by the charges of docs/protocol.md, or `None` if it does not cross.
+/// The writer and the reader both ask here, and nowhere else is a name judged.
+///
+/// V8 hashes a name of more than 16,383 units by its length alone and compares it with every other
+/// of that length: a value full of them would stop the service.
+pub fn name_charge(units: usize, two_byte: bool) -> Option<usize> {
+    (units <= 16_383).then_some(128 + if two_byte { units * 2 } else { units })
+}
+
 /// A string as V8 holds it, still in the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Str<'a> {
@@ -127,10 +136,21 @@ impl<'a> Reader<'a> {
 
     pub fn string(&mut self) -> Result<Str<'a>, Violation> {
         let head = self.varint()? as usize;
-        let units = head / 2;
-        if units > MAX_STRING_UNITS {
+        if head / 2 > MAX_STRING_UNITS {
             return Err(Violation::TooLong);
         }
+        self.text(head)
+    }
+
+    /// The key of an object.
+    pub fn name(&mut self) -> Result<Str<'a>, Violation> {
+        let head = self.varint()? as usize;
+        name_charge(head / 2, head % 2 == 1).ok_or(Violation::TooLong)?;
+        self.text(head)
+    }
+
+    fn text(&mut self, head: usize) -> Result<Str<'a>, Violation> {
+        let units = head / 2;
         if head.is_multiple_of(2) {
             return Ok(Str::OneByte(self.take(units)?));
         }

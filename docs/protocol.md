@@ -59,7 +59,7 @@ One tag byte, then the content. The kinds are the table "Values" in [api.md](api
 | 8 | `Date` | double: whole milliseconds within ±8.64 × 10¹⁵, not `-0`, or NaN |
 | 9 | `Uint8Array` | varint length, the bytes |
 | 10 | array | varint count, the elements |
-| 11 | object | varint count, then for each entry the key (a string without tag) and the value |
+| 11 | object | varint count, then for each entry the key (a string without tag, at most 16,383 units) and the value |
 | 12 | shared bytes | varint id. Only to the worker |
 
 A **string** is a varint `units × 2 + wide`. Not wide: one byte a unit, Latin-1. Wide: if this offset in
@@ -74,6 +74,8 @@ What readers check, in both languages with the same error name:
 - **One reading.** `-0n`, a bigint with a zero word on top, a fractional or out-of-range date, padding
   that is not 0, and bytes after the end are errors. NaN is always the one NaN: V8 gives some bit
   patterns of it a meaning of their own.
+- **Long keys.** V8 hashes a name longer than 16,383 units by its length alone and compares it with every
+  other of that length, so the work grows with the square of their number. The writers refuse one too.
 - **Keys.** `__proto__` and other names of `Object.prototype` are defined as own properties, never
   assigned. A key that comes twice has its last value at its first place, as in `JSON.parse`.
 
@@ -87,7 +89,7 @@ service:
 |---|---|---|
 | `Uint8Array` | 256 | its bytes |
 | any other object, array, `Date` | 160 | |
-| each key of an object | 128 | its text; 64 times that if it is longer than 16,383 units |
+| each key of an object | 128 | its text |
 | anything else | 40 | a string's text; a bigint's words, 8 bytes each |
 
 Text counts as it is sent: 1 byte a unit, or 2 if wide.
@@ -101,9 +103,10 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
   room for every index below, and a lone key `"1000"` takes 12 KiB.
 - `valueBytes` is at most 1 GiB. Past 2²³ names in one object V8 is slower by orders of magnitude for each
   further one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
-- V8 hashes a name longer than 16,383 units by its length alone, and compares it with every other name of
-  that length, so the work grows with the square of their number. Counted 64 times, their text is at most
-  16 MiB in 1 GiB.
+- Many names with one hash would be slow too, and only Node's secret hash seed keeps a guest from finding
+  them. In Node 24.0.0 to 24.4.0 it does not (CVE-2025-27209), so the service needs 24.4.1 or newer.
+  Before 24.14.1 it does not for strings that look like array indexes (CVE-2026-21717). As keys these do
+  not slow the reader: V8 keeps them as numbers.
 - The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
   of its words exists beside it, one bigint at a time.
 
