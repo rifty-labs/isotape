@@ -411,9 +411,11 @@ export interface Limits {
   of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
   at the same time: a `Map` of numbers has room for 4 million entries. If your programs need more, raise
   `heapMiB`.
-- **Strings and arrays of 128 to 256 KiB each take 256 KiB** of the 4 GiB that the
-  [heaps of a process](#placement) share. A program that holds very many of them can end with `'memory'` below its `heapMiB`
-  if the other programs need the rest.
+- **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
+  [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
+  itself: 130 KiB take 256, and 260 take 512. V8 does not tell isotape how many bytes are in a single step, so
+  those of 128 to 256 KiB count twice. A program that holds hundreds of them can end with `'memory'` below its
+  `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -703,11 +705,18 @@ next `input`.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
-  linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
-  than 32 runs at once with the default 128. isotape keeps each program to its part, with one gap: programs
-  can use the 4 GiB so that what is free is in many small pieces. A neighbour that then needs one very large piece,
-  such as an array of 100 MiB, ends with `'memory'` within its own limits, and its process ends as after any
-  program that cannot be stopped.
+  linux-x64 and macOS). 3.5 of them are for programs, and each counts with 48 MiB more than its `heapMiB`: 20 runs
+  at once with the default 128. Runs that no longer fit wait.
+- **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
+  `heapMiB`: with [large strings and arrays](#limits) it takes up to twice that. What bounds the wait is the
+  `wallMs` of the runs that are there already, 10 s by default: none of them gets more once a run waits. The waiting
+  run's own time limits have not begun, and you can cancel it. If one tenant must not delay another, use
+  `'process-per-tenant'`.
+- isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
+  in many small pieces. A neighbour that then needs one very large piece, such as an array of 100 MiB, ends
+  with `'memory'` within its own limits, and its process ends as after any program that cannot be stopped. A run
+  whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
+  its process ends in the same way.
 
 ## Life cycle
 

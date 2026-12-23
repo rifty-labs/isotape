@@ -6,7 +6,7 @@ use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
 use crate::control::Control;
-use crate::heap::Room;
+use crate::heap::{self, Held, Room, Share};
 use crate::isolate;
 use crate::limits::Limits;
 use crate::malloc::Account;
@@ -62,6 +62,7 @@ pub struct Snapshot {
 #[derive(Clone, Copy, Default)]
 struct Needs {
     heap_bytes: usize,
+    held: Held,
     array_buffer_bytes: usize,
 }
 
@@ -73,7 +74,9 @@ impl Snapshot {
     /// Then it runs an empty program from the snapshot, to be sure that programs can start. That
     /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`].
     ///
-    /// V8 ends the process if the source leaves more than about 1 GiB.
+    /// V8 ends the process if it finds no room for what the source makes. The source may leave about 1 GiB, less
+    /// if programs run at the same time: all heaps of a process share 4 GiB of addresses. So build snapshots in
+    /// a process that runs no programs of others.
     pub fn build(source: &str) -> Result<Self, Error> {
         engine::start(engine::abort);
         // On a thread of its own: V8 wants isolates on one thread to nest, and the caller may
@@ -129,9 +132,8 @@ impl Snapshot {
         }
     }
 
-    /// What is on the heap once it is loaded, and a little more.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.needs.heap_bytes
+    pub(crate) fn held(&self) -> Held {
+        self.needs.held
     }
 
     pub fn len(&self) -> usize {
@@ -147,6 +149,7 @@ impl Snapshot {
         let Needs {
             heap_bytes,
             array_buffer_bytes,
+            ..
         } = self.needs;
         if heap_bytes > limits.old_heap_bytes() {
             return Err(Error::SnapshotHeap {
@@ -256,8 +259,13 @@ fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
         .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
         // SAFETY: the isolate is gone when this function returns, `snapshot` is not.
         .snapshot_blob(unsafe { snapshot.startup_data() });
-    // Not known yet. On the heap a snapshot is larger than in its bytes, but not twice as large.
-    let _room = Room::make(2 * snapshot.len());
+    // Not known yet how much room this takes.
+    heap::empty_the_store();
+    let control = Control::new(Duration::MAX, Duration::MAX, Account::default());
+    // Only to see what is opened. It goes after the isolate.
+    let share = Share::take(Limits::MIN_HEAP_BYTES, Held::default(), &control)
+        .ok_or(Error::SnapshotNotProven)?;
+    let _inside = share.enter();
     let mut isolate = v8::Isolate::new(params);
     v8::scope!(let scope, &mut isolate);
     let context = v8::Context::from_snapshot(scope, 0, Default::default())
@@ -268,6 +276,7 @@ fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
     Ok(Needs {
         // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
         heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
+        held: share.held(caught),
         array_buffer_bytes: array_buffers.used(),
     })
 }

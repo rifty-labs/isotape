@@ -18,6 +18,8 @@ const HANDLER_BYTES: usize = 64 * 1024;
 thread_local! {
     /// Where the closed part of this thread's stack begins. 0: it has none.
     static CLOSED: Cell<usize> = const { Cell::new(0) };
+    /// See [`lost_at_zero`].
+    static IS_LOST_AT_ZERO: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Overflow {
@@ -30,6 +32,8 @@ static OVERFLOW: OnceLock<Overflow> = OnceLock::new();
 
 /// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `hand_over`
 /// and then sleeps for ever, whatever it had begun. Without this the process ends.
+///
+/// So does a thread that reads near address 0 inside [`lost_at_zero`].
 ///
 /// `hand_over` runs in a signal handler. The thread may have been inside `malloc` or hold any lock,
 /// so `hand_over` must not allocate and must not take one.
@@ -65,7 +69,8 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
     // SAFETY: the kernel passes a valid `info`, and each of `FAULTS` has an address in it.
     let address = unsafe { (*info).si_addr() } as usize;
     let closed = CLOSED.get();
-    if closed == 0 || !(closed..closed + CLOSED_BYTES).contains(&address) {
+    let is_full = closed != 0 && (closed..closed + CLOSED_BYTES).contains(&address);
+    if !is_full && !(IS_LOST_AT_ZERO.get() && address < NEAR_ZERO) {
         // Not ours. The same instruction runs again, and whoever was there before hears of it.
         for (fault, before) in FAULTS.iter().zip(&overflow.before) {
             if *fault == signal {
@@ -84,6 +89,19 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
         // SAFETY: `long` is valid, and nobody asks how much is left.
         unsafe { libc::nanosleep(&long, std::ptr::null_mut()) };
     }
+}
+
+/// No system lets a process use these addresses unless it asks for them, and nobody here does.
+const NEAR_ZERO: usize = 4096;
+
+/// Runs `body`. If this thread, which has a [guarded stack](guard_stack), touches memory near address 0 in
+/// it, it is lost as at the end of its stack. Only for a `body` that runs no code of a program: there such a
+/// fault is a bug in V8, and the process must end.
+pub(crate) fn lost_at_zero<R>(body: impl FnOnce() -> R) -> R {
+    IS_LOST_AT_ZERO.set(true);
+    let result = body();
+    IS_LOST_AT_ZERO.set(false);
+    result
 }
 
 /// Makes this thread one that [`catch_overflows`] covers.

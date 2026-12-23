@@ -132,6 +132,10 @@ impl Actor {
         self.waits().expect_err("it waits for the test")
     }
 
+    fn has_said_something(&self) -> bool {
+        self.says.try_recv().is_ok()
+    }
+
     /// The isolate is gone too.
     fn gone(self) {
         drop(self.run);
@@ -229,23 +233,83 @@ scenes! {
         assert_eq!(program.end(), ended("900000"));
     }
 
-    /// 91 MiB in 182 MiB of addresses, 14 more than the share. At 128 of them V8 collects garbage, in the middle
-    /// of loading, and once more before the program's code runs.
-    fn what_a_program_starts_from_counts() {
+    /// 91 MiB in 182 MiB of addresses. The program waits until the range has room for what its state wastes, on
+    /// top of its share. It can be cancelled meanwhile.
+    fn what_a_state_wastes_is_there_before_the_program_begins() {
         let state = "globalThis.all = [];
             for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));";
         let state = Snapshot::build(state).unwrap();
-        let run = || Actor::of(program(120 * MIB, "return all.length").snapshot(&state)).end();
-        assert_eq!(run(), ended("700"));
+        let start = || Actor::of(program(120 * MIB, "return all.length").snapshot(&state));
+        assert_eq!(start().end(), ended("700"));
         // With these two no address is left beyond the shares.
-        let others = [2048, 1272].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let others = [2048, 1272].map(|heap| {
+            Actor::start(heap * MIB, "await host.go(); await host.go(); return 1")
+        });
         let calls = others.each_ref().map(|other| other.waits().unwrap());
-        // Nothing of the program ran yet, and that is said as of an input without room.
-        assert_eq!(run(), ended("InputTooLarge"));
+        let cancelled = start();
+        cancelled.run.cancel();
+        assert_eq!(cancelled.end(), ended("Cancelled"));
+        let waits = start();
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+        }
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        assert!(!waits.has_said_something());
         for (other, call) in others.iter().zip(calls) {
             other.go(call);
             assert_eq!(other.end(), ended("1"));
         }
+        assert_eq!(waits.end(), ended("700"));
+    }
+
+    /// 600 MiB in 1200 MiB of addresses, twice, beside a program with 1800 MiB. The limits fit, and the addresses
+    /// do not.
+    fn states_that_waste_addresses_load_one_after_another() {
+        let state = "globalThis.all = [];
+            for (let i = 0; i < 4680; i++) all.push(new Array(16_800).fill(1.5));";
+        let state = Snapshot::build(state).unwrap();
+        let neighbour = Actor::start(1900 * MIB, &format!("{IN_PIECES} {} await host.go(); return all.length",
+            "for (let i = 0; i < 115; i++) all.push(new Array(1 << 20).fill(1.5));"));
+        let call = neighbour.waits().unwrap();
+        let runs = [(); 2].map(|()| Actor::of(program(680 * MIB, "return all.length").snapshot(&state)));
+        for run in &runs {
+            assert_eq!(run.end(), ended("4680"));
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("225"));
+    }
+
+    /// V8 finds no place for a long text of the state while it makes the isolate, and stumbles over that before
+    /// anybody can tell it what to do then. That costs the run and not the process.
+    fn a_state_that_finds_no_place_costs_one_run() {
+        let state = Snapshot::build("globalThis.text = 'ab'.repeat(100 << 20); text.indexOf('c')").unwrap();
+        let holes = "const pins = []; let all = [];
+            const fill = (count, size) => {
+                for (let i = 0; i < count; i++) {
+                    all.push(new Array(size).fill(1.5));
+                    pins.push(new Array(16_800).fill(1.5));
+                }
+            };
+            fill(720, 1 << 17); await host.go();
+            all = []; fill(68, 1 << 19); await host.go();
+            return pins.length";
+        let neighbour = Actor::start(16 * MIB, "await host.go(); return 'still here'");
+        let call = neighbour.waits().unwrap();
+        let programs: Vec<_> = (0..3).map(|_| Actor::start(950 * MIB, holes)).collect();
+        let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
+        for (program, call) in programs.iter().zip(calls) {
+            program.go(call);
+        }
+        let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
+        let run = Actor::of(program(300 * MIB, "return text.length").snapshot(&state)).end();
+        // Nothing of the program ran.
+        assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), was_lost: true });
+        for (program, call) in programs.iter().zip(calls) {
+            program.go(call);
+            assert_eq!(program.end(), ended("788"));
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
     /// V8 lets one object through whatever the limit is.
