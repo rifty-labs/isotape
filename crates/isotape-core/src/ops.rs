@@ -17,7 +17,7 @@ use std::time::Instant;
 use v8::MapFnTo;
 
 use crate::codec::Walking;
-use crate::control::{Control, Stop};
+use crate::control::Control;
 use crate::run::{RunState, uncaught};
 use crate::timers::Callback;
 use crate::{encoding, output, sys};
@@ -601,7 +601,7 @@ fn on_missing_import(
 /// V8 calls it for an exception that nobody can catch any more. We call V8 only where we catch what
 /// comes out, so it has left a job: a callback of `queueMicrotask`, or a function of the program's own
 /// that V8 calls to settle a promise. V8 would go on with the next job, also if the program was stopped
-/// in the `toString` of what it threw, which V8 calls first. Without a listener V8 prints the text of
+/// while V8 asked what it threw for its text, which comes first. Without a listener V8 prints the text of
 /// such an exception, and a program must not print through V8: see `printed` in `engine.rs`.
 pub(crate) unsafe extern "C" fn left_a_job(
     message: v8::Local<v8::Message>,
@@ -609,12 +609,12 @@ pub(crate) unsafe extern "C" fn left_a_job(
 ) {
     // SAFETY: V8 calls this with a live message, on the isolate's thread.
     v8::callback_scope!(unsafe scope, message);
-    // Not `message`: V8 has asked the `toString` of the program for its text.
-    let stop = Stop::Error(uncaught(scope, thrown));
+    // Not `message`: its text is what the program said when V8 asked.
+    let thrown = uncaught(scope, thrown);
     if let Some(state) = scope.get_slot::<RefCell<RunState>>() {
-        state.borrow().running.control.stop(stop);
+        state.borrow().running.control.fail(thrown);
     } else if let Some(control) = scope.get_slot::<Rc<Control>>() {
-        control.stop(stop);
+        control.fail(thrown);
     }
 }
 

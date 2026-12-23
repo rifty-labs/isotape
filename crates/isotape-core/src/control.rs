@@ -18,7 +18,7 @@ use crate::watchdog;
 /// ever looking.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
-/// The first reason to stop a run wins, but a limit goes before an exception. Nothing can stop it once it has finished, and it ends
+/// The first reason to stop a run wins, nothing can stop it once it has finished, and it ends
 /// once: [`finish`](Self::finish) and [`give_up`](Self::give_up) exclude each other.
 ///
 /// These hold because deciding and calling V8's `terminate_execution` happen under one lock: when
@@ -36,6 +36,9 @@ pub(crate) struct Control {
 #[derive(Default)]
 struct State {
     phase: Phase,
+    /// What left a job. The program is told to stop, but V8's own functions still run as jobs, so its
+    /// limits go on and go before it.
+    thrown: Option<GuestError>,
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<(u32, Answer)>,
@@ -59,7 +62,7 @@ impl Started {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 enum Phase {
     #[default]
     Running,
@@ -71,10 +74,8 @@ enum Phase {
 }
 
 /// Why a run was stopped.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// An exception that left a job. Others are waiting, and none of them may run.
-    Error(GuestError),
     Limit(Limit),
     Cancelled,
 }
@@ -83,6 +84,8 @@ pub(crate) enum Stop {
 #[derive(Debug)]
 pub(crate) struct Finish {
     pub(crate) stopped: Option<Stop>,
+    /// What left a job, if nothing stopped the run.
+    pub(crate) thrown: Option<GuestError>,
     /// `None` if no guest code has run.
     pub(crate) usage: Option<Usage>,
 }
@@ -148,25 +151,31 @@ impl Control {
     }
 
     fn stop_in(&self, state: &mut State, why: Stop, at: Instant) -> bool {
-        let first = match state.phase {
-            Phase::Running => true,
-            Phase::Stopped { .. } => false,
-            Phase::Finished => return false,
-        };
-        // Also if it was stopped before: V8 forgets a termination in the `toString` of what left a job.
-        if let Some(isolate) = &state.isolate {
-            isolate.terminate_execution();
-        }
-        if !first {
+        if !matches!(state.phase, Phase::Running) {
             return false;
         }
         state.phase = Phase::Stopped { why, at };
         self.is_stopped.store(true, Ordering::Relaxed);
+        if let Some(isolate) = &state.isolate {
+            isolate.terminate_execution();
+        }
         self.news.notify_all();
         true
     }
 
-    /// Whether the run was told to stop.
+    /// An exception has left a job, on the run's own thread. Others are waiting, and none may run
+    /// JavaScript.
+    pub(crate) fn fail(&self, thrown: GuestError) {
+        let mut state = self.lock();
+        state.thrown.get_or_insert(thrown);
+        self.is_stopped.store(true, Ordering::Relaxed);
+        // Also if the run was stopped before: V8 forgets that when it asks what was thrown for its text.
+        if let Some(isolate) = &state.isolate {
+            isolate.terminate_execution();
+        }
+    }
+
+    /// Whether the program was told to stop.
     pub(crate) fn is_stopped(&self) -> bool {
         self.is_stopped.load(Ordering::Relaxed)
     }
@@ -205,23 +214,17 @@ impl Control {
     pub(crate) fn finish(&self) -> Option<Finish> {
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match std::mem::take(&mut state.phase) {
-            Phase::Finished => {
-                state.phase = Phase::Finished;
-                return None;
-            }
-            Phase::Stopped { why, .. } => Some(why),
-            Phase::Running => None,
-        };
-        let stopped = match (stopped, usage) {
-            // An exception that left a job is an end like any other. The watchdog was not quick enough.
-            (None | Some(Stop::Error(_)), Some((wall, _))) if wall >= self.wall_time => {
+        let stopped = match (state.phase, usage) {
+            (Phase::Finished, _) => return None,
+            (Phase::Stopped { why, .. }, _) => Some(why),
+            // The watchdog was not quick enough.
+            (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
                 Some(Stop::Limit(Limit::Wall))
             }
-            (None | Some(Stop::Error(_)), Some((_, cpu))) if cpu >= self.cpu_time => {
+            (Phase::Running, Some((_, cpu))) if cpu >= self.cpu_time => {
                 Some(Stop::Limit(Limit::Cpu))
             }
-            (stopped, _) => stopped,
+            (Phase::Running, _) => None,
         };
         Some(state.finish(stopped, usage))
     }
@@ -230,11 +233,8 @@ impl Control {
     pub(crate) fn give_up(&self) -> Option<Finish> {
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match std::mem::take(&mut state.phase) {
-            Phase::Finished => {
-                state.phase = Phase::Finished;
-                return None;
-            }
+        let stopped = match state.phase {
+            Phase::Finished => return None,
             Phase::Stopped { why, .. } => why,
             Phase::Running => Stop::Limit(Limit::Memory),
         };
@@ -285,8 +285,10 @@ impl State {
         // They may be large, and nobody takes them any more.
         self.answers = VecDeque::new();
         let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        let thrown = self.thrown.take().filter(|_| stopped.is_none());
         Finish {
             stopped,
+            thrown,
             usage: usage.map(|(wall, cpu)| Usage {
                 wall_ms: ms(wall),
                 cpu_ms: ms(cpu),
@@ -313,21 +315,27 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_reached_before_the_end_goes_before_an_exception() {
+    fn a_limit_goes_before_an_exception_that_left_a_job() {
         crate::engine::start(crate::engine::abort);
-        let ends = |wall_time, cpu_time| {
+        let ends = |wall_time, cpu_time, stop: Option<Stop>| {
             let control = Control::new(wall_time, cpu_time);
             let isolate = &mut v8::Isolate::new(Default::default());
             control.attach(isolate.thread_safe_handle()).unwrap();
-            control.stop(Stop::Error(GuestError::ours("Error", "left a job".into())));
-            control.finish().unwrap().stopped.unwrap()
+            control.fail(GuestError::ours("Error", "left a job".into()));
+            if let Some(stop) = stop {
+                control.stop(stop);
+            }
+            let finish = control.finish().unwrap();
+            assert_eq!(finish.thrown.is_some(), finish.stopped.is_none());
+            finish.stopped
         };
-        assert_eq!(
-            ends(Duration::ZERO, Duration::MAX),
-            Stop::Limit(Limit::Wall)
-        );
-        assert_eq!(ends(Duration::MAX, Duration::ZERO), Stop::Limit(Limit::Cpu));
-        assert!(matches!(ends(Duration::MAX, Duration::MAX), Stop::Error(_)));
+        const NO_LIMIT: Duration = Duration::MAX;
+        let (wall, cpu) = (Stop::Limit(Limit::Wall), Stop::Limit(Limit::Cpu));
+        let memory = Stop::Limit(Limit::Memory);
+        assert_eq!(ends(Duration::ZERO, NO_LIMIT, None), Some(wall));
+        assert_eq!(ends(NO_LIMIT, Duration::ZERO, None), Some(cpu));
+        assert_eq!(ends(NO_LIMIT, NO_LIMIT, Some(memory)), Some(memory));
+        assert_eq!(ends(NO_LIMIT, NO_LIMIT, None), None);
     }
 
     #[test]

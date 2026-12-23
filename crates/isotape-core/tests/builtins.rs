@@ -430,9 +430,13 @@ fn in_a_shared_process_every_clock_goes_in_steps() {
         .unwrap()
         .assert_value("[]");
     // Without it the test can see the difference.
-    run("let fine = 0;
-         for (let i = 0; i < 100; i++) if (Temporal.Now.instant().epochNanoseconds % 100000n) fine++;
-         export default [fine > 0, performance.timeOrigin % 0.1 !== 0 || performance.now() % 0.1 !== 0]")
+    run("let instants = 0, times = 0;
+         for (let i = 0; i < 100; i++) {
+           if (Temporal.Now.instant().epochNanoseconds % 100000n) instants++;
+           const now = performance.now();
+           if (Math.round(now * 10) / 10 !== now) times++;
+         }
+         export default [instants > 0, times > 0]")
     .assert_value("[true,true]");
 }
 

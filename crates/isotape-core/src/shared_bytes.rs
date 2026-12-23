@@ -10,9 +10,9 @@ use crate::sys::SharedMemory;
 /// Bytes that many programs read without a copy each.
 ///
 /// A program finds a `Uint8Array` where its input or an answer names them, by the id of
-/// [`Program::shared_bytes`](crate::Program::shared_bytes). It may write to them: only the pages it writes to are copied, and nobody else sees the change. They do not
-/// count against [`Limits::array_buffer_bytes`](crate::Limits::array_buffer_bytes), so a
-/// program that writes to all of them takes that much memory on top of its limits, for each id
+/// [`Program::shared_bytes`](crate::Program::shared_bytes). It may write to them: only the pages it
+/// writes to are copied, and nobody else sees the change. They do not count against
+/// [`Limits::array_buffer_bytes`](crate::Limits::array_buffer_bytes), so a program that writes to all of them takes that much memory on top of its limits, for each id
 /// they were given under.
 ///
 /// ```

@@ -1421,8 +1421,32 @@ fn a_program_stopped_in_the_text_of_what_it_threw_runs_no_other_job() {
     }
 }
 
-/// As after an exception in a timer: no other job or timer of the program runs, and it asks the service
-/// for nothing more. Only the `toString` of a thrown object runs: V8 calls it before we hear of it.
+/// V8's own functions still run as jobs then: V8 does not look for the stop before them. The limits hold
+/// for them as before, and the program has all of its time for them.
+#[test]
+fn limits_go_on_after_an_exception_that_left_a_job() {
+    const LEFT: &str = "queueMicrotask(() => { throw new Error('left') });";
+    let ended = Service::new().run(&Job {
+        heap_mib: 16,
+        ..Job::script(&format!(
+            "{LEFT} queueMicrotask(JSON.parse.bind(null, '[' + '[],'.repeat(2 ** 21) + '0]'))"
+        ))
+    });
+    ended.assert_limit("memory");
+    // Busy for longer than a program has to stop once it reached a limit.
+    let ended = hostile(
+        LONG,
+        &format!(
+            "{LEFT} const parse = JSON.parse.bind(null, '[' + '0,'.repeat(2 ** 20) + '0]');
+             for (let i = 0; i < 500; i++) queueMicrotask(parse)"
+        ),
+    );
+    ended.assert_error("Error: left");
+}
+
+/// As after an exception in a timer: no other JavaScript of the program runs, and it asks the service
+/// for nothing more. Only what makes text of a thrown object runs, such as its `toString`: V8 calls it
+/// before we hear of it.
 #[test]
 fn nothing_runs_after_an_exception_that_left_a_job() {
     const LEFT: &str = "const boom = () => { throw new Error('left') }, promise = Promise.resolve();

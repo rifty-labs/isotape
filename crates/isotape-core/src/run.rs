@@ -176,15 +176,17 @@ impl Running {
     }
 }
 
-/// The outcome of a run that was stopped, or never got as far as its program.
+/// The outcome of a run that did not come to its end, or never got as far as its program.
 fn no_result(finish: &Finish) -> Outcome<'_> {
-    match (&finish.stopped, finish.usage) {
-        (Some(Stop::Error(error)), _) => Outcome::Error(error.as_text()),
+    if let Some(thrown) = &finish.thrown {
+        return Outcome::Error(thrown.as_text());
+    }
+    match (finish.stopped, finish.usage) {
         (Some(Stop::Cancelled), _) => Outcome::Cancelled,
         // Only the input was there to fill the memory.
         (_, None) => Outcome::InputTooLarge,
         (Some(Stop::Limit(limit)), Some(_)) => Outcome::Limit(limit.on_the_wire()),
-        (None, Some(_)) => unreachable!("a program that ran and was not stopped has a result"),
+        (None, Some(_)) => unreachable!("a program that ran to its end has a result"),
     }
 }
 
@@ -196,7 +198,7 @@ fn on_thread(program: Program, running: Arc<Running>) {
     let Some(share) = heap::Share::take(program.limits.heap_bytes) else {
         if let Some(finish) = running.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
-            let outcome = match &finish.stopped {
+            let outcome = match finish.stopped {
                 Some(_) => no_result(&finish),
                 None => Outcome::NotBegun,
             };
@@ -287,14 +289,16 @@ fn in_isolate(
     let finish = control.finish();
     watchdog::forget(running);
     let finish = finish?;
-    let ended = match (&finish.stopped, written) {
-        (Some(_), _) => Ended::other(&mut body, no_result(&finish)),
-        (None, Ok(ended)) => ended,
-        (None, Err(End::Error(error))) => Ended::other(&mut body, Outcome::Error(error.as_text())),
-        (None, Err(End::TooLarge)) => {
+    let ended = match written {
+        _ if finish.stopped.is_some() || finish.thrown.is_some() => {
+            Ended::other(&mut body, no_result(&finish))
+        }
+        Ok(ended) => ended,
+        Err(End::Error(error)) => Ended::other(&mut body, Outcome::Error(error.as_text())),
+        Err(End::TooLarge) => {
             Ended::other(&mut body, Outcome::Limit(isotape_protocol::Limit::Value))
         }
-        (None, Err(End::Stopped)) => {
+        Err(End::Stopped) => {
             unreachable!("whoever stops a program says why first")
         }
     };
@@ -307,7 +311,7 @@ pub(crate) enum End {
     Error(GuestError),
     /// The result takes more than the limit for values.
     TooLarge,
-    /// A limit stopped the program; `Control` knows which.
+    /// The program was told to stop; `Control` knows why.
     Stopped,
 }
 

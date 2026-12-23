@@ -6,7 +6,7 @@ use std::time::Duration;
 use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
-use crate::control::{Control, Stop};
+use crate::control::Control;
 use crate::isolate;
 use crate::limits::Limits;
 use crate::ops::{self, Rejected};
@@ -195,9 +195,9 @@ fn build(source: &str) -> Result<Snapshot, Error> {
             Some(()) => run::evaluate(scope, source, "setup.js", &control).map(|_| ()),
             None => Err(End::Stopped),
         };
-        let ran = match control.finish().and_then(|finish| finish.stopped) {
-            Some(Stop::Error(error)) => Err(End::Error(error)),
-            _ => ran,
+        let ran = match control.finish().and_then(|finish| finish.thrown) {
+            Some(thrown) => Err(End::Error(thrown)),
+            None => ran,
         };
         // V8 still has to write the snapshot, also of a source that failed.
         scope.cancel_terminate_execution();
