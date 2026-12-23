@@ -181,10 +181,9 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     if (random.below(2) === 0) await sleep(random.below(30));
   }
   // First they go on for as long as something happens. Then it is later than every limit: the wall limit, 30 seconds to
-  // read and 10 to end. Whatever a process does, one that has a run is ended then. So each turn settles a run or hands
-  // it on, at most three times.
+  // read and 10 to end. Whatever a process does, one that has a run is ended then, also a run that is over and whose
+  // answers it does not read. So each turn frees the place of a run or hands it on, at most three times.
   const isBusy = () => [...pool.state.processes].some(({ idle }) => !idle);
-  // Also with a run that has ended and whose answers the worker does not read.
   for (let turns = 0; open > 0 || isBusy(); ) {
     t.signal.throwIfAborted();
     const before = [open, counts.calls, pool.state.processes.size];
@@ -192,7 +191,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     if (wrong.length > 0) return;
     if (!isDeepStrictEqual(before, [open, counts.calls, pool.state.processes.size])) continue;
     const isDone = ({ idle, state }: WorkerProcess) => idle && state.isReady && !state.wasEnded;
-    if ([...pool.state.processes].every(isDone)) throw new Error(`${open} runs do not end, and no process has them`);
+    if (open > 0 && [...pool.state.processes].every(isDone)) throw new Error(`${open} runs do not end, and no process has them`);
     const later = performance.now() + 60_000;
     for (const process of [...pool.state.processes]) {
       if (!process.state.isReady || process.state.wasEnded) continue;
