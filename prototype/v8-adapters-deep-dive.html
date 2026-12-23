@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Адаптеры над V8, isolated-vm, Rust Direct-V8, GraalVM и индустриальный ландшафт</title>
+<style>
+  :root {
+    --c-bg-card: var(--card, #14171f);
+    --c-bg-sub: var(--secondary, #1c212d);
+    --c-bg-code: var(--code-background, #0d1017);
+    --c-fg: var(--foreground, #e6edf3);
+    --c-muted: var(--muted-foreground, #8b949e);
+    --c-border: var(--border, #2a3140);
+    --c-green: var(--chart-1, #22c55e);
+    --c-blue: var(--chart-2, #38bdf8);
+    --c-amber: var(--chart-4, #f59e0b);
+    --c-purple: var(--chart-5, #a855f7);
+    --c-red: var(--destructive, #ef4444);
+    --c-rad: var(--radius, 8px);
+    --f-sans: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    --f-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--f-sans);
+    color: var(--c-fg);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  code {
+    font-family: var(--f-mono);
+    font-size: 11.5px;
+    background: var(--c-bg-code);
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--c-border);
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Navigation Tabs */
+  .nav-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    padding: 8px;
+    background: var(--c-bg-card);
+    border: 1px solid var(--c-border);
+    border-radius: var(--c-rad);
+  }
+  .tab-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--c-muted);
+    font-family: var(--f-sans);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .tab-btn:hover { color: var(--c-fg); background: var(--c-bg-sub); }
+  .tab-btn.active {
+    color: var(--c-fg);
+    background: var(--c-bg-sub);
+    border-color: var(--c-blue);
+  }
+  .tab-all {
+    margin-left: auto;
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid var(--c-border);
+  }
+
+  /* Panels & Cards */
+  .tab-pane { display: none; flex-direction: column; gap: 12px; }
+  .tab-pane.active { display: flex; }
+  .show-all .tab-pane { display: flex; }
+
+  .card {
+    background: var(--c-bg-card);
+    border: 1px solid var(--c-border);
+    border-radius: var(--c-rad);
+    padding: 14px 16px;
+  }
+  .card-title {
+    font-size: 14.5px;
+    font-weight: 700;
+    margin: 0 0 4px 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-sub {
+    font-size: 12px;
+    color: var(--c-muted);
+    margin: 0 0 12px 0;
+  }
+  .badge {
+    font-family: var(--f-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 99px;
+    display: inline-block;
+  }
+  .b-blue   { background: rgba(56,189,248,0.16); color: var(--c-blue); }
+  .b-green  { background: rgba(34,197,94,0.16);  color: var(--c-green); }
+  .b-red    { background: rgba(239,68,68,0.16);  color: var(--c-red); }
+  .b-amber  { background: rgba(245,158,11,0.16); color: var(--c-amber); }
+  .b-purple { background: rgba(168,85,247,0.16); color: var(--c-purple); }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+
+  .mini {
+    background: var(--c-bg-sub);
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    padding: 10px 12px;
+  }
+  .mini h4 {
+    margin: 0 0 5px 0;
+    font-size: 12.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .mini p { margin: 0; font-size: 12px; color: var(--c-muted); }
+  .mini p strong { color: var(--c-fg); }
+
+  .callout {
+    border-left: 3px solid var(--c-blue);
+    background: var(--c-bg-sub);
+    padding: 10px 12px;
+    border-radius: 0 6px 6px 0;
+    font-size: 12px;
+  }
+  .callout.warn { border-left-color: var(--c-red); }
+  .callout.good { border-left-color: var(--c-green); }
+  .callout.purple { border-left-color: var(--c-purple); }
+  .callout strong { color: var(--c-fg); }
+
+  .svg-box {
+    width: 100%;
+    background: var(--c-bg-code);
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    padding: 10px;
+    overflow-x: auto;
+  }
+  .svg-box svg { display: block; width: 100%; height: auto; }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th, td {
+    text-align: left;
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--c-border);
+    vertical-align: top;
+  }
+  th {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--c-muted);
+    background: var(--c-bg-sub);
+  }
+  td.num, th.num { text-align: right; font-family: var(--f-mono); white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  .win { color: var(--c-green); font-weight: 700; }
+  .bad { color: var(--c-red); font-weight: 600; }
+
+  /* Bar comparison */
+  .bar-group { display: flex; flex-direction: column; gap: 6px; }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 165px 1fr 78px;
+    align-items: center;
+    gap: 8px;
+  }
+  .bar-lbl { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-trk { height: 15px; background: var(--c-bg-sub); border-radius: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 4px; min-width: 3px; }
+  .bar-val { font-family: var(--f-mono); font-size: 11.5px; font-weight: 600; text-align: right; }
+
+  .pill-switch {
+    display: inline-flex;
+    background: var(--c-bg-sub);
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+    margin-bottom: 10px;
+  }
+  .pill-btn {
+    border: none;
+    background: transparent;
+    color: var(--c-muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-family: var(--f-sans);
+  }
+  .pill-btn.active {
+    background: var(--c-bg-card);
+    color: var(--c-fg);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.25);
+  }
+
+  .list-tight { margin: 6px 0 0 0; padding-left: 18px; }
+  .list-tight li { margin-bottom: 4px; font-size: 12px; color: var(--c-muted); }
+  .list-tight li strong { color: var(--c-fg); }
+
+  @media (max-width: 600px) {
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    .bar-row { grid-template-columns: 120px 1fr 68px; }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- Navigation -->
+  <div class="nav-bar">
+    <button class="tab-btn active" data-tab="t1">1. Анатомия V8</button>
+    <button class="tab-btn" data-tab="t2">2. ivm vs Наш порт</button>
+    <button class="tab-btn" data-tab="t3">3. GraalVM</button>
+    <button class="tab-btn" data-tab="t4">4. Замеры</button>
+    <button class="tab-btn" data-tab="t5">5. Индустрия 2026</button>
+    <button class="tab-btn tab-all" id="toggleAll">Всё вместе</button>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- TAB 1: ANATOMY OF V8 ADAPTERS -->
+  <!-- ========================================================= -->
+  <section class="tab-pane active" id="t1">
+    <div class="card">
+      <h2 class="card-title">Как устроен любой адаптер над V8 <span class="badge b-blue">C++ / Rust Embedding</span></h2>
+      <p class="card-sub">V8 — это не «интерпретатор JS», а библиотека с жёсткой иерархией сущностей: <code>Platform → Isolate → Context</code> + внешний аллокатор памяти + снапшоты. То, как адаптер связывает эти 5 слоёв, определяет и скорость, и память, и безопасность.</p>
+
+      <div class="svg-box">
+        <svg viewBox="0 0 700 265" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, -apple-system, sans-serif">
+          <!-- Process -->
+          <rect x="6" y="6" width="688" height="253" rx="10" fill="#0f131b" stroke="#2f394c" stroke-width="1.5"/>
+          <text x="18" y="25" fill="#94a3b8" font-size="11" font-weight="700">OS PROCESS (Worker) · 1× v8::Platform (фоновый пул потоков GC / TurboFan / Wasm)</text>
+
+          <!-- Shared Read-only assets -->
+          <rect x="18" y="36" width="664" height="36" rx="6" fill="#172030" stroke="#38bdf8" stroke-opacity="0.45"/>
+          <text x="30" y="52" fill="#38bdf8" font-size="11" font-weight="700">Общие read-only ресурсы процесса (0 копий на изолят)</text>
+          <text x="30" y="65" fill="#94a3b8" font-size="10.5">mmap(Startup Snapshot .snap) · ExternalReferences[] (таблица C++/Rust указателей) · memfd CoW шаблоны (84 MiB)</text>
+
+          <!-- Isolate 1 -->
+          <rect x="18" y="84" width="420" height="163" rx="8" fill="#131c18" stroke="#22c55e" stroke-width="1.5"/>
+          <text x="30" y="102" fill="#22c55e" font-size="11.5" font-weight="700">v8::Isolate #1 (отдельный V8-экземпляр = VM)</text>
+          <text x="30" y="116" fill="#94a3b8" font-size="9.5">Свой GC · Свой JS Heap (PtrComp ≤4 GiB) · Свой стек · TerminateExecution()</text>
+
+          <!-- Context A -->
+          <rect x="30" y="126" width="190" height="62" rx="6" fill="#1b2622" stroke="#22c55e" stroke-opacity="0.5"/>
+          <text x="40" y="143" fill="#e6edf3" font-size="11" font-weight="700">v8::Context A (Realm)</text>
+          <text x="40" y="157" fill="#94a3b8" font-size="9.8">globalThis, Object.prototype</text>
+          <text x="40" y="170" fill="#94a3b8" font-size="9.8">Promise, замыкания, VFS</text>
+          <text x="40" y="182" fill="#22c55e" font-size="9.3">~0.73 MiB (шарит ReadOnly+JIT)</text>
+
+          <!-- Context B -->
+          <rect x="230" y="126" width="196" height="62" rx="6" fill="#1b2622" stroke="#22c55e" stroke-opacity="0.35" stroke-dasharray="4 3"/>
+          <text x="240" y="143" fill="#e6edf3" font-size="11" font-weight="700">v8::Context B (опц.)</text>
+          <text x="240" y="157" fill="#94a3b8" font-size="9.8">Изолирован по JS-глобалам,</text>
+          <text x="240" y="170" fill="#f59e0b" font-size="9.8">НО делит Heap/GC/OOM с A!</text>
+          <text x="240" y="182" fill="#94a3b8" font-size="9.3">Подходит только для 1 тенанта</text>
+
+          <!-- Native hooks inside Isolate -->
+          <rect x="30" y="198" width="396" height="38" rx="6" fill="#1b1f2b" stroke="#a855f7" stroke-opacity="0.6"/>
+          <text x="40" y="214" fill="#c084fc" font-size="9.5" font-weight="700">Нативные хуки прямо в потоке изолята (0 переключений потоков)</text>
+          <text x="40" y="228" fill="#cbd5e1" font-size="9.3">FunctionTemplate (__now, __write, __random) · PromiseReject · NearHeapLimit</text>
+
+          <!-- Isolate 2 + Allocator -->
+          <rect x="450" y="84" width="232" height="82" rx="8" fill="#131c18" stroke="#22c55e" stroke-opacity="0.5"/>
+          <text x="462" y="102" fill="#22c55e" font-size="11.5" font-weight="700">v8::Isolate #2 … #N</text>
+          <text x="462" y="118" fill="#94a3b8" font-size="9.8">Параллельно на других ядрах CPU.</text>
+          <text x="462" y="132" fill="#94a3b8" font-size="9.8">Каждый изолят — жёсткий периметр</text>
+          <text x="462" y="146" fill="#94a3b8" font-size="9.8">памяти и прерывания CPU.</text>
+          <text x="462" y="159" fill="#22c55e" font-size="9.5">Pure JS: ~2.1 MiB · Rifty: ~7.5 MiB</text>
+
+          <!-- ArrayBuffer Allocator -->
+          <rect x="450" y="176" width="232" height="71" rx="8" fill="#211819" stroke="#f59e0b" stroke-opacity="0.7"/>
+          <text x="462" y="194" fill="#f59e0b" font-size="11" font-weight="700">v8::ArrayBuffer::Allocator</text>
+          <text x="462" y="209" fill="#cbd5e1" font-size="9.8">Управляет внешней памятью:</text>
+          <text x="462" y="222" fill="#94a3b8" font-size="9.5">Uint8Array, ArrayBuffer, Wasm Memory</text>
+          <text x="462" y="236" fill="#22c55e" font-size="9.5">Атомарный лимит + memfd CoW</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="mini">
+        <h4>Isolate vs Context <span class="badge b-green">Изоляция</span></h4>
+        <p><strong>Isolate</strong> — отдельная VM (свой хип, GC, лимит памяти, <code>TerminateExecution</code>). <strong>Context</strong> — отдельный <code>globalThis</code> внутри того же Isolate: в 5–10× быстрее и в 10× легче по RAM, но OOM/Spectre/JIT общие.</p>
+      </div>
+      <div class="mini">
+        <h4>Startup Snapshot <span class="badge b-blue">Старт</span></h4>
+        <p><code>v8::SnapshotCreator</code> исполняет JS один раз и дампит готовый V8-хип в файл. Новый изолят делает <code>mmap</code> и десериализует хип на ~1.5 GB/s — <strong>0 парсинга, 0 компиляции, 0 top-level init</strong>. Нативные коллбэки связываются через <code>ExternalReferences[]</code>.</p>
+      </div>
+      <div class="mini">
+        <h4>Pointer Compression <span class="badge b-purple">Память</span></h4>
+        <p>Хранит указатели в JS-хипе как 32-битные смещения внутри 4 GiB cage. Срезает RAM под объектами на <strong>35–45%</strong>. Node 24 собирается <strong>без</strong> ptrcomp (64-bit); prebuilt Rust <code>v8</code> умеет <strong>с</strong> ptrcomp!</p>
+      </div>
+    </div>
+
+    <div class="callout">
+      <strong>Главное правило владения потоками V8:</strong> один <code>v8::Isolate</code> в каждый момент времени может исполняться только на одном потоке. Если вы прибиваете изолят к одному рабочему потоку (или забираете через <code>v8::Locker</code>), у вас нет гонок при <code>Dispose()</code>, а нативные функции в <code>FunctionTemplate</code> вызываются за <strong>~13 ns</strong> — как обычный C-вызов, без очередей, мьютексов и переключений ядра.
+    </div>
+  </section>
+
+  <!-- ========================================================= -->
+  <!-- TAB 2: ISOLATED-VM VS OUR DIRECT-V8 PORT -->
+  <!-- ========================================================= -->
+  <section class="tab-pane" id="t2">
+    <div class="card">
+      <h2 class="card-title">Почему <code>isolated-vm</code> медленный и ломкий vs как работает наш порт</h2>
+      <p class="card-sub">Главная архитектурная проблема <code>isolated-vm</code>: это <strong>мост между двумя разными V8-изолятами внутри Node.js</strong> (главный изолят Node ↔ гостевой изолят). Любое касание хоста (даже <code>performance.now()</code>!) гоняет синхронный <code>ThreePhaseTask</code> через потоки и libuv.</p>
+
+      <div class="svg-box">
+        <svg viewBox="0 0 700 278" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, -apple-system, sans-serif">
+          <!-- TOP: isolated-vm -->
+          <rect x="6" y="6" width="688" height="132" rx="8" fill="#1a1214" stroke="#ef4444" stroke-opacity="0.6"/>
+          <text x="18" y="25" fill="#f87171" font-size="10.5" font-weight="700">isolated-vm@7.0.2 — Путь вызова bridge.now() / write() (ThreePhaseTask: 646 ns Pure JS → 35.7 µs Rifty)</text>
+
+          <rect x="18" y="38" width="122" height="52" rx="6" fill="#291a1d" stroke="#ef4444"/>
+          <text x="27" y="56" fill="#fecaca" font-size="10.5" font-weight="700">1. Guest V8 Thread</text>
+          <text x="27" y="70" fill="#cbd5e1" font-size="9.5">SerializedVector()</text>
+          <text x="27" y="82" fill="#f87171" font-size="8.7">паркует поток (condvar)</text>
+
+          <line x1="140" y1="64" x2="174" y2="64" stroke="#ef4444" stroke-width="1.8"/>
+          <polygon points="174,60 182,64 174,68" fill="#ef4444"/>
+
+          <rect x="184" y="38" width="134" height="52" rx="6" fill="#291a1d" stroke="#f59e0b"/>
+          <text x="193" y="56" fill="#fde68a" font-size="10.5" font-weight="700">2. libuv + Scheduler</text>
+          <text x="193" y="70" fill="#cbd5e1" font-size="9.5">uv_async_send()</text>
+          <text x="193" y="82" fill="#cbd5e1" font-size="9.5">ждёт event loop Node</text>
+
+          <line x1="318" y1="64" x2="352" y2="64" stroke="#f59e0b" stroke-width="1.8"/>
+          <polygon points="352,60 360,64 352,68" fill="#f59e0b"/>
+
+          <rect x="362" y="38" width="150" height="52" rx="6" fill="#291a1d" stroke="#f59e0b"/>
+          <text x="371" y="56" fill="#fde68a" font-size="10.5" font-weight="700">3. Node Main V8 Isolate</text>
+          <text x="371" y="70" fill="#cbd5e1" font-size="9.5">CopyInto() → JS callback</text>
+          <text x="371" y="82" fill="#cbd5e1" font-size="9.5">TransferOut(ExternalCopy)</text>
+
+          <line x1="512" y1="64" x2="546" y2="64" stroke="#ef4444" stroke-width="1.8"/>
+          <polygon points="546,60 554,64 546,68" fill="#ef4444"/>
+
+          <rect x="556" y="38" width="126" height="52" rx="6" fill="#291a1d" stroke="#ef4444"/>
+          <text x="565" y="56" fill="#fecaca" font-size="10.5" font-weight="700">4. Wake Guest V8</text>
+          <text x="565" y="70" fill="#cbd5e1" font-size="9.5">cv.notify_one()</text>
+          <text x="565" y="82" fill="#cbd5e1" font-size="9.5">TransferIn() → return</text>
+
+          <text x="18" y="111" fill="#fca5a5" font-size="9.8">+ Ещё 5 минусов isolated-vm: нет снапшота (94 ms compile + 38 ms boot) · NearHeapLimit +1 GiB (OOM 1.2 GiB)</text>
+          <text x="18" y="126" fill="#fca5a5" font-size="9.8">Weak rejections (50/50 потерь под GC) · memcpy 84 MiB шаблона · async ~IsolateEnvironment (дедлок Wasm GC)</text>
+
+          <!-- BOTTOM: Direct V8 Rust -->
+          <rect x="6" y="150" width="688" height="122" rx="8" fill="#101b15" stroke="#22c55e" stroke-opacity="0.7"/>
+          <text x="18" y="169" fill="#4ade80" font-size="10.5" font-weight="700">Наш Rust Direct-V8 Worker — Прямой вызов в потоке изолята (38.7 ns __now · 40.8 ns __write · 0 Node.js)</text>
+
+          <rect x="18" y="182" width="190" height="50" rx="6" fill="#172a20" stroke="#22c55e"/>
+          <text x="28" y="200" fill="#bbf7d0" font-size="10.5" font-weight="700">1. Guest V8 Thread</text>
+          <text x="28" y="214" fill="#cbd5e1" font-size="9.5">Вызов v8::FunctionTemplate</text>
+          <text x="28" y="226" fill="#4ade80" font-size="9.5">~13.4 ns переход V8 → Rust</text>
+
+          <line x1="208" y1="207" x2="254" y2="207" stroke="#22c55e" stroke-width="2"/>
+          <polygon points="254,203 262,207 254,211" fill="#22c55e"/>
+
+          <rect x="264" y="182" width="246" height="50" rx="6" fill="#172a20" stroke="#22c55e"/>
+          <text x="274" y="200" fill="#bbf7d0" font-size="10.5" font-weight="700">2. Нативный Rust на том же потоке</text>
+          <text x="274" y="214" fill="#cbd5e1" font-size="9.5">clock_gettime / view.data() / getrandom</text>
+          <text x="274" y="226" fill="#4ade80" font-size="9.5">0 копий · 0 мьютексов · 0 второго V8!</text>
+
+          <line x1="510" y1="207" x2="546" y2="207" stroke="#22c55e" stroke-width="2"/>
+          <polygon points="546,203 554,207 546,211" fill="#22c55e"/>
+
+          <rect x="556" y="182" width="126" height="50" rx="6" fill="#172a20" stroke="#22c55e"/>
+          <text x="566" y="200" fill="#bbf7d0" font-size="10.5" font-weight="700">3. Return в V8</text>
+          <text x="566" y="214" fill="#cbd5e1" font-size="9.5">rv.set_double(val)</text>
+          <text x="566" y="226" fill="#4ade80" font-size="9.5">Итого: 38.7 ns</text>
+
+          <text x="18" y="253" fill="#86efac" font-size="9.6">+ mmap Startup Snapshot (0.01 MiB idle) · Spare Fresh Isolate (61 µs Pure JS / 7.1 ms Rifty) · PtrComp (32-bit)</text>
+          <text x="18" y="266" fill="#86efac" font-size="9.6">CoW memfd шаблоны (0.11 ms, 0 RAM) · Strong rejections (0% потерь) · BoundedAllocator + +8 MiB NearHeapLimit</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title" style="font-size:13.5px;">Покомпонентное сравнение 6 слабых мест <code>isolated-vm</code></h3>
+      <table>
+        <thead>
+          <tr><th>Механизм</th><th>Как в <code>isolated-vm@7.0.2</code></th><th>Как в нашем Rust Direct-V8 порте</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Процесс воркера</strong></td>
+            <td>Отдельный Node.js с <code>--no-node-snapshot</code> (+32 ms, 48–74 MiB idle, 64-bit ptrs).</td>
+            <td><span class="win">Автономный Rust-бинарь</span>: 9.5 MiB idle, cold start 7.2 ms, 32-bit Pointer Compression.</td>
+          </tr>
+          <tr>
+            <td><strong>Инициализация среды</strong></td>
+            <td>Code cache + повторный top-level eval 8.4 MB <code>guest.js</code> каждый раз (41 ms).</td>
+            <td><span class="win"><code>mmap</code> V8 Startup Snapshot</span> (+ prewarm <code>setUp()</code> + Spare Pool → 7.1 ms / 61 µs Pure JS).</td>
+          </tr>
+          <tr>
+            <td><strong>Host ↔ Guest вызовы</strong></td>
+            <td><code>ivm.Callback</code> → <code>ThreePhaseTask</code> через потоки и Node V8 (646–35,700 ns).</td>
+            <td><span class="win"><code>FunctionTemplate</code> в потоке изолята</span> (38.7 ns <code>__now</code>, 40.8 ns <code>__write</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>Шаблоны / буферы</strong></td>
+            <td><code>ExternalCopy.copyInto()</code> делает полный <code>memcpy</code> 84 MiB (50 ms, +84 MiB/iso).</td>
+            <td><span class="win"><code>memfd_create</code> + <code>mmap(MAP_PRIVATE)</code> CoW</span>: 0.11 ms, +0.8 MiB RAM, полная изоляция записи.</td>
+          </tr>
+          <tr>
+            <td><strong>OOM-ограничение</strong></td>
+            <td><code>NearHeapLimit</code> даёт <code>+1 GiB</code> (пик 1.2 GiB на <code>new Array(2**28)</code>).</td>
+            <td><span class="win"><code>BoundedAllocator</code> + <code>+8 MiB</code> cushion</span> + мгновенный <code>terminate_execution()</code> (98–179 MiB).</td>
+          </tr>
+          <tr>
+            <td><strong>Rejections &amp; Dispose</strong></td>
+            <td>Weak handle (GC теряет 50/50), <code>CopyThrownValue</code> стирает <code>.code</code>, async drop (дедлок Wasm GC).</td>
+            <td><span class="win">Strong <code>Global&lt;Value&gt;</code></span> (0/50 потерь, оригинал объекта) + синхронный <code>drop(isolate)</code> на своём потоке.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ========================================================= -->
+  <!-- TAB 3: GRAALVM / GRAALJS DEEP DIVE -->
+  <!-- ========================================================= -->
+  <section class="tab-pane" id="t3">
+    <div class="card">
+      <h2 class="card-title">В чём особенность GraalVM / GraalJS — почему он одновременно и супербыстрый, и в 10× медленнее?</h2>
+      <p class="card-sub">V8 и GraalJS устроены принципиально по-разному. V8 — специализированный <strong>C++-движок исключительно под JS</strong> с 4-ступенчатым конвейером. GraalJS — это <strong>Truffle-язык поверх универсального компилятора Graal</strong> (плюс опция AOT-компиляции в Native Image).</p>
+
+      <div class="svg-box">
+        <svg viewBox="0 0 700 225" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, -apple-system, sans-serif">
+          <!-- Left: V8 pipeline -->
+          <rect x="8" y="8" width="334" height="209" rx="8" fill="#101b15" stroke="#22c55e" stroke-opacity="0.7"/>
+          <text x="20" y="27" fill="#4ade80" font-size="11.5" font-weight="700">V8 (Rust Direct-V8) — 4 яруса под одноразовый JS</text>
+
+          <rect x="20" y="39" width="310" height="32" rx="5" fill="#182b21" stroke="#22c55e" stroke-opacity="0.4"/>
+          <text x="28" y="53" fill="#e6edf3" font-size="9.8" font-weight="700">1. Ignition (C++ байткод) → Sparkplug (мгновенный JIT)</text>
+          <text x="28" y="65" fill="#86efac" font-size="9.3">Даёт 2.5 ms на холодном Sieve 200k с 1-го запуска!</text>
+
+          <rect x="20" y="79" width="310" height="32" rx="5" fill="#182b21" stroke="#22c55e" stroke-opacity="0.4"/>
+          <text x="28" y="93" fill="#e6edf3" font-size="9.8" font-weight="700">2. Maglev → TurboFan (оптимизирующий JIT)</text>
+          <text x="28" y="105" fill="#94a3b8" font-size="9.3">Скомпилированный код живёт внутри контекста/изолята</text>
+
+          <rect x="20" y="119" width="310" height="38" rx="5" fill="#182b21" stroke="#22c55e" stroke-opacity="0.4"/>
+          <text x="28" y="134" fill="#e6edf3" font-size="9.8" font-weight="700">3. Плотная модель JS-объектов + C++ SIMD JSON</text>
+          <text x="28" y="148" fill="#86efac" font-size="9.2">JSON 1.0 ms (7–9× быстрее Graal) · 200k obj = 43.8 MiB</text>
+
+          <rect x="20" y="165" width="310" height="40" rx="5" fill="#151b24" stroke="#38bdf8" stroke-opacity="0.4"/>
+          <text x="28" y="181" fill="#38bdf8" font-size="9.8" font-weight="700">Итог: идеален для короткого и разного JS-кода</text>
+          <text x="28" y="196" fill="#cbd5e1" font-size="9.3">100% паритет с Node.js · низкий RAM · быстрый cold eval</text>
+
+          <!-- Right: GraalJS pipeline -->
+          <rect x="358" y="8" width="334" height="209" rx="8" fill="#101824" stroke="#38bdf8" stroke-opacity="0.7"/>
+          <text x="370" y="27" fill="#38bdf8" font-size="11" font-weight="700">GraalJS (Truffle + Graal JIT + Native Image)</text>
+
+          <rect x="370" y="39" width="310" height="32" rx="5" fill="#162233" stroke="#38bdf8" stroke-opacity="0.4"/>
+          <text x="378" y="53" fill="#e6edf3" font-size="9.6" font-weight="700">1. Substrate VM AOT Native Image (118 MiB бинарь)</text>
+          <text x="378" y="65" fill="#38bdf8" font-size="9.0">Готовый хип → Cold start 5.3 ms, Context 0.21 ms!</text>
+
+          <rect x="370" y="79" width="310" height="32" rx="5" fill="#26191b" stroke="#ef4444" stroke-opacity="0.5"/>
+          <text x="378" y="93" fill="#fecaca" font-size="9.6" font-weight="700">2. Холодный Truffle AST/Bytecode интерпретатор</text>
+          <text x="378" y="105" fill="#fca5a5" font-size="9.0">Без прогрева в 12× медленнее V8 (31.3 vs 2.5 ms)!</text>
+
+          <rect x="370" y="119" width="310" height="38" rx="5" fill="#162233" stroke="#22c55e" stroke-opacity="0.5"/>
+          <text x="378" y="134" fill="#e6edf3" font-size="9.4" font-weight="700">3. Partial Evaluation (Graal Tier-2 JIT на Engine)</text>
+          <text x="378" y="148" fill="#4ade80" font-size="9.0">После прогрева рвёт V8 в 2× (0.90 ms), но +50 MiB</text>
+
+          <rect x="370" y="165" width="310" height="40" rx="5" fill="#1d182b" stroke="#a855f7" stroke-opacity="0.5"/>
+          <text x="378" y="181" fill="#c084fc" font-size="9.6" font-weight="700">Уникальная фича: Polyglot + Sandbox API</text>
+          <text x="378" y="196" fill="#cbd5e1" font-size="8.9">JS + Python + Wasm + Java · MaxHeap/MaxCPU в CE 25</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="callout good">
+        <strong>Чем GraalJS Native Image приятно удивил в наших замерах:</strong>
+        <ul class="list-tight">
+          <li><strong>Cold start 5.32 ms</strong> (CLI <code>js</code> — 4.22 ms) — быстрее даже Rust V8 (7.23 ms), потому что Native Image AOT-компилирует сам движок и предсоздаёт начальный хип.</li>
+          <li><strong>Прогретый цикл на общем Engine: 0.90 ms</strong> (в 2.2× быстрее V8!), потому что Truffle шарит скомпилированный машинный код между свежими контекстами.</li>
+          <li><strong>В GraalVM CE 25.6.5.1 заработали <code>sandbox.MaxHeapMemory</code> и <code>sandbox.MaxCPUTime</code> на уровне Context</strong> (раньше это было только в платном Oracle Enterprise!). OOM-бомба 64 MiB убивает только один контекст — соседний выживает!</li>
+          <li><strong><code>ByteBuffer.allocateDirect</code> → <code>Uint8Array</code></strong> оказался настоящим zero-copy (<code>0.135 ms</code> на 1 MiB), а <code>__now()</code> — <code>45.6 ns</code>.</li>
+        </ul>
+      </div>
+      <div class="callout warn">
+        <strong>Почему GraalJS всё равно не подходит как замена V8 для <code>rifty</code> / LLM-песочниц:</strong>
+        <ul class="list-tight">
+          <li><strong>Одноразовый код (типичный <code>runCode</code> агента):</strong> каждый раз новый скрипт → Truffle не успевает прогреться → <strong>в 12× медленнее V8</strong>.</li>
+          <li><strong>JSON и JS-объекты:</strong> <strong>в 7–9× медленнее V8</strong> (6.6–9.7 ms vs 1.0 ms) и <strong>в 3.1× больше RAM</strong> (134 MiB vs 43.8 MiB на 200k объектах).</li>
+          <li><strong>Нет V8-паритета с Node.js:</strong> другие тексты ошибок, стектрейсы, тонкости <code>Error.prepareStackTrace</code>, V8 heap/Wasm поведения.</li>
+          <li><strong>Тяжёлый бинарь и сборка:</strong> <code>118 MiB</code> бинарь, <code>native-image</code> собирается <strong>4.5 минуты и 4.6 GiB RAM</strong>; а обычный JVM-режим стартует <strong>709 ms</strong> и ест <strong>185–263 MiB</strong>.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================================================= -->
+  <!-- TAB 4: BENCHMARKS (PURE JS vs FULL RIFTY) -->
+  <!-- ========================================================= -->
+  <section class="tab-pane" id="t4">
+    <div class="card">
+      <h2 class="card-title">Сводка всех наших замеров <span class="badge b-green">1 VM · AMD EPYC · Zero-Noise</span></h2>
+      <p class="card-sub">Переключайте режим, чтобы увидеть разницу между <strong>голым JS</strong> (на <code>bx_944mhk6q</code>) и <strong>полным бандлом Rifty 8.41 MB</strong> (на <code>bx_nh4zzvne</code> / <code>bx_jje6bu35</code>).</p>
+
+      <div class="pill-switch">
+        <button class="pill-btn active" data-bench="pure">Pure JS (без rifty, 1 VM)</button>
+        <button class="pill-btn" data-bench="rifty">Full Rifty (guest.js 8.41 MB)</button>
+      </div>
+
+      <div id="bench-pure">
+        <table>
+          <thead>
+            <tr>
+              <th>Тест (Pure JS, 1 VM <code>bx_944mhk6q</code>)</th>
+              <th class="num">isolated-vm</th>
+              <th class="num">Rust V8 (ptr)</th>
+              <th class="num">Graal Native</th>
+              <th class="num">Graal JVM</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Cold process start (<code>1+1</code>)</td><td class="num bad">60.64 ms</td><td class="num">7.23 ms</td><td class="num win">5.32 ms</td><td class="num bad">709.3 ms</td></tr>
+            <tr><td>Warm Fresh Isolate / Engine (<code>1+1</code>)</td><td class="num">0.916 ms</td><td class="num">0.933 ms</td><td class="num win">0.613 ms</td><td class="num bad">4.332 ms</td></tr>
+            <tr><td>Warm Spare Fresh Isolate (100% изоляция)</td><td class="num">—</td><td class="num win">0.061 ms</td><td class="num">—</td><td class="num">—</td></tr>
+            <tr><td>Warm Fresh Context (общий Isolate/Engine)</td><td class="num">0.262 ms</td><td class="num">0.334 ms</td><td class="num win">0.206 ms</td><td class="num bad">1.886 ms</td></tr>
+            <tr><td>Sieve 200k — холодный (свежий движок)</td><td class="num">3.28 ms</td><td class="num win">2.53 ms</td><td class="num bad">31.28 ms</td><td class="num bad">23.87 ms</td></tr>
+            <tr><td>Sieve 200k — прогретый JIT (общий Engine/Iso)</td><td class="num">3.71 ms</td><td class="num">2.01 ms</td><td class="num win">0.90 ms</td><td class="num win">0.89 ms</td></tr>
+            <tr><td>JSON 2,000 obj (~300 KB, cold / warm)</td><td class="num">1.71 / 1.94</td><td class="num win">1.10 / 0.99</td><td class="num bad">9.72 / 6.59</td><td class="num bad">36.7 / 9.71</td></tr>
+            <tr><td>Граф 200k объектов (wall / <code>VmHWM</code>)</td><td class="num">21.1ms / 81M</td><td class="num win">20.7ms / 43.8M</td><td class="num bad">79.4ms / 134M</td><td class="num bad">1.27s / 261M</td></tr>
+            <tr><td>Host↔Guest <code>__now()</code> × 10k</td><td class="num bad">645.6 ns</td><td class="num win">38.7 ns</td><td class="num">45.6 ns</td><td class="num">72.4 ns</td></tr>
+            <tr><td>1 MiB буфер Host→Guest (zero-copy / copy)</td><td class="num">0.485 ms</td><td class="num win">0.010 / 0.342</td><td class="num">0.135 / 0.999</td><td class="num">0.191 / 1.86</td></tr>
+            <tr><td>Idle RSS (0 песочниц)</td><td class="num">48.3 MiB</td><td class="num win">9.5 MiB</td><td class="num">19.5 MiB</td><td class="num bad">130.6 MiB</td></tr>
+            <tr><td>16 живых песочниц (Isolates / Contexts)</td><td class="num">91.8 / 77.9 M</td><td class="num win">56.5 / 43.9 M</td><td class="num">77.5 / 141.7 M</td><td class="num bad">207 / 264 M</td></tr>
+            <tr><td>OOM-бомба 64 MiB (Peak <code>VmHWM</code>)</td><td class="num">156.8 MiB</td><td class="num win">97.9 MiB</td><td class="num">185.9 MiB</td><td class="num bad">336.8 MiB</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="bench-rifty" style="display:none;">
+        <table>
+          <thead>
+            <tr>
+              <th>Тест (Full Rifty <code>guest.js</code> 8.41 MB)</th>
+              <th class="num">isolated-vm</th>
+              <th class="num">C++ Direct-V8</th>
+              <th class="num">Rust V8 (ptr)</th>
+              <th class="num">Физич. потолок</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Cold start (тёплый page cache, n=10–20)</td><td class="num bad">232.3 ms</td><td class="num">~150 ms</td><td class="num win">22.6–24.8 ms</td><td class="num">6.6 ms (пустой V8)</td></tr>
+            <tr><td>Warm Fresh Isolate (<code>console.log(1)</code>)</td><td class="num bad">41.06 ms</td><td class="num">26.75 ms</td><td class="num win">13.24 ms</td><td class="num">6.9 ms deser + 5.1 ms JS</td></tr>
+            <tr><td>Warm Spare Fresh Isolate (100% изоляция)</td><td class="num">—</td><td class="num">—</td><td class="num win">7.09 ms</td><td class="num">~5.1 ms <code>run('')</code></td></tr>
+            <tr><td>Warm Context Snapshot (общий изолят)</td><td class="num">—</td><td class="num">8.75 ms</td><td class="num win">4.94 ms</td><td class="num">0.15 ms (пустой ctx)</td></tr>
+            <tr><td>Idle worker RSS (с <code>mmap</code> снапшота)</td><td class="num bad">73.9 MiB</td><td class="num">73.5 MiB</td><td class="num win">9.0 MiB</td><td class="num">8.8 MiB V8::init</td></tr>
+            <tr><td>16 конкурентных живых изолятов (peak RSS)</td><td class="num bad">~714 MiB</td><td class="num">—</td><td class="num win">188.8 MiB</td><td class="num">~7.5 MiB/iso (5.7MB src)</td></tr>
+            <tr><td><code>performance.now()</code> × 10,000</td><td class="num bad">357.2 ms</td><td class="num">1.55 ms</td><td class="num win">0.87 ms</td><td class="num">0.51 ms (raw 51 ns)</td></tr>
+            <tr><td>84 MiB шаблон (<code>restoreLayered</code>)</td><td class="num bad">50.2 ms, +84M</td><td class="num">0.36 ms, ~0M</td><td class="num win">0.11 ms, +0.8M</td><td class="num">1 syscall <code>mmap</code></td></tr>
+            <tr><td>OOM <code>new Array(2**28).fill(0)</code> (64 MiB)</td><td class="num bad">1,203 MiB</td><td class="num">276.5 MiB</td><td class="num win">179.2 MiB</td><td class="num">~150–180 MiB (без cgroup)</td></tr>
+            <tr><td>Unhandled rejection под GC (50 прогонов)</td><td class="num bad">50/50 потерь</td><td class="num win">0/50 потерь</td><td class="num win">0/50 потерь</td><td class="num">100% Node parity</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="callout good">
+      <strong>Что сопоставление Pure JS и Full Rifty доказывает однозначно:</strong> на голом JS наш Rust Direct-V8 уже упирается в физику V8 (<code>0.061 ms</code> spare isolate, <code>38.7 ns</code> bridge, <code>2.07 MiB</code> на изолят). На полном <code>rifty</code> из <code>7.09 ms</code> spare-изолята <strong>~5.1 ms съедает JS-лайфсайкл <code>run('')</code></strong>, а из <code>7.5 MiB/изолят</code> <strong>~6.6 MiB — текст <code>guest.js</code></strong>. Ускорив их, можно сжать даже полный <code>rifty</code> до <strong>~2 ms</strong>!
+    </div>
+  </section>
+
+  <!-- ========================================================= -->
+  <!-- TAB 5: INDUSTRY STANDARDS & TOOLS 2026 -->
+  <!-- ========================================================= -->
+  <section class="tab-pane" id="t5">
+    <div class="card">
+      <h2 class="card-title">Промышленные стандарты и инструменты (Landscape 2026)</h2>
+      <p class="card-sub">В продакшене изоляцию недоверенного JS почти всегда строят <strong>двумя слоями</strong>: лёгкий языковой рантайм (V8 / Wasm / QuickJS) для миллисекундного старта и плотности + ОС/гипервизор вокруг процесса воркера для защиты от 0-day V8-escape.</p>
+
+      <div class="svg-box" style="margin-bottom:12px;">
+        <svg viewBox="0 0 700 132" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, -apple-system, sans-serif">
+          <!-- Spectrum arrow -->
+          <defs>
+            <linearGradient id="gSpec" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#22c55e"/>
+              <stop offset="50%" stop-color="#38bdf8"/>
+              <stop offset="100%" stop-color="#a855f7"/>
+            </linearGradient>
+          </defs>
+          <rect x="16" y="14" width="668" height="6" rx="3" fill="url(#gSpec)"/>
+          <text x="16" y="34" fill="#4ade80" font-size="10" font-weight="700">← Быстрее старт, меньше RAM (мкс–мс, 1–10 MiB)</text>
+          <text x="684" y="34" text-anchor="end" fill="#c084fc" font-size="10" font-weight="700">Сильнее аппаратная изоляция (ядро / KVM) →</text>
+
+          <rect x="14" y="46" width="158" height="76" rx="6" fill="#131e18" stroke="#22c55e"/>
+          <text x="22" y="63" fill="#4ade80" font-size="10.5" font-weight="700">1. V8 Isolate / Context</text>
+          <text x="22" y="78" fill="#cbd5e1" font-size="9.0">workerd, deno_core, наш Rust</text>
+          <text x="22" y="92" fill="#94a3b8" font-size="9.0">0.1–15 ms · 2–10 MiB</text>
+          <text x="22" y="106" fill="#f59e0b" font-size="8.8">Уязвим к V8 0-day (+ слой 3)</text>
+
+          <rect x="184" y="46" width="158" height="76" rx="6" fill="#121b26" stroke="#38bdf8"/>
+          <text x="192" y="63" fill="#38bdf8" font-size="10.5" font-weight="700">2. QuickJS / Wasm</text>
+          <text x="192" y="78" fill="#cbd5e1" font-size="8.8">Wasmtime, LLRT, StarlingMonkey</text>
+          <text x="192" y="92" fill="#94a3b8" font-size="9.0">0.1–5 ms · 1–5 MiB · fuel CPU</text>
+          <text x="192" y="106" fill="#f59e0b" font-size="8.8">Без JIT (10–50× медл. на CPU)</text>
+
+          <rect x="354" y="46" width="160" height="76" rx="6" fill="#1c1926" stroke="#a855f7"/>
+          <text x="362" y="63" fill="#c084fc" font-size="10.5" font-weight="700">3. OS Sandbox / gVisor</text>
+          <text x="362" y="78" fill="#cbd5e1" font-size="8.9">seccomp + cgroups v2 + nsjail</text>
+          <text x="362" y="92" fill="#94a3b8" font-size="8.8">runsc (gVisor) — user-space kernel</text>
+          <text x="362" y="106" fill="#4ade80" font-size="8.8">Обязателен вокруг V8-воркера!</text>
+
+          <rect x="526" y="46" width="160" height="76" rx="6" fill="#211820" stroke="#ec4899"/>
+          <text x="534" y="63" fill="#f472b6" font-size="10.5" font-weight="700">4. MicroVM (KVM)</text>
+          <text x="534" y="78" fill="#cbd5e1" font-size="9.0">Firecracker, Cloud Hypervisor</text>
+          <text x="534" y="92" fill="#94a3b8" font-size="9.0">100 ms cold / 10 ms snapshot</text>
+          <text x="534" y="106" fill="#4ade80" font-size="8.8">Аппаратный барьер (AWS/Fly/E2B)</text>
+        </svg>
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Инструмент / Стандарт</th><th>Кто использует</th><th>Как устроен</th><th>Когда выбирать</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>workerd</code></strong> (C++ / Cap'n Proto)</td>
+            <td>Cloudflare Workers</td>
+            <td>Открытый V8-рантайм на C++ (<code>kj</code> async), сотни изолятов в процессе, V8 Snapshots, свой Node-compat слой.</td>
+            <td>Эталон multi-tenant V8 edge-сервера; но тяжёл как встраиваемая библиотека для Node-приложения (Bazel, своя модель I/O).</td>
+          </tr>
+          <tr>
+            <td><strong><code>v8</code> (<code>rusty_v8</code>) + <code>deno_core</code></strong></td>
+            <td>Deno Deploy, Supabase Edge Runtime</td>
+            <td>Официальные Rust-биндинги к V8 с prebuilt <code>librusty_v8_ptrcomp</code>, V8 Fast API (<code>v8::CFunction</code>), <code>SnapshotCreator</code>.</td>
+            <td><strong>Лучшая база для своего V8-воркера</strong> (именно на <code>v8</code> построен наш Прототип 2 — компилируется за 10 сек, не собирает V8 с нуля!).</td>
+          </tr>
+          <tr>
+            <td><strong>V8 Heap Sandbox + Fast API</strong></td>
+            <td>Chrome, Node 24+, Deno</td>
+            <td>Встроенные механизмы V8: <em>Heap Sandbox</em> изолирует 4 GiB кучу от порчи памяти хоста; <em>Fast API</em> снижает C-вызов с 13 ns до ~4 ns.</td>
+            <td>Включать <code>v8::CFunction</code> для горячих host-опов; <code>v8_enable_sandbox</code> — если нужен дополнительный in-process барьер (тогда CoW <code>memfd</code> меняется на <code>templateRead</code>).</td>
+          </tr>
+          <tr>
+            <td><strong><code>QuickJS-ng</code> / <code>LLRT</code></strong></td>
+            <td>AWS LLRT, Figma Plugins, Shopify</td>
+            <td>Крошечный C-интерпретатор (~500 KB), старт &lt;0.3 ms, ~1–2 MiB RAM, детерминированный interrupt/memory hook.</td>
+            <td>Идеален для крошечных плагинов/правил и браузера, но <strong>без JIT</strong> (тяжёлые библиотеки типа <code>pdf-lib</code>/<code>exceljs</code> будут тормозить в 10–30×).</td>
+          </tr>
+          <tr>
+            <td><strong><code>Wasmtime</code> + WASI P2 / <code>StarlingMonkey</code></strong></td>
+            <td>Fastly Compute, Fermyon Spin, Shopify Functions</td>
+            <td>JS-движок (SpiderMonkey/QuickJS) скомпилирован в Wasm (Component Model) + <code>wizer</code> предпрогрев снапшота + <em>fuel</em> учёт CPU.</td>
+            <td>Математически строгая изоляция памяти и детерминированный биллинг CPU, но без JS JIT и без полного Node-паритета.</td>
+          </tr>
+          <tr>
+            <td><strong>GraalVM / GraalJS Native Image</strong></td>
+            <td>Oracle, полиглот-платформы на JVM</td>
+            <td>Truffle AST + Graal Tier-2 JIT + Substrate VM AOT. В CE 25 появились <code>sandbox.MaxHeapMemory</code> и <code>MaxCPUTime</code>.</td>
+            <td>Когда нужна полиглотность (JS + Python + Java + Wasm) или горячие повторяющиеся скрипты; слаб на холодном одноразовом JS и JSON.</td>
+          </tr>
+          <tr>
+            <td><strong><code>seccomp-bpf</code> + <code>cgroups v2</code> + <code>Firecracker</code> / <code>gVisor</code></strong></td>
+            <td>AWS Lambda, Fly.io, Modal, E2B, Boat</td>
+            <td>Изоляция на уровне ядра Linux (<code>memory.max</code> режет OOM-overshoot до 0!) или аппаратных KVM microVM с memory-снапшотами.</td>
+            <td><strong>Второй обязательный рубеж</strong>: наш Rust V8-воркер + <code>cgroups v2</code>/<code>seccomp</code> (или внутри microVM) закрывает и производительность, и V8 0-day!</td>
+          </tr>
+          <tr>
+            <td><strong><code>node:vm</code> / <code>isolated-vm</code></strong></td>
+            <td>Legacy Node-сервисы</td>
+            <td><code>node:vm</code> — вообще не песочница (пробивается тривиально). <code>isolated-vm</code> — в maintenance mode, упирается в Node ABI и <code>ThreePhaseTask</code>.</td>
+            <td><code>node:vm</code> — никогда для недоверенного кода; <code>isolated-vm</code> — только как временный старт до перехода на прямой V8.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout purple">
+      <strong>Индустриальная формула 2026 года для <code>rifty</code>:</strong> <strong>Rust Direct-V8 worker</strong> (на базе prebuilt <code>v8</code> crate с <code>ptrcomp=ON</code> + <code>mmap</code> V8 Snapshot + Spare Pool + CoW <code>memfd</code>) <strong>внутри тонкого Linux-контура</strong> (<code>cgroups v2 memory.max</code> + <code>seccomp-bpf</code> + отдельный UID / microVM). Это ровно та же архитектура, на которой живут Cloudflare Workers и Supabase Edge Functions — только заточенная под <code>rifty</code> и Node-паритет.
+    </div>
+  </section>
+
+</div>
+
+<script>
+  const app = document.getElementById('app');
+  const tabs = document.querySelectorAll('.tab-btn[data-tab]');
+  const panes = document.querySelectorAll('.tab-pane');
+  const toggleAll = document.getElementById('toggleAll');
+
+  tabs.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.classList.remove('show-all');
+      toggleAll.classList.remove('active');
+      toggleAll.textContent = 'Всё вместе';
+      tabs.forEach((b) => b.classList.remove('active'));
+      panes.forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById(btn.dataset.tab).classList.add('active');
+    });
+  });
+
+  toggleAll.addEventListener('click', () => {
+    const isAll = app.classList.toggle('show-all');
+    toggleAll.classList.toggle('active', isAll);
+    toggleAll.textContent = isAll ? 'Вкладки' : 'Всё вместе';
+  });
+
+  document.querySelectorAll('.pill-btn[data-bench]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.pill-btn[data-bench]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('bench-pure').style.display = btn.dataset.bench === 'pure' ? '' : 'none';
+      document.getElementById('bench-rifty').style.display = btn.dataset.bench === 'rifty' ? '' : 'none';
+    });
+  });
+</script>
+</body>
+</html>

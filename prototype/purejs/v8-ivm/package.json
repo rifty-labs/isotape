@@ -1,0 +1,8 @@
+{
+  "name": "purejs-v8-ivm-bench",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "isolated-vm": "7.0.2"
+  }
+}

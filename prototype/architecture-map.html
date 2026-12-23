@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Целостная схема: Граница между универсальным Rust-движком и спецификой rifty</title>
+<style>
+  :root {
+    --c-card: var(--card, #14171f);
+    --c-sub: var(--secondary, #1c2230);
+    --c-code: var(--code-background, #0d1119);
+    --c-fg: var(--foreground, #e6edf3);
+    --c-muted: var(--muted-foreground, #8b949e);
+    --c-border: var(--border, #2a3345);
+    --c-green: var(--chart-1, #22c55e);
+    --c-blue: var(--chart-2, #38bdf8);
+    --c-amber: var(--chart-4, #f59e0b);
+    --c-purple: var(--chart-5, #a855f7);
+    --f-sans: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    --f-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--f-sans);
+    color: var(--c-fg);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  code {
+    font-family: var(--f-mono);
+    font-size: 11px;
+    background: var(--c-code);
+    border: 1px solid var(--c-border);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .panel {
+    background: var(--c-card);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .title {
+    font-size: 14px;
+    font-weight: 700;
+    margin: 0 0 3px 0;
+  }
+  .sub {
+    font-size: 11.8px;
+    color: var(--c-muted);
+    margin: 0 0 10px 0;
+  }
+  .svg-wrap {
+    background: var(--c-code);
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    padding: 8px;
+    overflow-x: auto;
+  }
+  .svg-wrap svg { display: block; width: 100%; height: auto; }
+  .traces {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .trace {
+    background: var(--c-sub);
+    border: 1px solid var(--c-border);
+    border-top: 3px solid var(--c-green);
+    border-radius: 6px;
+    padding: 9px 10px;
+    font-size: 11.5px;
+  }
+  .trace.blue { border-top-color: var(--c-blue); }
+  .trace.purple { border-top-color: var(--c-purple); }
+  .trace h4 { margin: 0 0 4px 0; font-size: 12px; }
+  .trace p { margin: 0; color: var(--c-muted); }
+  .trace strong { color: var(--c-fg); }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.8px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--c-border);
+    vertical-align: top;
+  }
+  th {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--c-muted);
+    background: var(--c-sub);
+  }
+  tr:last-child td { border-bottom: none; }
+  .tag {
+    display: inline-block;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 99px;
+  }
+  .t-green  { background: rgba(34,197,94,0.16); color: var(--c-green); }
+  .t-blue   { background: rgba(56,189,248,0.16); color: var(--c-blue); }
+  .t-amber  { background: rgba(245,158,11,0.16); color: var(--c-amber); }
+
+  @media (max-width: 580px) {
+    .traces { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="panel">
+    <div class="title">Целостная архитектура: 0% специфики rifty в Rust — вся логика rifty остаётся в JS</div>
+    <div class="sub">Два процесса ОС, разделённых по памяти. Rust-воркер предоставляет только универсальные примитивы V8 и ОС, поверх которых живёт любой JS-рантайм (в т.ч. <code>rifty</code> с любым числом шаблонов).</div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 700 410" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, -apple-system, sans-serif">
+        <!-- PROCESS 1: NODE HOST -->
+        <rect x="8" y="8" width="684" height="92" rx="8" fill="#171625" stroke="#a855f7" stroke-width="1.5"/>
+        <text x="20" y="27" fill="#c084fc" font-size="11.5" font-weight="700">ПРОЦЕСС 1: Твой Node-сервер (Host · @riftydev/isolate-host)</text>
+
+        <rect x="20" y="37" width="208" height="52" rx="6" fill="#211e33" stroke="#a855f7" stroke-opacity="0.5"/>
+        <text x="29" y="53" fill="#e6edf3" font-size="10.2" font-weight="700">Твой бизнес-код (JS)</text>
+        <text x="29" y="67" fill="#cbd5e1" font-size="9.2">runCode(), createSandbox()</text>
+        <text x="29" y="80" fill="#c084fc" font-size="9.2">hostFunctions: { dbQuery, fetch }</text>
+
+        <rect x="242" y="37" width="214" height="52" rx="6" fill="#211e33" stroke="#38bdf8" stroke-opacity="0.5"/>
+        <text x="251" y="53" fill="#e6edf3" font-size="10.2" font-weight="700">Менеджер шаблонов (rifty)</text>
+        <text x="251" y="67" fill="#cbd5e1" font-size="9.2">registerTemplate(tar) → 1 раз</text>
+        <text x="251" y="80" fill="#38bdf8" font-size="9.2">кладёт pack в memfd / RO-файл</text>
+
+        <rect x="470" y="37" width="210" height="52" rx="6" fill="#211e33" stroke="#a855f7" stroke-opacity="0.5"/>
+        <text x="479" y="53" fill="#e6edf3" font-size="10.2" font-weight="700">Пул воркеров (IPC)</text>
+        <text x="479" y="67" fill="#cbd5e1" font-size="9.2">Спавнит Rust-процессы</text>
+        <text x="479" y="80" fill="#94a3b8" font-size="9.2">Шлёт задачи и ответы hostFunctions</text>
+
+        <!-- OS PROCESS BOUNDARY / IPC ARROWS -->
+        <line x1="8" y1="124" x2="692" y2="124" stroke="#475569" stroke-dasharray="6 4" stroke-width="1.2"/>
+        <rect x="20" y="108" width="318" height="30" rx="5" fill="#131924" stroke="#a855f7" stroke-opacity="0.6"/>
+        <text x="30" y="127" fill="#d8b4fe" font-size="9.0" font-weight="700">↕ Пайп (fd 3, async IPC, ~40 µs): задачи + hostFunctions</text>
+
+        <rect x="348" y="108" width="332" height="30" rx="5" fill="#131e29" stroke="#38bdf8" stroke-opacity="0.6"/>
+        <text x="358" y="127" fill="#7dd3fc" font-size="9.0" font-weight="700">↓ Дескрипторы (0 копий RAM): rifty.snap + tpl_A/B/C.memfd</text>
+
+        <!-- PROCESS 2: RUST WORKER -->
+        <rect x="8" y="148" width="684" height="254" rx="8" fill="#0f1714" stroke="#22c55e" stroke-width="1.6"/>
+        <text x="20" y="167" fill="#4ade80" font-size="11.5" font-weight="700">ПРОЦЕСС 2: Отдельный Rust V8 Worker (отдельная память ОС + cgroups v2 / seccomp)</text>
+
+        <!-- LAYER A INSIDE WORKER: JS / RIFTY LAYER -->
+        <rect x="20" y="178" width="660" height="106" rx="7" fill="#131d2b" stroke="#38bdf8" stroke-width="1.3"/>
+        <text x="32" y="195" fill="#38bdf8" font-size="10.5" font-weight="700">ВЕРХНИЙ СЛОЙ ВНУТРИ V8-ИЗОЛЯТА — ЧИСТЫЙ JS (вся специфика rifty живёт ТОЛЬКО здесь!)</text>
+
+        <!-- User code -->
+        <rect x="32" y="204" width="202" height="68" rx="6" fill="#1b293b" stroke="#f59e0b" stroke-opacity="0.7"/>
+        <text x="41" y="220" fill="#fde68a" font-size="10" font-weight="700">1. Код пользователя</text>
+        <text x="41" y="234" fill="#cbd5e1" font-size="9.1">const x = require('exceljs');</text>
+        <text x="41" y="247" fill="#cbd5e1" font-size="9.1">console.log(performance.now());</text>
+        <text x="41" y="260" fill="#d8b4fe" font-size="9.1">await host.dbQuery('SELECT 1');</text>
+
+        <!-- Arrow user -> rifty -->
+        <line x1="234" y1="238" x2="254" y2="238" stroke="#38bdf8" stroke-width="1.6"/>
+        <polygon points="254,234 261,238 254,242" fill="#38bdf8"/>
+
+        <!-- Rifty guest.js -->
+        <rect x="263" y="204" width="405" height="68" rx="6" fill="#1b293b" stroke="#38bdf8" stroke-opacity="0.7"/>
+        <text x="273" y="220" fill="#7dd3fc" font-size="10" font-weight="700">2. guest.js — запечён в базовый rifty.snap (специфика rifty)</text>
+        <text x="273" y="235" fill="#cbd5e1" font-size="9.1">• MemoryFs + require() + process + Buffer + streams + URL/crypto</text>
+        <text x="273" y="248" fill="#cbd5e1" font-size="9.1">• Берёт Uint8Array шаблона из memfd → монтирует /node_modules</text>
+        <text x="273" y="261" fill="#86efac" font-size="9.1">• При require() зовёт универсальный __compileCached("tplA:exceljs.js", src)</text>
+
+        <!-- Arrows down into Rust primitives -->
+        <text x="350" y="299" text-anchor="middle" fill="#4ade80" font-size="9.5" font-weight="700">▼ Прямые вызовы FunctionTemplate (13–38 ns, тот же поток, 0 IPC!) ▼</text>
+
+        <!-- LAYER B INSIDE WORKER: UNIVERSAL RUST CORE -->
+        <rect x="20" y="306" width="660" height="86" rx="7" fill="#13241c" stroke="#22c55e" stroke-width="1.3"/>
+        <text x="32" y="323" fill="#4ade80" font-size="9.8" font-weight="700">НИЖНИЙ СЛОЙ — УНИВЕРСАЛЬНЫЙ RUST-ДВИЖОК (0% специфики rifty — не знает про node_modules)</text>
+
+        <rect x="32" y="332" width="150" height="50" rx="5" fill="#1a3126" stroke="#22c55e" stroke-opacity="0.5"/>
+        <text x="40" y="347" fill="#bbf7d0" font-size="9.6" font-weight="700">Жизненный цикл V8</text>
+        <text x="40" y="360" fill="#cbd5e1" font-size="8.8">mmap(любой .snap)</text>
+        <text x="40" y="372" fill="#cbd5e1" font-size="8.8">Spare Pool · OOM · Timeout</text>
+
+        <rect x="192" y="332" width="150" height="50" rx="5" fill="#1a3126" stroke="#22c55e" stroke-opacity="0.5"/>
+        <text x="200" y="347" fill="#bbf7d0" font-size="9.6" font-weight="700">Базовые sys-примитивы</text>
+        <text x="200" y="360" fill="#cbd5e1" font-size="8.8">__now, __random, __write</text>
+        <text x="200" y="372" fill="#cbd5e1" font-size="8.8">таймеры · __hostCallAsync</text>
+
+        <rect x="352" y="332" width="154" height="50" rx="5" fill="#1a3126" stroke="#38bdf8" stroke-opacity="0.6"/>
+        <text x="360" y="347" fill="#7dd3fc" font-size="9.6" font-weight="700">Универсальный CoW</text>
+        <text x="360" y="360" fill="#cbd5e1" font-size="8.8">__attachBlob(id) →</text>
+        <text x="360" y="372" fill="#cbd5e1" font-size="8.8">mmap(MAP_PRIVATE) 0.11ms</text>
+
+        <rect x="516" y="332" width="152" height="50" rx="5" fill="#1a3126" stroke="#f59e0b" stroke-opacity="0.6"/>
+        <text x="524" y="347" fill="#fde68a" font-size="9.6" font-weight="700">Универсальный кэш</text>
+        <text x="524" y="360" fill="#cbd5e1" font-size="8.8">__compileCached(key, src)</text>
+        <text x="524" y="372" fill="#cbd5e1" font-size="8.8">V8 Code Cache / Wasm</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- 3 Traces -->
+  <div class="traces">
+    <div class="trace">
+      <h4>Трасса 1 · 38 ns (внутри Rust)</h4>
+      <p><code>performance.now()</code>, <code>stdout</code>, <code>random</code>. Исполняется прямо в Rust на потоке изолята. <strong>В Node вообще не ходит.</strong></p>
+    </div>
+    <div class="trace blue">
+      <h4>Трасса 2 · 0.11 ms (любой шаблон)</h4>
+      <p>Rust отдаёт <strong>обезличенный <code>Uint8Array</code></strong> (<code>memfd</code> CoW) + кэширует байткод по строковому ключу <code>key</code>. Формат <code>pack</code> и <code>require()</code> разбирает сам <code>rifty</code> в JS.</p>
+    </div>
+    <div class="trace purple">
+      <h4>Трасса 3 · ~40 µs async (в Node)</h4>
+      <p><code>await host.dbQuery()</code>. Rust пишет запрос в пайп и отдаёт гостю <code>Promise</code> (не блокируя V8!). Node отвечает → <code>Promise</code> резолвится.</p>
+    </div>
+  </div>
+
+  <!-- Boundary Table -->
+  <div class="panel">
+    <div class="title" style="font-size:13px;margin-bottom:6px;">Где проходит граница: что знает Rust, а что знает только <code>rifty</code></div>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:24%;">Слой</th>
+          <th style="width:48%;">За что отвечает</th>
+          <th style="width:28%;">Специфика <code>rifty</code>?</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Rust V8 Worker</strong> (ядро)</td>
+          <td>Снапшоты (<code>mmap</code>), Spare Pool, OOM/Timeout, <code>__now/__write/__random</code>, CoW <code>memfd</code> blob, V8 Code Cache / Wasm Cache по <code>(key, src)</code>, async IPC пайп.</td>
+          <td><span class="tag t-green">0% специфики</span><br>Универсальный V8-движок.</td>
+        </tr>
+        <tr>
+          <td><strong><code>guest.js</code> в V8</strong> (внутри <code>.snap</code>)</td>
+          <td><code>MemoryFs</code>, формат <code>pack</code>, монтирование <code>/node_modules</code>, <code>require()</code>, <code>process</code>, Node-паритет, выбор ключей для <code>__compileCached</code>.</td>
+          <td><span class="tag t-blue">100% специфики rifty</span><br>Обновляется без пересборки Rust!</td>
+        </tr>
+        <tr>
+          <td><strong>Опционально (позже)</strong></td>
+          <td>Если профилировщик покажет, что разбор индекса на 50k файлов в JS тормозит старт — добавляется 1 универсальный <code>__roKvGet(blobId, key)</code> в Rust (всё равно не зная про <code>node_modules</code>!).</td>
+          <td><span class="tag t-amber">Опционально</span><br>Только если упрёмся в цифры.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+</div>
+</body>
+</html>

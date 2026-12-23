@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Pure JS Benchmark: isolated-vm vs Rust Direct-V8 vs GraalVM / GraalJS</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground);
+    font-size: 12.5px;
+    line-height: 1.38;
+  }
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .legend-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    padding: 8px 12px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    font-size: 11.5px;
+    align-items: center;
+  }
+  .leg { display: flex; align-items: center; gap: 6px; font-weight: 500; }
+  .sw { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+  .sw-rust  { background: var(--chart-1, #22c55e); }
+  .sw-gnat  { background: var(--chart-2, #38bdf8); }
+  .sw-ivm   { background: var(--destructive, #ef4444); }
+  .sw-gjvm  { background: var(--chart-4, #f59e0b); }
+  .meta { margin-left: auto; font-family: var(--font-mono, monospace); font-size: 11px; color: var(--muted-foreground, var(--muted)); }
+
+  .two {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .ptitle { font-weight: 600; font-size: 13px; margin-bottom: 2px; }
+  .psub { font-size: 11px; color: var(--muted-foreground, var(--muted)); margin-bottom: 9px; font-family: var(--font-mono, monospace); }
+  .rows { display: flex; flex-direction: column; gap: 6px; }
+  .row {
+    display: grid;
+    grid-template-columns: 122px 1fr 72px;
+    align-items: center;
+    gap: 8px;
+  }
+  .row-wide {
+    display: grid;
+    grid-template-columns: 180px 1fr 82px;
+    align-items: center;
+    gap: 8px;
+  }
+  .lbl { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .trk { height: 15px; background: var(--secondary); border-radius: 4px; overflow: hidden; }
+  .bar { height: 100%; border-radius: 4px; min-width: 3px; }
+  .val { font-family: var(--font-mono, monospace); font-size: 11.5px; font-weight: 600; text-align: right; white-space: nowrap; }
+  .win { color: var(--success, #22c55e); }
+  .b-rust { background: var(--chart-1, #22c55e); }
+  .b-gnat { background: var(--chart-2, #38bdf8); }
+  .b-ivm  { background: var(--destructive, #ef4444); }
+  .b-gjvm { background: var(--chart-4, #f59e0b); }
+  .divider { border-top: 1px dashed var(--border); margin: 5px 0; }
+  @media (max-width: 580px) {
+    .two { grid-template-columns: 1fr; }
+    .row { grid-template-columns: 105px 1fr 64px; }
+    .row-wide { grid-template-columns: 135px 1fr 72px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="legend-bar">
+    <div class="leg"><span class="sw sw-rust"></span>Rust Direct-V8 (ptrcomp=ON)</div>
+    <div class="leg"><span class="sw sw-gnat"></span>GraalJS Native Image</div>
+    <div class="leg"><span class="sw sw-ivm"></span>isolated-vm 7.0.2 (Node 24)</div>
+    <div class="leg"><span class="sw sw-gjvm"></span>GraalVM 25 JVM</div>
+    <div class="meta">1 VM: bx_944mhk6q · AMD EPYC · Pure JS</div>
+  </div>
+
+  <div class="two">
+    <!-- 1. Cold start -->
+    <div class="panel">
+      <div class="ptitle">1. Cold Start (1 + 1, процесс)</div>
+      <div class="psub">ниже = лучше · log-масштаб (ms)</div>
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">GraalJS Native</div>
+          <div class="trk"><div class="bar b-gnat" style="width:24%"></div></div>
+          <div class="val win">5.32 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Rust V8 (ptr)</div>
+          <div class="trk"><div class="bar b-rust" style="width:29%"></div></div>
+          <div class="val">7.23 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">isolated-vm</div>
+          <div class="trk"><div class="bar b-ivm" style="width:62%"></div></div>
+          <div class="val">60.6 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">GraalVM JVM</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:100%"></div></div>
+          <div class="val">709.3 ms</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. Warm Create + Eval -->
+    <div class="panel">
+      <div class="ptitle">2. Warm Sandbox + eval('1+1')</div>
+      <div class="psub">ниже = лучше (ms, n=50 med)</div>
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">Rust Spare Iso</div>
+          <div class="trk"><div class="bar b-rust" style="width:3.2%"></div></div>
+          <div class="val win">0.061 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat Ctx</div>
+          <div class="trk"><div class="bar b-gnat" style="width:10.9%"></div></div>
+          <div class="val">0.206 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">ivm Pooled Ctx</div>
+          <div class="trk"><div class="bar b-ivm" style="width:13.9%"></div></div>
+          <div class="val">0.262 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Rust Fresh Iso</div>
+          <div class="trk"><div class="bar b-rust" style="width:49.5%"></div></div>
+          <div class="val">0.933 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal JVM Ctx</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:100%"></div></div>
+          <div class="val">1.886 ms</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. Sieve 200k -->
+    <div class="panel">
+      <div class="ptitle">3. CPU: Решето 200k (eval ms)</div>
+      <div class="psub">свежий движок vs прогретый JIT</div>
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">Graal Nat (warm)</div>
+          <div class="trk"><div class="bar b-gnat" style="width:2.9%"></div></div>
+          <div class="val win">0.90 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Rust V8 (warm)</div>
+          <div class="trk"><div class="bar b-rust" style="width:6.4%"></div></div>
+          <div class="val">2.01 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Rust V8 (cold)</div>
+          <div class="trk"><div class="bar b-rust" style="width:8.1%"></div></div>
+          <div class="val win">2.53 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">ivm (cold)</div>
+          <div class="trk"><div class="bar b-ivm" style="width:10.5%"></div></div>
+          <div class="val">3.28 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal JVM (cold)</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:76.3%"></div></div>
+          <div class="val">23.87 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat (cold)</div>
+          <div class="trk"><div class="bar b-gnat" style="width:100%"></div></div>
+          <div class="val">31.28 ms</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. JSON 2000 objects -->
+    <div class="panel">
+      <div class="ptitle">4. JSON 2000 объектов (~300 KB)</div>
+      <div class="psub">parse + transform + stringify (eval ms)</div>
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">Rust V8 (warm)</div>
+          <div class="trk"><div class="bar b-rust" style="width:10.2%"></div></div>
+          <div class="val win">0.99 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Rust V8 (cold)</div>
+          <div class="trk"><div class="bar b-rust" style="width:11.3%"></div></div>
+          <div class="val">1.10 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">ivm (cold)</div>
+          <div class="trk"><div class="bar b-ivm" style="width:17.6%"></div></div>
+          <div class="val">1.71 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat (warm)</div>
+          <div class="trk"><div class="bar b-gnat" style="width:67.8%"></div></div>
+          <div class="val">6.59 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat (cold)</div>
+          <div class="trk"><div class="bar b-gnat" style="width:100%"></div></div>
+          <div class="val">9.72 ms</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal JVM (warm)</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:100%"></div></div>
+          <div class="val">9.71 ms</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. Memory: 200k objects + 16 concurrent -->
+  <div class="two">
+    <div class="panel">
+      <div class="ptitle">5. Граф 200k объектов (Peak VmHWM)</div>
+      <div class="psub">свежий процесс · ниже = лучше (MiB)</div>
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">Rust V8 (ptr)</div>
+          <div class="trk"><div class="bar b-rust" style="width:16.8%"></div></div>
+          <div class="val win">43.8 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Rust V8 (no-ptr)</div>
+          <div class="trk"><div class="bar b-rust" style="width:23.1%;opacity:0.6"></div></div>
+          <div class="val">60.1 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">isolated-vm</div>
+          <div class="trk"><div class="bar b-ivm" style="width:31.2%"></div></div>
+          <div class="val">81.3 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">GraalJS Native</div>
+          <div class="trk"><div class="bar b-gnat" style="width:51.6%"></div></div>
+          <div class="val">134.4 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">GraalVM JVM</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:100%"></div></div>
+          <div class="val">260.5 MiB</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="ptitle">6. 16 живых песочниц (Peak VmHWM)</div>
+      <div class="psub">по 10k объектов в каждой (MiB)</div>
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">Rust V8 16 Ctx</div>
+          <div class="trk"><div class="bar b-rust" style="width:16.7%"></div></div>
+          <div class="val win">43.9 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Rust V8 16 Iso</div>
+          <div class="trk"><div class="bar b-rust" style="width:21.4%"></div></div>
+          <div class="val win">56.5 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat 16 Eng</div>
+          <div class="trk"><div class="bar b-gnat" style="width:29.4%"></div></div>
+          <div class="val">77.5 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">ivm 16 Isolates</div>
+          <div class="trk"><div class="bar b-ivm" style="width:34.9%"></div></div>
+          <div class="val">91.8 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat 16 Ctx</div>
+          <div class="trk"><div class="bar b-gnat" style="width:53.8%;opacity:0.65"></div></div>
+          <div class="val">141.7 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal JVM 16 Ctx</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:100%"></div></div>
+          <div class="val">263.5 MiB</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 7. Host-Guest Bridge & Memory Bomb -->
+  <div class="panel">
+    <div class="ptitle">7. Host↔Guest Bridge (__now × 10k) и OOM Overshoot (бомба, лимит 64 MiB)</div>
+    <div class="psub">одна и та же VM · все 4 движка прошли cross-sandbox isolation и 50ms timeout</div>
+    <div class="two" style="margin-top:6px;">
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">Rust V8 __now()</div>
+          <div class="trk"><div class="bar b-rust" style="width:6.0%"></div></div>
+          <div class="val win">38.7 ns</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat __now()</div>
+          <div class="trk"><div class="bar b-gnat" style="width:7.1%"></div></div>
+          <div class="val">45.6 ns</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal JVM __now()</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:11.2%"></div></div>
+          <div class="val">72.4 ns</div>
+        </div>
+        <div class="row">
+          <div class="lbl">ivm __now()</div>
+          <div class="trk"><div class="bar b-ivm" style="width:100%"></div></div>
+          <div class="val">645.6 ns</div>
+        </div>
+      </div>
+      <div class="rows">
+        <div class="row">
+          <div class="lbl">Rust OOM 64M</div>
+          <div class="trk"><div class="bar b-rust" style="width:29.1%"></div></div>
+          <div class="val win">97.9 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">ivm OOM 64M</div>
+          <div class="trk"><div class="bar b-ivm" style="width:46.6%"></div></div>
+          <div class="val">156.8 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal Nat 64M</div>
+          <div class="trk"><div class="bar b-gnat" style="width:55.2%"></div></div>
+          <div class="val">185.9 MiB</div>
+        </div>
+        <div class="row">
+          <div class="lbl">Graal JVM 64M</div>
+          <div class="trk"><div class="bar b-gjvm" style="width:100%"></div></div>
+          <div class="val">336.8 MiB</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

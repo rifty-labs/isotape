@@ -1,0 +1,20 @@
+# Decisions
+
+Only what is hard to undo. One paragraph: the decision, who made it, what it costs.
+
+## 2026-12-23 The worker is its own process, written in Rust
+
+User, after the prototype. The host talks to it over a pipe; nothing of V8 is loaded into
+the host's process. Cost: no synchronous call into host JavaScript, no live references
+between isolates, so isotape is not a drop-in `isolated-vm`.
+
+## 2026-12-23 Fresh V8
+
+User. isotape follows the newest `v8` crate. Cost: rifty's "as Node v24.16.0" no longer
+holds for text that V8 itself produces (error messages, stack frames); rifty records the
+differences.
+
+## 2026-12-23 Placement is chosen by the consumer
+
+User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
+default pays a process per tenant; spare isolates are not shared between tenants.
