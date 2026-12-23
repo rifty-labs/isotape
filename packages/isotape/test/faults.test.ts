@@ -1,0 +1,241 @@
+/** Cancel, a slow pipe, and worker processes that die or stop, with the real worker. */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { RunResult } from "isotape";
+import { open } from "./open.ts";
+import { until, workers } from "./processes.ts";
+
+const time = { timeout: 60_000 };
+const never = () => new Promise(() => {});
+const killed = "The worker process ended with signal SIGKILL.";
+const statuses = (results: RunResult[]) => results.map(({ status }) => status);
+const CALL = "export default (x, host) => host.call(x)";
+
+function kill(signal: NodeJS.Signals = "SIGKILL"): number {
+  const [worker] = workers();
+  process.kill(worker!, signal);
+  return worker!;
+}
+
+test("a process killed in the middle of a run loses it, and the next run gets a new one", time, async (t) => {
+  const { run, busy } = open(t);
+  const first = busy("a", 20_000);
+  const other = busy("b", 300);
+  await sleep(100);
+  const [a] = workers();
+  process.kill(a!, "SIGKILL");
+  const result = await first;
+  assert.ok(result.status === "lost");
+  assert.deepEqual([result.alone, result.reason], [true, killed]);
+  assert.deepEqual(result.output, { stdout: "", stderr: "", truncated: false });
+  assert.equal((await run("a")).status, "ok");
+  assert.equal((await other).status, "limit");
+
+  // Two at once, and one that had ended before: nobody can say who it was.
+  const both = [busy("a", 20_000), busy("a", 20_000)];
+  await sleep(100);
+  for (const worker of workers()) process.kill(worker, "SIGKILL");
+  for (const result of await Promise.all(both)) assert.ok(result.status === "lost" && !result.alone);
+});
+
+test("a process killed while idle is not noticed", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  kill();
+  await until(() => workers().length === 0);
+  await sleep(50);
+  assert.equal((await run("a")).status, "ok");
+});
+
+test("a process killed in the middle of a call, and of an answer", time, async (t) => {
+  const { run } = open(t);
+  let signal: AbortSignal | undefined;
+  const inCall = await run("a", {
+    code: CALL,
+    host: {
+      call: (_, context) => {
+        signal = context.signal;
+        kill();
+        return never();
+      },
+    },
+  });
+  assert.equal(inCall.status, "lost");
+  assert.equal(signal!.aborted, true);
+
+  const inAnswer = await run("a", {
+    code: CALL,
+    host: {
+      call: () => {
+        setImmediate(kill);
+        return new Uint8Array(100 << 20);
+      },
+    },
+  });
+  assert.equal(inAnswer.status, "lost");
+  assert.equal((await run("a")).status, "ok");
+});
+
+test("cancel during a loop, during a call, and as the run ends", time, async (t) => {
+  const { run, busy } = open(t);
+  const cancelled = async (start: (signal: AbortSignal) => Promise<RunResult>, ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return start(controller.signal);
+  };
+  const loop = await cancelled((signal) => busy("a", 20_000, { signal }), 100);
+  assert.ok(loop.status === "cancelled" && loop.usage.wallMs < 5_000, JSON.stringify(loop));
+  const call = await cancelled((signal) => run("a", { signal, code: CALL, host: { call: never } }), 100);
+  assert.equal(call.status, "cancelled");
+
+  // At any moment: the run has its result or is cancelled, and settles.
+  for (let i = 0; i < 100; i++) {
+    const { status } = await cancelled((signal) => run("a", { signal }), i % 10);
+    assert.ok(status === "ok" || status === "cancelled", status);
+  }
+  assert.equal(workers().length, 1);
+});
+
+test("a run cancelled right after its start, before the process is ready", time, async (t) => {
+  const { run } = open(t);
+  const controller = new AbortController();
+  const result = run("a", { signal: controller.signal, code: "for (;;);" });
+  controller.abort();
+  assert.equal((await result).status, "cancelled");
+});
+
+test("`close({ cancelRuns: true })` during runs, calls and answers leaves no process", time, async (t) => {
+  const { isotape, run, busy } = open(t);
+  const answering = Promise.withResolvers<void>();
+  const runs = [
+    busy("a", 20_000),
+    run("a", { code: CALL, host: { call: never } }),
+    run("b", {
+      code: CALL,
+      host: {
+        call: () => {
+          setImmediate(answering.resolve);
+          return new Uint8Array(100 << 20);
+        },
+      },
+    }),
+  ];
+  await answering.promise;
+  await sleep(50);
+  await isotape.close({ cancelRuns: true });
+  const results = statuses(await Promise.all(runs));
+  assert.deepEqual(results.slice(0, 2), ["cancelled", "cancelled"]);
+  assert.deepEqual(workers(), []);
+});
+
+test("a cancel is not held up by a large answer", time, async (t) => {
+  const { run } = open(t);
+  const controller = new AbortController();
+  const answer = new Uint8Array(500 << 20);
+  const result = await run("a", {
+    code: CALL,
+    signal: controller.signal,
+    limits: { buffersMiB: 1024 },
+    host: {
+      call: () => {
+        setImmediate(() => setImmediate(() => controller.abort()));
+        return answer;
+      },
+    },
+  });
+  assert.equal(result.status, "cancelled");
+  assert.equal((await run("a")).status, "ok");
+});
+
+test("a run after a large answer that nobody read has a clean pipe", time, async (t) => {
+  const { run } = open(t);
+  const result = await run("a", {
+    code: "export default async (_, host) => { host.large(); await host.small(); return 1; }",
+    host: { large: () => new Uint8Array(50 << 20), small: () => 1 },
+  });
+  assert.equal(result.status, "ok");
+  const next = await run("a", { input: "next" });
+  assert.ok(next.status === "ok" && next.value === "next");
+  assert.equal(workers().length, 1);
+});
+
+test("a stopped process with large answers: they wait here, and the socket holds little", time, async (t) => {
+  const { run } = open(t);
+  let stopped = 0;
+  let calls = 0;
+  const result = run("a", {
+    code: "export default async (_, host) => (await Promise.all(Array.from({ length: 100 }, (_, i) => host.call(i)))).length",
+    limits: { hostCalls: 4, buffersMiB: 1024 },
+    host: {
+      call: () => {
+        if (calls++ === 0) stopped = kill("SIGSTOP");
+        return new Uint8Array(1 << 20);
+      },
+    },
+  });
+  await until(() => calls > 0);
+  await sleep(500);
+  // An answered call is open until the pipe has its answer.
+  assert.equal(calls, 4);
+  process.kill(stopped, "SIGCONT");
+  assert.equal((await result).status, "ok");
+  assert.equal(calls, 100);
+});
+
+/** V8 looks for no stop inside this. */
+const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+
+test("a program that ignores its stop costs its process, but not the runs beside it or after it", time, async (t) => {
+  const { run } = open(t);
+  const slow = () => sleep(2_500, "beside");
+  const beside = run("a", { code: CALL, host: { call: slow } });
+  const limits = { wallMs: 200 };
+  const deaf = run("a", { code: DEAF, limits });
+  // They come at every moment, also while the worker says that it is leaving.
+  let stop = false;
+  const others: string[] = [];
+  const chain = async () => {
+    while (!stop) others.push((await run("a", { input: 1 })).status);
+  };
+  const chains = [chain(), chain(), chain()];
+  const result = await deaf;
+  assert.ok(result.status === "limit" && result.limit === "wall", result.status);
+  assert.equal((await run("a")).status, "ok");
+  assert.equal(workers().length, 2);
+  stop = true;
+  await Promise.all(chains);
+  assert.ok(others.length > 10 && others.every((status) => status === "ok"));
+  const last = await beside;
+  assert.ok(last.status === "ok" && last.value === "beside");
+  await until(() => workers().length === 1);
+});
+
+test("the worker processes end with the service, also one with a program in a loop", time, async () => {
+  const script = `
+    import { Isotape } from "isotape";
+    import { workers } from "./processes.ts";
+    const isotape = new Isotape();
+    await isotape.run({ tenant: "a", code: "export default 1" });
+    void isotape.run({ tenant: "b", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
+    setTimeout(() => console.log(workers().join()), 200);
+  `;
+  const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: import.meta.dirname,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const [line] = (await once(service.stdout, "data")) as [Buffer];
+  const ids = line.toString().trim().split(",").map(Number);
+  assert.equal(ids.length, 2);
+  service.kill("SIGKILL");
+  const lives = (id: number) => {
+    try {
+      return process.kill(id, 0);
+    } catch {
+      return false;
+    }
+  };
+  await until(() => !ids.some(lives));
+});

@@ -1,0 +1,239 @@
+/** Who runs where, and when: with the real worker. */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { test } from "node:test";
+import { Isotape } from "isotape";
+import { readPoolOptions, readRunOptions } from "../src/options.ts";
+import { Pool } from "../src/pool.ts";
+import { open } from "./open.ts";
+import { until, workers } from "./processes.ts";
+
+const time = { timeout: 30_000 };
+test("each tenant has a process of its own, and keeps it", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  const [first] = workers();
+  await Promise.all([run("a"), run("a"), run("b")]);
+  assert.equal(workers().length, 2);
+  await run("a");
+  assert.ok(workers().includes(first!));
+  assert.equal(workers().length, 2);
+});
+
+test("in `shared-process` all have one", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  const results = await Promise.all(["a", "b", "c", "a"].map((tenant) => run(tenant, { input: tenant })));
+  assert.deepEqual(results.map((result) => result.status === "ok" && result.value), ["a", "b", "c", "a"]);
+  assert.equal(workers().length, 1);
+});
+
+test("runs over `maxRuns` wait, first come first served", time, async (t) => {
+  const { busy } = open(t, { maxRuns: 1 });
+  const ended: number[] = [];
+  const results = await Promise.all(
+    [0, 1, 2, 3, 4].map(async (i) => {
+      const result = await busy(`tenant ${i % 2}`, 50);
+      ended.push(i);
+      return result;
+    }),
+  );
+  assert.deepEqual(ended, [0, 1, 2, 3, 4]);
+  for (const [i, result] of results.entries()) {
+    assert.ok(result.status === "limit" && result.usage.waitedMs >= i * 50 && result.usage.wallMs < 1000);
+  }
+});
+
+test("a tenant at its own maximum does not hold back the others", time, async (t) => {
+  const { run, busy } = open(t, { maxRunsPerTenant: 1 });
+  const ended: string[] = [];
+  const note = (name: string, result: Promise<unknown>) => result.then(() => ended.push(name));
+  await Promise.all([note("a1", busy("a", 1000)), note("a2", run("a")), note("b", run("b"))]);
+  assert.deepEqual(ended, ["b", "a1", "a2"]);
+});
+
+test("runs whose heaps do not fit into one process wait", time, async (t) => {
+  const { busy, run } = open(t);
+  const limits = { wallMs: 300, cpuMs: 300, heapMiB: 2048 };
+  const [, second, small] = await Promise.all([
+    busy("a", 300, { limits }),
+    busy("a", 300, { limits }),
+    // It would fit, but the one before it might wait for ever if later ones went first.
+    run("a", { limits: { heapMiB: 8 } }),
+  ]);
+  assert.ok(second!.status === "limit" && second!.usage.waitedMs >= 300);
+  assert.ok(small!.status === "ok" && small!.usage.waitedMs >= 300);
+});
+
+test("a new tenant gets the place of the longest idle process", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 2 });
+  await run("a");
+  const [a] = workers();
+  await run("b");
+  const b = workers().find((id) => id !== a)!;
+  await run("a");
+  assert.equal((await run("c")).status, "ok");
+  assert.ok(workers().includes(a!) && !workers().includes(b));
+  assert.equal(workers().length, 2);
+});
+
+test("a tenant that always has a next run does not keep its process from the others", time, async (t) => {
+  const { busy, run } = open(t, { maxProcesses: 1 });
+  let done = false;
+  let most = 0;
+  const chain = async () => {
+    while (!done) {
+      await busy("a", 30);
+      most = Math.max(most, workers().length);
+    }
+  };
+  // Two at a time, so that one always runs when the other ends.
+  const chains = [chain(), new Promise((resolve) => setTimeout(resolve, 15)).then(chain)];
+  await run("a");
+  const others = await Promise.all([run("b"), run("c")]);
+  done = true;
+  assert.deepEqual(others.map(({ status }) => status), ["ok", "ok"]);
+  await Promise.all(chains);
+  assert.equal(most, 1);
+});
+
+test("an idle process ends after `idleProcessMs`, at once with 0", time, async (t) => {
+  const { run } = open(t, { idleProcessMs: 0 });
+  await run("a");
+  await until(() => workers().length === 0);
+
+  const { run: later } = open(t, { idleProcessMs: 200 });
+  await later("a");
+  assert.equal(workers().length, 1);
+  await until(() => workers().length === 0);
+  assert.equal((await later("a")).status, "ok");
+});
+
+test("`run` has copied its input when it returns, also for a run that waits", time, async (t) => {
+  const { busy, run } = open(t, { maxRuns: 1 });
+  const first = busy("a", 50);
+  const input = { list: [1], raw: new Uint8Array([1]) };
+  const modules = { m: "export default 'before'" };
+  const second = run("a", {
+    code: "import m from 'm'; export default (x) => [x, m]",
+    input,
+    modules,
+  });
+  input.list.push(2);
+  input.raw[0] = 2;
+  modules.m = "export default 'after'";
+  await first;
+  const result = await second;
+  assert.deepEqual(result.status === "ok" && result.value, [{ list: [1], raw: new Uint8Array([1]) }, "before"]);
+});
+
+test("a run cancelled before it starts resolves at once", time, async (t) => {
+  const { busy, run } = open(t, { maxRuns: 1 });
+  const nothing = { stdout: "", stderr: "", truncated: false };
+  const before = await run("a", { signal: AbortSignal.abort() });
+  assert.ok(before.status === "cancelled");
+  assert.deepEqual(before.output, nothing);
+  assert.deepEqual(workers(), []);
+
+  const first = busy("a", 500);
+  const controller = new AbortController();
+  const waiting = run("a", { signal: controller.signal });
+  const last = run("a");
+  setTimeout(() => controller.abort(), 50);
+  const result = await waiting;
+  assert.equal(workers().length, 1);
+  assert.ok(result.status === "cancelled" && result.usage.waitedMs >= 40 && result.usage.waitedMs < 400);
+  assert.deepEqual([result.usage.wallMs, result.usage.cpuMs], [0, 0]);
+  assert.equal((await first).status, "limit");
+  assert.equal((await last).status, "ok");
+  // After the end it changes nothing, and nothing of us listens any more.
+  controller.abort();
+});
+
+test("`close` lets accepted runs finish, waiting ones too, and leaves no process", time, async (t) => {
+  const { isotape, busy, run } = open(t, { maxRuns: 1 });
+  const runs = [busy("a", 200), run("a", { input: 1 }), run("b", { input: 2 })];
+  let closed = false;
+  const closing = [isotape.close(), isotape.close()].map((close) => close.then(() => (closed = true)));
+  await assert.rejects(run("a"), { code: "ISOTAPE_CLOSED" });
+  const results = await Promise.all(runs);
+  assert.deepEqual(results.map(({ status }) => status), ["limit", "ok", "ok"]);
+  await Promise.all(closing);
+  assert.equal(closed, true);
+  assert.deepEqual(workers(), []);
+  await isotape.close();
+});
+
+test("`close` with nothing done, with idle processes, and by `await using`", time, async () => {
+  await new Isotape().close();
+  {
+    await using isotape = new Isotape();
+    await isotape.run({ tenant: "a", code: "export default 1" });
+    assert.equal(workers().length, 1);
+  }
+  assert.deepEqual(workers(), []);
+});
+
+test("a second `close` may cancel what the first waits for", time, async (t) => {
+  const { isotape, busy, run } = open(t, { maxRuns: 1 });
+  const first = busy("a", 100);
+  const waiting = [run("a"), run("b")];
+  const closing = isotape.close();
+  void isotape.close({ cancelRuns: true });
+  for (const result of await Promise.all(waiting)) assert.equal(result.status, "cancelled");
+  await first;
+  await closing;
+  assert.deepEqual(workers(), []);
+});
+
+test("idle processes do not keep the service alive", time, () => {
+  const script = `
+    import { Isotape } from "isotape";
+    const isotape = new Isotape();
+    const { value } = await isotape.run({ tenant: "a", code: "export default 7" });
+    process.on("exit", () => console.log(value));
+  `;
+  const args = ["--input-type=module", "-e", script];
+  const { stdout, stderr, status, signal } = spawnSync(process.execPath, args, {
+    encoding: "utf8",
+    cwd: import.meta.dirname,
+    timeout: 10_000,
+  });
+  assert.deepEqual({ stdout, stderr, status, signal }, { stdout: "7\n", stderr: "", status: 0, signal: null });
+});
+
+test("a run that waits for a process keeps the service alive until it is done", time, () => {
+  const script = `
+    import { Isotape } from "isotape";
+    const isotape = new Isotape({ maxProcesses: 1 });
+    await isotape.run({ tenant: "a", code: "export default 7" });
+    const { value } = await isotape.run({ tenant: "b", code: "export default 8" });
+    console.log(value);
+    await isotape.close();
+    console.log("closed");
+  `;
+  const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    cwd: import.meta.dirname,
+    timeout: 10_000,
+  });
+  assert.deepEqual({ stdout, status }, { stdout: "8\nclosed\n", status: 0 });
+});
+
+test("a worker that cannot start rejects the runs, each once, and `close` still ends", time, async () => {
+  const pool = new Pool(readPoolOptions({ maxRuns: 2 }), "/nowhere/isotape-worker");
+  const run = (signal?: AbortSignal) =>
+    pool.run(readRunOptions({ tenant: "a", code: "", ...(signal === undefined ? {} : { signal }) }));
+  const problem = {
+    name: "IsotapeError",
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: "A worker process could not start. spawn /nowhere/isotape-worker ENOENT",
+  };
+  const controller = new AbortController();
+  const cancelled = run(controller.signal);
+  const failed = [run(), run(), run()];
+  controller.abort();
+  for (const result of failed) await assert.rejects(result, problem);
+  assert.equal((await cancelled).status, "cancelled");
+  await assert.rejects(run(), problem);
+  await pool.close(false);
+});

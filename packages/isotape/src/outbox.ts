@@ -1,0 +1,90 @@
+import type { Writable } from "node:stream";
+import type { Frame } from "./protocol/index.ts";
+
+/** A message on its way to a worker. */
+export interface Outgoing {
+  /** Whether the pipe has been given all of it. */
+  readonly sent: boolean;
+}
+
+interface Entry extends Outgoing {
+  readonly frames: readonly Frame[];
+  readonly onSent: (() => void) | undefined;
+  sent: boolean;
+  next: number;
+  /** Messages that have to be sent before this one. */
+  waitsFor: number;
+  followers: Entry[] | undefined;
+}
+
+/**
+ * Writes messages to one pipe. Their frames take turns, so a large message holds up no other. Little is
+ * given to the pipe ahead of time: what waits here can still be overtaken, what the pipe has cannot.
+ */
+export class Outbox {
+  readonly #pipe: Writable;
+  /** Messages that may go now, each with a frame to write. */
+  readonly #turns: Entry[] = [];
+  #scheduled = false;
+  #closed = false;
+  /** Since when the pipe has taken nothing, in the time of `performance.now()`. */
+  fullSince: number | undefined;
+
+  constructor(pipe: Writable) {
+    this.#pipe = pipe;
+    pipe.on("drain", () => {
+      this.fullSince = undefined;
+      this.#write();
+    });
+  }
+
+  /**
+   * `after` are the messages it must not overtake. `onSent` is called when the pipe is given the last of
+   * it, before the worker can have read that.
+   */
+  send(frames: readonly Frame[], after: readonly (Outgoing | undefined)[], onSent?: () => void): Outgoing {
+    const entry: Entry = { frames, onSent, sent: false, next: 0, waitsFor: 0, followers: undefined };
+    if (this.#closed) return entry;
+    for (const other of after as readonly (Entry | undefined)[]) {
+      if (other === undefined || other.sent) continue;
+      entry.waitsFor++;
+      (other.followers ??= []).push(entry);
+    }
+    if (entry.waitsFor === 0) this.#turns.push(entry);
+    if (!this.#scheduled) {
+      // Everything that is sent in one go shares a system call.
+      this.#scheduled = true;
+      process.nextTick(this.#write);
+    }
+    return entry;
+  }
+
+  /** Nothing is written any more. */
+  close(): void {
+    this.#closed = true;
+    this.#turns.length = 0;
+  }
+
+  readonly #write = (): void => {
+    this.#scheduled = false;
+    if (this.#closed) return;
+    const pipe = this.#pipe;
+    pipe.cork();
+    while (this.#turns.length > 0 && !pipe.writableNeedDrain) {
+      const entry = this.#turns.shift()!;
+      for (const piece of entry.frames[entry.next++]!) pipe.write(piece);
+      if (entry.next < entry.frames.length) this.#turns.push(entry);
+      else this.#done(entry);
+    }
+    pipe.uncork();
+    if (pipe.writableNeedDrain) this.fullSince ??= performance.now();
+  };
+
+  #done(entry: Entry): void {
+    entry.sent = true;
+    entry.onSent?.();
+    for (const follower of entry.followers ?? []) {
+      if (--follower.waitsFor === 0) this.#turns.push(follower);
+    }
+  }
+}
