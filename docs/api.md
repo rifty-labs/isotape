@@ -408,11 +408,12 @@ export interface Limits {
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
-  code stays far below: running the 9 MB TypeScript compiler takes 20 to 30 MiB. One thing can surprise you:
-  a single function that is very large and runs often. V8 takes four times the memory to compile one twice
-  the size. A generated function with 500 variables and as many `if`s took 160 MiB, and one with 1000 more
-  than is allowed. Split such a function. Another is text of more than about 125 MB from one
-  `JSON.stringify`: V8 holds it twice while it grows.
+  code stays far below: running the 9 MB TypeScript compiler takes 20 to 30 MiB. Two things can surprise
+  you. One is a single function that is very large and runs often. V8 takes four times the memory to compile
+  one twice the size. A generated function with 500 variables and as many `if`s took 160 MiB, and one with
+  1000 more than is allowed. Split such a function. Large JSON is another: one array of more than about 8
+  million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one `JSON.stringify`,
+  passes the bound, because V8 holds a list twice while it grows. Do it in parts.
 - **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
   `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
   whoever took the last of it. In the default placement all programs of a process are one tenant's.
@@ -451,8 +452,8 @@ export interface Limits {
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
-  entries: isotape needs working memory for each while it builds it, and more than about that many numbers
-  or strings fit into no program's memory, whatever its `heapMiB`. In parts of a million they do. An answer
+  entries: isotape needs working memory for each while it builds it, and about that many numbers or
+  texts already pass what a program may hold, whatever its `heapMiB`. In parts of a million they fit. An answer
   whose bytes do not fit `buffersMiB` makes that call reject with a `RangeError`; one that does not fit
   `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or

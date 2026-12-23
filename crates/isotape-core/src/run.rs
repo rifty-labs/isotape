@@ -709,6 +709,30 @@ pub(crate) mod tests {
         assert_eq!(hears.iter().collect::<Vec<_>>(), ["worn out", "ended"]);
     }
 
+    /// What `valueBytes` lets through fits: every element costs 40 bytes there and one handle here.
+    #[test]
+    fn a_long_result_takes_one_handle_for_each_element() {
+        if !is_alone("run::tests::a_long_result_takes_one_handle_for_each_element") {
+            return;
+        }
+        const LENGTH: i32 = 600_000;
+        let mut message = Vec::with_capacity(LENGTH as usize + 100);
+        assert!(with_6_mib_left(move |scope, control| {
+            // Elements that are `undefined` are looked at once more: they could be holes.
+            let list = v8::Array::new(scope, LENGTH);
+            let undefined = v8::undefined(scope).into();
+            for index in 0..LENGTH as u32 {
+                v8::scope!(let scope, scope);
+                list.set_index(scope, index, undefined).unwrap();
+            }
+            let written = codec::walk(scope, control, |values| {
+                let value = values.own(list.into());
+                isotape_protocol::write_value(&mut message, values, &value, u32::MAX).is_ok()
+            });
+            written && !control.memory.is_over()
+        }));
+    }
+
     /// Whether this is a process for the test `name` alone, a path from the root of the crate. If not, runs it
     /// in one: nothing begins any more in a process that has lost a thread or is worn out, and other tests of
     /// this one want to run programs.
