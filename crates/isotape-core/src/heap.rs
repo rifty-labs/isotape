@@ -226,3 +226,24 @@ impl Drop for Hold {
         CHANGED.notify_all();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: usize = 16 << 20;
+
+    #[test]
+    fn a_run_does_not_wait_for_those_accepted_after_it() {
+        let run = Claim::new(SMALL).unwrap();
+        let _later = Hold::new();
+        assert!(run.take(|| false).is_some());
+    }
+
+    #[test]
+    fn a_run_that_never_got_a_thread_keeps_no_place() {
+        let large = || Claim::new(2 << 30).unwrap();
+        drop(large());
+        assert!(large().take(|| false).is_some());
+    }
+}

@@ -986,5 +986,13 @@ mod tests {
         }
         let (all, worked) = (clock.now() - began, running.control.worked(clock) - worked);
         assert!(worked < all / 2, "{worked:?} of {all:?}");
+
+        // And when it is over.
+        const WORK: Duration = Duration::from_millis(20);
+        let (began, worked) = (clock.now(), running.control.worked(clock));
+        while clock.now() - began < WORK {
+            std::hint::spin_loop();
+        }
+        assert!(running.control.worked(clock) - worked >= WORK);
     }
 }
