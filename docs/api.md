@@ -572,8 +572,8 @@ const result = await isotape.run({
   when the setup deleted them. Look them up on first use; to take them away from programs, delete them in
   the run, before the program's code. Do not assign to these names in the setup. V8 adds its own all the
   same: a program can still reach the real `WebAssembly`, and a filled-in `Iterator` function makes V8 fail.
-- **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`,
-  timers still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error`, `Iterator`,
+- **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`, an
+  `ArrayBuffer` with a `maxByteLength` of 4 GiB or more, timers still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error`, `Iterator`,
   `Iterator.prototype` or `globalThis`. Do those on first use too. V8 has more it cannot keep, and it
   ends the process when it meets one, some only when it loads the state again. So `prepare` also loads
   the state once. It rejects `ISOTAPE_SETUP_FAILED` for all of these, for an error in the setup, and for
@@ -735,8 +735,9 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 It works as in a browser, with these differences:
 
 - **Compiled code and what V8 needs to compile it** count toward the 256 MiB of working memory, see
-  [Limits](#limits). A module that would not fit is refused with a `RangeError`. If the machine code
-  grows past it later, the run ends with `limit: 'memory'`. **Machine code counts until the program ends, also
+  [Limits](#limits). isotape looks at a module before V8 does: one that is too large to keep is refused with a
+  `RangeError`. What it takes to check, compile and optimize it shows only while V8 is at it. If that passes the
+  bound, the run ends with `limit: 'memory'`, also during `WebAssembly.validate`. **Machine code counts until the program ends, also
   of modules that are gone:** compile a module once and make instances of it, not the same module again and again.
 - **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types. One
   more is a `RangeError` that says which. Attempts count: `WebAssembly.validate` as compiling, a module or an

@@ -199,12 +199,14 @@ thread_local! {
 
 /// While it lives, buffers made on this thread are charged to one budget.
 pub(crate) struct Owner {
-    budget: Arc<Budget>,
+    /// From `Arc::into_raw`, and given back in `drop`. A pointer also keeps this on its thread.
+    budget: *const Budget,
 }
 
 impl Owner {
     pub(crate) fn enter(budget: Arc<Budget>) -> Self {
-        OWNER.set(Arc::as_ptr(&budget));
+        let budget = Arc::into_raw(budget);
+        OWNER.set(budget);
         Self { budget }
     }
 }
@@ -212,11 +214,13 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         OWNER.set(ptr::null());
+        // SAFETY: the count that `enter` took, given back once. Nothing reads `budget` afterwards.
+        let budget = unsafe { Arc::from_raw(self.budget) };
         // Only this thread has added to it. The isolate is gone, and with it most modules.
-        if self.budget.code.load(Ordering::Relaxed) > 0 {
+        if budget.code.load(Ordering::Relaxed) > 0 {
             let _entries = CODE.lock();
-            self.budget.is_gone.store(true, Ordering::Relaxed);
-            let left = self.budget.code.load(Ordering::Relaxed);
+            budget.is_gone.store(true, Ordering::Relaxed);
+            let left = budget.code.load(Ordering::Relaxed);
             CODE_LEFT.fetch_add(left, Ordering::Relaxed);
         }
     }
@@ -263,9 +267,9 @@ pub(crate) fn reserved(start: usize, len: usize) {
         owner.refused();
         return;
     }
-    let owner: *const Budget = owner;
-    // SAFETY: `owner` is the `Budget` inside a live `Arc`, see `owner()`. The table holds the
-    // count this adds until `freed`.
+    let owner = OWNER.get();
+    // SAFETY: it comes from `Arc::into_raw` in `Owner::enter`, and that `Owner` is still there. The table holds
+    // the count this adds until `freed`.
     unsafe { Arc::increment_strong_count(owner) };
     BUFFERS.len.fetch_add(1, Ordering::Relaxed);
     BUFFERS.lock().insert(
@@ -337,7 +341,7 @@ pub(crate) fn reserved_for_code(start: usize, len: usize) {
         return;
     };
     owner.code.fetch_add(len, Ordering::Relaxed);
-    let owner: *const Budget = owner;
+    let owner = OWNER.get();
     // SAFETY: as in `reserved`.
     unsafe { Arc::increment_strong_count(owner) };
     CODE.len.fetch_add(1, Ordering::Relaxed);
