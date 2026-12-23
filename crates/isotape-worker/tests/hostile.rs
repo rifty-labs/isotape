@@ -1140,15 +1140,15 @@ fn console_stays_within_the_limits() {
         "[String: <268435456 characters>] [ [String: <10001 characters>] ]\n"
     );
 
-    // Nothing is listed for a line that is full, also if the last word just fitted.
-    for (printed, output_bytes) in [
-        ("[e]", 4),
-        ("[e]", "[ [Error: xxx]".len()),
-        ("f", "[Function: f]".len()),
+    // V8 lists nothing for a line that is full, also if the last word just fitted.
+    for (printed, begin) in [
+        ("[e]", "[ [E"),
+        ("[e]", "[ [Error: xxx]"),
+        ("f", "[Function: f]"),
     ] {
         let ended = hostile_job(&Job {
             heap_mib: 16,
-            output_bytes: output_bytes as u32,
+            output_bytes: begin.len() as u32,
             ..Job::script(&format!(
                 "const e = new Error('xxx'), f = () => 1;
                  for (let i = 0; i < 400000; i++) {{ e[i] = i; f[i] = i }}
@@ -1156,8 +1156,8 @@ fn console_stays_within_the_limits() {
             ))
         });
         ended.assert_value("1");
-        assert!(ended.truncated, "{printed}");
-        assert_eq!(ended.stdout.len(), output_bytes, "{printed}");
+        assert!(ended.truncated, "{begin}");
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), begin);
     }
 }
 

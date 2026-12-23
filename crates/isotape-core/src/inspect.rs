@@ -99,6 +99,12 @@ impl Line {
         self.bytes.len() == self.room
     }
 
+    /// Whether nothing more of a value can be shown. To be asked before V8 is asked for anything large. If
+    /// the last word just fitted, the end of the line does not, and says that the line was cut.
+    fn is_over(&self, control: &Control) -> bool {
+        self.cut || self.is_full() || control.is_stopped()
+    }
+
     /// Once something was cut, nothing more is added: what is kept is a beginning.
     pub(crate) fn push(&mut self, text: &str) {
         if self.cut {
@@ -158,7 +164,7 @@ impl Line {
         value: v8::Local<v8::Value>,
         around: Option<&Around<'_>>,
     ) {
-        if self.cut || control.is_stopped() {
+        if self.is_over(control) {
             return;
         }
         if let Ok(object) = value.try_cast::<v8::Object>() {
@@ -392,7 +398,7 @@ impl Line {
             list = List::new("", "");
         }
         for name in ["cause", "errors"] {
-            if self.cut || control.is_stopped() {
+            if self.is_over(control) {
                 return;
             }
             v8::scope!(let scope, scope);
@@ -484,7 +490,7 @@ impl Line {
         let shown = length.min(MOST as usize) as u32;
         let mut holes = 0;
         for index in 0..=shown {
-            if self.cut || control.is_stopped() {
+            if self.is_over(control) {
                 return;
             }
             v8::scope!(let scope, scope);
@@ -526,13 +532,16 @@ impl Line {
         around: &Around<'_>,
         list: &mut List,
     ) {
+        if self.is_over(control) {
+            return;
+        }
         let (Some(entries), pairs) = around.object.preview_entries(scope) else {
             return;
         };
         let step = if pairs { 2 } else { 1 };
         let count = entries.length() / step;
         for index in 0..count.min(MOST) {
-            if self.cut || control.is_stopped() {
+            if self.is_over(control) {
                 return;
             }
             v8::scope!(let scope, scope);
@@ -562,8 +571,7 @@ impl Line {
         around: &Around<'_>,
         list: &mut List,
     ) {
-        // If the last word just fitted, the end of the line does not, and says that the line was cut.
-        if self.cut || self.is_full() || control.is_stopped() {
+        if self.is_over(control) {
             return;
         }
         let object = around.object;
@@ -593,7 +601,7 @@ impl Line {
         let first = if has_elements { 0 } else { characters };
         let count = names.length().saturating_sub(first);
         for index in 0..count.min(MOST) {
-            if self.cut || control.is_stopped() {
+            if self.is_over(control) {
                 return;
             }
             v8::scope!(let scope, scope);
@@ -724,4 +732,62 @@ fn bytes_of(object: v8::Local<v8::Object>) -> Option<usize> {
     }
     let view = object.try_cast::<v8::DataView>().ok()?;
     Some(view.byte_length())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Such a list is as large as the object, however little room there is.
+    #[test]
+    fn v8_lists_nothing_for_a_line_that_is_full() {
+        /// V8 counts whole pieces of its heap. Each list here takes more.
+        const LITTLE: u64 = 1 << 20;
+        crate::engine::start(crate::engine::abort);
+        let isolate = &mut v8::Isolate::new(Default::default());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let control = Control::new(Duration::MAX, Duration::MAX);
+        for (source, begin) in [
+            ("[map]", "[ Map(400000) "),
+            ("[new Set(map)]", "[ Set(400000) "),
+            (
+                "[new Error('a', { cause: map })]",
+                "[ [Error: a] { cause: Map(400000) ",
+            ),
+            ("[many]", "[ "),
+            ("[Object.assign(new Error('a'), many)]", "[ [Error: a]"),
+            ("[Object.assign(() => 1, many)]", "[ [Function (anonymous)]"),
+            ("[Object.assign(new Number(5), many)]", "[ [Number: 5]"),
+        ] {
+            let source = format!(
+                "{{ const list = Array.from({{ length: 400000 }}, (_, i) => i);
+                   const map = new Map(list.entries()), many = Object.assign({{}}, list); {source} }}"
+            );
+            let source = v8::String::new(scope, &source).unwrap();
+            let value = v8::Script::compile(scope, source, None)
+                .and_then(|script| script.run(scope))
+                .unwrap();
+            let mut allocated = |room| {
+                let before = scope.get_heap_statistics().total_allocated_bytes();
+                let mut line = Line::new(room);
+                line.argument(scope, &control, value);
+                let after = scope.get_heap_statistics().total_allocated_bytes();
+                (line, after - before)
+            };
+            for room in 1..=begin.len() {
+                let (line, bytes) = allocated(room);
+                assert_eq!(line.bytes(), &begin.as_bytes()[..room]);
+                assert!(
+                    bytes < LITTLE,
+                    "{begin}: {bytes} bytes for a line of {room}"
+                );
+            }
+            let (_, bytes) = allocated(begin.len() + 1);
+            assert!(bytes > LITTLE, "{begin}: {bytes} bytes for the list");
+        }
+    }
 }

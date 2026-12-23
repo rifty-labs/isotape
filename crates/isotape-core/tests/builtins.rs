@@ -790,24 +790,39 @@ fn a_handler_for_rejections_is_called_instead_of_the_end() {
         ended.assert_error(error);
         assert_eq!(ended.stdout, b"", "{code}");
     }
-    // While the module still waits, nobody knows yet that this will be the result. What it waits for in the
-    // same microtasks does not count.
-    for (wait, told) in [
-        ("setTimeout(done, 0)", "told\n"),
-        ("queueMicrotask(done)", ""),
+    // Whether a promise is the result yet when the microtasks have run.
+    for (code, error, told) in [
+        (
+            "export default Promise.reject(new Error('result')); await new Promise((done) => setTimeout(done, 0))",
+            "Error: result",
+            "told\n",
+        ),
+        (
+            "export default Promise.reject(new Error('result')); await new Promise((done) => queueMicrotask(done))",
+            "Error: result",
+            "",
+        ),
+        (
+            "let fail; export default new Promise((_, no) => { fail = no });
+             await new Promise((done) => setTimeout(() => { fail(new Error('result')); done() }, 0))",
+            "Error: result",
+            "",
+        ),
+        (
+            "export default Promise.reject(new Error('no result')); throw new Error('module')",
+            "Error: module",
+            "told\n",
+        ),
+        (
+            "const early = Promise.reject(new Error('early')); export default () => early",
+            "Error: early",
+            "told\n",
+        ),
     ] {
-        let ended = run(&format!(
-            "{handled} export default Promise.reject(new Error('result')); await new Promise((done) => {wait})"
-        ));
-        ended.assert_error("Error: result");
-        assert_eq!(String::from_utf8_lossy(&ended.stdout), told, "{wait}");
+        let ended = run(&format!("{handled} {code}"));
+        ended.assert_error(error);
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), told, "{code}");
     }
-    // Neither is it the result if the module fails.
-    let ended = run(&format!(
-        "{handled} export default Promise.reject(new Error('no result')); throw new Error('module')"
-    ));
-    ended.assert_error("Error: module");
-    assert_eq!(ended.stdout, b"told\n");
     run("isotape.onUnhandledRejection(); export default 1").assert_error(
         "TypeError: isotape.onUnhandledRejection: the first argument must be a function",
     );
