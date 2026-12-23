@@ -150,6 +150,26 @@ fn a_flood_of_rejected_promises_reaches_the_heap_limit() {
     assert_limit(&report, "heap");
 }
 
+/// It keeps about 97% of what fits and makes garbage for ever, so V8 collects all the time. Only
+/// the wall time ends it: how full a heap is does not depend on how long collecting takes.
+#[test]
+fn garbage_just_below_the_heap_limit_reaches_the_wall_time() {
+    let report = hostile(
+        "3000",
+        "const kept = [];
+         for (let i = 0; i < 57300; i++) {
+           const part = [];
+           for (let j = 0; j < 32; j++) part.push({ a: i, b: j, c: null });
+           kept.push(part);
+         }
+         while (true) {
+           const passing = [];
+           for (let i = 0; i < 20000; i++) passing.push({ value: i });
+         }",
+    );
+    assert_limit(&report, "wall-time");
+}
+
 /// Without the compiler flags in `engine.rs` this fails about one time in four, not always:
 /// V8's own threads must find the heap full at the moment they finish. Hence the many programs,
 /// each with a little more on its heap.
