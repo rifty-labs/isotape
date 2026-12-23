@@ -217,18 +217,21 @@ fn a_snapshot_that_defines_what_v8_adds_later_is_refused() {
 
 #[test]
 fn writes_to_shared_bytes_stay_in_the_run() {
-    let bytes = SharedBytes::new(&[7; 10_000]).unwrap();
+    // Three pages of 16 KiB, as macOS has them, the last one not full.
+    let bytes = SharedBytes::new(&[7; 40_000]).unwrap();
     let program = Program::new(
-        "const b = isotape.sharedBytes('b'), before = [b[0], b[9999], b.length];
+        "const b = isotape.sharedBytes('b'), before = [b.every((x) => x === 7), b.length];
+         b[39999] = 1;
+         const onePage = [b[0], b[39999]];
          b.fill(1);
-         export default [before, b[0], isotape.sharedBytes('b') === b, isotape.sharedBytes('c') === undefined]",
+         export default [before, onePage, b[0], isotape.sharedBytes('b') === b, isotape.sharedBytes('c') === undefined]",
     )
     .shared_bytes("b", &bytes);
     std::thread::scope(|threads| {
         for _ in 0..4 {
             threads.spawn(|| {
                 for _ in 0..5 {
-                    assert_value(&program, "[[7,7,10000],1,true,true]");
+                    assert_value(&program, "[[true,40000],[7,1],1,true,true]");
                 }
             });
         }

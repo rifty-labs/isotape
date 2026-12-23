@@ -18,6 +18,9 @@ use crate::scenarios::{Measure, Program, Scenario};
 
 /// One way to run programs.
 trait Side: Sized {
+    /// What it starts V8 with.
+    const FLAGS: &'static [&'static str];
+
     type Program;
 
     /// Everything a consumer does once, not per run. Nothing here is measured, except in the
@@ -35,6 +38,9 @@ trait Side: Sized {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub version: String,
+    /// The flags the engine has set. Two engines that say the same must have the same
+    /// `cache_tag`.
+    pub flags: Vec<String>,
     /// What V8 stamps a code cache with. It differs when the version, the processor features V8
     /// uses, or a flag that changes compiled code differ, but not for every flag.
     pub cache_tag: u32,
@@ -45,6 +51,7 @@ pub struct Identity {
 pub fn serve(side: &str) -> Result<(), String> {
     match side {
         "bare" => serve_as::<bare::Bare>(),
+        "bare-default-flags" => serve_as::<bare::DefaultFlags>(),
         "isotape-core" => serve_as::<isotape_core::IsotapeCore>(),
         _ => Err(format!("there is no engine {side}")),
     }
@@ -64,7 +71,7 @@ fn serve_as<S: Side>() -> Result<(), String> {
     for line in lines {
         let line = line.map_err(broken)?;
         let answer = if line == "identity" {
-            serde_json::to_string(&identity())
+            serde_json::to_string(&identity(S::FLAGS))
         } else {
             let count = line.parse().map_err(|_| format!("no command: {line}"))?;
             let samples: Vec<f64> = (0..count).map(|_| sampler.sample(&mut side)).collect();
@@ -130,12 +137,13 @@ fn time<S: Side>(side: &mut S, (program, expected): &(S::Program, Value)) -> f64
 }
 
 /// The driver asks after a run, so the side has started V8 with its own flags by then.
-fn identity() -> Identity {
+fn identity(flags: &[&str]) -> Identity {
     const ASKED: usize = 16 * 1024 * 1024 * 1024;
     let params = v8::CreateParams::default().heap_limits(0, ASKED);
     let mut isolate = v8::Isolate::new(params);
     Identity {
         version: v8::V8::get_version().into(),
+        flags: flags.iter().map(|&flag| flag.into()).collect(),
         cache_tag: v8::script_compiler::cached_data_version_tag(),
         heap_ceiling: isolate.get_heap_statistics().heap_size_limit(),
     }

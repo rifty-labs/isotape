@@ -1,16 +1,21 @@
 //! Everything that differs between operating systems. A new platform is a new file here with
-//! the same items.
+//! the same items as `linux.rs`.
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{
-    Printer, Semaphore, SharedMemory, ThreadClock, catch_overflows, fill_random, guard_stack,
-    take_c_output,
-};
+mod printed;
+mod stack;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod system;
 
+pub(crate) use printed::{Printer, take_c_output};
 #[cfg(test)]
-pub(crate) use linux::stack_left;
+pub(crate) use stack::stack_left;
+pub(crate) use stack::{catch_overflows, guard_stack};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use system::{Semaphore, SharedMemory, ThreadClock, fill_random};
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("isotape-core runs on Linux only for now: src/sys has no file for this system");
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!(
+    "isotape-core runs on Linux and macOS only for now: src/sys has no file for this system"
+);

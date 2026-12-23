@@ -61,7 +61,8 @@ pub trait Outlet: Send + Sync + 'static {
 
     /// The program does not stop, or V8 cannot go on with it. Its thread and its memory are lost
     /// until the process ends, so **the process has to end soon**. Until then the other runs go
-    /// on, and those that start end as "not begun". Comes before `ended`, and only then.
+    /// on, and those that start end as "not begun". Comes before the `ended` of such a program. Can
+    /// come more than once, and after `ended` if the thread is lost while the isolate is taken down.
     ///
     /// Three kinds of program do this. One fills the heap or the stack inside a single call of V8's
     /// own code, such as `JSON.parse` of a very long text. One asks for an array that is too long

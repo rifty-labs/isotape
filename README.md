@@ -258,8 +258,9 @@ holds the experiment this grew from; it is not the product. MIT license.
 
 ## Build and test
 
-Needs linux-x64 with glibc, [rustup](https://rustup.rs), Node 24.14.1 or newer and pnpm. The
-first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it.
+Needs linux-x64 with glibc or macOS-arm64, [rustup](https://rustup.rs), Node 24.14.1 or newer and
+pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. There is no
+sandbox for macOS yet.
 
 ```sh
 cargo test                    # the Rust crates, against real V8

@@ -1,12 +1,13 @@
-use std::cell::{Cell, UnsafeCell};
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void};
 use std::fs::File;
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::time::Duration;
+
+use super::printed;
 
 /// Bytes in memory that can be mapped many times. Each mapping sees the original bytes and
 /// keeps its own writes.
@@ -125,26 +126,12 @@ impl ThreadClock {
     }
 }
 
-/// What becomes of a thread of C code that printed something.
-pub(crate) enum Printer {
-    GoesOn,
-    IsLost,
-}
-
-struct Reader {
-    printed: fn(&[u8]) -> Printer,
-    lose: fn() -> !,
-}
-
-static READER: OnceLock<Reader> = OnceLock::new();
-
-/// Gives everything that C code in this process prints to its `stdout` and `stderr` to `printed`
-/// and to nobody else. If the thread that prints is lost, it goes on with `lose`. Rust's own `print` and `eprint` go to the descriptors and are not affected.
+/// Puts a stream in the place of C's `stdout` and `stderr` that hands every text to [`printed::take`].
 ///
 /// # Safety
 ///
 /// No other thread prints through C while this runs.
-pub(crate) unsafe fn take_c_output(printed: fn(&[u8]) -> Printer, lose: fn() -> !) {
+pub(super) unsafe fn replace_c_streams() {
     #[repr(C)]
     struct Functions {
         read: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> isize>,
@@ -160,29 +147,20 @@ pub(crate) unsafe fn take_c_output(printed: fn(&[u8]) -> Printer, lose: fn() -> 
             mode: *const c_char,
             functions: Functions,
         ) -> *mut libc::FILE;
-        fn funlockfile(stream: *mut libc::FILE);
     }
 
     /// `cookie` is the variable that holds the stream.
     unsafe extern "C" fn write(cookie: *mut c_void, text: *const c_char, length: usize) -> isize {
-        // SAFETY: the C library passes `length` bytes that live until we return.
-        let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length) };
-        if let Some(reader) = READER.get()
-            && matches!((reader.printed)(bytes), Printer::IsLost)
-        {
-            // The function that prints holds the lock of the stream on this thread and will never
-            // give it back. Without this no other thread could say anything any more.
-            // SAFETY: `cookie` points to `stdout` or `stderr`, which nobody sets again. This
-            // thread has the lock, and nothing here uses the stream afterwards.
-            unsafe { funlockfile(*cookie.cast::<*mut libc::FILE>()) };
-            (reader.lose)();
+        // SAFETY: the C library passes `length` bytes that live until we return, and calls this on
+        // the thread that prints and has the lock of the stream. `cookie` points to `stdout` or
+        // `stderr`, which nobody sets again.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(text.cast::<u8>(), length);
+            printed::take(*cookie.cast::<*mut libc::FILE>(), bytes);
         }
         length as isize
     }
 
-    if READER.set(Reader { printed, lose }).is_err() {
-        return;
-    }
     for variable in [&raw mut stdout, &raw mut stderr] {
         let functions = Functions {
             read: None,
@@ -231,82 +209,11 @@ impl Semaphore {
     }
 }
 
-/// How much of the low end of a stack [`guard_stack`] closes. The one page that a thread has by
-/// default is not enough: a function of V8 with a large frame could step over it, into memory of
-/// others.
-const CLOSED_BYTES: usize = 256 * 1024;
+/// What the system sends a thread that touches closed memory.
+pub(super) const FAULTS: [libc::c_int; 1] = [libc::SIGSEGV];
 
-/// Below the closed part, for the handler: at the end of a stack there is no room for it.
-const HANDLER_BYTES: usize = 64 * 1024;
-
-thread_local! {
-    /// Where the closed part of this thread's stack begins. 0: it has none.
-    static CLOSED: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Overflow {
-    hand_over: fn(),
-    /// What the process did about such a signal before.
-    before: libc::sigaction,
-}
-
-static OVERFLOW: OnceLock<Overflow> = OnceLock::new();
-
-/// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `hand_over`
-/// and then sleeps for ever, whatever it had begun. Without this the process ends.
-///
-/// `hand_over` runs in a signal handler. The thread may have been inside `malloc` or hold any lock,
-/// so `hand_over` must not allocate and must not take one.
-pub(crate) fn catch_overflows(hand_over: fn()) -> io::Result<()> {
-    // SAFETY: all zeros is a valid `sigaction`, and both calls get valid ones.
-    unsafe {
-        let mut before: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGSEGV, std::ptr::null(), &mut before) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if OVERFLOW.set(Overflow { hand_over, before }).is_err() {
-            return Ok(());
-        }
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_fault as *const () as usize;
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        libc::sigemptyset(&mut action.sa_mask);
-        if libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-extern "C" fn on_fault(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
-    let Some(overflow) = OVERFLOW.get() else {
-        return;
-    };
-    // SAFETY: the kernel passes a valid `info`, and a SIGSEGV has an address in it.
-    let address = unsafe { (*info).si_addr() } as usize;
-    let closed = CLOSED.get();
-    if closed == 0 || !(closed..closed + CLOSED_BYTES).contains(&address) {
-        // Not ours. The same instruction runs again, and whoever was there before hears of it.
-        // SAFETY: `before` is what `sigaction` gave us.
-        unsafe { libc::sigaction(libc::SIGSEGV, &overflow.before, std::ptr::null_mut()) };
-        return;
-    }
-    (overflow.hand_over)();
-    loop {
-        let long = libc::timespec {
-            tv_sec: 1 << 30,
-            tv_nsec: 0,
-        };
-        // SAFETY: `long` is valid, and nobody asks how much is left.
-        unsafe { libc::nanosleep(&long, std::ptr::null_mut()) };
-    }
-}
-
-/// Makes this thread one that [`catch_overflows`] covers.
-///
-/// The thread must never end: the C library gives its stack to another one then, closed part and
-/// all. And its stack must be much larger than what this takes from it.
-pub(crate) fn guard_stack() -> io::Result<()> {
+/// The low end of this thread's stack, and its size.
+pub(super) fn own_stack() -> io::Result<(*mut c_void, usize)> {
     let check = |error| match error {
         0 => Ok(()),
         error => Err(io::Error::from_raw_os_error(error)),
@@ -324,37 +231,5 @@ pub(crate) fn guard_stack() -> io::Result<()> {
         libc::pthread_attr_destroy(&mut attributes);
         check(got)?;
     }
-    assert!(size > 4 * (HANDLER_BYTES + CLOSED_BYTES), "a small stack");
-    // The C library's own guard is a page, and some versions count it as part of the stack.
-    let handler = low.wrapping_byte_add(4096 - low as usize % 4096);
-    let closed = handler.wrapping_byte_add(HANDLER_BYTES);
-    // SAFETY: this is the end of our own stack, much deeper than we are, so nothing is there, and
-    // it stays there because the thread never ends.
-    unsafe {
-        if libc::mprotect(closed, CLOSED_BYTES, libc::PROT_NONE) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let stack = libc::stack_t {
-            ss_sp: handler,
-            ss_flags: 0,
-            ss_size: HANDLER_BYTES,
-        };
-        if libc::sigaltstack(&stack, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Whoever started this process may have blocked it. The kernel ends the process then.
-        let mut signals = std::mem::zeroed();
-        libc::sigemptyset(&mut signals);
-        libc::sigaddset(&mut signals, libc::SIGSEGV);
-        libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
-    }
-    CLOSED.set(closed as usize);
-    Ok(())
-}
-
-/// How far this thread, which has a [guarded stack](guard_stack), is from its end.
-#[cfg(test)]
-pub(crate) fn stack_left() -> usize {
-    let here = 0_u8;
-    (&raw const here as usize).saturating_sub(CLOSED.get() + CLOSED_BYTES)
+    Ok((low, size))
 }

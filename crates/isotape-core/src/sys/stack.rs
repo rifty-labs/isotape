@@ -1,0 +1,132 @@
+//! The end of a thread's stack.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::io;
+use std::sync::OnceLock;
+
+use super::system::{self, FAULTS};
+
+/// How much of the low end of a stack [`guard_stack`] closes. The one page that a thread has by
+/// default is not enough: a function of V8 with a large frame could step over it, into memory of
+/// others.
+const CLOSED_BYTES: usize = 256 * 1024;
+
+/// Below the closed part, for the handler: at the end of a stack there is no room for it.
+const HANDLER_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    /// Where the closed part of this thread's stack begins. 0: it has none.
+    static CLOSED: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Overflow {
+    hand_over: fn(),
+    /// What the process did about each of [`FAULTS`] before.
+    before: [libc::sigaction; FAULTS.len()],
+}
+
+static OVERFLOW: OnceLock<Overflow> = OnceLock::new();
+
+/// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `hand_over`
+/// and then sleeps for ever, whatever it had begun. Without this the process ends.
+///
+/// `hand_over` runs in a signal handler. The thread may have been inside `malloc` or hold any lock,
+/// so `hand_over` must not allocate and must not take one.
+pub(crate) fn catch_overflows(hand_over: fn()) -> io::Result<()> {
+    // SAFETY: all zeros is a valid `sigaction`, and both calls get valid ones.
+    unsafe {
+        let mut before: [libc::sigaction; FAULTS.len()] = std::mem::zeroed();
+        for (signal, before) in FAULTS.into_iter().zip(&mut before) {
+            if libc::sigaction(signal, std::ptr::null(), before) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if OVERFLOW.set(Overflow { hand_over, before }).is_err() {
+            return Ok(());
+        }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_fault as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in FAULTS {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
+    let Some(overflow) = OVERFLOW.get() else {
+        return;
+    };
+    // SAFETY: the kernel passes a valid `info`, and each of `FAULTS` has an address in it.
+    let address = unsafe { (*info).si_addr() } as usize;
+    let closed = CLOSED.get();
+    if closed == 0 || !(closed..closed + CLOSED_BYTES).contains(&address) {
+        // Not ours. The same instruction runs again, and whoever was there before hears of it.
+        for (fault, before) in FAULTS.iter().zip(&overflow.before) {
+            if *fault == signal {
+                // SAFETY: `before` is what `sigaction` gave us.
+                unsafe { libc::sigaction(signal, before, std::ptr::null_mut()) };
+            }
+        }
+        return;
+    }
+    (overflow.hand_over)();
+    loop {
+        let long = libc::timespec {
+            tv_sec: 1 << 30,
+            tv_nsec: 0,
+        };
+        // SAFETY: `long` is valid, and nobody asks how much is left.
+        unsafe { libc::nanosleep(&long, std::ptr::null_mut()) };
+    }
+}
+
+/// Makes this thread one that [`catch_overflows`] covers.
+///
+/// The thread must never end: the C library gives its stack to another one then, closed part and
+/// all. And its stack must be much larger than what this takes from it.
+pub(crate) fn guard_stack() -> io::Result<()> {
+    let (low, size) = system::own_stack()?;
+    assert!(size > 4 * (HANDLER_BYTES + CLOSED_BYTES), "a small stack");
+    // SAFETY: only asks for a number.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    // The C library's own guard is a page, and some versions count it as part of the stack.
+    let handler = low.wrapping_byte_add(page - low as usize % page);
+    let closed = handler.wrapping_byte_add(HANDLER_BYTES);
+    // SAFETY: this is the end of our own stack, much deeper than we are, so nothing is there, and
+    // it stays there because the thread never ends.
+    unsafe {
+        if libc::mprotect(closed, CLOSED_BYTES, libc::PROT_NONE) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stack = libc::stack_t {
+            ss_sp: handler,
+            ss_flags: 0,
+            ss_size: HANDLER_BYTES,
+        };
+        if libc::sigaltstack(&stack, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Whoever started this process may have blocked them. The kernel ends the process then.
+        let mut signals = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        for signal in FAULTS {
+            libc::sigaddset(&mut signals, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+    }
+    CLOSED.set(closed as usize);
+    Ok(())
+}
+
+/// How far this thread, which has a [guarded stack](guard_stack), is from its end.
+#[cfg(test)]
+pub(crate) fn stack_left() -> usize {
+    let here = 0_u8;
+    (&raw const here as usize).saturating_sub(CLOSED.get() + CLOSED_BYTES)
+}

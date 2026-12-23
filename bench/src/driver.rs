@@ -13,11 +13,12 @@ use crate::stats::median;
 /// What is compared: a name for the reader and how to start the engine. The baseline comes
 /// first and once more after it: two equal programs must come out equal, or the method is
 /// at fault. A new layer of isotape is one more line here, and an engine that speaks the
-/// same protocol.
-pub const SIDES: [(&str, &str); 3] = [
+/// same protocol. A side with other flags than the baseline shows what isotape's flags cost.
+pub const SIDES: [(&str, &str); 4] = [
     ("bare V8", "bare"),
     ("bare V8 again", "bare"),
     ("isotape-core", "isotape-core"),
+    ("bare V8, default flags", "bare-default-flags"),
 ];
 
 /// How much is measured. The same for every side.
@@ -38,7 +39,8 @@ pub struct Plan {
 pub struct Launch {
     /// The median of each side, in nanoseconds.
     pub medians: Vec<f64>,
-    pub identity: Identity,
+    /// The V8 of each side.
+    pub identities: Vec<Identity>,
 }
 
 /// One launch: every side in processes of its own, one side at a time, in turns. The other
@@ -50,7 +52,7 @@ pub fn launch(
     number: usize,
 ) -> Result<Launch, String> {
     let mut samples = vec![Vec::new(); SIDES.len()];
-    let mut identities = Vec::new();
+    let mut identities: Vec<Option<Identity>> = vec![None; SIDES.len()];
     let turns = turns(SIDES.len(), number);
 
     if let Measure::NewProcess = scenario.measure {
@@ -60,8 +62,11 @@ pub fn launch(
                 let mut engine = Engine::start(program, SIDES[side].1, scenario)?;
                 engine.samples(1)?;
                 let elapsed = started.elapsed();
-                identities.push(engine.identity()?);
+                let identity = engine.identity()?;
                 engine.finish()?;
+                if *identities[side].get_or_insert_with(|| identity.clone()) != identity {
+                    return Err(format!("{} runs another V8 every time", SIDES[side].0));
+                }
                 if sample > 0 {
                     samples[side].push(elapsed.as_nanos() as f64);
                 }
@@ -79,24 +84,35 @@ pub fn launch(
             let taken = engines[side].samples(plan.per_turn + 1)?;
             samples[side].extend_from_slice(&taken[1..]);
         }
-        for mut engine in engines {
-            identities.push(engine.identity()?);
+        for (mut engine, identity) in engines.into_iter().zip(&mut identities) {
+            *identity = Some(engine.identity()?);
             engine.finish()?;
         }
     }
 
-    let identity = identities.pop().ok_or("no engine was started")?;
-    if let Some(other) = identities.iter().find(|other| **other != identity) {
-        return Err(format!(
-            "the sides do not run the same V8 with the same flags: {} and {}",
-            describe(&identity),
-            describe(other)
-        ));
-    }
+    let identities: Vec<Identity> = identities.into_iter().flatten().collect();
+    agree(&identities)?;
     Ok(Launch {
         medians: samples.iter().map(|samples| median(samples)).collect(),
-        identity,
+        identities,
     })
+}
+
+/// Fails if two sides do not run the same V8, or run it differently with the same flags.
+pub fn agree(identities: &[Identity]) -> Result<(), String> {
+    for (place, one) in identities.iter().enumerate() {
+        for other in &identities[..place] {
+            let same_v8 = one.version == other.version && one.heap_ceiling == other.heap_ceiling;
+            if !same_v8 || (one.flags == other.flags && one.cache_tag != other.cache_tag) {
+                return Err(format!(
+                    "the sides do not run the same V8 as their flags say: {} and {}",
+                    describe(other),
+                    describe(one)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The order of the turns in one launch: every round once forwards and once backwards, so each
@@ -136,8 +152,9 @@ pub fn verify(identity: &Identity, pointer_compression: bool) -> Result<(), Stri
 
 fn describe(identity: &Identity) -> String {
     format!(
-        "V8 {}, cache tag {:08x}, {} MiB of heap granted when asked for 16384",
+        "V8 {} with {}, cache tag {:08x}, {} MiB of heap granted when asked for 16384",
         identity.version,
+        identity.flags.join(" "),
         identity.cache_tag,
         identity.heap_ceiling / (1024 * 1024)
     )
@@ -228,29 +245,44 @@ mod tests {
 
     #[test]
     fn no_side_has_a_better_place_in_the_order() {
-        for launch in 0..4 {
-            let turns = turns(3, launch);
-            for side in 0..3 {
-                for place in 0..3 {
-                    let rounds = turns.chunks(3);
+        for launch in 0..5 {
+            let turns = turns(4, launch);
+            for side in 0..4 {
+                for place in 0..4 {
+                    let rounds = turns.chunks(4);
                     let count = rounds.filter(|round| round[place] == side).count();
                     assert_eq!(count, 2, "side {side} in place {place}");
                 }
             }
         }
-        assert_eq!([turns(3, 0)[0], turns(3, 1)[0], turns(3, 2)[0]], [0, 1, 2]);
+        let first = [0, 1, 2, 3].map(|launch| turns(4, launch)[0]);
+        assert_eq!(first, [0, 1, 2, 3]);
+    }
+
+    fn identity(flag: &str, cache_tag: u32, gib: usize) -> Identity {
+        Identity {
+            version: "1".into(),
+            flags: vec![flag.into()],
+            cache_tag,
+            heap_ceiling: gib << 30,
+        }
     }
 
     #[test]
     fn a_v8_other_than_the_one_asked_for_is_refused() {
-        let granted = |gib: usize| Identity {
-            version: "1".into(),
-            cache_tag: 1,
-            heap_ceiling: gib << 30,
-        };
+        let granted = |gib| identity("--a", 1, gib);
         assert!(verify(&granted(4), true).is_ok());
         assert!(verify(&granted(16), false).is_ok());
         assert!(verify(&granted(16), true).is_err());
         assert!(verify(&granted(4), false).is_err());
+    }
+
+    #[test]
+    fn only_a_side_with_other_flags_may_have_another_cache_tag() {
+        let baseline = || identity("--a", 1, 4);
+        assert!(agree(&[baseline(), baseline(), identity("--b", 2, 4)]).is_ok());
+        assert!(agree(&[baseline(), identity("--a", 2, 4), baseline()]).is_err());
+        assert!(agree(&[baseline(), identity("--b", 2, 16)]).is_err());
+        assert!(agree(&[identity("--b", 2, 4), baseline(), identity("--b", 1, 4)]).is_err());
     }
 }

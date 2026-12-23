@@ -120,8 +120,21 @@ impl Limits {
         (self.heap_bytes / 8).clamp(MIB, 16 * MIB)
     }
 
-    pub(crate) fn old_heap_bytes(&self) -> usize {
-        self.heap_bytes - self.young_heap_bytes()
+    /// The part of [`heap_bytes`](Self::heap_bytes) for objects that survived: all but
+    /// [`young_heap_bytes`](Self::young_heap_bytes). 0 if that leaves nothing; no program runs
+    /// with so small a heap, see [`Limits::MIN_HEAP_BYTES`].
+    ///
+    /// ```
+    /// use isotape_core::Limits;
+    ///
+    /// let limits = Limits {
+    ///     heap_bytes: 64 * 1024 * 1024,
+    ///     ..Limits::default()
+    /// };
+    /// assert_eq!(limits.old_heap_bytes(), 56 * 1024 * 1024);
+    /// ```
+    pub fn old_heap_bytes(&self) -> usize {
+        self.heap_bytes.saturating_sub(self.young_heap_bytes())
     }
 
     /// The least `heap_bytes` with room for `old` bytes that survived.
@@ -135,6 +148,18 @@ impl Limits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heap_too_small_for_new_objects_has_no_old_part() {
+        // `check` refuses it later, but anybody may ask before.
+        for heap_bytes in [0, MIB - 1, MIB] {
+            let limits = Limits {
+                heap_bytes,
+                ..Limits::default()
+            };
+            assert_eq!(limits.old_heap_bytes(), 0);
+        }
+    }
 
     #[test]
     fn the_least_heap_has_room_for_what_it_is_for() {

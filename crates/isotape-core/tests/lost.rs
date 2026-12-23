@@ -1,0 +1,117 @@
+//! The ways a program can take its thread with it, all at once. Alone in its file, and so in its
+//! process: nothing begins there any more afterwards.
+//!
+//! One is missing, the full stack. A program that fills it may do so inside `malloc`, and then
+//! nothing here would go on (<https://github.com/rifty-labs/isotape/issues/34>). A test in `run.rs`
+//! fills it where that cannot be, and `hostile.rs` of the worker does it with programs.
+
+mod common;
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use common::{Ended, small, string};
+use isotape_core::{Answer, Limits, Outlet, Program, Run};
+use isotape_protocol::Violation;
+
+#[derive(Debug)]
+enum Said {
+    Call(usize, u32),
+    Leaving,
+    Ended(usize, Ended),
+}
+
+struct Line {
+    program: usize,
+    said: mpsc::Sender<Said>,
+}
+
+impl Outlet for Line {
+    fn call(&self, call: u32, _: &mut Vec<u8>) {
+        self.said.send(Said::Call(self.program, call)).unwrap();
+    }
+    fn leaving(&self) {
+        self.said.send(Said::Leaving).unwrap();
+    }
+    fn ended(&self, body: Vec<u8>) {
+        let ended = Ended::read(&body);
+        self.said.send(Said::Ended(self.program, ended)).unwrap();
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("{violation}")
+    }
+}
+
+#[test]
+fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
+    let ways = [
+        // V8 wants to end the process, and only prints why.
+        ("'a'.repeat(2 ** 28).split('')", "memory"),
+        // The heap is full inside one call.
+        ("new Array(2 ** 28).fill(0)", "memory"),
+        // V8 does not look for the stop.
+        ("[].indexOf.call({ length: 2 ** 53 - 1 }, 1)", "wall"),
+    ];
+    let neighbour = ways.len();
+
+    let (said, hears) = mpsc::channel();
+    let runs: Vec<Run> = ways
+        .into_iter()
+        .chain([("return 'still here'", "")])
+        .enumerate()
+        .map(|(program, (way, limit))| {
+            let code = format!("export default async (_, host) => {{ await host.go(); {way} }}");
+            let long = Duration::from_secs(120);
+            let started = Program::new(code).host_function("go").limits(Limits {
+                heap_bytes: 64 << 20,
+                wall_time: match limit {
+                    "wall" => Duration::from_secs(3),
+                    _ => long,
+                },
+                cpu_time: long,
+                ..small()
+            });
+            let said = said.clone();
+            isotape_core::start(started, Line { program, said }).unwrap()
+        })
+        .collect();
+
+    // Nothing begins once the first is lost, so all have to be there before.
+    let mut calls = vec![0; runs.len()];
+    for _ in &runs {
+        match hears.recv().unwrap() {
+            Said::Call(program, call) => calls[program] = call,
+            other => panic!("{other:?}"),
+        }
+    }
+    let go = |program: usize| {
+        let value = Answer::Value(common::input(&string("go")));
+        runs[program].answer(calls[program], value);
+    };
+    (0..neighbour).for_each(go);
+
+    let mut has_left = false;
+    let mut open = vec![true; neighbour];
+    while open.contains(&true) {
+        match hears.recv().unwrap() {
+            Said::Leaving => has_left = true,
+            Said::Ended(program, ended) => {
+                assert!(has_left, "nobody heard of {:?}", ways[program]);
+                ended.assert_limit(ways[program].1);
+                assert!(std::mem::take(&mut open[program]), "{:?}", ways[program]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    go(neighbour);
+    loop {
+        match hears.recv().unwrap() {
+            Said::Leaving => {}
+            Said::Ended(program, ended) => {
+                assert_eq!(program, neighbour);
+                return ended.assert_value("\"still here\"");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

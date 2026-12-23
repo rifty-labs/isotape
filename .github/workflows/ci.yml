@@ -35,6 +35,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
       - run: cargo test --locked
+      # How deep a stack is depends on the compiler. A lost program has made a release build stand
+      # still for ever where a debug build did not.
+      - name: What loses programs, in a release build too
+        run: cargo test --locked --release -p isotape-core -p isotape-worker
       - name: The fuzz targets build
         run: cargo check --locked --manifest-path crates/isotape-protocol/fuzz/Cargo.toml
       # Looks at no time: that is measured apart, on a quiet machine.

@@ -51,6 +51,11 @@ fn lost(wall_ms: u32, source: &str) -> Ended {
 }
 
 fn lost_job(job: &Job) -> Ended {
+    lose(job).expect("the process ended without a word")
+}
+
+/// `None` if the process could say nothing more and ended.
+fn lose(job: &Job) -> Option<Ended> {
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -58,7 +63,11 @@ fn lost_job(job: &Job) -> Ended {
     });
     let call = service.call_of(beside);
     let first = service.start(job);
-    service.leaving();
+    if !service.leaves() {
+        let end = service.end();
+        assert_eq!((end.code, &*end.said), (Some(1), ""));
+        return None;
+    }
     let first = service.end_of(first);
     let next = service.run(&Job::script(NEXT));
     assert_eq!(next.outcome, Outcome::NotBegun);
@@ -69,7 +78,7 @@ fn lost_job(job: &Job) -> Ended {
     service
         .close()
         .assert_said(0, "a program did not stop when told, or V8 could not go on");
-    first
+    Some(first)
 }
 
 // Heap.
@@ -275,64 +284,25 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
 
 /// V8 follows exported names from module to module, and to other names of the same module, without
 /// a look at the stack. No number of modules is few enough: one is.
-#[test]
-fn a_full_stack_loses_the_program_and_not_its_neighbours() {
-    let renames: String = (0..100_000)
-        .map(|i| format!("export {{ x{} as x{i} }} from 'renames';", i + 1))
-        .collect();
-    let renames = renames + "export let x100000";
-    lost_job(&Job {
-        modules: &[("renames", &renames)],
-        ..Job::new("import { x0 } from 'renames'; export default 1")
-    })
-    .assert_limit("memory");
-
-    const MODULES: usize = 30_000;
-    let names: Vec<String> = (0..MODULES).map(|i| format!("m{i}")).collect();
-    let texts: Vec<String> = (0..MODULES)
-        .map(|i| match i {
-            0 => "export let x".into(),
-            _ => format!("export * from 'm{}'", i - 1),
-        })
-        .collect();
-    let all: String = names
-        .iter()
-        .map(|name| format!("import '{name}';"))
-        .collect();
-    let last = MODULES - 1;
-    let main = "await import('all'); await import('last'); export default 1";
-    let user = format!("import {{ x }} from 'm{last}'");
-    let mut modules: Vec<(&str, &str)> = vec![("all", &all), ("last", &user)];
-    modules.extend(
-        names
-            .iter()
-            .zip(&texts)
-            .map(|(name, text)| (&**name, &**text)),
-    );
-    lost_job(&Job {
-        modules: &modules,
-        heap_mib: 512,
-        ..Job::new(main)
-    })
-    .assert_limit("memory");
-}
-
+///
 /// Now and then V8 takes memory on this way, and if the stack is full just there, the lost thread
 /// keeps the lock of `malloc`, which all threads need. The process can say nothing more then, but it
 /// ends. Which length meets that differs from build to build: of these, 34 and 35 did in a debug
-/// build and 13 to 15 in a release build.
+/// build and 13 to 15 in a release build. https://github.com/rifty-labs/isotape/issues/34
 #[test]
-fn a_full_stack_inside_malloc_ends_the_process() {
+fn a_full_stack_loses_the_program_and_not_its_neighbours() {
     const NAMES: usize = 26_000;
+    const LENGTHS: usize = 60;
     let renames: String = (0..NAMES)
         .map(|i| format!("export {{ x{} as x{i} }} from 'names';", i + 1))
         .collect();
     let renames = renames + &format!("export let x{NAMES}");
     let next = AtomicUsize::new(0);
+    let inside_malloc = AtomicUsize::new(0);
     let try_lengths = || {
         loop {
             let length = next.fetch_add(1, Ordering::Relaxed);
-            if length >= 60 {
+            if length >= LENGTHS {
                 return;
             }
             let names: Vec<String> = (0..length).map(|i| format!("m{i}")).collect();
@@ -349,16 +319,13 @@ fn a_full_stack_inside_malloc_ends_the_process() {
                     .zip(texts.iter().map(String::as_str)),
             );
             let last = modules.last().unwrap().0;
-            let mut service = Service::new();
-            service.start(&Job {
+            let lost = lose(&Job {
                 modules: &modules,
                 ..Job::new(&format!("import {{ x0 }} from '{last}'"))
             });
-            if service.leaves() {
-                assert_eq!(service.close().code, Some(0), "{length}");
-            } else {
-                let end = service.end();
-                assert_eq!((end.code, &*end.said), (Some(1), ""), "{length}");
+            match lost {
+                Some(ended) => ended.assert_limit("memory"),
+                None => _ = inside_malloc.fetch_add(1, Ordering::Relaxed),
             }
         }
     };
@@ -367,6 +334,8 @@ fn a_full_stack_inside_malloc_ends_the_process() {
             scope.spawn(try_lengths);
         }
     });
+    let inside_malloc = inside_malloc.into_inner();
+    assert!(inside_malloc <= LENGTHS / 10, "{inside_malloc}");
 }
 
 /// The stack V8 watches itself: an exception, and nothing is lost.
