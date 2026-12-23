@@ -5,7 +5,7 @@ import type { Frame, Session } from "./protocol/index.ts";
 /** The pool something belongs to, and the only one whose processes may get it. */
 export interface HeldOwner {
   readonly ids: ObjectIds;
-  /** It takes no more runs. To call `letGo` when nothing is in the middle of a step. */
+  /** It takes no more runs, or one less needs it. To call `letGo` when nothing is in the middle of a step. */
   released(held: Held): void;
 }
 
@@ -53,7 +53,7 @@ export abstract class Held {
 
   unuse(): void {
     this.#users--;
-    this.letGo();
+    if (this.#released) this.#owner.released(this);
   }
 
   /** From now on `check` refuses it. */

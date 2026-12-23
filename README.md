@@ -179,7 +179,8 @@ const environment = await isotape.prepare({
   `,
 });
 
-// Stored once. Each run sees the bytes as its own: a write is visible to that run only.
+// Stored once here, and once in each worker process that uses them. Each run sees the bytes as its own:
+// a write is visible to that run only.
 // Pages a run writes to are copied, and that memory comes on top of its limits.
 const cities = await isotape.shareBytes(await readFile('cities.json'));
 

@@ -84,7 +84,7 @@ export class WorkerProcess implements ChildOwner, Place {
   #textBytes = 0;
   /** States and shared bytes it has, or is being sent. */
   readonly #held = new Map<Held, Outgoing>();
-  /** The run that is being answered, and the shared bytes in the answer. */
+  /** The run that is being answered, and the shared bytes found in the answer so far. They are the run's once it can cross. */
   #answering: Run | undefined;
   #named: Set<Shared> | undefined;
   /** Those of the last run, by their place in it: the next one often has the same. */
@@ -405,13 +405,19 @@ export class WorkerProcess implements ChildOwner, Place {
   answer(run: Run, call: number, fn: number, answer: Answer): void {
     this.#answering = run;
     const frames = this.#encode(run, call, fn, answer);
-    const named = this.#named;
-    this.#answering = this.#named = undefined;
+    this.#answering = undefined;
     run.answered(call);
-    if (frames === undefined || this.#child.isEnding) return;
+    if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
     run.unsent++;
     const after = [run.lastAnswer];
-    if (named !== undefined) for (const shared of named) after.push(this.#bring(shared));
+    if (this.#named !== undefined) {
+      run.sharedBytes ??= new Set();
+      for (const shared of this.#named) {
+        run.sharedBytes.add(shared);
+        after.push(this.#bring(shared));
+      }
+      this.#named = undefined;
+    }
     run.lastAnswer = this.#child.outbox.send(frames, after, () => {
       run.unsent--;
       if (run.settled && run.unsent === 0) this.#free(run);
@@ -423,20 +429,26 @@ export class WorkerProcess implements ChildOwner, Place {
     const shared = sharedOf(value);
     if (shared === undefined) return undefined;
     shared.check(this.#owner);
-    const held = (this.#answering!.sharedBytes ??= new Set());
+    const named = (this.#named ??= new Set());
     // At once: reading the rest of the answer may run code of the service that releases it.
-    if (!held.has(shared)) shared.use();
-    held.add(shared);
-    (this.#named ??= new Set()).add(shared);
+    if (!named.has(shared) && !this.#answering!.sharedBytes?.has(shared)) shared.use();
+    named.add(shared);
     return shared.id;
+  }
+
+  /** The answer goes nowhere. What the run had before stays. */
+  #dropNamed(run: Run): void {
+    const named = this.#named;
+    if (named === undefined) return;
+    this.#named = undefined;
+    for (const shared of named) if (!run.sharedBytes?.has(shared)) shared.unuse();
   }
 
   #encode(run: Run, call: number, fn: number, answer: Answer): ReturnType<Session["answer"]> {
     try {
       return this.#child.session.answer(run.id, call, answer);
     } catch (error) {
-      // Those before the place that failed. Nothing names them now.
-      this.#named = undefined;
+      this.#dropNamed(run);
       run.answerCannotCross(fn, error);
       return this.#child.session.answer(run.id, call, { type: "failed" });
     }
