@@ -12,7 +12,6 @@ use crate::limits::HEAP_CUSHION;
 use crate::ops;
 use crate::outcome::{Limit, Outcome, Report};
 use crate::program::Program;
-use crate::run::RunState;
 use crate::snapshot::Snapshot;
 
 /// What the callbacks below need. They get a raw pointer to it.
@@ -30,7 +29,7 @@ pub(crate) struct RunIsolate {
 }
 
 impl RunIsolate {
-    pub(crate) fn new(program: &Program, state: RunState, control: Arc<Control>) -> Self {
+    pub(crate) fn new(program: &Program, control: Arc<Control>) -> Self {
         let limits = &program.limits;
         let array_buffers = Budget::new(limits.array_buffer_bytes);
         let young = limits.young_heap_bytes();
@@ -55,7 +54,6 @@ impl RunIsolate {
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         configure(&mut isolate);
         isolate.set_slot(ops::Rejected::default());
-        isolate.set_slot(RefCell::new(state));
         Self {
             isolate,
             _watched: watched,

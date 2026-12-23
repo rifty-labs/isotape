@@ -19,6 +19,8 @@ pub(crate) struct Control {
 struct State {
     phase: Phase,
     isolate: Option<v8::IsolateHandle>,
+    /// When guest code began to run.
+    started: Option<Instant>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -34,14 +36,19 @@ impl Control {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Guest code is about to run in `isolate`. A run stopped before this point is
-    /// terminated at once.
-    pub(crate) fn attach(&self, isolate: v8::IsolateHandle) {
+    /// Guest code is about to run in `isolate`; its wall time starts. A run stopped before this
+    /// point is terminated at once. Returns the time of the start.
+    pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Instant {
         let mut state = self.lock();
         if let Phase::Stopped(_) = state.phase {
             isolate.terminate_execution();
         }
         state.isolate = Some(isolate);
+        *state.started.insert(Instant::now())
+    }
+
+    pub(crate) fn started(&self) -> Option<Instant> {
+        self.lock().started
     }
 
     /// Stops the run because of `limit`, unless it was stopped before or has finished.

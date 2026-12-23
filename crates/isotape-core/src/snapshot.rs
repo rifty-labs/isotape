@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::thread;
 
+use crate::allocator::{self, Budget};
 use crate::control::Control;
 use crate::isolate;
+use crate::limits::Limits;
 use crate::ops::{self, Rejected};
 use crate::run::{self, Ended};
 use crate::{Error, engine, uncounted};
@@ -22,14 +24,18 @@ use crate::{Error, engine, uncounted};
 /// # Ok::<(), isotape_core::Error>(())
 /// ```
 ///
-/// V8 cannot store everything. If the source keeps an `Intl` object, V8 ends the process with a
-/// message about it; that shows on the first try.
+/// V8 cannot store everything. When it meets something it cannot store or load again, such as
+/// an `Intl` object, a frozen `globalThis` or a changed `Error.stackTraceLimit`, it ends the
+/// process with a message. That happens in [`build`](Self::build), which also loads the
+/// snapshot once, and not later in a run.
 ///
 /// A snapshot can only be used by the process that built it. V8 does not check the bytes well
 /// enough to take them from anywhere else, and they fit only this build of isotape.
 #[derive(Clone)]
 pub struct Snapshot {
     bytes: Arc<[u8]>,
+    /// What its `ArrayBuffer`s take in every run.
+    array_buffer_bytes: usize,
 }
 
 impl Snapshot {
@@ -57,6 +63,17 @@ impl Snapshot {
 
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// V8 ends the process if it cannot have a buffer of a snapshot, so that must not be tried.
+    pub(crate) fn check(&self, limits: &Limits) -> Result<(), Error> {
+        if self.array_buffer_bytes > limits.array_buffer_bytes {
+            return Err(Error::SnapshotBuffers {
+                needed: self.array_buffer_bytes,
+                limit: limits.array_buffer_bytes,
+            });
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -98,7 +115,28 @@ fn build(source: &str) -> Result<Snapshot, Error> {
         Err(Ended::Stopped | Ended::ResultSize) => return Err(Error::SnapshotNotWritten),
     }
     let blob = blob.ok_or(Error::SnapshotNotWritten)?;
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
         bytes: Arc::from(&blob[..]),
-    })
+        array_buffer_bytes: 0,
+    };
+    snapshot.array_buffer_bytes = load(&snapshot)?;
+    Ok(snapshot)
+}
+
+/// Starts from `snapshot` once, as a run does, and gives what its `ArrayBuffer`s take.
+fn load(snapshot: &Snapshot) -> Result<usize, Error> {
+    let array_buffers = Budget::new(usize::MAX);
+    let params = v8::CreateParams::default()
+        .external_references(ops::external_references())
+        .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
+        // SAFETY: the isolate is gone when this function returns, `snapshot` is not.
+        .snapshot_blob(unsafe { snapshot.startup_data() });
+    let mut isolate = v8::Isolate::new(params);
+    v8::scope!(let scope, &mut isolate);
+    let context =
+        v8::Context::from_snapshot(scope, 0, Default::default()).ok_or(Error::SnapshotNotLoaded)?;
+    let scope = &mut v8::ContextScope::new(scope, context);
+    v8::tc_scope!(let caught, scope);
+    uncounted::close_rest(caught).ok_or(Error::SnapshotNotLoaded)?;
+    Ok(array_buffers.used())
 }

@@ -36,6 +36,7 @@ fn a_result_comes_back_as_json() {
     assert_value("NaN", "null");
     assert_value("(async () => { await 0; return 7 })()", "7");
     assert_value("({ toJSON: () => 'mine' })", r#""mine""#);
+    assert_value("Object.assign(() => {}, { toJSON: () => 1 })", "1");
     // Half of a surrogate pair has no UTF-8. JSON escapes it.
     assert_value(r"'\ud800'", r#""\ud800""#);
 }
@@ -50,7 +51,13 @@ fn a_result_json_has_no_text_for_is_no_value() {
         "({ toJSON() {} })",
         "Promise.resolve()",
     ] {
-        assert_eq!(run(source).outcome, Outcome::Value(None), "{source}");
+        // No text is not a text that is too long.
+        let program = Program::new(source).limits(Limits {
+            result_bytes: 0,
+            ..Limits::default()
+        });
+        let report = Worker::new().run(&program).unwrap();
+        assert_eq!(report.outcome, Outcome::Value(None), "{source}");
     }
 }
 

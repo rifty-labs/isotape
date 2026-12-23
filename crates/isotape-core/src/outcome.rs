@@ -64,9 +64,10 @@ impl Limit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestError {
     pub kind: GuestErrorKind,
-    /// For example `TypeError: x is not a function`.
+    /// For example `TypeError: x is not a function`. Cut at 8192 UTF-16 units.
     pub message: String,
     /// One `at function (file:line:column)` per line, innermost first. Empty if V8 has none.
+    /// The outermost lines are left out if it gets longer than 8192 bytes.
     pub stack: String,
 }
 
@@ -78,7 +79,9 @@ pub enum GuestErrorKind {
     Thrown,
     /// Some other promise was rejected and nothing handled it.
     UnhandledRejection,
-    /// The program returned a promise that nothing is left to settle.
+    /// The program returned a promise that nothing is left to settle. Only timers and promise
+    /// jobs count: a program that waits with `Atomics.waitAsync` ends in this too, because
+    /// nothing here wakes such a wait yet: <https://github.com/rifty-labs/isotape/issues/12>.
     NeverSettles,
 }
 

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::Error;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytes;
 use crate::snapshot::Snapshot;
@@ -46,6 +47,15 @@ impl Program {
     pub fn snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.snapshot = Some(snapshot.clone());
         self
+    }
+
+    /// What can be known to be wrong before anything runs.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.limits.check()?;
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.check(&self.limits)?;
+        }
+        Ok(())
     }
 
     /// Let the program read `bytes` with `isotape.sharedBytes(name)`.

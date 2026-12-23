@@ -38,19 +38,32 @@ impl SharedOutput {
         std::mem::take(&mut writer.output)
     }
 
-    /// `fill` appends at most the number of bytes it is given and says whether that was all.
-    fn write(&self, stream: Stream, fill: impl FnOnce(&mut Vec<u8>, usize) -> bool) {
+    /// How many bytes [`append`](Self::append) still keeps.
+    fn room(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).room
+    }
+
+    /// Keeps `bytes` as far as there is room.
+    ///
+    /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and the handler for
+    /// that takes the output too, on the same thread. It would wait for our lock for ever.
+    fn append(&self, stream: Stream, bytes: &[u8]) {
         let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Writer { room, output } = &mut *writer;
         let target = match stream {
             Stream::Out => &mut output.stdout,
             Stream::Err => &mut output.stderr,
         };
-        let before = target.len();
-        if !fill(target, *room) {
-            output.truncated = true;
-        }
-        *room -= target.len() - before;
+        let taken = &bytes[..bytes.len().min(*room)];
+        target.extend_from_slice(taken);
+        *room -= taken.len();
+        output.truncated |= taken.len() < bytes.len();
+    }
+
+    /// Says that something was dropped before it got to [`append`](Self::append).
+    fn truncated(&self) {
+        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.output.truncated = true;
     }
 }
 
@@ -172,23 +185,18 @@ fn write(
     };
     let data = args.get(1);
     if let Ok(text) = data.try_cast::<v8::String>() {
-        output.write(stream, |target, room| {
-            // A UTF-16 unit is at most 3 bytes of UTF-8.
-            let mut buffer = vec![0; room.min(text.length().saturating_mul(3))];
-            let mut taken = 0;
-            let flags = v8::WriteFlags::kReplaceInvalidUtf8;
-            let written = text.write_utf8_v2(scope, &mut buffer, flags, Some(&mut taken));
-            target.extend_from_slice(&buffer[..written]);
-            taken == text.length()
-        });
+        // A UTF-16 unit is at most 3 bytes of UTF-8.
+        let mut buffer = vec![0; output.room().min(text.length().saturating_mul(3))];
+        let mut taken = 0;
+        let flags = v8::WriteFlags::kReplaceInvalidUtf8;
+        let written = text.write_utf8_v2(scope, &mut buffer, flags, Some(&mut taken));
+        output.append(stream, &buffer[..written]);
+        if taken < text.length() {
+            output.truncated();
+        }
     } else if let Ok(view) = data.try_cast::<v8::Uint8Array>() {
         let mut small = [0; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
-        let bytes = view.get_contents(&mut small);
-        output.write(stream, |target, room| {
-            let taken = &bytes[..room.min(bytes.len())];
-            target.extend_from_slice(taken);
-            taken.len() == bytes.len()
-        });
+        output.append(stream, view.get_contents(&mut small));
     } else {
         let message = "isotape.write: the second argument must be a string or a Uint8Array";
         throw(scope, v8::Exception::type_error, message);
@@ -305,6 +313,16 @@ fn shared_bytes(
         let message = "isotape.sharedBytes: the argument must be a string";
         return throw(scope, v8::Exception::type_error, message);
     };
+    // A name longer than all we have is not copied: it can take gigabytes.
+    let longest = with_state(scope, "sharedBytes", |state| {
+        state.shared_bytes.keys().map(|name| name.len()).max()
+    });
+    if longest
+        .flatten()
+        .is_none_or(|longest| name.length() > longest)
+    {
+        return;
+    }
     let name = name.to_rust_string_lossy(scope);
     // One mapping per name and run: a program could otherwise map the bytes again and again
     // and write to each copy.

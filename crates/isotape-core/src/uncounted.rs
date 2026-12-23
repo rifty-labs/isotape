@@ -12,19 +12,25 @@ use crate::run;
 /// Gives a function that takes the name of a global and closes it.
 ///
 /// `WebAssembly` becomes an object that is still there for `typeof` and throws at every use,
-/// so that a program does not quietly go another way. A buffer constructor gets a Proxy in front of it that refuses the
-/// option which makes a buffer resizable. Every way to a constructor (`constructor`,
-/// `Symbol.species`, subclasses, `Reflect.construct`) leads to the Proxy. Its handler has no
-/// prototype: a program that adds `get` to `Object.prototype` must not get to see the
-/// constructor behind it.
+/// so that a program does not quietly go another way. A buffer constructor gets a Proxy in
+/// front of it that refuses the option which makes a buffer resizable. Every way to a
+/// constructor (`constructor`, `Symbol.species`, subclasses, `Reflect.construct`) leads to the
+/// Proxy.
+///
+/// A program must not get to see the constructor behind it, so nothing may lead to the handler
+/// or add a trap to it. Strict mode: `Error.prepareStackTrace` hands out `this` and the
+/// function of every sloppy frame, and `this` in a trap is the handler. No prototype: a program
+/// may add `get` to `Object.prototype`. Frozen in case there is one more way.
 const CLOSER: &str = r#"
 (() => {
+  "use strict";
   const global = globalThis;
   const { construct, defineProperty } = Reflect;
+  const { freeze } = Object;
   const { Error, Proxy, RangeError } = global;
   return (name) => {
     if (name === "WebAssembly") {
-      const value = new Proxy({ __proto__: null }, {
+      const value = new Proxy({ __proto__: null }, freeze({
         __proto__: null,
         get(_, key) {
           if (typeof key === "symbol") return undefined;
@@ -32,11 +38,11 @@ const CLOSER: &str = r#"
             `WebAssembly.${key} is not available: isotape cannot limit its memory yet`,
           );
         },
-      });
+      }));
       return defineProperty(global, name, { __proto__: null, value });
     }
     const original = global[name];
-    const guarded = new Proxy(original, {
+    const guarded = new Proxy(original, freeze({
       __proto__: null,
       construct(_, args, newTarget) {
         if (args.length > 1 && args[1]?.maxByteLength !== undefined) {
@@ -46,7 +52,7 @@ const CLOSER: &str = r#"
         }
         return construct(original, [args[0]], newTarget);
       },
-    });
+    }));
     const replace = { __proto__: null, value: guarded };
     return defineProperty(original.prototype, "constructor", replace) &&
       defineProperty(global, name, replace);

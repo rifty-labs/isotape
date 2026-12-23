@@ -30,10 +30,10 @@ pub(crate) struct RunState {
 }
 
 impl RunState {
-    fn new(program: &Program, output: SharedOutput) -> Self {
+    fn new(program: &Program, output: SharedOutput, started: Instant) -> Self {
         Self {
             output,
-            started: Instant::now(),
+            started,
             time_origin: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default(),
@@ -55,9 +55,8 @@ pub(crate) fn run(job: Job) {
         reply,
     } = job;
     let outcome = isolate::guarded(&control, &output, &reply, || {
-        let state = RunState::new(&program, output.clone());
-        let mut isolate = RunIsolate::new(&program, state, control.clone());
-        in_isolate(&mut isolate.isolate, &program, &control)
+        let mut isolate = RunIsolate::new(&program, control.clone());
+        in_isolate(&mut isolate.isolate, &program, &control, output.clone())
     });
     drop(heap);
     let report = Report {
@@ -69,7 +68,12 @@ pub(crate) fn run(job: Job) {
     let _ = reply.send(report);
 }
 
-fn in_isolate(isolate: &mut v8::Isolate, program: &Program, control: &Control) -> Outcome {
+fn in_isolate(
+    isolate: &mut v8::Isolate,
+    program: &Program,
+    control: &Control,
+    output: SharedOutput,
+) -> Outcome {
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
     let context = match program.snapshot {
@@ -84,7 +88,8 @@ fn in_isolate(isolate: &mut v8::Isolate, program: &Program, control: &Control) -
     }
     .expect("no program has run in this context yet that could make this fail");
 
-    control.attach(handle);
+    let started = control.attach(handle);
+    scope.set_slot(RefCell::new(RunState::new(program, output, started)));
     let settled = evaluate(scope, &program.source, control)
         .and_then(|value| read_value(scope, value, program.limits.result_bytes));
     // Whatever guest code returned, a limit it reached on the way is the outcome.
@@ -194,7 +199,7 @@ fn next_timer(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(),
         return Err(Ended::Error(GuestError {
             kind: GuestErrorKind::NeverSettles,
             message: "the program returned a promise, but no timer or promise job is left that \
-                      could settle it"
+                      could settle it (Atomics.waitAsync does not work yet)"
                 .into(),
             stack: String::new(),
         }));
@@ -206,6 +211,8 @@ fn next_timer(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(),
     let callback =
         state(scope).and_then(|state| state.borrow_mut().timers.take_due(Instant::now()));
     if let Some(callback) = callback {
+        // Without a scope of its own, what the callback returns would stay until the run ends.
+        v8::scope!(let scope, scope);
         v8::tc_scope!(let caught, scope);
         let callback = v8::Local::new(caught, callback);
         let undefined = v8::undefined(caught);
@@ -223,20 +230,19 @@ fn read_value(
     value: v8::Local<v8::Value>,
     longest: usize,
 ) -> Result<Option<String>, Ended> {
-    if value.is_undefined() || value.is_function() || value.is_symbol() {
-        return Ok(None);
-    }
     v8::tc_scope!(let caught, scope);
     let Some(text) = v8::json::stringify(caught, value) else {
         return Err(why(caught, GuestErrorKind::Thrown));
     };
+    // What V8 gives where JSON has no text. No JSON text is equal to it.
+    const NO_TEXT: &str = "undefined";
+    if text.length() == NO_TEXT.len() && text.to_rust_string_lossy(caught) == NO_TEXT {
+        return Ok(None);
+    }
     if text.length() > longest || text.utf8_length(caught) > longest {
         return Err(Ended::ResultSize);
     }
-    let text = text.to_rust_string_lossy(caught);
-    // What V8 gives for an object whose `toJSON` returns `undefined`. No JSON text is equal
-    // to it.
-    Ok((text != "undefined").then_some(text))
+    Ok(Some(text.to_rust_string_lossy(caught)))
 }
 
 /// Why a call into V8 returned nothing: an exception, or a termination.

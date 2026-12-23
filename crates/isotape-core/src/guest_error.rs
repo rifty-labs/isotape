@@ -3,21 +3,22 @@
 //! V8 describes a thrown value for its own messages without calling getters, `toString` or
 //! Proxy traps, and keeps the stack as data. Everything here is read from there.
 
-use std::fmt::Write;
-
 use crate::outcome::{GuestError, GuestErrorKind};
 
-/// Longer text is not copied out: a program could make the host hold a lot of it.
-const LONGEST_MESSAGE: usize = 16 * 1024;
+/// Longer text is cut, in UTF-16 units: a program could make the host hold a lot of it.
+const LONGEST_TEXT: usize = 8192;
 const LONGEST_NAME: usize = 256;
+
+/// V8 puts it before the text of every error.
+const PREFIX: &str = "Uncaught ";
 
 pub(crate) fn read(
     scope: &v8::PinScope<'_, '_>,
     kind: GuestErrorKind,
     message: v8::Local<v8::Message>,
 ) -> GuestError {
-    let text = bounded(scope, message.get(scope), LONGEST_MESSAGE);
-    let text = match text.strip_prefix("Uncaught ").unwrap_or(&text) {
+    let text = cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT);
+    let text = match text.strip_prefix(PREFIX).unwrap_or(&text) {
         "" => "<an error whose message cannot be read without running its code>".to_owned(),
         text => text.to_owned(),
     };
@@ -66,26 +67,31 @@ struct Line<'s> {
 impl Line<'_> {
     fn append_to(self, stack: &mut String, scope: &v8::PinScope<'_, '_>) {
         let name = |name: Option<v8::Local<v8::String>>| match name {
-            Some(name) if name.length() > 0 => bounded(scope, name, LONGEST_NAME),
+            Some(name) if name.length() > 0 => cut(scope, name, LONGEST_NAME),
             _ => "<anonymous>".to_owned(),
         };
         let separator = if stack.is_empty() { "" } else { "\n" };
-        // Writing to a `String` cannot fail.
-        let _ = write!(
-            stack,
+        let line = format!(
             "{separator}at {} ({}:{}:{})",
             name(self.function),
             name(self.script),
             self.line,
             self.column
         );
+        // Whole lines only, so what is there can be trusted.
+        if stack.len() + line.len() <= LONGEST_TEXT {
+            stack.push_str(&line);
+        }
     }
 }
 
-fn bounded(scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>, longest: usize) -> String {
-    let length = text.length();
-    if length > longest {
-        return format!("<{length} characters, too long to report>");
+/// The first `longest` UTF-16 units of `text`. Does not flatten a longer text, which would
+/// need heap that the program may have used up.
+fn cut(scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>, longest: usize) -> String {
+    if text.length() <= longest {
+        return text.to_rust_string_lossy(scope);
     }
-    text.to_rust_string_lossy(scope)
+    let mut units = vec![0; longest];
+    text.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    String::from_utf16_lossy(&units)
 }

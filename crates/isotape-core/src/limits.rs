@@ -32,7 +32,9 @@ pub struct Limits {
     /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
     /// string or array that is larger than the whole limit through once, up to 1 GiB. It does
     /// not count what it keeps outside the heap: the parser's and compiler's working memory
-    /// (30 times the source and more) and `Intl` objects.
+    /// (30 times the source and more), `Intl` and `Temporal` objects, what
+    /// `String.prototype.normalize` works with, waiters of `Atomics.waitAsync`, and about 100
+    /// bytes for each `ArrayBuffer`, empty ones included.
     pub heap_bytes: usize,
     /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
     /// `RangeError`, which the program may catch. Default: 128 MiB.
@@ -40,8 +42,9 @@ pub struct Limits {
     /// What we cannot count yet is not available: `WebAssembly` and resizable buffers throw
     /// an error that says so.
     pub array_buffer_bytes: usize,
-    /// From the call until the result is ready, start of the isolate included. A program that
-    /// is not done is stopped and cannot catch that. Default: 5 s.
+    /// From the start of the program, compiling it included, until its result is ready. Making
+    /// its isolate comes before and does not count. A program that is not done is stopped and
+    /// cannot catch that. Default: 5 s.
     pub wall_time: Duration,
     /// What `isotape.write` keeps, stdout and stderr together. More is dropped and
     /// [`Output::truncated`](crate::Output::truncated) is set. Default: 1 MiB.

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::Error;
 use crate::control::Control;
@@ -17,12 +17,16 @@ const STACK_BYTES: usize = 4 * 1024 * 1024;
 /// How long a program may take to stop once its wall time is over. V8 stops JavaScript at
 /// once, but a few of its own functions, such as `indexOf` on an object that claims a length
 /// of 2^53, loop without ever looking. Those programs are left behind on their thread.
-pub const STOP_GRACE: Duration = Duration::from_secs(2);
+pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// Runs programs one after another on a thread of its own, each in a fresh isolate.
 ///
-/// Workers are independent: use as many as you want programs to run at once. Whatever a
-/// program does, the worker takes the next one.
+/// Workers are independent: use as many as you want programs to run at once. After a program
+/// that reached a limit, or was given up, the worker takes the next one.
+///
+/// **A program can end the whole process**, and every other program in it: V8 does so when it is
+/// asked for an array longer than it can make, as in `'a'.repeat(2 ** 28).split('')`, and lets
+/// nobody step in (<https://github.com/rifty-labs/isotape/issues/11>). Do not run a `Worker` in a process that you cannot afford to lose.
 ///
 /// ```
 /// use isotape_core::{Limit, Limits, Outcome, Program, Worker};
@@ -64,11 +68,10 @@ impl Worker {
         Self::default()
     }
 
-    /// Runs `program` and waits for its outcome, at most [`STOP_GRACE`] longer than its wall
-    /// time.
+    /// Runs `program` and waits for its outcome: until its isolate is made, then for its wall
+    /// time and at most [`STOP_GRACE`] more.
     pub fn run(&mut self, program: &Program) -> Result<Report, Error> {
-        program.limits.check()?;
-        let started = Instant::now();
+        program.check()?;
         let control = Arc::new(Control::default());
         let output = SharedOutput::new(program.limits.output_bytes);
         let (reply, reports) = mpsc::sync_channel(1);
@@ -84,12 +87,24 @@ impl Worker {
             .send(job)
             .map_err(|_| Error::RunThreadPanicked)?;
 
-        let left = program.limits.wall_time.saturating_sub(started.elapsed());
-        let mut received = reports.recv_timeout(left);
-        if let Err(RecvTimeoutError::Timeout) = received {
-            control.stop(Limit::WallTime);
-            received = reports.recv_timeout(STOP_GRACE);
-        }
+        let wall_time = program.limits.wall_time;
+        let mut left = wall_time;
+        let received = loop {
+            match reports.recv_timeout(left) {
+                Err(RecvTimeoutError::Timeout) => {}
+                received => break received,
+            }
+            // The time counts from the start of the program, which was later than ours. We
+            // learn when it was only here, so that a run that ends in time wakes us once.
+            left = match control.started() {
+                Some(started) => wall_time.saturating_sub(started.elapsed()),
+                None => wall_time.max(Duration::from_millis(1)),
+            };
+            if left.is_zero() {
+                control.stop(Limit::WallTime);
+                break reports.recv_timeout(STOP_GRACE);
+            }
+        };
         let report = match received {
             Ok(report) => report,
             Err(RecvTimeoutError::Timeout) => Report {

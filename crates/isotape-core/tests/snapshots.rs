@@ -118,18 +118,57 @@ fn a_snapshot_larger_than_the_heap_limit_is_a_heap_limit() {
         "globalThis.k = []; for (let i = 0; i < 320; i++) k.push(new Array(8000).fill(i + 0.5))",
     )
     .unwrap();
-    let small = Program::new("1").snapshot(&snapshot).limits(Limits {
-        heap_bytes: Limits::MIN_HEAP_BYTES,
-        ..Limits::default()
-    });
+    // It is over the limit before it starts, and is stopped all the same.
+    let small = Program::new("while (true) {}")
+        .snapshot(&snapshot)
+        .limits(Limits {
+            heap_bytes: Limits::MIN_HEAP_BYTES,
+            ..Limits::default()
+        });
     let mut worker = Worker::new();
     let report = worker.run(&small).unwrap();
     assert_eq!(report.outcome, Outcome::Limit(Limit::Heap));
+    assert!(!report.leaked);
     assert_value(
         &mut worker,
         &Program::new("k.length").snapshot(&snapshot),
         "320",
     );
+}
+
+/// V8 ends the process if the allocator refuses a buffer of a snapshot.
+#[test]
+fn a_snapshot_with_more_buffers_than_the_limit_is_refused() {
+    let snapshot = Snapshot::build("globalThis.table = new Uint8Array(1000)").unwrap();
+    let with = |array_buffer_bytes| {
+        Program::new("table.length")
+            .snapshot(&snapshot)
+            .limits(Limits {
+                array_buffer_bytes,
+                ..Limits::default()
+            })
+    };
+    let mut worker = Worker::new();
+    let refused = worker.run(&with(999));
+    assert!(matches!(
+        refused,
+        Err(Error::SnapshotBuffers {
+            needed: 1000,
+            limit: 999
+        })
+    ));
+    assert_value(&mut worker, &with(1000), "1000");
+}
+
+#[test]
+fn a_snapshot_no_program_could_start_from_is_refused() {
+    for name in ["SharedArrayBuffer", "WebAssembly"] {
+        let source = format!("Object.defineProperty(globalThis, '{name}', {{ value: 1 }})");
+        assert!(matches!(
+            Snapshot::build(&source),
+            Err(Error::SnapshotNotLoaded)
+        ));
+    }
 }
 
 #[test]

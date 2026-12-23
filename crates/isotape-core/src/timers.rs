@@ -54,8 +54,7 @@ impl<T: Clone> Timers<T> {
             }
         }
         let id = self.last_id;
-        // A repeating timer without a pause would never let the run sleep.
-        let every = repeat.then(|| delay.max(Duration::from_millis(1)));
+        let every = repeat.then_some(delay);
         self.insert(
             now + delay,
             Timer {
@@ -128,8 +127,10 @@ mod tests {
         let now = Instant::now();
         let mut timers = Timers::new(10);
         let id = timers.start(now, Duration::ZERO, true, ()).unwrap();
-        assert_eq!(timers.take_due(now), Some(()));
-        assert_eq!(timers.next_due(), Some(now + MS));
+        for _ in 0..3 {
+            assert_eq!(timers.take_due(now), Some(()));
+            assert_eq!(timers.next_due(), Some(now));
+        }
         timers.clear(id);
         assert_eq!(timers.next_due(), None);
     }

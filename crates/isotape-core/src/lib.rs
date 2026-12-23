@@ -2,6 +2,40 @@
 //!
 //! [`Worker::run`] takes a [`Program`] and gives back a [`Report`]: a value, an error of the
 //! program, or the [`Limit`] that stopped it. This is the only crate that depends on `v8`.
+//!
+//! What gets past the limits is described at [`Limits`], and what ends the process at
+//! [`Worker`].
+//!
+//! # What a program finds
+//!
+//! The JavaScript language without `WebAssembly` and resizable buffers, and an object `isotape`
+//! with functions to build a friendlier environment from. They check their arguments and throw
+//! a `TypeError` for anything else; they never convert.
+//!
+//! | Function | What it does |
+//! |---|---|
+//! | `write(stream, data)` | Appends a string (as UTF-8) or a `Uint8Array` to stdout, `stream` 1, or stderr, 2. Beyond [`Limits::output_bytes`] it is dropped |
+//! | `now()` | Milliseconds since the program started; never goes back |
+//! | `timeOrigin()` | When the program started, in milliseconds since 1970 |
+//! | `fillRandom(bytes)` | Fills a `Uint8Array` with random bytes fit for secrets |
+//! | `startTimer(callback, ms, repeat)` | Calls `callback` once after `ms` milliseconds, 0 to 2147483647, or again and again if `repeat` is `true`. Returns an id |
+//! | `clearTimer(id)` | Stops a timer. Does nothing for an unknown id |
+//! | `sharedBytes(name)` | The [`SharedBytes`] of that name as a `Uint8Array`, the same one every time, or `undefined` |
+//!
+//! ```
+//! use isotape_core::{Outcome, Program, Worker};
+//!
+//! let program = Program::new(
+//!     "new Promise((done) => isotape.startTimer(() => {
+//!        isotape.write(1, 'waited');
+//!        done(isotape.now() >= 5);
+//!      }, 5))",
+//! );
+//! let report = Worker::new().run(&program)?;
+//! assert_eq!(report.outcome, Outcome::Value(Some("true".into())));
+//! assert_eq!(report.output.stdout, b"waited");
+//! # Ok::<(), isotape_core::Error>(())
+//! ```
 
 mod allocator;
 mod control;

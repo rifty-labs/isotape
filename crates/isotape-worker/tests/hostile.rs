@@ -1,7 +1,7 @@
 //! Hostile programs against the real worker process.
 //!
-//! Every test runs one hostile program and then an ordinary one on the same worker. It pins
-//! what the first one ends in and that the second one is not affected.
+//! Tests that use `hostile` run one hostile program and then an ordinary one on the same worker.
+//! They pin what the first one ends in and that the second one is not affected.
 //!
 //! No test measures time or memory. A program that must reach a limit other than wall time
 //! gets a wall time it cannot need, so that a slow machine does not change the outcome.
@@ -176,6 +176,36 @@ fn a_leaked_program_keeps_what_it_wrote() {
     assert_eq!(report["stdout"], "before");
 }
 
+/// Flattening the string needs heap, so V8 runs out of it in the middle of the write. The
+/// handler for that takes the output too: a lock held by the write would hang the caller.
+#[test]
+fn running_out_of_heap_inside_a_write_ends_the_run() {
+    let report = hostile(
+        LONG,
+        "isotape.write(1, 'before');
+         const long = 'ab'.repeat(2 ** 27), a = [];
+         for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
+         isotape.write(1, long)",
+    );
+    assert_limit_leaked(&report, "heap");
+    assert_eq!(report["stdout"], "before");
+}
+
+/// V8 ends the process here and nothing can stop it, see `Worker`. When this test fails, say so
+/// there and in the issue: https://github.com/rifty-labs/isotape/issues/11
+#[test]
+fn an_array_longer_than_v8_can_make_ends_the_process() {
+    let file = file("'a'.repeat(2 ** 28).split('')");
+    let output = worker(&["--heap-mib", "64"]).arg(&file).output().unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("Fatal JavaScript invalid size error"),
+        "{said}"
+    );
+}
+
 // ArrayBuffers.
 
 #[test]
@@ -205,6 +235,23 @@ fn a_program_goes_on_after_a_refused_array_buffer() {
          [n, error instanceof RangeError, new Uint8Array(1 << 20).length]",
     );
     assert_value(&report, "[64,true,1048576]");
+}
+
+#[test]
+fn what_a_timer_returns_is_not_kept() {
+    let report = hostile(
+        LONG,
+        "new Promise((done) => {
+           let left = 200;
+           const tick = () => {
+             if (--left === 0) return done('done');
+             isotape.startTimer(tick, 0);
+             return new Uint8Array(1 << 20);
+           };
+           isotape.startTimer(tick, 0);
+         })",
+    );
+    assert_value(&report, "\"done\"");
 }
 
 #[test]
@@ -244,6 +291,26 @@ fn no_way_leads_to_a_resizable_buffer() {
     ] {
         let source = format!("const options = {{ maxByteLength: 16 }}; {expression}");
         assert_error(&hostile(LONG, &source), "thrown", "RangeError: resizable ");
+    }
+}
+
+#[test]
+fn a_stack_trace_does_not_open_resizable_buffers() {
+    // `this` in the frames of our own functions would be the handler that hides the constructor.
+    for kind in ["ArrayBuffer", "SharedArrayBuffer"] {
+        let report = hostile(
+            LONG,
+            &format!(
+                "let seen = [];
+                 Error.prepareStackTrace = (_, frames) => {{
+                   for (const f of frames) seen.push(f.getThis(), f.getFunction());
+                 }};
+                 try {{ new {kind}(8, {{ maxByteLength: 16 }}) }} catch (e) {{ e.stack }}
+                 try {{ WebAssembly.Memory }} catch (e) {{ e.stack }}
+                 [seen.length > 4, seen.filter((x) => x !== undefined && x !== globalThis).length]"
+            ),
+        );
+        assert_value(&report, "[true,0]");
     }
 }
 
@@ -433,6 +500,9 @@ fn reading_an_error_runs_no_guest_code() {
 
 #[test]
 fn a_huge_error_is_not_copied_out() {
+    let report = hostile(LONG, "throw 'é' + 'ab'.repeat(2 ** 28 - 100)");
+    let text = format!("é{}", "ab".repeat(4096));
+    assert_eq!(report["message"], text[..=8192], "cut, not replaced");
     for source in [
         "throw 'a'.repeat(2 ** 20)",
         "throw new Error('a'.repeat(2 ** 20))",
@@ -442,7 +512,7 @@ fn a_huge_error_is_not_copied_out() {
     ] {
         let report = hostile(LONG, source);
         assert_eq!(report["outcome"], "error", "{report}");
-        assert!(report.to_string().len() < 40_000, "{source}");
+        assert!(report.to_string().len() < 20_000, "{source}");
     }
 }
 
