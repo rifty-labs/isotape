@@ -1,0 +1,122 @@
+//! A test here is a process that starts copies of itself. Such a copy, an inside, locks itself
+//! and then does what the test is about.
+
+use std::io::{Read, Write};
+use std::os::fd::BorrowedFd;
+use std::os::unix::process::ExitStatusExt;
+use std::panic::catch_unwind;
+use std::process::{Child, Command, ExitCode, Stdio};
+
+/// What a copy does, given the arguments its test passed.
+pub type Inside = fn(&[String]);
+
+/// Functions together with their names.
+macro_rules! named {
+    ($($function:ident),* $(,)?) => {
+        &[$((stringify!($function), $function)),*]
+    };
+}
+pub(crate) use named;
+
+pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, name, rest @ ..] = &args[..]
+        && flag == "--inside"
+    {
+        let (_, inside) = insides.iter().find(|(known, _)| known == name).unwrap();
+        inside(rest);
+        return ExitCode::SUCCESS;
+    }
+    // Like the usual test runner: words choose tests, options are for others.
+    let words: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+    let chosen = |name: &str| words.is_empty() || words.iter().any(|word| name.contains(*word));
+    let mut failed = 0;
+    let mut passed = 0;
+    std::thread::scope(|threads| {
+        let running: Vec<_> = tests
+            .iter()
+            .filter(|(name, _)| chosen(name))
+            .map(|(name, test)| (name, threads.spawn(|| catch_unwind(*test))))
+            .collect();
+        for (name, thread) in running {
+            let ok = thread.join().unwrap().is_ok();
+            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+            *(if ok { &mut passed } else { &mut failed }) += 1;
+        }
+    });
+    println!("\n{passed} passed; {failed} failed");
+    ExitCode::from(u8::from(failed > 0))
+}
+
+/// Locks this process, with stdin, stdout and stderr kept, as well as `others`.
+pub fn lock(others: &[BorrowedFd<'_>]) {
+    try_lock(others).unwrap();
+}
+
+pub fn try_lock(others: &[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable> {
+    // SAFETY: the three are never closed.
+    let standard = [0, 1, 2].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+    let keep = [&standard, others].concat();
+    // SAFETY: the insides use no other descriptors after this, and not the environment.
+    unsafe { isotape_sandbox::lock_down(&keep) }
+}
+
+pub fn say(line: &str) {
+    let mut stdout = std::io::stdout();
+    writeln!(stdout, "{line}").unwrap();
+    stdout.flush().unwrap();
+}
+
+/// Waits until the test closes stdin or writes to it.
+#[allow(dead_code, reason = "not every test that uses this file waits")]
+pub fn wait_for_test() {
+    let _ = std::io::stdin().read(&mut [0]).unwrap();
+}
+
+pub fn command(inside: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--inside", inside])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[derive(Debug, PartialEq)]
+pub struct End {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn end(child: Child) -> End {
+    let output = child.wait_with_output().unwrap();
+    End {
+        code: output.status.code(),
+        signal: output.status.signal(),
+        stdout: String::from_utf8_lossy(&output.stdout).into(),
+        stderr: String::from_utf8_lossy(&output.stderr).into(),
+    }
+}
+
+pub fn run(inside: &str, args: &[&str]) -> End {
+    end(command(inside, args).spawn().unwrap())
+}
+
+impl End {
+    #[track_caller]
+    pub fn assert_ok(&self, stdout: &str) {
+        assert_eq!((self.code, &self.stdout[..]), (Some(0), stdout), "{self:?}");
+    }
+
+    /// The sandbox ended the process because of `call`, and said so.
+    #[track_caller]
+    pub fn assert_forbidden(&self, call: &str) {
+        assert_eq!(self.signal, Some(libc::SIGSYS), "{self:?}");
+        let said = format!("isotape: the worker process ends: it made the system call {call} (");
+        assert!(self.stderr.contains(&said), "no {call} in {self:?}");
+    }
+}

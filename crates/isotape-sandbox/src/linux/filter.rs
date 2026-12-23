@@ -1,0 +1,328 @@
+//! The list of system calls a locked process may make, and its translation into the small
+//! program the kernel runs before each call (classic BPF).
+//!
+//! The list was made by running V8 under it. A call that is not in it ends in
+//! [`report`](super::report).
+
+use std::ffi::{c_int, c_long};
+
+use libc::sock_filter;
+
+use super::arch;
+
+enum Rule {
+    Allow,
+    /// Allowed if all conditions of at least one group hold.
+    AllowIf(Vec<Vec<Condition>>),
+    Fail(c_int),
+}
+
+/// Holds if `argument & mask == value`.
+struct Condition {
+    argument: u32,
+    mask: u64,
+    value: u64,
+}
+
+/// An argument the kernel reads as an `int`: it ignores the upper half of the register, and
+/// callers may leave anything there.
+const INT: u64 = 0xffff_ffff;
+/// An argument of which the kernel reads all bits.
+const LONG: u64 = u64::MAX;
+
+fn is(argument: u32, width: u64, value: c_int) -> Condition {
+    Condition {
+        argument,
+        mask: width,
+        value: value as u64 & width,
+    }
+}
+
+/// No bit is set but those of `allowed`.
+fn only(argument: u32, width: u64, allowed: c_int) -> Condition {
+    Condition {
+        argument,
+        mask: width & !(allowed as u64),
+        value: 0,
+    }
+}
+
+fn all_set(argument: u32, bits: u32) -> Condition {
+    Condition {
+        argument,
+        mask: bits.into(),
+        value: bits.into(),
+    }
+}
+
+/// Allows a call if its `argument`, an `int`, is one of `values`.
+fn one_of(argument: u32, values: &[c_int]) -> Rule {
+    let group = |value: &c_int| vec![is(argument, INT, *value)];
+    Rule::AllowIf(values.iter().map(group).collect())
+}
+
+/// What makes a new thread and not a new process.
+const THREAD: c_int =
+    libc::CLONE_VM | libc::CLONE_FS | libc::CLONE_FILES | libc::CLONE_SIGHAND | libc::CLONE_THREAD;
+/// What else the thread libraries ask for. Bit 22 no longer means anything; musl sets it.
+const THREAD_OPTIONS: c_int = libc::CLONE_SYSVSEM
+    | libc::CLONE_SETTLS
+    | libc::CLONE_PARENT_SETTID
+    | libc::CLONE_CHILD_SETTID
+    | libc::CLONE_CHILD_CLEARTID
+    | libc::CLONE_DETACHED;
+
+const MADV_GUARD_INSTALL: c_int = 102;
+const MADV_GUARD_REMOVE: c_int = 103;
+const MFD_NOEXEC_SEAL: c_int = 8;
+
+fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
+    use Rule::{Allow, AllowIf, Fail};
+
+    // The clocks of the system, or the processor time of one thread. The kernel itself wants
+    // that thread to be one of this process. Other negative numbers mean the processor time of
+    // any process, or a descriptor.
+    let clock = || AllowIf(vec![vec![only(0, INT, 0xf)], vec![all_set(0, 0x8000_0004)]]);
+    let private_or_not = |operation: c_int| {
+        let flags = libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME;
+        vec![Condition {
+            mask: INT & !(flags as u64),
+            ..is(1, INT, operation)
+        }]
+    };
+
+    // The kernel goes through this in order: the frequent calls come first.
+    vec![
+        // Waiting and waking. Not the operations that pass on priority: they take the id of a
+        // thread, also of another process, and have opened the kernel before.
+        (
+            libc::SYS_futex,
+            AllowIf(
+                [libc::FUTEX_WAKE, libc::FUTEX_WAIT, libc::FUTEX_WAIT_BITSET]
+                    .map(private_or_not)
+                    .into(),
+            ),
+        ),
+        // Descriptors the process already has.
+        (libc::SYS_read, Allow),
+        (libc::SYS_write, Allow),
+        (libc::SYS_readv, Allow),
+        (libc::SYS_writev, Allow),
+        (libc::SYS_poll, Allow),
+        (libc::SYS_ppoll, Allow),
+        (libc::SYS_close, Allow),
+        (libc::SYS_fstat, Allow),
+        // The same for a socket. `recvmsg` also takes in descriptors the other side sends.
+        // Without an address `sendto` reaches only the other side; `sendmsg` hides the address
+        // from us, so it is not here.
+        (libc::SYS_recvfrom, Allow),
+        (libc::SYS_recvmsg, Allow),
+        (libc::SYS_sendto, AllowIf(vec![vec![is(4, LONG, 0)]])),
+        // Memory. V8 makes its code pages executable with `mprotect`, on memory that is no
+        // file; mapping a file as code is what a program loader does.
+        (
+            libc::SYS_mmap,
+            AllowIf(vec![
+                vec![only(2, LONG, libc::PROT_READ | libc::PROT_WRITE)],
+                vec![all_set(3, libc::MAP_ANONYMOUS as u32)],
+            ]),
+        ),
+        (libc::SYS_munmap, Allow),
+        (libc::SYS_mremap, Allow),
+        (libc::SYS_mprotect, Allow),
+        (libc::SYS_pkey_mprotect, Allow),
+        (libc::SYS_brk, Allow),
+        // Not MADV_MERGEABLE: its timing tells what is in the memory of other processes.
+        (
+            libc::SYS_madvise,
+            one_of(
+                2,
+                &[
+                    libc::MADV_DONTNEED,
+                    libc::MADV_FREE,
+                    libc::MADV_DODUMP,
+                    libc::MADV_DONTDUMP,
+                    libc::MADV_DONTFORK,
+                    libc::MADV_HUGEPAGE,
+                    libc::MADV_NOHUGEPAGE,
+                    MADV_GUARD_INSTALL,
+                    MADV_GUARD_REMOVE,
+                ],
+            ),
+        ),
+        // Bytes all isolates share: memory with a descriptor, sealed against change.
+        (
+            libc::SYS_memfd_create,
+            AllowIf(vec![vec![only(
+                1,
+                INT,
+                (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as c_int | MFD_NOEXEC_SEAL,
+            )]]),
+        ),
+        // With F_GETFD a debug build of Rust looks whether a descriptor is open before it closes
+        // it. Not F_SETOWN: it makes the kernel send signals to any process.
+        (
+            libc::SYS_fcntl,
+            one_of(1, &[libc::F_ADD_SEALS, libc::F_GET_SEALS, libc::F_GETFD]),
+        ),
+        // Threads. The flags of `clone3` lie in memory, where a filter cannot look. "No such
+        // call" makes the C library use `clone`.
+        (libc::SYS_clone3, Fail(libc::ENOSYS)),
+        (
+            libc::SYS_clone,
+            AllowIf(vec![vec![Condition {
+                mask: LONG & !(THREAD_OPTIONS as u64),
+                ..is(0, LONG, THREAD)
+            }]]),
+        ),
+        (libc::SYS_set_robust_list, Allow),
+        (libc::SYS_rseq, Allow),
+        (libc::SYS_gettid, Allow),
+        (libc::SYS_getpid, Allow),
+        (libc::SYS_exit, Allow),
+        (libc::SYS_exit_group, Allow),
+        (libc::SYS_sched_yield, Allow),
+        // The C library asks these about its own threads by id. Asked about another process
+        // they tell its processors and its scheduling class, and nothing else.
+        (libc::SYS_sched_getaffinity, Allow),
+        (libc::SYS_sched_getparam, Allow),
+        (libc::SYS_sched_getscheduler, Allow),
+        // The priority of the calling thread.
+        (
+            libc::SYS_setpriority,
+            AllowIf(vec![vec![
+                is(0, INT, libc::PRIO_PROCESS as c_int),
+                is(1, INT, 0),
+            ]]),
+        ),
+        // The name of a thread, and of a piece of memory.
+        (
+            libc::SYS_prctl,
+            AllowIf(vec![
+                vec![is(0, INT, libc::PR_SET_NAME)],
+                vec![
+                    is(0, INT, libc::PR_SET_VMA),
+                    is(1, LONG, libc::PR_SET_VMA_ANON_NAME as c_int),
+                ],
+            ]),
+        ),
+        // Reading a limit of this process, not setting it.
+        (
+            libc::SYS_prlimit64,
+            AllowIf(vec![vec![is(0, INT, 0), is(2, LONG, 0)]]),
+        ),
+        // Signals: handling them, and sending them to threads of this process (`abort`).
+        (libc::SYS_rt_sigaction, Allow),
+        (libc::SYS_rt_sigprocmask, Allow),
+        (libc::SYS_rt_sigreturn, Allow),
+        (libc::SYS_sigaltstack, Allow),
+        (libc::SYS_tgkill, one_of(0, &[own_pid])),
+        // Time. The C library reads clocks without the kernel where the machine allows it, and
+        // makes these calls where it does not.
+        (libc::SYS_clock_gettime, clock()),
+        (libc::SYS_clock_getres, clock()),
+        (libc::SYS_clock_nanosleep, clock()),
+        (libc::SYS_nanosleep, Allow),
+        (libc::SYS_gettimeofday, Allow),
+        (libc::SYS_time, Allow),
+        (libc::SYS_getrusage, Allow),
+        // The kernel makes a thread continue a wait with it after the process was stopped.
+        (libc::SYS_restart_syscall, Allow),
+        (libc::SYS_getrandom, Allow),
+    ]
+}
+
+// Where the kernel puts what a filter may look at (`struct seccomp_data`).
+const CALL: u32 = 0;
+const ARCH: u32 = 4;
+const ARGUMENTS: u32 = 16;
+
+/// The program. It ends every call with one of: go on, fail with an error, SIGSYS.
+pub(super) fn program(own_pid: libc::pid_t) -> Vec<sock_filter> {
+    let trap = end(libc::SECCOMP_RET_TRAP);
+    // Numbers mean other calls in the tables of other processors (32-bit x86). The third table
+    // of this one, x32, has numbers that are not in the list.
+    let mut program = vec![
+        load(ARCH),
+        jump(libc::BPF_JEQ, arch::ARCH, 1, 0),
+        trap,
+        load(CALL),
+    ];
+    for (call, rule) in rules(own_pid) {
+        let body = body(&rule);
+        program.push(skip_unless_equal(call as u32, body.len()));
+        program.extend(body);
+    }
+    program.push(trap);
+    program
+}
+
+/// What to do once the number of the call fits. Never runs past its end.
+fn body(rule: &Rule) -> Vec<sock_filter> {
+    let groups = match rule {
+        Rule::Allow => return vec![end(libc::SECCOMP_RET_ALLOW)],
+        Rule::Fail(errno) => return vec![end(libc::SECCOMP_RET_ERRNO | *errno as u32)],
+        Rule::AllowIf(groups) => groups,
+    };
+    let mut body = Vec::new();
+    for conditions in groups {
+        // Each test skips to the next group if it fails, so it is built from the end.
+        let mut group = vec![end(libc::SECCOMP_RET_ALLOW)];
+        for condition in conditions {
+            let low = ARGUMENTS + 8 * condition.argument;
+            for (offset, mask, value) in [
+                (low, condition.mask as u32, condition.value as u32),
+                (
+                    low + 4,
+                    (condition.mask >> 32) as u32,
+                    (condition.value >> 32) as u32,
+                ),
+            ] {
+                if mask != 0 {
+                    group.splice(
+                        0..0,
+                        [
+                            load(offset),
+                            statement(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, mask),
+                            skip_unless_equal(value, group.len()),
+                        ],
+                    );
+                }
+            }
+        }
+        body.extend(group);
+    }
+    body.push(end(libc::SECCOMP_RET_TRAP));
+    body
+}
+
+fn load(offset: u32) -> sock_filter {
+    statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset)
+}
+
+fn end(action: u32) -> sock_filter {
+    statement(libc::BPF_RET | libc::BPF_K, action)
+}
+
+fn skip_unless_equal(value: u32, count: usize) -> sock_filter {
+    jump(libc::BPF_JEQ, value, 0, count)
+}
+
+fn statement(code: u32, k: u32) -> sock_filter {
+    sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn jump(test: u32, k: u32, if_true: usize, if_false: usize) -> sock_filter {
+    let distance = |count: usize| u8::try_from(count).expect("a rule has at most 255 steps");
+    sock_filter {
+        code: (libc::BPF_JMP | test | libc::BPF_K) as u16,
+        jt: distance(if_true),
+        jf: distance(if_false),
+        k,
+    }
+}
