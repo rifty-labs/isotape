@@ -27,7 +27,7 @@ It travels in one or more **frames**:
 | 0–1 | kind | |
 | 2–3 | length | payload in this frame, up to 65,535 |
 | 4–7 | id | |
-| 8–11 | total | length of the whole body, up to 4 GiB − 1 |
+| 8–11 | total | length of the whole body, up to 4 GiB − 1; to the worker up to 2032 MiB, more is `too-large` |
 | 12… | payload | |
 
 - `length = total`: the message is whole.
