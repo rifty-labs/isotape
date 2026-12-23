@@ -9,7 +9,9 @@
 
 mod service;
 
-use service::{Ended, Job, LONG, Outcome, Service, string};
+use std::collections::HashMap;
+
+use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
 
 /// Fails if anything of the program before it is still there.
 const NEXT: &str = "
@@ -356,7 +358,186 @@ fn nothing_beside_a_lost_program_waits_without_an_end() {
     service.end().assert_said(1, "V8 could not go on");
 }
 
+// What V8 takes outside the heap: the marks are 256 and 512 MiB, see `malloc.rs` in the core. The
+// heap of these programs is so large that they cannot end for want of it.
+
+const LARGE_HEAP: u32 = 2048;
+
+fn outside_the_heap(source: &str) -> Job<'static> {
+    Job {
+        heap_mib: LARGE_HEAP,
+        ..Job::script(source)
+    }
+}
+
+/// If this fails after an update of V8, `malloc` is not counted any more.
+#[test]
+fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
+    for source in [
+        // Lists of waiters.
+        "const a = new Int32Array(new SharedArrayBuffer(4)); while (true) Atomics.waitAsync(a, 0, 0)",
+        // Copies of a text that ICU keeps.
+        "const kept = [], text = 'a b '.repeat(1 << 20), words = new Intl.Segmenter('en');
+         while (true) kept.push(words.segment(text))",
+        // The compiler of regular expressions.
+        "new RegExp('[^a]'.repeat(2e6), 'u').test('aaaa')",
+    ] {
+        hostile_job(&outside_the_heap(source)).assert_limit("memory");
+    }
+}
+
+/// V8 does not look whether it should stop inside these calls, and cannot be refused memory. Without
+/// the ceiling the parser takes 1 GiB here, and small functions can be made that take many more.
+#[test]
+fn a_call_that_takes_far_too_much_outside_the_heap_loses_the_program_and_not_its_neighbours() {
+    for source in [
+        // In small steps, past both marks.
+        "new Function('return [' + '{ a: 1 },'.repeat(6e6) + ']')",
+        "const n = 1e7; JSON.parse('['.repeat(n) + ']'.repeat(n))",
+        // In one step, from almost nothing past the ceiling.
+        "'\\u1e9b\\u0323'.repeat(1 << 27).normalize('NFKD').length",
+    ] {
+        lost_job(&outside_the_heap(source)).assert_limit("memory");
+    }
+}
+
+/// Each text takes 10 MiB. None of the nine programs holds too much for itself, but together they hold more than the 2 GiB of a
+/// process. One goes, and the others then fit.
+#[test]
+fn programs_that_hold_too_much_together_lose_the_largest() {
+    let mut service = Service::new();
+    for _ in 0..9 {
+        service.start(&Job {
+            host: &["wait"],
+            ..Job::new(
+                "export default async (_, host) => {
+                   const kept = [], text = 'a b '.repeat(1 << 20);
+                   const words = new Intl.Segmenter('en');
+                   for (let i = 0; i < 24; i++) kept.push(words.segment(text));
+                   await host.wait();
+                   return kept.length;
+                 }",
+            )
+        });
+    }
+    let mut waiting = HashMap::new();
+    let mut stopped = 0;
+    while stopped == 0 || waiting.len() + stopped < 9 {
+        match service.next() {
+            Message::Call(call) => {
+                waiting.insert(call.run, call);
+            }
+            Message::Ended(run, end) => {
+                end.assert_limit("memory");
+                waiting.remove(&run);
+                stopped += 1;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(stopped, 1);
+    for (run, call) in waiting {
+        service.answer(&call, &Model::Undefined);
+        service.end_of(run).assert_value("24");
+    }
+    service.close().assert_quiet();
+}
+
+/// V8 frees much of what a program allocates on threads of its own, and hands memory from there to
+/// the program. A count per thread went up by gigabytes here, or down.
+#[test]
+fn who_frees_a_block_changes_nothing_for_the_program_that_holds_it() {
+    let churn = "for (let i = 0; i < 3e5; i++) new Uint8Array(8);
+         for (let i = 0; i < 300; i++) {
+           const map = new WeakMap(); let last = map;
+           for (let j = 0; j < 1000; j++) { const key = {}; map.set(key, last); last = key }
+         }";
+    // Each text takes 10 MiB.
+    let hold = "const kept = [], text = 'a b '.repeat(1 << 20), words = new Intl.Segmenter('en');
+         const hold = (mib) => { while (kept.length * 10 < mib) kept.push(words.segment(text)) };";
+    let mut service = Service::new();
+    // Holds much, but not too much, while its neighbour tries to change that.
+    let beside = service.start(&Job {
+        host: &["wait"],
+        input: string(&format!("{hold} hold(200)")),
+        ..Job::new(
+            "export default async (script, host) => {
+               (0, eval)(script);
+               await host.wait();
+               return 'not blamed';
+             }",
+        )
+    });
+    let call = service.call_of(beside);
+    let within = format!("{hold} {churn} hold(200); {churn} 'fits'");
+    service.run(&Job::script(&within)).assert_value("\"fits\"");
+    let over = format!("{hold} {churn} hold(200); {churn} hold(300)");
+    service.run(&Job::script(&over)).assert_limit("memory");
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value("\"not blamed\"");
+    service.close().assert_quiet();
+}
+
+/// Its message takes more than a program may hold outside the heap.
+#[test]
+fn a_large_value_counts_toward_its_own_limit_only() {
+    let mut service = Service::new();
+    let ended = service.run(&Job {
+        buffers_mib: 300,
+        value_bytes: 1 << 30,
+        ..Job::new("export default [new Uint8Array(270 << 20), 'and more']")
+    });
+    let Outcome::Ok(Model::Array(values)) = ended.outcome else {
+        panic!("not a list");
+    };
+    assert!(matches!(&values[0], Model::Bytes(bytes) if bytes.len() == 270 << 20));
+    service.close().assert_quiet();
+}
+
+/// The largest function here takes the optimizing compiler of V8 195 MiB.
+#[test]
+fn optimizing_a_huge_function_stays_within_bounds() {
+    let source = "let code = 'let sum = 0; for (let i = 0; i < n; i++) {';
+         for (let k = 0; k < 4000; k++) code += `if (a[${k} % 16] > i) sum += ${k};`;
+         const huge = new Function('a', 'n', code + '} return sum');
+         const a = Array.from({ length: 16 }, (_, i) => i * 50);
+         for (let round = 0; round < 60; round++) huge(a, 200);
+         'done'";
+    let mut service = Service::new();
+    let runs = [(); 4].map(|()| service.start(&Job::script(source)));
+    for run in runs {
+        service.end_of(run).assert_value("\"done\"");
+    }
+    service.close().assert_quiet();
+}
+
 // ArrayBuffers.
+
+/// <https://github.com/rifty-labs/isotape/issues/28>: `malloc` ends the process when it is asked
+/// for 2 GiB at once. Nothing writes to the buffers, so they take no memory.
+#[test]
+fn one_buffer_too_large_for_malloc_is_refused() {
+    let report = hostile_job(&Job {
+        buffers_mib: 5000,
+        ..Job::script(
+            "const MIB = 2 ** 20;
+             const attempt = (make) => {
+               try { return make().byteLength / MIB } catch (error) { return error.name }
+             };
+             const largest = attempt(() => new ArrayBuffer(2032 * MIB));
+             const refused = [];
+             for (const mib of [2033, 2040, 2047, 2048, 2049, 4096]) {
+               for (const Kind of [ArrayBuffer, SharedArrayBuffer, Uint8Array]) {
+                 refused.push(attempt(() => new Kind(mib * MIB)));
+               }
+               refused.push(attempt(() => new Float64Array(mib * MIB / 8)));
+               refused.push(attempt(() => new ArrayBuffer(8).transfer(mib * MIB)));
+             }
+             [largest, refused.length, [...new Set(refused)], attempt(() => new ArrayBuffer(MIB))]",
+        )
+    });
+    report.assert_value(r#"[2032,30,["RangeError"],1]"#);
+}
 
 #[test]
 fn array_buffers_over_the_limit_throw_a_range_error() {

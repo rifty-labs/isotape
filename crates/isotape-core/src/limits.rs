@@ -30,20 +30,26 @@ pub struct Limits {
     /// Default: 128 MiB.
     ///
     /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
-    /// string or array that is larger than the whole limit through once, up to 1 GiB. It does
-    /// not count what it keeps outside the heap: the parser's and compiler's working memory
-    /// (30 times the source and more), `Intl` and `Temporal` objects, what
-    /// `String.prototype.normalize` works with, waiters of `Atomics.waitAsync`, what
-    /// is kept for each promise that was rejected and not handled, and about 100 bytes for each
-    /// `ArrayBuffer`, empty ones included.
+    /// string or array that is larger than the whole limit through once, up to 1 GiB.
     ///
-    /// Some of that outlives the program. V8 keeps what it works out for `Intl` in the process:
+    /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
+    /// the parser's and compiler's working memory (30 times the source and more), `Intl` and
+    /// `Temporal` objects, what `String.prototype.normalize` works with, waiters of
+    /// `Atomics.waitAsync`, what is kept for each promise that was rejected and not handled, and
+    /// about 100 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
+    /// 256 MiB of it is stopped, as if it had reached this limit. If V8 does not stop it before it
+    /// asks for more than 512 MiB, the program is lost: see
+    /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
+    /// 2 GiB together, those that hold the most are stopped until the others fit.
+    ///
+    /// Some of it outlives the program and is counted for nobody then. V8 keeps what it works out for `Intl` in the process:
     /// tables of dates for the Islamic, Hebrew, Chinese and Dangi calendars, up to about 0.5 GB,
     /// and names of locales, without a bound, until the process ends; names of time zones for
     /// some minutes or longer. Replace a process that has grown too large.
     pub heap_bytes: usize,
     /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
-    /// `RangeError`, which the program may catch. Default: 128 MiB.
+    /// `RangeError`, which the program may catch. So does a single buffer of more than 2032 MiB,
+    /// whatever the limit. Default: 128 MiB.
     ///
     /// What we cannot count yet is not available: `WebAssembly` and resizable buffers throw
     /// an error that says so.

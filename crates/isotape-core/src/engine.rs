@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::sync::{Once, OnceLock};
 
 use crate::isolate;
+use crate::malloc;
 use crate::sys;
 
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
@@ -25,6 +26,13 @@ pub fn start(die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
         DIE.set(die).expect("only this sets it");
+        // Before V8 allocates anything.
+        if !malloc::install() {
+            die(
+                "what V8 takes from `malloc` cannot be counted here, so no program could be kept \
+                 within its limits; this build of isotape and its V8 do not belong together",
+            );
+        }
         // By default V8 opens a file for each isolate, and takes the clock if it cannot.
         v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
         v8::icu::set_default_locale("en-US");

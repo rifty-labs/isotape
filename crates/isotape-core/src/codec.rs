@@ -11,6 +11,7 @@ use std::cell::Cell;
 use isotape_protocol::{Problem, Shape, Sink, Source, Str};
 
 use crate::control::Control;
+use crate::malloc;
 
 /// Longer names of classes are cut in the text of a refusal.
 const LONGEST_NAME: usize = 100;
@@ -396,6 +397,12 @@ impl<'s> Source for Values<'_, 's, '_> {
             Some(attributes) if !attributes.is_dont_enum() => Ok(value),
             _ => Err(Problem::NotEnumerable),
         }
+    }
+
+    /// Values have a limit of their own, up to 1 GiB, so a message does not count as what V8 holds
+    /// for the program.
+    fn make_room(&mut self, message: &mut Vec<u8>, bytes: usize) {
+        malloc::uncounted(|| message.reserve_exact(bytes));
     }
 }
 

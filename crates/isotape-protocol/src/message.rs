@@ -412,6 +412,8 @@ impl<'a> Ended<'a> {
     /// [`PREPARE_OUTPUT_BYTES`] together, and its times. The message is complete then.
     pub fn finish(self, stdout: &[u8], stderr: &[u8], truncated: bool, usage: Usage) {
         let body = self.0;
+        // Exactly: doubling a large body could be more than a worker can get at once.
+        body.reserve_exact(stdout.len() + stderr.len() + 32);
         put_bytes(body, stdout);
         put_bytes(body, stderr);
         body.push(u8::from(truncated));

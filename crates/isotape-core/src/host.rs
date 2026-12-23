@@ -14,6 +14,7 @@ use isotape_protocol::{Code, DecodeError, EncodeError, Violation, write_call};
 
 use crate::codec::{self, Maker, NoRoom, Walking};
 use crate::control::{Control, Stop};
+use crate::malloc;
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answer, Program};
 use crate::run::{End, Running};
@@ -226,7 +227,8 @@ impl Calls {
             };
             state.in_flight.insert(id, call);
         }
-        self.running.outlet.call(id, &mut body);
+        // The service may be sent this under a lock that all runs share.
+        malloc::uncounted(|| self.running.outlet.call(id, &mut body));
         self.keep(body);
     }
 
@@ -300,7 +302,8 @@ impl Calls {
             let pieces: Vec<_> = pieces.map(|at| get(at).cast::<v8::String>()).collect();
             let mut body = std::mem::take(&mut self.state.borrow_mut().body);
             body.clear();
-            body.reserve(pieces.iter().map(|piece| piece.length()).sum());
+            let length = pieces.iter().map(|piece| piece.length()).sum();
+            malloc::uncounted(|| body.reserve_exact(length));
             for piece in pieces {
                 let start = body.len();
                 body.resize(start + piece.length(), 0);

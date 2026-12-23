@@ -95,6 +95,12 @@ pub trait Source {
     /// The value under `key`.
     fn property(&mut self, object: &Self::Value, key: &Self::Value)
     -> Result<Self::Value, Problem>;
+
+    /// Makes room for `bytes` more in a message that has become large. For a source that has to
+    /// know where such memory goes.
+    fn make_room(&mut self, message: &mut Vec<u8>, bytes: usize) {
+        message.reserve_exact(bytes);
+    }
 }
 
 /// Why a value does not cross. Reads on after the place: "`orders[3]` is a Map. …".
@@ -390,7 +396,22 @@ impl<S: Source> Encoder<'_, S> {
             .ok()
             .and_then(|content| self.room.checked_sub(content)?.checked_sub(fixed));
         self.room = left.ok_or(EncodeError::TooLarge)?;
+        self.keep_room(content);
         Ok(())
+    }
+
+    /// A `Vec` that is full doubles. For a large message that would be up to twice what the limit
+    /// allows, so from here on it never gets more than the rest of the value can fill.
+    fn keep_room(&mut self, content: usize) {
+        const LARGE: usize = 1 << 20;
+        /// More than a tag, a number and a byte to an even offset take.
+        const HEAD: usize = 32;
+        let next = content + HEAD;
+        let size = self.message.len();
+        if size + next > LARGE && self.message.capacity() - size < next {
+            let bytes = size.max(next).min(self.room as usize + next);
+            self.source.make_room(self.message, bytes);
+        }
     }
 }
 

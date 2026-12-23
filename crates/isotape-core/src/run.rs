@@ -16,7 +16,7 @@ use crate::outcome::GuestError;
 use crate::program::{Answer, Program};
 use crate::shared_bytes::SharedBytes;
 use crate::timers::Timers;
-use crate::{Error, engine, guest_error, heap, host, threads, uncounted, watchdog};
+use crate::{Error, engine, guest_error, heap, host, malloc, threads, uncounted, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -158,18 +158,16 @@ impl Running {
             wall_ms: 0.0,
             cpu_ms: 0.0,
         };
-        ended.finish(
-            &output.stdout,
-            &output.stderr,
-            output.truncated,
-            finish.usage.unwrap_or(nothing),
-        );
+        let (stdout, stderr) = (&output.stdout, &output.stderr);
+        let usage = finish.usage.unwrap_or(nothing);
+        malloc::uncounted(|| ended.finish(stdout, stderr, output.truncated, usage));
     }
 
     fn say_end(&self, body: Vec<u8>) {
         // First: whoever hears of the end may start the next run at once.
         self.claim.release();
-        self.outlet.ended(body);
+        // Under a lock that all runs share.
+        malloc::uncounted(|| self.outlet.ended(body));
     }
 }
 

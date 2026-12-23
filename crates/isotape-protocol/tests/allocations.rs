@@ -143,6 +143,25 @@ fn the_hot_path_allocates_only_the_message() {
     let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
     assert_eq!(calls, 0, "reading");
 
+    // What follows a large value must not double the room: nothing may be asked of the system that is
+    // larger than the limit, and a worker cannot get 2 GiB at once.
+    let three_mib = || Model::Bytes(vec![1; 3 << 20]);
+    let large = Model::Array(vec![
+        three_mib(),
+        Model::Number(1.0),
+        three_mib(),
+        Model::Null,
+    ]);
+    let large = source(&large);
+    let mut body = Vec::new();
+    let size = write_call(&mut body, 1, 1, &mut from, &large, u32::MAX).unwrap();
+    let (_, _, largest) = count(|| {
+        let mut body = Vec::new();
+        let ended = Ended::ok(&mut body, &mut from, &large, size).unwrap();
+        ended.finish(&[b'x'; 1000], &[b'y'; 1000], false, usage);
+    });
+    assert!(largest < size as usize + 3000, "{largest} for {size}");
+
     // One module and one host function; the lists are all that reading makes.
     let mut start = vec![
         1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f', 0,

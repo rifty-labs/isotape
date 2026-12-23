@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use v8::MapFnTo;
 
 use crate::codec::Walking;
+use crate::malloc;
 use crate::outcome::Output;
 use crate::run::RunState;
 use crate::sys;
@@ -59,7 +60,8 @@ impl SharedOutput {
             Stream::Err => &mut output.stderr,
         };
         let taken = &bytes[..bytes.len().min(*room)];
-        target.extend_from_slice(taken);
+        // It has a limit of its own.
+        malloc::uncounted(|| target.extend_from_slice(taken));
         *room -= taken.len();
         if !all || taken.len() < bytes.len() {
             output.truncated = true;
