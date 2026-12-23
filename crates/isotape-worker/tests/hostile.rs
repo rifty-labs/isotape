@@ -394,6 +394,8 @@ fn a_call_that_takes_far_too_much_outside_the_heap_loses_the_program_and_not_its
         // In small steps, past both marks.
         "new Function('return [' + '{ a: 1 },'.repeat(6e6) + ']')",
         "const n = 1e7; JSON.parse('['.repeat(n) + ']'.repeat(n))",
+        // Done before the second is over in which a program has to stop: only the ceiling sees it.
+        "'\\u1e9b\\u0323'.repeat(1 << 25).normalize('NFKD').length",
         // In one step, from almost nothing past the ceiling.
         "'\\u1e9b\\u0323'.repeat(1 << 27).normalize('NFKD').length",
     ] {
