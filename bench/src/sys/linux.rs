@@ -137,12 +137,16 @@ mod tests {
     /// A power profile turns boost off for each processor and leaves the setting for all alone.
     #[test]
     fn a_result_has_every_setting_under_the_name_linux_gives_it() {
-        let power = power(|file| match file {
-            "cpu0/cpufreq/boost" => Some("0\n".into()),
-            "cpufreq/boost" => Some("1\n".into()),
-            _ => None,
+        let power = power(|file| {
+            let off = file == "cpu0/cpufreq/boost";
+            Some(if off { "0\n" } else { "1\n" }.into())
         });
-        assert_eq!(power, "cpu0/cpufreq/boost 0, cpufreq/boost 1");
+        assert_eq!(
+            power,
+            "cpu0/cpufreq/scaling_driver 1, cpu0/cpufreq/scaling_governor 1, \
+             cpu0/cpufreq/energy_performance_preference 1, cpu0/cpufreq/scaling_max_freq 1, \
+             cpu0/cpufreq/boost 0, cpufreq/boost 1, intel_pstate/no_turbo 1"
+        );
     }
 
     #[test]

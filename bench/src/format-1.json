@@ -27,7 +27,7 @@
   "load": {
     "load_average": 0.5,
     "others": {
-      "busy_processors": 0.02,
+      "busy_processors": 0.010593643813711773,
       "stolen_processors": 0.01
     }
   },

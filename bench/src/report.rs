@@ -327,6 +327,8 @@ mod tests {
 
     #[test]
     fn the_format_has_the_fields_its_number_stands_for() {
+        // One number in it has many digits: read without care, it loses the last.
+        //
         // Red? Raise `FORMAT`, add an example with the new number, and see to it that `show`
         // still reads the results that are committed.
         let report = Report::parse(EXAMPLE).unwrap();
