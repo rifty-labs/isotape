@@ -50,7 +50,7 @@ impl Str<'_> {
     }
 }
 
-/// Reads one message. Never past its end, and allocates nothing.
+/// Reads one message. Never past its end.
 #[derive(Clone)]
 pub struct Reader<'a> {
     body: &'a [u8],

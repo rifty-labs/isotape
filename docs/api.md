@@ -64,9 +64,10 @@ export interface IsotapeOptions {
   limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
-  collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; the shared
-  bytes that runs write to, up to `byteLength` for each handle in each run, in whole memory pages; and
-  the margin by which a program can pass its [limits](#limits).
+  collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
+  that a process has used and you have not released; the shared bytes that runs write to, up to
+  `byteLength` for each handle in each run, in whole memory pages; and the margin by which a
+  program can pass its [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. What your
   functions keep comes on top, and so does an argument they attach to an error they throw, because
@@ -565,8 +566,9 @@ export class SharedBytes {
 }
 ```
 
-`shareBytes` stores bytes once, outside every isolate. Put the handle anywhere in `input`, or return
-it from a host function, and the program finds a `Uint8Array` there without the bytes being copied:
+`shareBytes` stores bytes once in your service and once in each process that uses them, outside every
+isolate. Put the handle anywhere in `input`, or return it from a host function, and the program finds a
+`Uint8Array` there without the bytes being copied for the run:
 
 ```ts
 import { Isotape } from 'isotape';
@@ -776,7 +778,7 @@ Counts, not times. They are the design; tests will assert them once the code exi
 | the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
-| `shareBytes` | one | the bytes: once when you call it, once into the place all runs map |
+| `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input | none of its own | none; only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 

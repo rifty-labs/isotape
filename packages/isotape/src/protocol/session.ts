@@ -88,7 +88,7 @@ export class Session {
   #lastWork: number;
   /** What the worker has said so far. */
   #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
-  #broken: ProtocolError | undefined;
+  #broken: { readonly error: unknown } | undefined;
 
   /**
    * `sharedBytesId` finds the handles in what host functions return. The first run gets the id after
@@ -190,15 +190,15 @@ export class Session {
 
   /**
    * Reads what the pipe gave and hands on each message that is complete. Throws `ProtocolError` at
-   * the first wrong byte, and again at every later call; the messages before it stand. `deliver` must
-   * not throw: the rest of the chunk would be lost.
+   * the first wrong byte; the messages before it stand. Any error ends the session, one of `deliver`
+   * or of the system too, and is thrown again at every later call: the rest of the chunk is lost.
    */
   receive(chunk: Buffer, deliver: (message: FromWorker) => void): void {
-    if (this.#broken !== undefined) throw this.#broken;
+    if (this.#broken !== undefined) throw this.#broken.error;
     try {
       this.#reader.receive(chunk, this.#limit, (kind, id, body) => deliver(this.#accept(kind, id, body)));
     } catch (error) {
-      if (error instanceof ProtocolError) this.#broken = error;
+      this.#broken = { error };
       throw error;
     }
   }

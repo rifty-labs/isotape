@@ -82,7 +82,8 @@ pub enum ToWorker<'a> {
     Bytes,
     /// A stored state has arrived whole. The id names it from now on.
     Environment,
-    /// Forget the object. Runs that have it already keep it.
+    /// Forget the object; its id may name another one from now on. Runs that have it already keep
+    /// it. So look up the shared bytes in a value before the next message is received.
     Release,
 }
 
@@ -261,7 +262,7 @@ pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
 }
 
 /// A program calls a host function. Kind [`Kind::Call`], the id is the run's. Replaces what is in
-/// `body`; with room there, nothing is allocated.
+/// `body`.
 ///
 /// `call` is any number no other waiting call of this run has; `function` is the place of the name
 /// in [`Start::host`]. The number returned is the size of the value. The sizes of all calls
@@ -335,7 +336,7 @@ pub struct Usage {
 }
 
 /// The last message about a run or a preparation, being written. Kind [`Kind::Ended`], the id is
-/// the run's. Replaces what is in the buffer it is given; with room there, nothing is allocated.
+/// the run's. Replaces what is in the buffer it is given.
 ///
 /// The value comes first and the output after it, because a value that cannot cross turns into
 /// another outcome.

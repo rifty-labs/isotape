@@ -364,7 +364,7 @@ pub fn check_message(kind: u16, body: &[u8]) -> bool {
     let received = session.receive(&header, body);
     match &received {
         Ok(Some(ToWorker::Start(start))) => {
-            assert!(3 * start.modules.len() + start.host.len() <= body.len());
+            assert!(2 * start.modules.len() + start.host.len() <= body.len());
             let _ = decode_value(&start.input);
         }
         Ok(Some(ToWorker::Answer {

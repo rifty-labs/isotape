@@ -313,6 +313,20 @@ test("the first error is the last word; what came before it stands", () => {
   refuses(session, "out-of-order", ended(run, ok));
 });
 
+test("no error leaves the session reading from the middle of a frame", (t) => {
+  const { session, start } = open();
+  const large = { outputBytes: 1 << 20 };
+  const message = ended(start({}, large), ok, 100_000);
+  // A worker may announce as much as the limits allow, and the system may not have it.
+  const full = new RangeError("Failed to allocate memory");
+  const allocate = t.mock.method(Buffer, "allocUnsafeSlow", () => {
+    throw full;
+  });
+  assert.throws(() => receive(session, message), full);
+  allocate.mock.restore();
+  assert.throws(() => receive(session, message), full);
+});
+
 test("an answer goes to a call that waits, once", () => {
   const { session, start } = open();
   const run = start();
