@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Runs of main each have their own group.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Cargo.lock does not cover the prebuilt V8, so its hash is pinned here and the `v8`
+      # crate's build script checks it, cached or not. Bumping `v8` means a new hash:
+      # `sha256sum` of the archive the "Fetch V8" step downloads.
+      V8_ARCHIVE: librusty_v8_ptrcomp_release_x86_64-unknown-linux-gnu.a.gz
+      RUSTY_V8_ARCHIVE_SHA256: 9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/v8
+          key: cargo-${{ hashFiles('Cargo.lock') }}-${{ env.RUSTY_V8_ARCHIVE_SHA256 }}
+      - name: Fetch V8
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          package=$(cargo pkgid --locked v8)
+          curl --fail --location --silent --show-error --retry 3 --create-dirs \
+            --output ~/.cargo/v8/"$V8_ARCHIVE" \
+            "https://github.com/denoland/rusty_v8/releases/download/v${package##*@}/$V8_ARCHIVE"
+      - run: echo "RUSTY_V8_ARCHIVE=$HOME/.cargo/v8/$V8_ARCHIVE" >> "$GITHUB_ENV"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  typescript:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
