@@ -287,6 +287,19 @@ fn headers_that_lie_are_refused() {
 }
 
 #[test]
+fn the_limit_holds_at_every_frame() {
+    let wire = [header(2, 1, 7, 2), vec![1], header(2, 1, 7, 2), vec![1]].concat();
+    let mut reader = FrameReader::new(Cursor::new(wire));
+    let first = reader.next_frame().unwrap().unwrap();
+    assert_eq!(reader.body(first, 2).unwrap(), None);
+    let last = reader.next_frame().unwrap().unwrap();
+    assert!(matches!(
+        reader.body(last, 1),
+        Err(ReadError::Violation(Violation::TooLarge))
+    ));
+}
+
+#[test]
 fn damaged_frames_give_messages_or_an_error() {
     let (count, mut random) = cases(50_000);
     for _ in 0..count {

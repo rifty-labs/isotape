@@ -136,7 +136,7 @@ test("a high index does not make V8 make room for the lower ones", () => {
 });
 
 test("a name that only starts with a digit makes no table for indexes", () => {
-  for (const key of ["0a", "01", "4294967295", "100000000000"]) {
+  for (const key of ["0a", "01", "1.5", "1e-7", "1e3", "4294967295", "4294967296", "100000000000"]) {
     assert.equal(elsewhere({ [key]: 0 }, "", "%HasDictionaryElements(value)", "--allow-natives-syntax"), "false");
   }
 });

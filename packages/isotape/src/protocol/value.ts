@@ -296,10 +296,12 @@ function read(reader: Reader, depth: number): unknown {
   }
 }
 
+/** Whether `key` is written as V8 writes an array index: "7", but not "07", "7.5" or "7a". */
 function isIndex(key: string): boolean {
   const first = key.charCodeAt(0);
   if (!(first >= 0x30 && first <= 0x39)) return false;
-  const index = Number(key);
+  // `>>> 0` gives a whole number of 32 bits, whatever `key` is.
+  const index = Number(key) >>> 0;
   return index <= HIGHEST_INDEX && String(index) === key;
 }
 

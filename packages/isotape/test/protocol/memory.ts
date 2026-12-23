@@ -28,6 +28,7 @@ const shapes: Record<string, (i: number) => unknown> = {
   "Uint8Array, 65 bytes": () => new Uint8Array(65),
   "{}": () => ({}),
   "{0a: double}": (i) => ({ [`0a${i}`]: i + 0.5 }),
+  "{1.5: double}": (i) => ({ [`${i}.5`]: i + 0.5 }),
   "{12 digits: double}": (i) => ({ [`${1e11 + i}`]: i + 0.5 }),
   "{__proto__}": () => Object.fromEntries([["__proto__", null]]),
 };

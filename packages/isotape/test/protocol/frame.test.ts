@@ -148,6 +148,14 @@ test("a message over its limit gets no memory", (t) => {
   assert.equal(allocate.mock.callCount(), 0);
 });
 
+test("the limit is asked for at every frame, not only the first", () => {
+  const reader = new FrameReader();
+  const feed = (limit: number) =>
+    reader.receive(Buffer.concat([header(2, 1, 7, 2), Buffer.from("a")]), () => limit, () => assert.fail("delivered"));
+  feed(2);
+  assert.throws(() => feed(1), { reason: "too-large" });
+});
+
 test("a message over 4 GiB cannot be sent", () => {
   assert.throws(() => cutBody(1, 1, new Uint8Array(2 ** 32)), { message: "The value is larger than 4 GiB." });
 });
