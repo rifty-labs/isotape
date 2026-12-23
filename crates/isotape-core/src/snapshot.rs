@@ -80,8 +80,7 @@ impl Snapshot {
     }
 
     /// Runs an empty program with the least heap [`check`](Self::check) accepts, and raises
-    /// that until it starts. V8 can report a full heap before the limit is reached if it has
-    /// spent much time collecting garbage, so a number alone is not enough.
+    /// that until it starts: [`START_ROOM`] is measured, not promised by V8.
     fn prove_needs(&mut self) -> Result<(), Error> {
         let most = Limits {
             heap_bytes: Limits::MAX_HEAP_BYTES,
@@ -196,8 +195,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
 }
 
 /// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
-/// begun. Measured: up to 1.2 MiB, but more for snapshots of 250 MiB. A first guess for
-/// [`Snapshot::prove_needs`].
+/// begun. Measured: up to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
 const START_ROOM: usize = 2 * 1024 * 1024;
 
 /// Starts from `snapshot` once, as a run does, and measures it.
@@ -220,4 +218,28 @@ fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
         heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
         array_buffer_bytes: array_buffers.used(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first guess is enough for every snapshot tried, so this test makes it smaller. The
+    /// snapshot is large enough that V8 stops the run, as in earnest, and not the process.
+    #[test]
+    fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
+        let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
+        let mut snapshot = Snapshot::build(source).unwrap();
+        snapshot.needs.heap_bytes -= 2 * START_ROOM;
+        let too_small = snapshot.needs.heap_bytes;
+        snapshot.prove_needs().unwrap();
+        assert!(snapshot.needs.heap_bytes > too_small);
+        let limits = Limits {
+            heap_bytes: Limits::heap_bytes_for_old(snapshot.needs.heap_bytes),
+            ..Limits::default()
+        };
+        let program = Program::new("m.size").snapshot(&snapshot).limits(limits);
+        let report = Worker::new().run(&program).unwrap();
+        assert_eq!(report.outcome, Outcome::Value(Some("300000".into())));
+    }
 }
