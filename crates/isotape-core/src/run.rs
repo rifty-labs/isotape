@@ -53,8 +53,9 @@ impl RunState {
 }
 
 /// Where a run says what the service must know. Its methods are called on threads of the core and
-/// must not wait for the service. They must not panic either: that would end the thread that reports
-/// lost programs, and nobody would hear of the next one.
+/// must not wait for the service. They must not panic either, unless that ends the process: it could
+/// end the thread that reports lost programs or the one that watches the time, and no other run
+/// would have a limit of time any more.
 pub trait Outlet: Send + Sync + 'static {
     /// The program calls a host function. `body` is a complete message `call`, and `call` the id in
     /// it. Give the answer with [`Run::answer`]. What is left in `body` is of no use to anybody,

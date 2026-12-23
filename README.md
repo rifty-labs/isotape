@@ -284,3 +284,5 @@ CI also runs the two checks below. The second one also fails on an `unsafe` bloc
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
 ```
+
+On macOS `cargo clippy` needs `--features isotape-worker/unlocked-for-tests` too.

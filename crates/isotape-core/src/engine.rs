@@ -57,6 +57,22 @@ pub fn allow_uncounted_malloc() {
     UNCOUNTED_MALLOC.store(true, Ordering::Relaxed);
 }
 
+/// How V8 is configured, once per process, and nothing that isotape adds to V8: that belongs into
+/// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
+#[doc(hidden)]
+pub fn set_up(flags: &[&str]) {
+    // By default V8 opens a file for each isolate, and takes the clock if it cannot.
+    v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
+    v8::icu::set_default_locale("en-US");
+    for flag in flags {
+        v8::V8::set_flags_from_string(flag);
+    }
+    // 0 threads means V8 picks a number that suits the machine.
+    let platform = v8::new_default_platform(0, false).make_shared();
+    v8::V8::initialize_platform(platform);
+    v8::V8::initialize();
+}
+
 /// Starts V8 if this process has not done so yet. The first run does it by itself; call this if
 /// V8 has to be up before that, such as before a process gives up its access to files.
 ///
@@ -81,16 +97,7 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
-        // By default V8 opens a file for each isolate, and takes the clock if it cannot.
-        v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
-        v8::icu::set_default_locale("en-US");
-        for flag in V8_FLAGS {
-            v8::V8::set_flags_from_string(flag);
-        }
-        // 0 threads means V8 picks a number that suits the machine.
-        let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::initialize_platform(platform);
-        v8::V8::initialize();
+        set_up(V8_FLAGS);
         v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(

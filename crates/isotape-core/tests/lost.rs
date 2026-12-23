@@ -16,7 +16,7 @@ use isotape_protocol::Violation;
 #[derive(Debug)]
 enum Said {
     Call(usize, u32),
-    Leaving,
+    Leaving(usize),
     Ended(usize, Ended),
 }
 
@@ -30,7 +30,7 @@ impl Outlet for Line {
         self.said.send(Said::Call(self.program, call)).unwrap();
     }
     fn leaving(&self) {
-        self.said.send(Said::Leaving).unwrap();
+        self.said.send(Said::Leaving(self.program)).unwrap();
     }
     fn ended(&self, body: Vec<u8>) {
         let ended = Ended::read(&body);
@@ -89,13 +89,13 @@ fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
     };
     (0..neighbour).for_each(go);
 
-    let mut has_left = false;
+    let mut has_left = vec![false; runs.len()];
     let mut open = vec![true; neighbour];
     while open.contains(&true) {
         match hears.recv().unwrap() {
-            Said::Leaving => has_left = true,
+            Said::Leaving(program) => has_left[program] = true,
             Said::Ended(program, ended) => {
-                assert!(has_left, "nobody heard of {:?}", ways[program]);
+                assert!(has_left[program], "nobody heard of {:?}", ways[program]);
                 ended.assert_limit(ways[program].1);
                 assert!(std::mem::take(&mut open[program]), "{:?}", ways[program]);
             }
@@ -105,7 +105,7 @@ fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
     go(neighbour);
     loop {
         match hears.recv().unwrap() {
-            Said::Leaving => {}
+            Said::Leaving(_) => {}
             Said::Ended(program, ended) => {
                 assert_eq!(program, neighbour);
                 return ended.assert_value("\"still here\"");
