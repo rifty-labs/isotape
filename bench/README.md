@@ -69,11 +69,11 @@ the same machine, one right after the other, and compare their overheads.
 
 ## The scenarios
 
-Both sides run the same source text, and every result is checked. isotape takes modules, so it gets the text as
-`export default JSON.stringify(…)`, or `export default undefined` for the empty program; the baseline runs it as a script and makes the JSON after it. Unless it says otherwise, the time goes
-from handing over the program to holding its result as JSON text. It includes making the isolate and its
-context, compiling, running, and taking the isolate down again. V8 is already started, and so is isotape's
-thread.
+Both sides run the same source text, and every result is checked. The text is a module,
+`export default JSON.stringify(…)`, or `export default undefined` for the empty program. Unless it says
+otherwise, the time goes from handing over the program to holding its result as JSON text. It includes making
+the isolate and its context, compiling and linking the module, running it, reading its export, and taking the
+isolate down again. V8 is already started, and so is isotape's thread.
 
 | Scenario | What it includes | What it leaves out |
 |---|---|---|
@@ -82,15 +82,16 @@ thread.
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
-| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping. isotape finds them in the input of the program, bare V8 in a global | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
+| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1` | The end of the process |
 
 What the baseline does:
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
-- V8 is set up as isotape sets it up: the same flags, platform and heap sizes. Flags and sizes are read from
-  `isotape-core`, so the two cannot drift apart. Two of the flags make a program wait while V8 compiles its hot
-  functions, for safety. Both sides pay for that, so **the overhead does not show it**.
+- V8 is set up by the same code of `isotape-core` as for isotape: flags, platform, locale, and where V8 takes
+  random numbers from. The heap sizes come from there, too. So the two cannot drift apart. Two of the flags
+  make a program wait while V8 compiles its hot functions, for safety. Both sides pay for that, so **the
+  overhead does not show it**.
 - That price is on the line `bare V8, default flags`: the same baseline without isotape's flags. It keeps one of
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
@@ -99,13 +100,17 @@ What the baseline does:
   `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales.
+- It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
+  does without what isotape adds for programs that import modules, wait for promises or fail: a table of
+  modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
   less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
 - It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a
   machine with few free processors this may make isotape look slower than it is. How much is not measured yet.
-- It has no input to read: that shared bytes come in one, by their ids, counts as isotape's.
+- It makes the arrays of shared bytes itself. That isotape reads them out of an input, by their ids, counts as
+  isotape's.
 
 ## Why a result can be trusted
 
@@ -123,7 +128,8 @@ What the baseline does:
   start that it slows the machine down because of heat, that start is thrown away, and the harness waits up
   to 5 minutes for the machine to cool down. On Linux it only writes down how the processors are set (driver,
   governor, preference, highest frequency in kHz, boost), under the names these settings have in
-  `/sys/devices/system/cpu`.
+  `/sys/devices/system/cpu`, and whether a laptop was plugged in at the end of the run and what its battery
+  did, as `/sys/class/power_supply` has it. Look at that yourself before you use a result.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in
