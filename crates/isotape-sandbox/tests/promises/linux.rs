@@ -43,6 +43,7 @@ pub fn main() -> ExitCode {
             cannot_lock,
             wrong_thread,
             blocked_signal,
+            starting_thread,
             silent,
         ],
         named![
@@ -1469,6 +1470,23 @@ fn blocked_signal(_: &[String]) {
     File::open("/dev/urandom").unwrap();
 }
 
+/// Makes a call in the state in which the C library starts a thread: with all signals blocked.
+fn starting_thread(args: &[String]) {
+    lock(&[]);
+    let path = args[0].clone();
+    let opened = thread::spawn(|| {
+        // SAFETY: the set lives as long as both calls run, and the first one fills it.
+        unsafe {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &all, ptr::null_mut());
+        }
+        File::open(path)
+    });
+    let opened = opened.join().unwrap();
+    say(if opened.is_ok() { "opened" } else { "refused" });
+}
+
 fn silent(_: &[String]) {
     // SAFETY: neither pointer is null, and the inside uses no other descriptor.
     let stdout = unsafe { BorrowedFd::borrow_raw(1) };
@@ -1496,6 +1514,22 @@ fn a_forbidden_call_is_named() {
     said.assert_forbidden("openat");
     assert!(said.stderr.contains("path /dev/urandom;"), "{said:?}");
     assert_eq!(said.stderr.lines().count(), 1, "{said:?}");
+
+    // Nor can a thread go on that has blocked the signal. The second file is one that others may ask for
+    // and get an error.
+    for path in ["/etc/passwd", "/sys/devices/system/cpu/online"] {
+        let End {
+            signal,
+            stdout,
+            stderr,
+            ..
+        } = run("starting_thread", &[path]);
+        assert_eq!(
+            (signal, &stdout[..], &stderr[..]),
+            (Some(libc::SIGSYS), "", ""),
+            "{path}"
+        );
+    }
 
     // Without stderr there is still the signal.
     let End { signal, stderr, .. } = run("silent", &[]);
