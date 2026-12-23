@@ -124,11 +124,12 @@ impl Control {
     }
 
     /// Guest code is about to run in `isolate`, on this thread; its time starts. Returns the start,
-    /// or `None` if the run was stopped before: then nothing of it may run.
+    /// or `None` if the run was stopped before, or its input alone holds too much memory: then nothing
+    /// of it may run.
     pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Option<Instant> {
         let clock = ThreadClock::of_this_thread();
         let mut state = self.lock();
-        if !matches!(state.phase, Phase::Running) {
+        if !matches!(state.phase, Phase::Running) || self.memory.is_over() {
             return None;
         }
         state.isolate = Some(isolate);

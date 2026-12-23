@@ -597,6 +597,50 @@ mod tests {
         }
     }
 
+    /// Whether `body` succeeds in an isolate whose account has 6 MiB left, and stays within them.
+    fn fits_into_6_mib(
+        body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> bool + Send + 'static,
+    ) -> bool {
+        let (sender, receiver) = mpsc::channel();
+        on_a_thread(move |running| {
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            // SAFETY: plain use of `malloc`. Nobody uses the block, and the process ends soon.
+            black_box(unsafe { libc::malloc(250 << 20) });
+            v8::scope!(let scope, &mut isolate.isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let done = body(scope, &running.control);
+            let fits = done && !running.control.memory.is_over();
+            sender.send(fits).unwrap();
+        });
+        receiver.recv().unwrap()
+    }
+
+    /// The handles of an input count for the program: 8 MB for the first of these, 16 for the second. All
+    /// but one go while it is read. Names of modules are ours, 20 MB here.
+    #[test]
+    fn what_the_service_sends_leaves_the_program_its_working_memory() {
+        if !is_alone("what_the_service_sends_leaves_the_program_its_working_memory") {
+            return;
+        }
+        // Lists of 10,000 numbers, and objects with one key as often, so that the heap stays small.
+        let list = [&[10, 0x90, 0x4e][..], &[4, 2].repeat(10_000)].concat();
+        let object = [&[11, 0x90, 0x4e][..], &[2, b'a', 4, 2].repeat(10_000)].concat();
+        for part in [list, object] {
+            let input = [&[10, 100][..], &part.repeat(100)].concat();
+            assert!(fits_into_6_mib(move |scope, control| {
+                isotape_protocol::EncodedValue::at(&input, 0)
+                    .read(&mut Maker { scope, control })
+                    .is_ok()
+            }));
+        }
+        let modules = [("m".repeat(10_000_000).into(), "".into())];
+        assert!(fits_into_6_mib(move |scope, _| {
+            scope.set_slot(Modules::new(&modules));
+            true
+        }));
+    }
+
     /// Whether this is a process for the test `name` alone. If not, runs it in one: nothing begins any
     /// more in a process that has lost a thread, and other tests of this one want to run programs.
     fn is_alone(name: &str) -> bool {
@@ -617,7 +661,9 @@ mod tests {
     }
 
     /// Runs `body` where a program would run. What is said of the run can be heard.
-    fn on_a_thread(body: impl FnOnce(&Running) + Send + 'static) -> mpsc::Receiver<&'static str> {
+    fn on_a_thread(
+        body: impl FnOnce(&Arc<Running>) + Send + 'static,
+    ) -> mpsc::Receiver<&'static str> {
         let (said, hears) = mpsc::channel();
         let limits = Limits::default();
         let running = Arc::new(Running {

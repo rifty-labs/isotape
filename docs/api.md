@@ -323,9 +323,10 @@ Where to look first, without reading a message:
 | `'ok'` | nothing | the value, once you have checked it |
 | `'error'`, `hostErrors` empty | the program | 422 with `error.message` |
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
+| `'limit'` with `limit: 'memory'` in `'shared-process'` | the program, an answer of yours that was too large for it, or another tenant's program: see below | 503; 422 if a repeat ends in the same way |
 | `'limit'`, `waitingFor` empty | the program | 422 with `limit` |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one was at work when the time was up | 504, and log `waitingFor` |
-| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it, and in `'shared-process'` see below | 422 with `limit` |
+| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -399,19 +400,20 @@ export interface Limits {
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
-  `normalize` and `JSON.parse`. isotape counts it for each program, and the bounds are fixed: a program that
+  `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that
   holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below:
   running the 9 MB TypeScript compiler takes 20 to 30 MiB. One thing can surprise you: a single function
   that is very large and runs often. V8 takes four times the memory to compile one twice the size. A
   generated function with 500 variables and as many `if`s took 160 MiB, and one with 1000 more than is
-  allowed. Split such a function.
+  allowed. Split such a function. Another is text of more than about 125 MB from one `JSON.stringify`: V8
+  holds it twice while it grows.
 - **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
   `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
   whoever took the last of it. In the default placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
-  bound, and one of the eight ends. If a program that has to end does not stop before all hold 3 GiB, the
-  process ends as above.
+  bound, and one of the eight ends. A program that has to end for this and still asks for memory when all
+  hold more than 3 GiB (64 MiB more if it asks for small pieces) cannot go on, and the process ends as above.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, and its
   process ends as above.
@@ -436,8 +438,9 @@ export interface Limits {
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
-  cannot cross; send such data with `shareBytes`, in parts. An array of more than 32 million elements fits
-  into no program's memory: isotape needs working memory for each while it builds the array. An answer whose bytes do not fit `buffersMiB`
+  cannot cross; send such data with `shareBytes`, in parts. A single array or object of more than about
+  16 million entries fits into no program's memory, whatever its `heapMiB`: isotape needs working memory for
+  each entry while it builds it. In parts of a million it does. An answer whose bytes do not fit `buffersMiB`
   makes that call reject with a `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
   `buffersMiB` too small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least
@@ -783,7 +786,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes` |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; split an array or object of more than 16 million entries |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, or left something that cannot be kept | read the message; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before | make a new `Isotape` |

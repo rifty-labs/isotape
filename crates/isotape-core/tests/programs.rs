@@ -90,24 +90,37 @@ fn an_input_without_room_is_not_the_programs_fault() {
     }
 }
 
-/// The heap has room for these lists, but not we for the handles while we fill them. The longer one took
-/// the process with it.
+/// The heap has room for these lists, but not we for what we need to fill them. The longest one took the
+/// process with it. The first is too much only when V8 makes the array of it, and the program must not
+/// start then. It comes three times, because without that rule the watchdog hides the fault in some runs.
 #[test]
-fn a_list_too_long_for_its_handles_is_not_the_programs_fault() {
-    for length in [40_000_000u32, 100_000_000] {
-        // The tag of a list, its length in groups of 7 bits, and a `null` for each element.
+fn a_list_too_long_is_not_the_programs_fault() {
+    const NULL: &[u8] = &[1];
+    const ONE: &[u8] = &[4, 2];
+    let first = (32u32 << 20, NULL);
+    let lists = [
+        first,
+        first,
+        first,
+        (100_000_000, NULL),
+        (25_000_000, ONE),
+        (32 << 20, ONE),
+    ];
+    for (length, element) in lists {
+        // The tag of a list, its length in groups of 7 bits, and the elements.
         let mut list = vec![10];
         list.extend((0..4).map(|group| (length >> (7 * group)) as u8 | 0x80));
         // The last group has no mark that more follow.
         *list.last_mut().unwrap() &= 0x7f;
-        list.resize(list.len() + length as usize, 1);
+        list.extend(element.repeat(length as usize));
         let runs = program("export default (list) => list.length")
             .input(Input::in_message(&Arc::new(list), 0))
             .limits(Limits {
                 heap_bytes: 1 << 30,
                 ..small()
             });
-        assert_eq!(try_run(runs).unwrap().outcome, Outcome::InputTooLarge);
+        let outcome = try_run(runs).unwrap().outcome;
+        assert_eq!(outcome, Outcome::InputTooLarge, "{length} of {element:?}");
     }
 }
 

@@ -433,10 +433,6 @@ fn key_at(message: &[u8], at: usize) -> String {
 pub trait Sink {
     /// A handle, such as `v8::Local<v8::Value>`.
     type Value;
-    /// An array being filled.
-    type Array;
-    /// An object being filled.
-    type Object;
     /// Why a value cannot be made, such as a full heap.
     type Error;
 
@@ -461,24 +457,77 @@ pub trait Sink {
     /// The `Uint8Array` over the shared bytes with this id. An id nobody sent is an error.
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, Self::Error>;
 
-    /// Begins an array. `length` calls of [`Self::push`] follow.
-    fn array(&mut self, length: u32) -> Result<Self::Array, Self::Error>;
-    /// The next element.
-    fn push(&mut self, array: &mut Self::Array, value: Self::Value) -> Result<(), Self::Error>;
-    /// The array is complete.
-    fn end_array(&mut self, array: Self::Array) -> Result<Self::Value, Self::Error>;
-    /// Begins an object. `count` calls of [`Self::set`] follow.
-    fn object(&mut self, count: u32) -> Result<Self::Object, Self::Error>;
-    /// Defines an own property, whatever its name: `__proto__` is an ordinary key. A key that
-    /// comes again replaces the value and keeps the place.
-    fn set(
+    /// An array of `elements`. Takes them all, or fails.
+    fn array(
         &mut self,
-        object: &mut Self::Object,
-        key: Str<'_>,
-        value: Self::Value,
-    ) -> Result<(), Self::Error>;
-    /// The object is complete.
-    fn end_object(&mut self, object: Self::Object) -> Result<Self::Value, Self::Error>;
+        elements: &mut Elements<'_, '_>,
+    ) -> Result<Self::Value, DecodeError<Self::Error>>;
+    /// An object with `members`. Takes them all, or fails. Each becomes an own property, whatever
+    /// its name: `__proto__` is an ordinary key. A key that comes again replaces the value and keeps
+    /// the place.
+    fn object(
+        &mut self,
+        members: &mut Members<'_, '_>,
+    ) -> Result<Self::Value, DecodeError<Self::Error>>;
+}
+
+/// The elements of an array that is being read.
+///
+/// The sink asks for them, so it can make each part of a value in a place of its own, such as a
+/// `v8::HandleScope`, and give that back before the next part.
+pub struct Elements<'r, 'a> {
+    reader: &'r mut Reader<'a>,
+    left: u32,
+    depth: usize,
+}
+
+impl Elements<'_, '_> {
+    /// How many are still to come.
+    pub fn left(&self) -> u32 {
+        self.left
+    }
+
+    /// Makes the next one in `sink`. `None` after the last.
+    pub fn next<S: Sink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<Option<S::Value>, DecodeError<S::Error>> {
+        let Some(left) = self.left.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.left = left;
+        self.reader.paid(1);
+        read(self.reader, sink, self.depth).map(Some)
+    }
+}
+
+/// The properties of an object that is being read, as [`Elements`] are those of an array.
+pub struct Members<'r, 'a> {
+    reader: &'r mut Reader<'a>,
+    left: u32,
+    depth: usize,
+}
+
+impl<'a> Members<'_, 'a> {
+    /// How many are still to come.
+    pub fn left(&self) -> u32 {
+        self.left
+    }
+
+    /// The next key, and its value made in `sink`. `None` after the last.
+    #[allow(clippy::type_complexity, reason = "it is what the text says")]
+    pub fn next<S: Sink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<Option<(Str<'a>, S::Value)>, DecodeError<S::Error>> {
+        let Some(left) = self.left.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.left = left;
+        self.reader.paid(2);
+        let key = self.reader.name()?;
+        Ok(Some((key, read(self.reader, sink, self.depth)?)))
+    }
 }
 
 /// Why a value was not read.
@@ -588,29 +637,27 @@ fn read<S: Sink>(
             if depth == MAX_DEPTH {
                 return Err(Violation::TooDeep.into());
             }
-            let length = reader.count(1)?;
-            let mut array = sink.array(length).map_err(DecodeError::Sink)?;
-            for _ in 0..length {
-                reader.paid(1);
-                let element = read(reader, sink, depth + 1)?;
-                sink.push(&mut array, element).map_err(DecodeError::Sink)?;
-            }
-            sink.end_array(array)
+            let mut elements = Elements {
+                left: reader.count(1)?,
+                reader,
+                depth: depth + 1,
+            };
+            let array = sink.array(&mut elements)?;
+            debug_assert_eq!(elements.left, 0, "the sink left elements unread");
+            return Ok(array);
         }
         tag::OBJECT => {
             if depth == MAX_DEPTH {
                 return Err(Violation::TooDeep.into());
             }
-            let count = reader.count(2)?;
-            let mut object = sink.object(count).map_err(DecodeError::Sink)?;
-            for _ in 0..count {
-                reader.paid(2);
-                let key = reader.name()?;
-                let value = read(reader, sink, depth + 1)?;
-                sink.set(&mut object, key, value)
-                    .map_err(DecodeError::Sink)?;
-            }
-            sink.end_object(object)
+            let mut members = Members {
+                left: reader.count(2)?,
+                reader,
+                depth: depth + 1,
+            };
+            let object = sink.object(&mut members)?;
+            debug_assert_eq!(members.left, 0, "the sink left properties unread");
+            return Ok(object);
         }
         _ => return Err(Violation::UnknownTag.into()),
     };
