@@ -311,6 +311,18 @@ fn a_rejection_that_was_handled_is_not_kept() {
     assert_value(&report, "\"done\"");
 }
 
+/// If each handler meant a search through all rejections, this would reach the wall time.
+#[test]
+fn many_rejections_handled_late_take_no_longer_each() {
+    let report = hostile(
+        LONG,
+        "const batch = Array.from({ length: 200000 }, (_, i) => Promise.reject(i));
+         batch.forEach((promise, i) => { if (i !== 1000 && i !== 2000) promise.catch(() => {}) })",
+    );
+    // The first one without a handler is the one reported.
+    assert_error(&report, "unhandled-rejection", "1000");
+}
+
 #[test]
 fn array_buffers_nobody_holds_do_not_count() {
     let report = hostile(

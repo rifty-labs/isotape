@@ -103,7 +103,9 @@ fn in_isolate(
         started,
     )));
     let settled = evaluate(scope, &program.source, "main.js", control)
-        .and_then(|value| read_value(scope, value, program.limits.result_bytes));
+        .and_then(|value| read_value(scope, value, program.limits.result_bytes))
+        // Reading may have run guest code that left jobs and rejected promises.
+        .and_then(|value| run_jobs(scope, control).map(|()| value));
     // Whatever guest code returned, a limit it reached on the way is the outcome.
     match (control.finish(), settled) {
         (Some(limit), _) => Outcome::Limit(limit),

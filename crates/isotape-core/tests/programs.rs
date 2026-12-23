@@ -120,6 +120,24 @@ fn a_rejection_handled_in_the_same_turn_is_no_error() {
     );
 }
 
+/// `toJSON` and getters are part of the program, so an error in them is not lost either.
+#[test]
+fn a_rejection_while_the_result_is_read_is_an_error() {
+    assert_error(
+        "({ toJSON() { Promise.reject(new Error('report failed')); return 42 } })",
+        GuestErrorKind::UnhandledRejection,
+        "Error: report failed",
+    );
+    assert_value(
+        "({ toJSON() {
+           const p = Promise.reject(1);
+           Promise.resolve().then(() => p.catch(() => {}));
+           return 42;
+         } })",
+        "42",
+    );
+}
+
 #[test]
 fn a_promise_nothing_can_settle_ends_the_run() {
     match run("new Promise(() => {})").outcome {

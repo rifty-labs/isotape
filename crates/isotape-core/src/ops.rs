@@ -369,29 +369,43 @@ pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessa
     // SAFETY: V8 calls this with a live message, on the isolate's thread.
     v8::callback_scope!(unsafe scope, &message);
     let promise = v8::Global::new(scope, message.get_promise());
-    let Some(Rejected(rejected)) = scope.get_slot::<Rejected>() else {
+    let Some(Rejected(list)) = scope.get_slot::<Rejected>() else {
         return;
     };
-    let mut rejected = rejected.borrow_mut();
+    let mut list = list.borrow_mut();
     match event {
-        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => rejected.push(promise),
-        // Let go of it now: until the last job is done it would keep its reason in memory.
-        // Most often it is the newest.
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => list.promises.push(promise),
+        // Kept until the last job is done, handled ones would hold their reasons in memory.
+        // Looking for each one takes too long if there are many, so they go once they may be
+        // half of the list.
         v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
-            if let Some(at) = rejected.iter().rposition(|other| *other == promise) {
-                rejected.remove(at);
+            list.handled += 1;
+            if list.handled * 2 > list.promises.len() {
+                list.handled = 0;
+                // V8 marks this one as handled only after this call.
+                list.promises.retain(|other| {
+                    *other != promise && !v8::Local::new(scope, other).has_handler()
+                });
             }
         }
         _ => {}
     }
 }
 
-/// Promises rejected without a handler since the last look.
+/// Promises rejected without a handler since the last look, oldest first.
 #[derive(Default)]
-pub(crate) struct Rejected(RefCell<Vec<v8::Global<v8::Promise>>>);
+pub(crate) struct Rejected(RefCell<RejectedList>);
+
+#[derive(Default)]
+struct RejectedList {
+    promises: Vec<v8::Global<v8::Promise>>,
+    /// How many got a handler since handled ones were last removed.
+    handled: usize,
+}
 
 impl Rejected {
+    /// Some of them may have a handler by now.
     pub(crate) fn take(&self) -> Vec<v8::Global<v8::Promise>> {
-        self.0.take()
+        self.0.take().promises
     }
 }
