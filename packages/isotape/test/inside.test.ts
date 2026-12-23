@@ -104,7 +104,8 @@ async function play(seed: number, t: TestContext): Promise<number> {
   };
   const own = hasStates ? [prepare, release, release] : [];
   const act = () => void random.pick([run, run, run, cancel, cancel, cancel, cancel, cancel, kill, close, ...own])();
-  if (hasStates) await prepare();
+  // Not always: the first call of all may be one from inside.
+  if (hasStates && random.below(3) > 0) await prepare();
 
   let [inside, left] = [false, 12];
   const often = random.pick([3, 10, 30]);

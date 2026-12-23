@@ -298,6 +298,8 @@ mod tests {
         let ended = end.recv().unwrap();
         // The outcome, the length of the state as a varint, and the state.
         assert_eq!(ended[0], 6);
+        // Room was made for all of it at once: growth would copy the state once more.
+        assert!(ended.capacity() < ended.len() + ended.len() / 2);
         let at = 2 + ended[1..].iter().position(|byte| *byte < 0x80).unwrap();
         let length =
             (ended[1..at].iter().rev()).fold(0, |n, byte| n << 7 | usize::from(byte & 0x7f));

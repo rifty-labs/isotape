@@ -190,8 +190,10 @@ export class WorkerProcess implements ChildOwner {
     run.startedAt = now;
     for (const text of texts) text.unsent++;
     run.texts = texts;
+    const needs = texts.map((text) => text.message);
+    if (state !== undefined) needs.push(state);
     const hasState = state?.sent !== false;
-    run.start = this.#child.outbox.send(frames, [...texts.map((text) => text.message), state], () => {
+    run.start = this.#child.outbox.send(frames, needs, () => {
       this.#releaseTexts(run);
       if (hasState) return this.#setDeadline(run);
       // The state is large, and that it had to go first was a part of the wait.

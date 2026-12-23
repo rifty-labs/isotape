@@ -23,7 +23,7 @@ export interface Prepared {
 export class Setup implements ChildOwner {
   readonly result: Promise<Prepared>;
   #resolve!: (prepared: Prepared) => void;
-  #reject!: (error: IsotapeError) => void;
+  #reject!: (error: unknown) => void;
 
   readonly #binary: string;
   readonly #request: Prepare;
@@ -45,16 +45,14 @@ export class Setup implements ChildOwner {
     });
   }
 
-  /** Does nothing if it has started. */
   start(): void {
-    if (this.isStarted) return;
     // No program wrote its last line, and all of it helps.
     const child = (this.#child = new Child(this.#binary, this, NOTE_KEPT));
     try {
       this.#message = child.outbox.send(child.session.prepare(this.#request).frames, []);
     } catch (error) {
       // Such as a message that is too large. No process was started for it.
-      return this.#fail(cannotCross("The setup cannot be sent to a worker process.", error));
+      return this.fail(cannotCross("The setup cannot be sent to a worker process.", error));
     }
     child.launch();
   }
@@ -65,8 +63,14 @@ export class Setup implements ChildOwner {
 
   /** Ends it, whatever it is doing. */
   cancel(): void {
-    this.#fail(new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed, and with it the setup."));
+    this.fail(new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed, and with it the setup."));
+  }
+
+  /** Ends it for this reason. */
+  fail(error: unknown): void {
+    this.#reject(error);
     if (this.#child === undefined) this.#onGone();
+    else this.#child.end();
   }
 
   /** Ends it if it is late. Called from time to time. */
@@ -102,11 +106,6 @@ export class Setup implements ChildOwner {
     // Nothing happens here if it has settled.
     this.#reject(child.began ? new IsotapeError("ISOTAPE_SETUP_FAILED", text) : child.refusal(reason));
     this.#onGone();
-  }
-
-  #fail(error: IsotapeError): void {
-    this.#reject(error);
-    this.#child?.end();
   }
 
   /** V8 can also crash over what it cannot keep, and says nothing then. */

@@ -122,7 +122,6 @@ export class Pool implements Owner, StateOwner {
       this.#setups.delete(setup);
       this.update();
     });
-    this.#keepLooking();
     // Again: a hook of the service may have closed the pool meanwhile.
     this.#mustBeOpen();
     this.#setups.add(setup);
@@ -314,8 +313,8 @@ export class Pool implements Owner, StateOwner {
       while (this.#changed) {
         this.#changed = false;
         while (this.#asked.length > 0) this.#asked.shift()!();
-        this.#startSetups();
-        if (this.#advance()) this.#changed = true;
+        // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
+        if (this.#startSetup() || this.#advance()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
       }
     } finally {
@@ -325,12 +324,21 @@ export class Pool implements Owner, StateOwner {
     if (this.#runs.size + this.#processes.size + this.#setups.size === 0) this.#closing?.resolve();
   }
 
-  #startSetups(): void {
+  /** Whether there was one to start. */
+  #startSetup(): boolean {
     let room = this.#options.maxProcesses;
     for (const setup of this.#setups) {
-      if (room-- === 0) return;
-      setup.start();
+      if (room-- === 0) return false;
+      if (setup.isStarted) continue;
+      try {
+        this.#keepLooking();
+        setup.start();
+      } catch (error) {
+        setup.fail(error);
+      }
+      return true;
     }
+    return false;
   }
 
   #next(): Step<Domain, WorkerProcess> | undefined {

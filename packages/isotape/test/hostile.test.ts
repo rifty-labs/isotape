@@ -1,5 +1,6 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -182,12 +183,13 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   for (const [name, ms, code, message] of cases) {
     const { setup, gone } = start(name);
     if (name === "endless") while (setup.deadline === Infinity) await sleep(5);
-    let settled = false;
-    const rejects = assert.rejects(setup.result, { code, message }).then(() => (settled = true));
+    const rejects = assert.rejects(setup.result, { code, message });
+    const kills = t.mock.method(ChildProcess.prototype, "kill");
     for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
-    await sleep(50);
-    assert.equal(settled, false);
+    assert.equal(kills.mock.callCount(), 0);
     for (const late of [ms, ms + 500]) setup.check(performance.now() + late);
+    assert.equal(kills.mock.callCount(), 1);
+    kills.mock.restore();
     await rejects;
     await gone;
   }

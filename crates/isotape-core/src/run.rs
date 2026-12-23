@@ -230,7 +230,7 @@ pub(crate) fn no_result(finish: &Finish) -> Outcome<'static> {
 }
 
 /// Room for the end of most runs, so that it is written without growing.
-const SMALL: usize = 512;
+pub(crate) const SMALL: usize = 512;
 
 /// The whole life of a run. `program` goes before `running`, and with that the outlet: whoever sees the
 /// outlet go knows that nothing of the program is left.

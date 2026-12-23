@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use isotape_protocol::{Ended, Outcome};
+use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 
 use crate::control::{Control, Finish};
 use crate::isolate::{self, RunIsolate};
@@ -125,10 +125,12 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
                 _ => Ok(state),
             });
             match &stored {
-                Ok(state) => running.complete(
-                    Ended::other(&mut body, Outcome::Environment(state)),
-                    &finish,
-                ),
+                Ok(state) => {
+                    // Room for all that follows it too. Growth would copy the state once more.
+                    body.reserve_exact(state.len() + PREPARE_OUTPUT_BYTES as usize + run::SMALL);
+                    let ended = Ended::other(&mut body, Outcome::Environment(state));
+                    running.complete(ended, &finish);
+                }
                 Err(why) => {
                     running.complete(Ended::other(&mut body, Outcome::CannotBeKept(why)), &finish)
                 }

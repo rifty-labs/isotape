@@ -1,5 +1,6 @@
 /** Who runs where, and when: with the real worker. */
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
@@ -767,6 +768,44 @@ test("what listens to the start of a process may prepare, release and close", ti
   await closed;
   assert.deepEqual(workers(), []);
   assert.deepEqual(seen.wrong, []);
+});
+
+test("setups asked for by what listens to the pool's first timer leave no timer", time, async (t) => {
+  const isotape = new Isotape({ idleProcessMs: 10 });
+  const timers: { _destroyed: boolean }[] = [];
+  let inner: Promise<unknown> | undefined;
+  const refused = () => assert.rejects(isotape.prepare({ trustedCode: "throw 1" }), { code: "ISOTAPE_SETUP_FAILED" });
+  const hook = createHook({
+    init(_id, type, _trigger, timer) {
+      if (type !== "Timeout" || (timer as { _repeat: unknown })._repeat !== 10) return;
+      timers.push(timer as (typeof timers)[number]);
+      inner ??= refused();
+    },
+  });
+  t.after(() => hook.disable());
+  hook.enable();
+  await refused();
+  assert.ok(inner !== undefined);
+  await inner;
+  await isotape.close();
+  // The pool lets go of its timer when the next look finds nothing left.
+  await until(() => timers.every(({ _destroyed }) => _destroyed));
+  hook.disable();
+});
+
+test("a pool that is closed while a setup starts starts no other", time, async (t) => {
+  const { isotape } = open(t, { maxProcesses: 2 });
+  const ended: Promise<void>[] = [];
+  const prepare = () => void ended.push(assert.rejects(isotape.prepare({ trustedCode: "" }), { code: "ISOTAPE_CLOSED" }));
+  let closed: Promise<void> | undefined;
+  const started = spawns(t, () => {
+    prepare();
+    closed ??= isotape.close({ cancelRuns: true });
+  });
+  prepare();
+  await closed;
+  await Promise.all(ended);
+  assert.equal(started.count, 1);
 });
 
 test("a run refused because its environment was released in the middle of the call does not listen any more", time, async (t) => {
