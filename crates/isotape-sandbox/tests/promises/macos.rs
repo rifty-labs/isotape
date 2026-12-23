@@ -1162,9 +1162,10 @@ fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 }
 
 fn wrong_thread(_: &[String]) {
+    // First: a thread that has ended still counts for a moment.
+    let closed = close(&[]);
     let result = thread::spawn(|| try_close(&[])).join().unwrap();
     assert!(matches!(result, Err(Unavailable::NotAlone)));
-    let closed = close(&[]);
     let result = thread::spawn(|| lock_down(closed)).join().unwrap();
     assert!(matches!(result, Err(Unavailable::NotMainThread)));
     say("refused");
