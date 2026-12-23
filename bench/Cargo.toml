@@ -16,7 +16,8 @@ isotape-core.workspace = true
 isotape-protocol.workspace = true
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Without the feature a number read from a file can differ in its last bit from the one written.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 v8.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

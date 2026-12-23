@@ -78,3 +78,9 @@ jobs:
           --features isotape-worker/unlocked-for-tests
       - name: The scenarios of the bench harness run once
         run: cargo run --locked -p isotape-bench -- check
+      - name: The bench harness refuses this virtual Mac before it builds anything
+        run: |
+          if cargo run --locked -p isotape-bench 2> "$RUNNER_TEMP/refusal"; then exit 1; fi
+          cat "$RUNNER_TEMP/refusal"
+          grep "virtual Mac" "$RUNNER_TEMP/refusal"
+          ! grep "building into" "$RUNNER_TEMP/refusal"
