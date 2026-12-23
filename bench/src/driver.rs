@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
 use crate::engine::Identity;
 use crate::machine::command;
 use crate::scenarios::{Measure, Scenario};
@@ -22,7 +24,7 @@ pub const SIDES: [(&str, &str); 4] = [
 ];
 
 /// How much is measured. The same for every side.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Plan {
     /// Times that all sides are started anew. Where a process lands in memory and on which
     /// processors moves its times more than one run differs from the next.

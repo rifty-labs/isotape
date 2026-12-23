@@ -45,6 +45,7 @@ pub struct Identity {
     /// uses, or a flag that changes compiled code differ, but not for every flag.
     pub cache_tag: u32,
     /// What V8 grants when asked for a heap of 16 GiB: about 4 GiB with pointer compression.
+    #[serde(rename = "heap_ceiling_bytes")]
     pub heap_ceiling: usize,
 }
 

@@ -4,14 +4,18 @@ use std::fmt::{self, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::MOST_THROWN_AWAY;
+use crate::driver::Plan;
 use crate::engine::Identity;
-use crate::machine::{Load, Machine, Others};
+use crate::machine::{LOAD_LIMIT, Load, Machine, OTHERS_LIMIT, Others};
 use crate::stats::{Comparison, median};
 
 /// One file in `bench/results`. The overheads are not in it: they follow from the samples.
+/// Files stay readable: `format-1.json` is one with invented numbers, and a test fails when the
+/// fields no longer fit it.
 #[derive(Serialize, Deserialize)]
 pub struct Report {
-    /// Raised when a field changes its meaning.
+    /// Raised when a field comes, goes or changes its meaning.
     pub format: u32,
     /// Empty for a valid run.
     pub not_valid_because: Vec<String>,
@@ -22,6 +26,8 @@ pub struct Report {
     pub platform: String,
     pub rustc: String,
     pub machine: Machine,
+    pub plan: Plan,
+    pub limits: Limits,
     /// Right before the first launch.
     pub load: Load,
     /// Launches that were disturbed, by other processes or by heat. They were done again.
@@ -29,6 +35,24 @@ pub struct Report {
     /// The most that others took during a launch that was kept.
     pub others_at_most: Others,
     pub builds: Vec<Build>,
+}
+
+/// What counted as quiet in this run.
+#[derive(Serialize, Deserialize)]
+pub struct Limits {
+    pub others_processors: f64,
+    pub load_average: f64,
+    pub launches_thrown_away: usize,
+}
+
+impl Limits {
+    pub fn now() -> Self {
+        Self {
+            others_processors: OTHERS_LIMIT,
+            load_average: LOAD_LIMIT,
+            launches_thrown_away: MOST_THROWN_AWAY,
+        }
+    }
 }
 
 /// Everything measured with one V8.
@@ -58,6 +82,7 @@ pub struct Side {
     pub name: String,
     /// The median of each launch, in nanoseconds. The same place in every side is the same
     /// launch.
+    #[serde(rename = "launch_medians_ns")]
     pub launches: Vec<f64>,
 }
 
@@ -268,15 +293,19 @@ mod tests {
     /// A file with two sides and one scenario, as it is shown.
     fn file(flags: [&str; 2], sides: &str) -> Result<String, String> {
         let v8 = |flag: &str| {
-            format!(r#"{{"version": "1", "flags": ["{flag}"], "cache_tag": 1, "heap_ceiling": 1}}"#)
+            format!(
+                r#"{{"version": "1", "flags": ["{flag}"], "cache_tag": 1, "heap_ceiling_bytes": 1}}"#
+            )
         };
         let v8 = flags.map(v8).join(",");
-        let none = r#"{"busy": 0, "stolen": 0}"#;
+        let none = r#"{"busy_processors": 0, "stolen_processors": 0}"#;
         let text = format!(
             r#"{{"format": {FORMAT}, "not_valid_because": [], "started": "", "commit": "",
             "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
             "machine": {{"processor": "", "processors": 1, "power": "", "system": ""}},
-            "load": {{"average": 0, "others": {none}, "trouble": null}},
+            "plan": {{"launches": 1, "warm_up": 0, "per_turn": 1, "processes_per_turn": 1}},
+            "limits": {{"others_processors": 0, "load_average": 0, "launches_thrown_away": 0}},
+            "load": {{"load_average": 0, "others": {none}}},
             "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "", "v8": [{v8}],
             "scenarios": [{{"id": "x", "title": "some title", "sides": [{sides}]}}]}}]}}"#
         );
@@ -284,7 +313,21 @@ mod tests {
     }
 
     fn side(name: &str, launches: &str) -> String {
-        format!(r#"{{"name": "{name}", "launches": [{launches}]}}"#)
+        format!(r#"{{"name": "{name}", "launch_medians_ns": [{launches}]}}"#)
+    }
+
+    const EXAMPLE: &str = include_str!("format-1.json");
+
+    #[test]
+    fn the_format_has_the_fields_its_number_stands_for() {
+        // Red? Raise `FORMAT`, add an example with the new number, and see to it that `show`
+        // still reads the results that are committed.
+        let report = Report::parse(EXAMPLE).unwrap();
+        assert_eq!(
+            serde_json::to_string_pretty(&report).unwrap() + "\n",
+            EXAMPLE
+        );
+        assert!(report.to_string().contains("overhead +1.000 ms (1.20x)"));
     }
 
     #[test]

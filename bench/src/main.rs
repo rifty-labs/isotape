@@ -14,7 +14,7 @@ use std::process::{ExitCode, Stdio};
 
 use driver::{Engine, Plan, SIDES};
 use machine::{Load, Others, ask, ask_all, command, hand_on};
-use report::{Build, FORMAT, Measured, Report, Side};
+use report::{Build, FORMAT, Limits, Measured, Report, Side};
 use scenarios::Scenario;
 
 const USAGE: &str = "\
@@ -118,7 +118,7 @@ const TRIAL: Plan = Plan {
 };
 
 /// A run gives up when this many launches were disturbed.
-const MOST_THROWN_AWAY: usize = 20;
+pub const MOST_THROWN_AWAY: usize = 20;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -169,6 +169,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             file.display()
         ));
     }
+    // Before the builds, which take minutes.
+    complaints.extend(sys::obstacle()?);
     if strict && !complaints.is_empty() {
         return Err(complaints.join("; "));
     }
@@ -204,7 +206,10 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                 let before = sys::ticks()?;
                 let launch = driver::launch(program, scenario, &plan, number)?;
                 let others = sys::ticks()?.others_since(&before);
-                let trouble = sys::trouble()?;
+                let slowed_down = match sys::obstacle()? {
+                    Some(obstacle) => Some(obstacle),
+                    None => sys::heat()?,
+                };
                 for identity in &launch.identities {
                     driver::verify(identity, v8.features.contains(&"ptrcomp"))?;
                 }
@@ -212,9 +217,9 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                 {
                     return Err("V8 or its flags changed during the run".into());
                 }
-                if others.is_too_much() || trouble.is_some() {
-                    let reason = match &trouble {
-                        Some(trouble) => trouble.clone(),
+                if others.is_too_much() || slowed_down.is_some() {
+                    let reason = match &slowed_down {
+                        Some(reason) => reason.clone(),
                         None => format!("others took {others}"),
                     };
                     thrown_away += 1;
@@ -226,7 +231,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                     }
                     if strict {
                         eprintln!("{reason}; once more");
-                        if trouble.is_some() {
+                        if slowed_down.is_some() {
                             // It does not go away while we work.
                             machine::wait_for_quiet()?;
                         }
@@ -275,6 +280,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         platform: platform.clone(),
         rustc: ask("rustc", &["--version"])?,
         machine: sys::facts()?,
+        plan,
+        limits: Limits::now(),
         load,
         launches_thrown_away: thrown_away,
         others_at_most,

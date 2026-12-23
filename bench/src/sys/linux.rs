@@ -23,8 +23,13 @@ pub fn facts() -> Result<Machine, String> {
     })
 }
 
-/// The governor is in the facts. Heat is not looked at: Linux has no one answer for it.
-pub fn trouble() -> Result<Option<String>, String> {
+/// The governor is in the facts.
+pub fn obstacle() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+/// Not looked at: Linux has no one answer for it.
+pub fn heat() -> Result<Option<String>, String> {
     Ok(None)
 }
 

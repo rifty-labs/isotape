@@ -38,7 +38,7 @@ fn power_mode(settings: &str) -> Option<(&str, &str)> {
     settings.find(|(name, _)| ["lowpowermode", "powermode"].contains(name))
 }
 
-pub fn trouble() -> Result<Option<String>, String> {
+pub fn obstacle() -> Result<Option<String>, String> {
     if ask("sysctl", &["-n", "kern.hv_vmm_present"])? != "0" {
         return Ok(Some(
             "this is a virtual Mac, and macOS does not say what else its host runs".into(),
@@ -51,12 +51,12 @@ pub fn trouble() -> Result<Option<String>, String> {
         ));
     }
     let source = power_source()?;
-    if !source.contains("AC Power") {
-        return Ok(Some(format!(
-            "the machine is not plugged in: pmset says \"{source}\""
-        )));
-    }
-    Ok(match heat()? {
+    Ok((!source.contains("AC Power"))
+        .then(|| format!("the machine is not plugged in: pmset says \"{source}\"")))
+}
+
+pub fn heat() -> Result<Option<String>, String> {
+    Ok(match thermal_pressure()? {
         0 => None,
         level => Some(format!(
             "the system slows the machine down because it is hot: level {level}, and 0 is normal"
@@ -65,7 +65,7 @@ pub fn trouble() -> Result<Option<String>, String> {
 }
 
 /// What `powermetrics` calls the thermal pressure: 0 is nominal.
-fn heat() -> Result<u64, String> {
+fn thermal_pressure() -> Result<u64, String> {
     // From <notify.h>, part of the C library.
     unsafe extern "C" {
         fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
@@ -250,8 +250,7 @@ mod tests {
     #[test]
     fn the_system_answers_all_we_ask() {
         facts().unwrap();
-        trouble().unwrap();
-        // On a virtual Mac `trouble` does not get this far.
+        obstacle().unwrap();
         heat().unwrap();
     }
 }

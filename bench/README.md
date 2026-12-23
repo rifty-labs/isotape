@@ -14,8 +14,9 @@ cargo run -p isotape-bench
 
 Needs linux-x64 or macOS-arm64, a commit without local changes, no `config.toml` for cargo
 (`~/.cargo/config.toml`, or `.cargo/config.toml` in the repository or above it), and a quiet machine: close
-everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once with pointer compression
-in V8 and once without, measures all scenarios for some minutes, prints the table and writes it to `results/`.
+everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once
+with pointer compression in V8 and once without, measures all scenarios for some minutes, prints the table and
+writes it to `results/`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
@@ -92,6 +93,9 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
+- Known gap: the line does not show what two more flags cost, because no scenario does what they change.
+  `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
+  `--intl-date-time-pattern-generator-cache-eviction` to one that formats dates for 9 or more locales.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
@@ -111,7 +115,8 @@ What the baseline does:
   checked again for every start. A disturbed one is thrown away and repeated; the 21st ends the run without a
   result. A virtual machine has to report stolen time for this. A virtual Mac does not, and the harness refuses
   it. WSL2 is said not to either; the harness cannot tell, so do not measure there.
-- **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. If the system says after a
+- **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. It
+  says so at once, before it builds anything, and looks again after every start. If the system says after a
   start that it slows the machine down because of heat, that start is thrown away, and the harness waits until
   the machine has cooled down. On Linux it only writes down the governor.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
@@ -120,15 +125,18 @@ What the baseline does:
   `src/main.rs`; the hash is in the result.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
   version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
-  about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. This
+  about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. The
+  tag leaves out `--no-concurrent-recompilation` and `--no-concurrent-sparkplug`: for these two a result has
+  only the harness's word. That V8 knows every flag at all is a test in `isotape-core`. All this
   matters because the `v8` crate keeps the libraries of all feature sets in one file: two builds in one target
   directory can link the wrong one without a word. Each build here has its own directory.
 
 ## Results
 
-`results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit, the V8
-version, its features and flags, the processor and the operating system. The `.txt` next to it is the table, made from the `.json`.
-Commit both, unedited, in a commit of their own. `src/report.rs` describes the fields.
+`results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit,
+the V8 version, its features and flags, the processor, the operating system, how much was measured and what
+counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
+of their own. `src/report.rs` describes the fields; `src/format-1.json` is an example with invented numbers.
 
 ## Add to it
 
