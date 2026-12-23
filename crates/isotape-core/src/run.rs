@@ -703,7 +703,7 @@ pub(crate) mod tests {
     /// What `pages` counts is tested there; here, that each program looks at it.
     #[test]
     fn code_that_stays_wears_the_process_out() {
-        if !is_alone("code_that_stays_wears_the_process_out") {
+        if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
             return;
         }
         let filled = on_a_thread(|_| {
