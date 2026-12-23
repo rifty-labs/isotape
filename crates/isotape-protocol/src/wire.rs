@@ -50,7 +50,7 @@ impl Str<'_> {
     }
 }
 
-/// Reads one message. Never past its end, and allocates nothing.
+/// Reads one message. Never past its end.
 #[derive(Clone)]
 pub struct Reader<'a> {
     body: &'a [u8],
@@ -99,6 +99,21 @@ impl<'a> Reader<'a> {
 
     pub fn paid(&mut self, least: u32) {
         self.owed -= u64::from(least);
+    }
+
+    /// `count` things of at least `least` bytes each.
+    pub fn list<T>(
+        &mut self,
+        least: u32,
+        mut item: impl FnMut(&mut Self) -> Result<T, Violation>,
+    ) -> Result<Vec<T>, Violation> {
+        let count = self.count(least)?;
+        let mut items = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            self.paid(least);
+            items.push(item(self)?);
+        }
+        Ok(items)
     }
 
     pub fn u8(&mut self) -> Result<u8, Violation> {
@@ -154,10 +169,16 @@ impl<'a> Reader<'a> {
         if head.is_multiple_of(2) {
             return Ok(Str::OneByte(self.take(units)?));
         }
+        self.even()?;
+        Ok(Str::TwoByte(self.take(units * 2)?))
+    }
+
+    /// Past the padding that puts what follows at an even offset.
+    pub fn even(&mut self) -> Result<(), Violation> {
         if self.position % 2 == 1 && self.u8()? != 0 {
             return Err(Violation::BadField);
         }
-        Ok(Str::TwoByte(self.take(units * 2)?))
+        Ok(())
     }
 
     pub fn end(&self) -> Result<(), Violation> {
@@ -175,4 +196,38 @@ pub fn put_varint(out: &mut Vec<u8>, mut value: u32) {
         value >>= 7;
     }
     out.push(value as u8);
+}
+
+/// Length and content.
+pub fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let length = u32::try_from(bytes.len()).expect("no message is larger than 4 GiB");
+    put_varint(out, length);
+    out.extend_from_slice(bytes);
+}
+
+/// `text`, cut after `most` UTF-16 units.
+pub fn put_text(out: &mut Vec<u8>, text: &str, most: usize) {
+    let mut units = 0;
+    let mut end = text.len();
+    let mut latin1 = true;
+    for (at, char) in text.char_indices() {
+        if units + char.len_utf16() > most {
+            end = at;
+            break;
+        }
+        units += char.len_utf16();
+        latin1 &= u32::from(char) <= 0xff;
+    }
+    let text = &text[..end];
+    let units = u32::try_from(units).expect("`most` is small");
+    if latin1 {
+        put_varint(out, units * 2);
+        out.extend(text.chars().map(|char| char as u8));
+    } else {
+        put_varint(out, units * 2 + 1);
+        if out.len() % 2 == 1 {
+            out.push(0);
+        }
+        out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    }
 }

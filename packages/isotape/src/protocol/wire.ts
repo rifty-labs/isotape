@@ -100,6 +100,11 @@ export class Writer {
     this.#position = this.#buffer.writeDoubleLE(value, this.#position);
   }
 
+  /** Goes to an even offset, where a value written apart may be put: it began at offset 0. */
+  even(): void {
+    if (this.length % 2 === 1) this.u8(0);
+  }
+
   /** Length and content. */
   bytes(value: Uint8Array): void {
     this.varint(byteLength(value));
@@ -143,6 +148,22 @@ export class Writer {
     this.#reserve(1 + units * 2);
     if (this.length % 2 === 1) this.#buffer[this.#position++] = 0;
     this.#position += this.#buffer.write(value, this.#position, "utf16le");
+  }
+}
+
+let idle: Writer | undefined = new Writer();
+
+/** Writes one message, with `HEADER_BYTES` of room in front. */
+export function compose(write: (writer: Writer) => void): Buffer {
+  // A value can run a getter of the service, and that can begin a message of its own.
+  const writer = idle ?? new Writer();
+  idle = undefined;
+  writer.begin();
+  try {
+    write(writer);
+    return writer.finish();
+  } finally {
+    idle = writer;
   }
 }
 
@@ -196,6 +217,12 @@ export class Reader {
 
   u8(): number {
     return this.buffer[this.take(1)]!;
+  }
+
+  bool(): boolean {
+    const byte = this.u8();
+    if (byte > 1) throw new ProtocolError("bad-field");
+    return byte === 1;
   }
 
   varint(): number {

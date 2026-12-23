@@ -23,6 +23,12 @@ path = "fuzz_targets/frames.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+bench = false
+
 # Not a member of the repository's workspace: it needs `cargo fuzz` to build.
 [workspace]
 

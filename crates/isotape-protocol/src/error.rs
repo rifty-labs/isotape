@@ -38,6 +38,14 @@ violations! {
     TooLong "too-long" "a string is longer than V8 allows, or a key longer than 16,383 characters",
     BadBigInt "bad-bigint" "a bigint is too long or not in its shortest form",
     BadDate "bad-date" "a date is outside the range of `Date`",
+    NoHello "no-hello" "the first bytes are not isotape's greeting",
+    WrongVersion "wrong-version" "the worker and the npm package come from different releases of isotape; install both from the same one",
+    UnknownKind "unknown-kind" "no message of this kind goes in this direction",
+    UnknownCall "unknown-call" "the host call is not waiting for an answer",
+    OutOfOrder "out-of-order" "the message cannot come at this point",
+    RunInUse "run-in-use" "a run with this id has not ended",
+    UnknownObject "unknown-object" "no text, shared bytes or environment with this id was sent",
+    ObjectInUse "object-in-use" "an object with this id was sent before and not released",
 }
 
 impl fmt::Display for Violation {

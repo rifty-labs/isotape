@@ -476,6 +476,9 @@ impl<E> From<Violation> for DecodeError<E> {
 }
 
 /// A value at the end of a message, not looked at yet: the thread that owns the isolate reads it.
+///
+/// An id of shared bytes in it means what it named when the message came. By the time the value is
+/// read, the id may name other bytes, those of another tenant too.
 #[derive(Clone)]
 pub struct EncodedValue<'a>(Reader<'a>);
 
@@ -486,7 +489,12 @@ impl fmt::Debug for EncodedValue<'_> {
 }
 
 impl<'a> EncodedValue<'a> {
-    /// The value that starts at `at` and goes to the end of `message`.
+    pub(crate) fn new(rest: Reader<'a>) -> Self {
+        Self(rest)
+    }
+
+    /// The value that starts at `at` and goes to the end of `message`. For a body that is kept
+    /// while its value waits: [`Self::offset`] says where.
     pub fn at(message: &'a [u8], at: usize) -> Self {
         Self(Reader::at(message, at.min(message.len())))
     }

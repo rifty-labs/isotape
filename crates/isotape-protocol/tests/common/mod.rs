@@ -2,9 +2,11 @@
 //! generator and a mutator. Shared by the tests and the fuzz targets.
 #![allow(dead_code, reason = "each test uses a part")]
 
+use std::collections::HashMap;
+
 use isotape_protocol::{
-    DecodeError, EncodeError, EncodedValue, FrameReader, Problem, Shape, Sink, Source, Str,
-    write_value,
+    Answer, DecodeError, EncodeError, EncodedValue, FrameReader, Header, Problem, Session, Shape,
+    Sink, Source, Str, ToWorker, write_hello, write_value,
 };
 
 /// Numbers compare by their bits, so that `-0` is not `0` and NaN is NaN.
@@ -69,6 +71,7 @@ impl<'a> Handle<'a> {
 }
 
 /// Reads models.
+#[derive(Default)]
 pub struct ModelSource<'a>(std::marker::PhantomData<&'a Model>);
 
 impl<'a> Source for ModelSource<'a> {
@@ -180,21 +183,26 @@ pub fn size(model: &Model) -> u32 {
     encode_into(&mut Vec::new(), model, u32::MAX).expect("crosses")
 }
 
+/// The handle a [`ModelSource`] starts from.
+pub fn source(model: &Model) -> Handle<'_> {
+    Handle::Value(model)
+}
+
 pub fn encode_into(message: &mut Vec<u8>, model: &Model, most: u32) -> Result<u32, EncodeError> {
-    let mut source = ModelSource(std::marker::PhantomData);
-    write_value(message, &mut source, &Handle::Value(model), most)
+    write_value(message, &mut ModelSource::default(), &source(model), most)
 }
 
 /// Builds models, and checks the promise that all counts together are backed by bytes.
 #[derive(Default)]
 pub struct ModelSink {
     pub promised: usize,
+    pub shared: HashMap<u32, Vec<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SharedBytesRefused(pub u32);
 
-fn text(value: Str<'_>) -> Vec<u16> {
+pub fn text(value: Str<'_>) -> Vec<u16> {
     match value {
         Str::OneByte(bytes) => bytes.iter().map(|&byte| byte.into()).collect(),
         Str::TwoByte(bytes) => bytes
@@ -247,7 +255,8 @@ impl Sink for ModelSink {
         Ok(Model::Bytes(value.to_vec()))
     }
     fn shared_bytes(&mut self, id: u32) -> Result<Model, SharedBytesRefused> {
-        Err(SharedBytesRefused(id))
+        let bytes = self.shared.get(&id).ok_or(SharedBytesRefused(id))?;
+        Ok(Model::Bytes(bytes.clone()))
     }
 
     fn array(&mut self, length: u32) -> Result<Vec<Model>, SharedBytesRefused> {
@@ -292,6 +301,11 @@ pub fn decode(bytes: &[u8]) -> Result<Model, DecodeError<SharedBytesRefused>> {
     result
 }
 
+/// The value inside a message.
+pub fn decode_value(value: &EncodedValue<'_>) -> Result<Model, DecodeError<SharedBytesRefused>> {
+    value.read(&mut ModelSink::default())
+}
+
 /// The name both languages use for what is wrong with `bytes`.
 pub fn error_name(error: &DecodeError<SharedBytesRefused>) -> &'static str {
     match error {
@@ -306,6 +320,62 @@ pub fn check_value(bytes: &[u8]) {
         let again = encode(&model, u32::MAX).expect("what was read can be written");
         assert_eq!(decode(&again).as_ref(), Ok(&model));
     }
+}
+
+/// A session in which the worker has the texts 1, 5 and 200, the environment 9 and the run 1, which
+/// waits for the calls 5 and 200.
+pub fn opened() -> Session {
+    let mut session = Session::new();
+    let start = [1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 0, 0, 0, 0];
+    let text = [2, b'x'];
+    let messages: [(u16, u32, &[u8]); 6] = [
+        (1, 0, &write_hello()),
+        (6, 1, &text),
+        (6, 5, &text),
+        (6, 200, &text),
+        (8, 9, b"state"),
+        (2, 1, &start),
+    ];
+    for (kind, id, body) in messages {
+        let header = Header {
+            kind,
+            id,
+            length: 0,
+            offset: 0,
+            total: 0,
+        };
+        assert!(session.receive(&header, body).unwrap().is_some());
+    }
+    assert!(session.called(1, 5) && session.called(1, 200));
+    session
+}
+
+/// The same for any bytes as the body of any message to the worker. Whether they are one.
+pub fn check_message(kind: u16, body: &[u8]) -> bool {
+    let header = Header {
+        kind,
+        // The run that is there, an object that is there, or an id not in use.
+        id: if matches!(kind, 3 | 4 | 9) { 1 } else { 2 },
+        length: 0,
+        offset: 0,
+        total: 0,
+    };
+    let mut session = if kind == 1 { Session::new() } else { opened() };
+    let received = session.receive(&header, body);
+    match &received {
+        Ok(Some(ToWorker::Start(start))) => {
+            assert!(2 * start.modules.len() + start.host.len() <= body.len());
+            let _ = decode_value(&start.input);
+        }
+        Ok(Some(ToWorker::Answer {
+            answer: Answer::Value(value),
+            ..
+        })) => {
+            let _ = decode_value(value);
+        }
+        _ => {}
+    }
+    received.is_ok()
 }
 
 /// The same for any bytes that come out of a pipe.

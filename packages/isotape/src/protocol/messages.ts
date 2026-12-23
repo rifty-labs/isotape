@@ -1,0 +1,274 @@
+import type { Buffer } from "node:buffer";
+import { ProtocolError } from "./errors.ts";
+import { readValue, type SharedBytesId, writeValue } from "./value.ts";
+import { Reader, type Writer } from "./wire.ts";
+
+/** What a message is. The numbers are the wire's; docs/protocol.md has the table. */
+export const Kind = {
+  hello: 1,
+  // To the worker.
+  start: 2,
+  answer: 3,
+  cancel: 4,
+  prepare: 5,
+  text: 6,
+  bytes: 7,
+  environment: 8,
+  release: 9,
+  // To the service.
+  unavailable: 17,
+  call: 18,
+  ended: 19,
+} as const;
+
+/** Raised with every change of the format; both sides must have the same. */
+export const PROTOCOL_VERSION = 1;
+const GREETING = "isotape\0";
+
+/** The longest name, message, stack or code of a program's error, in UTF-16 units. */
+const MAX_ERROR_TEXT = 8192;
+/** The most an `Ended` holds beside value and output: the four texts of an error, and some numbers. */
+export const ENDED_ROOM = 4 * (MAX_ERROR_TEXT * 2 + 8) + 64;
+/** The most a `Call` holds beside the value. */
+export const CALL_ROOM = 10;
+
+export interface SetupLimits {
+  readonly heapMiB: number;
+  readonly buffersMiB: number;
+  readonly cpuMs: number;
+  readonly wallMs: number;
+}
+
+export interface RunLimits extends SetupLimits {
+  readonly outputBytes: number;
+  readonly valueBytes: number;
+  readonly hostCalls: number;
+}
+
+/** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
+export interface Start {
+  /** Any number that is the same for two runs of one tenant and different for two tenants. */
+  readonly tenant: number;
+  /** The id of the program's text. */
+  readonly code: number;
+  /** Modules it may import: exact name, and the id of the text. */
+  readonly modules: readonly (readonly [name: string, text: number])[];
+  readonly environment?: number | undefined;
+  /** Of `encodeInput`. */
+  readonly input: Uint8Array;
+  /** Names of the host functions. A call refers to one by its place here. */
+  readonly host: readonly string[];
+  readonly limits: RunLimits;
+}
+
+export interface Prepare {
+  readonly trustedCode: string;
+  readonly modules: readonly (readonly [name: string, source: string])[];
+  readonly limits: SetupLimits;
+}
+
+export type ErrorCode = string | number | undefined;
+
+export type Answer =
+  | { readonly type: "value"; readonly value: unknown }
+  /** The host function threw `ErrorForGuest`. */
+  | { readonly type: "error"; readonly message: string; readonly code: ErrorCode }
+  /** It threw anything else, or returned what cannot cross. The program learns no more than that. */
+  | { readonly type: "failed" };
+
+export interface ProgramError {
+  readonly name: string;
+  readonly message: string;
+  readonly stack: string;
+  readonly code?: string | number;
+}
+
+const limitNames = ["memory", "cpu", "wall", "value"] as const;
+
+export type Outcome =
+  | { readonly type: "ok"; readonly value: unknown }
+  | { readonly type: "error"; readonly error: ProgramError }
+  | { readonly type: "limit"; readonly limit: (typeof limitNames)[number] }
+  | { readonly type: "cancelled" }
+  /** Nothing of the program ran: the input does not fit into its memory limits. */
+  | { readonly type: "input-too-large" }
+  /** Nothing of the program ran: the environment needs limits of at least this. */
+  | { readonly type: "limits-too-small"; readonly heapMiB: number; readonly buffersMiB: number }
+  /** Of a preparation. V8 trusts these bytes blindly: send them to workers, show them to nobody. */
+  | { readonly type: "environment"; readonly state: Uint8Array }
+  /** Of a preparation: the setup left something that cannot be stored. */
+  | { readonly type: "cannot-be-kept"; readonly message: string };
+
+export interface Ended {
+  readonly outcome: Outcome;
+  readonly stdout: Buffer;
+  readonly stderr: Buffer;
+  readonly truncated: boolean;
+  readonly wallMs: number;
+  readonly cpuMs: number;
+}
+
+export interface Call {
+  readonly call: number;
+  readonly fn: number;
+  readonly value: unknown;
+  /** What the value takes, as `valueBytes` counts. */
+  readonly size: number;
+}
+
+export interface Unavailable {
+  readonly what: "sandbox" | "other";
+  readonly message: string;
+}
+
+export function writeHello(writer: Writer): void {
+  for (let i = 0; i < GREETING.length; i++) writer.u8(GREETING.charCodeAt(i));
+  for (let shift = 0; shift < 32; shift += 8) writer.u8((PROTOCOL_VERSION >>> shift) & 0xff);
+}
+
+/** Only greeting and version have a fixed place, so that any two releases can tell each other apart. */
+export function readHello(body: Buffer): void {
+  if (body.length < 12 || body.toString("latin1", 0, 8) !== GREETING) throw new ProtocolError("no-hello");
+  if (body.readUInt32LE(8) !== PROTOCOL_VERSION) throw new ProtocolError("wrong-version");
+  if (body.length > 12) throw new ProtocolError("trailing-bytes");
+}
+
+/** Everything but the input, which follows. */
+export function writeStart(writer: Writer, start: Start): void {
+  const { limits } = start;
+  writer.varint(start.tenant);
+  writer.varint(start.environment ?? 0);
+  writeSetupLimits(writer, limits);
+  writer.varint(limits.outputBytes);
+  writer.varint(limits.valueBytes);
+  writer.varint(limits.hostCalls);
+  writer.varint(start.code);
+  writer.varint(start.modules.length);
+  for (const [name, module] of start.modules) {
+    writer.string(name);
+    writer.varint(module);
+  }
+  writer.varint(start.host.length);
+  for (const name of start.host) writer.string(name);
+  writer.even();
+}
+
+function writeSetupLimits(writer: Writer, limits: SetupLimits): void {
+  writer.varint(limits.heapMiB);
+  writer.varint(limits.buffersMiB);
+  writer.varint(limits.cpuMs);
+  writer.varint(limits.wallMs);
+}
+
+export function writePrepare(writer: Writer, prepare: Prepare): void {
+  writeSetupLimits(writer, prepare.limits);
+  writer.string(prepare.trustedCode);
+  writer.varint(prepare.modules.length);
+  for (const [name, source] of prepare.modules) {
+    writer.string(name);
+    writer.string(source);
+  }
+}
+
+export function writeAnswer(writer: Writer, call: number, answer: Answer, sharedBytesId: SharedBytesId): void {
+  writer.varint(call);
+  switch (answer.type) {
+    case "value":
+      writer.u8(0);
+      return writeValue(writer, answer.value, sharedBytesId);
+    case "error":
+      writer.u8(1);
+      writer.string(answer.message);
+      if (answer.code === undefined) return writer.u8(0);
+      if (typeof answer.code === "string") {
+        writer.u8(1);
+        return writer.string(answer.code);
+      }
+      writer.u8(2);
+      return writer.f64(answer.code);
+    case "failed":
+      return writer.u8(2);
+  }
+}
+
+export function readUnavailable(body: Buffer): Unavailable {
+  const reader = new Reader(body);
+  const what = reader.u8();
+  if (what > 1) throw new ProtocolError("bad-field");
+  const message = reader.string(0);
+  reader.end();
+  return { what: what === 0 ? "sandbox" : "other", message };
+}
+
+export function readCall(body: Buffer, valueBytes: number): Call {
+  const reader = new Reader(body);
+  const call = reader.varint();
+  const fn = reader.varint();
+  const { value, size } = readValue(reader, valueBytes);
+  reader.end();
+  return { call, fn, value, size };
+}
+
+export function readEnded(body: Buffer, valueBytes: number): Ended {
+  const reader = new Reader(body);
+  const outcome = readOutcome(reader, valueBytes);
+  const stdout = reader.bytes();
+  const stderr = reader.bytes();
+  const truncated = reader.bool();
+  const wallMs = readDuration(reader);
+  const cpuMs = readDuration(reader);
+  reader.end();
+  return { outcome, stdout, stderr, truncated, wallMs, cpuMs };
+}
+
+function readOutcome(reader: Reader, valueBytes: number): Outcome {
+  switch (reader.u8()) {
+    case 0:
+      return { type: "ok", value: readValue(reader, valueBytes).value };
+    case 1:
+      return { type: "error", error: readProgramError(reader) };
+    case 2: {
+      const limit = limitNames[reader.u8()];
+      if (limit === undefined) throw new ProtocolError("bad-field");
+      return { type: "limit", limit };
+    }
+    case 3:
+      return { type: "cancelled" };
+    case 4:
+      return { type: "input-too-large" };
+    case 5:
+      return { type: "limits-too-small", heapMiB: reader.varint(), buffersMiB: reader.varint() };
+    case 6:
+      return { type: "environment", state: reader.bytes() };
+    case 7:
+      return { type: "cannot-be-kept", message: readErrorText(reader) };
+    default:
+      throw new ProtocolError("bad-field");
+  }
+}
+
+function readProgramError(reader: Reader): ProgramError {
+  const error = { name: readErrorText(reader), message: readErrorText(reader), stack: readErrorText(reader) };
+  switch (reader.u8()) {
+    case 0:
+      return error;
+    case 1:
+      return { ...error, code: readErrorText(reader) };
+    case 2:
+      return { ...error, code: reader.f64() };
+    default:
+      throw new ProtocolError("bad-field");
+  }
+}
+
+function readErrorText(reader: Reader): string {
+  const text = reader.string(0);
+  if (text.length > MAX_ERROR_TEXT) throw new ProtocolError("too-large");
+  return text;
+}
+
+function readDuration(reader: Reader): number {
+  const ms = reader.f64();
+  if (!(ms >= 0 && ms < Infinity)) throw new ProtocolError("bad-field");
+  return ms;
+}
