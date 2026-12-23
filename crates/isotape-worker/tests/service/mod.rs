@@ -100,8 +100,25 @@ impl<'a> Job<'a> {
     }
 }
 
+/// The worker the tests run in. isotape has a sandbox for Linux only, and without one the real worker
+/// refuses, see `without_the_lock_nothing_runs`.
+#[cfg(target_os = "linux")]
+const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
+#[cfg(all(not(target_os = "linux"), feature = "unlocked-for-tests"))]
+const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker-unlocked");
+#[cfg(all(not(target_os = "linux"), not(feature = "unlocked-for-tests")))]
+compile_error!(
+    "isotape has no sandbox here: `cargo test --features isotape-worker/unlocked-for-tests`"
+);
+
+/// What that worker says first if there is no lock on it.
+const UNLOCKED: &str = "isotape: THIS WORKER HAS NO SANDBOX. It is only for isotape's own tests: \
+                        never give it a program you do not trust\n";
+
 pub struct Service {
     child: Child,
+    /// It has to say so.
+    is_unlocked: bool,
     input: Option<ChildStdin>,
     messages: Receiver<Message>,
     /// Came while a test waited for another one.
@@ -140,7 +157,11 @@ impl End {
 }
 
 pub fn command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_isotape-worker"));
+    command_for(WORKER)
+}
+
+pub fn command_for(worker: &str) -> Command {
+    let mut command = Command::new(worker);
     command
         .arg("serve")
         .env_clear()
@@ -165,6 +186,7 @@ impl Service {
 
     /// Has said nothing yet.
     pub fn silent(mut command: Command) -> Self {
+        let is_unlocked = cfg!(not(target_os = "linux")) && command.get_program() == WORKER;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -195,6 +217,7 @@ impl Service {
         Self {
             input: child.stdin.take(),
             child,
+            is_unlocked,
             messages,
             kept: VecDeque::new(),
             errors,
@@ -399,10 +422,17 @@ impl Service {
     /// Waits until the worker ends by itself.
     pub fn end(mut self) -> End {
         let status = self.child.wait().unwrap();
+        let mut said = self.errors.join().unwrap();
+        if self.is_unlocked {
+            said = said
+                .strip_prefix(UNLOCKED)
+                .unwrap_or_else(|| panic!("it hides that it has no sandbox: {said:?}"))
+                .into();
+        }
         End {
             code: status.code(),
             signal: status.signal(),
-            said: self.errors.join().unwrap(),
+            said,
         }
     }
 }

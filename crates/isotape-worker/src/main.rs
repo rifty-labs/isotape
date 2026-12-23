@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["serve"] => serve::serve(),
+        ["serve"] => serve::serve(isotape_sandbox::lock_down),
         ["--version"] => println!(
             "isotape-worker {} (V8 {})",
             env!("CARGO_PKG_VERSION"),

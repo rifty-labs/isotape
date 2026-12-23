@@ -41,7 +41,8 @@ jobs:
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install && rustup target add aarch64-apple-darwin
       - run: >
-          cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin --
+          cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin
+          --features isotape-worker/unlocked-for-tests --
           -D warnings -D clippy::undocumented_unsafe_blocks
 
   test:
@@ -65,6 +66,15 @@ jobs:
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
       # isotape-protocol has nothing that differs between systems; ci.yml tests it.
-      - run: cargo test --locked -p isotape-core -p isotape-sandbox -p isotape-worker -p isotape-bench
+      # There is no sandbox for macOS yet, and isotape-worker refuses to run without one. A second
+      # program, only for tests, goes on.
+      - run: >
+          cargo test --locked -p isotape-core -p isotape-sandbox -p isotape-worker -p isotape-bench
+          --features isotape-worker/unlocked-for-tests
+      # As in ci.yml: how deep a stack is depends on the compiler.
+      - name: What loses programs, in a release build too
+        run: >
+          cargo test --locked --release -p isotape-core -p isotape-worker
+          --features isotape-worker/unlocked-for-tests
       - name: The scenarios of the bench harness run once
         run: cargo run --locked -p isotape-bench -- check

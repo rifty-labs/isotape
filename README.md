@@ -260,7 +260,15 @@ holds the experiment this grew from; it is not the product. MIT license.
 
 Needs linux-x64 with glibc or macOS-arm64, [rustup](https://rustup.rs), Node 24.14.1 or newer and
 pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. There is no
-sandbox for macOS yet.
+sandbox for macOS yet, so `isotape-worker` refuses to run programs there. The tests then use a second
+program without a sandbox. They run hostile programs in it, so do that only on a Mac you can spare, such as
+one in CI:
+
+```sh
+cargo test --features isotape-worker/unlocked-for-tests   # macOS only
+```
+
+On Linux:
 
 ```sh
 cargo test                    # the Rust crates, against real V8
