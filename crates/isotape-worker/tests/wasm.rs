@@ -270,6 +270,29 @@ fn instantiate_takes_what_v8s_own_takes() {
     .assert_value(r#"[1,"TypeError",0,["fine","fine","fine"],"fine"]"#);
 }
 
+/// V8's own `validate` throws only for what is no source of bytes. Whatever goes wrong with the options is
+/// `false`, and nothing that a program can change has a say.
+#[test]
+fn validate_says_false_when_v8s_own_does() {
+    run("const seen = [];
+         const options = new Proxy({ get builtins() { return ['js-string'] } }, {
+           has(target, key) { seen.push('has ' + key); return key in target },
+           get(target, key) { seen.push('get ' + key); return target[key] },
+         });
+         const fine = [undefined, null, 1, {}, options].map((it) => WebAssembly.validate(empty, it));
+         const never = { get builtins() { seen.push('never') } };
+         Object.defineProperty(WebAssembly.CompileError, Symbol.hasInstance, { value: () => false });
+         [fine, seen,
+           WebAssembly.validate(empty, { builtins: { length: 1n } }),
+           WebAssembly.validate(empty, { get builtins() { throw 42 } }),
+           WebAssembly.validate(empty, { get importedStringConstants() { throw 42 } }),
+           WebAssembly.validate(new Uint8Array(3)), WebAssembly.validate(new Uint8Array(0)),
+           attempt(() => WebAssembly.validate(5, never)).split(':')[0], seen.length]")
+    .assert_value(
+        r#"[[true,true,true,true,true],["get builtins","has importedStringConstants"],false,false,false,false,false,"TypeError",2]"#,
+    );
+}
+
 #[test]
 fn what_cannot_work_yet_says_so() {
     run("[attempt(() => WebAssembly.promising(() => 1)), attempt(() => new WebAssembly.Suspending(() => 1))]")

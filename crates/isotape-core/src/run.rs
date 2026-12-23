@@ -19,7 +19,7 @@ use crate::program::{Answer, Program};
 use crate::shared_bytes::SharedBytes;
 use crate::snapshot::Snapshot;
 use crate::timers::Timers;
-use crate::{Error, engine, guest_error, host, threads, wasm, watchdog};
+use crate::{Error, engine, guest_error, host, pages, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -284,6 +284,9 @@ fn in_isolate(
     share.run();
     drop(room);
     let scope = &mut v8::ContextScope::new(scope, context);
+    if !program.is_proof && (malloc::too_much_left() || pages::too_much_code_left()) {
+        running.wear_out();
+    }
     wasm::guard(scope, running.clone());
     match program.snapshot {
         Some(_) => wasm::open_in_snapshot(scope),
@@ -572,7 +575,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::allocator::Budget;
-    use crate::{Limits, pages, sys};
+    use crate::{Limits, sys};
 
     struct Line(mpsc::Sender<&'static str>);
 
@@ -730,8 +733,33 @@ pub(crate) mod tests {
         assert_eq!(hears.iter().collect::<Vec<_>>(), ["worn out", "ended"]);
     }
 
-    /// Whether this is a process for the test `name` alone. If not, runs it in one: nothing begins any
-    /// more in a process that has lost a thread, and other tests of this one want to run programs.
+    /// What `valueBytes` lets through fits: every element costs 40 bytes there and one handle here.
+    #[test]
+    fn a_long_result_takes_one_handle_for_each_element() {
+        if !is_alone("run::tests::a_long_result_takes_one_handle_for_each_element") {
+            return;
+        }
+        const LENGTH: i32 = 600_000;
+        let mut message = Vec::with_capacity(LENGTH as usize + 100);
+        assert!(with_6_mib_left(move |scope, control| {
+            // Elements that are `undefined` are looked at once more: they could be holes.
+            let list = v8::Array::new(scope, LENGTH);
+            let undefined = v8::undefined(scope).into();
+            for index in 0..LENGTH as u32 {
+                v8::scope!(let scope, scope);
+                list.set_index(scope, index, undefined).unwrap();
+            }
+            let written = codec::walk(scope, control, |values| {
+                let value = values.own(list.into());
+                isotape_protocol::write_value(&mut message, values, &value, u32::MAX).is_ok()
+            });
+            written && !control.memory.is_over()
+        }));
+    }
+
+    /// Whether this is a process for the test `name` alone, a path from the root of the crate. If not, runs it
+    /// in one: nothing begins any more in a process that has lost a thread or is worn out, and other tests of
+    /// this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {

@@ -135,7 +135,8 @@ What each side holds the other to, before it acts on a message:
 `valueBytes`, 512 MiB of output and the texts of an error (`ENDED_ROOM`) are well below 4 GiB. A stored
 state is up to `heapMiB + buffersMiB`; so `prepare` refuses more than 4094 of both together with
 `ISOTAPE_BAD_OPTION`, which leaves room for 1 MiB of output and the texts. Otherwise a setup would learn at
-its end that its state cannot be sent.
+its end that its state cannot be sent. That is not low enough yet: a state of more than 2032 MiB reaches the
+service, and no worker takes it back (#28).
 
 Both: `no-hello`, `unknown-kind` for a kind that does not go in this direction, and at the end of every
 message `trailing-bytes`. An id of shared bytes inside a value is checked by whoever maps them, the core.
