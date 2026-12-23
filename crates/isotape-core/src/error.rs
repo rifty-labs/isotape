@@ -17,6 +17,10 @@ pub enum Error {
     NoHeapLeft { asked: usize, left: usize },
     /// [`Limits::heap_bytes`] is too small to start a program from the snapshot. An empty
     /// program was run with `needed`; add what yours takes.
+    ///
+    /// [`Snapshot::build`](crate::Snapshot::build) returns it with a `needed` above
+    /// [`Limits::MAX_HEAP_BYTES`] if that is too little for any program. Keep less in the
+    /// snapshot then.
     SnapshotHeap { needed: usize, limit: usize },
     /// The snapshot holds more bytes in `ArrayBuffer`s than
     /// [`Limits::array_buffer_bytes`] allows. Allow at least `needed`.
@@ -47,6 +51,12 @@ impl fmt::Display for Error {
                 f,
                 "this program may need {asked} bytes of heap and this process has {left} left \
                  for its programs; wait until one ends, lower heap_bytes, or use another process"
+            ),
+            Error::SnapshotHeap { needed, .. } if *needed > Limits::MAX_HEAP_BYTES => write!(
+                f,
+                "no program can start from this snapshot: that takes more heap than the {} bytes \
+                 heap_bytes may be; keep less in the snapshot",
+                Limits::MAX_HEAP_BYTES
             ),
             Error::SnapshotHeap { needed, limit } => write!(
                 f,
