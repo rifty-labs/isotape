@@ -111,11 +111,26 @@ test("a run that every process hands back is given up after the third", time, as
   await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message: /^No worker process took the run: 3,/ });
 });
 
+test("a process may take runs after one that ended at a limit, and leave for that one then", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 4, maxRunsPerTenant: 4 }), attacker("leaves after an end"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const status = async () => (await pool.run(request())).status;
+  assert.equal(await status(), "limit");
+  assert.ok([...pool.state.processes].every(({ isLeaving }) => !isLeaving));
+  // The first two of each process end there. The others go to the next one, before those that came after them.
+  const rest = Array.from({ length: 6 }, status);
+  const closed = pool.close(false);
+  assert.deepEqual(await Promise.all(rest), ["ok", "limit", "ok", "limit", "ok", "limit"]);
+  await closed;
+  assert.deepEqual(seen.wrong, []);
+});
+
 /** A process of its own, whose clock the test sets. */
 function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, gone: () => gone.resolve() };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
   const worker = new WorkerProcess(attacker(name), false, "a", owner);
   worker.launch();
   t.after(() => worker.end());
@@ -406,7 +421,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 /** A process that takes the place of one that does not go. */
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, gone() {} };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
   const worker = new WorkerProcess(attacker("endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());

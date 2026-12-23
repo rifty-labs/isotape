@@ -3,7 +3,7 @@ import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { type Answer, ProtocolError, type Session } from "./protocol/index.ts";
+import { type Answer, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
@@ -54,6 +54,11 @@ export class ObjectIds {
 
 /** Who has the process, and decides what runs in it. */
 export interface Owner extends HeldOwner {
+  /**
+   * Does something that writes to a worker. Node calls hooks of the service at a write, and what these ask for has to
+   * wait until all counts agree again.
+   */
+  step(change: () => void): void;
   /** The run has left the process: it is settled, or `handBack` was called before. */
   freed(process: WorkerProcess, run: Run): void;
   /** Nothing of the run has begun. It is for another process. */
@@ -119,7 +124,7 @@ export class WorkerProcess implements ChildOwner, Place {
       textBytes: this.#textBytes,
       held: this.#held,
       wasEnded: this.#child.isEnding,
-      inSession: this.#child.session.runs,
+      session: this.#child.session.state,
       outbox: this.#child.outbox.waiting,
       fullSince: this.#child.outbox.fullSince,
     };
@@ -408,16 +413,20 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#answering = undefined;
     run.answered(call);
     if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
-    run.unsent++;
-    const after = [run.lastAnswer];
-    if (this.#named !== undefined) {
-      run.sharedBytes ??= new Set();
-      for (const shared of this.#named) {
-        run.sharedBytes.add(shared);
-        after.push(this.#bring(shared));
-      }
-      this.#named = undefined;
+    const named = this.#named;
+    this.#named = undefined;
+    if (named === undefined) this.#sendAnswer(run, frames, [run.lastAnswer]);
+    else {
+      this.#owner.step(() => {
+        const held = (run.sharedBytes ??= new Set());
+        for (const shared of named) held.add(shared);
+        this.#sendAnswer(run, frames, [run.lastAnswer, ...Array.from(named, (shared) => this.#bring(shared))]);
+      });
     }
+  }
+
+  #sendAnswer(run: Run, frames: Frame[], after: (Outgoing | undefined)[]): void {
+    run.unsent++;
     run.lastAnswer = this.#child.outbox.send(frames, after, () => {
       run.unsent--;
       if (run.settled && run.unsent === 0) this.#free(run);
@@ -465,7 +474,8 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   ending(): void {
-    // One that was leaving already could go on with its runs. From now on its place can go to the next run.
+    // One that was leaving already could go on with its runs. From now on its place can go to the next run. If it had
+    // no run, that was so before, and the pool looks once for nothing.
     if (this.isLeaving) return this.#owner.moved();
     this.#leavingSince = performance.now();
     this.#owner.leaving(this);

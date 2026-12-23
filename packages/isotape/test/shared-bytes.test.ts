@@ -1,11 +1,14 @@
 /** `shareBytes` and runs that are given what it made, with the real worker. */
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { Isotape, type IsotapeError, type IsotapeOptions, type RunResult, SharedBytes } from "isotape";
 import { WorkerProcess } from "../src/process.ts";
 import type { Run } from "../src/run.ts";
 import { sharedOf } from "../src/shared-bytes.ts";
+import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
 
@@ -232,6 +235,50 @@ test("an answer that cannot cross leaves the bytes it named to nobody", time, as
   assert.equal(sharedOf(own)!.state.isHeld, false);
 });
 
+test("an answer that comes while the process is being ended leaves its bytes to nobody", time, async (t) => {
+  const { isotape, run } = open(t);
+  const bytes = await isotape.shareBytes(new Uint8Array([5]));
+  let process: WorkerProcess | undefined;
+  const { start } = WorkerProcess.prototype;
+  t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
+    process = this;
+    start.call(this, run);
+  });
+  const get = async () => (process!.end("by the test"), bytes);
+  assert.equal((await run("a", { code: "export default (_, host) => host.get()", host: { get } })).status, "lost");
+  bytes.release();
+  assert.deepEqual(sharedOf(bytes)!.state, { users: 0, isReleased: true, isHeld: false });
+});
+
+test("a run that starts, or a release, while an answer brings its bytes finds them on their way once", time, async (t) => {
+  for (const [released, status] of [[false, "ok"], [true, "rejected"]] as const) {
+    const { isotape, run } = open(t, { placement: "shared-process" });
+    const seen = watchSteps(t);
+    const bytes = await isotape.shareBytes(new Uint8Array([5]));
+    const other = await isotape.shareBytes(new Uint8Array([6]));
+    let isAnswering = false;
+    let second: Promise<string> | undefined;
+    // Node calls this for the write of the first of them.
+    const hook = createHook({
+      init(_id, type) {
+        if (!isAnswering || type !== "TickObject") return;
+        isAnswering = false;
+        if (released) [bytes, other].forEach((handle) => handle.release());
+        const code = "export default ([a, b]) => { if (a[0] + b[0] !== 11) throw 1; }";
+        second = run("b", { input: [bytes, other], code }).then((result) => result.status, () => "rejected");
+      },
+    }).enable();
+    t.after(() => hook.disable());
+    const code = "export default async (_, host) => { const [a, b] = await host.get(); return a[0] + b[0]; }";
+    const get = () => ((isAnswering = true), [bytes, other]);
+    assert.equal(valueOf(await run("a", { code, host: { get } })), 11);
+    assert.equal(await second, status);
+    hook.disable();
+    assert.equal(sharedOf(bytes)!.state.isHeld, !released);
+    assert.deepEqual(seen.wrong, []);
+  }
+});
+
 test("bytes released while the value that names them is read are not used", time, async (t) => {
   const { isotape, run } = open(t);
   const make = async () => {
@@ -313,7 +360,7 @@ test("the example of the README reads its files from shared bytes", time, async 
   const before = process.cwd();
   t.after(() => process.chdir(before));
   // Its file `cities.json` is there.
-  process.chdir(new URL("../examples/", import.meta.url).pathname);
+  process.chdir(fileURLToPath(new URL("../examples/", import.meta.url)));
   const { runScript } = await import("../examples/own-runtime.ts");
   const read = (name: string) => runScript("customer-42", `return JSON.parse(readText('${name}'))`);
   assert.deepEqual(valueOf(await read("cities.json")), ["Oslo", "Łódź"]);

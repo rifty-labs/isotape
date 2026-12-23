@@ -7,7 +7,7 @@ import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions, type 
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { workers } from "./processes.ts";
-import { cases, Random } from "./protocol/random.ts";
+import { cases, limit, Random } from "./protocol/random.ts";
 
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 const large = new Uint8Array(3 << 20);
@@ -155,7 +155,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   assert.deepEqual(workers(), []);
 }
 
-test("what must hold in a pool holds after every step", { timeout: 120_000 }, async (t) => {
+test("what must hold in a pool holds after every step", limit(120_000), async (t) => {
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(50);
   const seen = watchSteps(t);

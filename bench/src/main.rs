@@ -15,7 +15,7 @@ use std::process::{ExitCode, Stdio};
 use driver::{Engine, Plan, SIDES};
 use machine::{Load, Others, ask, ask_all, command, hand_on};
 use report::{Build, FORMAT, Limits, Measured, Report, Side};
-use scenarios::Scenario;
+use scenarios::{Measure, Scenario};
 
 const USAGE: &str = "\
 Measures what isotape costs over bare V8. See bench/README.md.
@@ -456,7 +456,10 @@ fn check() -> Result<(), String> {
     for scenario in scenarios::all() {
         for side in SIDES {
             let mut engine = Engine::start(&program, side.engine, &scenario)?;
-            engine.samples(1)?;
+            match scenario.measure {
+                Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
+                _ => engine.samples(1).map(drop)?,
+            }
             let identity = engine.identity()?;
             engine.finish()?;
             driver::verify(&identity, cfg!(feature = "ptrcomp"))?;

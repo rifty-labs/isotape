@@ -7,7 +7,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
-import { left } from "./garbage.ts";
+import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { workers } from "./processes.ts";
 
@@ -121,37 +121,32 @@ test("shared bytes go to each process once, and a run that has them costs no mes
   }
 });
 
-test("large bytes are copied once into a message, and once out of the pieces that arrive", time, async (t) => {
-  const { run } = open(t);
-  const code = "export default (x) => (x.length === undefined ? new Uint8Array(1 << 20) : x.length)";
-  await run("a", { code, input: [] });
-  let copied = 0;
-  const { set } = Uint8Array.prototype;
-  t.mock.method(Uint8Array.prototype, "set", function (this: Uint8Array, from: Uint8Array, at?: number) {
-    copied += from.length;
-    return set.call(this, from, at);
-  });
-  const { copy } = Buffer.prototype;
-  t.mock.method(Buffer.prototype, "copy", function (this: Buffer, ...rest: Parameters<typeof copy>) {
-    const length = copy.apply(this, rest);
-    copied += length;
-    return length;
-  });
+test("large bytes have one place in the service on their way in, and three on their way out", time, async (t) => {
+  const { isotape, run } = open(t);
+  const large = 1 << 20;
+  /** What `work` takes for arrays, in times `large`. A copy needs a place, so none goes unseen, however it is made. */
+  const places = async (work: () => Promise<unknown>) => {
+    // Now, so that none comes while `work` goes on and gives places back. V8 frees them on another thread after a
+    // collection, and waits for that before the next one.
+    collect();
+    collect();
+    const before = process.memoryUsage().arrayBuffers;
+    await work();
+    // Beside the bytes there is what the pipe is read into, 64 KiB at a time.
+    return Math.round((process.memoryUsage().arrayBuffers - before) / large);
+  };
   const value = async (input: unknown) => {
+    const code = `export default (x) => (x.length === undefined ? new Uint8Array(${large}) : x.length)`;
     const result = await run("a", { code, input });
     return result.status === "ok" ? result.value : result;
   };
-  const once = () => {
-    // Beside the bytes there are headers, and the numbers in front of a value.
-    const found = copied / (1 << 20);
-    copied = 0;
-    assert.ok(found >= 1 && found < 1.01, `${found} times`);
-  };
-  assert.equal(await value(new Uint8Array(1 << 20)), 1 << 20);
-  once();
-  // The value of the result is one more, which `new Uint8Array` makes unseen.
-  assert.equal(((await value({})) as Uint8Array).length, 1 << 20);
-  once();
+  await value([]);
+  const input = new Uint8Array(large);
+  // The message.
+  assert.equal(await places(async () => assert.equal(await value(input), large)), 1);
+  // The pieces that the pipe gives, the message they make, and an array of the caller's own.
+  assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 3);
+  assert.equal(await places(() => isotape.shareBytes(input)), 1);
 });
 
 test("a host call is one message each way, and calls overlap", time, async (t) => {
@@ -227,6 +222,24 @@ test("a run cancelled before it was sent is never sent, and its text stays no lo
   controller.abort();
   assert.deepEqual((await Promise.all(both)).map(({ status }) => status), ["cancelled", "ok"]);
   assert.deepEqual(take().sent, ["hello", "text", "start"]);
+});
+
+test("a text that has to go is released after all of it was sent, not before", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const take = watch(t);
+  const controller = new AbortController();
+  const first = run("a", { code: `export default 1; //${"x".repeat(7 << 20)}`, signal: controller.signal });
+  controller.abort();
+  assert.equal((await first).status, "cancelled");
+  // Its text is in the store and goes out. This one overtakes it, and leaves no room for it.
+  const second = await run("a", { code: `export default 2; //${"y".repeat(2 << 20)}` });
+  assert.ok(second.status === "ok" && second.value === 2);
+  // Larger, so the rest of the text and its release come before the end of it.
+  await run("a", { input: new Uint8Array(12 << 20) });
+  assert.equal((await run("a")).status, "ok");
+  // No `hello`: a process that is told to release what it does not have yet ends. The other text is that of `run("a")`.
+  assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "start", "text", "text", "text"]);
 });
 
 test("a run that cannot be sent leaves no text beyond the size of the store", time, async (t) => {

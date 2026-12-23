@@ -95,7 +95,7 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
-| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
+| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a tenant, which starts its worker process | The end of the process. From Node also the start of Node, which a service has behind it |
 
 What the baseline does:
@@ -109,10 +109,13 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
-- Known gap: the line does not show what two more flags cost, because no scenario does what they change.
-  `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
+- Known gap: the line does not show what three more flags cost, because no scenario does what they change.
+  `--no-incremental-marking` matters to a program that runs long enough, or has enough `ArrayBuffer`s, for V8 to
+  collect garbage in its whole heap, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
-  for more than 9 locales.
+  for more than 9 locales. For the first there is a hint from shared GitHub runners with 2 processors, not a
+  figure of this harness (#54): wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It
+  also makes some programs take more memory (#56).
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
   does without what isotape adds for programs that import modules, wait for promises or fail: a table of
   modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
