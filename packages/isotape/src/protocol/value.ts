@@ -36,8 +36,8 @@ const Tag = {
 const Charge = { other: 40, key: 128, object: 160, bytes: 256 } as const;
 
 /**
- * The most `valueBytes` may be. Past 2^23 names in one object V8 takes seconds for each further one;
- * by the charges above no value of this size has so many.
+ * The most `valueBytes` may be. Past 2^23 names in one object V8 is far slower for each further one;
+ * by the charges above no value of this size has so many. The charge for long names counts on it too.
  */
 export const MAX_VALUE_BYTES = 2 ** 30;
 

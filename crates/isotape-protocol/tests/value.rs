@@ -221,6 +221,19 @@ fn a_value_over_the_limit_is_not_written() {
     }
 }
 
+/// The same numbers as in value.test.ts.
+#[test]
+fn the_text_of_a_name_counts_64_times_when_it_is_too_long_for_v8_to_hash() {
+    let named = |name: String| size(&object(vec![(&name, Model::Null)])) - 160 - 128 - 40;
+    assert_eq!(named("a".repeat(16_383)), 16_383);
+    assert_eq!(named("a".repeat(16_384)), 64 * 16_384);
+    assert_eq!(named("Ω".repeat(16_383)), 2 * 16_383);
+    assert_eq!(named("Ω".repeat(16_384)), 64 * 2 * 16_384);
+    // Only that of names.
+    let text = Model::String(units(&"a".repeat(16_384)));
+    assert_eq!(size(&text), 40 + 16_384);
+}
+
 /// Else a program makes the worker copy a value of any size, to find out that it is too large.
 #[test]
 fn nothing_over_the_limit_is_copied() {

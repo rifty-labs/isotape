@@ -35,6 +35,10 @@ mod charge {
     pub const KEY: u32 = 128;
     pub const OBJECT: u32 = 160;
     pub const BYTES: u32 = 256;
+    /// The longest name V8 hashes by its text. Longer ones have one hash for each length, and V8
+    /// compares each with all before it. Their text counts so many times that this stays short.
+    pub const HASHED_UNITS: usize = 16_383;
+    pub const LONG_KEY_TIMES: usize = 64;
 }
 
 /// What a value of a [`Source`] is, and how much room its content needs.
@@ -317,7 +321,7 @@ impl<S: Source> Encoder<'_, S> {
                     let Shape::String { units, two_byte } = self.source.shape(&key) else {
                         return Err(Problem::SymbolKey.into());
                     };
-                    self.charge_text(charge::KEY, units, two_byte)?;
+                    self.charge_key(units, two_byte)?;
                     self.text(&key, units, two_byte);
                     let written = self
                         .source
@@ -379,6 +383,15 @@ impl<S: Source> Encoder<'_, S> {
 
     fn charge_text(&mut self, fixed: u32, units: usize, two_byte: bool) -> Result<(), EncodeError> {
         self.charge(fixed, if two_byte { units * 2 } else { units })
+    }
+
+    fn charge_key(&mut self, units: usize, two_byte: bool) -> Result<(), EncodeError> {
+        let times = if units > charge::HASHED_UNITS {
+            charge::LONG_KEY_TIMES
+        } else {
+            1
+        };
+        self.charge_text(charge::KEY, units * times, two_byte)
     }
 
     /// Before anything of this size is written: lengths that pass fit in 32 bits.

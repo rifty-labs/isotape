@@ -56,7 +56,7 @@ One tag byte, then the content. The kinds are the table "Values" in [api.md](api
 | 5 | any other number | IEEE double, 8 bytes |
 | 6 | bigint | varint `words × 2 + negative`, then the magnitude in 8-byte words, lowest first. At most 2²⁴ words |
 | 7 | string | string, see below |
-| 8 | `Date` | double: whole milliseconds within ±8.64 × 10¹⁵, or NaN |
+| 8 | `Date` | double: whole milliseconds within ±8.64 × 10¹⁵, not `-0`, or NaN |
 | 9 | `Uint8Array` | varint length, the bytes |
 | 10 | array | varint count, the elements |
 | 11 | object | varint count, then for each entry the key (a string without tag) and the value |
@@ -87,7 +87,7 @@ service:
 |---|---|---|
 | `Uint8Array` | 256 | its bytes |
 | any other object, array, `Date` | 160 | |
-| each key of an object | 128 | its text |
+| each key of an object | 128 | its text; 64 times that if it is longer than 16,383 units |
 | anything else | 40 | a string's text; a bigint's words, 8 bytes each |
 
 Text counts as it is sent: 1 byte a unit, or 2 if wide.
@@ -99,8 +99,11 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
   is large, and `valueBytes` also bounds the frame's `total`.
 - An object with an array index as a key is made to keep a table for such keys. Otherwise V8 makes
   room for every index below, and a lone key `"1000"` takes 12 KiB.
-- `valueBytes` is at most 1 GiB. An object with more than 2²³ names takes V8 seconds for each further
-  one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
+- `valueBytes` is at most 1 GiB. Past 2²³ names in one object V8 is slower by orders of magnitude for each
+  further one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
+- V8 hashes a name longer than 16,383 units by its length alone, and compares it with every other name of
+  that length, so the work grows with the square of their number. Counted 64 times, their text is at most
+  16 MiB in 1 GiB.
 - The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
   of its words exists beside it, one bigint at a time.
 
@@ -135,6 +138,8 @@ On top of that:
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **Bigints** go through a copy of their words: in the worker both ways, in the service when read, and as
   hexadecimal text when the service writes one.
+- **Zeros.** The worker fills the place of a string or of bytes with zeros before V8 writes there. A known gap:
+  the core may close it.
 
 A small message costs the service no buffer of its own: messages are written into shared 64 KiB
 slabs. A larger one gets its own, which the writer does not keep. In `isotape-protocol`, writing a value

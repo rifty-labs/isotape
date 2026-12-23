@@ -10,6 +10,12 @@ export const MAX_U32 = 0xffff_ffff;
 const SLAB_BYTES = 64 * 1024;
 const NOTHING = Buffer.alloc(0);
 const NOT_LATIN1 = /[^\x00-\xff]/;
+/**
+ * The longest name V8 hashes by its text. Longer ones have one hash for each length, and V8 compares each
+ * with all before it. Their text counts so many times that this stays short.
+ */
+const HASHED_UNITS = 16_383;
+const LONG_KEY_TIMES = 64;
 /** Below this length a loop in JavaScript is faster than a call into Node. */
 const SHORT = 24;
 
@@ -224,11 +230,12 @@ export class Reader {
   }
 
   /** `overhead` is charged on top of the text. */
-  string(overhead: number): string {
+  string(overhead: number, isKey = false): string {
     const head = this.varint();
     const units = Math.floor(head / 2);
     if (units > MAX_STRING_UNITS) throw new ProtocolError("too-long");
-    this.charge(overhead + (head % 2 === 0 ? units : units * 2));
+    const times = isKey && units > HASHED_UNITS ? LONG_KEY_TIMES : 1;
+    this.charge(overhead + (head % 2 === 0 ? units : units * 2) * times);
     if (head % 2 === 0) {
       const start = this.take(units);
       return this.buffer.toString("latin1", start, start + units);
@@ -247,7 +254,7 @@ export class Reader {
     const head = position < buffer.length ? buffer[position]! : 1;
     const units = head >> 1;
     // Wide names, and those of 64 units and more, set one of the two bits.
-    if ((head & 0x81) !== 0 || units === 0) return this.string(overhead);
+    if ((head & 0x81) !== 0 || units === 0) return this.string(overhead, true);
     const slot = (buffer[position + 1]! * 31 + buffer[position + units]! * 7 + units) & (KEYS - 1);
     const known = keys[slot]!;
     if (known.length === units) {
@@ -259,7 +266,7 @@ export class Reader {
         return known;
       }
     }
-    return (keys[slot] = this.string(overhead));
+    return (keys[slot] = this.string(overhead, true));
   }
 
   end(): void {

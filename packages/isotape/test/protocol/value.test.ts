@@ -260,6 +260,16 @@ test("text and bytes over the limit are not made", (t) => {
   assert.equal(arrays.mock.callCount(), 1);
 });
 
+test("the text of a name counts 64 times when it is too long for V8 to hash", () => {
+  const size = (name: string) => measure(encode({ [name]: null })).size - 160 - 128 - 40;
+  assert.equal(size("a".repeat(16_383)), 16_383);
+  assert.equal(size("a".repeat(16_384)), 64 * 16_384);
+  assert.equal(size("Ω".repeat(16_383)), 2 * 16_383);
+  assert.equal(size("Ω".repeat(16_384)), 64 * 2 * 16_384);
+  // Only that of names.
+  assert.equal(measure(encode("a".repeat(16_384))).size, 40 + 16_384);
+});
+
 test("no value within the largest limit has more names than V8 bears in one object", () => {
   const name = measure(encode({ a: undefined })).size - measure(encode({})).size;
   assert.ok(MAX_VALUE_BYTES / name < 2 ** 23);
