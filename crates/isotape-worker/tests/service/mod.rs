@@ -10,9 +10,7 @@
 pub mod run_end;
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
@@ -217,6 +215,9 @@ impl Service {
     /// pipe keeps every write of up to 4096 bytes apart, and gives one at a time.
     #[cfg(target_os = "linux")]
     pub fn counting_writes() -> (Self, Arc<AtomicU32>) {
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+
         let mut ends = [0; 2];
         // SAFETY: `ends` has room for the two descriptors.
         let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_DIRECT | libc::O_CLOEXEC) };
