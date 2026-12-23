@@ -96,7 +96,8 @@ What the baseline does:
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
 - Known gap: the line does not show what three more flags cost, because no scenario does what they change.
-  `--no-incremental-marking` matters to a program that keeps so much that V8 collects garbage in its whole heap,
+  `--no-incremental-marking` matters to a program that keeps so much that V8 collects garbage in its whole heap, or
+  that has more than about 64 MiB of `ArrayBuffer`s, dead ones included: without the flag V8 collects because of them,
   `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales.

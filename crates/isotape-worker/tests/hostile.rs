@@ -149,8 +149,8 @@ fn just_below_the_heap_limit(forever: &str) -> String {
     )
 }
 
-/// Only the wall time ends it: how full a heap is depends neither on how long collecting takes nor on
-/// what V8's other threads do meanwhile.
+/// Only the wall time ends it: what it keeps fits, and each full collection takes all the garbage,
+/// however long that lasts.
 #[test]
 fn garbage_just_below_the_heap_limit_reaches_the_wall_time() {
     let garbage = "const passing = [];
