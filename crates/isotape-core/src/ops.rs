@@ -23,7 +23,7 @@ use crate::{encoding, output, sys};
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
 /// The names on the global object. The order is that of the numbers in a snapshot.
-const GLOBALS: [&str; 11] = [
+pub(crate) const GLOBALS: [&str; 11] = [
     "isotape",
     "console",
     "setTimeout",

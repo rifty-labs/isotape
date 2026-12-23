@@ -1,7 +1,8 @@
 # API reference
 
 This API is being built. `run`, `prepare` and `close` work from this repository; there is no package to install.
-Not there yet: `shareBytes` and `cacheDirectory`; the service refuses them with `ISOTAPE_BAD_OPTION`. Also not
+Not there yet: `shareBytes` and `cacheDirectory`; the service refuses them with `ISOTAPE_BAD_OPTION`. In programs,
+`WebAssembly`, resizable `ArrayBuffer`s and `Atomics.waitAsync` do not work yet; an error says so. Also not
 there yet: isotape does not watch how much memory a worker process keeps or how far it grows, and starts none ahead
 of time; and it keeps the source texts of programs, but not their compiled form, so each run compiles its own. For a
 first look, read the [README](../README.md).
@@ -624,7 +625,8 @@ const result = await isotape.run({
   counts toward no time limit, and `usage` does not show it.
 - What setup computes from the clock or from randomness is the same in every run: a key from
   `crypto.getRandomValues` too, and every tenant can read it. The functions themselves (`Date.now`, `Math.random`,
-  `performance.now`, `crypto.getRandomValues`) work afresh in each run, also where setup kept a reference.
+  `performance.now`, `crypto.getRandomValues`) work afresh in each run, also where setup kept a reference. So
+  `performance.now()` begins at 0 again: do not compare one that setup kept with one of the run.
 - An environment belongs to the `Isotape` that made it. Another one refuses it with `ISOTAPE_BAD_OPTION`.
 - `close()` lets setups finish, waiting ones too. With `cancelRuns: true` it ends all of them, and `prepare` rejects
   `ISOTAPE_CLOSED`.
@@ -779,7 +781,7 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 | `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep and the first 100 entries of each, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
 | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before, but does not wait for what an `async` callback awaits. At most 10 000 wait at a time, one more is a `RangeError` |
 | `queueMicrotask` | an exception in the callback ends the run with that error; it is not a rejection |
-| `performance.now()`, `performance.timeOrigin` | counted from the start of the program, or of the setup while that runs. In `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
+| `performance.now()`, `performance.timeOrigin` | counted from the start of the program, or of the setup while that runs. For programs in `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
 | `crypto.getRandomValues()` | fit for secrets, for an array of any size; `Math.random()` never is |
 | `TextEncoder`, `TextDecoder` | UTF-8 only; another encoding is a `RangeError` |
 | `isotape` | see below |

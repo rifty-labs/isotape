@@ -282,6 +282,7 @@ mod tests {
     #[test]
     fn the_mark_of_a_build_changes_with_its_functions() {
         let ours = ops::names();
+        assert!(ours.starts_with(&ops::GLOBALS));
         let mut others = ours.clone();
         others.swap(0, 1);
         assert_ne!(build(&others), build(&ours));
