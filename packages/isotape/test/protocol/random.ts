@@ -81,6 +81,18 @@ export class Random {
   }
 }
 
+const bytes = Uint8Array.from({ length: 1 << 20 }, (_, i) => i % 251);
+
+/** So many bytes, up to 1 MiB, that show when some are missing, doubled or in another place. */
+export function pattern(length: number): Uint8Array<ArrayBuffer> {
+  return bytes.subarray(0, length);
+}
+
+/** The time limit of a randomized test: longer for a long run. */
+export function limit(ms: number): { readonly timeout: number } {
+  return { timeout: ms * Number(process.env.ISOTAPE_TIMES ?? 1) };
+}
+
 /** How many cases a randomized test does and from which seed; docs/protocol.md has the long run. */
 export function cases(fixed: number): { count: number; random: Random } {
   const { ISOTAPE_TIMES, ISOTAPE_SEED } = process.env;
