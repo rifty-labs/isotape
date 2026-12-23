@@ -319,6 +319,9 @@ calls, cancel, a stored state, and damage at the end.
 `tests/pipe.rs` of `isotape-worker` sends damaged sessions to the real worker while programs run in it: it
 goes on, or ends with the error's name.
 
+`hostile-rounds.test.ts` puts a worker that breaks the protocol at random behind the real service, a process for each
+tenant. Every result and host call says which run it was made for, and the test counts what the service holds.
+
 A long run, for a change of the format or its readers: so many times the cases, from another seed.
 
 ```sh

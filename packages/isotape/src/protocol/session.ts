@@ -109,9 +109,12 @@ export class Session {
     return cutMessage(Kind.hello, 0, compose(writeHello));
   }
 
-  /** The ids of those the worker owes an end. */
-  get runs(): number[] {
-    return [...this.#work.keys()];
+  /** For the tests: the runs the worker owes an end, and what it has sent of each. */
+  get state() {
+    return {
+      partial: this.#reader.partial,
+      runs: [...this.#work].map(([id, { calls, callsSize }]) => ({ id, calls: calls.size, callsSize })),
+    };
   }
 
   /** Whether the worker has been sent this text, these shared bytes or this environment. */

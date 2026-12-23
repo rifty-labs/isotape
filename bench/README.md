@@ -109,10 +109,13 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
-- Known gap: the line does not show what two more flags cost, because no scenario does what they change.
-  `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
+- Known gap: the line does not show what three more flags cost, because no scenario does what they change.
+  `--no-incremental-marking` matters to a program that runs long enough, or has enough `ArrayBuffer`s, for V8 to
+  collect garbage in its whole heap, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
-  for more than 9 locales.
+  for more than 9 locales. For the first there is a hint from shared GitHub runners with 2 processors, not a
+  figure of this harness (#54): wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It
+  also makes some programs take more memory (#56).
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
   does without what isotape adds for programs that import modules, wait for promises or fail: a table of
   modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
