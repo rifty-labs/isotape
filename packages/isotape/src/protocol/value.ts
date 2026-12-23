@@ -30,7 +30,7 @@ const Tag = {
  * `valueBytes`. Text and bytes count as they are on top of these. Each is at least what the kind
  * takes in the message, so that a message is never longer than its value is large.
  */
-const Charge = { other: 32, key: 128, object: 160, bytes: 256 } as const;
+const Charge = { other: 40, key: 128, object: 160, bytes: 256 } as const;
 
 /** The id the worker knows these shared bytes by, or undefined if `value` is something else. */
 export type SharedBytesId = (value: object) => number | undefined;

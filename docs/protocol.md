@@ -88,7 +88,7 @@ service:
 | `Uint8Array` | 256 | its bytes |
 | any other object, array, `Date` | 160 | |
 | each key of an object | 128 | its text |
-| anything else | 32 | a string's text; a bigint's words, 8 bytes each |
+| anything else | 40 | a string's text; a bigint's words, 8 bytes each |
 
 Text counts as it is sent: 1 byte a unit, or 2 if wide.
 

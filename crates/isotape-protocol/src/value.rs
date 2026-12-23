@@ -31,7 +31,7 @@ mod tag {
 /// `valueBytes`. Text and bytes count as they are on top of these. Each is at least what the kind
 /// takes in the message, so that a message is never longer than its value is large.
 mod charge {
-    pub const OTHER: u32 = 32;
+    pub const OTHER: u32 = 40;
     pub const KEY: u32 = 128;
     pub const OBJECT: u32 = 160;
     pub const BYTES: u32 = 256;

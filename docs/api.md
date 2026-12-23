@@ -390,7 +390,7 @@ export interface Limits {
   collect garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event loop.
   It counts the memory a value takes there, by a fixed rule that never counts too little. Every value
-  costs 32 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each key of an
+  costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each key of an
   object costs 128. The bytes of a `Uint8Array`, of a bigint and of text come on top; text takes two
   bytes a character where a string goes beyond Latin-1. isotape counts before it decodes, so nothing
   larger is ever built, and it builds objects so that gaps between numeric keys take no memory.
