@@ -56,6 +56,16 @@ struct Line {
     run: u32,
 }
 
+impl Line {
+    /// Says it once, however often there is a reason.
+    fn say_leaving(&self) {
+        let mut open = self.worker.lock();
+        if open.session.leave() {
+            self.worker.outbox.send_first(Kind::Leaving, 0);
+        }
+    }
+}
+
 impl Outlet for Line {
     fn call(&self, call: u32, body: &mut Vec<u8>) {
         let mut open = self.worker.lock();
@@ -69,13 +79,16 @@ impl Outlet for Line {
         // First of all, and without a lock: the lost thread may hold one of V8's, and others may
         // wait for it with one of ours. It may also hold the one of `malloc`, so nothing up to here
         // may allocate. Starting a thread would.
-        LEAVES.store(true, Ordering::Release);
+        let first = !LEAVES.swap(true, Ordering::AcqRel);
         self.worker.leave.unpark();
-        let mut open = self.worker.lock();
-        if open.session.leave() {
-            self.worker.outbox.send_first(Kind::Leaving, 0);
+        self.say_leaving();
+        if first {
             say("a program did not stop when told, or V8 could not go on with it");
         }
+    }
+
+    fn worn_out(&self) {
+        self.say_leaving();
     }
 
     fn ended(&self, mut body: Vec<u8>) {

@@ -27,3 +27,12 @@ compression brings its own `malloc`, PartitionAlloc, with a hook. Cost: each all
 thread passes through isotape; a program far past the bound takes its process with it, because V8 cannot
 be refused memory; and with a V8 that has no hook no program runs, so linux-arm64 and Alpine need another
 way to count first.
+
+## 2026-12-23 WebAssembly is compiled on the program's thread, and a program has a number of modules
+
+Manager. V8 would check, compile and optimize modules on threads of its own, where nobody is charged for
+gigabytes of memory, so it does not; and it keeps the types of all modules for the whole process and ends it
+when there are two million. So one gate in front of `WebAssembly.Module` looks at each module first, a program can
+make 256 modules, 16,384 instances and about 26,000 types, and a process in which many types were defined is
+replaced. Cost: a program waits while its WebAssembly is compiled; a named error for the rare program that needs
+more; and with each new V8 the ways to its compiler have to be looked through again.

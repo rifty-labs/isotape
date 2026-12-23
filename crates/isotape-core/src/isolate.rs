@@ -19,6 +19,7 @@ use crate::malloc;
 use crate::modules;
 use crate::ops;
 use crate::outcome::Limit;
+use crate::pages;
 use crate::program::Program;
 use crate::run::Running;
 use crate::snapshot::Snapshot;
@@ -36,6 +37,7 @@ pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     _watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
+    _pages: pages::Owner,
     _memory: malloc::Owner,
 }
 
@@ -56,6 +58,8 @@ impl RunIsolate {
 
         // Loading a snapshot is no act of the program: see `Limits::heap_bytes`.
         let mut isolate = malloc::uncounted(|| v8::Isolate::new(params));
+        // Only now: what V8 reserves for an isolate is no buffer of the program.
+        let pages = pages::Owner::enter(array_buffers.clone());
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
             running,
@@ -75,6 +79,7 @@ impl RunIsolate {
             isolate,
             _watched: watched,
             _snapshot: program.snapshot.clone(),
+            _pages: pages,
             _memory: memory,
         }
     }

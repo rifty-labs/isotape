@@ -12,7 +12,7 @@ use crate::malloc::Account;
 use crate::ops::{self, Rejected};
 use crate::program::Program;
 use crate::run::{self, End, Outlet};
-use crate::{Error, engine, uncounted};
+use crate::{Error, engine, pages, wasm};
 
 /// The state of a context after some source ran in it. Programs start from it instead of
 /// running that source again. Cheap to clone.
@@ -180,7 +180,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
         let context = v8::Context::new(scope, Default::default());
         scope.add_context(context);
         let scope = &mut v8::ContextScope::new(scope, context);
-        let ready = uncounted::close_for_snapshot(scope).and_then(|()| ops::install(scope));
+        let ready = wasm::prepare_snapshot(scope).and_then(|()| ops::install(scope));
         let ran = match ready {
             Some(()) => run::evaluate(
                 scope,
@@ -191,7 +191,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
             .map(|_| ()),
             None => Err(End::Stopped),
         };
-        (ran, uncounted::names_are_free(scope))
+        (ran, wasm::names_are_free(scope))
     };
     isolate.remove_slot::<Rejected>();
     // V8 wants this call even if the source failed.
@@ -239,6 +239,7 @@ const START_ROOM: usize = 2 * 1024 * 1024;
 /// Starts from `snapshot` once, as a run does, and measures it.
 fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
     let array_buffers = Budget::new(usize::MAX);
+    let _pages = pages::Owner::enter(array_buffers.clone());
     let params = v8::CreateParams::default()
         .external_references(ops::external_references())
         .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
@@ -250,7 +251,7 @@ fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
         .ok_or(Error::SnapshotNotWritten)?;
     let scope = &mut v8::ContextScope::new(scope, context);
     v8::tc_scope!(let caught, scope);
-    uncounted::close_rest(caught).ok_or(Error::SnapshotNotWritten)?;
+    wasm::open_in_snapshot(caught).ok_or(Error::SnapshotNotWritten)?;
     Ok(Needs {
         // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
         heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,

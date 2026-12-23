@@ -67,30 +67,55 @@ fn different_snapshots_and_none_work_side_by_side() {
     });
 }
 
+/// V8 adds `WebAssembly` when it loads the state, and we put the same in front of it as elsewhere.
 #[test]
-fn memory_that_cannot_be_limited_is_closed_in_a_snapshot_too() {
-    // Whatever the source of the snapshot does to the globals we close them with.
+fn web_assembly_after_a_snapshot_is_the_same_as_without() {
+    // Whatever the source of the snapshot does to the globals.
     for source in [
         "1",
-        "globalThis.Early = ArrayBuffer; globalThis.buffer = new ArrayBuffer(8)",
-        "delete globalThis.Proxy; delete globalThis.Reflect; delete globalThis.RangeError",
-        "Object.defineProperty = Reflect.defineProperty = Reflect.deleteProperty = () => true;
+        "delete globalThis.Proxy; delete globalThis.Reflect; delete globalThis.Error",
+        "Object.defineProperty = Reflect.defineProperty = Reflect.construct = () => true;
          Object.prototype.get = () => 1; Object.freeze(Object.prototype)",
     ] {
         let program = Program::new(
-            "const options = { maxByteLength: 16 };
-             const attempts = [
-               () => new ArrayBuffer(8, options),
-               () => new SharedArrayBuffer(8, options),
-               () => new (globalThis.Early ?? ArrayBuffer)(8, options),
-               () => new (globalThis.buffer ?? new ArrayBuffer(8)).constructor(8, options),
-               () => new WebAssembly.Memory({ initial: 1 }),
-             ].map((attempt) => { try { return attempt().byteLength } catch (e) { return /cannot limit (its|their) memory yet$/.test(e.message) } });
-             export default [...new Set(attempts)]",
+            "const empty = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+             const attempt = (what) => { try { return what() } catch (error) { return error.message } };
+             let modules = 0, error;
+             try { while (true) { WebAssembly.validate(empty); modules++ } } catch (caught) { error = caught }
+             const tag = new WebAssembly.Tag({ parameters: ['i32'] });
+             export default [modules, error.name, attempt(() => new WebAssembly.Module(empty)) === error.message,
+               attempt(() => new WebAssembly.Suspending(() => 1)), tag.constructor === WebAssembly.Tag]",
         )
         .snapshot(&Snapshot::build(source).unwrap());
-        assert_value(&program, "[true]");
+        assert_value(
+            &program,
+            r#"[256,"RangeError",true,"WebAssembly.Suspending is not available: isotape cannot suspend WebAssembly yet",true]"#,
+        );
     }
+}
+
+/// Buffers that can change their size count too, those that come out of the snapshot and those that come
+/// out of what the snapshot has kept.
+#[test]
+fn resizable_buffers_of_a_snapshot_count() {
+    let snapshot = Snapshot::build(
+        "globalThis.Early = ArrayBuffer;
+         globalThis.kept = new ArrayBuffer(3 << 16, { maxByteLength: 1 << 30 });
+         new Uint8Array(kept)[5] = 7",
+    )
+    .unwrap();
+    let program = Program::new(
+        "const attempt = (what) => { try { what(); return true } catch (error) { return error.name } };
+         const before = [kept.resizable, kept.byteLength, new Uint8Array(kept)[5]];
+         export default [before, attempt(() => kept.resize((1 << 20) + 1)), attempt(() => new Early(14 << 16)),
+           attempt(() => kept.resize(1 << 20)), attempt(() => new Early(1, { maxByteLength: 1 })), kept.byteLength]",
+    )
+    .limits(Limits { array_buffer_bytes: 1 << 20, ..Limits::default() })
+    .snapshot(&snapshot);
+    assert_value(
+        &program,
+        r#"[[true,196608,7],"RangeError","RangeError",true,"RangeError",1048576]"#,
+    );
 }
 
 #[test]

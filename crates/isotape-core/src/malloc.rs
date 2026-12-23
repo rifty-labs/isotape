@@ -425,6 +425,26 @@ impl Entries {
     }
 }
 
+/// V8 takes `bytes` for the machine code of WebAssembly, in pages of its own. They stay counted: V8
+/// also has code there that programs share, so what it gives back may be another's.
+pub(crate) fn code_taken(bytes: usize) {
+    // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
+    let Some(account) = (unsafe { owner::get().as_ref() }) else {
+        return;
+    };
+    if !account.has_room(bytes) {
+        isolate::lose_in_malloc();
+    }
+    account.add(bytes);
+}
+
+/// Whether the program on this thread could hold `bytes` more and would not be stopped for it.
+pub(crate) fn would_fit(bytes: usize) -> bool {
+    // SAFETY: as above.
+    let account = unsafe { owner::get().as_ref() };
+    account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
+}
+
 /// `malloc` has returned `block`.
 fn allocated(block: *mut c_void) {
     let owner = owner::get();

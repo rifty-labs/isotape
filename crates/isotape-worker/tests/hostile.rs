@@ -13,65 +13,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
-
-/// Fails if anything of the program before it is still there.
-const NEXT: &str = "
-    const kept = [];
-    for (let i = 0; i < 1000; i++) kept.push({ text: 'x'.repeat(100) });
-    [6 * 7, [3, 1, 2].sort(), Object.keys(globalThis), {}.poison, new Uint8Array(1 << 20).length,
-     new ArrayBuffer(8) instanceof ArrayBuffer, String(new Error('e')), kept.length]";
-const NEXT_RESULT: &str = r#"[42,[1,2,3],[],undefined,1048576,true,"Error: e",1000]"#;
+use service::hostile::{hostile, hostile_job, lost, lost_job};
+use service::{Job, LONG, Message, Model, Outcome, Service, string};
 
 const SHORT: u32 = 300;
-
-/// Runs the script `source`, then [`NEXT`], in one process. Checks the second and returns the end of
-/// the first.
-fn hostile(wall_ms: u32, source: &str) -> Ended {
-    hostile_job(&Job {
-        wall_ms,
-        ..Job::script(source)
-    })
-}
-
-fn hostile_job(job: &Job) -> Ended {
-    let mut service = Service::new();
-    let first = service.run(job);
-    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
-    service.close().assert_quiet();
-    first
-}
-
-/// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
-/// finishes, and the next one is handed back.
-fn lost(wall_ms: u32, source: &str) -> Ended {
-    lost_job(&Job {
-        wall_ms,
-        ..Job::script(source)
-    })
-}
-
-fn lost_job(job: &Job) -> Ended {
-    let mut service = Service::new();
-    let beside = service.start(&Job {
-        host: &["wait"],
-        ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
-    });
-    let call = service.call_of(beside);
-    let first = service.start(job);
-    service.leaving();
-    let first = service.end_of(first);
-    let next = service.run(&Job::script(NEXT));
-    assert_eq!(next.outcome, Outcome::NotBegun);
-    service.answer(&call, &string("waited"));
-    service
-        .end_of(beside)
-        .assert_value(r#"["waited","undefined"]"#);
-    service
-        .close()
-        .assert_said(0, "a program did not stop when told, or V8 could not go on");
-    first
-}
 
 // Heap.
 
@@ -763,96 +708,6 @@ fn refused_array_buffers_do_not_hide_the_heap_limit() {
         );
         report.assert_limit("memory");
     }
-}
-
-/// V8 takes this memory past our allocator, so it is closed until it can be counted.
-#[test]
-fn no_way_leads_to_a_resizable_buffer() {
-    for expression in [
-        "new ArrayBuffer(8, options)",
-        "new SharedArrayBuffer(8, options)",
-        "new (new Uint8Array(8).buffer.constructor)(8, options)",
-        "new (Object.getPrototypeOf(new SharedArrayBuffer(8)).constructor)(8, options)",
-        "new ArrayBuffer[Symbol.species](8, options)",
-        "new (class extends ArrayBuffer {})(8, options)",
-        "Reflect.construct(ArrayBuffer, [8, options], Object)",
-    ] {
-        let source = format!("const options = {{ maxByteLength: 16 }}; {expression}");
-        hostile(LONG, &source).assert_error("RangeError: resizable ");
-    }
-}
-
-#[test]
-fn a_stack_trace_does_not_open_resizable_buffers() {
-    // `this` in the frames of our own functions would be the handler that hides the constructor.
-    for kind in ["ArrayBuffer", "SharedArrayBuffer"] {
-        let report = hostile(
-            LONG,
-            &format!(
-                "let seen = [];
-                 Error.prepareStackTrace = (_, frames) => {{
-                   for (const f of frames) seen.push(f.getThis(), f.getFunction());
-                 }};
-                 try {{ new {kind}(8, {{ maxByteLength: 16 }}) }} catch (e) {{ e.stack }}
-                 try {{ WebAssembly.Memory }} catch (e) {{ e.stack }}
-                 [seen.length > 4, seen.filter((x) => x !== undefined && x !== globalThis).length]"
-            ),
-        );
-        report.assert_value("[true,0]");
-    }
-}
-
-#[test]
-fn tricks_do_not_open_resizable_buffers() {
-    // The option is there only on the second look.
-    let report = hostile(
-        LONG,
-        "let n = 0;
-         const options = { get maxByteLength() { return n++ ? 1 << 20 : undefined } };
-         new ArrayBuffer(8, options).resizable",
-    );
-    report.assert_value("false");
-    // Traps on `Object.prototype` see what our Proxy hides, if it looks for them there.
-    let report = hostile(
-        LONG,
-        "let seen = [];
-         for (const trap of Object.getOwnPropertyNames(Reflect)) {
-           Object.prototype[trap] = function (target) { seen.push(target); return Reflect[trap](...arguments) };
-         }
-         ArrayBuffer.name; ArrayBuffer.poison = 1; Object.getPrototypeOf(ArrayBuffer);
-         Object.keys(ArrayBuffer); new ArrayBuffer(8);
-         seen.length",
-    );
-    report.assert_value("0");
-    // An option that comes out of `Array.prototype`.
-    let report = hostile(
-        LONG,
-        "Object.defineProperty(Array.prototype, 1, { get: () => ({ maxByteLength: 1 << 20 }) });
-         new ArrayBuffer(8).resizable",
-    );
-    report.assert_value("false");
-}
-
-/// Closed for the same reason. A program must not take it for a V8 without WebAssembly and
-/// quietly do something else, so it is there and says what is wrong.
-#[test]
-fn web_assembly_is_closed_with_an_error_that_says_so() {
-    for source in [
-        "typeof WebAssembly === 'object' && new WebAssembly.Memory({ initial: 1 })",
-        "WebAssembly.instantiate(new Uint8Array(8))",
-        "const { Module } = WebAssembly",
-    ] {
-        let report = hostile(LONG, source);
-        report.assert_error("Error: WebAssembly.");
-        let message = &report.assert_error("Error: ").message;
-        assert!(message.ends_with("is not available: isotape cannot limit its memory yet"));
-    }
-    // Nothing leads from the object to the real one.
-    let report = hostile(
-        LONG,
-        "[Reflect.ownKeys(WebAssembly).length, Object.getPrototypeOf(WebAssembly)]",
-    );
-    report.assert_value("[0,null]");
 }
 
 // Time.

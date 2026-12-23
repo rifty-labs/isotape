@@ -9,6 +9,8 @@
 #[path = "../../../isotape-core/tests/common/mod.rs"]
 pub mod run_end;
 
+pub mod hostile;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -396,6 +398,16 @@ impl Service {
     pub fn leaving(&mut self) {
         self.wait(|message| match message {
             Message::Leaving => Ok(()),
+            other => Err(other),
+        });
+    }
+
+    /// `run` is lost, which the worker says before the run ends.
+    #[track_caller]
+    pub fn leaving_with(&mut self, run: u32) {
+        self.wait(|message| match message {
+            Message::Leaving => Ok(()),
+            Message::Ended(id, ended) if id == run => panic!("not lost: {ended:?}"),
             other => Err(other),
         });
     }

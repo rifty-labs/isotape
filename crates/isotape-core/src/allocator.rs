@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use crate::malloc;
+use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
 // V8 can be built to keep small typed arrays on its heap and to move them out when a program
 // asks for `.buffer`. If the allocator refuses then, V8 gives up on the isolate instead of
@@ -24,6 +25,9 @@ pub(crate) struct Budget {
     /// How far V8 is with a request that was refused, one of the values below. Only the
     /// isolate's own thread asks for memory, so it is atomic only for `Sync`.
     refusal: AtomicU8,
+    /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
+    paged_buffers: AtomicUsize,
+    addresses: AtomicUsize,
 }
 
 /// The last request was granted, or refused for good.
@@ -39,6 +43,8 @@ impl Budget {
             limit,
             used: AtomicUsize::new(0),
             refusal: AtomicU8::new(NONE),
+            paged_buffers: AtomicUsize::new(0),
+            addresses: AtomicUsize::new(0),
         })
     }
 
@@ -56,27 +62,56 @@ impl Budget {
     }
 
     fn reserve(&self, len: usize) -> bool {
+        if len > LARGEST_BUFFER {
+            self.refused_with_retry();
+            return false;
+        }
+        self.charge(len, true)
+    }
+
+    /// Counts `len` bytes more, or refuses them. `retried`: V8 collects garbage after a refusal and
+    /// asks again.
+    pub(crate) fn charge(&self, len: usize, retried: bool) -> bool {
         // Buffers are freed on V8's own threads, so the count is atomic. It guards no other
         // memory, so relaxed ordering is enough.
-        let granted = len <= LARGEST_BUFFER
-            && self
-                .used
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    let total = used.checked_add(len)?;
-                    (total <= self.limit).then_some(total)
-                })
-                .is_ok();
-        let refusal = if granted || self.refusal.load(Ordering::Relaxed) == LAST_TRY {
+        let granted = add_up_to(&self.used, len, self.limit);
+        if granted {
+            self.refusal.store(NONE, Ordering::Relaxed);
+        } else if retried {
+            self.refused_with_retry();
+        }
+        granted
+    }
+
+    /// A request was refused, and V8 will collect garbage and ask again unless this was the last try.
+    pub(crate) fn refused_with_retry(&self) {
+        let refusal = if self.refusal.load(Ordering::Relaxed) == LAST_TRY {
             NONE
         } else {
             RETRYING
         };
         self.refusal.store(refusal, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release(&self, len: usize) {
+        self.used.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    /// Counts one more buffer in pages of its own, with `len` addresses.
+    pub(crate) fn reserve_addresses(&self, len: usize) -> bool {
+        if !add_up_to(&self.paged_buffers, 1, MAX_BUFFERS) {
+            return false;
+        }
+        let granted = add_up_to(&self.addresses, len, MAX_RESERVED);
+        if !granted {
+            self.paged_buffers.fetch_sub(1, Ordering::Relaxed);
+        }
         granted
     }
 
-    fn release(&self, len: usize) {
-        self.used.fetch_sub(len, Ordering::Relaxed);
+    pub(crate) fn release_addresses(&self, len: usize) {
+        self.paged_buffers.fetch_sub(1, Ordering::Relaxed);
+        self.addresses.fetch_sub(len, Ordering::Relaxed);
     }
 
     fn allocate(&self, len: usize, get: impl FnOnce(usize) -> *mut c_void) -> *mut c_void {
@@ -90,6 +125,15 @@ impl Budget {
         }
         data
     }
+}
+
+/// Adds `more` to `count` unless that would pass `limit`. Whether it did.
+fn add_up_to(count: &AtomicUsize, more: usize, limit: usize) -> bool {
+    count
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            count.checked_add(more).filter(|total| *total <= limit)
+        })
+        .is_ok()
 }
 
 /// An allocator for one isolate, bounded by `budget`.

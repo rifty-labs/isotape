@@ -49,10 +49,14 @@
 //!
 //! # What a program finds
 //!
-//! The JavaScript language without `WebAssembly` and resizable buffers, and an object `isotape`
+//! The JavaScript language with `WebAssembly`, and an object `isotape`
 //! with functions to build a friendlier environment from. There is no `console` and no
 //! `setTimeout` yet. The functions never convert an argument. One of the wrong type throws a
 //! `TypeError`; only `repeat` counts as `false` then, and `id` as unknown.
+//!
+//! WebAssembly is compiled on the program's thread. A program can make 256 modules and 16,384 instances and
+//! define about 26,000 types, and gets a `RangeError` for one more. `WebAssembly.promising` and `Suspending`
+//! throw: we cannot suspend it yet. V8 keeps types until the process ends, see [`Outlet::worn_out`].
 //!
 //! | Function | What it does |
 //! |---|---|
@@ -80,6 +84,8 @@ mod malloc;
 mod modules;
 mod ops;
 mod outcome;
+mod pages;
+mod platform;
 mod program;
 mod run;
 mod shared_bytes;
@@ -88,7 +94,8 @@ mod sys;
 mod text;
 mod threads;
 mod timers;
-mod uncounted;
+mod wasm;
+mod wasm_size;
 mod watchdog;
 
 pub use control::STOP_GRACE;

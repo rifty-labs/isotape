@@ -33,7 +33,8 @@ pub struct Limits {
     /// string or array that is larger than the whole limit through once, up to 1 GiB.
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
-    /// the parser's and compiler's working memory (30 times the source and more), `Intl` and
+    /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
+    /// and their machine code, `Intl` and
     /// `Temporal` objects, what `String.prototype.normalize` works with, waiters of
     /// `Atomics.waitAsync`, what is kept for each promise that was rejected and not handled, and
     /// about 100 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
@@ -52,12 +53,14 @@ pub struct Limits {
     /// ends; names of time zones for some minutes or longer. Replace a process that has grown too
     /// large.
     pub heap_bytes: usize,
-    /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
-    /// `RangeError`, which the program may catch. So does a single buffer of more than 2032 MiB,
-    /// whatever the limit. Default: 128 MiB.
+    /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s, and of WebAssembly memories. One more byte
+    /// throws a `RangeError`, which the program may catch, and `memory.grow` gives -1. So does a single
+    /// buffer of more than 2032 MiB, whatever the limit, unless it is resizable or a memory.
+    /// Default: 128 MiB.
     ///
-    /// What we cannot count yet is not available: `WebAssembly` and resizable buffers throw
-    /// an error that says so.
+    /// A buffer that shrinks counts for the most it has held. A program can have 128 memories and resizable
+    /// buffers at a time, and they can take 1 TiB of addresses together: 4 GiB for a memory without a
+    /// maximum.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
     /// its isolate comes before and does not count. A program that is not done is stopped and

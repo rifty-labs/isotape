@@ -1,0 +1,417 @@
+//! WebAssembly: what a program finds of it, and the one gate in front of V8's compiler.
+//!
+//! **The gate.** Every module is made by V8's constructor `WebAssembly.Module`, and V8 asks
+//! [`gate`] before the constructor does anything. So a program can get past it only by not using the
+//! constructor, and there is no other way: V8's own `compile`, `instantiate` and `validate` are replaced
+//! by functions that call the constructor, and nothing leads to them any more. Those of them that
+//! compile would be refused too, see [`has_paid`].
+//!
+//! What a module takes is counted while V8 takes it: see `malloc` for working memory, `pages` for
+//! machine code and memories. The gate is for what has to be known before.
+//!
+//! - A module that does not fit is refused with an error the program can catch. Once V8 has begun it
+//!   cannot be refused, and while V8 reads types it holds a lock that the whole process needs.
+//! - V8 keeps the types of all modules for the whole process and never forgets one. Two million fit,
+//!   and one more ends the process. So each program can add a few only, and when many have been added the
+//!   process takes no new programs: see [`WORN_OUT_AT`].
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use crate::outcome::GuestError;
+use crate::run::{self, Running};
+use crate::{malloc, wasm_size};
+
+/// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
+///
+/// V8's `compile` and `instantiate` go on in tasks of V8's own, which nobody runs here, and `validate` adds
+/// types and asks nobody. Ours compile at once, on the program's thread, and are async only in how they
+/// answer. What this holds on to is what any program can reach, but for V8's constructor of tags: that
+/// one adds a type and asks nobody either, so it gets a Proxy in front of it. Every way to it
+/// (`constructor`, subclasses, `Reflect.construct`) leads to the Proxy.
+///
+/// Strict mode: `Error.prepareStackTrace` hands out `this` and the function of every sloppy frame,
+/// and `this` in a trap is the handler. No prototype: a program may add `get` to `Object.prototype`.
+/// Frozen in case there is one more way.
+const OPENER: &str = r#"
+(() => {
+  "use strict";
+  const global = globalThis;
+  const { construct, defineProperty } = Reflect;
+  const { freeze } = Object;
+  const { Error, Proxy } = global;
+  let Module, Instance, CompileError, customSections;
+
+  const isModule = (value) => {
+    try {
+      customSections(value, "");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const functions = {
+    async compile(bytes, options = undefined) {
+      return new Module(bytes, options);
+    },
+    async instantiate(source, imports = undefined, options = undefined) {
+      if (isModule(source)) return new Instance(source, imports);
+      const module = new Module(source, options);
+      await undefined;
+      return { module, instance: new Instance(module, imports) };
+    },
+    validate(bytes, options = undefined) {
+      try {
+        new Module(bytes, options);
+        return true;
+      } catch (error) {
+        if (error instanceof CompileError) return false;
+        throw error;
+      }
+    },
+  };
+  const missing = (name) => function () {
+    throw new Error(
+      `WebAssembly.${name} is not available: isotape cannot suspend WebAssembly yet`,
+    );
+  };
+  const promising = missing("promising");
+  const Suspending = missing("Suspending");
+
+  return (countTag) => {
+    const { WebAssembly } = global;
+    ({ Module, Instance, CompileError } = WebAssembly);
+    ({ customSections } = Module);
+    WebAssembly.compile = functions.compile;
+    WebAssembly.instantiate = functions.instantiate;
+    WebAssembly.validate = functions.validate;
+    WebAssembly.promising = promising;
+    WebAssembly.Suspending = Suspending;
+    const { Tag } = WebAssembly;
+    const guarded = new Proxy(Tag, freeze({
+      __proto__: null,
+      construct(_, args, newTarget) {
+        countTag();
+        return construct(Tag, args, newTarget);
+      },
+    }));
+    WebAssembly.Tag = guarded;
+    return defineProperty(Tag.prototype, "constructor", { __proto__: null, value: guarded });
+  };
+})()
+"#;
+
+/// Opens `WebAssembly` in a new context that did not come out of a snapshot.
+pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    let opener = opener(scope)?;
+    call(scope, opener)
+}
+
+/// V8 adds `WebAssembly` only to a context that is about to run programs, not to one that goes into a
+/// snapshot. So the snapshot gets the function that opens it. It holds on to everything it uses, so nothing
+/// the snapshot's source does to the globals can break it.
+pub(crate) fn prepare_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    let opener = opener(scope)?;
+    let context = scope.get_current_context();
+    (scope.add_context_data(context, opener) == OPENER_INDEX).then_some(())
+}
+
+/// Opens `WebAssembly` in a context that came out of a snapshot.
+pub(crate) fn open_in_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    let opener = scope
+        .get_context_data_from_snapshot_once::<v8::Function>(OPENER_INDEX)
+        .ok()?;
+    call(scope, opener)
+}
+
+/// Whether the source of a snapshot left the names alone that V8 adds later. V8 does not look whether a
+/// name is taken: the global object would have it twice, and a program would find V8's own
+/// `WebAssembly` once it deletes the other.
+pub(crate) fn names_are_free(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
+    let global = scope.get_current_context().global(scope);
+    for name in ["SharedArrayBuffer", "WebAssembly"] {
+        let name = v8::String::new(scope, name)?;
+        if global.has_own_property(scope, name.into())? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Nothing else is put into a snapshot this way.
+const OPENER_INDEX: usize = 0;
+
+fn opener<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
+    let source = v8::String::new(scope, OPENER)?;
+    let origin = run::origin(scope, "isotape")?;
+    let opener = v8::Script::compile(scope, source, Some(&origin))?.run(scope)?;
+    opener.try_cast().ok()
+}
+
+fn call(scope: &mut v8::PinScope<'_, '_>, opener: v8::Local<v8::Function>) -> Option<()> {
+    let undefined = v8::undefined(scope);
+    let count_tag = v8::Function::builder(count_tag)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)?;
+    let opened = opener.call(scope, undefined.into(), &[count_tag.into()])?;
+    opened.is_true().then_some(())
+}
+
+/// Modules that one program can make, those that are gone and those that were only checked included. Each
+/// takes up to three memory mappings while it lives, and Linux often allows a process only 65,530.
+const MAX_MODULES: u32 = 256;
+
+/// Instances that one program can make, those that are gone included. The heap has room for more, but V8
+/// has to look after each of them in every garbage collection, and collects for almost every new one
+/// once the heap is full. With 140,000 of them a program did not stop within `STOP_GRACE`.
+const MAX_INSTANCES: u32 = 16 * 1024;
+
+/// The types one program can define, by [`wasm_size::type_weight`]: about 26,000 small ones.
+const MAX_TYPES: usize = 1024 * 1024;
+
+/// When programs have added this much together, the process takes no new ones. V8 has room for
+/// `V8S_TYPES`. Those that run may still add theirs, and no more than `MAX_PROGRAMS` can.
+const WORN_OUT_AT: usize = 8 * MAX_TYPES;
+/// `kMaxCanonicalTypes` in V8's `src/wasm/canonical-types.h`.
+const V8S_TYPES: usize = 2_000_000;
+/// The heaps of a process have 4 GiB, and each program has 8 MiB at least and `HEAP_CUSHION`.
+const MAX_PROGRAMS: usize = 64;
+const _: () = assert!(
+    (WORN_OUT_AT + MAX_PROGRAMS * MAX_TYPES) / wasm_size::type_weight(1, 0) < V8S_TYPES
+        && (MAX_PROGRAMS + 1) * (crate::Limits::MIN_HEAP_BYTES + crate::HEAP_CUSHION) > 3584 << 20
+);
+
+/// What a tag counts for: a type with the most parameters V8 allows, a byte for each.
+const TAG: usize = wasm_size::type_weight(1, 1000);
+
+/// What one program did here. Lives in a slot of the isolate.
+struct Gate {
+    running: Arc<Running>,
+    /// The only one of the isolate.
+    context: v8::Global<v8::Context>,
+    modules: Cell<u32>,
+    instances: Cell<u32>,
+    types: Cell<usize>,
+    paid: Cell<bool>,
+}
+
+/// Puts the gate in front of the compiler, for a run. Comes before all code of the program.
+pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
+    /// What V8 calls `WasmModuleCallback` and `WasmInstanceCallback`.
+    type Callback = unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, v8::Local<v8::Value>) -> bool;
+    // The binding does not have them. Declared in V8's `include/v8-isolate.h`. If a new V8 has them no
+    // more, we do not link.
+    unsafe extern "C" {
+        #[link_name = "_ZN2v87Isolate21SetWasmModuleCallbackEPFbPS0_NS_5LocalINS_5ValueEEEE"]
+        fn set_wasm_module_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
+        #[link_name = "_ZN2v87Isolate23SetWasmInstanceCallbackEPFbPS0_NS_5LocalINS_5ValueEEEE"]
+        fn set_wasm_instance_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
+    }
+    let context = scope.get_current_context();
+    let context = v8::Global::new(scope, context);
+    scope.set_slot(Gate {
+        running,
+        context,
+        modules: Cell::new(0),
+        instances: Cell::new(0),
+        types: Cell::new(0),
+        paid: Cell::new(false),
+    });
+    // SAFETY: the isolate is alive and on its own thread. V8 keeps the callbacks and calls them with
+    // the isolate and a handle, which is what `UnsafeRawIsolatePtr` and `Local` are: one pointer each.
+    unsafe {
+        set_wasm_module_callback(scope.as_raw_isolate_ptr(), gate);
+        set_wasm_instance_callback(scope.as_raw_isolate_ptr(), count_instance);
+    }
+    scope.set_allow_wasm_code_generation_callback(has_paid);
+}
+
+/// V8 calls this first of all in the constructor `WebAssembly.Module`, with its first argument, see
+/// `WebAssemblyModuleImpl` in V8's `src/wasm/wasm-js.cc`. No code of the program runs from here until V8 has
+/// copied the bytes, so V8 compiles what we have seen. True: we did V8's work, or threw.
+unsafe extern "C" fn gate(isolate: v8::UnsafeRawIsolatePtr, source: v8::Local<v8::Value>) -> bool {
+    // SAFETY: V8 passes the live isolate of this thread, and calls this from JavaScript.
+    unsafe {
+        refuse_or(isolate, |scope| {
+            // Whatever V8 does not take for a source of bytes it refuses by itself.
+            let bytes = match bytes(&source) {
+                // The memory belongs to a buffer that `source` keeps alive. Only this thread runs the
+                // program, so nobody writes to it until we return. No garbage collection moves it: see
+                // the assertion about typed arrays in `allocator`.
+                Some((start, len)) => std::slice::from_raw_parts(start, len),
+                None => &[],
+            };
+            admit(scope, bytes)
+        })
+    }
+}
+
+/// V8 calls this first of all in the constructor `WebAssembly.Instance`. True: we threw.
+unsafe extern "C" fn count_instance(
+    isolate: v8::UnsafeRawIsolatePtr,
+    _: v8::Local<v8::Value>,
+) -> bool {
+    // SAFETY: as in `gate`.
+    unsafe {
+        refuse_or(isolate, |scope| {
+            let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
+            if gate.instances.get() == MAX_INSTANCES {
+                return Err(format!(
+                    "too many WebAssembly instances: a program can make {MAX_INSTANCES}"
+                ));
+            }
+            gate.instances.set(gate.instances.get() + 1);
+            Ok(())
+        })
+    }
+}
+
+/// Throws what `check` says, and returns whether it did.
+///
+/// # Safety
+///
+/// `isolate` is the live isolate of this thread, V8 has a handle scope open, and nothing else uses the
+/// isolate until this returns.
+unsafe fn refuse_or(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    check: impl FnOnce(&mut v8::PinScope<'_, '_>) -> Result<(), String>,
+) -> bool {
+    // SAFETY: as the caller promises.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    let Some(context) = isolate.get_slot::<Gate>().map(|gate| gate.context.clone()) else {
+        // `guard` sets the slot and the callbacks together. V8 goes on, and `has_paid` refuses.
+        return false;
+    };
+    // SAFETY: as the caller promises.
+    v8::callback_scope!(unsafe scope, isolate);
+    let context = v8::Local::new(scope, context);
+    let scope = &mut v8::ContextScope::new(scope, context);
+    match check(scope) {
+        Ok(()) => false,
+        Err(message) => {
+            throw(scope, message);
+            true
+        }
+    }
+}
+
+/// The same as `GetAndCopyFirstArgumentAsBytes` in V8's `src/wasm/wasm-js.cc` takes.
+fn bytes(source: &v8::Local<v8::Value>) -> Option<(*const u8, usize)> {
+    let (start, len) = if let Ok(buffer) = source.try_cast::<v8::ArrayBuffer>() {
+        let start = buffer
+            .data()
+            .map_or(ptr::null(), |start| start.as_ptr().cast_const());
+        (start, buffer.byte_length())
+    } else {
+        let view = source.try_cast::<v8::TypedArray>().ok()?;
+        (view.data().cast_const(), view.byte_length())
+    };
+    (!start.is_null() && len > 0).then_some((start.cast(), len))
+}
+
+fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
+    let mut hasher = hasher();
+    let size = wasm_size::of(bytes, &mut hasher);
+    let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
+    if gate.modules.get() == MAX_MODULES {
+        return Err(format!(
+            "too many WebAssembly modules: a program can compile or validate {MAX_MODULES}"
+        ));
+    }
+    gate.modules.set(gate.modules.get() + 1);
+    gate.count_types(size.types, Some(hasher.finish()))?;
+    if !malloc::would_fit(size.kept) {
+        // Modules that nobody holds may still be there. V8 lets go of them only when it is asked to
+        // collect everything.
+        scope.low_memory_notification();
+        if !malloc::would_fit(size.kept) {
+            return Err(
+                "the WebAssembly module is too large: with it the program would hold more memory \
+                 outside the heap than it may"
+                    .into(),
+            );
+        }
+    }
+    let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
+    gate.paid.set(true);
+    Ok(())
+}
+
+/// V8 calls this before it compiles anything, whoever asked. Only [`gate`] says yes, and once.
+unsafe extern "C" fn has_paid(context: v8::Local<v8::Context>, _: v8::Local<v8::String>) -> bool {
+    // SAFETY: V8 calls this with a live context, on the isolate's thread.
+    v8::callback_scope!(unsafe scope, context);
+    scope
+        .get_slot::<Gate>()
+        .is_some_and(|gate| gate.paid.replace(false))
+}
+
+fn count_tag(
+    scope: &mut v8::PinScope<'_, '_>,
+    _: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    let counted = match scope.get_slot::<Gate>() {
+        Some(gate) => gate.count_types(TAG, None),
+        None => Err("no program runs here".into()),
+    };
+    if let Err(message) = counted {
+        throw(scope, message);
+    }
+}
+
+fn throw(scope: &mut v8::PinScope<'_, '_>, message: String) {
+    // Without memory for the error V8 stops the program anyway.
+    if let Some(error) = GuestError::ours("RangeError", message).to_exception(scope) {
+        scope.throw_exception(error);
+    }
+}
+
+/// What all programs have added to V8's types.
+static WORN: AtomicUsize = AtomicUsize::new(0);
+
+/// The type sections V8 has seen. Those add nothing the second time, so a module that is run again and
+/// again wears nothing out.
+static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+/// With a key that no program knows.
+fn hasher() -> impl Hasher {
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    KEY.get_or_init(RandomState::new).build_hasher()
+}
+
+impl Gate {
+    /// `seen_as`: what stands for the same types in `SEEN`.
+    fn count_types(&self, weight: usize, seen_as: Option<u64>) -> Result<(), String> {
+        let types = self.types.get().saturating_add(weight);
+        if types > MAX_TYPES {
+            return Err(
+                "too many WebAssembly types: V8 keeps them for the whole process, so a program can \
+                 define about 26,000"
+                    .into(),
+            );
+        }
+        self.types.set(types);
+        // Others wait for the lock, and the program must not be lost with it.
+        malloc::uncounted(|| {
+            let is_new = weight > 0
+                && seen_as.is_none_or(|types| {
+                    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+                    seen.get_or_insert_default().insert(types)
+                });
+            if is_new {
+                // `SEEN` stays small too, however tiny the sections are.
+                let weight = weight + 2 * size_of::<u64>();
+                let before = WORN.fetch_add(weight, Ordering::Relaxed);
+                if before < WORN_OUT_AT && before + weight >= WORN_OUT_AT {
+                    self.running.wear_out();
+                }
+            }
+        });
+        Ok(())
+    }
+}

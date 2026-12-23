@@ -92,7 +92,13 @@ The worker first says `leaving`: give me nothing more. Then comes the `ended` of
 The other runs go on. A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the
 worker does not begin it and ends it as "not begun", and the service gives it to another process, which nobody
 notices. The service ends the process as soon as nothing is left in it. The worker does not do that itself, since
-more may be under way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
+more may be under way to it; but 10 seconds after it lost the program it ends in any case, and what has not
+finished is lost.
+
+There is one more reason for `leaving`: programs have used up something that V8 has once for the whole process, so
+far the types that WebAssembly modules define. Then no program is lost, and there is no deadline: the runs
+that have begun end by themselves, however long they take. If a program is lost later, the 10 seconds begin
+then, without a second `leaving`.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that

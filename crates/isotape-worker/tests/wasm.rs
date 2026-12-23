@@ -1,0 +1,606 @@
+//! Hostile programs that use WebAssembly and buffers that can change their size, against the real
+//! worker process. See `hostile.rs` for how such a test looks.
+
+mod service;
+
+use service::hostile::{NEXT, NEXT_RESULT, hostile, hostile_job, lost_job};
+use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
+
+/// Takes nothing of `buffersMiB`. `attempt` gives an error as a text instead of throwing it.
+const COUNT: &str = "
+    const attempt = (what) => { try { return what() } catch (error) { return String(error) } };
+    const count = (what) => {
+      let done = 0;
+      const error = attempt(() => { for (; done < 1e6; done++) what() });
+      return [done, error];
+    };
+    ";
+
+/// Makes modules byte by byte.
+const TOOLS: &str = "
+    const leb = (n) => {
+      const out = [];
+      do { const low = n % 128; n = Math.floor(n / 128); out.push(n ? low | 128 : low) } while (n);
+      return out;
+    };
+    const cat = (...parts) => {
+      parts = parts.map((part) => part instanceof Uint8Array ? part : Uint8Array.from(part));
+      const all = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+      let at = 0;
+      for (const part of parts) { all.set(part, at); at += part.length }
+      return all;
+    };
+    const times = (n, bytes) => {
+      const all = new Uint8Array(n * bytes.length);
+      for (let i = 0; i < n; i++) all.set(bytes, i * bytes.length);
+      return all;
+    };
+    const section = (id, ...parts) => { const body = cat(...parts); return cat([id], leb(body.length), body) };
+    const wasm = (...sections) => cat([0, 97, 115, 109, 1, 0, 0, 0], ...sections);
+    // One function without parameters, exported as `f`.
+    const T0 = section(1, [1, 0x60, 0, 0]), F0 = section(3, [1, 0]), E0 = section(7, [1, 1, 102, 0, 0]);
+    const empty = wasm(T0, F0, E0, section(10, [1, 2, 0, 0x0b]));
+    ";
+
+fn script(source: &str) -> String {
+    format!("{COUNT}{TOOLS}{source}")
+}
+
+fn job(source: &str) -> Job<'static> {
+    Job::script(&script(source))
+}
+
+fn run(source: &str) -> Ended {
+    hostile(LONG, &script(source))
+}
+
+/// Runs `before`, waits for an answer to `host.wait()`, and gives the value of `after`, which can use what
+/// `before` has defined.
+fn waits(before: &str, after: &str) -> Job<'static> {
+    Job {
+        host: &["wait"],
+        input: string(&script(&format!("{before}; () => {after}"))),
+        ..Job::new(
+            "export default async (script, host) => {
+               const after = (0, eval)(script);
+               await host.wait();
+               return after();
+             }",
+        )
+    }
+}
+
+// Memory.
+
+/// The two guests of <https://github.com/rifty-labs/isotape/issues/4>, and their kin. A program has
+/// 64 MiB here.
+#[test]
+fn memories_and_resizable_buffers_count_toward_the_limit() {
+    const MIB: &str = "1 << 20, { maxByteLength: 1 << 20 }";
+    for make in [
+        format!("new ArrayBuffer({MIB})"),
+        format!("new SharedArrayBuffer({MIB})"),
+        "new WebAssembly.Memory({ initial: 16 }).buffer".into(),
+        "new WebAssembly.Memory({ initial: 16, maximum: 16, shared: true }).buffer".into(),
+    ] {
+        let source = format!(
+            "{COUNT} const kept = [];
+             const make = () => {{ const it = {make}; new Uint8Array(it).fill(1); kept.push(it) }};
+             const [made, error] = count(make);
+             // With one less there is room for one, and for no more.
+             kept.pop();
+             [made, error.startsWith('RangeError: '), count(make)[0], kept.length]"
+        );
+        hostile(LONG, &source).assert_value("[64,true,1,64]");
+    }
+}
+
+/// All kinds take from one limit, also the ordinary buffers.
+#[test]
+fn every_kind_of_buffer_counts_toward_the_same_limit() {
+    let source = "const kept = [
+           new Uint8Array(16 << 20), new ArrayBuffer(16 << 20, { maxByteLength: 16 << 20 }),
+           new WebAssembly.Memory({ initial: 256 }), new SharedArrayBuffer(16 << 20)];
+         [() => new Uint8Array(1), () => new ArrayBuffer(1, { maxByteLength: 1 }),
+          () => new WebAssembly.Memory({ initial: 1 }), () => new SharedArrayBuffer(1),
+          // Nothing of these is open, so they fit.
+          () => new WebAssembly.Memory({ initial: 0 }), () => new ArrayBuffer(0, { maxByteLength: 1 })]
+           .map((make) => attempt(make).toString().split(':')[0])";
+    hostile(LONG, &format!("{COUNT}{source}")).assert_value(
+        r#"["RangeError","RangeError","RangeError","RangeError","[object WebAssembly.Memory]","[object ArrayBuffer]"]"#,
+    );
+}
+
+/// A refusal leaves everything as it was: the size, what is in it, and what is still free.
+#[test]
+fn growing_past_the_limit_is_refused_and_growing_up_to_it_is_not() {
+    // `f(n)` is `memory.grow`. The memory has one page, 64 KiB, and the limit is 1024. The bytes of the
+    // module and what made them count too, so not all of these are free.
+    let grow = "const module = new WebAssembly.Module(wasm(
+           section(1, [1, 0x60, 1, 0x7f, 1, 0x7f]), F0, section(5, [1, 0, 1]),
+           section(7, [2, 1, 102, 0, 0, 1, 109, 2, 0]), section(10, [1, 6, 0, 0x20, 0, 0x40, 0, 0x0b])));
+         const { f, m } = new WebAssembly.Instance(module).exports;";
+    run(&format!(
+        "{grow}
+         new Uint8Array(m.buffer)[0] = 7;
+         const refused = [f(1024), attempt(() => m.grow(1024)).split(':')[0], m.buffer.byteLength];
+         let pages = f(1000);
+         while (f(1) !== -1) pages = f(0);
+         [refused, pages > 1015 && pages <= 1024, m.buffer.byteLength === pages << 16,
+          attempt(() => m.grow(1)).split(':')[0], new Uint8Array(m.buffer)[0], f(0) === pages]"
+    ))
+    .assert_value(r#"[[-1,"RangeError",65536],true,true,"RangeError",7,true]"#);
+    for (kind, resize) in [("ArrayBuffer", "resize"), ("SharedArrayBuffer", "grow")] {
+        let source = format!(
+            "{COUNT} const buffer = new {kind}(1 << 20, {{ maxByteLength: 1 << 30 }});
+             new Uint8Array(buffer)[0] = 7;
+             const to = (size) => attempt(() => {{ buffer.{resize}(size) }})?.split(':')[0];
+             [to((64 << 20) + 1), buffer.byteLength, to(64 << 20), buffer.byteLength,
+              to((64 << 20) + 1), new Uint8Array(buffer)[0], new Uint8Array(buffer).at(-1)]"
+        );
+        hostile(LONG, &source)
+            .assert_value(r#"["RangeError",1048576,undefined,67108864,"RangeError",7,0]"#);
+    }
+}
+
+#[test]
+fn two_programs_are_charged_each_for_its_own() {
+    let mut service = Service::new();
+    let hold = "const kept = [];
+         const fill = () => count(() => kept.push(new WebAssembly.Memory({ initial: 16 })))[0];
+         for (let i = 0; i < 60; i++) kept.push(new WebAssembly.Memory({ initial: 16 }));";
+    let beside = service.start(&waits(hold, "fill() + kept.length"));
+    let call = service.call_of(beside);
+    for _ in 0..3 {
+        service
+            .run(&job(&format!("{hold} fill() + kept.length")))
+            .assert_value("66");
+    }
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value("66");
+    service.close().assert_quiet();
+}
+
+/// V8 frees some of them on threads of its own.
+#[test]
+fn memory_that_nobody_holds_does_not_count() {
+    run("for (let i = 0; i < 2000; i++) {
+           new WebAssembly.Memory({ initial: 160 });
+           new ArrayBuffer(10 << 20, { maxByteLength: 10 << 20 });
+         }
+         'done'")
+    .assert_value("\"done\"");
+}
+
+/// A memory without a maximum reserves 4 GiB of addresses, one with addresses of 64 bits up to 16.
+#[test]
+fn addresses_have_a_limit_and_the_neighbours_keep_theirs() {
+    let mut service = Service::new();
+    let beside = service.start(&waits("", "new WebAssembly.Memory({ initial: 1 }).grow(1)"));
+    let call = service.call_of(beside);
+    // All of these at once, and each has what it would have alone.
+    let runs = [
+        ("new WebAssembly.Memory({ initial: 0 })", 128),
+        (
+            "new WebAssembly.Memory({ initial: 0n, address: 'i64' })",
+            64,
+        ),
+        ("new ArrayBuffer(0, { maxByteLength: 2 ** 40 })", 1),
+        ("new ArrayBuffer(0, { maxByteLength: 1 })", 128),
+    ]
+    .map(|(make, made)| {
+        let source = format!("const kept = [], [made, error] = count(() => kept.push({make}))");
+        let run = service.start(&waits(&source, "[made, error.split(':')[0]]"));
+        (service.call_of(run), made)
+    });
+    for (call, made) in runs {
+        service.answer(&call, &Model::Undefined);
+        let expected = format!("[{made},\"RangeError\"]");
+        service.end_of(call.run).assert_value(&expected);
+    }
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value("1");
+    service.close().assert_quiet();
+}
+
+// Modules.
+
+#[test]
+fn web_assembly_works() {
+    run("(async () => {
+           const add = wasm(section(1, [1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]), F0, E0,
+             section(10, [1, 7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b]));
+           const { Module, Instance } = WebAssembly;
+           const module = await WebAssembly.compile(add);
+           const both = await WebAssembly.instantiate(add);
+           return [
+             new Instance(new Module(add)).exports.f(1, 2),
+             module instanceof Module, both.module instanceof Module, both.instance.exports.f(2, 3),
+             (await WebAssembly.instantiate(module)).exports.f(3, 4),
+             WebAssembly.validate(add), WebAssembly.validate(add.subarray(1)),
+             await WebAssembly.compile(add.subarray(1)).catch((error) => error.name),
+             await WebAssembly.compile(5).catch((error) => error.name),
+             attempt(() => WebAssembly.validate(5)).split(':')[0],
+             new WebAssembly.Tag({ parameters: ['i32'] }) instanceof WebAssembly.Tag];
+         })()")
+    .assert_value(r#"[3,true,true,5,7,true,false,"CompileError","TypeError","TypeError",true]"#);
+}
+
+#[test]
+fn what_cannot_work_yet_says_so() {
+    run("[attempt(() => WebAssembly.promising(() => 1)), attempt(() => new WebAssembly.Suspending(() => 1))]")
+        .assert_value(
+            r#"["Error: WebAssembly.promising is not available: isotape cannot suspend WebAssembly yet","Error: WebAssembly.Suspending is not available: isotape cannot suspend WebAssembly yet"]"#,
+        );
+}
+
+/// One kind of section each, with ever more entries. V8 is never asked for a module that would stop the
+/// program: it gets an error, or the module is good.
+#[test]
+fn a_huge_module_of_any_kind_is_refused_or_fits() {
+    let kinds = [
+        ("types", "vec(1, [0x5f, 0])"),
+        ("functions of types", "vec(1, [0x60, 0, 0])"),
+        ("imports", "T0, vec(2, [0, 0, 0, 0])"),
+        ("imported globals", "vec(2, [0, 0, 3, 0x7f, 0])"),
+        ("imported tags", "T0, vec(2, [0, 0, 4, 0, 0])"),
+        ("functions", "T0, vec(3, [0]), vec(10, [2, 0, 0x0b])"),
+        ("tables", "vec(4, [0x70, 0, 0])"),
+        ("memories", "vec(5, [0, 0])"),
+        ("tags", "T0, vec(13, [0, 0])"),
+        ("globals", "vec(6, [0x7f, 0, 0x41, 0, 0x0b])"),
+        (
+            "segments",
+            "T0, F0, section(4, [1, 0x70, 0, 0]), vec(9, [1, 0, 0]), section(10, [1, 2, 0, 0x0b])",
+        ),
+        (
+            "elements",
+            "T0, F0, section(9, [1, 1, 0], leb(n), times(n, [0])), section(10, [1, 2, 0, 0x0b])",
+        ),
+        ("data", "vec(11, [1, 0])"),
+        ("bytes", "section(11, [1, 1], leb(n), times(n, [0]))"),
+        ("sections", "times(n, section(0, [0]))"),
+        ("a section", "section(0, [0], times(n, [0]))"),
+        (
+            "names",
+            "T0, F0, section(10, [1, 2, 0, 0x0b]), section(0, [4, 110, 97, 109, 101], section(1, leb(n), times(n, [0, 0])))",
+        ),
+    ];
+    // Each in a process of its own, as many at a time as there are threads for tests of a small machine.
+    std::thread::scope(|threads| {
+        for part in kinds.chunks(kinds.len().div_ceil(4)) {
+            threads.spawn(move || {
+                for (kind, sections) in part {
+                    let source = script(&format!(
+                        "const vec = (id, entry) => section(id, leb(n), times(n, entry));
+                         let n = 1000, error;
+                         while (!error && n < 2e7) {{
+                           const bytes = wasm({sections});
+                           try {{ new WebAssembly.Module(bytes); n *= 2 }}
+                           catch (caught) {{ error = caught }}
+                         }}
+                         error?.name"
+                    ));
+                    let ended = hostile_job(&Job {
+                        heap_mib: 1000,
+                        buffers_mib: 1000,
+                        ..Job::script(&source)
+                    });
+                    let Outcome::Ok(name) = &ended.outcome else {
+                        panic!("{kind}: {ended:?}");
+                    };
+                    let names = [
+                        string("RangeError"),
+                        string("CompileError"),
+                        Model::Undefined,
+                    ];
+                    assert!(names.contains(name), "{kind}: {name:?}");
+                }
+            });
+        }
+    });
+}
+
+/// Each way to a module counts, those that only check one too.
+#[test]
+fn a_program_can_make_only_so_many_modules_and_instances() {
+    for make in [
+        "new WebAssembly.Module(empty)",
+        "WebAssembly.validate(empty)",
+        "WebAssembly.validate(new Uint8Array(3))",
+        "new (class extends WebAssembly.Module {})(empty)",
+        "Reflect.construct(WebAssembly.Module, [empty], Object)",
+        "new (Object.getPrototypeOf(new WebAssembly.Module(empty)).constructor)(empty)",
+    ] {
+        run(&format!(
+            "const [made, error] = count(() => {make});
+             [made <= 256, error, attempt(() => WebAssembly.validate(empty)) === error]"
+        ))
+        .assert_value(
+            r#"[true,"RangeError: too many WebAssembly modules: a program can compile or validate 256",true]"#,
+        );
+    }
+    for make in ["compile", "instantiate"] {
+        run(&format!(
+            "(async () => {{
+               let made = 0;
+               try {{ for (;; made++) await WebAssembly.{make}(empty) }} catch (error) {{ return [made, error.name] }}
+             }})()"
+        ))
+        .assert_value(r#"[256,"RangeError"]"#);
+    }
+    run("const module = new WebAssembly.Module(empty), kept = [];
+         count(() => kept.push(new WebAssembly.Instance(module)))")
+    .assert_value(
+        r#"[16384,"RangeError: too many WebAssembly instances: a program can make 16384"]"#,
+    );
+}
+
+/// `this` and the functions in the frames of ours would lead to what V8 had there before, and so would
+/// the first argument of a trap.
+#[test]
+fn nothing_leads_to_what_isotape_replaced() {
+    run("const seen = [];
+         Error.prepareStackTrace = (_, frames) => {
+           for (const f of frames) seen.push(f.getThis(), f.getFunction());
+           return '';
+         };
+         for (const trap of Object.getOwnPropertyNames(Reflect)) {
+           Object.prototype[trap] = function (target) { seen.push(target); return Reflect[trap](...arguments) };
+         }
+         const { Tag } = WebAssembly;
+         // Runs in the middle of V8's constructor.
+         const parameters = { get parameters() { new Error().stack; return ['i32'] } };
+         const tag = new Tag(parameters);
+         class Mine extends Tag {}
+         new Mine(parameters);
+         attempt(() => Tag());
+         attempt(() => WebAssembly.validate({ get buffer() { new Error().stack } }));
+         attempt(() => WebAssembly.validate(empty, { get builtins() { new Error().stack } }));
+         Tag.name; Tag.poison = 1; Object.getPrototypeOf(Tag); Object.keys(Tag);
+         const known = [globalThis, parameters, tag, Tag, Mine, undefined];
+         [seen.length > 6, seen.filter((x) => typeof x === 'function' && /native code/.test(Function.prototype.toString.call(x))
+             && !known.includes(x)).length,
+          tag.constructor === Tag]")
+    .assert_value("[true,0,true]");
+}
+
+/// While V8 reads types it holds a lock that every isolate needs, and it reads a million of them in
+/// one go. So it never sees such a module.
+#[test]
+fn many_types_are_refused_before_v8_reads_them() {
+    let mut service = Service::new();
+    let beside = service.start(&waits(
+        "",
+        "new WebAssembly.Instance(new WebAssembly.Module(empty)).exports.f()",
+    ));
+    let call = service.call_of(beside);
+    for make in [
+        "new WebAssembly.Module(wasm(section(1, leb(1e6), times(1e6, [0x60, 0, 0]))))",
+        // One group: V8 looks at it as a whole.
+        "new WebAssembly.Module(wasm(section(1, [1, 0x4e], leb(5e5), times(5e5, [0x5f, 0]))))",
+    ] {
+        service
+            .run(&job(&format!("attempt(() => {make})")))
+            .assert_value("\"RangeError: too many WebAssembly types: V8 keeps them for the whole process, so a program can define about 26,000\"");
+    }
+    let tags = "const [made, error] = count(() => new WebAssembly.Tag({ parameters: ['i32'] }));
+         [made, error.startsWith('RangeError: too many WebAssembly types')]";
+    service.run(&job(tags)).assert_value("[1008,true]");
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value("undefined");
+    service.close().assert_quiet();
+}
+
+/// 18,000 types that no other `seed` has: structs of 6 fields, whose kinds spell a number.
+fn types(seed: u32) -> String {
+    format!(
+        "const kinds = [0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x78, 0x77, 0x70, 0x6f, 0x6e], entries = [];
+         for (let i = 0; i < 18000; i++) {{
+           const entry = [0x5f, 6];
+           for (let n = {seed} * 18000 + i, k = 0; k < 6; k++, n = Math.floor(n / 10)) entry.push(kinds[n % 10], 0);
+           entries.push(entry);
+         }}
+         const module = () => wasm(section(1, leb(entries.length), entries.flat()));"
+    )
+}
+
+/// V8 has room for two million types and never forgets one. No program is blamed for what those before
+/// it used up: the process takes nothing new, and what runs in it goes on. It does not say that it lost
+/// a program, so it does not end by itself after some seconds either.
+#[test]
+fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
+    let mut service = Service::new();
+    // The same types wear nothing out, however often they come.
+    let same = script(&format!("{} WebAssembly.validate(module())", types(0)));
+    for _ in 0..20 {
+        service.run(&Job::script(&same)).assert_value("true");
+    }
+    let beside = service.start(&waits(&types(1), "WebAssembly.validate(module())"));
+    let call = service.call_of(beside);
+    let mut worn_out = false;
+    for seed in 2..20 {
+        let source = format!("{} WebAssembly.validate(module())", types(seed));
+        let run = service.start(&job(&source));
+        let mut ended = None;
+        while ended.is_none() {
+            match service.next() {
+                Message::Leaving => worn_out = true,
+                Message::Ended(id, end) if id == run => ended = Some(end),
+                other => panic!("{other:?}"),
+            }
+        }
+        // Also for the program that was the last straw.
+        ended.unwrap().assert_value("true");
+        if worn_out {
+            break;
+        }
+    }
+    assert!(worn_out);
+    let next = service.run(&Job::script(NEXT));
+    assert_eq!(next.outcome, Outcome::NotBegun);
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value("true");
+    service.close().assert_quiet();
+}
+
+// What V8 takes to compile, and the code it makes.
+
+/// See `set_late_flag` in `engine.rs` of the core: V8 would check the functions of a
+/// module on several threads at once, where nobody is charged. The last function takes it 600 MiB, since
+/// it remembers each of 2.4 million blocks inside each other. The others keep this thread busy.
+#[test]
+fn checking_functions_counts_however_many_there_are() {
+    for _ in 0..3 {
+        lost_job(&Job {
+            heap_mib: 512,
+            buffers_mib: 512,
+            ..job("const nested = (n) => {
+                     const body = cat([0], times(n, [2, 0x40]), times(n, [0x0b]), [0x0b]);
+                     return cat(leb(body.length), body);
+                   };
+                   WebAssembly.validate(wasm(T0, section(3, leb(9), times(9, [0])),
+                     section(10, [9], ...Array(8).fill(nested(1e5)), nested(2.4e6))))")
+        })
+        .assert_limit("memory");
+    }
+}
+
+/// V8 cannot be refused memory for machine code, so the program is stopped. Each function here has 200 KB, and
+/// about 5 MB of machine code. Without that, all of them would fit.
+#[test]
+fn machine_code_counts() {
+    run("const calls = times(4e4, [0x20, 0, 0x11, 0, 0]);
+         // Returns at once if it gets 0. V8 has compiled all of it by then.
+         const body = cat([0], [0x20, 0, 0x45, 4, 0x40, 0x0f, 0x0b], calls, [0x0b]);
+         const bytes = wasm(section(1, [2, 0x60, 0, 0, 0x60, 1, 0x7f, 0]), section(3, [1, 1]),
+           section(4, [1, 0x70, 0, 1]), E0, section(10, [1], leb(body.length), body));
+         const kept = [];
+         for (let i = 0; i < 90; i++) {
+           const { f } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+           f(0);
+           kept.push(f);
+         }
+         kept.length")
+    .assert_limit("memory");
+}
+
+/// The optimizing compiler runs on the program's thread too. For this function of 30 KB it wants to
+/// remember each of 1000 variables at each of 4000 loops inside each other.
+#[test]
+fn optimizing_counts() {
+    lost_job(&job(
+        "const loops = 4000, add = (i) => [0x20, ...leb(i), 0x20, 0, 0x6a, 0x21, ...leb(i)];
+         const variables = Array.from({ length: 1000 }, (_, i) => add(i + 1)).flat();
+         const body = cat([1], leb(1000), [0x7f], times(loops, [3, 0x40]), variables,
+           times(loops, [0x20, 0, 0x0d, 0, 0x0b]), [0x20, 1, 0x0b]);
+         const module = new WebAssembly.Module(wasm(section(1, [1, 0x60, 1, 0x7f, 1, 0x7f]), F0, E0,
+           section(10, [1], leb(body.length), body)));
+         const { f } = new WebAssembly.Instance(module).exports;
+         for (let i = 0; i < 10000; i++) f(0);
+         'not optimized'",
+    ))
+    .assert_limit("memory");
+}
+
+/// Bounds are checked in the code itself, not with a signal: a signal for a full stack is ours.
+#[test]
+fn an_access_out_of_bounds_is_an_error_and_a_full_stack_still_ends_only_its_program() {
+    let load = "const module = new WebAssembly.Module(wasm(section(1, [1, 0x60, 1, 0x7f, 1, 0x7f]), F0,
+           section(5, [1, 0, 1]), E0, section(10, [1, 7, 0, 0x20, 0, 0x28, 2, 0, 0x0b])));
+         globalThis.load = new WebAssembly.Instance(module).exports.f;
+         globalThis.result = () => [load(0), attempt(() => load(65533)), attempt(() => load(-1)), load(65532)];";
+    let expected = r#"[0,"RuntimeError: memory access out of bounds","RuntimeError: memory access out of bounds",0]"#;
+    let recursion = "const module = new WebAssembly.Module(wasm(T0, F0, E0, section(10, [1, 4, 0, 0x10, 0, 0x0b])));
+         attempt(new WebAssembly.Instance(module).exports.f)";
+    let mut service = Service::new();
+    let beside = service.start(&waits(load, "result()"));
+    let call = service.call_of(beside);
+    service
+        .run(&job(&format!("{load} result()")))
+        .assert_value(expected);
+    service
+        .run(&job(recursion))
+        .assert_value("\"RangeError: Maximum call stack size exceeded\"");
+    // See `a_full_stack_loses_the_program_and_not_its_neighbours` in `hostile.rs`.
+    let renames: String = (0..26_000)
+        .map(|i| format!("export {{ x{} as x{i} }} from 'names';", i + 1))
+        .collect::<String>()
+        + "export let x26000";
+    let full = service.start(&Job {
+        modules: &[("names", &renames)],
+        ..Job::new("import { x0 } from 'names'")
+    });
+    service.leaving_with(full);
+    service.end_of(full).assert_limit("memory");
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value(expected);
+    service
+        .close()
+        .assert_said(0, "a program did not stop when told, or V8 could not go on");
+}
+
+#[test]
+fn nothing_of_all_this_reaches_the_next_program() {
+    let mut service = Service::new();
+    service
+        .run(&job(
+            "WebAssembly.compile = WebAssembly.Module.prototype.poison = Object.prototype.maxByteLength = 1; 1",
+        ))
+        .assert_value("1");
+    service
+        .run(&job(
+            "[typeof WebAssembly.compile, new WebAssembly.Module(empty).poison, new ArrayBuffer(8).resizable]",
+        ))
+        .assert_value(r#"["function",undefined,false]"#);
+    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
+    service.close().assert_quiet();
+}
+
+/// Real modules stay well below what is meant for hostile ones. They are too large to keep here:
+///
+/// ```sh
+/// ISOTAPE_MODULES="pdfium.wasm pglite.wasm" cargo test -p isotape-worker --test wasm -- --ignored
+/// ```
+#[test]
+#[ignore = "needs files that are not in the repository"]
+fn real_modules_are_not_stopped() {
+    let paths =
+        std::env::var("ISOTAPE_MODULES").expect("ISOTAPE_MODULES: files, with spaces between");
+    for path in paths.split(' ') {
+        let mut service = Service::new();
+        let ended = service.run(&Job {
+            heap_mib: 256,
+            buffers_mib: 256,
+            value_bytes: 1 << 28,
+            input: Model::Bytes(std::fs::read(path).unwrap()),
+            ..Job::new(
+                "export default (bytes) => {
+                   const module = new WebAssembly.Module(bytes);
+                   const make = {
+                     function: () => () => 0,
+                     memory: () => new WebAssembly.Memory({ initial: 2048, maximum: 32768 }),
+                     table: () => new WebAssembly.Table({ initial: 10000, element: 'anyfunc' }),
+                     global: () => 0,
+                     tag: () => new WebAssembly.Tag({ parameters: ['i32'] }),
+                   };
+                   const imports = {};
+                   for (const { module: from, name, kind } of WebAssembly.Module.imports(module)) {
+                     (imports[from] ??= {})[name] = make[kind]();
+                   }
+                   let made = 'instance';
+                   // Not every module takes these imports.
+                   try { new WebAssembly.Instance(module, imports) } catch (error) { made = String(error) }
+                   return WebAssembly.Module.exports(module).length + ' exports, ' + made;
+                 }",
+            )
+        });
+        match &ended.outcome {
+            Outcome::Ok(value) => {
+                println!("{path}: {}, {} ms", service::show(value), ended.wall_ms)
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+        service.close().assert_quiet();
+    }
+}

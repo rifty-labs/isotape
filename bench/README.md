@@ -88,7 +88,7 @@ isolate down again. V8 is already started, and so is isotape's thread.
 What the baseline does:
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
-- V8 is set up by the same code of `isotape-core` as for isotape: flags, platform, locale, and where V8 takes
+- V8 is set up by the same code of `isotape-core` as for isotape: flags, threads, locale, and where V8 takes
   random numbers from. The heap sizes come from there, too. So the two cannot drift apart. Two of the flags
   make a program wait while V8 compiles its hot functions, for safety. Both sides pay for that, so **the
   overhead does not show it**.
@@ -96,10 +96,11 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
-- Known gap: the line does not show what two more flags cost, because no scenario does what they change.
+- Known gap: the line does not show what the other flags cost, because no scenario does what they change.
   `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
-  for more than 9 locales.
+  for more than 9 locales. The flags about WebAssembly, and `--single-threaded`, which comes after V8 has
+  started and is in no list, make a program wait while V8 checks and compiles its modules.
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
   does without what isotape adds for programs that import modules, wait for promises or fail: a table of
   modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.

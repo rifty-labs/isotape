@@ -355,7 +355,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
 export interface Limits {
   /** JavaScript objects, strings and compiled JavaScript. Default 128. */
   readonly heapMiB?: number;
-  /** Bytes in `ArrayBuffer`s and WebAssembly memories, which live outside the heap. Default 128. */
+  /** Bytes in `ArrayBuffer`s, resizable ones too, and WebAssembly memories, which live outside the heap. Default 128. */
   readonly buffersMiB?: number;
   /** Processor time. Default 1 000. */
   readonly cpuMs?: number;
@@ -373,7 +373,7 @@ export interface Limits {
 | Limit | Allowed | When a program reaches it |
 |---|---|---|
 | `heapMiB` | 8 to 2048 | the run ends, `limit: 'memory'` |
-| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` holds at most 2032 MiB | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
+| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` that is not resizable holds at most 2032 MiB | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
 | `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
@@ -414,11 +414,11 @@ export interface Limits {
   again as the state itself, until your code starts.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended.
-- V8 also holds memory that is not counted, such as compiled WebAssembly. A process that grows far
+- V8 also holds memory that is not counted. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
   `'lost'`.
-- `cpuMs` counts the thread the program runs on. Compiling its JavaScript happens there and counts. V8's own
+- `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
@@ -726,6 +726,25 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 | `crypto.getRandomValues()` | fit for secrets; `Math.random()` never is |
 | `TextEncoder`, `TextDecoder` | UTF-8 only; another encoding is a `RangeError` |
 | `isotape` | see below |
+
+### WebAssembly
+
+It works as in a browser, with these differences:
+
+- **Compiled code and what V8 needs to compile it** count toward the 256 MiB of working memory, see
+  [Limits](#limits). A module that would not fit is refused with a `RangeError`. If the machine code
+  grows past it later, the run ends with `limit: 'memory'`.
+- **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types. One
+  more is a `RangeError` that says which. `WebAssembly.validate` counts as compiling, and those that are gone
+  still count.
+- **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A
+  memory without a `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
+- **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a
+  promise. Hot functions are optimized there too.
+- **`WebAssembly.promising` and `WebAssembly.Suspending` throw** an `Error`: isotape cannot suspend WebAssembly
+  yet. `compileStreaming` and `instantiateStreaming` do not exist, as there is no `Response`.
+- Types stay in the process after the program has ended. When programs have defined too many, isotape
+  replaces the process. Runs that are in it finish.
 
 There is no `require`, `process`, `Buffer`, `fetch`, `URL` or file system. Bring what your programs need
 in a [prepared environment](#prepared-environment) or as a host function. `eval` and `new Function` work;

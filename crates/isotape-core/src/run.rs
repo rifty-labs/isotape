@@ -17,7 +17,7 @@ use crate::outcome::GuestError;
 use crate::program::{Answer, Program};
 use crate::shared_bytes::SharedBytes;
 use crate::timers::Timers;
-use crate::{Error, engine, guest_error, heap, host, threads, uncounted, watchdog};
+use crate::{Error, engine, guest_error, heap, host, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -80,6 +80,17 @@ pub trait Outlet: Send + Sync + 'static {
     /// anything else here, and on a thread that neither uses V8 nor waits for one that does. It may
     /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
     fn leaving(&self);
+
+    /// The process has used up something that V8 has for the whole process and never gives back, so it
+    /// has to be replaced. No program is lost: those that run go on for as long as they need, also the one
+    /// this comes for, and those that start end as "not begun". Without a deadline, unlike
+    /// [`leaving`](Self::leaving), which can still come after it. What there is of this kind: the types that
+    /// WebAssembly modules define.
+    ///
+    /// By default this is the same as `leaving`.
+    fn worn_out(&self) {
+        self.leaving();
+    }
 
     /// The last call. `body` is a complete message `ended`. None of the program runs any more, or it
     /// is [lost](Self::leaving). Its share of the heap may be given to the next run.
@@ -161,6 +172,11 @@ impl Running {
 
     fn leave(&self) {
         heap::leave(|| self.outlet.leaving());
+    }
+
+    /// The program goes on, and nothing begins any more in this process.
+    pub(crate) fn wear_out(&self) {
+        heap::leave(|| self.outlet.worn_out());
     }
 
     fn end(&self, finish: &Finish) {
@@ -245,9 +261,10 @@ fn in_isolate(
         None => v8::Context::new(scope, Default::default()),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
+    wasm::guard(scope, running.clone());
     match program.snapshot {
-        Some(_) => uncounted::close_rest(scope),
-        None => uncounted::close_all(scope).and_then(|()| ops::install(scope)),
+        Some(_) => wasm::open_in_snapshot(scope),
+        None => wasm::open(scope).and_then(|()| ops::install(scope)),
     }
     .expect("no program has run in this context yet that could make this fail");
 
