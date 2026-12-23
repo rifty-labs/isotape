@@ -37,7 +37,7 @@ Four things to know:
   name two of them can both have, would put them in one process.
 - **Limits are always on.** With nothing set, a program gets 128 MiB for objects, 128 MiB for binary data,
   1 second of processor time and 10 seconds from its start. Too much binary data throws a `RangeError` inside
-  the program; the other limits end the run.
+  the program; reaching any of the other three ends the run.
 - **The program starts with nothing.** It has the JavaScript language, `console`, timers and
   [a few basics](docs/api.md#what-a-program-finds). It has no files, no network, no `require`, and nothing of
   your service.

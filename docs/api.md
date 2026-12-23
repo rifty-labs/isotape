@@ -39,13 +39,13 @@ export class Isotape {
 export interface IsotapeOptions {
   /** Which programs may share a worker process. Default 'process-per-tenant'. */
   readonly placement?: 'process-per-tenant' | 'shared-process';
-  /** Programs running at once, all tenants together. Others wait. Default 32. */
+  /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
-  /** Programs of one tenant running at once. Others wait. Default 8. */
+  /** Programs of one tenant running at once. Others wait. At least 1. Default 8. */
   readonly maxRunsPerTenant?: number;
   /** Worker processes for programs, busy and idle together. At least 1. Default 64. */
   readonly maxProcesses?: number;
-  /** A worker process with nothing to run ends after this long. Default 30 000. */
+  /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts. Default: not kept. */
   readonly cacheDirectory?: string;
@@ -66,7 +66,8 @@ export interface IsotapeOptions {
   When a new tenant needs a process and `maxProcesses` exist, the longest idle one is ended; if none is
   idle, the run waits. If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
-  to another tenant. isotape may start one ahead of time that has run nothing yet.
+  to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
+  all memory of a finished run; a process that keeps too much of it gets no new runs.
 - **`cacheDirectory`** saves the work of `prepare` across service starts. Whoever can write to that
   directory controls your worker processes, because V8 does not verify what is stored there. isotape
   refuses, with `ISOTAPE_CACHE_DIRECTORY_UNSAFE`, a directory that is not owned by the current user
@@ -106,7 +107,8 @@ When `run` settles, the program has stopped: none of its code runs any more.
 
 `tenant` is any non-empty string: an account id, a session id. Two calls with the same string say
 "these two may share a process". It has to be unique across your whole service: if agents are numbered
-per customer, pass customer and agent. Never pass one fixed string for everyone, and never let the
+per customer, pass both, joined so that no two pairs give the same string:
+`JSON.stringify([customer, agent])`. Never pass one fixed string for everyone, and never let the
 program or its author choose it.
 
 An option isotape does not know is refused with `ISOTAPE_BAD_OPTION`, so a misspelt limit is never
@@ -257,7 +259,7 @@ export interface CancelledResult extends ResultBase {
 /** Its worker process ended under it. What it had done by then is unknown. */
 export interface LostResult extends ResultBase {
   readonly status: 'lost';
-  /** No other run was in that process. */
+  /** This was the only run in that process since the process started. */
   readonly alone: boolean;
   /** What is known about the end of the process, for your log. Holds no text of a program. */
   readonly reason: string;
@@ -315,14 +317,15 @@ call open and wait for the time to run out. Do not bill anybody on them.
 
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, or the operating system ended it. In `'shared-process'` any
-  tenant's program may have done that, unless `alone` is true. isotape never repeats a lost run by
-  itself, because the program may already have called your functions. If you repeat it, do so once: a
-  program that crashes its process does so every time. In `'shared-process'`, repeat on a second
-  `Isotape` with `maxRuns: 1`: alone there, the program at fault does no harm to the others.
+  tenant's program may have done that, also one that had finished. Only `alone: true` says that it was
+  this program or the operating system.
+- isotape never repeats a lost run by itself, because the program may already have called your functions.
+  Repeat it only if they can bear a second call, and only once: a program that crashes its process does so
+  every time.
 - A program can throw anything. `name`, `message` and `stack` are always strings, and they and a `code`
   that is a string are cut at 8 192 UTF-16 units each; for a thrown value that is not an error, `name`
-  is `''` and `message` is its text. They are the program's text: escape them before you show them on a
-  page.
+  is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
+  show them on a page.
 - A `SyntaxError` has the position of the mistake in `stack`.
 - `output` has everything written until the end, whatever the status. For `'lost'` it may be
   incomplete, or empty.
@@ -369,8 +372,9 @@ export interface Limits {
   process are `'lost'`. How far memory can pass the limit is not written here yet: it will be, as a
   measured bound, before the first release.
 - V8 also holds memory neither limit counts, such as compiled WebAssembly. A process that grows far
-  past the limits of its runs is ended. A run that was alone in it reports `'memory'`; if there were
-  several, isotape cannot tell which it was, and all are `'lost'`.
+  past the limits of its runs is ended. If it had only one run since it started, that run reports
+  `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
+  `'lost'`.
 - `cpuMs` counts the thread the program runs on. V8's own background threads, which compile and
   collect garbage, are not in it.
 - `valueBytes` bounds how long one value can hold up your event loop: a value is decoded there. It counts
@@ -378,6 +382,9 @@ export interface Limits {
   all host calls in flight together stay under it too; a call that would pass it waits, as with
   `hostCalls`. **It does not bound the sum:** a program that sends one value after another keeps your
   event loop busy until it reaches its processor time, and other runs feel it.
+- **A decoded value takes your service's memory,** and many small objects take many times their encoded
+  size. Count that for every run at once before you raise `valueBytes`; for large data, let programs
+  return one `Uint8Array`.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory. An answer whose bytes do not fit `buffersMiB` makes that call reject with a
   `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
@@ -573,7 +580,8 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   for it. Make handles ahead of time, not one per host call.
 - A host function that returns a released handle has failed, as if its value could not cross.
 - `shareBytes` copies your array when you call it. Changing the array afterwards has no effect.
-- Only runs you give the handle to can read the bytes.
+- Only runs you give the handle to can read the bytes. Like an environment, a handle belongs to the
+  `Isotape` that made it.
 - The program cannot return them by reference: a result is a copy and counts toward `valueBytes`.
 
 ## Calling the same function many times
@@ -634,10 +642,9 @@ export interface CloseOptions {
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
   stopped as for a time limit, within one second, and resolves when it has stopped and your event loop is
   free. If the run had already ended, its result stands.
-- **A worker process that ended.** A run known to have caused it reports its limit; every other run that
-  had started in it resolves `'lost'`. Runs that had not started move to a new process, once; if that
-  one ends before they start, they reject `ISOTAPE_WORKER_START_FAILED`. The next run of that tenant
-  starts a new process; nothing has to be reset.
+- **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
+  to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
+  handed to it go to a new process. Nothing has to be reset.
 - **Your service dies.** The worker processes notice the closed pipe and end, programs included.
 
 ```ts
