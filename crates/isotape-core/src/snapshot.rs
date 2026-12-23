@@ -219,3 +219,27 @@ fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
         array_buffer_bytes: array_buffers.used(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first guess is enough for every snapshot tried, so this test makes it smaller. The
+    /// snapshot is large enough that V8 stops the run, as in earnest, and not the process.
+    #[test]
+    fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
+        let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
+        let mut snapshot = Snapshot::build(source).unwrap();
+        snapshot.needs.heap_bytes -= 2 * START_ROOM;
+        let too_small = snapshot.needs.heap_bytes;
+        snapshot.prove_needs().unwrap();
+        assert!(snapshot.needs.heap_bytes > too_small);
+        let limits = Limits {
+            heap_bytes: Limits::heap_bytes_for_old(snapshot.needs.heap_bytes),
+            ..Limits::default()
+        };
+        let program = Program::new("m.size").snapshot(&snapshot).limits(limits);
+        let report = Worker::new().run(&program).unwrap();
+        assert_eq!(report.outcome, Outcome::Value(Some("300000".into())));
+    }
+}

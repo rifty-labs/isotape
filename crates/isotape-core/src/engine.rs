@@ -24,10 +24,11 @@ pub(crate) fn start() {
         // By default V8 also goes by time. From 95% of the limit on it looks whether the program
         // got less than 40% of the time around a collection. After one such collection it gives
         // up sooner on an allocation that finds no room, after four in a row it calls the heap
-        // full. That ends programs that fit, the more so on a busy machine. Without it only the
-        // size counts. Cost: up to two more collections before such an allocation gives up, and
-        // a program that stays just below its limit goes on collecting garbage, until its wall
-        // time if need be.
+        // full. That ends programs that fit, the more so on a busy machine. Without it V8
+        // goes by size. Cost: up to two more collections before such an allocation gives up, and
+        // a program that stays just below its limit goes on collecting garbage until its wall
+        // time. If it makes that garbage in V8's own functions, it may lose its thread there, as
+        // `Report::leaked` says.
         // https://github.com/rifty-labs/isotape/issues/24
         v8::V8::set_flags_from_string("--no-detect-ineffective-gcs-near-heap-limit");
         // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
