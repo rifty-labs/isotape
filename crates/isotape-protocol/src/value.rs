@@ -476,6 +476,9 @@ impl<E> From<Violation> for DecodeError<E> {
 }
 
 /// A value at the end of a message, not looked at yet: the thread that owns the isolate reads it.
+///
+/// An id of shared bytes in it means what it named when the message came. By the time the value is
+/// read, the id may name other bytes, those of another tenant too.
 #[derive(Clone)]
 pub struct EncodedValue<'a>(Reader<'a>);
 

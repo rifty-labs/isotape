@@ -69,9 +69,9 @@ export interface IsotapeOptions {
   `byteLength` for each handle in each run, in whole memory pages; and the margin by which a
   program can pass its [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
-  send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. What your
-  functions keep comes on top, and so does an argument they attach to an error they throw, because
-  `hostErrors` holds the error.
+  send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come
+  what you shared and have not released, what your functions keep, and an argument they attach to an error
+  they throw, because `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When a new tenant needs a process and `maxProcesses` exist, the longest idle one is ended; if none is
   idle, the run waits. If you have more active tenants than `maxProcesses`, many runs pay for starting a
