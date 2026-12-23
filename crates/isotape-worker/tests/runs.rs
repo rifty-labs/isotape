@@ -685,10 +685,17 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
 fn without_the_lock_nothing_runs() {
     use std::os::unix::process::CommandExt;
 
-    let mut command = command();
-    // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
-    unsafe { command.pre_exec(refuse_seccomp) };
-    assert_refuses(command);
+    for worker in [
+        env!("CARGO_BIN_EXE_isotape-worker"),
+        // It goes on only where isotape has no sandbox at all.
+        #[cfg(feature = "unlocked-for-tests")]
+        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
+    ] {
+        let mut command = service::command_for(worker);
+        // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
+        unsafe { command.pre_exec(refuse_seccomp) };
+        assert_refuses(command);
+    }
 }
 
 /// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_short, c_void};
 use std::io;
 use std::ptr::NonNull;
@@ -180,7 +181,24 @@ impl ThreadClock {
 
 type Write = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int;
 
-/// Puts a stream in the place of C's `stdout` and `stderr` that hands every text to [`printed::take`].
+/// The C library puts a text together in a buffer of this size, `BUFSIZ`, and hands it on when the
+/// buffer is full or the text is complete. So a piece of just this size may have more behind it.
+const PIECE: usize = 1024;
+
+/// Whether `piece` begins a text. Has to see every piece that is printed on this thread.
+///
+/// A program must not choose where a text begins, and what stands in the middle of a long one may be
+/// its words. The text after one that fills its last piece counts as more of it: V8's word is missed
+/// then, and the process ends as V8 wants it.
+fn begins_a_text(piece: &[u8]) -> bool {
+    thread_local! {
+        static MORE_COMES: Cell<bool> = const { Cell::new(false) };
+    }
+    !MORE_COMES.replace(piece.len() == PIECE)
+}
+
+/// Puts a stream in the place of C's `stdout` and `stderr` that hands every text to [`printed::take`],
+/// the first [`PIECE`] of it if it is longer.
 ///
 /// # Safety
 ///
@@ -198,8 +216,10 @@ pub(super) unsafe fn replace_c_streams() {
         // the thread that prints and has the lock of the stream. `cookie` points to `__stdoutp` or
         // `__stderrp`, which nobody sets again.
         unsafe {
-            let bytes = std::slice::from_raw_parts(text.cast::<u8>(), length as usize);
-            printed::take(*cookie.cast::<*mut libc::FILE>(), bytes);
+            let piece = std::slice::from_raw_parts(text.cast::<u8>(), length as usize);
+            if begins_a_text(piece) {
+                printed::take(*cookie.cast::<*mut libc::FILE>(), piece);
+            }
         }
         length
     }
@@ -211,8 +231,7 @@ pub(super) unsafe fn replace_c_streams() {
     }
 }
 
-/// A stream without a buffer that hands what is printed to `write`, a text of up to 1024 bytes in
-/// one piece.
+/// A stream that keeps nothing and hands what is printed to `write`, at most a [`PIECE`] at once.
 ///
 /// # Safety
 ///
@@ -311,27 +330,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_printed_text_comes_in_one_piece() {
-        static PIECES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    fn a_printed_text_comes_together_and_only_its_beginning_counts() {
+        /// What came, and whether it began a text.
+        static PIECES: Mutex<Vec<(bool, Vec<u8>)>> = Mutex::new(Vec::new());
         unsafe extern "C" fn write(_: *mut c_void, text: *const c_char, length: c_int) -> c_int {
             // SAFETY: the C library passes `length` bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length as usize) };
-            PIECES.lock().unwrap().push(bytes.to_vec());
+            let piece = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length as usize) };
+            let begins = begins_a_text(piece);
+            PIECES.lock().unwrap().push((begins, piece.to_vec()));
             length
         }
+        // "Fatal" stands at the beginning of the second piece and of the last one.
+        let long = [
+            &[b'x'; PIECE - 2][..],
+            b"Fatal",
+            &[b'y'; 2 * PIECE - 5],
+            b"Fatal\0",
+        ]
+        .concat();
         // SAFETY: `write` does not look at the cookie. The texts fit their formats.
         unsafe {
             let stream = stream(std::ptr::null_mut(), write, 2);
-            libc::fprintf(
-                stream,
-                c"%s:%d: %s\n".as_ptr(),
-                c"a".as_ptr(),
-                7,
-                c"b".as_ptr(),
-            );
+            let (a, b) = (c"a".as_ptr(), c"b".as_ptr());
+            libc::fprintf(stream, c"%s:%d: %s\n".as_ptr(), a, 7, b);
+            libc::fprintf(stream, c"%s:%s".as_ptr(), a, long.as_ptr());
             libc::fprintf(stream, c"\n#\n# ".as_ptr());
         }
         let pieces = PIECES.lock().unwrap();
-        assert_eq!(*pieces, [&b"a:7: b\n"[..], b"\n#\n# "]);
+        let begins: Vec<bool> = pieces.iter().map(|(begins, _)| *begins).collect();
+        assert_eq!(begins, [true, true, false, false, false, true]);
+        let texts: Vec<&[u8]> = pieces.iter().map(|(_, piece)| &piece[..]).collect();
+        assert_eq!(texts[0], b"a:7: b\n");
+        assert_eq!(
+            texts[1..5].concat(),
+            [b"a:", &long[..long.len() - 1]].concat()
+        );
+        assert!(texts[2].starts_with(b"Fatal") && texts[4] == b"Fatal");
+        assert_eq!(texts[5], b"\n#\n# ");
     }
 }
