@@ -30,6 +30,8 @@ class Process implements Place {
   readyAt: number;
   leavingSince = Infinity;
   goneAt = Infinity;
+  /** The same, but nobody is told before. */
+  exitsAt = Infinity;
   successor: Process | undefined;
 
   constructor(domain: string, now: number, readyAt: number) {
@@ -60,10 +62,14 @@ class Process implements Place {
     return Math.min(this.leavingSince + LATE, Math.max(0, ...ends));
   }
 
-  /** The same. Nobody can know while runs wait in it for their begin. */
+  /** The same. Nobody can know before it is ready: until then it does not even give back a cancelled run. */
   get idleBy(): number {
-    const isKnown = this.isReady || this.isLeaving || this.runs.every(({ stoppedAt }) => stoppedAt < Infinity);
-    return isKnown ? this.guess : Infinity;
+    return this.isReady || this.isLeaving ? this.guess : Infinity;
+  }
+
+  /** Whether runs wait in it for their begin. */
+  get isStarting(): boolean {
+    return !this.isReady && !this.isLeaving && this.runs.some(({ stoppedAt }) => stoppedAt === Infinity);
   }
 }
 
@@ -133,12 +139,15 @@ class Round {
     return this.processes.flatMap(({ runs }) => runs).filter(({ request }) => request.tenant === name).length;
   }
 
-  /** Since when a tenant waits that needs this process, or the place of it when it is gone. */
+  /** Since when a tenant waits that needs this process, or the place of it when it is gone. It needs only one. */
   since(process: Process): number {
     const { domain } = process;
-    const other = this.processes.find((one) => one.domain === domain && !one.isLeaving);
-    if (this.rules.shared || (other !== undefined && other !== process)) return Infinity;
-    return this.waits.get(domain)?.since ?? Infinity;
+    if (this.rules.shared) return Infinity;
+    const own = this.processes.filter((one) => one.domain === domain && one.successor === undefined);
+    // Of those that are leaving the first to be gone.
+    const goneBy = (one: Process) => (one.isEnding ? one.idleSince - 1e9 : one.idleBy);
+    const needed = own.find(({ isLeaving }) => !isLeaving) ?? own.sort((a, b) => goneBy(a) - goneBy(b))[0];
+    return needed === process ? (this.waits.get(domain)?.since ?? Infinity) : Infinity;
   }
 
   /** Those that could be made idle or ended for this one: whose tenant does not wait for longer. */
@@ -152,13 +161,16 @@ class Round {
       const tenants = this.tenants();
       const places = this.rules.maxRuns - this.processes.reduce((sum, { runs }) => sum + runs.length, 0);
       this.checkWait(tenants[0]);
-      const step = nextStep(this.rules, this.turns, this.processes);
+      const step = nextStep(this.rules, this.turns, new Set(this.processes));
       if (places <= 0) return assert.equal(step, undefined, "more than `maxRuns` run");
       const claimed = this.claimed(tenants);
+      const own = tenants.find(({ name }) => name === step?.tenant.name)?.process;
+      const isBeside = own !== undefined && claimed.has(own);
       for (const asks of tenants) {
         if (step === undefined) assert.equal(this.reason(asks, claimed), "", `a run of ${asks.name} waits`);
         if (step?.tenant.name === asks.name) break;
         assert.ok(!this.couldStart(asks, claimed), "one that waits for longer could start");
+        if (isBeside) assert.equal(this.reason(asks, claimed), "", "one that waits for longer could go beside its first");
       }
       if (step === undefined) return this.checkPromise(tenants.find(({ needsProcess }) => needsProcess));
       this.checkStep(step, tenants, claimed);
@@ -189,7 +201,7 @@ class Round {
   reason(asks: Asks, claimed: Map<Process, Asks>): string {
     if (this.couldStart(asks, claimed)) return "for nothing";
     const { process, fits, isAtMost } = asks;
-    const isBeside = !this.rules.shared && process !== undefined && process.idleBy === Infinity && process.taken < this.rules.maxRunsPerTenant;
+    const isBeside = !this.rules.shared && process !== undefined && process.isStarting && process.taken < this.rules.maxRunsPerTenant;
     return fits && !isAtMost && isBeside ? "though its process has not begun" : "";
   }
 
@@ -209,7 +221,7 @@ class Round {
     if (since !== this.promised.since) this.promised = { since, by: Infinity };
     assert.ok(this.now <= this.promised.by + MOMENT, "a process was to be idle by now, and the first has none");
     for (const { idleBy } of this.candidates(first)) {
-      // One whose limit was over before it was ready has only been cancelled now.
+      // Not in the past, if a run was cancelled before its process was ready.
       this.promised.by = Math.min(this.promised.by, Math.max(this.now, idleBy));
     }
   }
@@ -223,7 +235,7 @@ class Round {
     if (process !== undefined) {
       assert.equal(instead, undefined, "a process was ended for a run that has one");
       if (!claimed.has(process)) return;
-      assert.equal(process.idleBy, Infinity, "a run took the process that was to be idle for one that waits for longer");
+      assert.ok(process.isStarting, "a run took the process that was to be idle for one that waits for longer");
       assert.ok(process.taken < this.rules.maxRunsPerTenant, "a process that is not ready takes more and more");
       return;
     }
@@ -273,6 +285,8 @@ class Round {
       process = new Process(this.rules.shared ? "" : name, this.now, readyAt);
       this.processes.push(process);
       this.turns.open.set(process.domain, process);
+      // One that waits for longer has got a place that came free, perhaps the one that was promised.
+      if ((this.waits.get(name)?.since ?? Infinity) < this.promised.since) this.promised.by = Infinity;
       if (step.instead !== undefined) {
         this.end(step.instead);
         step.instead.successor = process;
@@ -348,6 +362,7 @@ class Round {
     };
     for (const process of this.processes) {
       if (process.isEnding) at(process.goneAt, () => this.lose(process));
+      else if (process.exitsAt < Infinity) at(process.exitsAt, () => this.lose(process));
       else {
         at(process.leavingSince + LATE, () => this.end(process));
         if (!process.isReady) {
@@ -368,7 +383,7 @@ class Round {
     process.readyAt = Infinity;
     for (const run of process.runs) {
       run.startedAt = this.now;
-      if (run.stoppedAt === Infinity) run.endsAt = this.now + this.lasts(run.request.limits.wallMs);
+      run.endsAt = this.now + (run.stoppedAt === Infinity ? this.lasts(run.request.limits.wallMs) : this.random.below(MOMENT));
     }
   }
 
@@ -404,8 +419,13 @@ class Round {
         break;
       case 1:
         // It takes no more runs, and may give back one that it has not begun.
-        if (run === undefined || !process.isReady) return this.end(process);
+        if (run === undefined || (!process.isReady && random.below(2) === 0)) return this.end(process);
         this.leave(process);
+        if (!process.isReady) {
+          // It has exited by itself, and its runs are lost a moment later.
+          process.exitsAt = Math.min(process.exitsAt, this.now + random.below(MOMENT));
+          return;
+        }
         if (run.stoppedAt === Infinity && run.handed++ < 2) {
           this.leavePlace(run, process);
           run.endsAt = Infinity;
@@ -417,7 +437,8 @@ class Round {
         for (const one of random.below(2) === 0 ? process.runs : process.runs.slice(0, 1)) {
           if (one.stoppedAt < Infinity) continue;
           one.stoppedAt = this.now;
-          one.endsAt = Math.min(one.endsAt, this.now + random.below(MOMENT));
+          // One that has been sent to a process that is not ready stays until that is, or is ended.
+          if (process.isReady || random.below(2) === 0) one.endsAt = Math.min(one.endsAt, this.now + random.below(MOMENT));
         }
     }
   }
@@ -484,25 +505,28 @@ function looks(rules: Rules, tenants: number, runsEach: number, prepare: (turns:
   const processes = prepare(turns, make);
   for (let i = 0; i < runsEach; i++) for (let j = 0; j < tenants; j++) turns.wait(make(`t${j}`));
   const seen = { tenants: 0, processes: 0 };
-  function* note<T>(all: Iterable<T>, what: keyof typeof seen): Generator<T> {
-    for (const one of all) {
-      seen[what]++;
-      yield one;
-    }
-  }
+  const note = <T>(all: { readonly size: number } & Iterable<T>, what: keyof typeof seen) => ({
+    size: all.size,
+    *[Symbol.iterator](): Generator<T> {
+      for (const one of all) {
+        seen[what]++;
+        yield one;
+      }
+    },
+  });
   const { open, running } = turns;
   const waiting = { line: note(turns.line, "tenants"), tenants: turns.tenants, open, running };
-  return { step: nextStep(rules, waiting, note(processes, "processes")), ...seen };
+  return { step: nextStep(rules, waiting, note(new Set(processes), "processes")), ...seen };
 }
 
 type Make = (tenant: string, heapMiB?: number) => Run;
 
 test("a step costs the same however many runs and tenants wait, and next to nothing if none does", () => {
   const rules = { maxRuns: 32, maxRunsPerTenant: 4, maxProcesses: 8, shared: false };
-  /** Each of the first tenants has a process, with so many runs at work. */
-  const busy = (count: number, each: number, heapMiB?: number) => (turns: Turns<Run, Process>, make: Make) =>
+  /** Each of so many tenants has a process, with so many runs at work. The first ones, or others than those that wait. */
+  const busy = (count: number, each: number, heapMiB?: number, name = "t") => (turns: Turns<Run, Process>, make: Make) =>
     Array.from({ length: count }, (_, i) => {
-      const process = new Process(`t${i}`, 0, 0);
+      const process = new Process(`${name}${i}`, 0, 0);
       process.isReady = true;
       turns.open.set(process.domain, process);
       for (let j = 0; j < each; j++) {
@@ -514,7 +538,7 @@ test("a step costs the same however many runs and tenants wait, and next to noth
       return process;
     });
   const inOne = (count: number) => (turns: Turns<Run, Process>, make: Make) => {
-    const [process] = busy(1, count, 1000)(turns, make);
+    const [process] = busy(1, count, 1100)(turns, make);
     turns.open.set("", process!);
     return [process!];
   };
@@ -522,16 +546,21 @@ test("a step costs the same however many runs and tenants wait, and next to noth
   const { step, ...seen } = looks(rules, 1, 1, busy(8, 0));
   assert.equal(step?.tenant.name, "t0");
   assert.deepEqual(seen, { tenants: 1, processes: 0 });
+  // A new tenant, and there may be more processes.
+  const { step: first, ...few } = looks(rules, 1, 1, busy(7, 0, undefined, "idle"));
+  assert.equal(first?.tenant.name, "t0");
+  assert.deepEqual(few, { tenants: 1, processes: 0 });
   const most: [string, Rules, Parameters<typeof looks>[3], number, number][] = [
     ["no place is free", rules, busy(8, 4), 0, 0],
-    ["all processes are busy", rules, busy(8, 1), 8 + 8 + 1, 8],
-    ["tenants are at their maximum", { ...rules, maxRuns: 1000 }, busy(8, 4), 8 + 8 + 1, 8],
+    ["all processes are busy", rules, busy(8, 1, undefined, "busy"), 8 + 1, 8],
+    ["tenants are at their maximum", { ...rules, maxRuns: 1000 }, busy(8, 4), 8 + 1, 8],
     ["no heap is left", { ...rules, shared: true }, inOne(3), 1, 0],
     ["no heap is left, and some are at their maximum", { ...rules, shared: true, maxRunsPerTenant: 3 }, inOne(3), 2, 0],
   ];
   for (const [what, rules, prepare, tenants, processes] of most) {
     for (const [count, each] of [[20, 1], [20, 500], [10_000, 1]] as const) {
       const seen = looks(rules, count, each, prepare);
+      assert.equal(seen.step, undefined, what);
       assert.ok(seen.tenants <= tenants, `${what}, ${count} tenants with ${each}: looks at ${seen.tenants} tenants`);
       assert.ok(seen.processes <= processes, `${what}, ${count} tenants with ${each}: looks at ${seen.processes} processes`);
     }

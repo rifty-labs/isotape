@@ -178,8 +178,8 @@ export function domainOf(tenant: string, { shared }: Rules): string {
  * what those ahead of it leave:
  * - one that needs a process gets the place of an idle one. If none is idle, it is promised a busy one, which gets
  *   no new runs until it is idle. Otherwise tenants that always have a next run would keep theirs for ever;
- * - but not one that still has runs in a process that is leaving: it waits for the end of that, or a tenant with
- *   programs that do not stop would take the places of all others, one after another;
+ * - but not one that still has runs in a process that is leaving: if there may be no more processes, it waits for the
+ *   end of that, or a tenant with programs that do not stop would take the places of all others, one after another;
  * - in a shared process, one that waits for heap holds back all behind it, or it might wait for ever.
  *
  * However many tenants wait, it looks only at those that have a run at work or a process, at one more for each
@@ -188,7 +188,7 @@ export function domainOf(tenant: string, { shared }: Rules): string {
 export function nextStep<R extends Work, P extends Place>(
   rules: Rules,
   waiting: Waiting<R, P>,
-  processes: Iterable<P>,
+  processes: Iterable<P> & { readonly size: number },
 ): Step<R, P> | undefined {
   if (waiting.running >= rules.maxRuns) return undefined;
   const promised = new Set<P>();
@@ -200,12 +200,16 @@ export function nextStep<R extends Work, P extends Place>(
     if (process !== undefined) {
       if (!promised.has(process) && fits(tenant, process)) return { tenant, instead: undefined };
     } else {
+      if (processes.size < rules.maxProcesses) return { tenant, instead: undefined };
       room ??= roomOf(rules, waiting, processes);
       if (!room.isFull) return { tenant, instead: undefined };
       if (!room.leaving.has(domain)) {
         let other = room.others.next().value;
-        // A process stays for its own tenant if that is ahead.
-        while (other !== undefined && other.turn < tenant.turn) other = room.others.next().value;
+        // A process stays for its own tenant if that is ahead. One is enough: more than one may be leaving.
+        while (other !== undefined && other.turn < tenant.turn && !room.kept.has(other.process.domain)) {
+          room.kept.add(other.process.domain);
+          other = room.others.next().value;
+        }
         // Then every process is promised or stays for one ahead, and nobody behind can start.
         if (other === undefined) break;
         if (other.isFree) return { tenant, instead: other.process };
@@ -255,6 +259,8 @@ interface Room<P> {
   readonly isFull: boolean;
   /** Whose runs are still at work in a process that takes no more. */
   readonly leaving: ReadonlySet<string>;
+  /** Whose next run has a process, or the place of one, kept for it. */
+  readonly kept: Set<string>;
   /** First the one to give up first. */
   readonly others: Iterator<Candidate<P>, undefined>;
 }
@@ -265,7 +271,7 @@ interface Candidate<P> {
   readonly turn: number;
   /** Whether nothing runs in it that could go on. */
   readonly isFree: boolean;
-  readonly isStarting: boolean;
+  readonly isReady: boolean;
   readonly busyUntil: number;
 }
 
@@ -291,18 +297,19 @@ function roomOf<R extends Work, P extends Place>(
       process,
       turn: owner?.next === undefined ? Infinity : owner.turn,
       isFree: isEnding || idle,
-      isStarting: isStarting(process),
+      // Until then it does not even give back a run that was cancelled. One that is leaving has its time.
+      isReady: process.isReady || isLeaving,
       busyUntil: busyUntil(process),
     });
   }
   const isFull = others.length >= rules.maxProcesses;
   if (isFull) others.sort(byRoom);
-  return { isFull, leaving, others: others.values() as Iterator<Candidate<P>, undefined> };
+  return { isFull, leaving, kept: new Set(), others: others.values() as Iterator<Candidate<P>, undefined> };
 }
 
 function byRoom<P extends Place>(a: Candidate<P>, b: Candidate<P>): number {
   if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
-  if (!a.isFree) return Number(a.isStarting) - Number(b.isStarting) || a.busyUntil - b.busyUntil;
+  if (!a.isFree) return Number(b.isReady) - Number(a.isReady) || a.busyUntil - b.busyUntil;
   if (a.process.isEnding !== b.process.isEnding) return a.process.isEnding ? -1 : 1;
   if (a.turn !== b.turn) return a.turn > b.turn ? -1 : 1;
   return a.process.idleSince - b.process.idleSince;

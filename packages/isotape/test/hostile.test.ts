@@ -255,6 +255,39 @@ test("the place of a process that was leaving goes to the next run as soon as it
   assert.equal((await second).status, "lost");
 });
 
+for (const count of [1, 2]) {
+  test(`of ${count} that are leaving, one place is kept for the tenant's next run, and others go to the next in line`, time, async (t) => {
+    const pool = new Pool(readPoolOptions({ maxProcesses: count, maxRunsPerTenant: count }), attacker("stays"));
+    t.after(async () => {
+      await pool.close(true);
+      assert.deepEqual(seen.wrong, []);
+    });
+    const seen = watchSteps(t);
+    const starts = t.mock.method(WorkerProcess.prototype, "start");
+    const tenants = () => starts.mock.calls.map(({ arguments: [{ request }] }) => request.tenant).join("");
+    for (let i = 0; i < count; i++) {
+      void pool.run(request());
+      await until(() => [...pool.state.processes].every(({ isLeaving }) => isLeaving));
+    }
+    const old = [...pool.state.processes];
+    assert.equal(old.length, count);
+    void pool.run(request());
+    void pool.run(request({ tenant: "b" }));
+    const own = "a".repeat(count);
+    assert.equal(tenants(), own);
+    // They are not gone yet, so `a` is still at its maximum.
+    for (const process of old) process.end();
+    assert.equal(tenants(), own + "b".repeat(count - 1));
+    await until(() => !old.some((process) => pool.state.processes.has(process)));
+    if (count === 1) {
+      assert.equal(tenants(), "aa");
+      [...pool.state.processes].forEach((process) => process.end());
+    }
+    await until(() => tenants().length === count + 2);
+    assert.equal(tenants(), count === 1 ? "aab" : "aaba");
+  });
+}
+
 test("a run that is cancelled and then handed back is over", time, async (t) => {
   const run = open(t, "too late");
   const controller = new AbortController();

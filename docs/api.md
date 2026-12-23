@@ -63,13 +63,15 @@ export interface IsotapeOptions {
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
-- **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant start in the order of the calls;
-  a tenant at its own maximum does not hold back the others.
+- **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
+  the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
+  the result of the first. A tenant at its own maximum does not hold back the others.
   Tenants with waiting runs take turns, whatever is short: places in `maxRuns`, processes, or the heap of a shared
-  process. While a run is the next of its tenant, each other tenant gets ahead of it at most once. That is one run, or up
-  to `maxRunsPerTenant` at once if a new process has just been started for that tenant. This does not count the time a
-  tenant is at its own maximum. Meanwhile others may start any number of runs that take nothing the waiting one could
-  use, such as in processes of their own while it needs one too.
+  process. While a run is the next of its tenant, each other tenant gets ahead of it at most once with something it could
+  have used. That is one run, or up to `maxRunsPerTenant` at once if a new process has just been started for that tenant.
+  Runs that take nothing the waiting one could use do not count, and there may be any number of them: while its tenant
+  is at its own maximum, while it needs a process and the others have theirs, or while the process of its tenant is
+  kept for a tenant ahead or still has to end.
   Turns count runs, not time: a tenant with long runs keeps its places as long as its limits allow, so keep
   `maxRunsPerTenant` below `maxRuns`. isotape knows tenants by the names you give; a customer with many names gets many
   turns.
@@ -93,8 +95,9 @@ export interface IsotapeOptions {
   no run waits for, or else the one whose tenant's turn comes last, if that is after this one's. If there is
   none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile. The process
   that is to be idle first gets no new runs until then, so runs of its tenant wait too; only one that has just been
-  started still takes runs until it is ready. A tenant with a
-  [program that does not stop](#limits) gets no place of another tenant until that process has ended.
+  started still takes runs until it is ready. While `maxProcesses` exist, a tenant with a
+  [program that does not stop](#limits) waits until that process has ended, and no process of another tenant makes room
+  for it.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
