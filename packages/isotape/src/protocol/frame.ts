@@ -127,6 +127,14 @@ export class FrameReader {
     }
   }
 
+  /** For the tests: messages that have begun to arrive in several frames, and the room made for them. */
+  get partial(): { readonly kind: number; readonly id: number; readonly bytes: number }[] {
+    return [...this.#parts].map(([name, { bytes }]) => {
+      const id = name % 2 ** 32;
+      return { kind: (name - id) / 2 ** 32, id, bytes: bytes.length };
+    });
+  }
+
   /** Whether a message of this kind and id has begun to arrive in several frames and not ended. */
   isPartial(kind: number, id: number): boolean {
     return this.#parts.has(key(kind, id));

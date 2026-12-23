@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Isotape, type PreparedEnvironment } from "isotape";
 import { watchSteps } from "./holds.ts";
 import { until, workers } from "./processes.ts";
-import { cases, Random } from "./protocol/random.ts";
+import { cases, limit, Random } from "./protocol/random.ts";
 
 interface Call {
   readonly controller: AbortController;
@@ -145,7 +145,7 @@ async function play(seed: number, t: TestContext): Promise<number> {
   return 12 - left;
 }
 
-test("`run`, `prepare`, `release`, `close` and cancel from inside the pool's work", { timeout: 60_000 }, async (t) => {
+test("`run`, `prepare`, `release`, `close` and cancel from inside the pool's work", limit(60_000), async (t) => {
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(200);
   const seen = watchSteps(t);
