@@ -21,6 +21,12 @@ pub(crate) fn start() {
         // program waits for its compiler. https://github.com/rifty-labs/isotape/issues/15
         v8::V8::set_flags_from_string("--no-concurrent-recompilation");
         v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
+        // By default V8 also calls a heap full from 95% of the limit on, if the program got less
+        // than 40% of the time between its last collections. That ends programs that fit, the more
+        // so on a busy machine. Without it only the size counts. Cost: a program that stays just
+        // below its limit goes on collecting garbage, until its wall time if need be.
+        // https://github.com/rifty-labs/isotape/issues/24
+        v8::V8::set_flags_from_string("--no-detect-ineffective-gcs-near-heap-limit");
         // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
         // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
         v8::V8::set_flags_from_string("--intl-date-time-pattern-generator-cache-eviction");

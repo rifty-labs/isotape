@@ -225,6 +225,32 @@ fn a_program_without_any_wall_time_is_stopped_before_it_starts() {
     assert!(!report.leaked);
 }
 
+/// It keeps about 97% of what the limit leaves for objects that stay, and goes on working. V8's
+/// own rule on time spent collecting garbage would end it.
+#[test]
+fn a_program_that_just_fits_its_heap_is_not_ended() {
+    let source = "const kept = [];
+         for (let i = 0; i < 114600; i++) {
+           const part = [];
+           for (let j = 0; j < 32; j++) part.push({ a: i, b: j, c: null });
+           kept.push(part);
+         }
+         let sum = 0;
+         for (let round = 0; round < 30; round++) {
+           const passing = [];
+           for (let i = 0; i < 20000; i++) passing.push({ value: i });
+           for (const { value } of passing) sum += value;
+         }
+         sum";
+    let program = Program::new(source).limits(Limits {
+        // It cannot need that much, so a slow machine does not change the outcome.
+        wall_time: Duration::from_secs(120),
+        ..Limits::default()
+    });
+    let report = Worker::new().run(&program).unwrap();
+    assert_eq!(report.outcome, Outcome::Value(Some("5999700000".into())));
+}
+
 #[test]
 fn a_heap_limit_v8_cannot_work_with_is_refused() {
     for heap_bytes in [0, Limits::MIN_HEAP_BYTES - 1, Limits::MAX_HEAP_BYTES + 1] {

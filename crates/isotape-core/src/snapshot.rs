@@ -80,8 +80,7 @@ impl Snapshot {
     }
 
     /// Runs an empty program with the least heap [`check`](Self::check) accepts, and raises
-    /// that until it starts. V8 can report a full heap before the limit is reached if it has
-    /// spent much time collecting garbage, so a number alone is not enough.
+    /// that until it starts: [`START_ROOM`] is measured, not promised by V8.
     fn prove_needs(&mut self) -> Result<(), Error> {
         let most = Limits {
             heap_bytes: Limits::MAX_HEAP_BYTES,
@@ -196,8 +195,7 @@ fn build(source: &str) -> Result<Snapshot, Error> {
 }
 
 /// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
-/// begun. Measured: up to 1.2 MiB, but more for snapshots of 250 MiB. A first guess for
-/// [`Snapshot::prove_needs`].
+/// begun. Measured: up to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
 const START_ROOM: usize = 2 * 1024 * 1024;
 
 /// Starts from `snapshot` once, as a run does, and measures it.
