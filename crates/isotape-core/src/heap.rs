@@ -19,15 +19,23 @@ struct Heap {
     /// Of the isolates that exist. Can hold a run more than `claimed`: its end was said, but its
     /// isolate is still being taken down.
     taken: usize,
-    /// An isolate is stuck and never gives its share back, so the process has to end, and no other
-    /// run may begin.
-    leaving: bool,
+    leaving: Leaving,
+}
+
+/// An isolate is stuck and never gives its share back, so the process has to end, and no other run
+/// may begin. The service hears of that first, and only then of the runs that did not begin.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    No,
+    /// It is being said. Runs that would begin wait.
+    BeingSaid,
+    Said,
 }
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
     claimed: 0,
     taken: 0,
-    leaving: false,
+    leaving: Leaving::No,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -35,9 +43,18 @@ fn lock() -> MutexGuard<'static, Heap> {
     HEAP.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// From now on nothing begins in this process.
-pub(crate) fn leave() {
-    lock().leaving = true;
+/// From now on nothing begins in this process. `say` tells the service.
+///
+/// Whoever holds this module's lock waits for nothing, so a lost thread may take it.
+pub(crate) fn leave(say: impl FnOnce()) {
+    {
+        let mut heap = lock();
+        if heap.leaving == Leaving::No {
+            heap.leaving = Leaving::BeingSaid;
+        }
+    }
+    say();
+    lock().leaving = Leaving::Said;
     CHANGED.notify_all();
 }
 
@@ -90,10 +107,10 @@ impl Share {
         let share = heap_bytes + HEAP_CUSHION;
         let mut heap = lock();
         loop {
-            if heap.leaving {
+            if heap.leaving == Leaving::Said {
                 return None;
             }
-            if share <= SHARED_HEAP_BYTES - heap.taken {
+            if heap.leaving == Leaving::No && share <= SHARED_HEAP_BYTES - heap.taken {
                 heap.taken += share;
                 return Some(Self(share));
             }

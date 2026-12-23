@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::start;
+use common::{Outcome, start};
 use isotape_core::{Error, HEAP_CUSHION, Limits, Program};
 
 /// All heaps of a process, less what V8 keeps for itself.
@@ -24,14 +24,15 @@ fn a_run_gets_the_heap_of_the_one_that_ended() {
     let rest = ALL - largest - 2 * HEAP_CUSHION;
     let mut old = Vec::new();
     for _ in 0..20 {
-        let waits = "await new Promise((done) => isotape.startTimer(done, 5)); export default 1";
+        let waits = "await new Promise((done) => isotape.startTimer(done, 1e9))";
         let large = start(with_heap(waits, largest)).unwrap();
         let small = start(with_heap(waits, rest)).unwrap();
         // Not a byte is left.
         let refused = start(with_heap("export default 1", Limits::MIN_HEAP_BYTES));
         assert!(matches!(refused, Err(Error::NoHeapLeft { left: 0, .. })));
         for run in [large, small] {
-            run.end().assert_value("1");
+            run.cancel();
+            assert_eq!(run.end().outcome, Outcome::Cancelled);
             old.push(run);
         }
     }

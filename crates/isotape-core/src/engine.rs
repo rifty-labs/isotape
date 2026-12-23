@@ -47,6 +47,11 @@ pub fn start(die: fn(&str) -> !) {
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
         v8::V8::set_fatal_error_handler(broken);
+        if let Err(error) = isolate::catch_overflows() {
+            die(&format!(
+                "the system refused what catches a full stack: {error}"
+            ));
+        }
         // SAFETY: V8's threads have only just started and print nothing.
         unsafe {
             sys::take_c_output(printed, || {
@@ -83,6 +88,9 @@ fn broken(_: &str, _: i32, message: &str) {
 /// handler, and the thread is lost as when its heap is full.
 /// <https://github.com/rifty-labs/isotape/issues/11>
 ///
+/// A program must not be able to say any of this. V8 prints words of a program only for an exception
+/// that leaves a job of V8's own and that nobody listens to, and in isolates of runs somebody does.
+///
 /// Only these texts, one after the other, have that meaning. After any other, V8 may be in any state,
 /// and the process ends at once. So it does too if a new V8 says it differently; a test of
 /// `isotape-worker` fails then. A failed check of V8 gets to [`broken`] before it prints.
@@ -113,7 +121,10 @@ enum Meaning {
 }
 
 fn meaning(text: &[u8], after_header: bool) -> Meaning {
-    let says_fatal = text.windows(5).any(|word| word == b"Fatal");
+    // V8 begins with it, after some of these. The trusted code of a snapshot can get a text of its
+    // own printed, but V8 puts a name before that.
+    let words = text.iter().position(|byte| !b"\n# ".contains(byte));
+    let says_fatal = words.is_some_and(|at| text[at..].starts_with(b"Fatal"));
     if after_header && text.starts_with(TOO_LONG) {
         Meaning::TooLong
     } else if after_header || says_fatal && text != HEADER {
@@ -153,6 +164,12 @@ mod tests {
         }
         let memory = b"\n\n#\n# Fatal process out of memory: Zone\n#";
         assert_eq!(meaning(memory, false), Meaning::Fatal);
+        let failed = b"\n#\n# Fatal error in v8::Context::New\n# no\n#\n\n";
+        assert_eq!(meaning(failed, false), Meaning::Fatal);
         assert_eq!(meaning(b"\n#\n", false), Meaning::None);
+        assert_eq!(
+            meaning(b"setup.js:0: Uncaught Error: Fatal\n", false),
+            Meaning::None
+        );
     }
 }

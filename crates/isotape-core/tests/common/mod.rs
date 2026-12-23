@@ -8,7 +8,7 @@ pub mod model;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use isotape_core::{Error, Input, Limits, Outlet, Program};
+use isotape_core::{Error, Input, Limits, Outlet, Program, Run};
 use isotape_protocol::Violation;
 use model::Model;
 
@@ -249,12 +249,12 @@ impl Outlet for Quiet {
 }
 
 /// A run in this process.
-pub struct Running(mpsc::Receiver<Vec<u8>>);
+pub struct Running(mpsc::Receiver<Vec<u8>>, Run);
 
 pub fn start(program: Program) -> Result<Running, Error> {
     let (ended, end) = mpsc::channel();
-    isotape_core::start(program, Quiet(ended))?;
-    Ok(Running(end))
+    let run = isotape_core::start(program, Quiet(ended))?;
+    Ok(Running(end, run))
 }
 
 impl Running {
@@ -263,9 +263,15 @@ impl Running {
         Ended::read(&self.0.recv().unwrap())
     }
 
+    pub fn cancel(&self) {
+        self.1.cancel();
+    }
+
     /// Waits until the isolate is gone too: V8 must have nothing to do when the process ends.
     pub fn gone(self) {
-        assert!(self.0.recv().is_err(), "a run ends once");
+        let Self(end, run) = self;
+        drop(run);
+        assert!(end.recv().is_err(), "a run ends once");
     }
 }
 

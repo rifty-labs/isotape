@@ -178,7 +178,9 @@ impl<'s> Values<'_, 's, '_> {
                 mode: v8::KeyCollectionMode::OwnOnly,
                 property_filter: v8::PropertyFilter::ALL_PROPERTIES,
                 index_filter: v8::IndexFilter::IncludeIndices,
-                key_conversion: v8::KeyConversionMode::ConvertToString,
+                // Texts for all indices of a large object would fill the heap before its size is
+                // known. `key` makes them one by one.
+                key_conversion: v8::KeyConversionMode::KeepNumbers,
             },
         );
         match keys {
@@ -370,8 +372,14 @@ impl<'s> Source for Values<'_, 's, '_> {
     }
 
     fn key(&mut self, keys: &Self::Keys, index: u32) -> Self::Value {
-        keys.get_index(self.scope, index)
-            .expect("an array V8 made has all its elements")
+        let key = keys
+            .get_index(self.scope, index)
+            .expect("an array V8 made has all its elements");
+        if !key.is_number() {
+            return key;
+        }
+        // Without room for the text the run is being stopped, and nobody reads the refusal.
+        key.to_string(self.scope).map_or(key, Into::into)
     }
 
     fn property(

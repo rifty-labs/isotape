@@ -20,7 +20,7 @@ pub(crate) fn read(
     thrown: v8::Local<v8::Value>,
     message: v8::Local<v8::Message>,
 ) -> GuestError {
-    let stack = stack(scope, message);
+    let stack = stack(scope, thrown, message);
     if thrown.is_native_error() {
         let error = thrown.cast::<v8::Object>();
         let text = |key| match data(scope, error, key) {
@@ -87,45 +87,76 @@ fn data<'s>(
     None
 }
 
-fn stack(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> String {
-    let mut lines = Vec::new();
+/// Where an error of `import()` keeps its place in the module. The program cannot see it.
+fn place_key<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Private>> {
+    let name = v8::String::new(scope, "isotape place")?;
+    Some(v8::Private::for_api(scope, Some(name)))
+}
+
+/// `error` rejects an `import()`, so its stack begins at the call. `place`, a line of a stack, says
+/// where in the modules the mistake is, and goes before it.
+pub(crate) fn set_place(
+    scope: &v8::PinScope<'_, '_>,
+    error: v8::Local<v8::Value>,
+    place: &str,
+) -> Option<()> {
+    let place = v8::String::new(scope, place)?;
+    let error = error.try_cast::<v8::Object>().ok()?;
+    error.set_private(scope, place_key(scope)?, place.into())?;
+    Some(())
+}
+
+fn place(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value>) -> Option<String> {
+    if !thrown.is_native_error() {
+        return None;
+    }
+    let error = thrown.cast::<v8::Object>();
+    let place = error.get_private(scope, place_key(scope)?)?;
+    let place = place.try_cast::<v8::String>().ok()?;
+    Some(cut(scope, place, LONGEST_TEXT))
+}
+
+/// The place in the source that `message` is about, as a line of a stack.
+pub(crate) fn place_of(
+    scope: &v8::PinScope<'_, '_>,
+    message: v8::Local<v8::Message>,
+) -> Option<String> {
+    let line = Line {
+        function: None,
+        script: message
+            .get_script_resource_name(scope)
+            .and_then(|name| name.try_cast().ok()),
+        line: message.get_line_number(scope).filter(|&line| line > 0)?,
+        column: message.get_start_column() + 1,
+    };
+    let mut place = String::new();
+    line.append_to(&mut place, scope);
+    Some(place)
+}
+
+fn stack(
+    scope: &v8::PinScope<'_, '_>,
+    thrown: v8::Local<v8::Value>,
+    message: v8::Local<v8::Message>,
+) -> String {
+    let mut stack = place(scope, thrown).unwrap_or_default();
     if let Some(trace) = message.get_stack_trace(scope) {
         for index in 0..trace.get_frame_count() {
             if let Some(frame) = trace.get_frame(scope, index) {
-                lines.push(Line {
+                let line = Line {
                     function: frame.get_function_name(scope),
                     script: frame.get_script_name(scope),
                     line: frame.get_line_number(),
                     column: frame.get_column(),
-                });
+                };
+                if !line.append_to(&mut stack, scope) {
+                    break;
+                }
             }
         }
     }
-    if let Some(line @ 1..) = message.get_line_number(scope) {
-        let place = Line {
-            function: None,
-            script: message
-                .get_script_resource_name(scope)
-                .and_then(|name| name.try_cast().ok()),
-            line,
-            column: message.get_start_column() + 1,
-        };
-        // If `import()` cannot compile a module, the calls begin at the `import()`, and only this
-        // names the module.
-        let is_known = match (lines.first().map(|first| first.script), place.script) {
-            (None, _) => false,
-            (Some(Some(first)), Some(script)) => first.strict_equals(script.into()),
-            _ => true,
-        };
-        if !is_known {
-            lines.insert(0, place);
-        }
-    }
-    let mut stack = String::new();
-    for line in lines {
-        if !line.append_to(&mut stack, scope) {
-            break;
-        }
+    if stack.is_empty() {
+        return place_of(scope, message).unwrap_or_default();
     }
     stack
 }

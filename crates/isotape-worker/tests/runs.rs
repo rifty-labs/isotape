@@ -174,6 +174,59 @@ fn calls_whose_arguments_together_pass_the_limit_wait() {
     service.end_of(run).assert_value(r#""0,1,2,small""#);
 }
 
+/// The program ends at once, and what it did not send by then is never sent.
+#[test]
+fn no_more_calls_go_out_than_the_limits_allow() {
+    for (host_calls, value_bytes, argument, sent) in [
+        (2, 1 << 20, "1", 2),
+        (8, 1 << 20, "1", 4),
+        (8, 1000, "'x'.repeat(600)", 1),
+    ] {
+        let mut service = Service::new();
+        let run = service.start(&Job {
+            host: &["ask"],
+            host_calls,
+            value_bytes,
+            ..Job::new(&format!(
+                "export default (_, {{ ask }}) => {{ for (let i = 0; i < 4; i++) ask({argument}) }}"
+            ))
+        });
+        for _ in 0..sent {
+            assert!(matches!(service.next(), Message::Call(_)));
+        }
+        let Message::Ended(id, ended) = service.next() else {
+            panic!("a call too many");
+        };
+        assert_eq!(id, run);
+        ended.assert_value("undefined");
+    }
+}
+
+/// The program is stopped in the `then` that reading the answer runs. Two more calls wait then.
+#[test]
+fn a_stopped_program_calls_nothing_more() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        host_calls: 1,
+        wall_ms: 300,
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               Object.defineProperty(Object.prototype, 'then', { get() { while (true) {} } });
+               ask(); ask(); ask();
+               await new Promise(() => {});
+             }",
+        )
+    });
+    let call = service.call_of(run);
+    service.answer(&call, &Model::Object(Vec::new()));
+    let Message::Ended(_, ended) = service.next() else {
+        panic!("a call after the stop");
+    };
+    ended.assert_limit("wall");
+    assert_next_works(service);
+}
+
 #[test]
 fn a_flood_of_calls_fills_the_programs_own_memory() {
     for (value, limit) in [("'x'.repeat(1000)", "memory"), ("1", "memory")] {

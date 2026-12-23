@@ -110,7 +110,7 @@ pub fn serve() -> ! {
     }
     let errors = io::stderr();
     // SAFETY: the process uses no other descriptors and no environment from here on. V8's threads
-    // are the only others, and they do not either. Nothing made an io_uring, a shared mapping of a
+    // and one of the core are the only others, and they do not either. Nothing made an io_uring, a shared mapping of a
     // file or a thread with descriptors of its own.
     let locked =
         unsafe { isotape_sandbox::lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };

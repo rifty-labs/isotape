@@ -2,9 +2,13 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
+use std::io;
+use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use crate::allocator::{self, Budget};
 use crate::codec::Walking;
@@ -17,6 +21,7 @@ use crate::outcome::Limit;
 use crate::program::Program;
 use crate::run::Running;
 use crate::snapshot::Snapshot;
+use crate::sys::{self, Semaphore};
 
 /// What the callbacks below need. They get a raw pointer to it.
 struct Watched {
@@ -57,6 +62,8 @@ impl RunIsolate {
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         configure(&mut isolate);
+        // Not in `configure`: V8 cannot write it into a snapshot.
+        isolate.add_message_listener(nobody_hears);
         isolate.set_slot(ops::Rejected::default());
         isolate.set_slot(Walking::default());
         isolate.set_host_import_module_dynamically_callback(modules::import);
@@ -75,6 +82,10 @@ pub(crate) fn configure(isolate: &mut v8::Isolate) {
     isolate.set_promise_reject_callback(ops::promise_rejected);
     isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 32);
 }
+
+/// An exception that leaves a job reaches no caller. Without a listener V8 prints its text, and a
+/// program must not print through V8: see `printed` in `engine.rs`.
+unsafe extern "C" fn nobody_hears(_: v8::Local<v8::Message>, _: v8::Local<v8::Value>) {}
 
 /// V8 calls this when it is about to go over the heap limit, and also when the allocator has
 /// refused an `ArrayBuffer` and V8 is about to collect garbage for it a last time.
@@ -107,6 +118,70 @@ pub(crate) fn guarded(running: &Arc<Running>, body: impl FnOnce()) {
 /// V8 calls this when an allocation failed for good.
 unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
     lose_this_thread("V8 is out of memory");
+}
+
+/// The run whose thread came to the end of its stack, on its way to [`report_overflows`].
+static OVERFLOWED: AtomicPtr<Running> = AtomicPtr::new(ptr::null_mut());
+static HANDED_OVER: Semaphore = Semaphore::new();
+
+/// Some functions of V8 call themselves without a look at the stack. Linking modules is one: it
+/// follows the names that modules export from each other, and one module can have a hundred
+/// thousand that lead to the next. From now on that costs the program and not the process.
+///
+/// A bound on modules would not do: what counts is modules times names, and V8 does not tell the
+/// names before it links. Measured with 4 MiB of stack: a chain of
+/// `export *` ends it between 11 000 and 12 000 modules, a chain of names in one module between
+/// 14 000 and 30 000, and a rejection that goes up a chain of modules that wait for each other
+/// between 60 000 and 100 000.
+pub(crate) fn catch_overflows() -> io::Result<()> {
+    HANDED_OVER.start();
+    thread::Builder::new()
+        .name("isotape-lost".into())
+        .stack_size(256 * 1024)
+        .spawn(report_overflows)?;
+    sys::catch_overflows(hand_over)
+}
+
+/// Runs in a signal handler, so it only passes on whose thread this is.
+fn hand_over() {
+    let running = RUNNING.try_with(|running| running.try_borrow_mut().ok()?.take());
+    let running = match running.ok().flatten() {
+        Some(running) => Arc::into_raw(running).cast_mut(),
+        None => nobody(),
+    };
+    while OVERFLOWED
+        .compare_exchange(
+            ptr::null_mut(),
+            running,
+            Ordering::Release,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        // The one before is about to be taken.
+        thread::sleep(Duration::from_millis(1));
+    }
+    HANDED_OVER.post();
+}
+
+/// No run can have this address.
+fn nobody() -> *mut Running {
+    ptr::without_provenance_mut(1)
+}
+
+fn report_overflows() {
+    loop {
+        HANDED_OVER.wait();
+        let running = OVERFLOWED.swap(ptr::null_mut(), Ordering::Acquire);
+        if running.is_null() {
+            continue;
+        }
+        if running == nobody() {
+            engine::die("the stack is full, outside any program");
+        }
+        // SAFETY: `hand_over` made it of an `Arc` and left it to us.
+        unsafe { Arc::from_raw(running) }.lose();
+    }
 }
 
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end

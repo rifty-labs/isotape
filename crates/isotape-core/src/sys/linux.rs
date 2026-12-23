@@ -1,6 +1,8 @@
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_char, c_void};
 use std::fs::File;
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
@@ -198,4 +200,154 @@ pub(crate) unsafe fn take_c_output(printed: fn(&[u8]) -> Printer, lose: fn() -> 
             *variable = stream;
         }
     }
+}
+
+/// Wakes a thread from anywhere, a signal handler too.
+pub(crate) struct Semaphore(UnsafeCell<MaybeUninit<libc::sem_t>>);
+
+// SAFETY: threads share it only through `sem_post` and `sem_wait`, which are made for that.
+unsafe impl Sync for Semaphore {}
+
+impl Semaphore {
+    pub(crate) const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::zeroed()))
+    }
+
+    /// Comes before every other call, once.
+    pub(crate) fn start(&'static self) {
+        // SAFETY: the place never moves, and nobody uses it yet.
+        unsafe { libc::sem_init(self.0.get().cast(), 0, 0) };
+    }
+
+    pub(crate) fn post(&'static self) {
+        // SAFETY: `start` came before.
+        unsafe { libc::sem_post(self.0.get().cast()) };
+    }
+
+    /// May return without a `post`.
+    pub(crate) fn wait(&'static self) {
+        // SAFETY: `start` came before.
+        unsafe { libc::sem_wait(self.0.get().cast()) };
+    }
+}
+
+/// How much of the low end of a stack [`guard_stack`] closes. The one page that a thread has by
+/// default is not enough: a function of V8 with a large frame could step over it, into memory of
+/// others.
+const CLOSED_BYTES: usize = 256 * 1024;
+
+/// Below the closed part, for the handler: at the end of a stack there is no room for it.
+const HANDLER_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    /// Where the closed part of this thread's stack begins. 0: it has none.
+    static CLOSED: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Overflow {
+    hand_over: fn(),
+    /// What the process did about such a signal before.
+    before: libc::sigaction,
+}
+
+static OVERFLOW: OnceLock<Overflow> = OnceLock::new();
+
+/// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `hand_over`
+/// and then sleeps for ever, whatever it had begun. Without this the process ends.
+///
+/// `hand_over` runs in a signal handler. The thread may have been inside `malloc` or hold any lock,
+/// so `hand_over` must not allocate and must not take one.
+pub(crate) fn catch_overflows(hand_over: fn()) -> io::Result<()> {
+    // SAFETY: all zeros is a valid `sigaction`, and both calls get valid ones.
+    unsafe {
+        let mut before: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGSEGV, std::ptr::null(), &mut before) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if OVERFLOW.set(Overflow { hand_over, before }).is_err() {
+            return Ok(());
+        }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_fault as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+extern "C" fn on_fault(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
+    let Some(overflow) = OVERFLOW.get() else {
+        return;
+    };
+    // SAFETY: the kernel passes a valid `info`, and a SIGSEGV has an address in it.
+    let address = unsafe { (*info).si_addr() } as usize;
+    let closed = CLOSED.get();
+    if closed == 0 || !(closed..closed + CLOSED_BYTES).contains(&address) {
+        // Not ours. The same instruction runs again, and whoever was there before hears of it.
+        // SAFETY: `before` is what `sigaction` gave us.
+        unsafe { libc::sigaction(libc::SIGSEGV, &overflow.before, std::ptr::null_mut()) };
+        return;
+    }
+    (overflow.hand_over)();
+    loop {
+        let long = libc::timespec {
+            tv_sec: 1 << 30,
+            tv_nsec: 0,
+        };
+        // SAFETY: `long` is valid, and nobody asks how much is left.
+        unsafe { libc::nanosleep(&long, std::ptr::null_mut()) };
+    }
+}
+
+/// Makes this thread one that [`catch_overflows`] covers.
+///
+/// The thread must never end: the C library gives its stack to another one then, closed part and
+/// all. And its stack must be much larger than what this takes from it.
+pub(crate) fn guard_stack() -> io::Result<()> {
+    let check = |error| match error {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    };
+    let mut low = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: the attributes are filled by the first call and given back by the last.
+    unsafe {
+        let mut attributes = std::mem::zeroed();
+        check(libc::pthread_getattr_np(
+            libc::pthread_self(),
+            &mut attributes,
+        ))?;
+        let got = libc::pthread_attr_getstack(&attributes, &mut low, &mut size);
+        libc::pthread_attr_destroy(&mut attributes);
+        check(got)?;
+    }
+    assert!(size > 4 * (HANDLER_BYTES + CLOSED_BYTES), "a small stack");
+    // The C library's own guard is a page, and some versions count it as part of the stack.
+    let handler = low.wrapping_byte_add(4096 - low as usize % 4096);
+    let closed = handler.wrapping_byte_add(HANDLER_BYTES);
+    // SAFETY: this is the end of our own stack, much deeper than we are, so nothing is there, and
+    // it stays there because the thread never ends.
+    unsafe {
+        if libc::mprotect(closed, CLOSED_BYTES, libc::PROT_NONE) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stack = libc::stack_t {
+            ss_sp: handler,
+            ss_flags: 0,
+            ss_size: HANDLER_BYTES,
+        };
+        if libc::sigaltstack(&stack, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Whoever started this process may have blocked it. The kernel ends the process then.
+        let mut signals = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGSEGV);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+    }
+    CLOSED.set(closed as usize);
+    Ok(())
 }

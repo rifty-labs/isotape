@@ -137,6 +137,49 @@ fn modules_are_found_by_their_exact_name() {
     );
 }
 
+/// First the place in the module, then the call of `import()`.
+#[test]
+fn an_error_of_import_says_where_in_the_modules_it_is() {
+    for (text, place) in [
+        ("1;\nvar a 2", "at <anonymous> (NAME:2:7)"),
+        ("import 'nothing'", "at NAME:1:8"),
+        ("import x from 'b' with { type: 'json' }", "at NAME:1:15"),
+        ("\nimport 'deeper'", "at <anonymous> (deeper:1:16)"),
+    ] {
+        for name in ["lib", "main.js"] {
+            for (code, call) in [
+                ("await import('NAME')", "at <anonymous> (main.js:1:1)"),
+                (
+                    "await eval(\"import('NAME')\")",
+                    "at eval (<anonymous>:1:1)",
+                ),
+                (
+                    "try { await import('NAME') } catch (e) { await 0; throw e }",
+                    "at <anonymous> (main.js:1:7)",
+                ),
+            ] {
+                let program = program(&code.replace("NAME", name))
+                    .module(name, text)
+                    .module("b", "")
+                    .module("deeper", "export default ][");
+                let ended = try_run(program).unwrap();
+                let Outcome::Error(error) = &ended.outcome else {
+                    panic!("{ended:?}");
+                };
+                let mut lines = error.stack.lines();
+                assert_eq!(lines.next(), Some(&*place.replace("NAME", name)), "{code}");
+                assert_eq!(lines.next(), Some(call), "{code}");
+            }
+        }
+    }
+    // The program sees nothing of it.
+    let seen = "const e = await import('lib').catch((e) => e);
+                export default [Reflect.ownKeys(e).join(), e.stack.includes('lib')]";
+    try_run(program(seen).module("lib", "import 'nothing'"))
+        .unwrap()
+        .assert_value(r#"["stack,message",false]"#);
+}
+
 /// V8 ends the process if it is asked to run a module that is running.
 #[test]
 fn a_module_may_import_one_that_is_running() {

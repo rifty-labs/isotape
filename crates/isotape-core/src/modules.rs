@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use isotape_protocol::Str;
 
 use crate::codec;
+use crate::guest_error;
 use crate::outcome::GuestError;
 use crate::run::{End, why};
 use crate::text::Text;
@@ -66,8 +67,9 @@ fn modules<'a>(scope: &'a v8::PinScope<'_, '_>) -> &'a Modules {
 
 /// Why a module was not compiled.
 struct Failure {
+    /// The stack of an error is its place in the modules, without the calls that led to an `import()`.
     end: End,
-    /// What V8 threw. It knows its place in the source, which `end` can only tell the service.
+    /// What V8 threw.
     thrown: Option<v8::Global<v8::Value>>,
 }
 
@@ -123,13 +125,18 @@ fn compile<'s>(
     let mut source = v8::script_compiler::Source::new(source, Some(&origin));
     match v8::script_compiler::compile_module(caught, &mut source) {
         Some(module) => Ok(module),
-        None => Err(Failure {
-            thrown: caught
-                .exception()
-                .filter(|_| !caught.has_terminated())
-                .map(|thrown| v8::Global::new(caught, thrown)),
-            end: why(caught),
-        }),
+        None => {
+            let thrown = caught.exception().filter(|_| !caught.has_terminated());
+            let place = caught
+                .message()
+                .and_then(|message| guest_error::place_of(caught, message));
+            let thrown = thrown.map(|thrown| v8::Global::new(caught, thrown));
+            let mut end = why(caught);
+            if let (End::Error(error), Some(place)) = (&mut end, place) {
+                error.stack = place;
+            }
+            Err(Failure { end, thrown })
+        }
     }
 }
 
@@ -283,18 +290,18 @@ pub(crate) fn import<'s>(
             scope.enqueue_microtask(job);
         }
         Err(Failure {
-            thrown: Some(thrown),
-            ..
-        }) => {
-            let thrown = v8::Local::new(scope, thrown);
-            resolver.reject(scope, thrown)?;
-        }
-        Err(Failure {
             end: End::Error(error),
-            ..
+            thrown,
         }) => {
-            let error = error.to_exception(scope)?;
-            resolver.reject(scope, error)?;
+            let thrown = match thrown {
+                Some(thrown) => v8::Local::new(scope, thrown),
+                None => error.to_exception(scope)?,
+            };
+            // An error of `import()` itself has none: its place is the call.
+            if !error.stack.is_empty() {
+                guest_error::set_place(scope, thrown, &error.stack)?;
+            }
+            resolver.reject(scope, thrown)?;
         }
         // V8 goes on with the termination.
         Err(_) => return None,

@@ -360,6 +360,9 @@ pub(crate) fn give_next(scope: &mut v8::PinScope<'_, '_>) -> Result<bool, End> {
         Err(Some(error)) => promise.reject(scope, error),
         Err(None) => None,
     };
+    if calls.running.control.is_stopped() {
+        return Err(End::Stopped);
+    }
     calls.send_waiting(scope);
     Ok(true)
 }

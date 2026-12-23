@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
+use crate::{engine, sys};
+
 /// V8 lets JavaScript use just under 1 MiB of it; the rest is for V8's own and our calls.
 const STACK_BYTES: usize = 4 * 1024 * 1024;
 
@@ -27,6 +29,9 @@ pub(crate) fn run(job: Job) -> io::Result<()> {
         .name("isotape-run".into())
         .stack_size(STACK_BYTES)
         .spawn(move || {
+            if let Err(error) = sys::guard_stack() {
+                engine::die(&format!("the system refused to guard a stack: {error}"));
+            }
             let (sender, jobs) = mpsc::channel::<Job>();
             let mut job = job;
             loop {
@@ -35,10 +40,9 @@ pub(crate) fn run(job: Job) -> io::Result<()> {
                 IDLE.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(sender.clone());
-                match jobs.recv() {
-                    Ok(next) => job = next,
-                    Err(_) => return,
-                }
+                // `sender` lives as long as this loop, so the thread never ends, as `guard_stack`
+                // wants it.
+                job = jobs.recv().expect("we hold a sender ourselves");
             }
         })
         .map(|_| ())

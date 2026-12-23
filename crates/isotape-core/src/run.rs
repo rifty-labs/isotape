@@ -133,7 +133,7 @@ impl Running {
 
     /// Its thread is the one that calls, and cannot go on.
     pub(crate) fn lose(&self) {
-        // First, before any lock: whoever has one may wait for a lock of V8's that this thread keeps.
+        // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
         self.leave();
         if let Some(finish) = self.control.give_up() {
@@ -142,9 +142,7 @@ impl Running {
     }
 
     fn leave(&self) {
-        self.outlet.leaving();
-        // Only now: a run that does not begin says so, and that must come after.
-        heap::leave();
+        heap::leave(|| self.outlet.leaving());
     }
 
     fn end(&self, finish: &Finish) {

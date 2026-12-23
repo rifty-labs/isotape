@@ -41,16 +41,20 @@ fn hostile_job(job: &Job) -> Ended {
 /// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
 /// finishes, and the next one is handed back.
 fn lost(wall_ms: u32, source: &str) -> Ended {
+    lost_job(&Job {
+        wall_ms,
+        ..Job::script(source)
+    })
+}
+
+fn lost_job(job: &Job) -> Ended {
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
         ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
     });
     let call = service.call_of(beside);
-    let first = service.start(&Job {
-        wall_ms,
-        ..Job::script(source)
-    });
+    let first = service.start(job);
     service.leaving();
     let first = service.end_of(first);
     let next = service.run(&Job::script(NEXT));
@@ -204,6 +208,113 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
         "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')",
     ] {
         lost(LONG, source).assert_limit("memory");
+    }
+}
+
+/// V8 follows exported names from module to module, and to other names of the same module, without
+/// a look at the stack. No number of modules is few enough: one is.
+#[test]
+fn a_full_stack_loses_the_program_and_not_its_neighbours() {
+    let renames: String = (0..100_000)
+        .map(|i| format!("export {{ x{} as x{i} }} from 'renames';", i + 1))
+        .collect();
+    let renames = renames + "export let x100000";
+    lost_job(&Job {
+        modules: &[("renames", &renames)],
+        ..Job::new("import { x0 } from 'renames'; export default 1")
+    })
+    .assert_limit("memory");
+
+    const MODULES: usize = 30_000;
+    let names: Vec<String> = (0..MODULES).map(|i| format!("m{i}")).collect();
+    let texts: Vec<String> = (0..MODULES)
+        .map(|i| match i {
+            0 => "export let x".into(),
+            _ => format!("export * from 'm{}'", i - 1),
+        })
+        .collect();
+    let all: String = names
+        .iter()
+        .map(|name| format!("import '{name}';"))
+        .collect();
+    let last = MODULES - 1;
+    let main =
+        format!("await import('all'); const {{ x }} = await import('last'); export default 1");
+    let user = format!("import {{ x }} from 'm{last}'");
+    let mut modules: Vec<(&str, &str)> = vec![("all", &all), ("last", &user)];
+    modules.extend(
+        names
+            .iter()
+            .zip(&texts)
+            .map(|(name, text)| (&**name, &**text)),
+    );
+    lost_job(&Job {
+        modules: &modules,
+        heap_mib: 512,
+        ..Job::new(&main)
+    })
+    .assert_limit("memory");
+}
+
+/// The stack V8 watches itself: an exception, and nothing is lost.
+#[test]
+fn a_long_chain_of_modules_is_an_error_of_the_program() {
+    let names: Vec<String> = (0..20_000).map(|i| format!("m{i}")).collect();
+    let texts: Vec<String> = (1..=20_000).map(|i| format!("import 'm{i}'")).collect();
+    let mut modules: Vec<(&str, &str)> = Vec::new();
+    modules.extend(
+        names
+            .iter()
+            .zip(&texts)
+            .map(|(name, text)| (&**name, &**text)),
+    );
+    modules.push(("m20000", ""));
+    for code in ["import 'm0'; export default 1", "await import('m0')"] {
+        hostile_job(&Job {
+            modules: &modules,
+            heap_mib: 512,
+            ..Job::new(code)
+        })
+        .assert_error("RangeError: Maximum call stack size exceeded");
+    }
+}
+
+/// We read what V8 prints before it ends the process, see `printed` in `engine.rs`. By itself V8
+/// prints the words of a program too, if an exception leaves a job of its own.
+#[test]
+fn no_words_of_a_program_end_the_process() {
+    for thrown in [
+        "new Error('Fatal')",
+        "Object.assign(new Error(), { name: 'Fatal' })",
+        "Object.assign(new Error(), { stack: 'Fatal' })",
+        "(function Fatal() { return new Error('no') })()",
+        "'Fatal JavaScript invalid size error 5'",
+        "'\\n\\n#\\n# Fatal error with no security impact:\\n# '",
+        "{ toString() { return 'Fatal' } }",
+        "Symbol('Fatal')",
+    ] {
+        let left = format!(
+            "const boom = () => {{ throw ({thrown}) }};
+             class Species {{ constructor(give) {{ give(boom, boom) }} }}
+             for (const make of [() => Promise.resolve(1), () => Promise.reject(1)]) {{
+               const promise = make();
+               promise.constructor = {{ [Symbol.species]: Species }};
+               promise.then(() => 1, () => 1);
+             }}
+             await new Promise((done) => isotape.startTimer(done, 0));
+             export default 'alive'"
+        );
+        hostile_job(&Job::new(&left)).assert_value("\"alive\"");
+        for code in [
+            format!("throw ({thrown})"),
+            format!("Promise.reject({thrown}); await new Promise(() => {{}})"),
+            format!(
+                "isotape.startTimer(() => {{ throw ({thrown}) }}, 0); await new Promise(() => {{}})"
+            ),
+        ] {
+            let ended = hostile_job(&Job::new(&code));
+            assert!(matches!(ended.outcome, Outcome::Error(_)), "{ended:?}");
+        }
     }
 }
 
@@ -737,6 +848,8 @@ fn a_value_may_be_as_large_as_the_limit_and_no_larger() {
         // Half of the heap: there is no room for anything as long beside it.
         "new Array(12e6).fill(1)",
         "const o = {}; for (let i = 0; i < 1e5; i++) o['k' + i] = i; o",
+        // The text of every index beside it would fill the heap.
+        "const o = {}; for (let i = 0; i < 2e6; i++) o[i] = i; o",
         "let a = 1; for (let i = 0; i < 60; i++) a = [a, a]; a",
         "2n ** (2n ** 27n)",
     ] {

@@ -386,7 +386,9 @@ export interface Limits {
   all the same, and its process takes no new runs. The others in it have 10 seconds to finish; those that do
   not are `'lost'`.
 - **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
-  the program alone. The run still reports `'memory'`, and its process ends as above. How far
+  the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
+  modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
+  until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How far
   memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
 - V8 also holds memory neither limit counts, such as compiled WebAssembly. A process that grows far

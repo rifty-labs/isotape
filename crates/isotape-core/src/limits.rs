@@ -61,6 +61,9 @@ pub struct Limits {
     pub output_bytes: usize,
     /// The size of the largest value that may leave the isolate, and of the arguments of all host
     /// calls in flight together. Default: 8 MiB.
+    ///
+    /// V8 lists the keys of an object before we can count them. An object with so many that the
+    /// list does not fit the heap, 8 million in 128 MiB, ends in the heap limit instead.
     pub value_bytes: u32,
     /// Host calls in flight at once. More wait, on the program's heap. At least 1. Default: 64.
     pub host_calls: usize,
