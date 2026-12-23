@@ -75,7 +75,8 @@ What readers check, in both languages with the same error name:
   that is not 0, and bytes after the end are errors. NaN is always the one NaN: V8 gives some bit
   patterns of it a meaning of their own.
 - **Long keys.** V8 hashes a name longer than 16,383 units by its length alone and compares it with every
-  other of that length, so the work grows with the square of their number. The writers refuse one too.
+  other of that length in the service, also those of earlier messages and other programs. No charge on one
+  message bounds that, so such a key is an error. The writers refuse one too.
 - **Keys.** `__proto__` and other names of `Object.prototype` are defined as own properties, never
   assigned. A key that comes twice has its last value at its first place, as in `JSON.parse`.
 

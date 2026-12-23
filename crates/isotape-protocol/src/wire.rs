@@ -7,7 +7,7 @@ pub const MAX_STRING_UNITS: usize = (1 << 29) - 24;
 /// The writer and the reader both ask here, and nowhere else is a name judged.
 ///
 /// V8 hashes a name of more than 16,383 units by its length alone and compares it with every other
-/// of that length: a value full of them would stop the service.
+/// of that length, also those of earlier messages: no charge on one message bounds that.
 pub fn name_charge(units: usize, two_byte: bool) -> Option<usize> {
     (units <= 16_383).then_some(128 + if two_byte { units * 2 } else { units })
 }

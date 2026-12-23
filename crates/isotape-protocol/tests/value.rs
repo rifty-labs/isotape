@@ -221,7 +221,8 @@ fn a_value_over_the_limit_is_not_written() {
     }
 }
 
-/// V8 hashes a longer name by its length alone, and many of them stop the service.
+/// V8 hashes a longer name by its length alone, and many of them, in however many messages, stop the
+/// service.
 #[test]
 fn a_key_longer_than_16_383_characters_does_not_cross() {
     for char in ["a", "Ω"] {

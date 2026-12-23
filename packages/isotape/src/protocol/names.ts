@@ -8,7 +8,7 @@
  * the reader both ask here.
  *
  * V8 hashes a name of more than 16,383 units by its length alone and compares it with every other of that
- * length: a value full of them would stop the service.
+ * length, also those of earlier messages: no charge on one message bounds that.
  */
 export function nameCharge(units: number, wide: boolean): number | undefined {
   return units <= 16_383 ? 128 + (wide ? units * 2 : units) : undefined;
