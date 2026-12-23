@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProtocolError, ValueError } from "../../src/protocol/errors.ts";
@@ -42,9 +42,30 @@ function refusal(value: unknown): string {
   assert.fail("was accepted");
 }
 
+function isInvalidDate(value: unknown): value is Date {
+  return types.isDate(value) && Object.getPrototypeOf(value) === Date.prototype && Number.isNaN(value.getTime());
+}
+
+/** Where both have an invalid date, `expected` gets that of `actual`. */
+function shareInvalidDates(actual: object, expected: object): void {
+  if (ArrayBuffer.isView(expected)) return;
+  for (const key of Object.keys(expected)) {
+    const [left, right] = [actual, expected].map((side) => Object.getOwnPropertyDescriptor(side, key)?.value as unknown);
+    if (isInvalidDate(left) && isInvalidDate(right)) Object.defineProperty(expected, key, { value: left });
+    else if (left instanceof Object && right instanceof Object) shareInvalidDates(left, right);
+  }
+}
+
+/** `deepEqual`, for which two invalid dates differ in Node 24.14.1, but not in 24.16.0. */
+function assertSame(actual: unknown, expected: unknown): void {
+  const sides = [{ value: actual }, { value: expected }] as const;
+  shareInvalidDates(...sides);
+  assert.deepEqual(...sides);
+}
+
 for (const { name, bytes, size, value } of vectors.values) {
   test(`vector: ${name}`, () => {
-    assert.deepEqual(decode(hex(bytes)), build(value));
+    assertSame(decode(hex(bytes)), build(value));
     assert.equal(encode(build(value)).toString("hex"), hex(bytes).toString("hex"));
     assert.equal(measure(hex(bytes)).size, size);
   });
@@ -53,7 +74,7 @@ for (const { name, bytes, size, value } of vectors.values) {
 for (const { name, bytes, value } of vectors.alsoRead) {
   test(`vector, only read: ${name}`, () => {
     const read = decode(hex(bytes));
-    assert.deepEqual(read, build(value));
+    assertSame(read, build(value));
     // `deepEqual` does not look at the order of keys.
     assert.deepEqual(encode(read), encode(build(value)));
   });
@@ -70,7 +91,7 @@ test("random values arrive as they were", () => {
   const { count, random } = cases(20_000);
   for (let i = 0; i < count; i++) {
     const value = random.value(4);
-    assert.deepEqual(decode(encode(value)), value);
+    assertSame(decode(encode(value)), value);
   }
 });
 
@@ -87,7 +108,7 @@ test("damaged bytes give a value or a ProtocolError", () => {
       if (!(error instanceof ProtocolError)) throw error;
       continue;
     }
-    assert.deepEqual(decode(encode(value)), value);
+    assertSame(decode(encode(value)), value);
   }
   assert.deepEqual(Object.getOwnPropertyNames(Object.prototype).sort(), ownNames);
 });
