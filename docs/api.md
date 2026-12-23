@@ -775,7 +775,8 @@ It works as in a browser, with these differences:
 - Types stay in the process after the program has ended, and so does the code V8 makes for calls from
   WebAssembly to JavaScript that run often, and a note for each pair of an imported signature and a number of
   parameters of the function given for it. When there is too much of any, isotape replaces the process. Runs
-  that are in it finish.
+  that are in it finish. Until then the types of earlier programs can take about 1 MiB from the heap of a run that
+  uses WebAssembly.
 - An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
   value that can leave the program: a result or an argument with one in it is a `TypeError`.
 
