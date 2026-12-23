@@ -59,8 +59,9 @@ impl Snapshot {
     /// The operations on `isotape` can be stored in it but not called: they belong to a run.
     ///
     /// Then it runs an empty program from the snapshot, to be sure that programs can start. That
-    /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`]. A snapshot too large
-    /// for any program fails with [`Error::SnapshotHeap`].
+    /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`].
+    ///
+    /// V8 ends the process if the source leaves more than about 1 GiB.
     pub fn build(source: &str) -> Result<Self, Error> {
         engine::start();
         // On a thread of its own: V8 wants isolates on one thread to nest, and the caller may
