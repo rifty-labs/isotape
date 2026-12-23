@@ -9,7 +9,7 @@ import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
 import { Kind, writeHello } from "../src/protocol/messages.ts";
 import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
-import { Random } from "./protocol/random.ts";
+import { pattern, Random } from "./protocol/random.ts";
 
 const [, , service, seed, notes] = process.argv;
 const random = new Random(Number(seed) + process.pid);
@@ -23,9 +23,8 @@ interface Run {
   readonly functions: number;
   readonly hostCalls: number;
   readonly valueBytes: number;
-  /** Calls without an answer, with the size of their argument. */
-  readonly open: Map<number, number>;
-  called: boolean;
+  /** Calls without an answer. */
+  readonly open: Map<number, { readonly size: number; readonly seed: number }>;
   cancelled: boolean;
 }
 
@@ -47,6 +46,12 @@ const ignoresCancel = random.below(8) === 0;
 function wrong(what: string): void {
   appendFileSync(notes!, `${what}\n`);
 }
+
+process.on("uncaughtException", (error: NodeJS.ErrnoException) => {
+  // What the system refuses is its own doing: it closes its pipes. The rest is what it cannot read.
+  if (error.syscall === undefined) wrong(`a worker cannot read what it is sent: ${error}`);
+  process.exit(1);
+});
 
 // Frames of different runs take turns, those about one run stay in order.
 const queues = new Map<number, Buffer[]>();
@@ -90,44 +95,64 @@ function pump(): void {
 }
 
 /** A value that says whose it is, and from which the service can make it again to compare. */
-function valueOf(run: Run | undefined): { readonly value: unknown; readonly size: number } {
+function valueOf(run: Run, fn?: number, length = random.below(12) === 0 ? 200_000 : 0) {
   const seed = random.below(2 ** 31);
-  const large = random.below(12) === 0 ? new Uint8Array(200_000).fill(seed % 256) : undefined;
-  const value = { token: run?.token ?? "nobody's", seed, any: new Random(seed).value(3), large };
+  const value = { token: run.token, seed, fn, length, any: new Random(seed).value(3), large: pattern(length) };
   const writer = new Writer();
   writer.begin();
   writeValue(writer, value, () => undefined);
-  return { value, size: readValue(new Reader(writer.finish().subarray(HEADER_BYTES)), Infinity).size };
+  return { value, seed, size: readValue(new Reader(writer.finish().subarray(HEADER_BYTES)), Infinity).size };
 }
 
 const write = (writer: Writer, value: unknown) => writeValue(writer, value, () => undefined);
 
-function call(run: Run, over: { readonly id?: number; readonly fn?: number; readonly keep?: number } = {}): void {
-  const { value, size } = valueOf(run);
-  const used = [...run.open.values()].reduce((sum, size) => sum + size, 0);
-  if (!deaf && used + size > run.valueBytes) return;
+interface Call {
+  readonly id?: number;
+  readonly fn?: number;
+  /** Of the bytes in its argument. */
+  readonly length?: number;
+  /** How many of its pieces are sent. */
+  readonly keep?: number;
+  /** Also if the arguments of all open calls are too large then. */
+  readonly anyway?: boolean;
+}
+
+function call(run: Run, over: Call = {}): void {
+  const fn = over.fn ?? random.below(run.functions);
+  const { value, seed, size } = valueOf(run, fn, over.length);
+  const used = [...run.open.values()].reduce((sum, { size }) => sum + size, 0);
+  if (!deaf && over.anyway !== true && used + size > run.valueBytes) return;
   const id = over.id ?? nextCall++;
-  run.open.set(id, size);
-  run.called = true;
+  run.open.set(id, { size, seed });
   send(Kind.call, run.id, (writer) => {
     writer.varint(id);
-    writer.varint(over.fn ?? random.below(run.functions));
+    writer.varint(fn);
     write(writer, value);
   }, over.keep);
 }
 
 /** `outcome` writes the outcome; then come output with the run's token, and times. */
-function end(run: Run, outcome: (writer: Writer) => void, keep?: number): void {
+function end(run: Run, outcome: (writer: Writer) => void, more = ""): void {
   runs.delete(run.id);
   over.push(run);
   send(Kind.ended, run.id, (writer) => {
     outcome(writer);
-    writer.bytes(Buffer.from(`${run.token} out`));
+    writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
     writer.u8(random.below(2));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
-  }, keep);
+  });
+}
+
+/** The first byte of a message that is to have so many. */
+function begin(run: Run, kind: number, length: number): void {
+  const header = Buffer.alloc(HEADER_BYTES + 1);
+  header.writeUInt16LE(kind, 0);
+  header.writeUInt16LE(1, 2);
+  header.writeUInt32LE(run.id, 4);
+  header.writeUInt32LE(length, 8);
+  output.write(header);
 }
 
 const nothing = (outcome: number, ...rest: number[]) => (writer: Writer) => writer.raw(Uint8Array.of(outcome, ...rest));
@@ -175,7 +200,16 @@ const attacks: ((run: Run) => void)[] = [
     for (let i = 0; i <= run.hostCalls; i++) call(run);
   },
   (run) => send(Kind.call, run.id, (writer) => (writer.varint(nextCall++), writer.varint(0), write(writer, new Uint8Array(run.valueBytes)))),
-  // Endings that are not so.
+  // Each fits, all together do not. At once, or the first has its answer before the next one is there.
+  (run) => {
+    for (let i = 0; i < 3; i++) call(run, { length: run.valueBytes >> 1, anyway: true });
+    for (const frame of queues.get(run.id)!) output.write(frame);
+    queues.delete(run.id);
+  },
+  // The end in the middle of a call.
+  (run) => (call(run, { length: 200_000, keep: 1 }), finish(run)),
+  // Endings that are not so, or have too much output.
+  (run) => end(run, nothing(2, 0), "x".repeat(10_000)),
   (run) => end(run, nothing(3)),
   (run) => end(run, nothing(4)),
   (run) => end(run, nothing(5, 100, 100)),
@@ -184,26 +218,18 @@ const attacks: ((run: Run) => void)[] = [
   (run) => end(run, nothing(99)),
   () => send(Kind.unavailable, 0, (writer) => (writer.u8(random.below(2)), writer.string("\x1b[2J no"))),
   () => send(Kind.hello, 0, writeHello),
-  // Pieces without the rest, of as many runs as there are.
+  // Pieces without the rest: of as many runs as there are, of a message that is too large, of two messages of a run.
   () => {
-    for (const run of runs.values()) {
-      const size = random.pick([run.valueBytes, run.valueBytes >> 1]);
-      const header = Buffer.alloc(HEADER_BYTES + 1);
-      header.writeUInt16LE(random.pick([Kind.call, Kind.ended]), 0);
-      header.writeUInt16LE(1, 2);
-      header.writeUInt32LE(run.id, 4);
-      header.writeUInt32LE(size, 8);
-      output.write(header);
-    }
+    for (const run of runs.values()) begin(run, random.pick([Kind.call, Kind.ended]), run.valueBytes >> random.below(2));
   },
+  (run) => begin(run, random.pick([Kind.call, Kind.ended]), 4 * run.valueBytes),
+  (run) => (begin(run, Kind.ended, run.valueBytes), begin(run, Kind.call, run.valueBytes)),
   () => output.write(Buffer.from(Array.from({ length: 1 + random.below(40) }, () => random.below(256)))),
   () => (output.write(Buffer.alloc(1 + random.below(HEADER_BYTES - 1), Kind.call)), setImmediate(() => process.exit())),
   // It leaves, goes on with the runs it has, and hands back what comes.
   () => leave(),
-  () => leave(),
   // It stops reading for good, or for a moment.
   () => input.pause(),
-  () => (input.pause(), (deaf = true)),
   () => (input.pause(), (deaf = true)),
   () => (input.pause(), setTimeout(() => input.resume(), random.below(50))),
   () => closeSync(1),
@@ -255,7 +281,9 @@ input.on("data", (chunk: Buffer) =>
           return;
         }
         run.cancelled = true;
-        if (!ignoresCancel) finish(run);
+        if (ignoresCancel) return;
+        if (random.below(3) === 0) attack(run);
+        else finish(run);
       }
     }
   }),
@@ -269,13 +297,14 @@ function onStart(id: number, message: Reader): void {
   const functions = message.varint();
   for (let i = 0; i < functions; i++) message.string(0);
   if (message.position % 2 === 1) message.u8();
-  const { token } = readValue(message, Infinity).value as { token: string };
+  const { token, begins, large } = readValue(message, Infinity).value as { token: string; begins: string; large?: Uint8Array };
+  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
   const of = token.split(",")[0]!;
   tenant ??= of;
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
-  if (texts.get(code)?.includes(of) !== true) wrong(`a run of ${of} gets another one's text`);
-  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), called: false, cancelled: false };
+  if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
+  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false };
   if (leaving && random.below(4) > 0) return end(run, nothing(8));
   runs.set(id, run);
   if (greeted) act(run);
@@ -285,11 +314,17 @@ function onAnswer(id: number, message: Reader): void {
   const run = runs.get(id) ?? over.find((run) => run.id === id);
   const call = message.varint();
   if (loose.has(call)) return void run?.open.delete(call);
+  const seed = run?.open.get(call)?.seed;
   if (run === undefined || !run.open.delete(call)) return wrong("it gets an answer it did not wait for");
   const type = message.u8();
   if (type === 2) return;
-  const token = type === 1 ? message.string(0) : (readValue(message, Infinity).value as { token: string }).token;
-  if (token !== run.token) wrong(`${run.token} gets an answer for ${token}`);
+  const answer = type === 1
+    ? { token: message.string(0), seed: (message.u8(), message.f64()) }
+    : (readValue(message, Infinity).value as { token: string; seed: number; large?: Uint8Array });
+  if (answer.token !== run.token) wrong(`${run.token} gets an answer for ${answer.token}`);
+  else if (answer.seed !== seed) wrong(`${run.token} gets the answer to another call`);
+  const { large } = answer as { large?: Uint8Array };
+  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
   if (runs.has(id)) act(run);
 }
 
@@ -302,5 +337,5 @@ setTimeout(() => {
     pump();
   }, 1);
 }, random.below(10));
-// A real one would live on. This one ends with its test, also when that is killed.
+// A real one would live on. This one ends with its test, also when that is killed, unless it is stopped then.
 setInterval(() => process.ppid === Number(service) || process.exit(), 200);

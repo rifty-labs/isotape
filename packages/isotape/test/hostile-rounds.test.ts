@@ -12,13 +12,16 @@ import { isDeepStrictEqual } from "node:util";
 import { ErrorForGuest, IsotapeError, type HostContext, type RunResult } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import type { WorkerProcess } from "../src/process.ts";
+import { writeValue } from "../src/protocol/value.ts";
+import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
 import { watchSteps } from "./holds.ts";
-import { cases, Random } from "./protocol/random.ts";
+import { cases, limit, pattern, Random } from "./protocol/random.ts";
 
 const RUNS = 60;
 const LARGE = 1 << 20;
 const HOST_CALLS = 4;
-const STORE = 8 << 20;
+const large = pattern(LARGE);
 
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
 const notes = join(folder, "notes");
@@ -39,14 +42,30 @@ interface Counts {
   readonly ends: Record<string, number>;
 }
 
+/** To compare values: for `isDeepStrictEqual` two invalid dates differ in Node 24.14.1, but not in 24.16.0. */
+function bytesOf(value: unknown): Buffer {
+  const writer = new Writer();
+  writer.begin();
+  writeValue(writer, value, () => undefined);
+  return writer.finish().subarray(HEADER_BYTES);
+}
+
+interface FromWorker {
+  readonly token: string;
+  readonly seed: number;
+  /** The place of the function it calls. */
+  readonly fn?: number;
+  readonly any: unknown;
+  readonly length: number;
+  readonly large: Uint8Array;
+}
+
 /** What the worker made with `valueOf` for this run, or what is wrong with it. */
 function check(value: unknown, token: string): string | undefined {
-  const { token: of, seed, any, large } = value as { token: string; seed: number; any: unknown; large?: Uint8Array };
+  const { token: of, seed, any, length, large } = value as FromWorker;
   if (of !== token) return `${token} gets what is for ${of}`;
-  if (!isDeepStrictEqual(any, new Random(seed).value(3))) return `${token} gets a value that was changed`;
-  if (large !== undefined && !(large.length === 200_000 && large.every((byte) => byte === seed % 256))) {
-    return `${token} gets bytes that were changed`;
-  }
+  if (!bytesOf(any).equals(bytesOf(new Random(seed).value(3)))) return `${token} gets a value that was changed`;
+  if (Buffer.compare(large, pattern(length)) !== 0) return `${token} gets bytes that were changed`;
   return undefined;
 }
 
@@ -58,6 +77,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     maxRunsPerTenant: 1 + random.below(5),
     idleProcessMs: random.pick([0, 50, 60_000]),
   }), worker(seed));
+  const largeTexts = random.pick([2, 6]);
   const results: Promise<void>[] = [];
   let open = 0;
 
@@ -66,13 +86,15 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     const token = `${tenant}, run ${i}`;
     const controller = new AbortController();
     let [calls, atWork] = [0, 0];
-    const host = async (value: unknown, context: HostContext): Promise<unknown> => {
+    const host = (fn: number) => async (value: unknown, context: HostContext): Promise<unknown> => {
       calls++;
       counts.calls++;
       if (context.tenant !== tenant) wrong.push(`${token} is called in the name of ${context.tenant}`);
+      const { token: of, seed, fn: named } = value as FromWorker;
+      if (named !== fn) wrong.push(`${token}: function ${named} is called, and ${fn} runs`);
       const run = [...pool.state.runs].find((run) => run.request === request);
       if (run === undefined || run.settled) wrong.push(`${token} is called after its end`);
-      else if ((value as { token: string }).token === "a guess") {
+      else if (of === "a guess") {
         // The worker may guess the number of its next run. It must not be believed before it has that run.
         if (run.start?.sent !== true) wrong.push(`${token} is called before it was sent`);
       } else {
@@ -81,28 +103,30 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
       }
       if (++atWork > HOST_CALLS) wrong.push(`${token} has more than \`hostCalls\` calls at work`);
       try {
-        if (random.below(2) === 0) await sleep(random.below(10));
+        if (random.below(2) === 0) await sleep(random.pick([1, 5, 50]));
         switch (random.below(12)) {
           case 0:
-            throw new ErrorForGuest(token);
+            throw new ErrorForGuest(token, { code: seed });
           case 1:
-            throw new Error("internal");
+            throw new Error(token);
           case 2:
-            return { token, large: new Uint8Array(LARGE) };
+            return { token, seed, large };
           case 3:
             return () => {};
           default:
-            return { token };
+            return { token, seed };
         }
       } finally {
         atWork--;
       }
     };
+    // Three programs for each tenant, and now and then a large one of its own.
+    const begins = `// ${tenant}, program ${random.below(largeTexts) === 0 ? token : random.below(3)};`;
     const request = readRunOptions({
       tenant,
-      code: `// ${tenant}${random.below(6) === 0 ? ` ${i}${"x".repeat(3 << 20)}` : ""}`,
-      input: { token, large: random.below(8) === 0 ? new Uint8Array(LARGE) : undefined },
-      host: { one: host, two: host },
+      code: begins.includes(token) ? begins.padEnd(3 << 20, "x") : begins,
+      input: { token, begins, large: random.below(8) === 0 ? large : undefined },
+      host: { one: host(0), two: host(1) },
       signal: controller.signal,
       limits: { wallMs: random.pick([50, 5000]), hostCalls: HOST_CALLS, valueBytes: LARGE, outputBytes: 1000 },
     });
@@ -123,10 +147,14 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
       if (result.status === "cancelled" && !controller.signal.aborted) wrong.push(`${token} was not cancelled by anybody`);
       if (result.status === "lost" && !/^[\x20-\x7e]{1,500}$/.test(result.reason)) wrong.push(`${token}: odd reason`);
       const { stdout, stderr } = result.output;
-      if (stdout !== "" && !(stdout === `${token} out` && stderr === `${token} err`)) {
+      const hasOutput = result.status !== "lost" && result.status !== "cancelled";
+      if ((hasOutput || stdout !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {
         wrong.push(`${token} gets the output ${stdout}`);
       }
-      if (result.hostErrors.length > 16) wrong.push(`${token} has ${result.hostErrors.length} host errors`);
+      for (const { error } of result.hostErrors) {
+        // Or it returned a function, which cannot cross.
+        if (!(error instanceof IsotapeError) && (error as Error).message !== token) wrong.push(`${token} gets the host error ${error}`);
+      }
     };
     const refused = (error: unknown) => {
       settled(error instanceof IsotapeError ? error.code : "other");
@@ -139,19 +167,6 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     if (random.below(4) === 0) setTimeout(() => controller.abort(), random.below(200));
   };
 
-  const look = () => {
-    for (const { state } of pool.state.processes) {
-      if (state.wasEnded) continue;
-      let bytes = 0;
-      for (const { frames, next } of state.outbox) {
-        for (const frame of frames.slice(next)) for (const piece of frame) bytes += piece.length;
-      }
-      // The store, and for each run its programs, its input and the answers to its open calls.
-      const most = 2 * STORE + state.runs.size * (STORE + (1 + HOST_CALLS) * 1.1 * LARGE);
-      if (bytes > most) wrong.push(`${bytes} bytes wait for one process with ${state.runs.size} runs`);
-    }
-  };
-
   t.after(async () => {
     // Only after a failure is anything left. Nobody waits for the time limits then.
     for (const process of [...pool.state.processes]) process.end();
@@ -160,17 +175,18 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   for (let i = 0; i < RUNS; i++) {
     start(i);
     if (random.below(2) === 0) await sleep(random.below(30));
-    look();
   }
   // First they go on for as long as something happens. Then it is later than every limit: the wall limit, 30 seconds to
   // read and 10 to end. Whatever a process does, one that has a run is ended then. So each turn settles a run or hands
   // it on, at most three times.
   for (let turns = 0; open > 0; ) {
+    t.signal.throwIfAborted();
     const before = [open, counts.calls, pool.state.processes.size];
     await sleep(50);
-    look();
     if (wrong.length > 0) return;
     if (!isDeepStrictEqual(before, [open, counts.calls, pool.state.processes.size])) continue;
+    const isDone = ({ idle, state }: WorkerProcess) => idle && state.isReady && !state.wasEnded;
+    if ([...pool.state.processes].every(isDone)) throw new Error(`${open} runs do not end, and no process has them`);
     const later = performance.now() + 60_000;
     for (const process of [...pool.state.processes]) {
       if (!process.state.isReady || process.state.wasEnded) continue;
@@ -187,7 +203,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   if (existsSync(notes)) wrong.push(...readFileSync(notes, "utf8").trimEnd().split("\n"));
 }
 
-test("a worker taken over reaches no other run, and none stays open", { timeout: 120_000 }, async (t) => {
+test("a worker taken over reaches no other run, and none stays open", limit(120_000), async (t) => {
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(12);
   const seen = watchSteps(t);

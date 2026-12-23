@@ -6,7 +6,7 @@ import type { TestContext } from "node:test";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
+import { ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
@@ -132,9 +132,8 @@ export function broken(pool: Pool): string[] {
       const { hostCalls, valueBytes, outputBytes } = run.request.limits;
       must(calls + run.unsent <= hostCalls, "more calls are open than `hostCalls`");
       must(callsSize <= valueBytes, "the arguments of open calls are larger than `valueBytes`");
-      // One call and the end, each with some room for what is not value or output.
-      const most = 2 * valueBytes + outputBytes + CALL_ROOM + ENDED_ROOM;
-      must(partialBytes <= most, "messages of a run that arrive in pieces have more room than its limits");
+      // One message, and the end has the most room. A call and the end cannot both be on their way.
+      must(partialBytes <= valueBytes + outputBytes + ENDED_ROOM, "messages of a run that arrive in pieces have more room than its limits");
     }
     for (const { kind, id, bytes } of session.partial) {
       // `hello`, `unavailable` and `leaving` are about no run.
