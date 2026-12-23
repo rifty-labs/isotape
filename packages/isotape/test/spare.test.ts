@@ -102,15 +102,16 @@ test("nothing stands ready before the first run", time, async (t) => {
   assert.equal(started.length, 1, "that of the setup");
 });
 
-test("the next one is not started before the first run in the last one has ended", time, async (t) => {
+test("the next one is not started before the first runs in the last one have ended", time, async (t) => {
   // The pool looks once a second whether that takes too long, and here it never does.
   t.mock.timers.enable({ apis: ["setInterval"] });
   const { run, held, started, spare } = open(t);
   await run("a");
   await spare();
   const b = await held("b");
-  // Others go on meanwhile.
+  // Others go on meanwhile, also of the same tenant.
   await run("a");
+  await run("b");
   await quiet();
   assert.equal(started.length, 2);
   b.end();

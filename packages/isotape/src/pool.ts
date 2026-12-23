@@ -277,9 +277,9 @@ export class Pool implements Owner, HeldOwner {
 
   /**
    * Whether it is time to start a spare process. That stops the event loop for as long as the system takes, so it
-   * waits for a moment when no run is about to start, and not even the first one of a tenant's process still goes on:
-   * whoever has just been given the spare one does not pay for the next. `isLate` leaves out the last, or long runs
-   * would put it off.
+   * waits for a moment when no run is about to start, and the first ones in each tenant's process are over: whoever
+   * has just been given the spare one does not pay for the next. `isLate` leaves out the last, or long runs would put it
+   * off.
    */
   #wantsSpare(isLate: boolean): boolean {
     const { maxProcesses, idleProcessMs, shared } = this.#options;
@@ -287,9 +287,7 @@ export class Pool implements Owner, HeldOwner {
     if (shared || this.#closing !== undefined || this.#spare !== undefined) return false;
     if (this.#sparesLost >= MOST_SPARES_LOST || performance.now() - this.#lastStart >= idleProcessMs) return false;
     if (this.#processes.size === 0 || this.#processes.size >= maxProcesses || this.#turns.line.size > 0) return false;
-    for (const { isReady, taken, idle } of this.#processes) {
-      if (!isReady || (!isLate && taken === 1 && !idle)) return false;
-    }
+    for (const { isReady, isNew } of this.#processes) if (!isReady || (isNew && !isLate)) return false;
     return true;
   }
 
