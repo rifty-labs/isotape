@@ -488,13 +488,13 @@ fn it_cannot_reach_inherited_descriptors() {
 }
 
 fn neighbours(_: &[String]) {
-    for fd in 20..25 {
+    for fd in 19..25 {
         // SAFETY: nothing in this process uses these numbers.
         assert_eq!(unsafe { libc::dup2(2, fd) }, fd);
     }
-    // Not in order, and one of them twice.
-    // SAFETY: both are open, and nothing closes them.
-    lock(&[23, 22, 23].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    // Not in order, one of them twice, and a single one between two of them.
+    // SAFETY: all are open, and nothing closes them.
+    lock(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
     let mut about = [0_u64; 32];
     let into = about.as_mut_ptr() as u64;
     let open = (0..64).filter(|fd| call(libc::SYS_fstat, [*fd, into, 0, 0, 0, 0]).is_ok());
@@ -502,7 +502,7 @@ fn neighbours(_: &[String]) {
 }
 
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
-    run("neighbours", &[]).assert_ok("[0, 1, 2, 22, 23]\n");
+    run("neighbours", &[]).assert_ok("[0, 1, 2, 20, 22, 23]\n");
 }
 
 fn a_low_descriptor_limit_and_any_name_are_fine() {

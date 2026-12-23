@@ -53,7 +53,9 @@
 //! could go on using it:
 //!
 //! - an io_uring: the kernel may take orders from its memory and open files for it;
-//! - a file mapped shared and writable: map a stored snapshot private or read-only;
+//! - a file opened for writing and mapped shared, even if only for reading: `mprotect` makes
+//!   the memory writable later, and the file with it. Map a stored snapshot private, or open it
+//!   for reading only;
 //! - a thread with a table of descriptors of its own (`unshare(CLONE_FILES)`).
 //!
 //! After the lock, read and write kept descriptors with `Read::read` and `Write::write`.
@@ -154,9 +156,9 @@ use std::os::fd::BorrowedFd;
 ///
 /// Nothing reads or changes the environment on another thread during the call.
 ///
-/// The process has no io_uring, no file mapped shared and writable, and no thread with its own
-/// table of descriptors. The lock would not cover them; see "When to call it" in the
-/// [crate's documentation](crate).
+/// The process has no io_uring, no shared mapping of a file that was opened for writing, and no
+/// thread with its own table of descriptors. The lock would not cover them; see "When to call
+/// it" in the [crate's documentation](crate).
 pub unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     // SAFETY: the contract is the same.
