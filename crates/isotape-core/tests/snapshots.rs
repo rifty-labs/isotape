@@ -193,6 +193,38 @@ fn a_setup_has_all_that_a_program_finds() {
     assert_eq!(String::from_utf8_lossy(&ended.stderr), "missing nothing\n");
 }
 
+/// Printing reads the values through V8, also those that need a serializer. None of that is left in the state,
+/// and what was made in the setup prints the same in a program. `deep` prints while the stack is full, where V8
+/// does not know the places of the calls.
+#[test]
+fn a_setup_prints_causes_and_stacks_as_a_program_does() {
+    let source = "// one
+        globalThis.kept = [new Error('a', { cause: new RangeError('b') }), new Number(5), new String('it')];
+        globalThis.show = () => { for (const value of [kept[0], kept]) console.log(value) };
+        globalThis.deep = () => { let count = 0;
+          const f = () => { try { return f() + 1 } catch (error) { if (count++ < 20) console.log(error); throw error } };
+          try { f() } catch {} };
+        clearInterval(null); clearTimeout(); clearInterval(setInterval(show, 1000));
+        show(); deep();";
+    let ended = prepare(Setup::new(source).limits(small()));
+    assert!(
+        matches!(ended.outcome, Outcome::Environment(_)),
+        "{ended:?}"
+    );
+    let printed = String::from_utf8(ended.stdout).unwrap();
+    let begin = "Error: a\n    at <anonymous> (setup.js:2:28)\n    cause: [RangeError: b]\n\
+                 [ [Error: a] { cause: [RangeError: b] }, [Number: 5], [String: 'it'] ]\n";
+    assert!(printed.starts_with(begin), "{printed}");
+    assert!(printed.contains("\n    at f (setup.js)\n"), "{printed}");
+
+    let program = Program::new("show(); deep(); export default 1").snapshot(&state(source));
+    let ended = try_run(program).unwrap();
+    ended.assert_value("1");
+    let printed = String::from_utf8(ended.stdout).unwrap();
+    assert!(printed.starts_with(begin), "{printed}");
+    assert!(printed.contains("\n    at f (setup.js)\n"), "{printed}");
+}
+
 /// A helper that waits a moment before it does something clears the last timer it has started, also when
 /// that one was the setup's and is long over.
 #[test]
