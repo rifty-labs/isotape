@@ -167,7 +167,8 @@ enum Meaning {
 
 fn meaning(text: &[u8], after_header: bool) -> Meaning {
     // V8 begins with it, after some of these. The trusted code of a snapshot can get a text of its
-    // own printed, but V8 puts a name before that.
+    // own printed. V8 puts a name before that, but a long text comes in pieces, and a piece that
+    // happened to begin with this word would end the process.
     let words = text.iter().position(|byte| !b"\n# ".contains(byte));
     let says_fatal = words.is_some_and(|at| text[at..].starts_with(b"Fatal"));
     if after_header && text.starts_with(TOO_LONG) {

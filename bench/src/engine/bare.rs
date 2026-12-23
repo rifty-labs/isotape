@@ -30,6 +30,7 @@ impl Side for Bare {
     }
 
     fn program(&self, _: &Scenario, source: &str) -> String {
+        assert!(source.is_ascii(), "the baseline knows one kind of string");
         source.into()
     }
 
@@ -48,14 +49,45 @@ impl Side for Bare {
             install(scope, &self.operations);
         }
 
-        let source = v8::String::new(scope, source).expect("the source fits a string");
-        let script = v8::Script::compile(scope, source, None).expect("the program compiles");
-        let value = script.run(scope).expect("the program runs");
-        if value.is_undefined() {
+        // ASCII needs no decoding, neither here nor in isotape.
+        let text = v8::NewStringType::Normal;
+        let source = v8::String::new_from_one_byte(scope, source.as_bytes(), text)
+            .expect("the source fits a string");
+        let name = v8::String::new(scope, "main.js").expect("a short string");
+        let origin = v8::ScriptOrigin::new(
+            scope,
+            name.into(),
+            0,
+            0,
+            false,
+            0,
+            None,
+            false,
+            false,
+            true, // a module
+            None,
+        );
+        let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+        let module =
+            v8::script_compiler::compile_module(scope, &mut source).expect("the program compiles");
+        module
+            .instantiate_module(scope, |_, _, _, _| None)
+            .expect("the program imports nothing");
+        let evaluated = module.evaluate(scope).expect("V8 gives a promise");
+        assert!(
+            evaluated.cast::<v8::Promise>().state() == v8::PromiseState::Fulfilled,
+            "the program did not run to its end"
+        );
+        let exports = module.get_module_namespace().cast::<v8::Object>();
+        let key = v8::String::new(scope, "default").expect("a short string");
+        let result = exports
+            .get(scope, key.into())
+            .expect("reading an export runs no code");
+        if result.is_undefined() {
             return None;
         }
-        let json = v8::json::stringify(scope, value).expect("the result can be JSON");
-        Some(json.to_rust_string_lossy(scope))
+        assert!(result.is_string(), "a program gives JSON or nothing");
+        Some(result.to_rust_string_lossy(scope))
     }
 }
 
@@ -185,9 +217,9 @@ mod tests {
     use super::*;
 
     #[test]
-    #[should_panic(expected = "the program runs")]
+    #[should_panic(expected = "the program did not run to its end")]
     fn a_program_that_throws_is_not_taken_for_one_without_a_result() {
         let scenario = &crate::scenarios::all()[0];
-        Bare::start(scenario).run(&"throw 1".into());
+        Bare::start(scenario).run(&"throw 1; export default undefined".into());
     }
 }

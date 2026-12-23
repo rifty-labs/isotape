@@ -1,0 +1,37 @@
+//! For isotape's own tests on a system without a sandbox, such as macOS: the worker, going on where
+//! `isotape-worker` refuses. Hostile programs that break out of V8 own the user who runs this, so it
+//! is a program of its own: no feature, option or variable makes `isotape-worker` do the same.
+//!
+//! It must never be shipped. Only the feature `unlocked-for-tests` makes cargo build it, which is off by
+//! default: a plain `cargo build` or `cargo install` does not know it.
+
+mod end;
+mod outbox;
+mod serve;
+
+use std::os::fd::BorrowedFd;
+
+use isotape_sandbox::Unavailable;
+
+fn main() {
+    serve::serve(lock_if_there_is_one)
+}
+
+/// Where isotape has a sandbox this takes it, and refuses to go on if it fails.
+///
+/// # Safety
+///
+/// That of [`isotape_sandbox::lock_down`].
+unsafe fn lock_if_there_is_one(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+    // SAFETY: the caller promises the same.
+    match unsafe { isotape_sandbox::lock_down(keep) } {
+        Err(Unavailable::Platform) => {
+            eprintln!(
+                "isotape: THIS WORKER HAS NO SANDBOX. It is only for isotape's own tests: never give \
+                 it a program you do not trust"
+            );
+            Ok(())
+        }
+        done => done,
+    }
+}

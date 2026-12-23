@@ -1,0 +1,122 @@
+{
+  "format": 2,
+  "not_valid_because": [
+    "an example with invented numbers"
+  ],
+  "started": "2026-01-01T00:00:00Z",
+  "commit": "0000000000000000000000000000000000000000",
+  "platform": "linux-x86_64",
+  "rustc": "rustc 1.0.0",
+  "machine": {
+    "processor": "A Processor",
+    "processors_to_use": 8,
+    "power": "cpu0/cpufreq/scaling_governor performance, cpufreq/boost 1",
+    "system": "Linux 1.0"
+  },
+  "plan": {
+    "launches": 3,
+    "warm_up_samples": 30,
+    "samples_per_turn": 10,
+    "processes_per_turn": 2
+  },
+  "limits": {
+    "others_processors": 0.25,
+    "load_average": 1.0,
+    "launches_thrown_away": 20
+  },
+  "load": {
+    "load_average": 0.5,
+    "others": {
+      "busy_processors": 0.010593643813711773,
+      "stolen_processors": 0.01
+    }
+  },
+  "launches_thrown_away": 1,
+  "others_at_most": {
+    "busy_processors": 0.1,
+    "stolen_processors": 0.01
+  },
+  "builds": [
+    {
+      "v8_crate": "1.0.0",
+      "v8_features": [
+        "default"
+      ],
+      "v8_archive_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "v8": [
+        {
+          "version": "1.0",
+          "flags": [
+            "--a-flag"
+          ],
+          "cache_tag": 1,
+          "heap_ceiling_bytes": 17179869184
+        },
+        {
+          "version": "1.0",
+          "flags": [
+            "--a-flag"
+          ],
+          "cache_tag": 1,
+          "heap_ceiling_bytes": 17179869184
+        },
+        {
+          "version": "1.0",
+          "flags": [
+            "--a-flag"
+          ],
+          "cache_tag": 1,
+          "heap_ceiling_bytes": 17179869184
+        },
+        {
+          "version": "1.0",
+          "flags": [],
+          "cache_tag": 2,
+          "heap_ceiling_bytes": 17179869184
+        }
+      ],
+      "uncounted_malloc": false,
+      "scenarios": [
+        {
+          "id": "empty",
+          "title": "fresh isolate, empty program",
+          "samples_per_launch": 80,
+          "sides": [
+            {
+              "name": "bare V8",
+              "launch_medians_ns": [
+                5000000.0,
+                5010000.0,
+                4990000.0
+              ]
+            },
+            {
+              "name": "bare V8 again",
+              "launch_medians_ns": [
+                5010000.0,
+                5000000.0,
+                4990000.0
+              ]
+            },
+            {
+              "name": "isotape-core",
+              "launch_medians_ns": [
+                6000000.0,
+                6010000.0,
+                5990000.0
+              ]
+            },
+            {
+              "name": "bare V8, default flags",
+              "launch_medians_ns": [
+                4500000.0,
+                4510000.0,
+                4490000.0
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

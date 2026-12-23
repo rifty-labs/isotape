@@ -4,7 +4,8 @@ The harness runs the same program twice: with the least code around V8 that give
 isotape. What isotape takes longer is its **overhead**. That is the figure to look at. The milliseconds
 themselves say something about one machine only.
 
-It is not part of the test suite. CI only checks that it compiles and that every scenario runs.
+It is not part of the test suite. CI judges no times: it checks that the harness compiles, that every scenario
+runs, and that a virtual Mac is refused.
 
 ## Run it
 
@@ -14,8 +15,9 @@ cargo run -p isotape-bench
 
 Needs linux-x64 or macOS-arm64, a commit without local changes, no `config.toml` for cargo
 (`~/.cargo/config.toml`, or `.cargo/config.toml` in the repository or above it), and a quiet machine: close
-everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once with pointer compression
-in V8 and once without, measures all scenarios for some minutes, prints the table and writes it to `results/`.
+everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once
+with pointer compression in V8 and once without, measures all scenarios for some minutes, prints the table and
+writes it to `results/`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
@@ -67,11 +69,11 @@ the same machine, one right after the other, and compare their overheads.
 
 ## The scenarios
 
-Both sides run the same source text, and every result is checked. isotape takes modules, so it gets the text as
-`export default JSON.stringify(…)`, or `export default undefined` for the empty program; the baseline runs it as a script and makes the JSON after it. Unless it says otherwise, the time goes
-from handing over the program to holding its result as JSON text. It includes making the isolate and its
-context, compiling, running, and taking the isolate down again. V8 is already started, and so is isotape's
-thread.
+Both sides run the same source text, and every result is checked. The text is a module,
+`export default JSON.stringify(…)`, or `export default undefined` for the empty program. Unless it says
+otherwise, the time goes from handing over the program to holding its result as JSON text. It includes making
+the isolate and its context, compiling and linking the module, running it, reading its export, and taking the
+isolate down again. V8 is already started, and so is isotape's thread.
 
 | Scenario | What it includes | What it leaves out |
 |---|---|---|
@@ -93,6 +95,13 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
+- Known gap: the line does not show what two more flags cost, because no scenario does what they change.
+  `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
+  `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
+  for more than 9 locales.
+- It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
+  does without what isotape adds for programs that import modules, wait for promises or fail: a table of
+  modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
@@ -112,24 +121,31 @@ What the baseline does:
   checked again for every start. A disturbed one is thrown away and repeated; the 21st ends the run without a
   result. A virtual machine has to report stolen time for this. A virtual Mac does not, and the harness refuses
   it. WSL2 is said not to either; the harness cannot tell, so do not measure there.
-- **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. If the system says after a
-  start that it slows the machine down because of heat, that start is thrown away, and the harness waits until
-  the machine has cooled down. On Linux it only writes down the governor.
+- **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. It
+  says so at once, before it builds anything, and looks again after every start. If the system says after a
+  start that it slows the machine down because of heat, that start is thrown away, and the harness waits up
+  to 5 minutes for the machine to cool down. On Linux it only writes down how the processors are set (driver,
+  governor, preference, highest frequency in kHz, boost), under the names these settings have in
+  `/sys/devices/system/cpu`, and whether a laptop was plugged in at the end of the run and what its battery
+  did, as `/sys/class/power_supply` has it. Look at that yourself before you use a result.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in
   `src/main.rs`; the hash is in the result.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
-  version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
-  about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. This
+  version, pointer compression and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
+  about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. The
+  tag leaves out `--no-concurrent-recompilation` and `--no-concurrent-sparkplug`: for these two a result has
+  only the harness's word. That V8 knows every flag at all is a test in `isotape-core`. All this
   matters because the `v8` crate keeps the libraries of all feature sets in one file: two builds in one target
   directory can link the wrong one without a word. Each build here has its own directory.
 
 ## Results
 
-`results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit, the V8
-version, its features and flags, the processor and the operating system. The `.txt` next to it is the table, made from the `.json`.
-Commit both, unedited, in a commit of their own. `src/report.rs` describes the fields.
+`results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit,
+the V8 version, its features and flags, the processor, the operating system, how much was measured and what
+counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
+of their own. `src/report.rs` describes the fields; `src/format-2.json` is an example with invented numbers.
 
 ## Add to it
 
