@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -376,38 +377,36 @@ pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessa
     };
     let mut list = list.borrow_mut();
     match event {
-        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => list.promises.push(promise),
-        // Kept until the last job is done, handled ones would hold their reasons in memory.
-        // Looking for each one takes too long if there are many, so they go once they may be
-        // half of the list.
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
+            let position = list.next;
+            list.next += 1;
+            list.positions.insert(promise, position);
+        }
+        // Let go of it now: until the last job is done it would keep its reason in memory.
         v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
-            list.handled += 1;
-            if list.handled * 2 > list.promises.len() {
-                list.handled = 0;
-                // V8 marks this one as handled only after this call.
-                list.promises.retain(|other| {
-                    *other != promise && !v8::Local::new(scope, other).has_handler()
-                });
-            }
+            list.positions.remove(&promise);
         }
         _ => {}
     }
 }
 
-/// Promises rejected without a handler since the last look, oldest first.
+/// Promises rejected without a handler since the last look.
 #[derive(Default)]
 pub(crate) struct Rejected(RefCell<RejectedList>);
 
 #[derive(Default)]
 struct RejectedList {
-    promises: Vec<v8::Global<v8::Promise>>,
-    /// How many got a handler since handled ones were last removed.
-    handled: usize,
+    /// Where each stands in the order they were rejected in. A program may handle them in any
+    /// order, and each must be quick to find.
+    positions: HashMap<v8::Global<v8::Promise>, u64>,
+    next: u64,
 }
 
 impl Rejected {
-    /// Some of them may have a handler by now.
+    /// Oldest first.
     pub(crate) fn take(&self) -> Vec<v8::Global<v8::Promise>> {
-        self.0.take().promises
+        let mut promises: Vec<_> = self.0.take().positions.into_iter().collect();
+        promises.sort_unstable_by_key(|(_, position)| *position);
+        promises.into_iter().map(|(promise, _)| promise).collect()
     }
 }

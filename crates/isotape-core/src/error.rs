@@ -15,8 +15,8 @@ pub enum Error {
     /// is 4 GiB per process. Each counts with its limit, not with what it uses. Wait until one
     /// ends, lower the limits, or use another process.
     NoHeapLeft { asked: usize, left: usize },
-    /// [`Limits::heap_bytes`] is too small to start a program from the snapshot. The smallest
-    /// program can run with `needed`; add what yours takes.
+    /// [`Limits::heap_bytes`] is too small to start a program from the snapshot. An empty
+    /// program was run with `needed`; add what yours takes.
     SnapshotHeap { needed: usize, limit: usize },
     /// The snapshot holds more bytes in `ArrayBuffer`s than
     /// [`Limits::array_buffer_bytes`] allows. Allow at least `needed`.

@@ -309,6 +309,19 @@ fn a_rejection_that_was_handled_is_not_kept() {
          })()",
     );
     assert_value(&report, "\"done\"");
+    // Also while another one waits for its handler.
+    let report = hostile(
+        LONG,
+        "(async () => {
+           const waits = Promise.reject(0);
+           try { await Promise.reject(new Uint8Array(40 << 20)) } catch {}
+           await 0;
+           const length = new Uint8Array(40 << 20).length;
+           waits.catch(() => {});
+           return length;
+         })()",
+    );
+    assert_value(&report, "41943040");
 }
 
 /// If each handler meant a search through all rejections, this would reach the wall time.

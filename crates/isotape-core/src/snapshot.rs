@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -30,8 +31,8 @@ use crate::{Error, engine, uncounted};
 ///
 /// V8 cannot store everything. When it meets something it cannot store or load again, such as
 /// an `Intl` object, a frozen `globalThis` or a changed `Error.stackTraceLimit`, it ends the
-/// process with a message. That happens in [`build`](Self::build), which also loads the
-/// snapshot once, and not later in a run.
+/// process with a message. That happens in [`build`](Self::build), which also starts
+/// from the snapshot, and not later in a run.
 ///
 /// The source finds no `SharedArrayBuffer`, `WebAssembly` or `Temporal`, and not the newest
 /// functions such as `Iterator.concat`: V8 adds them when a program starts. It must not define
@@ -58,7 +59,8 @@ impl Snapshot {
     /// The operations on `isotape` can be stored in it but not called: they belong to a run.
     ///
     /// Then it runs an empty program from the snapshot, to be sure that programs can start. That
-    /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`].
+    /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`]. A snapshot too large
+    /// for any program fails with [`Error::SnapshotHeap`].
     pub fn build(source: &str) -> Result<Self, Error> {
         engine::start();
         // On a thread of its own: V8 wants isolates on one thread to nest, and the caller may
@@ -80,21 +82,32 @@ impl Snapshot {
     /// that until it starts. V8 can report a full heap before the limit is reached if it has
     /// spent much time collecting garbage, so a number alone is not enough.
     fn prove_needs(&mut self) -> Result<(), Error> {
+        let most = Limits {
+            heap_bytes: Limits::MAX_HEAP_BYTES,
+            ..Limits::default()
+        };
         loop {
+            let tried = self.needs.heap_bytes;
             let limits = Limits {
-                heap_bytes: Limits::heap_bytes_for_old(self.needs.heap_bytes),
+                heap_bytes: Limits::heap_bytes_for_old(tried).min(most.heap_bytes),
                 array_buffer_bytes: self.needs.array_buffer_bytes,
                 wall_time: Duration::MAX,
                 ..Limits::default()
             };
-            if limits.heap_bytes > Limits::MAX_HEAP_BYTES {
-                // No run can have that much, and `check` says so.
-                return Ok(());
-            }
             let empty = Program::new("").snapshot(self).limits(limits);
+            // Refused here if it needs more than any run can have.
             match Worker::new().run(&empty)?.outcome {
-                Outcome::Limit(Limit::Heap) => self.needs.heap_bytes += self.needs.heap_bytes / 16,
-                _ => return Ok(()),
+                Outcome::Value(_) => return Ok(()),
+                Outcome::Error(error) => return Err(Error::SnapshotSource(error)),
+                Outcome::Limit(Limit::Heap) => {
+                    let more = tried + tried / 16;
+                    let room = most.old_heap_bytes();
+                    self.needs.heap_bytes = if tried < room { more.min(room) } else { more };
+                }
+                Outcome::Limit(_) => {
+                    let error = io::ErrorKind::OutOfMemory.into();
+                    return Err(Error::System("memory to start from the snapshot", error));
+                }
             }
         }
     }
