@@ -225,7 +225,7 @@ fn a_value_over_the_limit_is_not_written() {
 /// service.
 #[test]
 fn a_key_longer_than_16_383_characters_does_not_cross() {
-    for char in ["a", "Ω"] {
+    for (char, width) in [("a", 1), ("Ω", 2)] {
         let named = |length| {
             object(vec![
                 ("b", Model::Null),
@@ -235,6 +235,10 @@ fn a_key_longer_than_16_383_characters_does_not_cross() {
         let longest = named(16_383);
         let bytes = encode(&longest, u32::MAX).unwrap();
         assert_eq!(decode(&bytes).as_ref(), Ok(&longest));
+        assert_eq!(size(&longest), 160 + 129 + 40 + 128 + width * 16_383 + 40);
+        // The limit is that of names, not of strings.
+        let string = Model::String(units(&char.repeat(16_384)));
+        assert_eq!(size(&string), 40 + width * 16_384);
 
         let list = object(vec![("list", Model::Array(vec![named(16_384)]))]);
         let Err(EncodeError::Refused(refusal)) = encode(&list, u32::MAX) else {

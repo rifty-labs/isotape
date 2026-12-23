@@ -283,9 +283,12 @@ test("text and bytes over the limit are not made", (t) => {
 });
 
 test("a key longer than 16,383 characters does not cross", () => {
-  for (const char of ["a", "Ω"]) {
+  for (const [char, width] of [["a", 1], ["Ω", 2]] as const) {
     const longest = { [char.repeat(16_383)]: 1 };
     assert.deepEqual(decode(encode(longest)), longest);
+    assert.equal(measure(encode(longest)).size, 160 + 128 + width * 16_383 + 40);
+    // The limit is that of names, not of strings.
+    assert.equal(measure(encode(char.repeat(16_384))).size, 40 + width * 16_384);
     const problem = "has a key longer than 16,383 characters. Put long text in a value.";
     assert.equal(refusal({ a: 0, list: [{ b: 0, [char.repeat(16_384)]: 1 }] }), `\`list[0]\` ${problem}`);
   }
