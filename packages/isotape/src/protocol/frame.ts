@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { ProtocolError, ValueError } from "./errors.ts";
-import { HEADER_BYTES, MAX_U32 } from "./wire.ts";
+import { byteLength, HEADER_BYTES, MAX_U32 } from "./wire.ts";
 
 /** Where a longer message is cut, so that with its header a frame is 64 KiB. */
 export const MAX_PAYLOAD = 64 * 1024 - HEADER_BYTES;
@@ -28,19 +28,21 @@ export function cutMessage(kind: number, id: number, message: Buffer): Frame[] {
 
 /** Cuts a body without such room, such as shared bytes. Copies nothing. */
 export function cutBody(kind: number, id: number, body: Uint8Array): Frame[] {
-  return cut(kind, id, body, body.length);
+  return cut(kind, id, body, byteLength(body));
 }
 
-function cut(kind: number, id: number, body: Uint8Array, total: number): Frame[] {
+/** `rest` is what is left of the `total` bytes of the message. */
+function cut(kind: number, id: number, rest: Uint8Array, total: number): Frame[] {
   const frames: Frame[] = [];
+  const length = byteLength(rest);
   let start = 0;
   do {
-    const payload = body.subarray(start, start + MAX_PAYLOAD);
+    const payload = rest.subarray(start, start + MAX_PAYLOAD);
     const header = Buffer.allocUnsafe(HEADER_BYTES);
     writeHeader(header, kind, id, payload.length, total);
     frames.push([header, payload]);
     start += payload.length;
-  } while (start < body.length);
+  } while (start < length);
   return frames;
 }
 

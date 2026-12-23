@@ -198,10 +198,12 @@ impl<R: Read> FrameReader<R> {
             return Err(Violation::TooLarge.into());
         }
         let mut body = std::mem::take(&mut self.body);
-        // At most twice what has arrived, whatever `total` says, and never more than `total`.
-        let missing = header.total as usize - body.len();
-        if body.capacity() - body.len() < self.left {
-            body.reserve_exact(missing.min(body.len().max(self.left)));
+        // Twice the room there was, so at most twice what has arrived, whatever `total` says, and
+        // never more than `total`.
+        let needed = body.len() + self.left;
+        if body.capacity() < needed {
+            let room = needed.max(2 * body.capacity()).min(header.total as usize);
+            body.reserve_exact(room - body.len());
         }
         self.read_to_end(&mut body)?;
         if self.left > 0 {
@@ -226,6 +228,10 @@ impl<R: Read> FrameReader<R> {
 impl<R: Read> Read for FrameReader<R> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
         let most = into.len().min(self.left);
+        if most == 0 {
+            // `BufReader` would wait for the next frame.
+            return Ok(0);
+        }
         let read = self.pipe.read(&mut into[..most])?;
         self.left -= read;
         Ok(read)

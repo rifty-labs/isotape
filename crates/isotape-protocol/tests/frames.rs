@@ -213,6 +213,31 @@ fn a_payload_can_be_read_where_it_belongs() {
     assert_eq!(last, [false, true]);
 }
 
+/// Else `io::copy` of one frame waits until the other side sends the next.
+#[test]
+fn a_payload_ends_without_a_look_at_the_pipe() {
+    struct Open(Cursor<Vec<u8>>);
+    impl Read for Open {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(into)? {
+                0 => panic!("waits for the next frame"),
+                read => Ok(read),
+            }
+        }
+    }
+    for body in [&b"abc"[..], b""] {
+        let mut wire = Vec::new();
+        for frame in frames(6, 1, body) {
+            frame.write_to(&mut wire).unwrap();
+        }
+        let mut reader = FrameReader::new(Open(Cursor::new(wire)));
+        reader.next_frame().unwrap();
+        let mut place = [0; 8];
+        assert_eq!(reader.read(&mut place).unwrap(), body.len());
+        assert_eq!(reader.read(&mut place).unwrap(), 0);
+    }
+}
+
 #[test]
 fn headers_that_lie_are_refused() {
     let with = |mut header: Vec<u8>, payload: usize| {

@@ -130,8 +130,8 @@ On top of that:
 - **Growth.** A buffer that is too small is replaced by one twice as large, and what is in it copied: less
   than twice the message's length in all. In the service it starts with 64 KiB; in the worker the core can
   give one that has room.
-- **The worker reads the pipe through a buffer of 16 KiB.** What arrives together with a header, so a small
-  message as a whole and up to 16 KiB of a full frame, is copied once more out of it.
+- **The worker reads the pipe through a buffer of 16 KiB.** What it asks of the pipe in smaller pieces is
+  copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **Bigints** go through a copy of their words: in the worker both ways, in the service when read, and as
   hexadecimal text when the service writes one.
 

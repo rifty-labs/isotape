@@ -155,6 +155,27 @@ fn the_hot_path_allocates_only_the_message() {
     // The read buffer, the table of unfinished messages, and 7 for the body: 1, 2, 4 … 40 frames.
     assert_eq!(calls, 9, "receiving 40 frames");
 
+    // Also when the frames are of uneven length: each new buffer is twice the one before.
+    let lengths = [30_000, 1, 30_000, 1, 1, 60_002];
+    let total: u32 = 1_000_000;
+    let mut wire = Vec::new();
+    for length in lengths {
+        wire.extend([1, 0]);
+        wire.extend((length as u16).to_le_bytes());
+        wire.extend(1_u32.to_le_bytes());
+        wire.extend(total.to_le_bytes());
+        wire.extend(vec![0; length]);
+    }
+    let (_, calls, _) = count(|| {
+        let mut reader = FrameReader::new(Cursor::new(&wire));
+        for _ in lengths {
+            let header = reader.next_frame().unwrap().unwrap();
+            assert!(reader.body(header, u32::MAX).unwrap().is_none());
+        }
+    });
+    // Again two, and for the body 30 000, 60 000, 120 000 and 240 000.
+    assert_eq!(calls, 6, "receiving uneven frames");
+
     // A header is free to announce 4 GiB. Room is made for what arrives.
     let large = vec![0; 5 * MAX_PAYLOAD];
     let mut wire = Vec::new();

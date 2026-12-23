@@ -84,6 +84,13 @@ test("both ways of cutting give the same bytes, and copy nothing", () => {
   }
 });
 
+test("a body has its real length, whatever `length` says", () => {
+  const body = Object.defineProperty(new Uint8Array([4, 5, 6]), "length", { value: 1 });
+  assert.deepEqual(Buffer.concat(cutBody(1, 2, body).flat()), Buffer.concat([header(1, 3, 2, 3), Buffer.from([4, 5, 6])]));
+  const long = Object.defineProperty(new Uint8Array(MAX_PAYLOAD + 1), "length", { value: 1 });
+  assert.equal(cutBody(1, 2, long).length, 2);
+});
+
 test("a message in one chunk is not copied, any other is copied once", (t) => {
   const small = Buffer.concat([header(1, 3, 1, 3), Buffer.from("abc"), header(1, 0, 2, 0)]);
   const allocate = t.mock.method(Buffer, "allocUnsafeSlow");

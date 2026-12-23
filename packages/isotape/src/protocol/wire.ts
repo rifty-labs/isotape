@@ -55,7 +55,8 @@ export class Writer {
 
   #grow(needed: number): void {
     const written = this.#position - this.#start;
-    const size = needed <= SLAB_BYTES ? SLAB_BYTES : Math.max(needed, written * 2);
+    // Twice the room this message had: then all copies of it together are less than twice its length.
+    const size = needed <= SLAB_BYTES ? SLAB_BYTES : Math.max(needed, (this.#buffer.length - this.#start) * 2);
     const next = Buffer.allocUnsafeSlow(size);
     this.#buffer.copy(next, 0, this.#start, this.#position);
     this.#buffer = next;

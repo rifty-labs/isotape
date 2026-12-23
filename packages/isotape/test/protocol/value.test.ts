@@ -280,6 +280,32 @@ test("a long message makes the buffer grow by doubling", (t) => {
   assert.equal(calls, 4);
 });
 
+test("a message grown by uneven pieces is copied less than twice", (t) => {
+  const writer = new Writer();
+  writer.begin();
+  const allocate = Buffer.allocUnsafeSlow;
+  t.after(() => (Buffer.allocUnsafeSlow = allocate));
+  const sizes: number[] = [];
+  Buffer.allocUnsafeSlow = (size) => {
+    sizes.push(size);
+    return allocate(size);
+  };
+  const pieces = [new Uint8Array(65_518), new Uint8Array(65_536), 8192, new Uint8Array(131_080), 0.5];
+  writeValue(writer, pieces, () => undefined);
+  // What is copied into a buffer is no more than the one before held.
+  for (const [i, size] of sizes.entries()) assert.ok(size >= 2 * (sizes[i - 1] ?? 65_536), sizes.join(" "));
+
+  // The next message grows by the room it had, not by the size of the buffer it began in.
+  const other = new Writer();
+  other.begin();
+  writeValue(other, new Array(10_000).fill(0.5), () => undefined);
+  other.finish();
+  sizes.length = 0;
+  other.begin();
+  writeValue(other, new Uint8Array(100_000), () => undefined);
+  assert.deepEqual(sizes, [other.finish().length]);
+});
+
 test("bytes have their real length, whatever `length` says", () => {
   // The buffer still holds text of the message before: none of it may go out.
   assert.throws(() => encode({ text: "x".repeat(100), bad: new Map() }), ValueError);
