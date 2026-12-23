@@ -10,14 +10,12 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use v8::MapFnTo;
 
 use crate::codec::Walking;
-use crate::control::Control;
 use crate::run::{RunState, uncaught};
 use crate::timers::Callback;
 use crate::{encoding, output, sys};
@@ -25,7 +23,7 @@ use crate::{encoding, output, sys};
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
 /// The names on the global object. The order is that of the numbers in a snapshot.
-const GLOBALS: [&str; 11] = [
+pub(crate) const GLOBALS: [&str; 11] = [
     "isotape",
     "console",
     "setTimeout",
@@ -186,6 +184,16 @@ fn natives() -> &'static [Native] {
     })
 }
 
+/// What a stored state counts on: the globals and the functions in their order. It knows both by their
+/// numbers.
+pub(crate) fn names() -> Vec<&'static str> {
+    let functions = natives().iter().flat_map(|native| match native.kind {
+        Kind::Method(name) | Kind::Getter(name) => [native.global, name],
+        Kind::Itself | Kind::Constructor => [native.global, ""],
+    });
+    GLOBALS.into_iter().chain(functions).collect()
+}
+
 /// Every native address a snapshot may hold. The same list, in the same order, goes to the
 /// isolate that writes a snapshot and to the one that starts from it; it is built from
 /// [`natives`], so one of those cannot be missing.
@@ -212,8 +220,7 @@ pub(crate) fn external_references() -> Cow<'static, [v8::ExternalReference]> {
     Cow::Borrowed(&references.0)
 }
 
-/// Puts the globals into a new context. A program, or a snapshot's source, may delete and replace
-/// them.
+/// Puts the globals into a new context. A program, or a setup, may delete and replace them.
 pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     for (number, name) in GLOBALS.iter().enumerate() {
@@ -342,8 +349,7 @@ fn is_stopped(scope: &v8::PinScope<'_, '_>) -> bool {
         .is_some_and(|state| state.borrow().running.control.is_stopped())
 }
 
-/// The state of the run, or an exception for the program if there is none: what an operation did while
-/// a snapshot is built would end up in every program started from it.
+/// The state of the run, or of the setup. An exception if neither runs code yet.
 pub(crate) fn with_state<R>(
     scope: Scope<'_, '_, '_>,
     operation: &str,
@@ -352,8 +358,7 @@ pub(crate) fn with_state<R>(
     if let Some(state) = scope.get_slot::<RefCell<RunState>>() {
         return Some(body(&mut state.borrow_mut()));
     }
-    let message =
-        format!("{operation} works only in a running program, not while a snapshot is built");
+    let message = format!("{operation} works only while a program or a setup runs");
     throw(scope, v8::Exception::error, &message);
     None
 }
@@ -613,8 +618,6 @@ pub(crate) unsafe extern "C" fn left_a_job(
     let thrown = uncaught(scope, thrown);
     if let Some(state) = scope.get_slot::<RefCell<RunState>>() {
         state.borrow().running.control.fail(thrown);
-    } else if let Some(control) = scope.get_slot::<Rc<Control>>() {
-        control.fail(thrown);
     }
 }
 

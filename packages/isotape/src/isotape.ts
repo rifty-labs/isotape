@@ -1,6 +1,7 @@
 import { workerBinary } from "./binary.ts";
-import type { PreparedEnvironment, SharedBytes } from "./later.ts";
-import { notYet, readCloseOptions, readPoolOptions, readRunOptions } from "./options.ts";
+import type { PreparedEnvironment } from "./environment.ts";
+import type { SharedBytes } from "./later.ts";
+import { notYet, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
 import { Pool } from "./pool.ts";
 import type { CloseOptions, IsotapeOptions, PrepareOptions, RunOptions, RunResult } from "./types.ts";
 
@@ -22,9 +23,9 @@ export class Isotape {
     }
   }
 
-  /** Not built yet: rejects. */
-  prepare(_options: PrepareOptions): Promise<PreparedEnvironment> {
-    return Promise.reject(notYet("`prepare`"));
+  /** Runs your own setup code once, in a process of its own, and stores the state it leaves. */
+  async prepare(options: PrepareOptions): Promise<PreparedEnvironment> {
+    return this.#pool.prepare(readPrepareOptions(options));
   }
 
   /** Not built yet: rejects. */

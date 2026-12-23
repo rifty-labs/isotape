@@ -1,15 +1,17 @@
 /** Who runs where, and when: with the real worker. */
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
-import { Isotape, type IsotapeOptions, type Limits, type RunOptions } from "isotape";
+import { Isotape, type IsotapeOptions, type Limits, type PreparedEnvironment, type RunOptions } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
+import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
 
@@ -53,6 +55,30 @@ test("in `shared-process` all have one", time, async (t) => {
   const results = await Promise.all(["a", "b", "c", "a"].map((tenant) => run(tenant, { input: tenant })));
   assert.deepEqual(results.map((result) => result.status === "ok" && result.value), ["a", "b", "c", "a"]);
   assert.equal(workers().length, 1);
+});
+
+test("only in `shared-process` all clocks of a program go in steps of 0.1 ms, also from a prepared state", time, async (t) => {
+  const setup = `
+    const { performance } = globalThis;
+    globalThis.fine = () => {
+      let fine = 0;
+      for (let i = 0; i < 1000; i++) {
+        if (Temporal.Now.instant().epochNanoseconds % 100000n) fine++;
+        const now = performance.now();
+        if (Math.round(now * 10) / 10 !== now) fine++;
+      }
+      return fine > 0;
+    };`;
+  for (const placement of ["process-per-tenant", "shared-process"] as const) {
+    const { isotape, run } = open(t, { placement });
+    const environment = await isotape.prepare({ trustedCode: setup });
+    const results = [
+      await run("a", { code: `${setup} export default fine()` }),
+      await run("b", { code: "export default fine()", environment }),
+    ];
+    const isFine = placement === "process-per-tenant";
+    assert.deepEqual(results.map((result) => result.status === "ok" && result.value), [isFine, isFine], placement);
+  }
 });
 
 test("more runs than fit into one process all come through", time, async (t) => {
@@ -483,7 +509,7 @@ test("after processes have taken the places of others, there are still as many a
 test("a run that cannot be sent starts no process, and ends none", time, async (t) => {
   const { isotape, run } = open(t, { maxProcesses: 1 });
   const started = spawns(t);
-  // Such as one of 4 GiB, which no test machine should have to hold.
+  // Such as one of 2 GiB, which no test machine should have to hold.
   const fail = () => t.mock.method(Session.prototype, "start", () => {
     throw new Error("too large");
   }, { times: 1 });
@@ -789,4 +815,143 @@ test("a worker that cannot start rejects the runs, each once, and `close` still 
   assert.equal((await cancelled).status, "cancelled");
   await assert.rejects(run(), problem);
   await pool.close(false);
+});
+
+test("a setup that cannot be sent starts no process", time, async (t) => {
+  const { isotape } = open(t);
+  const started = spawns(t);
+  // Such as one of 2 GiB, which no test machine should have to hold.
+  t.mock.method(Session.prototype, "prepare", () => {
+    throw new Error("too large");
+  });
+  await assert.rejects(isotape.prepare({ trustedCode: "" }), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  assert.equal(started.count, 0);
+  await isotape.close();
+});
+
+test("what listens to the start of a process may prepare, release and close", time, async (t) => {
+  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const seen = watchSteps(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  const inner: Promise<unknown>[] = [];
+  const started = spawns(t, () => {
+    if (started.count > 1) return;
+    environment.release();
+    inner.push(isotape.prepare({ trustedCode: "globalThis.x = 2" }), isotape.prepare({ trustedCode: "globalThis.x = 3" }));
+  });
+  const code = "export default x";
+  const value = async (tenant: string, environment: PreparedEnvironment) => {
+    const result = await run(tenant, { code, environment });
+    return result.status === "ok" && result.value;
+  };
+  assert.equal(await value("a", environment), 1);
+  await assert.rejects(value("a", environment), { code: "ISOTAPE_RELEASED" });
+  const [second, third] = (await Promise.all(inner)) as [PreparedEnvironment, PreparedEnvironment];
+  // Each of the two takes the place of the other's process.
+  assert.deepEqual(await Promise.all([value("a", second), value("b", third), value("a", third)]), [2, 3, 3]);
+
+  let closed: Promise<void> | undefined;
+  started.then = () => void (closed ??= isotape.close({ cancelRuns: true }));
+  const setups = [isotape.prepare({ trustedCode: "" }), isotape.prepare({ trustedCode: "" })];
+  for (const setup of setups) await assert.rejects(setup, { code: "ISOTAPE_CLOSED" });
+  await closed;
+  assert.deepEqual(workers(), []);
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("setups asked for by what listens to the pool's first timer leave no timer", time, async (t) => {
+  const isotape = new Isotape({ idleProcessMs: 10 });
+  const timers: { _destroyed: boolean }[] = [];
+  let inner: Promise<unknown> | undefined;
+  const refused = () => assert.rejects(isotape.prepare({ trustedCode: "throw 1" }), { code: "ISOTAPE_SETUP_FAILED" });
+  const hook = createHook({
+    init(_id, type, _trigger, timer) {
+      if (type !== "Timeout" || (timer as { _repeat: unknown })._repeat !== 10) return;
+      timers.push(timer as (typeof timers)[number]);
+      inner ??= refused();
+    },
+  });
+  t.after(() => hook.disable());
+  hook.enable();
+  await refused();
+  assert.ok(inner !== undefined);
+  await inner;
+  await isotape.close();
+  // The pool lets go of its timer when the next look finds nothing left.
+  await until(() => timers.every(({ _destroyed }) => _destroyed));
+  hook.disable();
+});
+
+test("a pool that is closed while a setup starts starts no other", time, async (t) => {
+  const { isotape } = open(t, { maxProcesses: 2 });
+  const ended: Promise<void>[] = [];
+  const prepare = () => void ended.push(assert.rejects(isotape.prepare({ trustedCode: "" }), { code: "ISOTAPE_CLOSED" }));
+  let closed: Promise<void> | undefined;
+  const started = spawns(t, () => {
+    prepare();
+    closed ??= isotape.close({ cancelRuns: true });
+  });
+  prepare();
+  await closed;
+  await Promise.all(ended);
+  assert.equal(started.count, 1);
+});
+
+test("a run cancelled while the state of the run before it is let go of harms no other", time, async (t) => {
+  const { isotape, run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 1 });
+  const seen = watchSteps(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  const beside = await held("b");
+  const controller = new AbortController();
+  const first = run("a", { environment, code: "for (let i = 0; i < 1e6; i++); export default x" });
+  const second = run("a", { signal: controller.signal });
+  environment.release();
+  // Node calls this for the write that tells the worker, in the middle of the end of the first run.
+  const hook = createHook({
+    init(_id, type) {
+      if (type === "TickObject" && new Error().stack!.includes("letGo")) controller.abort();
+    },
+  }).enable();
+  t.after(() => hook.disable());
+  assert.equal((await first).status, "ok");
+  assert.equal(controller.signal.aborted, true);
+  assert.equal((await second).status, "cancelled");
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("a setup is refused if a listener to its promise closes the pool", time, async (t) => {
+  const { isotape } = open(t);
+  const started = spawns(t);
+  let closed: Promise<void> | undefined;
+  const hook = createHook({
+    init(_id, type) {
+      if (type !== "PROMISE" || !new Error().stack!.includes("new Setup")) return;
+      hook.disable();
+      closed = isotape.close({ cancelRuns: true });
+    },
+  }).enable();
+  t.after(() => hook.disable());
+  await assert.rejects(isotape.prepare({ trustedCode: "" }), { code: "ISOTAPE_CLOSED" });
+  await closed;
+  assert.ok(closed !== undefined);
+  assert.equal(started.count, 0);
+});
+
+test("a run refused because its environment was released in the middle of the call does not listen any more", time, async (t) => {
+  const { isotape, run } = open(t);
+  const environment = await isotape.prepare({ trustedCode: "" });
+  // Not `workers()`: the process of the setup may still be ending.
+  const started = spawns(t);
+  const { signal } = new AbortController();
+  const listen = signal.addEventListener.bind(signal);
+  signal.addEventListener = (...args: Parameters<typeof listen>) => {
+    listen(...args);
+    environment.release();
+  };
+  await assert.rejects(run("a", { environment, signal }), { code: "ISOTAPE_RELEASED" });
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+  assert.equal(started.count, 0);
+  await isotape.close();
 });
