@@ -56,6 +56,10 @@ pub struct Limits {
     /// `RangeError`, which the program may catch. So does a single buffer of more than 2032 MiB,
     /// whatever the limit. Default: 128 MiB.
     ///
+    /// Counted is what is in use. A program that frees most of its buffers but keeps a few of each size
+    /// keeps the memory between them too, until it ends: one with the default limits brought its process
+    /// to 1.4 GB, and there may be worse. Watch the memory of the process.
+    ///
     /// What we cannot count yet is not available: `WebAssembly` and resizable buffers throw
     /// an error that says so.
     pub array_buffer_bytes: usize,

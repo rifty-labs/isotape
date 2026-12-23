@@ -139,6 +139,15 @@ fn the_hot_path_allocates_only_the_message() {
         assert_eq!(calls, 0, "writing a message into a buffer of its size");
     }
 
+    let large = common::object(vec![
+        ("bytes", Model::Bytes(vec![1; 2 << 20])),
+        ("more", Model::Null),
+    ]);
+    let size = encode(&large, u32::MAX).unwrap().len();
+    let mut message = Vec::with_capacity(size + 32);
+    let (_, calls, _) = count(|| encode_into(&mut message, &large, u32::MAX).unwrap());
+    assert_eq!(calls, 0, "writing a large message with 32 bytes to spare");
+
     let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
     assert_eq!(calls, 0, "reading");
 

@@ -325,8 +325,8 @@ impl<S: Source> Encoder<'_, S> {
                     let Shape::String { units, two_byte } = self.source.shape(&key) else {
                         return Err(Problem::SymbolKey.into());
                     };
-                    let size = name_charge(units, two_byte).ok_or(Problem::LongKey)?;
-                    self.charge(0, size)?;
+                    let fixed = name_charge(units).ok_or(Problem::LongKey)?;
+                    self.charge_text(fixed, units, two_byte)?;
                     self.text(&key, units, two_byte);
                     let written = self
                         .source
@@ -457,14 +457,15 @@ pub trait Sink {
     /// The `Uint8Array` over the shared bytes with this id. An id nobody sent is an error.
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, Self::Error>;
 
-    /// An array of `elements`. Takes them all, or fails.
+    /// An array of `elements`: all of them, or the error that came instead of one. After a value for
+    /// some of them the rest would be read as something else, so [`EncodedValue::read`] panics.
     fn array(
         &mut self,
         elements: &mut Elements<'_, '_>,
     ) -> Result<Self::Value, DecodeError<Self::Error>>;
-    /// An object with `members`. Takes them all, or fails. Each becomes an own property, whatever
-    /// its name: `__proto__` is an ordinary key. A key that comes again replaces the value and keeps
-    /// the place.
+    /// An object with `members`: all of them or an error, as in [`Self::array`]. Each becomes an own
+    /// property, whatever its name: `__proto__` is an ordinary key. A key that comes again replaces
+    /// the value and keeps the place.
     fn object(
         &mut self,
         members: &mut Members<'_, '_>,
@@ -495,9 +496,10 @@ impl Elements<'_, '_> {
         let Some(left) = self.left.checked_sub(1) else {
             return Ok(None);
         };
-        self.left = left;
         self.reader.paid(1);
-        read(self.reader, sink, self.depth).map(Some)
+        let value = read(self.reader, sink, self.depth)?;
+        self.left = left;
+        Ok(Some(value))
     }
 }
 
@@ -523,10 +525,11 @@ impl<'a> Members<'_, 'a> {
         let Some(left) = self.left.checked_sub(1) else {
             return Ok(None);
         };
-        self.left = left;
         self.reader.paid(2);
         let key = self.reader.name()?;
-        Ok(Some((key, read(self.reader, sink, self.depth)?)))
+        let value = read(self.reader, sink, self.depth)?;
+        self.left = left;
+        Ok(Some((key, value)))
     }
 }
 
@@ -643,7 +646,7 @@ fn read<S: Sink>(
                 depth: depth + 1,
             };
             let array = sink.array(&mut elements)?;
-            debug_assert_eq!(elements.left, 0, "the sink left elements unread");
+            assert_eq!(elements.left, 0, "the sink gave a value for half an array");
             return Ok(array);
         }
         tag::OBJECT => {
@@ -656,7 +659,7 @@ fn read<S: Sink>(
                 depth: depth + 1,
             };
             let object = sink.object(&mut members)?;
-            debug_assert_eq!(members.left, 0, "the sink left properties unread");
+            assert_eq!(members.left, 0, "the sink gave a value for half an object");
             return Ok(object);
         }
         _ => return Err(Violation::UnknownTag.into()),

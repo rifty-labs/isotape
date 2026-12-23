@@ -62,13 +62,13 @@ export interface IsotapeOptions {
   own maximum does not hold back the others. The queue has no maximum length, and each waiting run holds
   its input: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
   limits.
-- **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
-  × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
-  collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
-  that a process has used and you have not released; the shared bytes that runs write to, up to
-  `byteLength` for each handle in each run, in whole memory pages; the working memory of V8, up to 576 MiB
-  for a program and rarely more than a few; and the margin by which a program can pass its
-  [limits](#limits).
+- **Memory to plan for.** Programs hold at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32 ×
+  256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
+  worker process itself, idle ones included; the output a run has collected, up to `outputBytes`, and the
+  values it is sending, up to twice `valueBytes`; all shared bytes that a process has used and you have not
+  released; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
+  memory pages; the working memory of V8, up to 576 MiB for a program and rarely more than a few; and the
+  margin by which a program can pass its [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. What your
   functions keep comes on top, and so does an argument they attach to an error they throw, because
@@ -400,13 +400,13 @@ export interface Limits {
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
-  `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that
-  holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below:
-  running the 9 MB TypeScript compiler takes 20 to 30 MiB. One thing can surprise you: a single function
-  that is very large and runs often. V8 takes four times the memory to compile one twice the size. A
-  generated function with 500 variables and as many `if`s took 160 MiB, and one with 1000 more than is
-  allowed. Split such a function. Another is text of more than about 125 MB from one `JSON.stringify`: V8
-  holds it twice while it grows.
+  `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
+  fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
+  code stays far below: running the 9 MB TypeScript compiler takes 20 to 30 MiB. One thing can surprise you:
+  a single function that is very large and runs often. V8 takes four times the memory to compile one twice
+  the size. A generated function with 500 variables and as many `if`s took 160 MiB, and one with 1000 more
+  than is allowed. Split such a function. Another is text of more than about 125 MB from one
+  `JSON.stringify`: V8 holds it twice while it grows.
 - **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
   `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
   whoever took the last of it. In the default placement all programs of a process are one tenant's.
@@ -417,6 +417,11 @@ export interface Limits {
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, and its
   process ends as above.
+- **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
+  most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
+  written for this brought its process to 1.4 GB with the default limits, and there may be worse.
+  isotape does not bound this yet. If you run hostile code, give the service a memory limit of its own, such
+  as that of a container.
 - Starting from the state of an `environment` takes working memory that is not counted: about as much
   again as the state itself, until your code starts.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
@@ -438,10 +443,11 @@ export interface Limits {
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
-  cannot cross; send such data with `shareBytes`, in parts. A single array or object of more than about
-  16 million entries fits into no program's memory, whatever its `heapMiB`: isotape needs working memory for
-  each entry while it builds it. In parts of a million it does. An answer whose bytes do not fit `buffersMiB`
-  makes that call reject with a `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
+  cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
+  entries: isotape needs working memory for each while it builds it, and more than about that many numbers
+  or strings fit into no program's memory, whatever its `heapMiB`. In parts of a million they do. An answer
+  whose bytes do not fit `buffersMiB` makes that call reject with a `RangeError`; one that does not fit
+  `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
   `buffersMiB` too small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least
   that works.
@@ -786,7 +792,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; split an array or object of more than 16 million entries |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; split an array or object of 16 million entries and more |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, or left something that cannot be kept | read the message; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before | make a new `Isotape` |
