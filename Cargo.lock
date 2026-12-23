@@ -284,6 +284,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "isotape-sandbox"
+version = "0.0.0"
+dependencies = [
+ "isotape-core",
+ "libc",
+ "v8",
+]
+
+[[package]]
 name = "isotape-worker"
 version = "0.0.0"
 dependencies = [
