@@ -3,7 +3,7 @@ import { types } from "node:util";
 import { deserialize } from "node:v8";
 import { ProtocolError, ValueError } from "./errors.ts";
 import { HIGHEST_INDEX, isIndex, nameCharge } from "./names.ts";
-import { byteLength, MAX_U32, type Reader, type Writer } from "./wire.ts";
+import { byteLength, MAX_BODY, type Reader, TOO_LARGE, type Writer } from "./wire.ts";
 
 const MAX_DEPTH = 100;
 /** V8's own limit for a bigint: 2^30 bits. */
@@ -98,7 +98,7 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     if (byteLength(value) === 0 && isGone(value)) {
       throw new ValueError(show(path), "has no bytes any more: its buffer was transferred or made smaller.");
     }
-    if (byteLength(value) > MAX_U32) throw new ValueError(show(path), "is larger than 4 GiB.");
+    if (byteLength(value) > MAX_BODY) throw new ValueError(show(path), TOO_LARGE);
     writer.u8(Tag.bytes);
     return writer.bytes(value);
   }

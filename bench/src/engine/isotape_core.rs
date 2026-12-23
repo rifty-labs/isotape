@@ -3,7 +3,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use isotape_core::{Input, Limits, Outlet, Program, SharedBytes, Snapshot};
+use isotape_core::{Input, Limits, Outlet, Program, Setup, SharedBytes, Snapshot};
 use isotape_protocol::Violation;
 
 use super::Side;
@@ -40,10 +40,7 @@ impl Side for IsotapeCore {
     type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
-        let snapshot = scenario
-            .snapshot
-            .as_ref()
-            .map(|source| Snapshot::build(source).expect("the snapshot can be built"));
+        let snapshot = scenario.snapshot.as_ref().map(|source| prepare(source));
         let shared = scenario
             .shared_bytes
             .as_ref()
@@ -83,6 +80,20 @@ impl Side for IsotapeCore {
     }
 }
 
+/// Takes the state from the message `ended` and hands it back in, as the service does.
+fn prepare(source: &str) -> Snapshot {
+    let (end, ended) = mpsc::channel();
+    drop(isotape_core::prepare(Setup::new(source), End(end)).expect("the setup can start"));
+    let body = ended.recv().expect("every setup has an end");
+    let [6, rest @ ..] = &body[..] else {
+        panic!("the setup failed: {}", body.escape_ascii());
+    };
+    let (length, rest) = varint(rest);
+    // SAFETY: `prepare` has just stored it, in this process.
+    let snapshot = unsafe { Snapshot::from_state(Arc::new(rest[..length].to_vec())) };
+    snapshot.expect("the state is of this build")
+}
+
 /// An array of the shared bytes 0, 1 and so on. See docs/protocol.md.
 fn array_of_shared(count: u32) -> Input {
     const ARRAY: u8 = 10;
@@ -102,13 +113,17 @@ fn json(body: &[u8]) -> Option<String> {
     match value {
         [0, ..] => None,
         [7, rest @ ..] => {
-            let digits = 1 + rest.iter().take_while(|&&byte| byte >= 0x80).count();
-            let head = (rest[..digits].iter().rev())
-                .fold(0, |head, byte| head << 7 | usize::from(byte & 0x7f));
+            let (head, text) = varint(rest);
             assert!(head % 2 == 0, "the results are plain text");
-            let text = &rest[digits..][..head / 2];
-            Some(String::from_utf8(text.to_vec()).expect("the results are ASCII"))
+            Some(String::from_utf8(text[..head / 2].to_vec()).expect("the results are ASCII"))
         }
         _ => panic!("not a string: {}", body.escape_ascii()),
     }
+}
+
+fn varint(bytes: &[u8]) -> (usize, &[u8]) {
+    let digits = 1 + bytes.iter().take_while(|&&byte| byte >= 0x80).count();
+    let number = (bytes[..digits].iter().rev())
+        .fold(0, |number, byte| number << 7 | usize::from(byte & 0x7f));
+    (number, &bytes[digits..])
 }

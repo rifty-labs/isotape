@@ -9,10 +9,10 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
-use isotape_core::{Answer, Input, Limits, Outlet, Program, Run, Text};
+use isotape_core::{Answer, Error, Input, Limits, Outlet, Program, Run, Setup, Snapshot, Text};
 use isotape_protocol::{
-    self as protocol, Code, FrameReader, Kind, Session, Start, ToWorker, Unavailable, Violation,
-    write_hello, write_unavailable,
+    self as protocol, Code, FrameReader, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session, SetupLimits,
+    Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
 };
 
 use crate::end::{end, exit, say};
@@ -182,7 +182,9 @@ fn do_not_wait(pipe: &File) -> io::Result<()> {
 
 /// Reads until the service closes the pipe. Never waits for a program.
 fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
-    let mut texts: HashMap<u32, Text> = HashMap::new();
+    let mut objects = Objects::default();
+    let mut has_work = false;
+    let mut has_setup = false;
     let mut reader = FrameReader::new(input);
     loop {
         let header = match reader.next_frame() {
@@ -192,14 +194,28 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
         };
         let checked = worker.lock().session.check(&header);
         match checked {
-            Ok(Kind::Prepare) => end(&not_yet("prepare")),
             Ok(Kind::Bytes) => end(&not_yet("bytes")),
-            Ok(Kind::Environment) => end(&not_yet("environment")),
-            Ok(_) => {}
+            Ok(kind) => {
+                // A setup has the process for itself: every program would start from what comes out of
+                // it, so no program may have been where it is made.
+                let begins = header.offset == 0 && !matches!(kind, Kind::Hello | Kind::Cancel);
+                let is_setup = kind == Kind::Prepare;
+                if begins && (has_setup || is_setup && has_work) {
+                    end("out-of-order: a setup shares its process with nothing");
+                }
+                has_work |= begins;
+                has_setup |= begins && is_setup;
+            }
             Err(violation) => end(&violation.to_string()),
         }
         let body = match reader.body(header, u32::MAX) {
-            Ok(Some(body)) => Arc::new(body),
+            Ok(Some(mut body)) => {
+                if header.kind == Kind::Environment as u16 {
+                    // It stays, and may have grown to twice its length.
+                    body.shrink_to_fit();
+                }
+                Arc::new(body)
+            }
             Ok(None) => continue,
             Err(error) => end(&error.to_string()),
         };
@@ -213,14 +229,15 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
         let id = header.id;
         match message {
             ToWorker::Hello => {}
-            ToWorker::Text(text) => {
-                texts.insert(id, Text::in_message(&body, text));
-            }
-            ToWorker::Release => {
-                texts.remove(&id);
+            ToWorker::Text(_) | ToWorker::Environment | ToWorker::Release => {
+                // SAFETY: the service sends only what a setup's process of its own gave it, a build of
+                // this program, and nobody else writes to this pipe. The descriptor is not shared.
+                if let Err(error) = unsafe { objects.take(id, &message, &body) } {
+                    end(&error.to_string());
+                }
             }
             ToWorker::Start(start) => {
-                let mut program = program(&body, &start, &texts);
+                let mut program = program(&body, &start, &objects);
                 if shared {
                     program = program.coarse_clock();
                 }
@@ -242,9 +259,14 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                     run.cancel();
                 }
             }
-            ToWorker::Prepare(_) | ToWorker::Bytes | ToWorker::Environment => {
-                unreachable!("refused at the header")
+            ToWorker::Prepare(prepare) => {
+                let mut open = worker.lock();
+                match isotape_core::prepare(setup(&body, &prepare), Line { worker, run: id }) {
+                    Ok(run) => open.runs.insert(id, run),
+                    Err(error) => end(&format!("a setup could not start: {error}")),
+                };
             }
+            ToWorker::Bytes => unreachable!("refused at the header"),
         }
     }
 }
@@ -268,27 +290,147 @@ fn in_message(body: &Arc<Vec<u8>>, answer: protocol::Answer<'_>) -> Answer {
     }
 }
 
-fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, texts: &HashMap<u32, Text>) -> Program {
+/// What runs name by its id.
+#[derive(Default)]
+struct Objects {
+    texts: HashMap<u32, Text>,
+    states: HashMap<u32, Snapshot>,
+}
+
+impl Objects {
+    /// Keeps the object that `message` brings, or lets go of the one it releases. Other messages change
+    /// nothing.
+    ///
+    /// # Safety
+    ///
+    /// The body of an `environment` is what [`Snapshot::from_state`] asks for.
+    unsafe fn take(
+        &mut self,
+        id: u32,
+        message: &ToWorker<'_>,
+        body: &Arc<Vec<u8>>,
+    ) -> Result<(), Error> {
+        match message {
+            ToWorker::Text(text) => {
+                self.texts.insert(id, Text::in_message(body, *text));
+            }
+            ToWorker::Environment => {
+                // SAFETY: the caller's promise.
+                let state = unsafe { Snapshot::from_state(body.clone()) }?;
+                self.states.insert(id, state);
+            }
+            ToWorker::Release => {
+                self.texts.remove(&id);
+                self.states.remove(&id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn setup(body: &Arc<Vec<u8>>, prepare: &Prepare<'_>) -> Setup {
+    let mut setup = Setup::new(Text::in_message(body, prepare.trusted_code)).limits(Limits {
+        output_bytes: PREPARE_OUTPUT_BYTES as usize,
+        ..limits(&prepare.limits)
+    });
+    for &(name, text) in &prepare.modules {
+        setup = setup.module(Text::in_message(body, name), Text::in_message(body, text));
+    }
+    setup
+}
+
+fn limits(limits: &SetupLimits) -> Limits {
     const MIB: usize = 1024 * 1024;
-    let limits = Limits {
-        heap_bytes: start.limits.heap_mib as usize * MIB,
-        array_buffer_bytes: start.limits.buffers_mib as usize * MIB,
-        wall_time: Duration::from_millis(start.limits.wall_ms.into()),
-        cpu_time: Duration::from_millis(start.limits.cpu_ms.into()),
-        output_bytes: start.output_bytes as usize,
-        value_bytes: start.value_bytes,
-        host_calls: start.host_calls as usize,
+    Limits {
+        heap_bytes: limits.heap_mib as usize * MIB,
+        array_buffer_bytes: limits.buffers_mib as usize * MIB,
+        wall_time: Duration::from_millis(limits.wall_ms.into()),
+        cpu_time: Duration::from_millis(limits.cpu_ms.into()),
         ..Limits::default()
-    };
-    // The session has checked that these texts are there.
-    let mut program = Program::new(texts[&start.code].clone())
-        .limits(limits)
+    }
+}
+
+fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, objects: &Objects) -> Program {
+    // The session has checked that these objects are there.
+    let mut program = Program::new(objects.texts[&start.code].clone())
+        .limits(Limits {
+            output_bytes: start.output_bytes as usize,
+            value_bytes: start.value_bytes,
+            host_calls: start.host_calls as usize,
+            ..limits(&start.limits)
+        })
         .input(Input::in_message(body, start.input.offset()));
+    if let Some(environment) = &start.environment {
+        program = program.snapshot(&objects.states[environment]);
+    }
     for (name, text) in &start.modules {
-        program = program.module(Text::in_message(body, *name), texts[text].clone());
+        program = program.module(Text::in_message(body, *name), objects.texts[text].clone());
     }
     for name in &start.host {
         program = program.host_function(Text::in_message(body, *name));
     }
     program
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Weak, mpsc};
+
+    use isotape_protocol::Str;
+
+    use super::*;
+
+    struct End(mpsc::Sender<Vec<u8>>);
+
+    impl Outlet for End {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {}
+        fn leaving(&self) {}
+        fn ended(&self, body: Vec<u8>) {
+            self.0.send(body).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// The bytes of the state in a message `ended`: the outcome 6, their number as a varint, and they.
+    fn state() -> Arc<Vec<u8>> {
+        let (sender, end) = mpsc::channel();
+        isotape_core::prepare(Setup::new("globalThis.x = 1"), End(sender)).unwrap();
+        let ended = end.recv().unwrap();
+        assert_eq!(ended[0], 6);
+        let (mut length, mut at) = (0, 1);
+        loop {
+            length |= usize::from(ended[at] & 0x7f) << (7 * (at - 1));
+            at += 1;
+            if ended[at - 1] < 0x80 {
+                break;
+            }
+        }
+        Arc::new(ended[at..at + length].to_vec())
+    }
+
+    #[test]
+    fn what_is_released_is_not_kept() {
+        let mut objects = Objects::default();
+        let mut take = |id, message: ToWorker<'_>, body: &Arc<Vec<u8>>| {
+            // SAFETY: this process has just stored the only state there is.
+            unsafe { objects.take(id, &message, body) }.unwrap();
+            (objects.texts.len(), objects.states.len())
+        };
+        let (text, state) = (Arc::new(b"export default x".to_vec()), state());
+        let kept: [Weak<_>; 2] = [Arc::downgrade(&text), Arc::downgrade(&state)];
+        assert_eq!(take(1, ToWorker::Text(Str::OneByte(&text)), &text), (1, 0));
+        assert_eq!(take(2, ToWorker::Environment, &state), (1, 1));
+        assert_eq!(take(3, ToWorker::Environment, &state), (1, 2));
+        drop((text, state));
+
+        let nothing = Arc::default();
+        assert_eq!(take(2, ToWorker::Release, &nothing), (1, 1));
+        assert!(kept.iter().all(|body| body.upgrade().is_some()));
+        assert_eq!(take(3, ToWorker::Release, &nothing), (1, 0));
+        assert_eq!(take(1, ToWorker::Release, &nothing), (0, 0));
+        assert!(kept.iter().all(|body| body.upgrade().is_none()));
+    }
 }

@@ -1,7 +1,7 @@
 //! V8 itself: started once per process, never shut down.
 
 use std::cell::Cell;
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use crate::isolate;
 use crate::sys;
@@ -100,10 +100,27 @@ pub fn start(die: fn(&str) -> !) {
 
 /// The process cannot go on.
 pub(crate) fn die(why: &str) -> ! {
+    let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
+    let why = match *doing {
+        Some(doing) => format!("{doing}: {why}"),
+        None => why.into(),
+    };
     match DIE.get() {
-        Some(die) => die(why),
-        None => abort(why),
+        Some(die) => die(&why),
+        None => abort(&why),
     }
+}
+
+/// For the whole process, since V8 has threads of its own that may be the ones to fail.
+static DOING: Mutex<Option<&str>> = Mutex::new(None);
+
+/// If the process ends in `body`, the reason begins with `what`.
+pub(crate) fn while_doing<R>(what: &'static str, body: impl FnOnce() -> R) -> R {
+    let set = |doing| *DOING.lock().unwrap_or_else(PoisonError::into_inner) = doing;
+    set(Some(what));
+    let result = body();
+    set(None);
+    result
 }
 
 /// For [`start`] in a process that does not care how it ends.

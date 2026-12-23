@@ -172,6 +172,8 @@ class Round {
       const owners = this.owners(tenants);
       const own = tenants.find(({ name }) => name === step?.tenant.name)?.process;
       const isBeside = own !== undefined && isPromised(own, owners);
+      // An extra run beside the first ones of its process comes last: only if nobody at all could start.
+      if (isBeside) for (const asks of tenants) assert.ok(!this.couldStart(asks, owners), "an extra run starts, and another could");
       for (const asks of tenants) {
         if (step === undefined) assert.equal(this.reason(asks, owners), "", `a run of ${asks.name} waits`);
         if (step?.tenant.name === asks.name) break;
@@ -255,13 +257,13 @@ class Round {
       counts.set(name, times);
       assert.ok(times <= 1, `a tenant got ahead of another one ${times} times, by ${what}`);
     };
-    for (const [at, asks] of tenants.entries()) {
+    for (const asks of tenants) {
       const { waits, process, isAtMost, needsProcess, isStuck, fits } = asks;
       if (asks.name === name || isAtMost || isStuck) continue;
       if (needsProcess && isNew) count(waits.housed, "a process");
       const isFree = this.candidates(asks, owners).some(({ idle, isEnding }) => idle || isEnding);
       // One that has waited for longer may be promised its process, and then it needs another one.
-      const mayLose = process !== undefined && tenants.slice(0, at).some((other) => other.needsProcess);
+      const mayLose = process !== undefined && isPromised(process, owners);
       // In a shared process, heap is what the others have.
       if (shared || (needsProcess ? isFree : fits && !mayLose)) count(waits.passed, "a run");
     }

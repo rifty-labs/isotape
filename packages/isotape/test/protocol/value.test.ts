@@ -460,8 +460,8 @@ test("a bigint is not read by way of text, which takes six times its size", (t) 
   assert.ok(words.mock.callCount() < 50);
 });
 
-test("bytes over 4 GiB are refused", () => {
-  assert.equal(refusal({ raw: new Uint8Array(2 ** 32) }), "`raw` is larger than 4 GiB.");
+test("bytes over 2032 MiB are refused", () => {
+  assert.equal(refusal({ raw: new Uint8Array(2032 * 2 ** 20 + 1) }), "`raw` is larger than 2032 MiB.");
 });
 
 test("large values cross", () => {

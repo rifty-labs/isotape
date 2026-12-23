@@ -1,5 +1,5 @@
 /** The public types, word for word as in docs/api.md; test/api.test.ts compares them. */
-import type { PreparedEnvironment } from "./later.ts";
+import type { PreparedEnvironment } from "./environment.ts";
 
 export interface IsotapeOptions {
   /** Which programs may share a worker process. Default 'process-per-tenant'. */
@@ -8,7 +8,7 @@ export interface IsotapeOptions {
   readonly maxRuns?: number;
   /** Programs of one tenant running at once. Others wait. At least 1. Default 8. */
   readonly maxRunsPerTenant?: number;
-  /** Worker processes for programs, busy and idle together. At least 1. Default 64. */
+  /** Worker processes for programs, busy and idle together; and as many more for setups. At least 1. Default 64. */
   readonly maxProcesses?: number;
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
@@ -144,7 +144,7 @@ export interface HostContext {
 }
 
 export interface PrepareOptions {
-  /** The source text of an ES module. Your own code only: it runs before every program, for every tenant. */
+  /** The source text of an ES module. Your own code only: every program of every tenant starts from what it leaves. */
   readonly trustedCode: string;
   /** Other modules `trustedCode` may import. Trusted in the same way. */
   readonly modules?: Readonly<Record<string, string>>;

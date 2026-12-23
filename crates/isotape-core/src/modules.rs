@@ -18,6 +18,8 @@ pub(crate) struct Modules {
     /// No name is longer; a longer one is not copied out of the heap to look.
     longest: usize,
     compiled: RefCell<HashMap<Name, v8::Global<v8::Module>>>,
+    /// What `import()` of these gave when the module had to wait for something itself.
+    waited: RefCell<HashMap<Name, v8::Global<v8::Promise>>>,
 }
 
 /// UTF-16, so that two names are the same exactly when JavaScript says so.
@@ -45,6 +47,7 @@ impl Modules {
             longest: texts.keys().map(|name| name.len()).max().unwrap_or(0),
             texts,
             compiled: RefCell::default(),
+            waited: RefCell::default(),
         }
     }
 
@@ -63,7 +66,7 @@ impl Modules {
 fn modules<'a>(scope: &'a v8::PinScope<'_, '_>) -> &'a Modules {
     scope
         .get_slot()
-        .expect("set before the program is compiled")
+        .expect("set before the main module is compiled")
 }
 
 /// Why a module was not compiled.
@@ -86,12 +89,13 @@ impl From<GuestError> for Failure {
     }
 }
 
-/// Compiles the program and all it imports. Nothing has run then.
-pub(crate) fn load_program<'s>(
+/// Compiles `code` and all it imports. Nothing has run then. `name` stands for it in stack traces.
+pub(crate) fn load_main<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code: &Text,
+    name: &str,
 ) -> Result<v8::Local<'s, v8::Module>, End> {
-    let name = Text::from("main.js");
+    let name = Text::from(name);
     let module = compile(scope, code, &name).map_err(|failure| failure.end)?;
     load_imports(scope, module, name).map_err(|failure| failure.end)?;
     Ok(module)
@@ -387,7 +391,7 @@ fn run_import<'s>(
     };
     let failed = {
         v8::tc_scope!(let caught, scope);
-        match link_and_run(caught, resolver, module) {
+        match link_and_run(caught, resolver, module, name) {
             Some(()) => return,
             // V8 goes on with it. Rejecting would give the program another turn.
             None if caught.has_terminated() => return,
@@ -399,15 +403,30 @@ fn run_import<'s>(
     }
 }
 
+/// The name of a module that an `import()` still waits for. V8 cannot store that: its own functions would
+/// go on with the module, which is not in the state, and [`give_namespace`] is not a function a state may hold.
+pub(crate) fn unfinished_import(scope: &v8::PinScope<'_, '_>) -> Option<String> {
+    let waited = modules(scope).waited.borrow();
+    waited
+        .iter()
+        .find(|(_, promise)| v8::Local::new(scope, *promise).state() == v8::PromiseState::Pending)
+        .map(|(name, _)| String::from_utf16_lossy(name))
+}
+
 fn link_and_run<'s>(
     scope: &v8::PinScope<'s, '_>,
     resolver: v8::Local<'s, v8::PromiseResolver>,
     module: v8::Local<'s, v8::Module>,
+    name: Name,
 ) -> Option<()> {
     if module.get_status() == v8::ModuleStatus::Uninstantiated {
         module.instantiate_module(scope, resolve)?;
     }
     let evaluated = module.evaluate(scope)?.cast::<v8::Promise>();
+    if evaluated.state() == v8::PromiseState::Pending {
+        let kept = v8::Global::new(scope, evaluated);
+        modules(scope).waited.borrow_mut().insert(name, kept);
+    }
     let data = [resolver.into(), module.get_module_namespace()];
     let data = v8::Array::new_with_elements(scope, &data).into();
     let give = v8::Function::builder(give_namespace)

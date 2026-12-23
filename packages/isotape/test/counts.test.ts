@@ -65,6 +65,26 @@ test("a run is one message there and one back, in one write", time, async (t) =>
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
 });
 
+test("a state goes to each process once, and a run from it costs no message more", time, async (t) => {
+  const { isotape, run } = open(t);
+  const take = watch(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  assert.deepEqual(take(), { sent: ["hello", "prepare"], received: ["hello", "ended"], writes: 1, tenants: [] });
+  const options = { environment, code: "export default x" };
+  await run("a", options);
+  // It waits for nothing. The state is in pieces, and `watch` sees messages when they are whole.
+  assert.deepEqual(take().sent, ["hello", "text", "environment", "start"]);
+  await run("a", options);
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+  await Promise.all([run("b", options), run("b", options)]);
+  assert.deepEqual(take().sent.sort(), ["environment", "hello", "start", "start", "text"]);
+  // Released once in each.
+  environment.release();
+  await run("a");
+  await run("b");
+  assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "text", "text"]);
+});
+
 test("a host call is one message each way, and calls overlap", time, async (t) => {
   const { run } = open(t);
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
