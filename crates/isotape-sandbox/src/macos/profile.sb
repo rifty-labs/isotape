@@ -17,6 +17,9 @@
   file-ioctl socket-ioctl socket-option* darwin-notification-post distributed-notification-post
   user-preference* load-unsigned-code
   (with send-signal SIGSYS))
+; macOS asks about these itself while it takes the profile, and would end the process here. The calls that
+; ask for such a port are refused below, with the signal.
+(deny mach-priv*)
 
 ; A thread gives itself a name.
 (allow process-info-setcontrol (target self))
