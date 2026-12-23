@@ -308,6 +308,47 @@ fn an_exception_nobody_catches_ends_the_run() {
     run("queueMicrotask(() => { throw 'text' }); export default 1").assert_error("text");
 }
 
+/// V8 calls functions of the program's own when a promise is settled, if it has a class of its own.
+#[test]
+fn an_exception_that_leaves_a_promise_job_ends_the_run() {
+    let species = |then: &str| {
+        format!(
+            "class Species {{ constructor(give) {{ give(boom, boom) }} }}
+             const boom = () => {{ throw new RangeError('left') }};
+             const promise = Promise.resolve(1);
+             promise.constructor = {{ [Symbol.species]: Species }};
+             promise.then(() => 1);
+             {then}"
+        )
+    };
+    let ended = run(&species(
+        "await new Promise((done) => setTimeout(done, 0)); export default 'went on'",
+    ));
+    let error = ended.assert_error("RangeError: left");
+    assert!(error.stack.contains("boom (main.js:2:"), "{error:?}");
+    // It is no rejection. The first of several counts, wherever it came from.
+    run(&species(
+        "isotape.onUnhandledRejection(() => console.log('told'));
+         queueMicrotask(() => { throw new Error('second') });
+         export default 1",
+    ))
+    .assert_error("RangeError: left");
+}
+
+#[test]
+fn an_exception_the_program_catches_does_not_end_the_run() {
+    run("const boom = () => { throw new Error('no') }, seen = [];
+         const thenable = { then: boom }, getter = { get then() { boom() } };
+         queueMicrotask(() => { try { boom() } catch { seen.push('job') } });
+         for (const make of [() => Promise.resolve().then(boom), async () => boom(), () => new Promise(boom),
+                             async () => thenable, async () => getter, async () => { for await (const _ of [getter]); },
+                             () => Promise.all([getter]), () => import('nothing')])
+           await make().catch(() => seen.push(1));
+         console.log({ get a() { return boom() } });
+         export default seen")
+    .assert_value(r#"["job",1,1,1,1,1,1,1,1]"#);
+}
+
 /// The text is the program's, and looks like what V8 says before it ends the process.
 #[test]
 fn what_a_program_throws_is_not_taken_for_a_word_of_v8() {

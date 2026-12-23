@@ -17,7 +17,7 @@ use v8::MapFnTo;
 
 use crate::codec::Walking;
 use crate::outcome::GuestError;
-use crate::run::{End, RunState, why};
+use crate::run::{RunState, uncaught};
 use crate::timers::Callback;
 use crate::{encoding, output, sys};
 
@@ -201,11 +201,12 @@ pub(crate) fn external_references() -> Cow<'static, [v8::ExternalReference]> {
         let first_use: v8::AccessorNameGetterCallback = first_use.map_fn_to();
         let others = [first_use as *mut _, std::ptr::null_mut()];
         let functions = natives().iter().map(|native| native.code);
-        let functions = functions
-            .chain([run_microtask.map_fn_to()])
-            .map(|function| v8::ExternalReference { function });
+        let functions = functions.map(|function| v8::ExternalReference { function });
+        let listener = [v8::ExternalReference {
+            message: left_a_job,
+        }];
         let others = others.map(|pointer| v8::ExternalReference { pointer });
-        References(functions.chain(others).collect())
+        References(functions.chain(listener).chain(others).collect())
     });
     Cow::Borrowed(&references.0)
 }
@@ -530,41 +531,13 @@ fn clear_timer(
     }
 }
 
-/// The job is a function of ours around `callback`: V8 tells nobody what a job throws.
 fn queue_microtask(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    let job = callback(scope, &args, "queueMicrotask").and_then(|callback| {
-        v8::Function::builder(run_microtask)
-            .data(callback.into())
-            .build(scope)
-    });
-    if let Some(job) = job {
+    if let Some(job) = callback(scope, &args, "queueMicrotask") {
         scope.enqueue_microtask(job);
-    }
-}
-
-fn run_microtask(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    _: v8::ReturnValue,
-) {
-    let callback = args.data().cast::<v8::Function>();
-    let error = {
-        v8::tc_scope!(let caught, scope);
-        let undefined = v8::undefined(caught);
-        match callback.call(caught, undefined.into(), &[]) {
-            Some(_) => return,
-            None => why(caught),
-        }
-    };
-    // V8 goes on with a termination by itself.
-    if let End::Error(error) = error
-        && let Some(Uncaught(first)) = scope.get_slot::<Uncaught>()
-    {
-        first.borrow_mut().get_or_insert(error);
     }
 }
 
@@ -624,13 +597,32 @@ fn on_missing_import(
     Handler::MissingImport.set(scope, &args, "isotape.onMissingImport");
 }
 
-/// The first exception that left a callback of `queueMicrotask`. Lives in a slot of the isolate.
+/// The first exception that left a job: a callback of `queueMicrotask`, or a function of the program's
+/// own that V8 calls to settle a promise. Lives in a slot of the isolate.
 #[derive(Default)]
 pub(crate) struct Uncaught(RefCell<Option<GuestError>>);
 
 impl Uncaught {
     pub(crate) fn take(&self) -> Option<GuestError> {
         self.0.take()
+    }
+}
+
+/// V8 calls it for an exception that nobody can catch any more. We call V8 only where we catch what
+/// comes out, so it has left a job. Without a listener V8 prints the text of such an exception, and a
+/// program must not print through V8: see `printed` in `engine.rs`.
+pub(crate) unsafe extern "C" fn left_a_job(
+    message: v8::Local<v8::Message>,
+    thrown: v8::Local<v8::Value>,
+) {
+    // SAFETY: V8 calls this with a live message, on the isolate's thread.
+    v8::callback_scope!(unsafe scope, message);
+    if let Some(Uncaught(first)) = scope.get_slot::<Uncaught>()
+        && first.borrow().is_none()
+    {
+        // Not `message`: V8 has asked the `toString` of the program for its text.
+        let error = uncaught(scope, thrown);
+        first.replace(Some(error));
     }
 }
 

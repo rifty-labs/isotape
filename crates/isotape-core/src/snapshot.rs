@@ -175,6 +175,7 @@ impl Snapshot {
 fn build(source: &str) -> Result<Snapshot, Error> {
     let mut isolate = v8::Isolate::snapshot_creator(Some(ops::external_references()), None);
     isolate::configure(&mut isolate);
+    isolate.add_message_listener(ops::left_a_job);
     isolate.set_slot(Rejected::default());
     isolate.set_slot(Uncaught::default());
 

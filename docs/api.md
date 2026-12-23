@@ -173,7 +173,8 @@ await isotape.close();
   host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
   It does not wait for the wall limit.
 - **No default export** ends the run with status `'error'`.
-- **Unhandled errors.** An exception in a timer callback, or a rejected promise still unhandled
+- **Unhandled errors.** An exception that leaves a callback of a timer or of `queueMicrotask`, or a
+  function of the program's own that a promise calls to settle, or a rejected promise still unhandled
   when the current promise jobs are done, ends the run with status `'error'`.
 - In error positions the program is `main.js`, modules go by their names, and trusted setup code is
   `setup.js`.

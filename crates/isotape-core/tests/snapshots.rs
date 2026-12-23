@@ -151,6 +151,13 @@ fn handlers_the_setup_has_set_stay_set_in_every_run() {
     let throws = Program::new("queueMicrotask(() => { throw new Error('job') }); export default 1");
     let ended = try_run(throws.snapshot(&snapshot)).unwrap();
     ended.assert_error("Error: job");
+    let leaves = Program::new(
+        "const boom = () => { throw new Error('left') }, promise = Promise.resolve();
+         promise.constructor = { [Symbol.species]: class { constructor(give) { give(boom, boom) } } };
+         promise.then(() => 1); export default 1",
+    );
+    let ended = try_run(leaves.snapshot(&snapshot)).unwrap();
+    ended.assert_error("Error: left");
     let program = Program::new(
         "Promise.reject(1); await import('nothing').catch(() => {}); export default typeof isotape",
     )
@@ -168,6 +175,12 @@ fn a_source_that_fails_gives_its_error() {
         ("throw new Error('no')", "no"),
         ("Promise.reject(new Error('later')); 1", "later"),
         ("queueMicrotask(() => { throw new Error('job') })", "job"),
+        (
+            "const boom = () => { throw new Error('left') }, promise = Promise.resolve();
+             promise.constructor = { [Symbol.species]: class { constructor(give) { give(boom, boom) } } };
+             promise.then(() => 1);",
+            "left",
+        ),
         (
             "performance.now()",
             "performance.now works only in a running program, not while a snapshot is built",

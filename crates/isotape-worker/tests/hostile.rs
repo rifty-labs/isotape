@@ -385,11 +385,10 @@ fn no_words_of_a_program_end_the_process() {
                promise.constructor = {{ [Symbol.species]: Species }};
                promise.then(() => 1, () => 1);
              }}
-             await new Promise((done) => setTimeout(done, 0));
-             export default 'alive'"
+             export default 1"
         );
-        hostile_job(&Job::new(&left)).assert_value("\"alive\"");
         for code in [
+            left,
             format!("throw ({thrown})"),
             format!("Promise.reject({thrown}); await new Promise(() => {{}})"),
             format!("setTimeout(() => {{ throw ({thrown}) }}, 0); await new Promise(() => {{}})"),
