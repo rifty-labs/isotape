@@ -48,6 +48,17 @@
 //!    before that. So no guest byte is there before the lock, and the service was alive when
 //!    the lock tied the worker to it.
 //!
+//! Until the lock, do not let anything into the process that works without system calls of its
+//! own or beside the common table of descriptors. The lock cannot see it, and an owned process
+//! could go on using it:
+//!
+//! - an io_uring: the kernel may take orders from its memory and open files for it;
+//! - a file mapped shared and writable: map a stored snapshot private or read-only;
+//! - a thread with a table of descriptors of its own (`unshare(CLONE_FILES)`).
+//!
+//! After the lock, read and write kept descriptors with `Read::read` and `Write::write`.
+//! `File::metadata`, and `File::read_to_end` which calls it, ask in a way that is forbidden.
+//!
 //! If it fails, tell the service the text of [`Unavailable`] and end the process. Part of the
 //! lock may be in place by then, and it cannot be taken off.
 //!
@@ -109,9 +120,10 @@
 //!
 //! One lock is 14 system calls when the process starts: 2 to know the thread, 2 settings, 3 to
 //! find the environment, 2 to report forbidden calls, 2 for the filter, 3 to learn how many
-//! places for descriptors there are. Then one for each place whose descriptor is not kept; an
-//! ordinary process has 64 to 256 places. After that the kernel runs the filter before each
-//! system call. Calling JavaScript makes none.
+//! places for descriptors there are. Then one for each gap between the kept descriptors, so one
+//! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it
+//! is one for each place in the table, which is as large as that of the service. After that the
+//! kernel runs the filter before each system call. Calling JavaScript makes none.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux/mod.rs"]
@@ -141,6 +153,10 @@ use std::os::fd::BorrowedFd;
 ///   possible and finds none.
 ///
 /// Nothing reads or changes the environment on another thread during the call.
+///
+/// The process has no io_uring, no file mapped shared and writable, and no thread with its own
+/// table of descriptors. The lock would not cover them; see "When to call it" in the
+/// [crate's documentation](crate).
 pub unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     // SAFETY: the contract is the same.

@@ -20,6 +20,7 @@ pub fn main() -> ExitCode {
             act,
             victim,
             inherited,
+            neighbours,
             environment,
             readable,
             middle,
@@ -48,6 +49,7 @@ pub fn main() -> ExitCode {
             it_cannot_signal_others,
             it_cannot_read_or_change_others,
             it_cannot_reach_inherited_descriptors,
+            the_neighbours_of_a_kept_descriptor_are_closed,
             a_low_descriptor_limit_and_any_name_are_fine,
             the_environment_is_gone_from_memory,
             others_cannot_read_it,
@@ -417,8 +419,21 @@ fn it_cannot_read_or_change_others() {
 // What comes with the process.
 
 fn inherited(args: &[String]) {
-    if args[0] == "locked" {
-        lock(&[]);
+    match &args[0][..] {
+        "free" => {}
+        "locked" => lock(&[]),
+        // Linux before 5.9, and containers of that time.
+        "locked-one-by-one" => {
+            forbid(libc::SYS_close_range, libc::ENOSYS);
+            lock(&[]);
+        }
+        // Where the system has it, one call has to be enough: the table is as large as that of
+        // the service, and a busy one has many thousand places.
+        "locked-at-once" => {
+            forbid(libc::SYS_close, libc::EPERM);
+            lock(&[]);
+        }
+        _ => unreachable!(),
     }
     let mut value = [0_u64; 32];
     let into = value.as_mut_ptr() as u64;
@@ -463,6 +478,31 @@ fn it_cannot_reach_inherited_descriptors() {
     start("free").assert_ok("open\nopen\nopen\n");
     let closed = format!("{:?}\n", Some(libc::EBADF)).repeat(3);
     start("locked").assert_ok(&closed);
+    start("locked-one-by-one").assert_ok(&closed);
+    // SAFETY: an empty range from the last number there is; nobody has that one.
+    if unsafe { libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0) } == 0 {
+        start("locked-at-once").assert_ok(&closed);
+    } else {
+        println!("this system has no `close_range`, so there is one way less to look at");
+    }
+}
+
+fn neighbours(_: &[String]) {
+    for fd in 20..25 {
+        // SAFETY: nothing in this process uses these numbers.
+        assert_eq!(unsafe { libc::dup2(2, fd) }, fd);
+    }
+    // Not in order, and one of them twice.
+    // SAFETY: both are open, and nothing closes them.
+    lock(&[23, 22, 23].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    let mut about = [0_u64; 32];
+    let into = about.as_mut_ptr() as u64;
+    let open = (0..64).filter(|fd| call(libc::SYS_fstat, [*fd, into, 0, 0, 0, 0]).is_ok());
+    say(&format!("{:?}", open.collect::<Vec<_>>()));
+}
+
+fn the_neighbours_of_a_kept_descriptor_are_closed() {
+    run("neighbours", &[]).assert_ok("[0, 1, 2, 22, 23]\n");
 }
 
 fn a_low_descriptor_limit_and_any_name_are_fine() {
@@ -866,12 +906,6 @@ fn arguments(_: &[String]) {
         (libc::SYS_prctl, [0x5961_6d61, none, 0, 0, 0, 0]),
         (libc::SYS_prctl, [22, 2, 0, 0, 0, 0]),
         (libc::SYS_prctl, [0x5356_4d41, 1, 0, 0, 0, 0]),
-        // Priority through a lock whose owner is a thread of any process.
-        (libc::SYS_futex, [0, 6, 0, 0, 0, 0]),
-        (libc::SYS_futex, [0, 6 | 128, 0, 0, 0, 0]),
-        (libc::SYS_futex, [0, 8, 0, 0, 0, 0]),
-        (libc::SYS_futex, [0, 11, 0, 0, 0, 0]),
-        (libc::SYS_futex, [0, 13 | 128 | 256, 0, 0, 0, 0]),
         // The processor time of a process, here the parent's, and a descriptor as a clock.
         (
             libc::SYS_clock_gettime,
@@ -897,9 +931,6 @@ fn arguments(_: &[String]) {
         (libc::SYS_prlimit64, [parent, 7, 0, 0, 0, 0]),
         (libc::SYS_prlimit64, [0, 7, 1, 0, 0, 0]),
         (libc::SYS_prlimit64, [0, 7, HIGH, 0, 0, 0]),
-        // Memory from the pool of huge pages; memory to run a program from.
-        (libc::SYS_memfd_create, [0, 4, 0, 0, 0, 0]),
-        (libc::SYS_memfd_create, [0, 16, 0, 0, 0, 0]),
     ];
     for (number, args) in refused {
         assert!(is_refused(number, args), "{number} {args:x?} went through");
@@ -931,6 +962,37 @@ fn arguments(_: &[String]) {
     // F_GETFD, F_ADD_SEALS, F_GET_SEALS. Not F_SETOWN (8) and its kind.
     exactly(&[1, 1033, 1034], 0..2048, |command| {
         (libc::SYS_fcntl, [none, command, 0, 0, 0, 0])
+    });
+    // FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAIT_BITSET. Not those that pass on priority: the owner of
+    // such a lock may be a thread of any process.
+    exactly(&[0, 1, 9], 0..64, |operation| {
+        (libc::SYS_futex, [0, operation, 0, 0, 0, 0])
+    });
+    exactly(&[0x80, 0x100], (6..32).map(|bit| 1 << bit), |flag| {
+        (libc::SYS_futex, [0, flag, 0, 0, 0, 0])
+    });
+    // The clocks of the system.
+    let clocks: Vec<u64> = (0..16).collect();
+    for call in [
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_getres,
+        libc::SYS_clock_nanosleep,
+    ] {
+        exactly(&clocks, 0..64, |clock| (call, [clock, 0, 0, none, 0, 0]));
+    }
+    // PR_SET_NAME.
+    exactly(&[15], 0..256, |option| {
+        (libc::SYS_prctl, [option, none, 0, 0, 0, 0])
+    });
+    // MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL. Not the pool of huge pages (4), and not
+    // memory to run a program from (16).
+    exactly(&[1, 2, 8], (0..32).map(|bit| 1 << bit), |flag| {
+        (libc::SYS_memfd_create, [none, flag, 0, 0, 0, 0])
+    });
+    // Whole tables only (0), without a copy of the table for this thread (2).
+    exactly(&[0], (0..32).map(|bit| 1 << bit).chain([0]), |flags| {
+        let last = u32::MAX.into();
+        (libc::SYS_close_range, [last, last, flags, 0, 0, 0])
     });
     // To send MSG_DONTWAIT, MSG_NOSIGNAL; to receive MSG_DONTWAIT, MSG_WAITALL,
     // MSG_CMSG_CLOEXEC. Not MSG_OOB (1).

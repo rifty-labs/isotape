@@ -79,15 +79,33 @@ unsafe fn close_all_but(keep: &[BorrowedFd<'_>], mut status: File) -> io::Result
         .ok_or_else(|| invalid("/proc/self/status does not say how many descriptors there are"))?;
     drop(status);
 
-    // `close_range` would do it in fewer calls, but Linux before 5.9 and older containers do
-    // not have it. Asking first which ones are open would take a call for each as well: `poll`
-    // asks about many at once, but calls one opened with O_PATH closed.
-    for fd in (0..size).filter(|fd| keep.iter().all(|kept| kept.as_raw_fd() != *fd)) {
-        // SAFETY: by the contract of this function nobody needs `fd`. Most are not open, and
-        // the kernel says so.
-        unsafe { libc::close(fd) };
+    let mut kept: Vec<RawFd> = keep.iter().map(AsRawFd::as_raw_fd).collect();
+    kept.sort_unstable();
+    let mut first = 0;
+    for next in kept.into_iter().chain([size]) {
+        if first < next {
+            // SAFETY: by the contract of this function nobody needs these descriptors.
+            unsafe { close_range(first..next) };
+        }
+        first = next + 1;
     }
     Ok(())
+}
+
+/// # Safety
+///
+/// Nobody needs a descriptor of `range`, which is not empty.
+unsafe fn close_range(range: Range<RawFd>) {
+    // SAFETY: the call takes three numbers, and the caller answers for the descriptors.
+    if unsafe { libc::syscall(libc::SYS_close_range, range.start, range.end - 1, 0) } == 0 {
+        return;
+    }
+    // Linux before 5.9 and older containers do not have it. Asking first which ones are open
+    // would not help: `poll` asks about many at once, but calls one opened with O_PATH closed.
+    for fd in range {
+        // SAFETY: as above. Most are not open, and the kernel says so.
+        unsafe { libc::close(fd) };
+    }
 }
 
 /// Where the kernel put the environment when the program started. The variables as the C
