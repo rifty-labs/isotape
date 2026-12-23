@@ -179,6 +179,22 @@ test("a program cut out of a larger text does not keep that", time, async (t) =>
   assert.ok(grown < 40, `${grown} MiB`);
 });
 
+test("the name of a tenant cut out of a larger text does not keep that", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  const once = async (i: number) => {
+    const document = `one of ten tenants, number ${i}\n${String.fromCharCode(97 + i).repeat(8 << 20)}`;
+    assert.equal((await run(document.slice(0, document.indexOf("\n")))).status, "ok");
+  };
+  for (let i = 0; i < 10; i++) await once(i);
+  await left([]);
+  // All ten would be 80 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 40, `${grown} MiB`);
+});
+
 test("a host function that goes on after the end keeps nothing of its run", time, async (t) => {
   const { run } = open(t);
   const forever = Promise.withResolvers<void>();

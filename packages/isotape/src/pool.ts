@@ -1,7 +1,7 @@
 import { addAbortListener } from "node:events";
 import { IsotapeError } from "./errors.ts";
 import { Line } from "./line.ts";
-import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
+import { cannotCross, copyOf, type PoolOptions, type RunRequest } from "./options.ts";
 import { inNoContext, ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { Run } from "./run.ts";
 import { nextStep, type Waiting } from "./schedule.ts";
@@ -55,7 +55,10 @@ export class Pool implements Owner {
   readonly #domains = new Map<string, Domain>();
   /** Those with a `next`, in the order of that run. */
   readonly #ready = new Line<Domain>();
+  /** Until they are gone, so while others take their places there are more than `maxProcesses`. */
   readonly #processes = new Set<WorkerProcess>();
+  /** How many of them others take the places of. */
+  #replaced = 0;
   /** Accepted and not settled. */
   readonly #runs = new Set<Run>();
   #accepted = 0;
@@ -140,13 +143,17 @@ export class Pool implements Owner {
 
   gone(process: WorkerProcess): void {
     this.#processes.delete(process);
+    if (process.isReplaced) this.#replaced--;
     this.#update();
   }
 
   #domain(run: Run): Domain {
     const name = this.#options.shared ? "" : run.request.tenant;
     let domain = this.#domains.get(name);
-    if (domain === undefined) this.#domains.set(name, (domain = new Domain(name)));
+    if (domain === undefined) {
+      domain = new Domain(copyOf(name));
+      this.#domains.set(domain.name, domain);
+    }
     return domain;
   }
 
@@ -208,15 +215,18 @@ export class Pool implements Owner {
   #advance(): boolean {
     const step = nextStep<WorkerProcess, Domain>({
       waiting: this.#ready,
-      processes: this.#processes,
+      processes: this.#replaceable(),
       places: this.#options.maxRuns - this.#running,
-      full: this.#processes.size >= this.#options.maxProcesses,
+      full: this.#processes.size - this.#replaced >= this.#options.maxProcesses,
       waitingFor: this.#waitingFor,
     });
     if (step === undefined) return false;
-    if ("start" in step) this.#start(step.start);
-    else step.end.end();
+    this.#start(step.run, step.instead);
     return true;
+  }
+
+  *#replaceable(): Generator<WorkerProcess> {
+    for (const process of this.#processes) if (!process.isReplaced) yield process;
   }
 
   readonly #waitingFor = (process: WorkerProcess): Domain | undefined => {
@@ -224,11 +234,13 @@ export class Pool implements Owner {
     return domain?.process === process && domain.next !== undefined ? domain : undefined;
   };
 
-  #start(domain: Domain): void {
+  #start(domain: Domain, instead: WorkerProcess | undefined): void {
     const run = domain.next!;
     let { process } = domain;
     if (process === undefined) {
-      domain.process = process = new WorkerProcess(this.#binary, domain.name, this);
+      if (instead !== undefined) this.#replaced++;
+      domain.process = process = new WorkerProcess(this.#binary, domain.name, this, instead);
+      instead?.end();
       this.#processes.add(process);
       const often = Math.max(LOOK_LEAST_MS, Math.min(LOOK_MS, this.#options.idleProcessMs));
       this.#timer ??= inNoContext(() => setInterval(this.#look, often).unref());

@@ -11,10 +11,11 @@ export function open(t: TestContext, options?: IsotapeOptions) {
   const busy = (tenant: string, wallMs: number, over: Partial<RunOptions> = {}) =>
     run(tenant, { code: "for (;;);", limits: { wallMs, cpuMs: wallMs }, ...over });
   /** A run that has begun, and goes on until `end` is called. */
-  const held = async (tenant: string, limits: Limits = { wallMs: 20_000 }) => {
+  const held = async (tenant: string, limits: Limits = { wallMs: 20_000 }, signal?: AbortSignal) => {
     const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const host = { wait: () => (began.resolve(), end.promise) };
-    const result = run(tenant, { code: "export default (_, host) => host.wait()", host, limits });
+    const over = signal === undefined ? {} : { signal };
+    const result = run(tenant, { code: "export default (_, host) => host.wait()", host, limits, ...over });
     await began.promise;
     return { end: end.resolve, result };
   };

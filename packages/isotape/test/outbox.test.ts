@@ -33,7 +33,9 @@ function open(t: TestContext) {
     await until(() => arrived.length >= count);
     return arrived;
   };
-  return { pipe: cat.stdin as Socket, outbox: new Outbox(cat.stdin), read };
+  const outbox = new Outbox();
+  outbox.open(cat.stdin);
+  return { pipe: cat.stdin as Socket, outbox, read };
 }
 
 const message = (kind: number, id: number, frames = 1) => cutBody(kind, id, new Uint8Array(frames * MAX_PAYLOAD));
@@ -97,6 +99,17 @@ test("what is sent in one go is one write", { timeout: 20_000 }, async (t) => {
   for (let id = 1; id <= 20; id++) outbox.send(small(2, id), []);
   assert.equal((await read(20)).length, 20);
   assert.equal(writes.mock.callCount(), 1);
+});
+
+test("what is sent before there is a pipe waits for it", { timeout: 20_000 }, async (t) => {
+  const { pipe, read } = open(t);
+  const outbox = new Outbox();
+  const early = outbox.send(small(2, 1), []);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(early.sent, false);
+  outbox.open(pipe);
+  outbox.send(small(2, 2), []);
+  assert.deepEqual(await read(2), ["2:1", "2:2"]);
 });
 
 test("nothing is written after `close`", { timeout: 20_000 }, async (t) => {

@@ -7,7 +7,8 @@ import type { Answer, Call, Ended } from "./protocol/index.ts";
 import type { HostContext, HostError, Output, RunResult } from "./types.ts";
 
 const MAX_HOST_ERRORS = 16;
-const noOutput: Output = { stdout: "", stderr: "", truncated: false };
+/** One of its own for each result: they belong to different callers. */
+const noOutput = (): Output => ({ stdout: "", stderr: "", truncated: false });
 
 /**
  * All that a host function and what waits for it hold of a run. A function may go on for long after the end of
@@ -193,14 +194,14 @@ export class Run {
   endUnstarted(): void {
     this.#settle({
       status: "cancelled",
-      output: noOutput,
+      output: noOutput(),
       hostErrors: this.#hostErrors,
       usage: { waitedMs: performance.now() - this.#called, wallMs: 0, cpuMs: 0 },
     });
   }
 
   lose(alone: boolean, reason: string): void {
-    this.#settle({ status: "lost", alone, reason, output: noOutput, hostErrors: this.#hostErrors });
+    this.#settle({ status: "lost", alone, reason, output: noOutput(), hostErrors: this.#hostErrors });
   }
 
   #settle(result: RunResult): void {

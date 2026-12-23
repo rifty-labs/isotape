@@ -29,6 +29,7 @@ for (const placement of ["process-per-tenant", "shared-process"] as const) {
       fails: () => Promise.reject(new Error("no")),
     };
     const results: Promise<string>[] = [];
+    let settled = 0;
     for (let i = 0; i < count; i++) {
       const controller = new AbortController();
       if (random.below(3) === 0) setTimeout(() => controller.abort(), random.below(40));
@@ -40,7 +41,7 @@ for (const placement of ["process-per-tenant", "shared-process"] as const) {
         limits: { wallMs: 1 + random.below(60), heapMiB: random.pick([8, 128, 1024]) },
         signal: controller.signal,
       });
-      results.push(run.then(({ status }) => status, (error) => error.code));
+      results.push(run.then(({ status }) => status, (error) => error.code).finally(() => settled++));
       if (random.below(15) === 0) {
         const worker = workers()[0];
         if (worker !== undefined) {
@@ -54,8 +55,9 @@ for (const placement of ["process-per-tenant", "shared-process"] as const) {
     }
     await isotape.close({ cancelRuns: random.below(2) === 0 });
     assert.deepEqual(workers(), []);
+    assert.equal(settled, count);
     const seen = new Set(await Promise.all(results));
-    // All have settled before `close` did, and each kind of end was among them.
+    // Each kind of end was among them.
     for (const status of ["ok", "error", "limit", "cancelled", "lost"]) assert.ok(seen.delete(status), status);
     seen.delete("ISOTAPE_WORKER_START_FAILED");
     assert.deepEqual([...seen], []);

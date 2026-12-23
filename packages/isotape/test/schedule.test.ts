@@ -1,12 +1,14 @@
 /** The rules of who runs next and which process makes room, with made-up runs and processes. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { nextStep, type State } from "../src/schedule.ts";
+import { nextStep, type State, type Step } from "../src/schedule.ts";
 import { cases, Random } from "./protocol/random.ts";
 
 const LONGEST = 1000;
 /** A process that is to end and still has runs is ended after this long. */
 const LATE = 300;
+/** What takes a moment takes less than this: the end of a process, or of a run that was cancelled. */
+const MOMENT = 4;
 
 interface Run {
   readonly order: number;
@@ -14,18 +16,22 @@ interface Run {
   readonly heap: number;
   readonly wall: number;
   startedAt: number;
+  /** Its wall limit, or when it was cancelled. */
+  until: number;
   endsAt: number;
+  handed: number;
 }
 
 class Process {
-  readonly tenant: number;
+  readonly domain: string;
   runs: Run[] = [];
   idleSince: number;
   leavingSince = Infinity;
   goneAt = Infinity;
+  isReplaced = false;
 
-  constructor(tenant: number, now: number) {
-    this.tenant = tenant;
+  constructor(domain: string, now: number) {
+    this.domain = domain;
     this.idleSince = now;
   }
 
@@ -33,16 +39,21 @@ class Process {
     return this.runs.length === 0;
   }
 
+  get isLeaving(): boolean {
+    return this.leavingSince < Infinity;
+  }
+
   get isEnding(): boolean {
     return this.goneAt < Infinity;
   }
 
   get busyUntil(): number {
-    return Math.min(this.leavingSince + LATE, Math.max(0, ...this.runs.map((run) => run.startedAt + run.wall)));
+    return Math.min(this.leavingSince + LATE, Math.max(0, ...this.runs.map(({ until }) => until)));
   }
 }
 
 interface Next extends Run {
+  readonly name: string;
   readonly process: Process | undefined;
   readonly fits: boolean;
 }
@@ -53,6 +64,7 @@ class Round {
   readonly maxRuns: number;
   readonly maxRunsPerTenant: number;
   readonly maxProcesses: number;
+  readonly shared: boolean;
   readonly often: number;
   now = 0;
   came = 0;
@@ -67,71 +79,85 @@ class Round {
     this.maxRuns = 1 + this.random.below(5);
     this.maxRunsPerTenant = 1 + this.random.below(3);
     this.maxProcesses = 1 + this.random.below(5);
+    this.shared = this.random.below(8) === 0;
     this.often = this.random.pick([20, 100, 400]);
   }
 
-  /** The next run of each tenant that is not at its maximum, in their order. */
+  /** The next run for each process there is or has to be, in their order. */
   next(): Next[] {
-    const all = new Map<number, Next>();
+    const all = new Map<string, Next>();
+    const running = this.processes.flatMap(({ runs }) => runs);
     for (const run of this.waiting) {
-      const running = this.processes.flatMap(({ runs }) => runs).filter(({ tenant }) => tenant === run.tenant);
-      if (all.has(run.tenant) || running.length >= this.maxRunsPerTenant) continue;
-      const process = this.processes.find((one) => one.tenant === run.tenant && one.leavingSince === Infinity);
+      const name = this.nameOf(run);
+      const own = running.filter(({ tenant }) => tenant === run.tenant).length;
+      if (all.has(name) || own >= this.maxRunsPerTenant) continue;
+      const process = this.processes.find((one) => one.domain === name && !one.isLeaving);
       const used = process?.runs.reduce((sum, { heap }) => sum + heap, 0) ?? 0;
-      all.set(run.tenant, { ...run, process, fits: used + run.heap <= 100 });
+      all.set(name, { ...run, name, process, fits: used + run.heap <= 100 });
     }
     return [...all.values()];
+  }
+
+  nameOf({ tenant }: Run): string {
+    return this.shared ? "" : String(tenant);
   }
 
   /** All steps there are now, each checked. */
   settle(): void {
     for (;;) {
       const waiting = this.next();
-      const places = this.maxRuns - this.processes.reduce((sum, { runs }) => sum + runs.length, 0);
+      const processes = this.processes.filter(({ isReplaced }) => !isReplaced);
       const state: State<Next, Process> = {
         waiting,
-        processes: this.processes,
-        places,
-        full: this.processes.length >= this.maxProcesses,
+        processes,
+        places: this.maxRuns - this.processes.reduce((sum, { runs }) => sum + runs.length, 0),
+        full: processes.length >= this.maxProcesses,
         waitingFor: (process) => waiting.find((run) => run.process === process),
       };
       this.checkWait(waiting[0]);
       const step = nextStep(state);
       if (step === undefined) {
-        this.checkPromise(waiting[0], state);
-        return checkRest(waiting, state);
+        if (state.places > 0) checkPassed(waiting, state);
+        return this.checkPromise(waiting[0], state);
       }
-      if ("start" in step) {
-        checkStart(step.start, waiting, state);
-        this.start(step.start);
-      } else {
-        checkEnd(step.end, waiting, state);
-        this.end(step.end);
-      }
+      checkStart(step, waiting, state);
+      this.start(step);
     }
   }
 
   /** However many come after it: the first run waits for a place, for a process, and for a place again at most. */
   checkWait(first: Next | undefined): void {
-    if (first?.order !== this.first?.order) this.first = first && { order: first.order, since: this.now, by: Infinity };
+    if (first?.order !== this.first?.order) {
+      this.first = first && { order: first.order, since: this.now, by: Infinity };
+    }
     if (this.first === undefined) return;
     assert.ok(this.now - this.first.since <= 3 * LONGEST + LATE, "the first run waits too long");
   }
 
   /** If no process is idle, the first run gets the one that was to be idle first, or another one before that. */
   checkPromise(first: Next | undefined, state: State<Next, Process>): void {
-    if (first === undefined || first.process !== undefined || state.places === 0 || endingOf(state) > 0) return;
-    assert.ok(this.now < this.first!.by, "a process was to be idle by now, and the first run has none");
-    const others = this.processes.filter((process) => ownOf(state, process) > first.order);
-    this.first!.by = Math.min(this.first!.by, ...others.map(({ busyUntil }) => busyUntil));
+    if (first === undefined || first.process !== undefined || state.places <= 0) return;
+    if (waitsForOwn(first, state)) return;
+    assert.ok(this.now <= this.first!.by + MOMENT, "a process was to be idle by now, and the first run has none");
+    for (const process of state.processes) {
+      if (ownOf(state, process) > first.order) this.first!.by = Math.min(this.first!.by, process.busyUntil);
+    }
   }
 
-  start({ order, tenant, process }: Next): void {
-    if (process === undefined) this.processes.push((process = new Process(tenant, this.now)));
+  start({ run: { order, name, process }, instead }: Step<Next, Process>): void {
+    if (process === undefined) {
+      this.processes.push((process = new Process(name, this.now)));
+      if (instead !== undefined) {
+        this.end(instead);
+        instead.isReplaced = true;
+      }
+    }
     const run = this.waiting.splice(this.waiting.findIndex((one) => one.order === order), 1)[0]!;
     run.startedAt = this.now;
+    // No two are the same, so that it is clear which process is idle first.
+    run.until = this.now + run.wall + order / 1e6;
     // Many go on up to their limit: only then does it matter which process was to be idle first.
-    run.endsAt = this.now + this.random.pick([run.wall, 1 + this.random.below(run.wall)]);
+    run.endsAt = this.random.pick([run.until, this.now + 1 + this.random.below(run.wall)]);
     process.runs.push(run);
     this.started++;
   }
@@ -139,32 +165,69 @@ class Round {
   /** It is gone a moment later. */
   end(process: Process): void {
     process.leavingSince = Math.min(process.leavingSince, this.now);
-    process.goneAt = Math.min(process.goneAt, this.now + 1 + this.random.below(3));
+    process.goneAt = Math.min(process.goneAt, this.now + this.random.below(MOMENT));
   }
 
   come(): void {
     const { random } = this;
     const run = { tenant: random.below(6), heap: random.pick([10, 40, 60, 100]), wall: random.pick([5, 100, LONGEST]) };
-    this.waiting.push({ ...run, order: this.came++, startedAt: 0, endsAt: 0 });
+    this.waiting.push({ ...run, order: this.came++, startedAt: 0, until: 0, endsAt: 0, handed: 0 });
   }
 
-  /** The next thing that happens by itself. False if there is none until then. */
+  /** The next thing that happens by itself, until then. False if there is none. */
   happen(until: number): boolean {
-    let at = Infinity;
-    for (const { runs, isEnding, goneAt, leavingSince } of this.processes) {
-      at = Math.min(at, isEnding ? goneAt : leavingSince + LATE, ...runs.map(({ endsAt }) => endsAt));
-    }
-    if (at === Infinity || at > until) return false;
-    this.now = at;
-    this.processes = this.processes.filter(({ goneAt }) => goneAt > this.now);
+    let next = { at: Infinity, happens: () => {} };
+    const at = (at: number, happens: () => void) => {
+      if (at < next.at) next = { at, happens };
+    };
     for (const process of this.processes) {
-      const { length } = process.runs;
-      process.runs = process.runs.filter(({ endsAt }) => endsAt > this.now);
-      if (length > 0 && process.idle) process.idleSince = this.now;
-      const isLate = process.leavingSince + LATE <= this.now;
-      if (isLate || (process.idle && process.leavingSince < Infinity)) this.end(process);
+      if (process.isEnding) at(process.goneAt, () => this.processes.splice(this.processes.indexOf(process), 1));
+      else at(process.leavingSince + LATE, () => this.end(process));
+      for (const run of process.runs) at(run.endsAt, () => this.leavePlace(run, process));
     }
+    if (next.at === Infinity || next.at > until) return false;
+    this.now = Math.max(this.now, next.at);
+    next.happens();
     return true;
+  }
+
+  leavePlace(run: Run, process: Process): void {
+    process.runs.splice(process.runs.indexOf(run), 1);
+    if (!process.idle) return;
+    process.idleSince = this.now;
+    if (process.leavingSince < Infinity) this.end(process);
+  }
+
+  /** What does not happen by itself. */
+  disturb(): void {
+    const { random } = this;
+    if (random.below(10) === 0 && this.waiting.length > 0) {
+      this.waiting.splice(random.below(this.waiting.length), 1);
+    }
+    if (random.below(10) > 0 || this.processes.length === 0) return;
+    const process = random.pick(this.processes);
+    const run = process.idle ? undefined : random.pick(process.runs);
+    switch (random.below(4)) {
+      case 0:
+        // It is gone with all it has.
+        if (!process.isReplaced) this.processes.splice(this.processes.indexOf(process), 1);
+        break;
+      case 1:
+        // It takes no more runs, and may give back one that it has not begun.
+        if (run === undefined) return this.end(process);
+        process.leavingSince = Math.min(process.leavingSince, this.now);
+        if (run.handed++ < 2) {
+          this.leavePlace(run, process);
+          this.waiting.push(run);
+          this.waiting.sort((a, b) => a.order - b.order);
+        }
+        break;
+      default:
+        // The caller cancels it.
+        if (run === undefined || run.until < this.now) return;
+        run.until = this.now + run.order / 1e6;
+        run.endsAt = Math.min(run.endsAt, this.now + random.below(MOMENT));
+    }
   }
 
   play(runs: number): void {
@@ -174,12 +237,7 @@ class Round {
       this.now = next;
       this.come();
       this.settle();
-      if (this.random.below(20) > 0 || this.processes.length === 0) continue;
-      // One takes no more runs, or is gone with all it has.
-      const process = this.random.pick(this.processes);
-      if (this.random.below(3) === 0) this.processes.splice(this.processes.indexOf(process), 1);
-      else if (process.idle) this.end(process);
-      else process.leavingSince = Math.min(process.leavingSince, this.now);
+      this.disturb();
       this.settle();
     }
     while (this.happen(Infinity)) this.settle();
@@ -187,71 +245,64 @@ class Round {
   }
 }
 
-const homeless = (waiting: Next[]) => waiting.filter(({ process }) => process === undefined);
-const endingOf = (state: State<Next, Process>) => [...state.processes].filter(({ isEnding }) => isEnding).length;
 /** The order of the run a process stays for. */
 const ownOf = (state: State<Next, Process>, process: Process) => state.waitingFor(process)?.order ?? Infinity;
 
-function checkStart(run: Next, waiting: Next[], state: State<Next, Process>): void {
+function checkStart({ run, instead }: Step<Next, Process>, waiting: Next[], state: State<Next, Process>): void {
   assert.ok(state.places > 0, "more than `maxRuns` run");
-  assert.ok(run.process !== undefined || !state.full, "there are more than `maxProcesses`");
   assert.ok(run.fits, "its process has no heap left for it");
-  const earlier = waiting.filter(({ order }) => order < run.order);
-  const needy = homeless(earlier);
-  assert.ok(needy.length === 0 || state.full, "a free process went to a later run");
-
-  // Those that a process is about to end for start in a moment, and need their places then.
-  const served = Math.min(needy.length, endingOf(state));
-  assert.ok(state.places > served, "a later run took a place that an earlier one needs in a moment");
-  // For each of the others there has to be a process that gets no new runs, and this one did not.
-  const left = [...state.processes].filter((process) => !process.isEnding && process !== run.process);
-  const owns = left.map((process) => ownOf(state, process)).sort((a, b) => b - a);
-  // The latest has the fewest to choose from: only those that stay for no run before it.
-  for (const [i, { order }] of needy.slice(served).reverse().entries()) {
-    assert.ok(i < owns.length && owns[i]! > order, "a later run took the process that an earlier one needs");
+  const promised = checkPassed(waiting.filter(({ order }) => order < run.order), state);
+  if (run.process !== undefined) {
+    assert.equal(instead, undefined, "a process was ended for a run that has one");
+    assert.ok(!promised.has(run.process), "a later run took the process that was to be idle for an earlier one");
+    return;
   }
-  checkHeldBack(earlier, needy.length - served);
-}
-
-/** A run that could start waits only if its process is to make room for an earlier one: one process for each. */
-function checkHeldBack(waiting: Next[], promises: number): void {
-  const could = waiting.filter(({ process, fits }) => process !== undefined && fits);
-  assert.ok(could.length <= promises, "a run waits that could start");
-}
-
-function checkEnd(process: Process, waiting: Next[], state: State<Next, Process>): void {
-  assert.ok(process.idle && !process.isEnding, "a process was ended that is not idle");
+  if (instead === undefined) return assert.ok(!state.full, "there are more than `maxProcesses`");
   assert.ok(state.full, "a process was ended, and there may be more");
-  const ending = endingOf(state);
-  const run = homeless(waiting)[ending];
-  assert.ok(run !== undefined, "a process was ended, and no run needs one");
-  assert.ok(ownOf(state, process) > run.order, "a process was ended that an earlier run waits for");
-  const before = waiting.filter(({ order, process, fits }) => order < run.order && process !== undefined && fits);
-  assert.ok(state.places > ending + before.length, "a process was ended for a run that could not start yet");
-  for (const other of state.processes) {
-    if (!other.idle || other.isEnding || other === process) continue;
-    const [own, its] = [ownOf(state, process), ownOf(state, other)];
-    assert.ok(own > its || (own === its && process.idleSince <= other.idleSince), "not the one to end first");
+  assert.ok(!waitsForOwn(run, state), "a tenant took a second place while its first process is still at work");
+  const free = freeFor(run, state);
+  assert.ok(free.includes(instead), "a process was ended that is not idle, or that an earlier run waits for");
+  if (instead.isEnding) return;
+  for (const other of free) {
+    const [own, its] = [ownOf(state, instead), ownOf(state, other)];
+    assert.ok(!other.isEnding, "a process was ended, and another one ends anyway");
+    assert.ok(own > its || (own === its && instead.idleSince <= other.idleSince), "not the one to end first");
   }
 }
 
-/** Nothing more is done now, so no run may wait for something that is free. */
-function checkRest(waiting: Next[], state: State<Next, Process>): void {
-  const needy = homeless(waiting);
-  const ending = endingOf(state);
-  if (state.places <= Math.min(needy.length, ending)) return;
-  assert.ok(needy.length === 0 || state.full, "a run waits, and there may be more processes");
-  const run = needy[ending];
-  for (const process of state.processes) {
-    const isFree = process.idle && !process.isEnding && run !== undefined && ownOf(state, process) > run.order;
-    assert.ok(!isFree, "a run waits beside an idle process");
-  }
-  for (const [i, { order }] of waiting.entries()) {
-    const before = homeless(waiting.slice(0, i)).length;
-    if (state.places > Math.min(before, ending)) {
-      checkHeldBack(waiting.filter((one) => one.order <= order), Math.max(0, before - ending));
+/** Its tenant still has runs in a process that takes no more: it gets no place of another one. */
+function waitsForOwn({ name }: Next, state: State<Next, Process>): boolean {
+  return [...state.processes].some((one) => one.domain === name && one.isLeaving && !one.idle && !one.isEnding);
+}
+
+/** The processes whose place it could have now. */
+function freeFor({ order }: Next, state: State<Next, Process>): Process[] {
+  return [...state.processes].filter((one) => (one.idle || one.isEnding) && ownOf(state, one) > order);
+}
+
+/**
+ * These wait while a later one starts, or while there are places left. Each has to have a reason: its process has no
+ * heap left for it or is to be idle for an earlier run, or it needs one and there is none, or it waits for its
+ * tenant's last one. The processes that are to be idle for them.
+ */
+function checkPassed(passed: Next[], state: State<Next, Process>): Set<Process> {
+  const promised = new Set<Process>();
+  for (const run of passed) {
+    if (run.process !== undefined) {
+      assert.ok(!run.fits || promised.has(run.process), "a run waits that could start");
+      continue;
     }
+    assert.ok(state.full, "a run waits, and there may be more processes");
+    if (waitsForOwn(run, state)) continue;
+    assert.equal(freeFor(run, state).length, 0, "a run waits beside an idle process");
+    let first: Process | undefined;
+    for (const process of state.processes) {
+      if (promised.has(process) || ownOf(state, process) < run.order) continue;
+      if (first === undefined || process.busyUntil < first.busyUntil) first = process;
+    }
+    if (first !== undefined) promised.add(first);
   }
+  return promised;
 }
 
 test("whatever comes and ends: a later run gets only what the earlier ones leave", () => {
@@ -263,8 +314,8 @@ test("whatever comes and ends: a later run gets only what the earlier ones leave
     try {
       round.play(100);
     } catch (error) {
-      const { maxRuns, maxRunsPerTenant, maxProcesses, now } = round;
-      const where = JSON.stringify({ maxRuns, maxRunsPerTenant, maxProcesses, now, started: round.started });
+      const { maxRuns, maxRunsPerTenant, maxProcesses, shared, now } = round;
+      const where = JSON.stringify({ maxRuns, maxRunsPerTenant, maxProcesses, shared, now, started: round.started });
       throw new Error(`To see it again: ISOTAPE_SEED=${seed}. ${where}`, { cause: error });
     }
     started += round.started;

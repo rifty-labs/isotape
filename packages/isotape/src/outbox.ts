@@ -22,7 +22,7 @@ interface Entry extends Outgoing {
  * given to the pipe ahead of time: what waits here can still be overtaken, what the pipe has cannot.
  */
 export class Outbox {
-  readonly #pipe: Writable;
+  #pipe: Writable | undefined;
   /** Messages that may go now, each with a frame to write. */
   readonly #turns: Entry[] = [];
   #scheduled = false;
@@ -30,12 +30,14 @@ export class Outbox {
   /** Since when the pipe has taken nothing, in the time of `performance.now()`. */
   fullSince: number | undefined;
 
-  constructor(pipe: Writable) {
+  /** Before this, everything waits. */
+  open(pipe: Writable): void {
     this.#pipe = pipe;
     pipe.on("drain", () => {
       this.fullSince = undefined;
       this.#write();
     });
+    this.#writeSoon();
   }
 
   /**
@@ -51,12 +53,15 @@ export class Outbox {
       (other.followers ??= []).push(entry);
     }
     if (entry.waitsFor === 0) this.#turns.push(entry);
-    if (!this.#scheduled) {
-      // Everything that is sent in one go shares a system call.
-      this.#scheduled = true;
-      process.nextTick(this.#write);
-    }
+    this.#writeSoon();
     return entry;
+  }
+
+  #writeSoon(): void {
+    if (this.#scheduled) return;
+    // Everything that is sent in one go shares a system call.
+    this.#scheduled = true;
+    process.nextTick(this.#write);
   }
 
   /** Nothing is written any more. */
@@ -67,8 +72,8 @@ export class Outbox {
 
   readonly #write = (): void => {
     this.#scheduled = false;
-    if (this.#closed) return;
     const pipe = this.#pipe;
+    if (this.#closed || pipe === undefined) return;
     pipe.cork();
     while (this.#turns.length > 0 && !pipe.writableNeedDrain) {
       const entry = this.#turns.shift()!;

@@ -199,6 +199,75 @@ test("no process is ended for a run that could not start yet, then the one no ru
   assert.ok(workers().includes(a!));
 });
 
+test("runs that wait for one new process start together, before a later one of another tenant", time, async (t) => {
+  const { run } = open(t, { maxRuns: 2, maxProcesses: 2 });
+  await run("a");
+  await run("b");
+  const warm = workers();
+  const began: string[] = [];
+  const [both, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const host = { wait: (name: unknown) => (began.push(String(name)) === 2 && both.resolve(), end.promise) };
+  const runs = ["c1", "c2", "b"].map((name) =>
+    run(name[0]!, { code: "export default (name, host) => host.wait(name)", input: name, host }),
+  );
+  await both.promise;
+  assert.deepEqual(began.sort(), ["c1", "c2"]);
+  // One made room. The other one waits for its tenant's run.
+  assert.equal(workers().filter((id) => warm.includes(id)).length, 1);
+  end.resolve();
+  for (const { status } of await Promise.all(runs)) assert.equal(status, "ok");
+});
+
+test("a process whose run was cancelled is the one to be idle first", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 2 });
+  const controller = new AbortController();
+  const { signal } = controller;
+  // By its limit it would be idle last.
+  const a = await held("a", { wallMs: 25_000 }, signal);
+  const b = await held("b", { wallMs: 20_000 });
+  const ended: string[] = [];
+  const c = run("c").then(() => ended.push("c"));
+  controller.abort();
+  const later = run("a").then(() => ended.push("a"));
+  assert.equal((await a.result).status, "cancelled");
+  await c;
+  b.end();
+  await later;
+  assert.deepEqual(ended, ["c", "a"]);
+});
+
+test("a tenant whose programs do not stop takes no second place from the others", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 3 });
+  await run("b");
+  await run("c");
+  const warm = workers();
+  const beside = await held("a");
+  const deaf = await run("a", { code: DEAF, limits: { wallMs: 100, cpuMs: 100 } });
+  assert.equal(deaf.status, "limit");
+  const next = run("a");
+  // These go on in their processes. The next run of `a` waits until its last process is gone.
+  assert.equal((await run("b")).status, "ok");
+  assert.equal((await run("c")).status, "ok");
+  assert.deepEqual(workers().filter((id) => warm.includes(id)), warm);
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+  assert.equal((await next).status, "ok");
+  assert.deepEqual(workers().filter((id) => warm.includes(id)), warm);
+});
+
+test("a process is not ended while a run of its tenant waits, also with `idleProcessMs: 0`", time, async (t) => {
+  const { run, held } = open(t, { maxRuns: 1, idleProcessMs: 0 });
+  const first = await held("a");
+  const [a] = workers();
+  const b = run("b");
+  const see = { code: "export default (_, host) => host.see()", host: { see: () => workers().includes(a!) } };
+  const second = run("a", see);
+  first.end();
+  await b;
+  const result = await second;
+  assert.ok(result.status === "ok" && result.value === true);
+});
+
 test("a process that is to end and still has a run is not taken for room", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 2 });
   await run("a");
@@ -285,6 +354,8 @@ test("a run cancelled before it starts resolves at once", time, async (t) => {
   const before = await run("a", { signal: AbortSignal.abort() });
   assert.ok(before.status === "cancelled");
   assert.deepEqual(before.output, nothing);
+  // Each result is its caller's own.
+  Object.assign(before.output, { stdout: "changed" });
   assert.deepEqual(workers(), []);
 
   const first = await held("a");
@@ -295,6 +366,7 @@ test("a run cancelled before it starts resolves at once", time, async (t) => {
   const result = await waiting;
   assert.equal(workers().length, 1);
   assert.ok(result.status === "cancelled" && result.usage.waitedMs >= 40);
+  assert.deepEqual(result.output, nothing);
   assert.deepEqual([result.usage.wallMs, result.usage.cpuMs], [0, 0]);
   first.end();
   assert.equal((await first.result).status, "ok");

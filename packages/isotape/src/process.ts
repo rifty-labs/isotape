@@ -3,6 +3,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { hash } from "node:crypto";
 import type { Socket } from "node:net";
 import { IsotapeError } from "./errors.ts";
+import { copyOf } from "./options.ts";
 import { Outbox, type Outgoing } from "./outbox.ts";
 import { type Answer, type FromWorker, ProtocolError, Session, type Unavailable } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
@@ -86,8 +87,12 @@ export class WorkerProcess {
   idleSince = performance.now();
 
   readonly #owner: Owner;
-  readonly #child: ChildProcess | undefined;
-  readonly #outbox: Outbox | undefined;
+  readonly #binary: string;
+  /** The one that starts when this one is gone. */
+  #successor: WorkerProcess | undefined;
+  /** None before its start, or if the system refused it. */
+  #child: ChildProcess | undefined;
+  readonly #outbox = new Outbox();
   readonly #session = new Session(() => undefined);
   /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
@@ -100,7 +105,7 @@ export class WorkerProcess {
   #heapMiB = 0;
   /** Runs it was ever given. */
   #given = 0;
-  readonly #startedAt = performance.now();
+  #startedAt = Infinity;
   #ready = false;
   /** Since when it takes no more runs. */
   #leavingSince = Infinity;
@@ -117,11 +122,22 @@ export class WorkerProcess {
   #awake = true;
   #gone = false;
 
-  constructor(binary: string, domain: string, owner: Owner) {
+  /** It takes runs at once, but if it takes the place of another one, it starts when that one is gone. */
+  constructor(binary: string, domain: string, owner: Owner, instead?: WorkerProcess) {
     this.domain = domain;
     this.#owner = owner;
+    this.#binary = binary;
+    this.#outbox.send(this.#session.hello(), []);
+    if (instead === undefined) this.#launch();
+    else instead.#successor = this;
+  }
+
+  #launch(): void {
+    // It was told to end before it began.
+    if (this.#ending) return this.#finish(null, null);
+    this.#startedAt = performance.now();
     try {
-      this.#child = inNoContext(launch, binary);
+      this.#child = inNoContext(launch, this.#binary);
     } catch (error) {
       this.#failed(error);
       return;
@@ -136,6 +152,7 @@ export class WorkerProcess {
     const [stdin, stdout, stderr] = child.stdio.slice(0, 3) as [Socket, Socket, Socket];
     stdin.unref();
     stderr.unref();
+    if (!this.#awake) stdout.unref();
     // A pipe closes when its process ends, and otherwise never.
     stdin.on("error", () => this.end());
     stdout.on("error", () => this.end());
@@ -143,19 +160,28 @@ export class WorkerProcess {
     stdout.on("end", () => this.end());
     stdout.on("data", this.#read);
     stderr.on("data", this.#readNote);
-    this.#outbox = new Outbox(stdin);
-    this.#outbox.send(this.#session.hello(), []);
+    this.#outbox.open(stdin);
   }
 
   get idle(): boolean {
     return this.#runs.size === 0;
   }
 
-  /** When it is idle, but for a few seconds: the last of its runs is at its wall limit then, or it is ended. */
+  /**
+   * When it is idle, but for a few seconds: each of its runs has reached its wall limit then or was cancelled, or
+   * the process is ended.
+   */
   get busyUntil(): number {
     let until = 0;
-    for (const { startedAt, request } of this.#runs.values()) until = Math.max(until, startedAt + request.limits.wallMs);
+    for (const { startedAt, deadline, request } of this.#runs.values()) {
+      until = Math.max(until, Math.min(startedAt + request.limits.wallMs, deadline - LATE_MS));
+    }
     return Math.min(until, this.#leavingSince + LATE_MS);
+  }
+
+  /** Whether another one starts in its place when it is gone. */
+  get isReplaced(): boolean {
+    return this.#successor !== undefined;
   }
 
   /** Whether it will take no more runs, ever. */
@@ -194,7 +220,7 @@ export class WorkerProcess {
     const now = performance.now();
     run.startedAt = now;
     for (const text of texts) text.unsent++;
-    run.start = this.#outbox?.send(frames, texts.map((text) => text.message), () => {
+    run.start = this.#outbox.send(frames, texts.map((text) => text.message), () => {
       for (const text of texts) text.unsent--;
       this.#dropTexts();
       this.#setDeadline(run);
@@ -216,7 +242,7 @@ export class WorkerProcess {
     const frames = this.#session.cancel(run.id);
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
-    this.#outbox?.send(frames, [run.start]);
+    this.#outbox.send(frames, [run.start]);
     this.#setDeadline(run);
   }
 
@@ -225,7 +251,7 @@ export class WorkerProcess {
     if (this.#ending) return;
     this.#ending = true;
     this.#why = why;
-    this.#outbox?.close();
+    this.#outbox.close();
     this.#leave();
     const child = this.#child;
     if (child?.pid === undefined) return;
@@ -245,7 +271,7 @@ export class WorkerProcess {
   }
 
   #lateness(now: number): string | undefined {
-    const { fullSince = Infinity } = this.#outbox ?? {};
+    const { fullSince = Infinity } = this.#outbox;
     if (!this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     if (now - this.#leavingSince > LATE_MS) return "A program in it did not stop.";
@@ -268,7 +294,7 @@ export class WorkerProcess {
       // Who is forgotten gets a new number, and what was compiled under the old one is not used.
       if (this.#tenants.size === TENANTS) this.#tenants.delete(this.#tenants.keys().next().value!);
       number = this.#lastTenant = (this.#lastTenant % 0xffff_ffff) + 1;
-      this.#tenants.set(name, number);
+      this.#tenants.set(copyOf(name), number);
     }
     return number;
   }
@@ -282,9 +308,8 @@ export class WorkerProcess {
       const frames = this.#session.loadText(id, source);
       let size = TEXT_OVERHEAD;
       for (const frame of frames) for (const piece of frame) size += piece.length;
-      const message = this.#outbox?.send(frames, []) ?? { sent: false };
-      // A copy: a string cut out of a larger one keeps all of that in memory.
-      const own = structuredClone(source);
+      const message = this.#outbox.send(frames, []);
+      const own = copyOf(source);
       text = { key: typeof key === "string" ? own : key, id, source: own, size, message, unsent: 0 };
       this.#textBytes += size;
     } else {
@@ -303,7 +328,7 @@ export class WorkerProcess {
       this.#texts.delete(text.key);
       this.#recent = [];
       this.#textBytes -= text.size;
-      this.#outbox?.send(this.#session.release(text.id), [text.message]);
+      this.#outbox.send(this.#session.release(text.id), [text.message]);
       this.#owner.ids.free(text.id);
       if (this.#textBytes <= TEXT_BYTES) return;
     }
@@ -367,7 +392,7 @@ export class WorkerProcess {
     run.answered(call);
     if (frames === undefined || this.#ending) return;
     run.unsent++;
-    run.lastAnswer = this.#outbox!.send(frames, [run.lastAnswer], () => {
+    run.lastAnswer = this.#outbox.send(frames, [run.lastAnswer], () => {
       run.unsent--;
       if (run.settled && run.unsent === 0) this.#free(run);
     });
@@ -416,7 +441,7 @@ export class WorkerProcess {
     if (this.#gone) return;
     this.#gone = true;
     this.#ending = true;
-    this.#outbox?.close();
+    this.#outbox.close();
     this.#leave();
     const reason = this.#reason(code, signal);
     for (const run of [...this.#runs.values()]) {
@@ -429,13 +454,14 @@ export class WorkerProcess {
     }
     for (const { id } of this.#texts.values()) this.#owner.ids.free(id);
     this.#owner.gone(this);
+    if (this.#successor !== undefined) this.#successor.#launch();
   }
 
   #reason(code: number | null, signal: NodeJS.Signals | null): string {
     if (this.#failure !== undefined) return this.#failure;
     const parts = [
       // If it was killed for a reason of ours, the signal says nothing.
-      this.#why !== undefined && signal === "SIGKILL"
+      this.#why !== undefined && (signal === "SIGKILL" || this.#child === undefined)
         ? `isotape ended the worker process. ${this.#why}`
         : `The worker process ended with ${signal === null ? `exit code ${code}` : `signal ${signal}`}.`,
     ];

@@ -64,7 +64,8 @@ export interface IsotapeOptions {
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait, first come first served; a tenant at its
-  own maximum does not hold back the others. The queue has no maximum length, and each run holds
+  own maximum does not hold back the others. So keep `maxRunsPerTenant` well below `maxRuns`, also when you lower
+  that: if one tenant may take all places, the others wait for its whole queue. The queue has no maximum length, and each run holds
   its input until it ends: to give up on a waiting run, pass a `signal`. Waiting never counts against the program's
   limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
@@ -82,7 +83,9 @@ export interface IsotapeOptions {
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When the next run needs a new process and `maxProcesses` exist, an idle one is ended: the longest idle of those
   no run waits for, or else the one whose next run came last, if that is later than this one. If there is
-  none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile.
+  none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile. The process
+  that is to be idle first gets no new runs until then, so runs of its tenant wait too. A tenant with a
+  [program that does not stop](#limits) gets no place of another tenant until that process has ended.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back

@@ -99,6 +99,11 @@ function copyInput(input: unknown): Uint8Array {
   }
 }
 
+/** For what is kept longer than a run: a string cut out of a larger one keeps all of that in memory. */
+export function copyOf(text: string): string {
+  return structuredClone(text);
+}
+
 /** Not only of a `ValueError`: a getter of the service at an array index can throw what it likes. */
 export function cannotCross(what: string, error: unknown): IsotapeError {
   const code = "ISOTAPE_VALUE_CANNOT_CROSS";
