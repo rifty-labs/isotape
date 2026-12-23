@@ -12,7 +12,7 @@ mod service;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::{Ended, Job, LONG, Outcome, Service, string};
+use service::{Ended, Job, LONG, Message, Outcome, Service, string};
 
 /// Fails if anything of the program before it is still there.
 const NEXT: &str = "
@@ -168,7 +168,9 @@ fn a_thread_that_goes_on_after_the_wall_time_has_an_end() {
         wall_ms: 3000,
         ..Job::script(&just_below_the_heap_limit("new Array(32000).fill(1.5)"))
     });
-    service.leaving();
+    // First this, and then the end: whoever hears of the end may start the next run at once.
+    let first = service.next();
+    assert!(matches!(first, Message::Leaving), "{first:?}");
     service.end_of(endless).assert_limit("wall");
     service.answer(&call, &string("go on"));
     service.end_of(beside).assert_value("\"finished\"");

@@ -165,7 +165,9 @@ fn hand_over() {
         )
         .is_err()
     {
-        // The one before is about to be taken.
+        // The one before is about to be taken. It may be from this thread, whose stack was full just
+        // before it could say so.
+        HANDED_OVER.post();
         thread::sleep(Duration::from_millis(1));
     }
     HANDED_OVER.post();

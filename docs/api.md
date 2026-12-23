@@ -117,7 +117,9 @@ export interface RunOptions {
 promise. Changing them afterwards has no effect, also when the run is still waiting. Only the `signal` stays
 connected.
 
-When `run` settles, the program has stopped: none of its code runs any more.
+When `run` settles, the program has stopped: none of its code runs any more. The one exception is a
+program that V8 cannot stop, see [limits](#limits): it may stay busy until its process ends, 10 seconds later at the
+latest. It cannot call your functions any more, nor write output.
 
 `tenant` is any non-empty string: an account id, a session id. Two calls with the same string say
 "these two may share a process". It has to be unique across your whole service: if agents are numbered
@@ -381,10 +383,10 @@ export interface Limits {
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 4094: what it stores, no larger than the
   two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
-- **Time limits stop a program within one second.** V8 is told to stop at the limit. A few built-in
+- **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
   operations, such as filling an enormous array, do not react. After one second the run reports its limit
   all the same, and its process takes no new runs. The others in it have 10 seconds to finish; those that do
-  not are `'lost'`.
+  not are `'lost'`. Until then the program may go on, but only inside its isolate.
 - **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
   the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
@@ -667,7 +669,7 @@ export interface CloseOptions {
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
-  stopped as for a time limit, within one second, and resolves when it has stopped and your event loop is
+  stopped as for a time limit, and resolves within one second, or as soon after as your event loop is
   free. If the run had already ended, its result stands.
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet

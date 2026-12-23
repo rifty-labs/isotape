@@ -498,7 +498,14 @@ pub(crate) fn why(caught: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>)
         return End::Stopped;
     }
     match (caught.exception(), caught.message()) {
-        (Some(thrown), Some(message)) => End::Error(guest_error::read(caught, thrown, message)),
+        (Some(thrown), Some(message)) => {
+            // V8 caught it at the last `throw`. An error itself knows where it was made.
+            let message = match thrown.is_native_error() {
+                true => v8::Exception::create_message(caught, thrown),
+                false => message,
+            };
+            End::Error(guest_error::read(caught, thrown, message))
+        }
         _ => End::Stopped,
     }
 }
@@ -564,7 +571,7 @@ mod tests {
             return;
         }
         engine::start(engine::abort);
-        for stack_left in (200..8000).step_by(200) {
+        for stack_left in (0..2000).step_by(16).chain((2000..8000).step_by(200)) {
             let (said, hears) = mpsc::channel();
             let limits = Limits::default();
             let running = Arc::new(Running {
