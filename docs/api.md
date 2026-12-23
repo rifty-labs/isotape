@@ -390,10 +390,13 @@ export interface Limits {
   two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
-  operations, such as filling an enormous array, do not react. After one second the run reports its limit
+  operations, such as filling an enormous array, do not react, nor does a loop inside WebAssembly whose
+  instructions take long: `memory.fill` of many megabytes, or `memory.grow` again and again after it was
+  refused. After one second the run reports its limit
   all the same, and its process takes no new runs. The others in it have 10 seconds to finish; those that do
   not are `'lost'`. Until then the program may go on, but only inside its isolate.
-- **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
+- **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
+  `WebAssembly.Table` of ten million functions, can leave V8 no way to stop
   the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
   until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
@@ -428,7 +431,8 @@ export interface Limits {
 - Starting from the state of an `environment` takes working memory that is not counted: about as much
   again as the state itself, until your code starts.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
-  program that asked for it has ended.
+  program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
+  for it. When programs have left more than 256 MiB, isotape replaces the process, and the runs in it finish.
 - V8 also holds memory that is not counted. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
@@ -765,7 +769,8 @@ It works as in a browser, with these differences:
 - **`WebAssembly.promising` and `WebAssembly.Suspending` throw** an `Error`: isotape cannot suspend WebAssembly
   yet. `compileStreaming` and `instantiateStreaming` do not exist, as there is no `Response`.
 - Types stay in the process after the program has ended, and so does the code V8 makes for calls from
-  WebAssembly to JavaScript that run often. When there is too much of either, isotape replaces the process. Runs
+  WebAssembly to JavaScript that run often, and a note for each pair of an imported signature and a number of
+  parameters of the function given for it. When there is too much of any, isotape replaces the process. Runs
   that are in it finish.
 - An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
   value that can leave the program: a result or an argument with one in it is a `TypeError`.
