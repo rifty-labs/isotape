@@ -62,9 +62,13 @@ pub struct Limits {
     /// Default: 128 MiB.
     ///
     /// A resizable buffer counts in whole pages of memory, 4 KiB on most machines, however few bytes it has.
-    /// One that shrinks counts for the most it has held, until the program lets go of it. A program can have 128 memories and resizable
-    /// buffers at a time, and they can take 1 TiB of addresses together: 4 GiB for a memory without a
-    /// maximum.
+    /// One that shrinks counts for the most it has held, until the program lets go of it. A program can
+    /// have 128 memories and resizable buffers at a time, and they can take 1 TiB of addresses together:
+    /// 4 GiB for a memory without a maximum.
+    ///
+    /// Counted is what is in use. A program that frees most of its buffers but keeps a few of each size
+    /// keeps the memory between them too, until it ends: one with the default limits brought its process
+    /// to 1.4 GB, and there may be worse. Watch the memory of the process.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
     /// its isolate comes before and does not count. A program that is not done is stopped and

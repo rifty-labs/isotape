@@ -74,8 +74,8 @@ const GRAIN: usize = 4096;
 /// eight programs reach it that stay below their own mark.
 const PROCESS_STOP_AT: usize = 2048 * MIB;
 
-/// Past this, a program that is over its mark is lost at its next block. The others may still
-/// grow up to `PROCESS_STOP_AT`.
+/// Past this, a program that is over its mark is lost at its next block. Those that are not may pass it
+/// too, each up to its own bounds, until the watchdog has marked enough of them.
 const PROCESS_LOSE_AT: usize = 3072 * MIB;
 
 /// What all open accounts hold together.

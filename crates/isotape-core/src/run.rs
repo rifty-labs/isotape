@@ -612,8 +612,7 @@ pub(crate) mod tests {
             let hears = on_a_thread(move |running| {
                 let _owner = malloc::Owner::enter(running.control.memory.clone());
                 for _ in 0..(700 << 20) / size {
-                    // SAFETY: plain use of `malloc`. The blocks stay, like the thread.
-                    black_box(unsafe { libc::malloc(size) });
+                    take(size);
                 }
             });
             // If the loop came to its end, there is nobody left to say anything.
@@ -622,26 +621,53 @@ pub(crate) mod tests {
         }
     }
 
-    /// Whether `body` succeeds in an isolate whose account has 6 MiB left, and stays within them.
-    fn fits_into_6_mib(
-        body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> bool + Send + 'static,
-    ) -> bool {
+    /// Runs `body` in an isolate whose account has 6 MiB left.
+    fn with_6_mib_left<R: Send + 'static>(
+        body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
+    ) -> R {
         let (sender, receiver) = mpsc::channel();
         on_a_thread(move |running| {
             let program = Program::new("");
             let memory = running.control.memory.clone();
             let share = Share::take(program.limits.heap_bytes, memory).unwrap();
             let mut isolate = RunIsolate::new(&program, running.clone(), share);
-            // SAFETY: plain use of `malloc`. Nobody uses the block, and the process ends soon.
-            black_box(unsafe { libc::malloc(250 << 20) });
+            take(250 << 20);
             v8::scope!(let scope, &mut isolate.isolate);
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
-            let done = body(scope, &running.control);
-            let fits = done && !running.control.memory.is_over();
-            sender.send(fits).unwrap();
+            sender.send(body(scope, &running.control)).unwrap();
         });
         receiver.recv().unwrap()
+    }
+
+    /// Memory of the program on this thread, until the process ends.
+    fn take(bytes: usize) {
+        // SAFETY: plain use of `malloc`. Nobody uses the block.
+        black_box(unsafe { libc::malloc(bytes) });
+    }
+
+    /// The watchdog looks now and then. A run that begins or ends in between must not get past it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_run_over_its_mark_neither_begins_nor_succeeds() {
+        if !is_alone("a_run_over_its_mark_neither_begins_nor_succeeds") {
+            return;
+        }
+        let before = with_6_mib_left(|scope, control| {
+            take(10 << 20);
+            let began = control.attach(scope.thread_safe_handle()).is_some();
+            (began, no_result(&control.finish().unwrap()))
+        });
+        assert!(matches!(before, (false, Outcome::InputTooLarge)));
+        let after = with_6_mib_left(|scope, control| {
+            let began = control.attach(scope.thread_safe_handle()).is_some();
+            take(10 << 20);
+            (began, no_result(&control.finish().unwrap()))
+        });
+        assert!(matches!(
+            after,
+            (true, Outcome::Limit(isotape_protocol::Limit::Memory))
+        ));
     }
 
     /// The handles of an input count for the program: 8 MB for the first of these, 16 for the second. All
@@ -656,16 +682,15 @@ pub(crate) mod tests {
         let object = [&[11, 0x90, 0x4e][..], &[2, b'a', 4, 2].repeat(10_000)].concat();
         for part in [list, object] {
             let input = [&[10, 100][..], &part.repeat(100)].concat();
-            assert!(fits_into_6_mib(move |scope, control| {
-                isotape_protocol::EncodedValue::at(&input, 0)
-                    .read(&mut Maker { scope, control })
-                    .is_ok()
+            assert!(with_6_mib_left(move |scope, control| {
+                let value = isotape_protocol::EncodedValue::at(&input, 0);
+                value.read(&mut Maker { scope, control }).is_ok() && !control.memory.is_over()
             }));
         }
         let modules = [("m".repeat(10_000_000).into(), "".into())];
-        assert!(fits_into_6_mib(move |scope, _| {
+        assert!(with_6_mib_left(move |scope, control| {
             scope.set_slot(Modules::new(&modules));
-            true
+            !control.memory.is_over()
         }));
     }
 

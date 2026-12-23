@@ -239,7 +239,8 @@ scenes! {
         // With these two no address is left beyond the shares.
         let others = [2048, 1232].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
         let calls = others.each_ref().map(|other| other.waits().unwrap());
-        assert_eq!(run(), ended("memory"));
+        // Nothing of the program ran yet, and that is said as of an input without room.
+        assert_eq!(run(), ended("InputTooLarge"));
         for (other, call) in others.iter().zip(calls) {
             other.go(call);
             assert_eq!(other.end(), ended("1"));

@@ -119,17 +119,13 @@ fn an_input_without_room_is_not_the_programs_fault() {
 }
 
 /// The heap has room for these lists, but not we for what we need to fill them. The longest one took the
-/// process with it. The first is too much only when V8 makes the array of it, and the program must not
-/// start then. It comes three times, because without that rule the watchdog hides the fault in some runs.
+/// process with it. The first is too much only when V8 makes the array of it.
 #[test]
 fn a_list_too_long_is_not_the_programs_fault() {
     const NULL: &[u8] = &[1];
     const ONE: &[u8] = &[4, 2];
-    let first = (32u32 << 20, NULL);
     let lists = [
-        first,
-        first,
-        first,
+        (32u32 << 20, NULL),
         (100_000_000, NULL),
         (25_000_000, ONE),
         (32 << 20, ONE),
