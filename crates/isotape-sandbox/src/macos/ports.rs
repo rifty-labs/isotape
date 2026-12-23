@@ -8,9 +8,10 @@
 use std::ffi::c_int;
 
 use mach2::kern_return::{KERN_INVALID_NAME, KERN_SUCCESS, kern_return_t};
-use mach2::mach_port::mach_port_mod_refs;
+use mach2::mach_port::{mach_port_insert_right, mach_port_mod_refs};
+use mach2::message::MACH_MSG_TYPE_MAKE_SEND;
 use mach2::port::{
-    MACH_PORT_NULL, MACH_PORT_RIGHT_DEAD_NAME, MACH_PORT_RIGHT_SEND, mach_port_name_t,
+    MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, mach_port_name_t,
 };
 use mach2::task::task_set_special_port;
 use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
@@ -80,19 +81,37 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
             )
         };
         check("to give up a right to another process", code)?;
-        // The library may still give the name back one day. If it meant something of ours by then, a
-        // semaphore of V8 for example, that would be gone. So the name stays taken, by nothing, as often
-        // as it was there.
-        // SAFETY: neither call takes a pointer. The name is free: there is no other thread to take it.
-        unsafe {
-            let code = mach_port_allocate_name(mach_task_self(), MACH_PORT_RIGHT_DEAD_NAME, name);
-            check("to keep the name of a right that is gone", code)?;
-            let more = refs as c_int - 1;
-            let code = mach_port_mod_refs(mach_task_self(), name, MACH_PORT_RIGHT_DEAD_NAME, more);
-            check("to keep the name of a right that is gone", code)?;
-        }
+        // SAFETY: the name is free, and there is no other thread to take it.
+        unsafe { keep_taken(name, refs) }?;
     }
     none_left()
+}
+
+/// Leaves a name that has no right any more taken by nothing, `refs` times. A library that knows it may
+/// still give it back one day. The kernel hands out free names again, so it could be a semaphore of V8 by
+/// then, and that would be gone.
+///
+/// # Safety
+///
+/// The name is free, and no other thread gets one meanwhile.
+unsafe fn keep_taken(name: mach_port_name_t, refs: u32) -> Result<(), Unavailable> {
+    // The kernel can make a dead name at once, but then answers that it does not know the name, and nobody
+    // could count it. So the name becomes a port of this process with rights to send to it, and then the
+    // port goes.
+    // SAFETY: none takes a pointer. The caller promises that the name is nobody's.
+    let steps = unsafe {
+        let this = mach_task_self();
+        [
+            mach_port_allocate_name(this, MACH_PORT_RIGHT_RECEIVE, name),
+            mach_port_insert_right(this, name, name, MACH_MSG_TYPE_MAKE_SEND),
+            mach_port_mod_refs(this, name, MACH_PORT_RIGHT_SEND, refs as c_int - 1),
+            mach_port_mod_refs(this, name, MACH_PORT_RIGHT_RECEIVE, -1),
+        ]
+    };
+    for code in steps {
+        check("to keep the name of a right that is gone", code)?;
+    }
+    Ok(())
 }
 
 /// Fails if this process can send a message to another one.
