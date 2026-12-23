@@ -380,6 +380,10 @@ export interface Limits {
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
+- **A program cannot use all of `heapMiB`.** An eighth of it, at most 16 MiB, is only for new objects. What a
+  program holds at one time has to fit the rest, less about 4 MiB: 108 MiB with the default. Closer to the
+  limit the run may end with `'memory'`, because V8 counts whole pages of memory, half empty ones too. How
+  busy the machine is does not matter.
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 4094: what it stores, no larger than the
   two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.

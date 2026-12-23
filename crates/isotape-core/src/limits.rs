@@ -29,6 +29,10 @@ pub struct Limits {
     /// and cannot catch that. From [`Limits::MIN_HEAP_BYTES`] to [`Limits::MAX_HEAP_BYTES`].
     /// Default: 128 MiB.
     ///
+    /// What a program holds at one time fits if it is up to about 4 MiB less than
+    /// [`old_heap_bytes`](Self::old_heap_bytes). V8 counts whole pages of 256 KiB, half empty ones
+    /// too, and keeps some for itself, so closer to that the outcome depends on how the objects lie.
+    ///
     /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
     /// string or array that is larger than the whole limit through once, up to 1 GiB. It does
     /// not count what it keeps outside the heap: the parser's and compiler's working memory

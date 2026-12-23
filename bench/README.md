@@ -95,8 +95,9 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
-- Known gap: the line does not show what two more flags cost, because no scenario does what they change.
-  `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
+- Known gap: the line does not show what three more flags cost, because no scenario does what they change.
+  `--no-incremental-marking` matters to a program that keeps so much that V8 collects garbage in its whole heap,
+  `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
