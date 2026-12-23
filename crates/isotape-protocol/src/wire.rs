@@ -1,0 +1,178 @@
+use crate::Violation;
+
+/// The longest string V8 can make, in UTF-16 units.
+pub const MAX_STRING_UNITS: usize = (1 << 29) - 24;
+
+/// What a property name takes, by the charges of docs/protocol.md, or `None` if it does not cross.
+/// The writer and the reader both ask here, and nowhere else is a name judged.
+///
+/// V8 hashes a name of more than 16,383 units by its length alone and compares it with every other
+/// of that length, also those of earlier messages: no charge on one message bounds that.
+pub fn name_charge(units: usize, two_byte: bool) -> Option<usize> {
+    (units <= 16_383).then_some(128 + if two_byte { units * 2 } else { units })
+}
+
+/// A string as V8 holds it, still in the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Str<'a> {
+    /// One byte a character, Latin-1.
+    OneByte(&'a [u8]),
+    /// UTF-16, little-endian, lone surrogates included. Starts at an even offset of the message,
+    /// so in a body from [`FrameReader`](crate::FrameReader) it can usually be read as `[u16]` in
+    /// place.
+    TwoByte(&'a [u8]),
+}
+
+impl Str<'_> {
+    /// Length in UTF-16 units: what `length` is in JavaScript.
+    pub fn units(&self) -> usize {
+        match self {
+            Self::OneByte(bytes) => bytes.len(),
+            Self::TwoByte(bytes) => bytes.len() / 2,
+        }
+    }
+
+    /// Lone surrogates become `U+FFFD`.
+    pub fn to_string_lossy(&self) -> String {
+        match self {
+            Self::OneByte(bytes) => bytes.iter().map(|&byte| char::from(byte)).collect(),
+            Self::TwoByte(bytes) => {
+                let units = bytes
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|&unit| u16::from_le_bytes(unit));
+                char::decode_utf16(units)
+                    .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Reads one message. Never past its end, and allocates nothing.
+#[derive(Clone)]
+pub struct Reader<'a> {
+    body: &'a [u8],
+    position: usize,
+    /// The least number of bytes the arrays and objects around this point still need. A count is
+    /// accepted only when it fits beside them, so all counts of a message together never pass its
+    /// length, and room for `count` things may be made at once.
+    owed: u64,
+}
+
+impl<'a> Reader<'a> {
+    pub fn at(body: &'a [u8], position: usize) -> Self {
+        Self {
+            body,
+            position,
+            owed: 0,
+        }
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn body(&self) -> &'a [u8] {
+        self.body
+    }
+
+    pub fn take(&mut self, bytes: usize) -> Result<&'a [u8], Violation> {
+        let taken = self.body[self.position..]
+            .get(..bytes)
+            .ok_or(Violation::Truncated)?;
+        self.position += bytes;
+        Ok(taken)
+    }
+
+    /// A count of things of at least `least` bytes each. [`Self::paid`] takes each off again.
+    pub fn count(&mut self, least: u32) -> Result<u32, Violation> {
+        let count = self.varint()?;
+        let owed = self.owed + u64::from(count) * u64::from(least);
+        if owed > (self.body.len() - self.position) as u64 {
+            return Err(Violation::Truncated);
+        }
+        self.owed = owed;
+        Ok(count)
+    }
+
+    pub fn paid(&mut self, least: u32) {
+        self.owed -= u64::from(least);
+    }
+
+    pub fn u8(&mut self) -> Result<u8, Violation> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn varint(&mut self) -> Result<u32, Violation> {
+        let mut value = 0;
+        for shift in [0, 7, 14, 21] {
+            let byte = self.u8()?;
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+        }
+        let byte = self.u8()?;
+        if byte > 0x0f {
+            return Err(Violation::BadNumber);
+        }
+        Ok(value | u32::from(byte) << 28)
+    }
+
+    pub fn f64(&mut self) -> Result<f64, Violation> {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(self.take(8)?);
+        let value = f64::from_le_bytes(bytes);
+        // V8 gives some NaN bit patterns a meaning of their own, such as "hole in an array".
+        Ok(if value.is_nan() { f64::NAN } else { value })
+    }
+
+    pub fn bytes(&mut self) -> Result<&'a [u8], Violation> {
+        let length = self.varint()?;
+        self.take(length as usize)
+    }
+
+    pub fn string(&mut self) -> Result<Str<'a>, Violation> {
+        let head = self.varint()? as usize;
+        if head / 2 > MAX_STRING_UNITS {
+            return Err(Violation::TooLong);
+        }
+        self.text(head)
+    }
+
+    /// The key of an object.
+    pub fn name(&mut self) -> Result<Str<'a>, Violation> {
+        let head = self.varint()? as usize;
+        name_charge(head / 2, head % 2 == 1).ok_or(Violation::TooLong)?;
+        self.text(head)
+    }
+
+    fn text(&mut self, head: usize) -> Result<Str<'a>, Violation> {
+        let units = head / 2;
+        if head.is_multiple_of(2) {
+            return Ok(Str::OneByte(self.take(units)?));
+        }
+        if self.position % 2 == 1 && self.u8()? != 0 {
+            return Err(Violation::BadField);
+        }
+        Ok(Str::TwoByte(self.take(units * 2)?))
+    }
+
+    pub fn end(&self) -> Result<(), Violation> {
+        if self.position == self.body.len() {
+            Ok(())
+        } else {
+            Err(Violation::TrailingBytes)
+        }
+    }
+}
+
+pub fn put_varint(out: &mut Vec<u8>, mut value: u32) {
+    while value > 0x7f {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}

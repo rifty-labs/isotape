@@ -1,0 +1,31 @@
+[package]
+name = "isotape-protocol-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+isotape-protocol = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "value"
+path = "fuzz_targets/value.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+bench = false
+
+# Not a member of the repository's workspace: it needs `cargo fuzz` to build.
+[workspace]
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

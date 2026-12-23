@@ -22,6 +22,9 @@ Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program]
 
 `MiB` is 1,048,576 bytes. Every `Ms` option is milliseconds.
 
+Your service needs Node 24.14.1 or newer. In some older versions a program can choose keys and strings that
+make your service slow.
+
 ## Isotape
 
 ```ts signature
@@ -201,12 +204,12 @@ return.
 | plain objects, also ones without a prototype | a new plain object with the same string keys |
 | [`SharedBytes`](#shared-bytes), only from the service to the program | a `Uint8Array` |
 
-Everything else is refused, never dropped or converted: functions, symbols (as values or keys),
-`Map`, `Set`, class instances, other typed arrays, promises, proxies, getters and setters, arrays
-with holes, cycles, and nesting deeper than 100. There are two exceptions. Named properties of an array,
-such as `index` on the result of `match`, stay behind without an error. And in your service a getter at an
-array index is read; in the program it is refused. A refusal names the place: `` `orders[3].total`
-is a Map. Only plain values cross; convert it first ``.
+Everything else is refused, never dropped or converted: functions, symbols (as values or keys), `Map`,
+`Set`, class instances, other typed arrays, promises, proxies, getters and setters, arrays with holes,
+cycles, nesting deeper than 100, and keys longer than 16 383 characters, as `length` counts them. There
+are two exceptions. Named properties of an array, such as `index` on the result of `match`, stay behind
+without an error. And in your service a getter at an array index is read; in the program it is refused.
+A refusal names the place: `` `orders[3].total` is a Map. Only plain values cross; convert it first ``.
 
 | Refused | What happens |
 |---|---|
@@ -370,7 +373,7 @@ export interface Limits {
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
 | `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
-| `valueBytes` | 1 KiB to 4 GiB − 1 | a result: the run ends, `limit: 'value'`. A host call: that call rejects with a `RangeError`, the run goes on |
+| `valueBytes` | 1 KiB to 1 GiB | a result: the run ends, `limit: 'value'`. A host call: that call rejects with a `RangeError`, the run goes on |
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
@@ -388,12 +391,12 @@ export interface Limits {
   `'lost'`.
 - `cpuMs` counts the thread the program runs on. V8's own background threads, which compile and
   collect garbage, are not in it.
-- **`valueBytes` protects your service:** values are decoded there, in its memory and on its event loop.
-  It counts the memory a value takes there, by a fixed rule that never counts too little. Every value
-  costs 32 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each key of an
-  object costs 128. The bytes of a `Uint8Array`, of a bigint and of text come on top; text takes two
-  bytes a character where a string goes beyond Latin-1. isotape counts before it decodes, so nothing
-  larger is ever built, and it builds objects so that gaps between numeric keys take no memory.
+- **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
+  loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
+  value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each
+  key of an object costs 128. The bytes of a `Uint8Array`, of a bigint and of text come on top; text
+  takes two bytes a character where a string goes beyond Latin-1. isotape counts before it decodes, so
+  nothing larger is ever built, and it builds objects so that gaps between numeric keys take no memory.
 - The arguments of all host calls in flight together stay under `valueBytes` too; a call that would pass it
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
@@ -774,7 +777,8 @@ Counts, not times. They are the design; tests will assert them once the code exi
 | `SharedBytes` in an input | none of its own | none; only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 
-A message over 64 KiB, or one the pipe delivers in pieces, costs one more copy in your service.
+In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
+twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 

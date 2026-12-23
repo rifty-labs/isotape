@@ -1,0 +1,282 @@
+import { Buffer } from "node:buffer";
+import { ProtocolError } from "./errors.ts";
+import { nameCharge } from "./names.ts";
+
+/** Before each message the writer keeps room for the header of its first frame. */
+export const HEADER_BYTES = 12;
+/** The longest string V8 can make, in UTF-16 units. */
+export const MAX_STRING_UNITS = 2 ** 29 - 24;
+export const MAX_U32 = 0xffff_ffff;
+
+const SLAB_BYTES = 64 * 1024;
+const NOTHING = Buffer.alloc(0);
+const NOT_LATIN1 = /[^\x00-\xff]/;
+/** Below this length a loop in JavaScript is faster than a call into Node. */
+const SHORT = 24;
+
+const lengthOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length")!
+  .get as (this: Uint8Array) => number;
+
+/** Not `bytes.length`: an own property of that name would send what the buffer held before. */
+export function byteLength(bytes: Uint8Array): number {
+  return lengthOf.call(bytes);
+}
+
+/**
+ * Writes messages one after another into shared slabs, so that a small message costs one view and
+ * no allocation of its own. A large one gets a buffer that the writer does not keep. Bytes given out are
+ * never written again.
+ */
+export class Writer {
+  #buffer = Buffer.allocUnsafeSlow(SLAB_BYTES);
+  #start = 0;
+  #position = 0;
+
+  /** Starts a message. One that was started and not finished is dropped. */
+  begin(): void {
+    this.drop();
+    this.#reserve(HEADER_BYTES);
+    this.#position += HEADER_BYTES;
+  }
+
+  /** Forgets the message that was started. */
+  drop(): void {
+    this.#dropLarge();
+    this.#position = this.#start;
+  }
+
+  /** The message, with `HEADER_BYTES` of room in front. */
+  finish(): Buffer {
+    const message = this.#buffer.subarray(this.#start, this.#position);
+    this.#start = this.#position;
+    this.#dropLarge();
+    return message;
+  }
+
+  #dropLarge(): void {
+    if (this.#buffer.length <= SLAB_BYTES) return;
+    this.#buffer = NOTHING;
+    this.#start = 0;
+  }
+
+  /** Bytes in this message so far. */
+  get length(): number {
+    return this.#position - this.#start - HEADER_BYTES;
+  }
+
+  #reserve(bytes: number): void {
+    const needed = this.#position + bytes;
+    if (needed > this.#buffer.length) this.#grow(needed - this.#start);
+  }
+
+  #grow(needed: number): void {
+    const written = this.#position - this.#start;
+    // Twice the room there was: then all copies of a message together are less than twice its length.
+    const size = needed <= SLAB_BYTES ? SLAB_BYTES : Math.max(needed, this.#buffer.length * 2);
+    const next = Buffer.allocUnsafeSlow(size);
+    this.#buffer.copy(next, 0, this.#start, this.#position);
+    this.#buffer = next;
+    this.#start = 0;
+    this.#position = written;
+  }
+
+  u8(value: number): void {
+    this.#reserve(1);
+    this.#buffer[this.#position++] = value;
+  }
+
+  /** A whole number from 0 to 2^32-1, 7 bits a byte, lowest first. */
+  varint(value: number): void {
+    this.#reserve(5);
+    while (value > 0x7f) {
+      this.#buffer[this.#position++] = (value & 0x7f) | 0x80;
+      value >>>= 7;
+    }
+    this.#buffer[this.#position++] = value;
+  }
+
+  f64(value: number): void {
+    this.#reserve(8);
+    this.#position = this.#buffer.writeDoubleLE(value, this.#position);
+  }
+
+  /** Length and content. */
+  bytes(value: Uint8Array): void {
+    this.varint(byteLength(value));
+    this.raw(value);
+  }
+
+  raw(value: Uint8Array): void {
+    const length = byteLength(value);
+    this.#reserve(length);
+    this.#buffer.set(value, this.#position);
+    this.#position += length;
+  }
+
+  string(value: string): void {
+    const units = value.length;
+    if (units < SHORT) {
+      this.#reserve(1 + units);
+      const buffer = this.#buffer;
+      const start = this.#position + 1;
+      let wide = false;
+      for (let i = 0; i < units; i++) {
+        const unit = value.charCodeAt(i);
+        if (unit > 0xff) {
+          wide = true;
+          break;
+        }
+        buffer[start + i] = unit;
+      }
+      if (!wide) {
+        buffer[start - 1] = units << 1;
+        this.#position = start + units;
+        return;
+      }
+    } else if (!NOT_LATIN1.test(value)) {
+      this.varint(units * 2);
+      this.#reserve(units);
+      this.#position += this.#buffer.write(value, this.#position, "latin1");
+      return;
+    }
+    this.varint(units * 2 + 1);
+    this.#reserve(1 + units * 2);
+    if (this.length % 2 === 1) this.#buffer[this.#position++] = 0;
+    this.#position += this.#buffer.write(value, this.#position, "utf16le");
+  }
+}
+
+const KEYS = 512;
+const keys: string[] = new Array<string>(KEYS).fill("");
+
+/** Reads one message. Each read checks that the bytes are there and throws `ProtocolError`. */
+export class Reader {
+  readonly buffer: Buffer;
+  position = 0;
+  /** What the value being read has taken, by the charges of docs/protocol.md, and may take. */
+  size = 0;
+  most = Infinity;
+  /**
+   * The least number of bytes the arrays and objects around this point still need. A count is
+   * accepted only when it fits beside them, so all counts of a message together never pass its
+   * length.
+   */
+  #owed = 0;
+
+  constructor(buffer: Buffer) {
+    this.buffer = buffer;
+  }
+
+  /** Moves past `bytes` bytes and returns where they start. */
+  take(bytes: number): number {
+    const start = this.position;
+    if (bytes > this.buffer.length - start) throw new ProtocolError("truncated");
+    this.position = start + bytes;
+    return start;
+  }
+
+  /** Called before anything of this size is made. */
+  charge(size: number): void {
+    this.size += size;
+    if (this.size > this.most) throw new ProtocolError("too-large");
+  }
+
+  /** A count of things of at least `least` bytes each. `paid` takes each off again. */
+  count(least: number): number {
+    const count = this.varint();
+    const owed = this.#owed + count * least;
+    if (owed > this.buffer.length - this.position) throw new ProtocolError("truncated");
+    this.#owed = owed;
+    return count;
+  }
+
+  paid(least: number): void {
+    this.#owed -= least;
+  }
+
+  u8(): number {
+    return this.buffer[this.take(1)]!;
+  }
+
+  varint(): number {
+    let byte = this.u8();
+    if (byte < 0x80) return byte;
+    let value = byte & 0x7f;
+    for (let scale = 0x80; scale < 2 ** 28; scale *= 0x80) {
+      byte = this.u8();
+      value += (byte & 0x7f) * scale;
+      if (byte < 0x80) return value;
+    }
+    byte = this.u8();
+    if (byte > 0x0f) throw new ProtocolError("bad-number");
+    return value + byte * 2 ** 28;
+  }
+
+  f64(): number {
+    const value = this.buffer.readDoubleLE(this.take(8));
+    // One NaN, whatever its bits were: they would survive into what the service writes next.
+    return Number.isNaN(value) ? NaN : value;
+  }
+
+  bytes(): Buffer {
+    const length = this.varint();
+    const start = this.take(length);
+    return this.buffer.subarray(start, start + length);
+  }
+
+  /** `overhead` is charged on top of the text. */
+  string(overhead: number): string {
+    const head = this.varint();
+    const units = Math.floor(head / 2);
+    if (units > MAX_STRING_UNITS) throw new ProtocolError("too-long");
+    this.charge(overhead + (head % 2 === 0 ? units : units * 2));
+    return this.#text(head);
+  }
+
+  #text(head: number): string {
+    const units = Math.floor(head / 2);
+    if (head % 2 === 0) {
+      const start = this.take(units);
+      return this.buffer.toString("latin1", start, start + units);
+    }
+    if (this.position % 2 === 1 && this.u8() !== 0) throw new ProtocolError("bad-field");
+    const start = this.take(units * 2);
+    return this.buffer.toString("utf16le", start, start + units * 2);
+  }
+
+  /**
+   * A string that names a property. Objects of one shape repeat their names, so the last ones read
+   * are kept and compared byte by byte, which is cheaper than asking V8 for the string again.
+   */
+  name(): string {
+    const { buffer, position } = this;
+    const head = position < buffer.length ? buffer[position]! : 1;
+    const units = head >> 1;
+    // Wide names, and those of 64 units and more, set one of the two bits.
+    if ((head & 0x81) !== 0 || units === 0) return this.#newName();
+    const slot = (buffer[position + 1]! * 31 + buffer[position + units]! * 7 + units) & (KEYS - 1);
+    const known = keys[slot]!;
+    if (known.length === units) {
+      let i = 0;
+      while (i < units && known.charCodeAt(i) === buffer[position + 1 + i]) i++;
+      if (i === units) {
+        this.charge(nameCharge(units, false)!);
+        this.position = position + 1 + units;
+        return known;
+      }
+    }
+    return (keys[slot] = this.#newName());
+  }
+
+  #newName(): string {
+    const head = this.varint();
+    const charge = nameCharge(Math.floor(head / 2), head % 2 === 1);
+    if (charge === undefined) throw new ProtocolError("too-long");
+    this.charge(charge);
+    return this.#text(head);
+  }
+
+  end(): void {
+    if (this.position !== this.buffer.length) throw new ProtocolError("trailing-bytes");
+  }
+}

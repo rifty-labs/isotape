@@ -1,0 +1,589 @@
+use std::{borrow::Cow, fmt};
+
+use crate::{
+    Str, Violation,
+    wire::{Reader, name_charge, put_varint},
+};
+
+/// Arrays and objects one inside the other, at most.
+pub const MAX_DEPTH: usize = 100;
+/// V8's own limit for a bigint: 2^30 bits.
+const MAX_BIGINT_WORDS: usize = 1 << 24;
+const MAX_DATE: f64 = 8.64e15;
+
+mod tag {
+    pub const UNDEFINED: u8 = 0;
+    pub const NULL: u8 = 1;
+    pub const FALSE: u8 = 2;
+    pub const TRUE: u8 = 3;
+    pub const INT: u8 = 4;
+    pub const F64: u8 = 5;
+    pub const BIGINT: u8 = 6;
+    pub const STRING: u8 = 7;
+    pub const DATE: u8 = 8;
+    pub const BYTES: u8 = 9;
+    pub const ARRAY: u8 = 10;
+    pub const OBJECT: u8 = 11;
+    pub const SHARED_BYTES: u8 = 12;
+}
+
+/// What a value takes in the service's memory, roughly and never much less: the unit of
+/// `valueBytes`. Text and bytes count as they are on top of these. Each is at least what the kind
+/// takes in the message, so that a message is never longer than its value is large.
+mod charge {
+    pub const OTHER: u32 = 40;
+    pub const OBJECT: u32 = 160;
+    pub const BYTES: u32 = 256;
+}
+
+/// What a value of a [`Source`] is, and how much room its content needs.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs, reason = "the names say it")]
+pub enum Shape<Keys> {
+    Undefined,
+    Null,
+    Bool(bool),
+    /// A number V8 holds as a small integer. Any other goes as `Number`, integers included.
+    Int(i32),
+    Number(f64),
+    BigInt {
+        negative: bool,
+        words: usize,
+    },
+    String {
+        units: usize,
+        two_byte: bool,
+    },
+    Date(f64),
+    Bytes(usize),
+    Array {
+        length: u32,
+    },
+    /// `keys` must be all own keys, also those that make the object unfit to cross.
+    Object {
+        count: u32,
+        keys: Keys,
+    },
+    /// Does not cross.
+    Refused(Problem),
+}
+
+/// Where values are read from when a message is written: V8's heap, in the worker.
+///
+/// The codec walks the value, checks depth and size before it asks for content, and keeps track
+/// of the place for a refusal. The source runs no getter and no proxy of the program, and has no
+/// string or bigint beyond V8's own limits, which the reader has too.
+pub trait Source {
+    /// A handle, such as `v8::Local<v8::Value>`.
+    type Value;
+    /// The keys of one object, such as `v8::Local<v8::Array>`.
+    type Keys;
+
+    /// What `value` is.
+    fn shape(&mut self, value: &Self::Value) -> Shape<Self::Keys>;
+    /// Fills `into` with the magnitude, lowest word first.
+    fn copy_bigint(&mut self, value: &Self::Value, into: &mut [u64]);
+    /// Fills `into`: Latin-1, or UTF-16 little-endian if the shape said `two_byte`. The latter
+    /// starts at an even offset of the message.
+    fn copy_string(&mut self, value: &Self::Value, into: &mut [u8]);
+    /// Fills `into` with the content of a `Uint8Array`.
+    fn copy_bytes(&mut self, value: &Self::Value, into: &mut [u8]);
+    /// The element at `index`, below the length the shape gave.
+    fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem>;
+    /// The key at `index`, below the count the shape gave. Its shape must be a string.
+    fn key(&mut self, keys: &Self::Keys, index: u32) -> Self::Value;
+    /// The value under `key`.
+    fn property(&mut self, object: &Self::Value, key: &Self::Value)
+    -> Result<Self::Value, Problem>;
+}
+
+/// Why a value does not cross. Reads on after the place: "`orders[3]` is a Map. …".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// Holds what it is instead: `a Map`, `a function`, `an instance of Order`.
+    NotPlain(Cow<'static, str>),
+    /// An array element that is not there.
+    Hole,
+    /// A getter or setter.
+    Accessor,
+    /// The property is not enumerable.
+    NotEnumerable,
+    /// The object has a symbol as a key.
+    SymbolKey,
+    /// The object has a key that V8 would not hash by its text.
+    LongKey,
+    /// Deeper than [`MAX_DEPTH`], which a cycle always is.
+    TooDeep,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotPlain(what) => {
+                return write!(f, "is {what}. Only plain values cross; convert it first.");
+            }
+            Self::Hole => "is a hole in an array. Put a value there, or `undefined`.",
+            Self::Accessor => "is a getter or setter. Pass its value instead.",
+            Self::NotEnumerable => "is not enumerable. Only ordinary properties cross.",
+            Self::SymbolKey => "has a symbol as a key. Only string keys cross.",
+            Self::LongKey => "has a key longer than 16,383 characters. Put long text in a value.",
+            Self::TooDeep => "is nested deeper than 100, or contains itself.",
+        })
+    }
+}
+
+/// One step from an array or object to something in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// `[3]`
+    Index(u32),
+    /// `.total`
+    Key(String),
+}
+
+/// A value that does not cross, and where it is. As text:
+/// `` `orders[3].total` is a Map. Only plain values cross; convert it first. ``
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// From the innermost step to the outermost.
+    steps: Vec<Step>,
+    /// What is wrong there.
+    pub problem: Problem,
+}
+
+/// A place is cut after this many characters: the program chooses its names.
+const MAX_PATH: usize = 200;
+
+impl Refusal {
+    /// `orders[3].total`, or empty for the value itself.
+    pub fn path(&self) -> String {
+        let mut path = String::new();
+        for step in self.steps.iter().rev() {
+            match step {
+                Step::Index(index) => path += &format!("[{index}]"),
+                Step::Key(key) if is_name(key) => {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path += key;
+                }
+                Step::Key(key) => path += &format!("[{key:?}]"),
+            }
+        }
+        if let Some((end, _)) = path.char_indices().nth(MAX_PATH) {
+            path.truncate(end);
+            path.push('…');
+        }
+        path
+    }
+}
+
+fn is_name(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars
+        .next()
+        .is_some_and(|char| char.is_alphabetic() || char == '$' || char == '_')
+        && chars.all(|char| char.is_alphanumeric() || char == '$' || char == '_')
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = self.path();
+        if path.is_empty() {
+            write!(f, "The value {}", self.problem)
+        } else {
+            write!(f, "`{path}` {}", self.problem)
+        }
+    }
+}
+
+/// Why a value was not written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// It holds something that does not cross.
+    Refused(Refusal),
+    /// It takes more memory than allowed. Found before what would pass the limit is copied.
+    TooLarge,
+}
+
+impl From<Problem> for EncodeError {
+    fn from(problem: Problem) -> Self {
+        Self::Refused(Refusal {
+            steps: Vec::new(),
+            problem,
+        })
+    }
+}
+
+impl EncodeError {
+    fn inside(mut self, step: impl FnOnce() -> Step) -> Self {
+        if let Self::Refused(refusal) = &mut self {
+            refusal.steps.push(step());
+        }
+        self
+    }
+}
+
+/// Appends `value` and returns its size: what it takes in the service, by the charges of
+/// docs/protocol.md. Never more than `most`, and never less than the bytes appended. `message` is
+/// the body from its beginning. On an error it is as before.
+pub fn write_value<S: Source>(
+    message: &mut Vec<u8>,
+    source: &mut S,
+    value: &S::Value,
+    most: u32,
+) -> Result<u32, EncodeError> {
+    let start = message.len();
+    let mut encoder = Encoder {
+        room: most,
+        message,
+        source,
+    };
+    match encoder.value(value, 0) {
+        Ok(()) => Ok(most - encoder.room),
+        Err(error) => {
+            message.truncate(start);
+            Err(error)
+        }
+    }
+}
+
+struct Encoder<'a, S> {
+    message: &'a mut Vec<u8>,
+    source: &'a mut S,
+    /// What the rest of the value may take.
+    room: u32,
+}
+
+impl<S: Source> Encoder<'_, S> {
+    fn value(&mut self, value: &S::Value, depth: usize) -> Result<(), EncodeError> {
+        match self.source.shape(value) {
+            Shape::Undefined => self.plain(tag::UNDEFINED),
+            Shape::Null => self.plain(tag::NULL),
+            Shape::Bool(false) => self.plain(tag::FALSE),
+            Shape::Bool(true) => self.plain(tag::TRUE),
+            Shape::Int(int) => self.int(int),
+            Shape::Number(number) => {
+                let int = number as i32;
+                if f64::from(int).to_bits() == number.to_bits() {
+                    return self.int(int);
+                }
+                self.plain(tag::F64)?;
+                self.message.extend(number.to_le_bytes());
+                Ok(())
+            }
+            Shape::Date(time) => {
+                self.charge(charge::OBJECT, 0)?;
+                self.message.push(tag::DATE);
+                self.message.extend(time.to_le_bytes());
+                Ok(())
+            }
+            Shape::BigInt { negative, words } => {
+                self.charge(charge::OTHER, words * 8)?;
+                self.head(tag::BIGINT, words as u32 * 2 + u32::from(negative));
+                let mut magnitude = vec![0; words];
+                self.source.copy_bigint(value, &mut magnitude);
+                self.message
+                    .extend(magnitude.into_iter().flat_map(u64::to_le_bytes));
+                Ok(())
+            }
+            Shape::String { units, two_byte } => {
+                self.charge_text(charge::OTHER, units, two_byte)?;
+                self.message.push(tag::STRING);
+                self.text(value, units, two_byte);
+                Ok(())
+            }
+            Shape::Bytes(length) => {
+                self.charge(charge::BYTES, length)?;
+                self.head(tag::BYTES, length as u32);
+                let into = self.space(length);
+                self.source.copy_bytes(value, &mut self.message[into..]);
+                Ok(())
+            }
+            Shape::Array { length } => {
+                self.container(tag::ARRAY, length, depth)?;
+                for index in 0..length {
+                    self.source
+                        .element(value, index)
+                        .map_err(EncodeError::from)
+                        .and_then(|element| self.value(&element, depth + 1))
+                        .map_err(|error| error.inside(|| Step::Index(index)))?;
+                }
+                Ok(())
+            }
+            Shape::Object { count, keys } => {
+                self.container(tag::OBJECT, count, depth)?;
+                for index in 0..count {
+                    let key = self.source.key(&keys, index);
+                    let at = self.message.len();
+                    let Shape::String { units, two_byte } = self.source.shape(&key) else {
+                        return Err(Problem::SymbolKey.into());
+                    };
+                    let size = name_charge(units, two_byte).ok_or(Problem::LongKey)?;
+                    self.charge(0, size)?;
+                    self.text(&key, units, two_byte);
+                    let written = self
+                        .source
+                        .property(value, &key)
+                        .map_err(EncodeError::from)
+                        .and_then(|property| self.value(&property, depth + 1));
+                    if let Err(error) = written {
+                        return Err(error.inside(|| Step::Key(key_at(self.message, at))));
+                    }
+                }
+                Ok(())
+            }
+            Shape::Refused(problem) => Err(problem.into()),
+        }
+    }
+
+    fn plain(&mut self, tag: u8) -> Result<(), EncodeError> {
+        self.charge(charge::OTHER, 0)?;
+        self.message.push(tag);
+        Ok(())
+    }
+
+    /// The sign goes into the lowest bit, so that small negative numbers are short too.
+    fn int(&mut self, int: i32) -> Result<(), EncodeError> {
+        self.plain(tag::INT)?;
+        put_varint(self.message, ((int << 1) ^ (int >> 31)) as u32);
+        Ok(())
+    }
+
+    fn container(&mut self, tag: u8, count: u32, depth: usize) -> Result<(), EncodeError> {
+        if depth == MAX_DEPTH {
+            return Err(Problem::TooDeep.into());
+        }
+        self.charge(charge::OBJECT, 0)?;
+        self.head(tag, count);
+        Ok(())
+    }
+
+    fn head(&mut self, tag: u8, number: u32) {
+        self.message.push(tag);
+        put_varint(self.message, number);
+    }
+
+    fn text(&mut self, value: &S::Value, units: usize, two_byte: bool) {
+        put_varint(self.message, units as u32 * 2 + u32::from(two_byte));
+        if two_byte && self.message.len() % 2 == 1 {
+            self.message.push(0);
+        }
+        let into = self.space(if two_byte { units * 2 } else { units });
+        self.source.copy_string(value, &mut self.message[into..]);
+    }
+
+    /// Appends `bytes` zeros for the source to write over, and says where.
+    fn space(&mut self, bytes: usize) -> usize {
+        let at = self.message.len();
+        self.message.resize(at + bytes, 0);
+        at
+    }
+
+    fn charge_text(&mut self, fixed: u32, units: usize, two_byte: bool) -> Result<(), EncodeError> {
+        self.charge(fixed, if two_byte { units * 2 } else { units })
+    }
+
+    /// Before anything of this size is written: lengths that pass fit in 32 bits.
+    fn charge(&mut self, fixed: u32, content: usize) -> Result<(), EncodeError> {
+        let left = u32::try_from(content)
+            .ok()
+            .and_then(|content| self.room.checked_sub(content)?.checked_sub(fixed));
+        self.room = left.ok_or(EncodeError::TooLarge)?;
+        Ok(())
+    }
+}
+
+/// The key written at `at`, for the text of a refusal, which cuts it once more.
+fn key_at(message: &[u8], at: usize) -> String {
+    const MOST: usize = MAX_PATH + 1;
+    match Reader::at(message, at).string() {
+        Ok(Str::OneByte(bytes)) => Str::OneByte(&bytes[..bytes.len().min(MOST)]),
+        Ok(Str::TwoByte(bytes)) => Str::TwoByte(&bytes[..bytes.len().min(2 * MOST)]),
+        Err(_) => Str::OneByte(b"?"),
+    }
+    .to_string_lossy()
+}
+
+/// Where a value goes when a message is read: V8's heap, in the worker.
+///
+/// Lengths and counts given here are backed by bytes that have arrived: all of one message
+/// together never pass its size. Room for them may be made at once.
+pub trait Sink {
+    /// A handle, such as `v8::Local<v8::Value>`.
+    type Value;
+    /// An array being filled.
+    type Array;
+    /// An object being filled.
+    type Object;
+    /// Why a value cannot be made, such as a full heap.
+    type Error;
+
+    /// `undefined`
+    fn undefined(&mut self) -> Self::Value;
+    /// `null`
+    fn null(&mut self) -> Self::Value;
+    /// `true` or `false`
+    fn bool(&mut self, value: bool) -> Self::Value;
+    /// A number that fits.
+    fn int(&mut self, value: i32) -> Self::Value;
+    /// Any number. There is one NaN, whatever the bytes were.
+    fn number(&mut self, value: f64) -> Self::Value;
+    /// `words` is the magnitude, lowest first, the last one not 0; empty for `0n`.
+    fn bigint(&mut self, negative: bool, words: &[u64]) -> Result<Self::Value, Self::Error>;
+    /// A string.
+    fn string(&mut self, value: Str<'_>) -> Result<Self::Value, Self::Error>;
+    /// Whole milliseconds in the range of `Date`, or NaN.
+    fn date(&mut self, time: f64) -> Result<Self::Value, Self::Error>;
+    /// A new `Uint8Array` with a copy of `value`.
+    fn bytes(&mut self, value: &[u8]) -> Result<Self::Value, Self::Error>;
+    /// The `Uint8Array` over the shared bytes with this id. An id nobody sent is an error.
+    fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, Self::Error>;
+
+    /// Begins an array. `length` calls of [`Self::push`] follow.
+    fn array(&mut self, length: u32) -> Result<Self::Array, Self::Error>;
+    /// The next element.
+    fn push(&mut self, array: &mut Self::Array, value: Self::Value) -> Result<(), Self::Error>;
+    /// The array is complete.
+    fn end_array(&mut self, array: Self::Array) -> Result<Self::Value, Self::Error>;
+    /// Begins an object. `count` calls of [`Self::set`] follow.
+    fn object(&mut self, count: u32) -> Result<Self::Object, Self::Error>;
+    /// Defines an own property, whatever its name: `__proto__` is an ordinary key. A key that
+    /// comes again replaces the value and keeps the place.
+    fn set(
+        &mut self,
+        object: &mut Self::Object,
+        key: Str<'_>,
+        value: Self::Value,
+    ) -> Result<(), Self::Error>;
+    /// The object is complete.
+    fn end_object(&mut self, object: Self::Object) -> Result<Self::Value, Self::Error>;
+}
+
+/// Why a value was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError<E> {
+    /// The bytes are not the protocol.
+    Violation(Violation),
+    /// The sink could not make it.
+    Sink(E),
+}
+
+impl<E> From<Violation> for DecodeError<E> {
+    fn from(violation: Violation) -> Self {
+        Self::Violation(violation)
+    }
+}
+
+/// A value at the end of a message, not looked at yet: the thread that owns the isolate reads it.
+#[derive(Clone)]
+pub struct EncodedValue<'a>(Reader<'a>);
+
+impl fmt::Debug for EncodedValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EncodedValue({} bytes)", self.byte_length())
+    }
+}
+
+impl<'a> EncodedValue<'a> {
+    /// The value that starts at `at` and goes to the end of `message`.
+    pub fn at(message: &'a [u8], at: usize) -> Self {
+        Self(Reader::at(message, at.min(message.len())))
+    }
+
+    /// Where in the message it starts.
+    pub fn offset(&self) -> usize {
+        self.0.position()
+    }
+
+    /// Bytes it takes in the message.
+    pub fn byte_length(&self) -> usize {
+        self.0.body().len() - self.0.position()
+    }
+
+    /// Builds the value in `sink`. Checks each byte before it uses it, and recurses at most
+    /// [`MAX_DEPTH`] deep.
+    pub fn read<S: Sink>(&self, sink: &mut S) -> Result<S::Value, DecodeError<S::Error>> {
+        let mut reader = self.0.clone();
+        let value = read(&mut reader, sink, 0)?;
+        reader.end()?;
+        Ok(value)
+    }
+}
+
+fn read<S: Sink>(
+    reader: &mut Reader<'_>,
+    sink: &mut S,
+    depth: usize,
+) -> Result<S::Value, DecodeError<S::Error>> {
+    let value = match reader.u8()? {
+        tag::UNDEFINED => return Ok(sink.undefined()),
+        tag::NULL => return Ok(sink.null()),
+        tag::FALSE => return Ok(sink.bool(false)),
+        tag::TRUE => return Ok(sink.bool(true)),
+        tag::INT => {
+            let zigzag = reader.varint()?;
+            return Ok(sink.int((zigzag >> 1) as i32 ^ -((zigzag & 1) as i32)));
+        }
+        tag::F64 => return Ok(sink.number(reader.f64()?)),
+        tag::BIGINT => {
+            let head = reader.varint()?;
+            let count = (head / 2) as usize;
+            if count > MAX_BIGINT_WORDS || head == 1 {
+                return Err(Violation::BadBigInt.into());
+            }
+            let words: Vec<u64> = reader
+                .take(count * 8)?
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&word| u64::from_le_bytes(word))
+                .collect();
+            if words.last() == Some(&0) {
+                return Err(Violation::BadBigInt.into());
+            }
+            sink.bigint(head % 2 == 1, &words)
+        }
+        tag::STRING => sink.string(reader.string()?),
+        tag::DATE => {
+            let time = reader.f64()?;
+            let whole = time.trunc() == time && time.abs() <= MAX_DATE;
+            if !time.is_nan() && (!whole || time.to_bits() == (-0.0_f64).to_bits()) {
+                return Err(Violation::BadDate.into());
+            }
+            sink.date(time)
+        }
+        tag::BYTES => sink.bytes(reader.bytes()?),
+        tag::SHARED_BYTES => sink.shared_bytes(reader.varint()?),
+        tag::ARRAY => {
+            if depth == MAX_DEPTH {
+                return Err(Violation::TooDeep.into());
+            }
+            let length = reader.count(1)?;
+            let mut array = sink.array(length).map_err(DecodeError::Sink)?;
+            for _ in 0..length {
+                reader.paid(1);
+                let element = read(reader, sink, depth + 1)?;
+                sink.push(&mut array, element).map_err(DecodeError::Sink)?;
+            }
+            sink.end_array(array)
+        }
+        tag::OBJECT => {
+            if depth == MAX_DEPTH {
+                return Err(Violation::TooDeep.into());
+            }
+            let count = reader.count(2)?;
+            let mut object = sink.object(count).map_err(DecodeError::Sink)?;
+            for _ in 0..count {
+                reader.paid(2);
+                let key = reader.name()?;
+                let value = read(reader, sink, depth + 1)?;
+                sink.set(&mut object, key, value)
+                    .map_err(DecodeError::Sink)?;
+            }
+            sink.end_object(object)
+        }
+        _ => return Err(Violation::UnknownTag.into()),
+    };
+    value.map_err(DecodeError::Sink)
+}
