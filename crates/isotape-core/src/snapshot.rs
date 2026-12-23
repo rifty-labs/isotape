@@ -74,7 +74,7 @@ impl Snapshot {
     /// nobody else could change them since. V8 trusts them blindly: whoever writes them owns this
     /// process. What is checked here finds a mistake, not an attack.
     pub unsafe fn from_state(state: Arc<Vec<u8>>) -> Result<Self, Error> {
-        if state.len() <= HEAD || state[..16] != build(ops::operations()) {
+        if state.len() <= HEAD || state[..16] != build(&ops::names()) {
             return Err(Error::ForeignState);
         }
         Ok(Self { state })
@@ -94,7 +94,7 @@ impl Snapshot {
             );
         }
         let mut state = Vec::with_capacity(HEAD + blob.len());
-        state.extend(build(ops::operations()));
+        state.extend(build(&ops::names()));
         state.resize(HEAD, 0);
         state.extend(blob);
         let mut snapshot = Self {
@@ -235,7 +235,7 @@ const START_ROOM: usize = 2 * MIB;
 
 /// Stands for what a state depends on: the format, V8 and how it was built, and the native functions it
 /// refers to by their place in a list. When a service is updated while it runs, its next process may be another program.
-fn build(operations: &[(&str, v8::FunctionCallback)]) -> [u8; 16] {
+fn build(names: &[&str]) -> [u8; 16] {
     let mut mark = *b"isotape\0\0\0\0\0\0\0\0\0";
     // The one way in which our builds of V8 differ. Its version does not tell.
     let pointers = if cfg!(feature = "ptrcomp") {
@@ -247,7 +247,7 @@ fn build(operations: &[(&str, v8::FunctionCallback)]) -> [u8; 16] {
     // FNV-1a.
     let hash = texts
         .into_iter()
-        .chain(operations.iter().map(|(name, _)| *name))
+        .chain(names.iter().copied())
         .flat_map(|text| text.bytes().chain([0]))
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -280,12 +280,12 @@ mod tests {
 
     /// A state calls them by their place, so in another order it would call the wrong ones.
     #[test]
-    fn the_mark_of_a_build_changes_with_its_operations() {
-        let ours = ops::operations();
-        let mut others = ours.to_vec();
+    fn the_mark_of_a_build_changes_with_its_functions() {
+        let ours = ops::names();
+        let mut others = ours.clone();
         others.swap(0, 1);
-        assert_ne!(build(&others), build(ours));
-        assert_ne!(build(&ours[1..]), build(ours));
+        assert_ne!(build(&others), build(&ours));
+        assert_ne!(build(&ours[1..]), build(&ours));
     }
 
     /// The first guess is enough for every state tried, so this test makes it smaller. The state is

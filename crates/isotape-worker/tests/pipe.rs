@@ -12,7 +12,7 @@ const PROGRAMS: [&str; 5] = [
     "export default async (input, { ask }) => [input, await ask(input)]",
     "export default async (_, { ask }) => { await ask(1).catch(() => 0); return ask([2]) }",
     "import { x } from 'm'; export default (await import('m')).x + x",
-    "export default new Promise((done) => isotape.startTimer(done, 1))",
+    "export default new Promise((done) => setTimeout(done, 1))",
 ];
 
 #[test]

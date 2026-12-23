@@ -81,7 +81,7 @@ impl RunIsolate {
         configure(&mut isolate);
         if snapshot.is_none() {
             // A state brings it along: V8 keeps it on the heap.
-            isolate.add_message_listener(nobody_hears);
+            isolate.add_message_listener(ops::left_a_job);
         }
         isolate.set_slot(ops::Rejected::default());
         isolate.set_slot(Walking::default());
@@ -126,10 +126,6 @@ fn configure(isolate: &mut v8::Isolate) {
     isolate.set_promise_reject_callback(ops::promise_rejected);
     isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 32);
 }
-
-/// An exception that leaves a job reaches no caller. Without a listener V8 prints its text, and a
-/// program must not print through V8: see `printed` in `engine.rs`.
-pub(crate) unsafe extern "C" fn nobody_hears(_: v8::Local<v8::Message>, _: v8::Local<v8::Value>) {}
 
 /// V8 calls this when it is about to go over the heap limit, and also when the allocator has
 /// refused an `ArrayBuffer` and V8 is about to collect garbage for it a last time.

@@ -8,7 +8,7 @@ import { open } from "./open.ts";
 import { hasBegunSetup, until, workers } from "./processes.ts";
 
 const time = { timeout: 60_000 };
-const HANG = "await new Promise((resolve) => isotape.startTimer(resolve, 1e8))";
+const HANG = "await new Promise((resolve) => setTimeout(resolve, 1e8))";
 
 function valueOf(result: RunResult): unknown {
   assert.ok(result.status === "ok", JSON.stringify(result));
@@ -36,7 +36,7 @@ test("every run starts from the same state, whatever the one before did, in any 
       await 0;
       globalThis.rates = rates;
       globalThis.cache = new Map([['a', new Uint8Array([1, 2, 3])]]);
-      isotape.write(1, 'ready'); isotape.write(2, 'warned');
+      isotape.write('stdout', 'ready'); isotape.write('stderr', 'warned');
     `,
     modules: { rates: "export const rates = { EUR: 1 }" },
   });
@@ -73,7 +73,7 @@ test("a setup that fails rejects with a text for people", time, async (t) => {
     [{ trustedCode: "for (;;);", limits: { cpuMs: 50 } }, /^The setup reached `limits.cpuMs`, which is 50\. /],
     [{ trustedCode: HANG, limits: { wallMs: 50 } }, /^The setup reached `limits.wallMs`, which is 50\. /],
     [
-      { trustedCode: "for (;;) isotape.write(1, 'x'.repeat(1000))", limits: { wallMs: 100 } },
+      { trustedCode: "for (;;) isotape.write('stdout', 'x'.repeat(1000))", limits: { wallMs: 100 } },
       /^The setup reached `limits.wallMs`, which is 100\. /,
     ],
     [
@@ -82,7 +82,7 @@ test("a setup that fails rejects with a text for people", time, async (t) => {
     ],
     [{ trustedCode: "globalThis.WebAssembly = {}" }, /^The setup assigned to `WebAssembly`\. .* Do it on first use instead\.$/],
     [{ trustedCode: "Object.freeze(Date.prototype)" }, /^The setup froze or sealed `Date\.prototype`\. /],
-    [{ trustedCode: "isotape.startTimer(() => {}, 1000)" }, /^The setup left timers that are still waiting: 1\. /],
+    [{ trustedCode: "setTimeout(() => {}, 1000)" }, /^The setup left timers that are still waiting: 1\. /],
     [{ trustedCode: "globalThis.rules = new Intl.PluralRules('en')" }, /^It looks as if the setup left an `Intl\.PluralRules`, /],
     // V8 ends the process over this one.
     [
@@ -215,7 +215,7 @@ test("a run whose process dies gets a new one with the state", time, async (t) =
 
 test("close waits for a setup, or ends it", time, async () => {
   const patient = new Isotape();
-  const prepared = patient.prepare({ trustedCode: "await new Promise((resolve) => isotape.startTimer(resolve, 200))" });
+  const prepared = patient.prepare({ trustedCode: "await new Promise((resolve) => setTimeout(resolve, 200))" });
   const closed = patient.close();
   assert.ok((await prepared) instanceof PreparedEnvironment);
   await closed;
@@ -258,7 +258,7 @@ test("setups that wait start in order, and close ends them or lets them finish",
     const isotape = new Isotape({ maxProcesses: 1 });
     const settled: string[] = [];
     const setups = ["a", "b", "c"].map((name) =>
-      isotape.prepare({ trustedCode: "await new Promise((resolve) => isotape.startTimer(resolve, 50))" }).then(
+      isotape.prepare({ trustedCode: "await new Promise((resolve) => setTimeout(resolve, 50))" }).then(
         () => settled.push(name),
         (error) => settled.push(`${name} ${error.code}`),
       ),
@@ -278,12 +278,12 @@ test("setups that wait start in order, and close ends them or lets them finish",
 
 test("a failed setup gives what it had printed, unless its process ended with it", time, async (t) => {
   const { isotape } = open(t);
-  const say = "isotape.write(1, 'one'); isotape.write(2, 'two');";
+  const say = "isotape.write('stdout', 'one'); isotape.write('stderr', 'two');";
   const output = { stdout: "one", stderr: "two", truncated: false };
   for (const [code, limits] of [
     ["throw new Error('no')", {}],
     ["for (;;);", { wallMs: 50 }],
-    ["isotape.startTimer(() => {}, 1000)", {}],
+    ["setTimeout(() => {}, 1000)", {}],
   ] as const) {
     const error = await isotape.prepare({ trustedCode: say + code, limits }).catch((error) => error);
     assert.equal(error.code, "ISOTAPE_SETUP_FAILED", code);

@@ -81,8 +81,8 @@ thread.
 | `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
-| `native-call` | One call of `isotape.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
-| `shared-bytes` | One `isotape.sharedBytes(name)` for 512 KiB and the read of one byte, out of 64; and the unmapping | The isolate, as above; storing the bytes, once per process; handing the 64 names to each run, which isotape copies and bare V8 does not have; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
+| `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
+| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping. isotape finds them in the input of the program, bare V8 in a global | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1` | The end of the process |
 
 What the baseline does:
@@ -105,7 +105,7 @@ What the baseline does:
   less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
 - It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a
   machine with few free processors this may make isotape look slower than it is. How much is not measured yet.
-- It ignores the name in `sharedBytes(name)`. Finding bytes by name counts as isotape's.
+- It has no input to read: that shared bytes come in one, by their ids, counts as isotape's.
 
 ## Why a result can be trusted
 

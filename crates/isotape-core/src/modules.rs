@@ -7,6 +7,7 @@ use isotape_protocol::Str;
 
 use crate::codec;
 use crate::guest_error;
+use crate::ops::Handler;
 use crate::outcome::GuestError;
 use crate::run::{End, why};
 use crate::text::Text;
@@ -284,8 +285,15 @@ pub(crate) fn import<'s>(
     specifier: v8::Local<'s, v8::String>,
     attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
+    let loaded = match plain_import(v8::ModuleImportPhase::kEvaluation, attributes.length()) {
+        Err(error) => Err(error.into()),
+        Ok(()) => match find(scope, specifier) {
+            Err(error) => return missing(scope, specifier, error),
+            Ok((key, text)) => load(scope, specifier, key, text),
+        },
+    };
     let resolver = v8::PromiseResolver::new(scope)?;
-    match load(scope, specifier, attributes.length()) {
+    match loaded {
         Ok(()) => {
             let import = v8::Array::new_with_elements(scope, &[resolver.into(), specifier.into()]);
             let job = v8::Function::builder(run_import)
@@ -313,13 +321,41 @@ pub(crate) fn import<'s>(
     Some(resolver.get_promise(scope))
 }
 
+/// Tells the program's handler first. What that throws is what the promise rejects with then.
+fn missing<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    specifier: v8::Local<'s, v8::String>,
+    error: GuestError,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let mut reason = None;
+    if let Some(handler) = Handler::MissingImport.get(scope) {
+        v8::tc_scope!(let caught, scope);
+        let undefined = v8::undefined(caught);
+        if handler
+            .call(caught, undefined.into(), &[specifier.into()])
+            .is_none()
+        {
+            if caught.has_terminated() {
+                return None;
+            }
+            reason = caught.exception();
+        }
+    }
+    let reason = match reason {
+        Some(reason) => reason,
+        None => error.to_exception(scope)?,
+    };
+    let resolver = v8::PromiseResolver::new(scope)?;
+    resolver.reject(scope, reason)?;
+    Some(resolver.get_promise(scope))
+}
+
 fn load(
     scope: &mut v8::PinScope<'_, '_>,
     specifier: v8::Local<v8::String>,
-    attributes: usize,
+    key: Name,
+    text: Text,
 ) -> Result<(), Failure> {
-    plain_import(v8::ModuleImportPhase::kEvaluation, attributes)?;
-    let (key, text) = find(scope, specifier)?;
     let name = in_text(scope, specifier);
     let module = compile_once(scope, &key, &text, &name)?;
     if module.get_status() == v8::ModuleStatus::Uninstantiated {

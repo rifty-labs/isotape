@@ -101,7 +101,7 @@ pub(crate) fn set_code<'s>(
     Some(error)
 }
 
-/// What the program wrote with `isotape.write`, kept whatever the outcome.
+/// What the program wrote with `console` and `isotape.write`, kept whatever the outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Output {
     pub(crate) stdout: Vec<u8>,

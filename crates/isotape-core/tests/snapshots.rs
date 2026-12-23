@@ -2,8 +2,10 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{Outcome, prepare, small, state, state_of, try_run};
-use isotape_core::{Error, Limits, Program, Setup, SharedBytes, Snapshot};
+use isotape_core::{Error, Input, Limits, Program, Setup, SharedBytes, Snapshot};
 
 #[track_caller]
 fn assert_value(program: &Program, expected: &str) {
@@ -18,7 +20,7 @@ fn every_program_starts_from_the_same_state() {
          globalThis.log = isotape.write;",
     );
     let program = Program::new(
-        "log(1, 'x'); table.get('a')[0]++; export default [++count, table.get('a')[0], typeof isotape.now()]",
+        "log('stdout', 'x'); table.get('a')[0]++; export default [++count, table.get('a')[0], typeof performance.now()]",
     )
     .snapshot(&snapshot);
     for _ in 0..3 {
@@ -103,12 +105,64 @@ fn a_stack_tells_the_setup_from_the_program() {
     );
 }
 
-/// The setup has none either, and none comes back when V8 loads the state.
+/// Some of these the setup has used, others not: both have to work in every program after it.
 #[test]
-fn there_is_no_console_in_a_snapshot() {
-    let snapshot = state("globalThis.had = typeof console");
-    let program = Program::new("export default [had, typeof console]").snapshot(&snapshot);
-    assert_value(&program, r#"["undefined","undefined"]"#);
+fn what_a_program_finds_is_there_after_a_snapshot_too() {
+    let snapshot = state(
+        "globalThis.kept = { log: console.log, performance, setTimeout, decoder: new TextDecoder(),
+                             random: crypto.getRandomValues, TextEncoder };
+         kept.decoder.decode(new Uint8Array([0xc3]), { stream: true });
+         delete globalThis.clearInterval;
+         globalThis.queueMicrotask = 'mine';",
+    );
+    let program = Program::new(
+        "kept.log('kept', kept.random(new Uint8Array(9)).some((byte) => byte > 0));
+         console.error('own');
+         const told = Date.now() - kept.performance.timeOrigin;
+         await new Promise((done) => kept.setTimeout(done, 1));
+         await new Promise((done) => setInterval(done, 1));
+         export default [kept.decoder.decode(new Uint8Array([0xa9])), told >= -1 && told < 60000,
+           kept.performance === performance, performance.now() >= 2, queueMicrotask,
+           typeof clearInterval, typeof clearTimeout, new kept.TextEncoder().encode('é'),
+           new TextEncoder() instanceof kept.TextEncoder, new TextDecoder().fatal]",
+    )
+    .snapshot(&snapshot);
+    for _ in 0..3 {
+        let ended = try_run(program.clone()).unwrap();
+        ended.assert_value(
+            r#"["é",true,true,true,"mine","undefined","function",bytes[195, 169],true,false]"#,
+        );
+        assert_eq!(ended.stdout, b"kept true\n");
+        assert_eq!(ended.stderr, b"own\n");
+    }
+}
+
+#[test]
+fn handlers_the_setup_has_set_stay_set_in_every_run() {
+    let snapshot = state(
+        "isotape.onUnhandledRejection((reason) => console.log('rejected', reason));
+         isotape.onMissingImport((name) => console.log('missing', name));
+         delete globalThis.isotape;",
+    );
+    let throws = Program::new("queueMicrotask(() => { throw new Error('job') }); export default 1");
+    let ended = try_run(throws.snapshot(&snapshot)).unwrap();
+    ended.assert_error("Error: job");
+    let leaves = Program::new(
+        "const boom = () => { throw new Error('left') }, promise = Promise.resolve();
+         promise.constructor = { [Symbol.species]: class { constructor(give) { give(boom, boom) } } };
+         promise.then(() => 1); export default 1",
+    );
+    let ended = try_run(leaves.snapshot(&snapshot)).unwrap();
+    ended.assert_error("Error: left");
+    let program = Program::new(
+        "Promise.reject(1); await import('nothing').catch(() => {}); export default typeof isotape",
+    )
+    .snapshot(&snapshot);
+    for _ in 0..3 {
+        let ended = try_run(program.clone()).unwrap();
+        ended.assert_value("\"undefined\"");
+        assert_eq!(ended.stdout, b"missing nothing\nrejected 1\n");
+    }
 }
 
 #[test]
@@ -116,6 +170,21 @@ fn a_setup_that_fails_gives_its_error() {
     for (source, expected) in [
         ("throw new TypeError('no')", "TypeError: no"),
         ("Promise.reject(new Error('later')); 1", "Error: later"),
+        (
+            "queueMicrotask(() => { throw new Error('job') })",
+            "Error: job",
+        ),
+        (
+            "queueMicrotask(() => { throw new Error('first') }); \
+             (function next() { queueMicrotask(next) })()",
+            "Error: first",
+        ),
+        (
+            "const boom = () => { throw new Error('left') }, promise = Promise.resolve(); \
+             promise.constructor = { [Symbol.species]: class { constructor(give) { give(boom, boom) } } }; \
+             promise.then(() => 1);",
+            "Error: left",
+        ),
         (
             "await Promise.reject(new Error('awaited'))",
             "Error: awaited",
@@ -140,8 +209,8 @@ fn a_setup_that_fails_gives_its_error() {
 fn a_setup_is_a_module_with_imports_output_and_time_to_wait() {
     let setup = Setup::new(
         "import { double } from 'math';
-         isotape.write(1, 'out'); isotape.write(2, 'err');
-         await new Promise((resolve) => isotape.startTimer(resolve, 5));
+         isotape.write('stdout', 'out'); isotape.write('stderr', 'err');
+         await new Promise((resolve) => setTimeout(resolve, 5));
          const { triple } = await import('more');
          globalThis.six = double(3); globalThis.nine = triple(3);
          globalThis.load = () => import('later');",
@@ -176,7 +245,7 @@ fn a_setup_that_reaches_a_limit_is_stopped() {
     end("for (;;);", limits(50, 60_000)).assert_limit("wall");
     end("for (;;);", limits(60_000, 50)).assert_limit("cpu");
     end(
-        "await new Promise((resolve) => isotape.startTimer(resolve, 1e9))",
+        "await new Promise((resolve) => setTimeout(resolve, 1e9))",
         limits(50, 60_000),
     )
     .assert_limit("wall");
@@ -186,12 +255,11 @@ fn a_setup_that_reaches_a_limit_is_stopped() {
     )
     .assert_limit("memory");
     let flood = prepare(
-        Setup::new("for (let i = 0; i < 100; i++) isotape.write(1, 'x'.repeat(100))").limits(
-            Limits {
+        Setup::new("for (let i = 0; i < 100; i++) isotape.write('stdout', 'x'.repeat(100))")
+            .limits(Limits {
                 output_bytes: 1000,
                 ..small()
-            },
-        ),
+            }),
     );
     assert!(matches!(flood.outcome, Outcome::Environment(_)));
     assert_eq!((flood.stdout.len(), flood.truncated), (1000, true));
@@ -347,9 +415,16 @@ fn a_state_of_another_build_is_refused() {
     state[8] ^= 1;
     for state in [state, vec![], b"isotape".to_vec()] {
         // SAFETY: what is not a state is refused before V8 sees it.
-        let refused = unsafe { Snapshot::from_state(std::sync::Arc::new(state)) };
+        let refused = unsafe { Snapshot::from_state(Arc::new(state)) };
         assert!(matches!(refused, Err(Error::ForeignState)));
     }
+}
+
+/// An array of shared bytes with these ids, as docs/protocol.md writes it.
+fn shared(ids: &[u8]) -> Input {
+    let mut message = vec![10, ids.len() as u8];
+    message.extend(ids.iter().flat_map(|&id| [12, id]));
+    Input::in_message(&Arc::new(message), 0)
 }
 
 #[test]
@@ -357,18 +432,21 @@ fn writes_to_shared_bytes_stay_in_the_run() {
     // Three pages of 16 KiB, as macOS has them, the last one not full.
     let bytes = SharedBytes::new(&[7; 40_000]).unwrap();
     let program = Program::new(
-        "const b = isotape.sharedBytes('b'), before = [b.every((x) => x === 7), b.length];
-         b[39999] = 1;
-         const onePage = [b[0], b[39999]];
-         b.fill(1);
-         export default [before, onePage, b[0], isotape.sharedBytes('b') === b, isotape.sharedBytes('c') === undefined]",
+        "export default ([b, again]) => {
+           const before = [b.every((x) => x === 7), b.length];
+           b[39999] = 1;
+           const onePage = [b[0], b[39999]];
+           b.fill(1);
+           return [before, onePage, b[0], again === b];
+         }",
     )
-    .shared_bytes("b", &bytes);
+    .shared_bytes(5, &bytes)
+    .input(shared(&[5, 5]));
     std::thread::scope(|threads| {
         for _ in 0..4 {
             threads.spawn(|| {
                 for _ in 0..5 {
-                    assert_value(&program, "[[true,40000],[7,1],1,true,true]");
+                    assert_value(&program, "[[true,40000],[7,1],1,true]");
                 }
             });
         }
@@ -380,11 +458,10 @@ fn shared_bytes_may_be_empty_and_outlive_their_handle() {
     let program = {
         let some = SharedBytes::new(b"abc").unwrap();
         let none = SharedBytes::new(b"").unwrap();
-        Program::new(
-            "export default [isotape.sharedBytes('some')[2], isotape.sharedBytes('none').length]",
-        )
-        .shared_bytes("some", &some)
-        .shared_bytes("none", &none)
+        Program::new("export default ([some, none]) => [some[2], none.length]")
+            .shared_bytes(1, &some)
+            .shared_bytes(2, &none)
+            .input(shared(&[1, 2]))
     };
     assert_value(&program, "[99,0]");
 }

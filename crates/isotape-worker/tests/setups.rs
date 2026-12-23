@@ -116,7 +116,7 @@ fn what_is_not_a_state_ends_the_process_before_v8_sees_it() {
 #[test]
 fn a_setup_shares_its_process_with_nothing() {
     let why = "out-of-order: a setup shares its process with nothing";
-    let long = Job::new("await new Promise((resolve) => isotape.startTimer(resolve, 1e6))");
+    let long = Job::new("await new Promise((resolve) => setTimeout(resolve, 1e6))");
     let before: [&dyn Fn(&mut Service); 3] = [
         &|service| _ = service.text("export default 1"),
         &|service| _ = service.start(&Job::new("export default 1")),
@@ -151,8 +151,8 @@ fn a_setup_shares_its_process_with_nothing() {
 fn a_setup_that_does_not_end_can_be_cancelled() {
     for code in [
         "for (;;);",
-        "await new Promise((resolve) => isotape.startTimer(resolve, 1e6))",
-        "for (;;) isotape.write(1, 'x'.repeat(1000))",
+        "await new Promise((resolve) => setTimeout(resolve, 1e6))",
+        "for (;;) isotape.write('stdout', 'x'.repeat(1000))",
     ] {
         let mut service = Service::new();
         let run = service.prepare(&Job::new(code));
@@ -166,7 +166,7 @@ fn a_setup_that_does_not_end_can_be_cancelled() {
 fn a_setup_that_prints_without_end_reaches_its_time_and_its_output_is_cut() {
     let ended = prepare(&Job {
         wall_ms: 300,
-        ..Job::new("for (;;) isotape.write(1, 'x'.repeat(1000))")
+        ..Job::new("for (;;) isotape.write('stdout', 'x'.repeat(1000))")
     });
     ended.assert_limit("wall");
     assert!(ended.truncated);
@@ -442,9 +442,9 @@ fn a_setup_that_freezes_what_v8_adds_to_is_refused_by_name() {
 
 #[test]
 fn a_setup_with_timers_still_waiting_is_refused() {
-    let source = "isotape.startTimer(() => {}, 1000); isotape.startTimer(() => {}, 1000, true)";
+    let source = "setTimeout(() => {}, 1000); setInterval(() => {}, 1000)";
     assert_cannot_be_kept(source, "The setup left timers that are still waiting: 2.");
-    state("isotape.clearTimer(isotape.startTimer(() => {}, 1000))");
+    state("clearTimeout(setTimeout(() => {}, 1000))");
 }
 
 /// V8 ends the process over one, and does not say why.

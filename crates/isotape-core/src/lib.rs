@@ -52,34 +52,53 @@
 //!
 //! # What a program finds
 //!
-//! The JavaScript language without `WebAssembly` and resizable buffers, and an object `isotape`
-//! with functions to build a friendlier environment from. There is no `console` and no
-//! `setTimeout` yet. The functions never convert an argument. One of the wrong type throws a
-//! `TypeError`; only `repeat` counts as `false` then, and `id` as unknown.
+//! The JavaScript language without `WebAssembly` and resizable buffers, and what "What a program
+//! finds" in `docs/api.md` lists: `console`, timers, `queueMicrotask`, `performance`,
+//! `crypto.getRandomValues`, `TextEncoder`, `TextDecoder`, and `isotape` with `write`,
+//! `onUnhandledRejection` and `onMissingImport`. The time zone and the locale are those of the
+//! process.
 //!
-//! | Function | What it does |
-//! |---|---|
-//! | `write(stream, data)` | Appends a string (as UTF-8) or a `Uint8Array` to stdout, `stream` 1, or stderr, 2. Beyond [`Limits::output_bytes`] it is dropped |
-//! | `now()` | Milliseconds since the program started; never goes back |
-//! | `timeOrigin()` | When the program started, in milliseconds since 1970 |
-//! | `fillRandom(bytes)` | Fills a `Uint8Array` with random bytes fit for secrets |
-//! | `startTimer(callback, ms, repeat)` | Calls `callback` once after `ms` milliseconds, 0 to 2147483647, or again and again if `repeat` is `true`. Returns an id |
-//! | `clearTimer(id)` | Stops a timer. Does nothing for an unknown id |
-//! | `sharedBytes(name)` | The [`SharedBytes`] of that name as a `Uint8Array`, the same one every time, or `undefined` |
+//! ```
+//! # use std::sync::mpsc;
+//! # use isotape_core::{Outlet, Program};
+//! # struct End(mpsc::Sender<Vec<u8>>);
+//! # impl Outlet for End {
+//! #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
+//! #     fn leaving(&self) {}
+//! #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
+//! #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
+//! # }
+//! # let (end, ended) = mpsc::channel();
+//! let program = Program::new(
+//!     "isotape.onUnhandledRejection((reason) => console.warn('nobody caught', reason));
+//!      Promise.reject([1, { two: 2 }]);
+//!      setTimeout(() => isotape.write('stdout', 'no end of line'), 5);
+//!      export default new Promise((done) => setTimeout(done, 10))",
+//! );
+//! isotape_core::start(program, End(end))?; // `End` as in the example above
+//! let body = String::from_utf8_lossy(&ended.recv()?).into_owned();
+//! assert!(body.contains("no end of line"));
+//! assert!(body.contains("nobody caught [ 1, { two: 2 } ]\n"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod allocator;
+mod clock;
 mod codec;
 mod control;
+mod encoding;
 mod engine;
 mod error;
 mod guest_error;
 mod heap;
 mod host;
+mod inspect;
 mod isolate;
 mod limits;
 mod modules;
 mod ops;
 mod outcome;
+mod output;
 mod program;
 mod run;
 mod setup;

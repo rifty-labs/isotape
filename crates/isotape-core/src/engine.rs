@@ -126,7 +126,7 @@ fn broken(_: &str, _: i32, message: &str) {
 /// <https://github.com/rifty-labs/isotape/issues/11>
 ///
 /// A program must not be able to say any of this. V8 prints words of a program only for an exception
-/// that leaves a job of V8's own and that nobody listens to, and in isolates of runs somebody does.
+/// that leaves a job and that nobody listens to, and [`left_a_job`](crate::ops::left_a_job) does.
 ///
 /// Only these texts, one after the other, have that meaning. After any other, V8 may be in any state,
 /// and the process ends at once. So it does too if a new V8 says it differently; a test of
@@ -158,9 +158,7 @@ enum Meaning {
 }
 
 fn meaning(text: &[u8], after_header: bool) -> Meaning {
-    // V8 begins with it, after some of these. The trusted code of a snapshot can get a text of its
-    // own printed. V8 puts a name before that, but a long text comes in pieces, and a piece that
-    // happened to begin with this word would end the process.
+    // V8 begins with it, after some of these.
     let words = text.iter().position(|byte| !b"\n# ".contains(byte));
     let says_fatal = words.is_some_and(|at| text[at..].starts_with(b"Fatal"));
     if after_header && text.starts_with(TOO_LONG) {

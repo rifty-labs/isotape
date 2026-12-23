@@ -17,9 +17,10 @@ struct Reader {
 
 static READER: OnceLock<Reader> = OnceLock::new();
 
-/// Gives everything that C code in this process prints to its `stdout` and `stderr` to `printed`
-/// and to nobody else. If the thread that prints is lost, it goes on with `lose`. Rust's own `print`
-/// and `eprint` go to the descriptors and are not affected.
+/// Gives what C code in this process prints to its `stdout` and `stderr` to `printed` and to nobody
+/// else. A long text may come in pieces, or only its beginning. If the thread that prints is lost,
+/// it goes on with `lose`. Rust's own `print` and `eprint` go to the descriptors and are not
+/// affected.
 ///
 /// # Safety
 ///

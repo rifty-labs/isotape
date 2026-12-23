@@ -1,142 +1,202 @@
-//! The native operations a program finds on the global object `isotape`.
+//! What a program finds beside the language: the globals of "What a program finds" in docs/api.md.
 //!
-//! None of them calls back into JavaScript: arguments are checked by type and never
-//! converted, so no guest code runs while the state of the run is borrowed.
+//! All of it is native code. A program can replace our functions in its own globals, but not change
+//! what they do; so output, timers and limits do not depend on anything a program can reach.
+//!
+//! A global is made when a program first asks for it. Until then it costs a run one entry in the
+//! global object. All of this can be stored in a snapshot, made or not: none of it holds anything of
+//! a run, which is looked up at every call.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use v8::MapFnTo;
 
 use crate::codec::Walking;
-use crate::isolate;
-use crate::outcome::Output;
-use crate::run::RunState;
-use crate::sys;
+use crate::run::{RunState, uncaught};
+use crate::timers::Callback;
+use crate::{encoding, output, sys};
 
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
-/// What a program wrote so far, shared with whoever reports for a program that is lost.
-#[derive(Clone)]
-pub(crate) struct SharedOutput(Arc<Mutex<Writer>>);
+/// The names on the global object. The order is that of the numbers in a snapshot.
+const GLOBALS: [&str; 11] = [
+    "isotape",
+    "console",
+    "setTimeout",
+    "setInterval",
+    "clearTimeout",
+    "clearInterval",
+    "queueMicrotask",
+    "performance",
+    "crypto",
+    "TextEncoder",
+    "TextDecoder",
+];
 
-struct Writer {
-    room: usize,
-    output: Output,
+/// A function of ours.
+struct Native {
+    /// The global it belongs to, or is.
+    global: &'static str,
+    kind: Kind,
+    /// Of arguments, for `length`.
+    count: i32,
+    code: v8::FunctionCallback,
 }
 
-impl SharedOutput {
-    pub(crate) fn new(limit: usize) -> Self {
-        Self(Arc::new(Mutex::new(Writer {
-            room: limit,
-            output: Output::default(),
-        })))
-    }
-
-    pub(crate) fn take(&self) -> Output {
-        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut writer.output)
-    }
-
-    /// How many bytes [`append`](Self::append) still keeps.
-    fn room(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).room
-    }
-
-    /// Keeps `bytes` as far as there is room. `all` is false if something behind them was left
-    /// out already. Once something is dropped, so is everything after it: what is kept is the
-    /// beginning of what the program wrote.
-    ///
-    /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and then the
-    /// thread stops for ever and keeps our lock. Whoever reports for it takes the output too.
-    fn append(&self, stream: Stream, bytes: &[u8], all: bool) {
-        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let Writer { room, output } = &mut *writer;
-        let target = match stream {
-            Stream::Out => &mut output.stdout,
-            Stream::Err => &mut output.stderr,
-        };
-        let taken = &bytes[..bytes.len().min(*room)];
-        target.extend_from_slice(taken);
-        *room -= taken.len();
-        if !all || taken.len() < bytes.len() {
-            output.truncated = true;
-            *room = 0;
-        }
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Itself,
+    Method(&'static str),
+    Getter(&'static str),
+    /// Makes instances. The other functions of this global are for them.
+    Constructor,
 }
 
-#[derive(Clone, Copy)]
-enum Stream {
-    Out,
-    Err,
-}
-
-/// Puts `isotape` on the global object, and takes V8's empty `console` away. A program or a snapshot's source may take it and
-/// delete it from there.
-pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
-    let object = v8::Object::new(scope);
-    for (name, function) in operations() {
-        let key = v8::String::new(scope, name)?;
-        let function = v8::Function::builder_raw(*function)
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)?;
-        function.set_name(key);
-        object.create_data_property(scope, key.into(), function.into())?;
-    }
-    let global = scope.get_current_context().global(scope);
-    // V8 brings one that takes everything and does nothing. Until there is a real one, a program
-    // that uses it has to hear about it.
-    let console = v8::String::new(scope, "console")?;
-    global.delete(scope, console.into())?;
-    let key = v8::String::new(scope, "isotape")?;
-    global.define_own_property(
-        scope,
-        key.into(),
-        object.into(),
-        v8::PropertyAttribute::DONT_ENUM,
-    )?;
-    Some(())
-}
-
-/// An operation can be put on an object as a getter. When its value is read out of the isolate no
-/// code may run, and V8 stops only JavaScript, so each looks for itself.
+/// V8 stops only JavaScript, so each operation looks for itself whether it may run. It must not when
+/// it was put on an object as a getter and the value is read out of the isolate, and not in a program
+/// that was stopped: V8 looks for the stop only after many turns of a loop, and until then a loop
+/// around an operation could use up the room that a program gets to stop in.
 macro_rules! operation {
-    ($body:ident) => {{
+    ($body:path) => {{
         fn operation(
             scope: &mut v8::PinScope<'_, '_>,
             args: v8::FunctionCallbackArguments,
             result: v8::ReturnValue,
         ) {
-            if !Walking::is_getter(scope) {
-                $body(scope, args, result);
+            if Walking::is_getter(scope) {
+                return;
             }
+            if is_stopped(scope) {
+                return throw(scope, v8::Exception::error, "the program was stopped");
+            }
+            $body(scope, args, result);
         }
         operation.map_fn_to()
     }};
 }
 
-pub(crate) fn operations() -> &'static [(&'static str, v8::FunctionCallback)] {
-    static OPERATIONS: OnceLock<[(&str, v8::FunctionCallback); 7]> = OnceLock::new();
-    OPERATIONS.get_or_init(|| {
-        [
-            ("write", operation!(write)),
-            ("now", operation!(now)),
-            ("timeOrigin", operation!(time_origin)),
-            ("fillRandom", operation!(fill_random)),
-            ("startTimer", operation!(start_timer)),
-            ("clearTimer", operation!(clear_timer)),
-            ("sharedBytes", operation!(shared_bytes)),
+fn natives() -> &'static [Native] {
+    static NATIVES: OnceLock<Vec<Native>> = OnceLock::new();
+    NATIVES.get_or_init(|| {
+        use Kind::{Constructor, Getter, Itself, Method};
+        let native = |global, kind, count, code| Native {
+            global,
+            kind,
+            count,
+            code,
+        };
+        vec![
+            native("isotape", Method("write"), 2, operation!(output::write)),
+            native(
+                "isotape",
+                Method("onUnhandledRejection"),
+                1,
+                operation!(on_unhandled_rejection),
+            ),
+            native(
+                "isotape",
+                Method("onMissingImport"),
+                1,
+                operation!(on_missing_import),
+            ),
+            native("console", Method("log"), 0, operation!(output::log)),
+            native("console", Method("info"), 0, operation!(output::log)),
+            native("console", Method("debug"), 0, operation!(output::log)),
+            native("console", Method("warn"), 0, operation!(output::error)),
+            native("console", Method("error"), 0, operation!(output::error)),
+            native("setTimeout", Itself, 1, operation!(set_timeout)),
+            native("setInterval", Itself, 1, operation!(set_interval)),
+            native("clearTimeout", Itself, 1, operation!(clear_timer)),
+            native("clearInterval", Itself, 1, operation!(clear_timer)),
+            native("queueMicrotask", Itself, 1, operation!(queue_microtask)),
+            native("performance", Method("now"), 0, operation!(now)),
+            native(
+                "performance",
+                Getter("timeOrigin"),
+                0,
+                operation!(time_origin),
+            ),
+            native(
+                "crypto",
+                Method("getRandomValues"),
+                1,
+                operation!(random_values),
+            ),
+            native(
+                "TextEncoder",
+                Constructor,
+                0,
+                operation!(encoding::new_encoder),
+            ),
+            native(
+                "TextEncoder",
+                Method("encode"),
+                0,
+                operation!(encoding::encode),
+            ),
+            native(
+                "TextEncoder",
+                Method("encodeInto"),
+                2,
+                operation!(encoding::encode_into),
+            ),
+            native(
+                "TextEncoder",
+                Getter("encoding"),
+                0,
+                operation!(encoding::encoding),
+            ),
+            native(
+                "TextDecoder",
+                Constructor,
+                0,
+                operation!(encoding::new_decoder),
+            ),
+            native(
+                "TextDecoder",
+                Method("decode"),
+                0,
+                operation!(encoding::decode),
+            ),
+            native(
+                "TextDecoder",
+                Getter("encoding"),
+                0,
+                operation!(encoding::encoding),
+            ),
+            native(
+                "TextDecoder",
+                Getter("fatal"),
+                0,
+                operation!(encoding::fatal),
+            ),
+            native(
+                "TextDecoder",
+                Getter("ignoreBOM"),
+                0,
+                operation!(encoding::ignore_bom),
+            ),
         ]
     })
 }
 
+/// What a stored state counts on: the globals and the functions in their order. It knows both by their
+/// numbers.
+pub(crate) fn names() -> Vec<&'static str> {
+    let functions = natives().iter().flat_map(|native| match native.kind {
+        Kind::Method(name) | Kind::Getter(name) => [native.global, name],
+        Kind::Itself | Kind::Constructor => [native.global, ""],
+    });
+    GLOBALS.into_iter().chain(functions).collect()
+}
+
 /// Every native address a snapshot may hold. The same list, in the same order, goes to the
 /// isolate that writes a snapshot and to the one that starts from it; it is built from
-/// [`operations`], so an operation cannot be missing.
+/// [`natives`], so one of those cannot be missing.
 pub(crate) fn external_references() -> Cow<'static, [v8::ExternalReference]> {
     struct References(Box<[v8::ExternalReference]>);
     // SAFETY: the list holds addresses of functions in this program. They are valid on every
@@ -147,24 +207,150 @@ pub(crate) fn external_references() -> Cow<'static, [v8::ExternalReference]> {
 
     static REFERENCES: OnceLock<References> = OnceLock::new();
     let references = REFERENCES.get_or_init(|| {
-        let end = v8::ExternalReference {
-            pointer: std::ptr::null_mut(),
-        };
-        let functions = operations()
-            .iter()
-            .map(|(_, function)| v8::ExternalReference {
-                function: *function,
-            });
-        let listener = v8::ExternalReference {
-            message: isolate::nobody_hears,
-        };
-        References(functions.chain([listener, end]).collect())
+        let first_use: v8::AccessorNameGetterCallback = first_use.map_fn_to();
+        let others = [first_use as *mut _, std::ptr::null_mut()];
+        let functions = natives().iter().map(|native| native.code);
+        let functions = functions.map(|function| v8::ExternalReference { function });
+        let listener = [v8::ExternalReference {
+            message: left_a_job,
+        }];
+        let others = others.map(|pointer| v8::ExternalReference { pointer });
+        References(functions.chain(listener).chain(others).collect())
     });
     Cow::Borrowed(&references.0)
 }
 
+/// Puts the globals into a new context. A program, or a setup, may delete and replace them.
+pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
+    let global = scope.get_current_context().global(scope);
+    for (number, name) in GLOBALS.iter().enumerate() {
+        let name = v8::String::new(scope, name)?;
+        let number = v8::Integer::new_from_unsigned(scope, number as u32);
+        // Also in the place of V8's own `console`, which takes everything and does nothing.
+        global.set_lazy_data_property_with_data(
+            scope,
+            name.into(),
+            first_use,
+            number.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+            v8::SideEffectType::HasSideEffect,
+            v8::SideEffectType::HasSideEffect,
+        )?;
+    }
+    Some(())
+}
+
+/// V8 calls it once for each global and keeps the value. Runs no JavaScript, so it does its work also
+/// while a value is read out: nothing else could give the global its value later.
+fn first_use(
+    scope: &mut v8::PinScope<'_, '_>,
+    _: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut result: v8::ReturnValue<v8::Value>,
+) {
+    let number = args.data().cast::<v8::Uint32>().value();
+    // `None` is V8 without room on the heap. The program is being stopped then.
+    if let Some(value) = make(scope, GLOBALS[number as usize]) {
+        result.set(value);
+    }
+}
+
+fn make<'s>(scope: Scope<'s, '_, '_>, global: &str) -> Option<v8::Local<'s, v8::Value>> {
+    let mut natives = natives()
+        .iter()
+        .filter(|native| native.global == global)
+        .peekable();
+    match natives.peek()?.kind {
+        Kind::Itself => function(scope, natives.next()?, global).map(Into::into),
+        Kind::Constructor => class(scope, natives.next()?, natives, global),
+        Kind::Method(_) | Kind::Getter(_) => {
+            let object = v8::Object::new(scope);
+            for native in natives {
+                match native.kind {
+                    Kind::Method(name) => {
+                        let method = function(scope, native, name)?;
+                        let name = v8::String::new(scope, name)?;
+                        object.create_data_property(scope, name.into(), method.into())?;
+                    }
+                    Kind::Getter(name) => {
+                        let getter = function(scope, native, name)?;
+                        let name = v8::String::new(scope, name)?;
+                        let undefined = v8::undefined(scope).into();
+                        let mut property =
+                            v8::PropertyDescriptor::new_from_get_set(getter.into(), undefined);
+                        property.set_enumerable(true);
+                        property.set_configurable(true);
+                        object.define_property(scope, name.into(), &property)?;
+                    }
+                    Kind::Itself | Kind::Constructor => unreachable!("comes first in its global"),
+                }
+            }
+            Some(object.into())
+        }
+    }
+}
+
+fn function<'s>(
+    scope: Scope<'s, '_, '_>,
+    native: &Native,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let function = v8::Function::builder_raw(native.code)
+        .length(native.count)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)?;
+    function.set_name(v8::String::new(scope, name)?);
+    Some(function)
+}
+
+fn class<'s>(
+    scope: Scope<'s, '_, '_>,
+    constructor: &Native,
+    members: impl Iterator<Item = &'static Native>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let class = v8::FunctionTemplate::builder_raw(constructor.code)
+        .length(constructor.count)
+        .build(scope);
+    let name = v8::String::new(scope, name)?;
+    class.set_class_name(name);
+    class.instance_template(scope).set_internal_field_count(1);
+    // V8 refuses to call a member for anything but an instance.
+    let instance = v8::Signature::new(scope, class);
+    let prototype = class.prototype_template(scope);
+    for native in members {
+        let member = v8::FunctionTemplate::builder_raw(native.code)
+            .length(native.count)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .signature(instance)
+            .build(scope);
+        match native.kind {
+            Kind::Method(name) => {
+                let name = v8::String::new(scope, name)?;
+                prototype.set(name.into(), member.into());
+            }
+            Kind::Getter(name) => {
+                let name = v8::String::new(scope, name)?;
+                let none = v8::PropertyAttribute::NONE;
+                prototype.set_accessor_property(name.into(), Some(member), None, none);
+            }
+            Kind::Itself | Kind::Constructor => unreachable!("comes first in its global"),
+        }
+    }
+    let tag = v8::Symbol::get_to_string_tag(scope);
+    let hidden = v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM;
+    prototype.set_with_attr(tag.into(), name.into(), hidden);
+    class.get_function(scope).map(Into::into)
+}
+
+fn is_stopped(scope: &v8::PinScope<'_, '_>) -> bool {
+    scope
+        .get_slot::<RefCell<RunState>>()
+        .is_some_and(|state| state.borrow().running.control.is_stopped())
+}
+
 /// The state of the run, or of the setup. An exception if neither runs code yet.
-fn with_state<R>(
+pub(crate) fn with_state<R>(
     scope: Scope<'_, '_, '_>,
     operation: &str,
     body: impl FnOnce(&mut RunState) -> R,
@@ -172,12 +358,12 @@ fn with_state<R>(
     if let Some(state) = scope.get_slot::<RefCell<RunState>>() {
         return Some(body(&mut state.borrow_mut()));
     }
-    let message = format!("isotape.{operation} works only while a program or a setup runs");
+    let message = format!("{operation} works only while a program or a setup runs");
     throw(scope, v8::Exception::error, &message);
     None
 }
 
-fn throw(
+pub(crate) fn throw(
     scope: Scope<'_, '_, '_>,
     kind: for<'s> fn(&v8::PinScope<'s, '_>, v8::Local<v8::String>) -> v8::Local<'s, v8::Value>,
     message: &str,
@@ -189,80 +375,68 @@ fn throw(
     }
 }
 
-/// `write(1 or 2, string or Uint8Array)`
-fn write(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    _: v8::ReturnValue,
-) {
-    let stream = match args.get(0).try_cast::<v8::Int32>().map(|fd| fd.value()) {
-        Ok(1) => Stream::Out,
-        Ok(2) => Stream::Err,
-        _ => {
-            let message = "isotape.write: the first argument must be 1 (stdout) or 2 (stderr)";
-            return throw(scope, v8::Exception::type_error, message);
-        }
-    };
-    let Some(output) = with_state(scope, "write", |state| state.output()) else {
-        return;
-    };
-    let data = args.get(1);
-    if let Ok(text) = data.try_cast::<v8::String>() {
-        let room = output.room();
-        if room == 0 {
-            // V8 would copy a string put together from parts just to write nothing.
-            return output.append(stream, &[], text.length() == 0);
-        }
-        // A UTF-16 unit is at most 3 bytes of UTF-8.
-        let mut buffer = vec![0; room.min(text.length().saturating_mul(3))];
-        let mut taken = 0;
-        let flags = v8::WriteFlags::kReplaceInvalidUtf8;
-        let written = text.write_utf8_v2(scope, &mut buffer, flags, Some(&mut taken));
-        output.append(stream, &buffer[..written], taken == text.length());
-    } else if let Ok(view) = data.try_cast::<v8::Uint8Array>() {
-        let mut small = [0; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
-        output.append(stream, view.get_contents(&mut small), true);
-    } else {
-        let message = "isotape.write: the second argument must be a string or a Uint8Array";
-        throw(scope, v8::Exception::type_error, message);
+/// The first argument, if it is a function. Else the program hears that it is not.
+fn callback<'s>(
+    scope: Scope<'_, '_, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    operation: &str,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let callback = args.get(0).try_cast::<v8::Function>().ok();
+    if callback.is_none() {
+        let message = format!("{operation}: the first argument must be a function");
+        throw(scope, v8::Exception::type_error, &message);
     }
+    callback
 }
 
-/// `now()`: milliseconds since the run started, never going back.
+/// Milliseconds since the program started, never going back.
 fn now(
     scope: &mut v8::PinScope<'_, '_>,
     _: v8::FunctionCallbackArguments,
     mut result: v8::ReturnValue,
 ) {
-    if let Some(elapsed) = with_state(scope, "now", |state| state.started.elapsed()) {
-        result.set_double(elapsed.as_secs_f64() * 1000.0);
+    if let Some(now) = with_state(scope, "performance.now", |state| state.clock.now()) {
+        result.set_double(now);
     }
 }
 
-/// `timeOrigin()`: when the run started, in milliseconds since 1970.
+/// When the program started, in milliseconds since 1970. Asked for every time, since an object
+/// `performance` that comes from a snapshot is older than the program.
 fn time_origin(
     scope: &mut v8::PinScope<'_, '_>,
     _: v8::FunctionCallbackArguments,
     mut result: v8::ReturnValue,
 ) {
-    if let Some(origin) = with_state(scope, "timeOrigin", |state| state.time_origin) {
-        result.set_double(origin.as_secs_f64() * 1000.0);
+    let origin = with_state(scope, "performance.timeOrigin", |state| {
+        state.clock.origin()
+    });
+    if let Some(origin) = origin {
+        result.set_double(origin);
     }
 }
 
-/// `fillRandom(Uint8Array)`
-fn fill_random(
+/// `crypto.getRandomValues(array)`: fills an array of whole numbers and returns it.
+fn random_values(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
-    _: v8::ReturnValue,
+    mut result: v8::ReturnValue,
 ) {
-    let Some(running) = with_state(scope, "fillRandom", |state| state.running.clone()) else {
+    let operation = "crypto.getRandomValues";
+    let Some(running) = with_state(scope, operation, |state| state.running.clone()) else {
         return;
     };
-    let Ok(view) = args.get(0).try_cast::<v8::Uint8Array>() else {
-        let message = "isotape.fillRandom: the argument must be a Uint8Array";
+    let array = args.get(0);
+    let fractions =
+        array.is_float16_array() || array.is_float32_array() || array.is_float64_array();
+    let Some(view) = array
+        .try_cast::<v8::TypedArray>()
+        .ok()
+        .filter(|_| !fractions)
+    else {
+        let message = "crypto.getRandomValues: the argument must be a typed array of whole numbers";
         return throw(scope, v8::Exception::type_error, message);
     };
+    result.set(array);
     let len = view.byte_length();
     if len == 0 {
         return;
@@ -270,47 +444,71 @@ fn fill_random(
     // SAFETY: `data` moves a small array off V8's heap, so the bytes stay where they are.
     // `len` bytes from there belong to the array, and no JavaScript runs until we return.
     let bytes = unsafe { std::slice::from_raw_parts_mut(view.data().cast::<u8>(), len) };
-    // V8 cannot stop the program in here, and in a loop around this call it looks for the stop
-    // only after many turns. So we look, often enough for a large array and for such a loop.
+    // V8 cannot stop the program in here, so we look, often enough for a large array.
     const PIECE: usize = 1024 * 1024;
     for piece in bytes.chunks_mut(PIECE) {
         if running.control.is_stopped() {
-            let message = "isotape.fillRandom: the program was stopped";
+            let message = "crypto.getRandomValues: the program was stopped";
             return throw(scope, v8::Exception::error, message);
         }
         if let Err(error) = sys::fill_random(piece) {
-            let message = format!("isotape.fillRandom: the system has no random bytes: {error}");
+            let message =
+                format!("crypto.getRandomValues: the system has no random bytes: {error}");
             return throw(scope, v8::Exception::error, &message);
         }
     }
 }
 
-/// `startTimer(function, milliseconds, repeat)`: an id for `clearTimer`.
+fn set_timeout(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    result: v8::ReturnValue,
+) {
+    start_timer(scope, args, result, "setTimeout", false);
+}
+
+fn set_interval(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    result: v8::ReturnValue,
+) {
+    start_timer(scope, args, result, "setInterval", true);
+}
+
+/// `setTimeout(callback, milliseconds, ...arguments)`: a number for `clearTimeout`.
 fn start_timer(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut result: v8::ReturnValue,
+    operation: &str,
+    repeat: bool,
 ) {
-    let Ok(callback) = args.get(0).try_cast::<v8::Function>() else {
-        let message = "isotape.startTimer: the first argument must be a function";
-        return throw(scope, v8::Exception::type_error, message);
+    let Some(function) = callback(scope, &args, operation) else {
+        return;
     };
-    // The longest delay browsers and Node take, about 25 days.
-    const LONGEST: f64 = i32::MAX as f64;
-    let delay = match args.get(1).try_cast::<v8::Number>().map(|ms| ms.value()) {
-        Ok(ms) if (0.0..=LONGEST).contains(&ms) => Duration::from_secs_f64(ms / 1000.0),
-        _ => {
-            let message = "isotape.startTimer: the second argument must be a number of \
-                           milliseconds from 0 to 2147483647";
-            return throw(scope, v8::Exception::type_error, message);
-        }
+    // May run code of the program, so no borrow of ours is open.
+    let Some(delay) = args.get(1).number_value(scope) else {
+        return;
     };
-    let repeat = args.get(2).is_true();
-    let callback = v8::Global::new(scope, callback);
-    let started = with_state(scope, "startTimer", |state| {
+    // As in browsers and Node, what is no time at all is 0. The longest is what they can wait, about 25
+    // days; no run takes that long, so nobody sees a timer come too early.
+    let delay = if delay.is_nan() { 0.0 } else { delay };
+    let delay = delay.clamp(0.0, i32::MAX.into());
+    let delay = std::time::Duration::from_secs_f64(delay / 1000.0);
+    let more: Vec<_> = (2..args.length()).map(|index| args.get(index)).collect();
+    let callback = Callback {
+        function: v8::Global::new(scope, function),
+        // On the program's heap, where they count.
+        arguments: (!more.is_empty()).then(|| {
+            let more = v8::Array::new_with_elements(scope, &more);
+            v8::Global::new(scope, more)
+        }),
+    };
+    let started = with_state(scope, operation, |state| {
+        let due = state.clock.due(Instant::now(), delay);
         state
             .timers
-            .start(Instant::now(), delay, repeat, callback)
+            .start(due, repeat.then_some(delay), callback)
             .map_err(|_| state.max_timers)
     });
     match started {
@@ -318,73 +516,108 @@ fn start_timer(
         Some(Ok(id)) => result.set_uint32(id),
         Some(Err(max)) => {
             let message = format!(
-                "isotape.startTimer: {max} timers are waiting already, the most this program \
-                 may have"
+                "{operation}: {max} timers are waiting already, the most a program may have"
             );
             throw(scope, v8::Exception::range_error, &message);
         }
     }
 }
 
-/// `clearTimer(id)`: does nothing for an id that is not in use.
+/// Does nothing for what is the number of no timer. Throws for what cannot be a number, such as a symbol.
 fn clear_timer(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _: v8::ReturnValue,
 ) {
-    if let Ok(id) = args.get(0).try_cast::<v8::Uint32>() {
-        with_state(scope, "clearTimer", |state| state.timers.clear(id.value()));
+    let Some(id) = args.get(0).number_value(scope) else {
+        return;
+    };
+    if id.fract() == 0.0 && (1.0..=u32::MAX.into()).contains(&id) {
+        with_state(scope, "clearTimeout", |state| state.timers.clear(id as u32));
     }
 }
 
-/// `sharedBytes(name)`: a `Uint8Array`, the same one every time, or `undefined`.
-fn shared_bytes(
+fn queue_microtask(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
-    mut result: v8::ReturnValue,
+    _: v8::ReturnValue,
 ) {
-    let Ok(name) = args.get(0).try_cast::<v8::String>() else {
-        let message = "isotape.sharedBytes: the argument must be a string";
-        return throw(scope, v8::Exception::type_error, message);
-    };
-    // A name longer than all we have is not copied: it can take gigabytes.
-    let longest = with_state(scope, "sharedBytes", |state| {
-        state.shared_bytes.keys().map(|name| name.len()).max()
-    });
-    if longest
-        .flatten()
-        .is_none_or(|longest| name.length() > longest)
-    {
-        return;
+    if let Some(job) = callback(scope, &args, "queueMicrotask") {
+        scope.enqueue_microtask(job);
     }
-    let name = name.to_rust_string_lossy(scope);
-    // One mapping per name and run: a program could otherwise map the bytes again and again
-    // and write to each copy.
-    let found = with_state(scope, "sharedBytes", |state| {
-        let bytes = state.shared_bytes.get(name.as_str())?.clone();
-        Some((bytes, state.mapped.get(name.as_str()).cloned()))
-    });
-    let bytes = match found.flatten() {
-        None => return,
-        Some((_, Some(array))) => {
-            return result.set(v8::Local::new(scope, array).into());
+}
+
+/// What a program, or the setup before it, wants to be told instead of what happens otherwise.
+#[derive(Clone, Copy)]
+pub(crate) enum Handler {
+    UnhandledRejection,
+    MissingImport,
+}
+
+impl Handler {
+    /// Handlers live on an object of V8 that belongs to the context and that no program can reach. So
+    /// they are stored in a snapshot with it.
+    fn place<'s>(
+        self,
+        scope: &v8::PinScope<'s, '_>,
+    ) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Private>)> {
+        let name = match self {
+            Self::UnhandledRejection => "isotape.onUnhandledRejection",
+            Self::MissingImport => "isotape.onMissingImport",
+        };
+        let name = v8::String::new(scope, name)?;
+        let object = scope.get_current_context().get_extras_binding_object(scope);
+        Some((object, v8::Private::for_api(scope, Some(name))))
+    }
+
+    pub(crate) fn get<'s>(
+        self,
+        scope: &v8::PinScope<'s, '_>,
+    ) -> Option<v8::Local<'s, v8::Function>> {
+        let (object, key) = self.place(scope)?;
+        object.get_private(scope, key)?.try_cast().ok()
+    }
+
+    fn set(self, scope: Scope<'_, '_, '_>, args: &v8::FunctionCallbackArguments, operation: &str) {
+        if let Some(handler) = callback(scope, args, operation)
+            && let Some((object, key)) = self.place(scope)
+        {
+            object.set_private(scope, key, handler.into());
         }
-        Some((bytes, None)) => bytes,
-    };
-    let store = match bytes.backing_store() {
-        Ok(store) => store.make_shared(),
-        Err(error) => {
-            let message = format!("isotape.sharedBytes: the system cannot map them: {error}");
-            return throw(scope, v8::Exception::error, &message);
-        }
-    };
-    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
-    if let Some(array) = v8::Uint8Array::new(scope, buffer, 0, bytes.len()) {
-        let kept = v8::Global::new(scope, array);
-        with_state(scope, "sharedBytes", |state| {
-            state.mapped.insert(name, kept)
-        });
-        result.set(array.into());
+    }
+}
+
+fn on_unhandled_rejection(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    Handler::UnhandledRejection.set(scope, &args, "isotape.onUnhandledRejection");
+}
+
+fn on_missing_import(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    Handler::MissingImport.set(scope, &args, "isotape.onMissingImport");
+}
+
+/// V8 calls it for an exception that nobody can catch any more. We call V8 only where we catch what
+/// comes out, so it has left a job: a callback of `queueMicrotask`, or a function of the program's own
+/// that V8 calls to settle a promise. V8 would go on with the next job, also if the program was stopped
+/// while V8 asked what it threw for its text, which comes first. Without a listener V8 prints the text of
+/// such an exception, and a program must not print through V8: see `printed` in `engine.rs`.
+pub(crate) unsafe extern "C" fn left_a_job(
+    message: v8::Local<v8::Message>,
+    thrown: v8::Local<v8::Value>,
+) {
+    // SAFETY: V8 calls this with a live message, on the isolate's thread.
+    v8::callback_scope!(unsafe scope, message);
+    // Not `message`: its text is what the program said when V8 asked.
+    let thrown = uncaught(scope, thrown);
+    if let Some(state) = scope.get_slot::<RefCell<RunState>>() {
+        state.borrow().running.control.fail(thrown);
     }
 }
 

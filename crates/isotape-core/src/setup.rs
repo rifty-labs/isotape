@@ -1,7 +1,6 @@
 //! Trusted code whose state is stored, for programs to start from.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
@@ -98,14 +97,12 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         return std::mem::forget((isolate, share));
     };
     let left = match left {
-        Left::State if finish.stopped.is_none() => {
-            cannot_be_stored(&mut isolate).unwrap_or(Left::State)
-        }
+        Left::State if !finish.is_early() => cannot_be_stored(&mut isolate).unwrap_or(Left::State),
         left => left,
     };
     let mut body = Vec::new();
     let outcome = match &left {
-        _ if finish.stopped.is_some() => run::no_result(&finish),
+        _ if finish.is_early() => run::no_result(&finish),
         Left::State => {
             let stored = engine::while_doing(CANNOT_KEEP, || {
                 let blob = isolate.into_blob();
@@ -195,14 +192,15 @@ fn evaluate(
     watchdog::add(running, started);
     scope.set_slot(RefCell::new(RunState::new(
         &setup.limits,
-        HashMap::new(),
+        // It shares its process with nobody.
+        false,
         running.clone(),
         started,
     )));
     let left = match run_code(scope, setup, control) {
         Ok(()) => what_it_left(scope, added_late),
         Err(End::Error(error)) => Left::Failed(error),
-        // `finish` says which limit it was.
+        // `finish` says why.
         Err(End::Stopped | End::TooLarge) => nothing,
     };
     let finish = control.finish();
@@ -211,7 +209,8 @@ fn evaluate(
 }
 
 fn run_code(scope: &mut v8::PinScope<'_, '_>, setup: &Setup, control: &Control) -> Result<(), End> {
-    run::evaluate(scope, &setup.code, "setup.js", control).map(|_| ())
+    let (_, evaluated) = run::begin(scope, &setup.code, "setup.js")?;
+    run::settle(scope, evaluated, control, None).map(|_| ())
 }
 
 /// Looks for what is known not to survive. What this does not find, V8 does.
