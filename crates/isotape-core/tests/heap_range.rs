@@ -272,8 +272,12 @@ scenes! {
             "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
             "const all = []; for (;;) all.push([])",
             "const all = []; for (let i = 0;; i++) all.push(i)",
+            // Calls beyond the 64 in flight wait on the heap.
+            "for (;;) host.go(1)",
         ] {
-            assert_eq!(Actor::start(128 * MIB, code).end(), ended("memory"), "{code}");
+            let program = Actor::start(128 * MIB, code);
+            let end = std::iter::repeat_with(|| program.waits()).find_map(Result::err);
+            assert_eq!(end, Some(ended("memory")), "{code}");
             assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
         }
     }

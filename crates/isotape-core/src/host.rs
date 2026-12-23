@@ -125,6 +125,13 @@ fn call(
         return;
     }
     let Some(calls) = calls(scope) else { return };
+    // In a loop around this call V8 looks for the stop only after many turns, and each would leave a promise
+    // and an error on a heap that is full already. So we look, and leave the loop.
+    if calls.running.control.is_stopped() {
+        let nothing = v8::undefined(scope).into();
+        scope.throw_exception(nothing);
+        return;
+    }
     let Some(promise) = v8::PromiseResolver::new(scope) else {
         return;
     };
