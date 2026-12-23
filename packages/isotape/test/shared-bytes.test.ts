@@ -1,8 +1,6 @@
 /** `shareBytes` and runs that are given what it made, with the real worker. */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Isotape, type IsotapeError, type IsotapeOptions, type RunResult, SharedBytes } from "isotape";
 import { WorkerProcess } from "../src/process.ts";
@@ -290,14 +288,10 @@ test("a closed Isotape shares nothing", time, async () => {
 
 /** The last one here: its `Isotape` is not closed, and other tests count processes. */
 test("the example of the README reads its files from shared bytes", time, async (t) => {
-  const folder = mkdtempSync(join(tmpdir(), "isotape-"));
   const before = process.cwd();
-  t.after(() => {
-    process.chdir(before);
-    rmSync(folder, { recursive: true });
-  });
-  writeFileSync(join(folder, "cities.json"), JSON.stringify(["Oslo", "Łódź"]));
-  process.chdir(folder);
+  t.after(() => process.chdir(before));
+  // Its file `cities.json` is there.
+  process.chdir(new URL("../examples/", import.meta.url).pathname);
   const { runScript } = await import("../examples/own-runtime.ts");
   const read = (name: string) => runScript("customer-42", `return JSON.parse(readText('${name}'))`);
   assert.deepEqual(valueOf(await read("cities.json")), ["Oslo", "Łódź"]);

@@ -84,9 +84,9 @@ export class WorkerProcess implements ChildOwner, Place {
   #textBytes = 0;
   /** States and shared bytes it has, or is being sent. */
   readonly #held = new Map<Held, Outgoing>();
-  /** The run that is being answered, and the messages that bring the shared bytes in the answer. */
+  /** The run that is being answered, and the shared bytes in the answer. */
   #answering: Run | undefined;
-  #brings: Set<Outgoing> | undefined;
+  #named: Set<Shared> | undefined;
   /** Those of the last run, by their place in it: the next one often has the same. */
   #recent: Text[] = [];
   readonly #tenants = new Map<string, number>();
@@ -185,14 +185,10 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#recent = texts;
     // What has to be there before the program can start.
     const after = texts.map((text) => text.message);
+    if (environment !== undefined) after.push(this.#bring(environment));
+    if (run.sharedBytes !== undefined) for (const shared of run.sharedBytes) after.push(this.#bring(shared));
     let hasAll = true;
-    const need = (held: Held) => {
-      const message = this.#bring(held);
-      if (!message.sent) hasAll = false;
-      after.push(message);
-    };
-    if (environment !== undefined) need(environment);
-    run.sharedBytes?.forEach(need);
+    for (let i = texts.length; i < after.length; i++) hasAll &&= after[i]!.sent;
     let started: ReturnType<Session["start"]>;
     try {
       started = this.#child.session.start({
@@ -408,14 +404,14 @@ export class WorkerProcess implements ChildOwner, Place {
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
     this.#answering = run;
-    this.#brings = undefined;
     const frames = this.#encode(run, call, fn, answer);
-    const brings = this.#brings;
-    this.#answering = this.#brings = undefined;
+    const named = this.#named;
+    this.#answering = this.#named = undefined;
     run.answered(call);
     if (frames === undefined || this.#child.isEnding) return;
     run.unsent++;
-    const after = brings === undefined ? [run.lastAnswer] : [run.lastAnswer, ...brings];
+    const after = [run.lastAnswer];
+    if (named !== undefined) for (const shared of named) after.push(this.#bring(shared));
     run.lastAnswer = this.#child.outbox.send(frames, after, () => {
       run.unsent--;
       if (run.settled && run.unsent === 0) this.#free(run);
@@ -431,7 +427,7 @@ export class WorkerProcess implements ChildOwner, Place {
     // At once: reading the rest of the answer may run code of the service that releases it.
     if (!held.has(shared)) shared.use();
     held.add(shared);
-    (this.#brings ??= new Set()).add(this.#bring(shared));
+    (this.#named ??= new Set()).add(shared);
     return shared.id;
   }
 
@@ -439,6 +435,8 @@ export class WorkerProcess implements ChildOwner, Place {
     try {
       return this.#child.session.answer(run.id, call, answer);
     } catch (error) {
+      // Those before the place that failed. Nothing names them now.
+      this.#named = undefined;
       run.answerCannotCross(fn, error);
       return this.#child.session.answer(run.id, call, { type: "failed" });
     }

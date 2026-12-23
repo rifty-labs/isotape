@@ -306,9 +306,12 @@ impl Arriving {
         header: &Header,
     ) -> Result<Option<SharedBytes>, String> {
         let said = |error: Error| error.to_string();
-        let mut parts = match self.parts.remove(&header.id) {
-            Some(parts) => parts,
-            None => SharedBytesInParts::new(header.total as usize).map_err(said)?,
+        // A whole message may come between the parts of another with its id, and is not one of them.
+        let parts = if header.offset == 0 {
+            SharedBytesInParts::new(header.total as usize).map_err(said)?
+        } else {
+            let parts = self.parts.remove(&header.id);
+            parts.expect("the first part is kept until the last one")
         };
         self.frame.resize(usize::from(u16::MAX), 0);
         let frame = &mut self.frame[..header.length.into()];
@@ -318,7 +321,7 @@ impl Arriving {
                 io::ErrorKind::UnexpectedEof => Violation::Truncated.to_string(),
                 _ => error.to_string(),
             })?;
-        parts.append(frame).map_err(said)?;
+        let parts = parts.append(frame).map_err(said)?;
         if header.is_last() {
             return parts.finish().map(Some).map_err(said);
         }

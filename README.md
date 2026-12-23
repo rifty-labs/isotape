@@ -276,8 +276,11 @@ cargo test                    # the Rust crates, against real V8
 cargo run -- --version        # the worker, and the V8 inside it
 pnpm install
 cargo build -p isotape-worker # the npm package runs this one
-pnpm typecheck && pnpm test   # the npm package, and the first examples above
+pnpm typecheck && pnpm test   # the npm package, and the examples above
 ```
+
+The examples are files in `packages/isotape/examples`. Start them there, because one of them reads `cities.json`:
+`node own-runtime.ts`.
 
 CI also runs the two checks below. The second one also fails on an `unsafe` block without a
 `// SAFETY:` comment.

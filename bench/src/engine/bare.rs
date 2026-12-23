@@ -18,7 +18,7 @@ pub struct Bare {
 
 /// For [`now`], which V8 calls without a pointer to `Bare`.
 static STARTED: OnceLock<Instant> = OnceLock::new();
-static SHARED: OnceLock<SharedBytes> = OnceLock::new();
+static SHARED: OnceLock<Vec<SharedBytes>> = OnceLock::new();
 
 impl Side for Bare {
     const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
@@ -48,7 +48,7 @@ impl Side for Bare {
             install_clock(scope);
         }
         if let Some(shared) = SHARED.get() {
-            install_shared(scope, shared, program.shared);
+            install_shared(scope, &shared[..program.shared as usize]);
         }
 
         let source = v8::String::new(scope, &program.source).expect("the source fits a string");
@@ -96,8 +96,8 @@ impl Bare {
         v8::V8::initialize();
 
         STARTED.get_or_init(Instant::now);
-        if let Some(shared) = &scenario.shared_bytes {
-            SHARED.get_or_init(|| SharedBytes::new(&vec![1; shared.len]));
+        if scenario.shared_bytes.is_some() {
+            SHARED.get_or_init(|| scenario.each_shared(SharedBytes::new));
         }
         assert!(
             scenario.snapshot.is_none() || !scenario.has_clock,
@@ -155,11 +155,11 @@ fn now(
     result.set_double(started.elapsed().as_secs_f64() * 1000.0);
 }
 
-fn install_shared(scope: &mut v8::PinScope<'_, '_>, shared: &SharedBytes, count: u32) {
+fn install_shared(scope: &mut v8::PinScope<'_, '_>, shared: &[SharedBytes]) {
     let arrays = v8::Array::new(scope, 0);
-    for index in 0..count {
-        let array = map(scope, shared);
-        arrays.set_index(scope, index, array.into());
+    for (index, bytes) in shared.iter().enumerate() {
+        let array = map(scope, bytes);
+        arrays.set_index(scope, index as u32, array.into());
     }
     set_global(scope, "shared", arrays.into());
 }

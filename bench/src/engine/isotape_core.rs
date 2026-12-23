@@ -11,7 +11,8 @@ use crate::scenarios::{self, Scenario};
 
 pub struct IsotapeCore {
     snapshot: Option<Snapshot>,
-    shared: Option<SharedBytes>,
+    /// None if the scenario has no shared bytes.
+    shared: Vec<SharedBytes>,
 }
 
 /// Gone when nothing of the run is left, its isolate included.
@@ -41,20 +42,18 @@ impl Side for IsotapeCore {
 
     fn start(scenario: &Scenario) -> Self {
         let snapshot = scenario.snapshot.as_ref().map(|source| prepare(source));
-        let shared = scenario
-            .shared_bytes
-            .as_ref()
-            .map(|shared| SharedBytes::new(&vec![1; shared.len]).expect("the bytes can be shared"));
+        let shared =
+            scenario.each_shared(|bytes| SharedBytes::new(bytes).expect("the bytes can be shared"));
         Self { snapshot, shared }
     }
 
     /// A program is a module here. Its result leaves as JSON text, like that of the baseline.
     /// Shared bytes come as its input.
     fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
-        let module = match (program.source.as_str(), &self.shared) {
+        let module = match (program.source.as_str(), self.shared.is_empty()) {
             ("", _) => "export default undefined".into(),
-            (expression, None) => format!("export default JSON.stringify({expression})"),
-            (expression, Some(_)) => {
+            (expression, true) => format!("export default JSON.stringify({expression})"),
+            (expression, false) => {
                 format!("export default (shared) => JSON.stringify({expression})")
             }
         };
@@ -69,9 +68,9 @@ impl Side for IsotapeCore {
         if let Some(snapshot) = &self.snapshot {
             program = program.snapshot(snapshot);
         }
-        if let Some(bytes) = &self.shared {
+        if !self.shared.is_empty() {
             let mut by_id = SharedBytesById::default();
-            for id in 0..shared {
+            for (id, bytes) in (0..shared).zip(&self.shared) {
                 by_id.insert(id, bytes.clone());
             }
             program = program.input(array_of_shared(shared).shared_bytes(&by_id));

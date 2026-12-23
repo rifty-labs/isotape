@@ -450,11 +450,8 @@ fn bytes_the_system_cannot_map_are_an_error_that_says_so() {
 #[test]
 fn bytes_that_come_in_parts_are_copied_as_they_come() -> Result<(), Error> {
     use isotape_core::SharedBytesInParts;
-    let mut parts = SharedBytesInParts::new(5)?;
-    parts.append(b"he")?;
-    parts.append(b"")?;
-    parts.append(b"llo")?;
-    let bytes = parts.finish()?;
+    let parts = SharedBytesInParts::new(5)?.append(b"he")?.append(b"")?;
+    let bytes = parts.append(b"llo")?.finish()?;
     assert_eq!(bytes.len(), 5);
     let program = Program::new("export default ([b]) => b").limits(small());
     assert_value(

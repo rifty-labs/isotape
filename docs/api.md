@@ -142,6 +142,9 @@ export interface RunOptions {
   already closed.
   Trying again is then safe.
 
+One case is outside this rule: if the system refuses to map [shared bytes](#shared-bytes) in the `input`, nothing of
+the program ran, and `run` resolves with an `'error'`.
+
 `run` reads and copies everything you pass, `input` and the `host` object included, before it returns its
 promise. Changing them afterwards has no effect, also when the run is still waiting. Only the `signal` stays
 connected.
@@ -372,6 +375,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
   Repeat it only if they can bear a second call, and only once: a program that crashes its process does so
   every time.
+- An `'error'` whose message begins with `The system could not give the program the shared bytes in the input` is
+  your machine's, and nothing of the program ran: see [shared bytes](#shared-bytes). But a program can throw the same.
 - A program can throw anything. `name`, `message` and `stack` are always strings, and they and a `code`
   that is a string are cut at 8 192 UTF-16 units each; for a thrown value that is not an error, `name`
   is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
@@ -431,7 +436,8 @@ Whole numbers:
   seconds to finish; those that do not are `'lost'`. Until then the program may go on, but only inside its isolate.
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
-  the wall limit it has 30 seconds more while it has not read all of the `input` or of the prepared state.
+  the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
+  the prepared state.
 - **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
   the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
@@ -869,7 +875,7 @@ Errors a program sees when a host call fails:
 | Class and `code` | When |
 |---|---|
 | `Error` with your `code` | the function threw `ErrorForGuest` |
-| `Error`, `HOST_FUNCTION_FAILED` | the function threw anything else, or returned a value that cannot cross |
+| `Error`, `HOST_FUNCTION_FAILED` | the function threw anything else, or returned a value that cannot cross; or the system refused to map the shared bytes in it, which is not in `hostErrors` |
 | `TypeError`, `VALUE_CANNOT_CROSS` | the argument cannot cross, or there was more than one |
 | `RangeError`, `VALUE_TOO_LARGE` | the argument alone is larger than `valueBytes`, or the bytes in the answer do not fit `buffersMiB` |
 

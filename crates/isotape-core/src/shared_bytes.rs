@@ -49,9 +49,9 @@ pub struct SharedBytes {
 impl SharedBytes {
     /// Copies `bytes` once into memory that can be shared.
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
-        let mut parts = SharedBytesInParts::new(bytes.len())?;
-        parts.append(bytes)?;
-        parts.finish()
+        SharedBytesInParts::new(bytes.len())?
+            .append(bytes)?
+            .finish()
     }
 
     pub fn len(&self) -> usize {
@@ -73,19 +73,18 @@ impl SharedBytesInParts {
         Ok(Self(filling.map_err(refused)?))
     }
 
-    /// Copies the next bytes once.
+    /// Copies the next bytes once. After an error nobody knows how many are there, so nothing is left to
+    /// go on with.
     ///
     /// # Panics
     ///
     /// If there is no room for them.
-    pub fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub fn append(mut self, bytes: &[u8]) -> Result<Self, Error> {
         match &mut self.0 {
-            Some(filling) => filling.append(bytes).map_err(refused),
-            None => {
-                assert!(bytes.is_empty(), "more bytes than there is room for");
-                Ok(())
-            }
+            Some(filling) => filling.append(bytes).map_err(refused)?,
+            None => assert!(bytes.is_empty(), "more bytes than there is room for"),
         }
+        Ok(self)
     }
 
     /// From now on nobody can change them.
