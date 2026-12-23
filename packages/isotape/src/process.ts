@@ -111,7 +111,7 @@ export class WorkerProcess implements ChildOwner, Place {
       textBytes: this.#textBytes,
       states: this.#states,
       wasEnded: this.#child.isEnding,
-      inSession: this.#child.session.runs,
+      session: this.#child.session.state,
       outbox: this.#child.outbox.waiting,
       fullSince: this.#child.outbox.fullSince,
     };
