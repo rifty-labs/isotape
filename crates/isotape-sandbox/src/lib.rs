@@ -116,7 +116,7 @@
 //! to 2.36 asks for by a call that could also look at any file.
 //!
 //! The C library blocks all signals while it starts a program or a thread. A forbidden call in
-//! there ends the process without the line.
+//! there ends the process without the line. So does one of the exceptions, but for `clone3`.
 //!
 //! # What it costs
 //!
