@@ -175,7 +175,7 @@ export class WorkerProcess {
       isReady: this.#ready,
       wasEnded: this.#ending,
       leavingSince: this.#leavingSince,
-      inSession: this.#session.runs,
+      session: this.#session.state,
       outbox: this.#outbox.waiting,
       fullSince: this.#outbox.fullSince,
     };
