@@ -1,0 +1,17 @@
+[package]
+name = "isotape-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["ptrcomp"]
+ptrcomp = ["isotape-core/ptrcomp"]
+
+[dependencies]
+isotape-core.workspace = true
+
+[lints]
+workspace = true
