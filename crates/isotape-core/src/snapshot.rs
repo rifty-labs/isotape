@@ -106,9 +106,10 @@ impl Snapshot {
                 cpu_time: Duration::MAX,
                 ..Limits::default()
             };
-            let empty = Program::new("export default 0")
+            let mut empty = Program::new("export default 0")
                 .snapshot(self)
                 .limits(limits);
+            empty.is_proof = true;
             let (says_end, end) = mpsc::channel();
             // Refused here if it needs more than any run can have.
             run::start(empty, Proof(says_end))?;

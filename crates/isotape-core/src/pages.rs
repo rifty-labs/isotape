@@ -409,6 +409,7 @@ mod tests {
     use isotape_protocol::Violation;
 
     use super::*;
+    use crate::run::tests::is_alone;
     use crate::{Outlet, Program};
 
     const PAGE: usize = 1 << 16;
@@ -557,6 +558,10 @@ mod tests {
     /// One test, since all of it is about one number of the process.
     #[test]
     fn code_that_stays_adds_up_until_the_process_is_replaced() {
+        // The programs of other tests would find the process worn out.
+        if !is_alone("pages::tests::code_that_stays_adds_up_until_the_process_is_replaced") {
+            return;
+        }
         // The code of the module goes with it.
         assert_eq!(left_by_calls(1), 0);
         let left = left_by_calls(1500);

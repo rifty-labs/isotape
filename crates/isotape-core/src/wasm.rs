@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::outcome::GuestError;
 use crate::run::{self, Running};
-use crate::{malloc, pages, wasm_size};
+use crate::{malloc, wasm_size};
 
 /// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
 ///
@@ -42,9 +42,9 @@ const OPENER: &str = r#"
   "use strict";
   const global = globalThis;
   const { Error, Object, Proxy, TypeError } = global;
-  const { construct, defineProperty } = Reflect;
+  const { construct, defineProperty, getPrototypeOf } = Reflect;
   const { freeze } = Object;
-  let Module, Instance, CompileError, customSections;
+  let Module, Instance, compileError, customSections;
 
   // V8 looks whether it has a module before it asks for the text of a name. So it never comes to copying
   // sections, for which there may be no room.
@@ -70,11 +70,24 @@ const OPENER: &str = r#"
       return { module, instance: new Instance(module, imports) };
     },
     validate(bytes, options = undefined) {
+      // V8 asks for the options once it has taken the bytes. From then on whatever goes wrong is `false`.
+      let isTaken = false;
+      const isObject = Object(options) === options;
+      const watched = {
+        __proto__: null,
+        get builtins() {
+          isTaken = true;
+          return isObject ? options.builtins : undefined;
+        },
+        get importedStringConstants() {
+          if (isObject && "importedStringConstants" in options) return options.importedStringConstants;
+        },
+      };
       try {
-        new Module(bytes, options);
+        new Module(bytes, watched);
         return true;
       } catch (error) {
-        if (error instanceof CompileError) return false;
+        if (isTaken || getPrototypeOf(error) === compileError) return false;
         throw error;
       }
     },
@@ -89,7 +102,7 @@ const OPENER: &str = r#"
 
   return (countTag) => {
     const { WebAssembly } = global;
-    ({ Module, Instance, CompileError } = WebAssembly);
+    ({ Module, Instance, CompileError: { prototype: compileError } } = WebAssembly);
     ({ customSections } = Module);
     WebAssembly.compile = functions.compile;
     WebAssembly.instantiate = functions.instantiate;
@@ -216,9 +229,6 @@ pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
         fn set_wasm_module_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
         #[link_name = "_ZN2v87Isolate23SetWasmInstanceCallbackEPFbPS0_NS_5LocalINS_5ValueEEEE"]
         fn set_wasm_instance_callback(isolate: v8::UnsafeRawIsolatePtr, callback: Callback);
-    }
-    if malloc::too_much_left() || pages::too_much_code_left() {
-        running.wear_out();
     }
     let context = scope.get_current_context();
     let context = v8::Global::new(scope, context);

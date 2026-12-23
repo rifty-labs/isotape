@@ -689,6 +689,9 @@ next `input`.
   needs no root and no user namespaces: on Linux it is a filter on system calls (seccomp) that a process
   puts on itself, which ordinary containers allow. Where it cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
+- **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
+  keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
+  and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
