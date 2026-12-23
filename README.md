@@ -23,5 +23,10 @@ pnpm install
 pnpm typecheck && pnpm test   # the npm package
 ```
 
-CI also runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. An `unsafe`
-block without a `// SAFETY:` comment fails clippy.
+CI also runs the two checks below. The second one also fails on an `unsafe` block without a
+`// SAFETY:` comment.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+```

@@ -13,6 +13,3 @@ ptrcomp = ["v8/v8_enable_pointer_compression"]
 
 [dependencies]
 v8.workspace = true
-
-[lints]
-workspace = true

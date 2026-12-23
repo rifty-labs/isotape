@@ -12,6 +12,3 @@ ptrcomp = ["isotape-core/ptrcomp"]
 
 [dependencies]
 isotape-core.workspace = true
-
-[lints]
-workspace = true

@@ -46,7 +46,7 @@ jobs:
             "https://github.com/denoland/rusty_v8/releases/download/v${package##*@}/$V8_ARCHIVE"
       - run: echo "RUSTY_V8_ARCHIVE=$HOME/.cargo/v8/$V8_ARCHIVE" >> "$GITHUB_ENV"
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
       - run: cargo test --locked
 
   typescript:
