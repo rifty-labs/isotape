@@ -190,11 +190,11 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     await sleep(50);
     if (wrong.length > 0) return;
     if (!isDeepStrictEqual(before, [open, counts.calls, pool.state.processes.size])) continue;
-    const isDone = ({ idle, state }: WorkerProcess) => idle && state.isReady && !state.wasEnded;
+    const isDone = ({ idle, isReady, state }: WorkerProcess) => idle && isReady && !state.wasEnded;
     if (open > 0 && [...pool.state.processes].every(isDone)) throw new Error(`${open} runs do not end, and no process has them`);
     const later = performance.now() + 60_000;
     for (const process of [...pool.state.processes]) {
-      if (!process.state.isReady || process.state.wasEnded) continue;
+      if (!process.isReady || process.state.wasEnded) continue;
       process.check(later);
       process.check(later + 1000);
       if (process.idle) continue;

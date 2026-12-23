@@ -5,7 +5,7 @@ import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
-import { Isotape, type Limits } from "isotape";
+import { Isotape, type IsotapeOptions, type Limits, type RunOptions } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
@@ -61,7 +61,7 @@ test("more runs than fit into one process all come through", time, async (t) => 
   assert.deepEqual(new Set(results.map(({ status }) => status)), new Set(["ok"]));
 });
 
-test("runs over `maxRuns` wait, first come first served", time, async (t) => {
+test("runs over `maxRuns` wait, and tenants with as many take turns in the order they came", time, async (t) => {
   const { busy } = open(t, { maxRuns: 1 });
   const ended: number[] = [];
   const results = await Promise.all(
@@ -75,6 +75,71 @@ test("runs over `maxRuns` wait, first come first served", time, async (t) => {
   for (const [i, result] of results.entries()) {
     assert.ok(result.status === "limit" && result.usage.waitedMs >= i * 50);
   }
+});
+
+test("one run waits for one of each other tenant, not for their queues, whatever is short", time, async (t) => {
+  const cases: [string, IsotapeOptions, Limits][] = [
+    ["places", { maxRuns: 2 }, {}],
+    ["processes", { maxProcesses: 1, maxRunsPerTenant: 1 }, {}],
+    ["heap", { placement: "shared-process" }, { heapMiB: 1700 }],
+  ];
+  for (const [what, options, limits] of cases) {
+    const { run, held } = open(t, options);
+    const began: string[] = [];
+    const see = (tenant: string, limits: Limits = {}) =>
+      run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void began.push(tenant) }, limits });
+    const own = { wallMs: 20_000, ...limits };
+    const first = await held("a", own);
+    const second = options.maxRunsPerTenant === 1 ? undefined : await held("a", own);
+    const queue = Array.from({ length: 20 }, () => see("a", limits));
+    const others = [see("b"), see("c"), see("b")];
+    first.end();
+    for (const { status } of await Promise.all(others)) assert.equal(status, "ok", what);
+    second?.end();
+    for (const { status } of await Promise.all(queue)) assert.equal(status, "ok", what);
+    // One of `a` before the first of `b` and `c`, and one more before the second of `b`.
+    // Those two may begin side by side.
+    assert.deepEqual([began[0], ...began.slice(1, 3).sort(), ...began.slice(3, 5)], ["a", "b", "c", "a", "b"], what);
+    assert.equal(began.length, 23);
+  }
+});
+
+test("a run that is refused or cancelled while it waits costs its tenant no turn, and gains none", time, async (t) => {
+  const { run, held } = open(t, { maxRuns: 1 });
+  const first = await held("x");
+  const began: string[] = [];
+  const see = (tenant: string, over: Partial<RunOptions> = {}) =>
+    run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void began.push(tenant) }, ...over });
+  // The first one after `x`.
+  t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  }, { times: 1 });
+  const controller = new AbortController();
+  const { signal } = controller;
+  const refused = assert.rejects(see("a"), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  const cancelled = [see("a", { signal }), see("c", { signal })];
+  const runs = ["a", "a", "b", "c"].map((tenant) => see(tenant));
+  controller.abort();
+  // Nothing of `d` waited any more, so it joins the line anew.
+  const other = new AbortController();
+  cancelled.push(see("d", { signal: other.signal }));
+  runs.push(see("e"));
+  other.abort();
+  runs.push(see("d"));
+  for (const { status } of await Promise.all(cancelled)) assert.equal(status, "cancelled");
+  first.end();
+  await refused;
+  await Promise.all(runs);
+  assert.equal(began.join(""), "acbeda");
+});
+
+test("a new process takes the runs that wait for it side by side, also if another tenant is to have its place", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1, maxRunsPerTenant: 4 });
+  const started = spawns(t);
+  const runs = Array.from({ length: 24 }, (_, i) => run(i % 2 === 0 ? "a" : "b"));
+  for (const { status } of await Promise.all(runs)) assert.equal(status, "ok");
+  // Four at once each time, not one.
+  assert.equal(started.count, 6);
 });
 
 test("a tenant at its own maximum does not hold back the others", time, async (t) => {
@@ -553,13 +618,13 @@ test("a process that an earlier run waits for is not the one to make room", time
   assert.equal((await next).status, "ok");
 });
 
-test("a process stays for its tenant's runs that came before those of another", time, async (t) => {
+test("a process stays for its tenant's next run if it is that tenant's turn, and then goes to the next", time, async (t) => {
   const { run } = open(t, { maxRuns: 1, maxProcesses: 1 });
   const seen: string[] = [];
   const note = (tenant: string) =>
     run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void seen.push(`${tenant} ${workers()}`) } });
   await Promise.all(["a", "a", "a", "b", "a"].map(note));
-  assert.deepEqual(seen.map((line) => line[0]), ["a", "a", "a", "b", "a"]);
+  assert.deepEqual(seen.map((line) => line[0]), ["a", "a", "b", "a", "a"]);
   assert.equal(new Set(seen).size, 3, seen.join());
 });
 

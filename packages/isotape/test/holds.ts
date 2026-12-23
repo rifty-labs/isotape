@@ -20,6 +20,7 @@ export function broken(pool: Pool): string[] {
   const wrong: string[] = [];
   const must = (holds: boolean, rule: string) => void (holds || wrong.push(rule));
   const { state } = pool;
+  const { turns } = state;
   const { maxRuns, maxRunsPerTenant, maxProcesses } = state.options;
   const processes = [...state.processes];
 
@@ -27,7 +28,6 @@ export function broken(pool: Pool): string[] {
   const first = processes.filter(({ predecessor }) => predecessor === undefined);
   must(first.length <= maxProcesses, `${first.length} places are taken, of ${maxProcesses}`);
   must(processes.filter(({ isLaunched }) => isLaunched).length <= maxProcesses, "more processes live than may");
-  must(state.replaced === processes.length - first.length, "`#replaced` is not the number of those that wait");
   for (const process of processes) {
     const { predecessor, successor, isLaunched, isLeaving, idle } = process;
     must(isLaunched === (predecessor === undefined), "a process waits to be launched and for nothing, or the reverse");
@@ -40,8 +40,8 @@ export function broken(pool: Pool): string[] {
       must(!isLeaving, "a process that waits to be launched takes no runs");
     }
     if (successor !== undefined) must(successor.predecessor === process, "a process is replaced by one that does not wait");
-    const domain = state.domains.get(process.domain);
-    must(isLeaving !== (domain?.process === process), "a process takes runs and is not found for them, or the reverse");
+    const isOpen = turns.open.get(process.domain) === process;
+    must(isLeaving !== isOpen, "a process takes runs and is not found for them, or the reverse");
   }
 
   // Runs. Each is in one place, and all counts agree with that.
@@ -54,43 +54,28 @@ export function broken(pool: Pool): string[] {
     }
   }
   const waiting = new Set<Run>();
-  let ready = 0;
-  for (const [name, domain] of state.domains) {
-    must(domain.tenants.size > 0 || domain.process !== undefined, "a domain is kept for nothing");
-    if (domain.process !== undefined) must(state.processes.has(domain.process), "a domain has a process that is gone");
-    let earliest: Run | undefined;
-    let next: Run | undefined;
-    let open = 0;
-    for (const [tenant, { waiting: line, running }] of domain.tenants) {
-      for (const run of line) {
-        waiting.add(run);
-        must(run.request.tenant === tenant && run.process === undefined, "a run waits in the wrong place");
-        must(name === (state.options.shared ? "" : tenant), "a tenant is in the wrong domain");
-      }
-      const own = [...placed.keys()].filter(({ request }) => request.tenant === tenant).length;
-      must(running === own, `a tenant has ${own} runs in processes, and ${running} are counted`);
-      must(running <= maxRunsPerTenant, "a tenant is over its maximum");
-      must(running > 0 || line.size > 0, "a tenant is kept for nothing");
-      if (line.first === undefined) continue;
-      if (line.first.order < (earliest?.order ?? Infinity)) earliest = line.first;
-      if (running >= maxRunsPerTenant) continue;
-      open++;
-      if (line.first.order < (next?.order ?? Infinity)) next = line.first;
+  for (const process of turns.open.values()) must(state.processes.has(process), "a process that is gone takes runs");
+  let inLine = 0;
+  for (const [name, { waiting: own, next, running, turn }] of turns.tenants) {
+    for (const run of own) {
+      waiting.add(run);
+      must(run.request.tenant === name && run.process === undefined, "a run waits in the wrong place");
+      must(next === run || next!.order < run.order, "a later run of a tenant is its next");
     }
-    must(domain.ready.size === open && domain.next === next, "a domain does not know its next run");
-    if (next !== undefined) ready++;
-    if (domain.process !== undefined) {
-      must(state.waitingFor(domain.process) === earliest, "it is not known which run waits for a process");
-    }
+    const placedOwn = [...placed.keys()].filter(({ request }) => request.tenant === name).length;
+    must(running === placedOwn, `a tenant has ${placedOwn} runs in processes, and ${running} are counted`);
+    must(running <= maxRunsPerTenant, "a tenant is over its maximum");
+    must(running > 0 || next !== undefined, "a tenant is kept for nothing");
+    if (next === undefined) continue;
+    inLine++;
+    must(turn > 0, "a tenant waits and has no turn");
   }
-  must(state.ready.size === ready, "the line of the pool is not that of the domains with a next run");
-  const line = [...state.ready];
-  must(line.every((domain, i) => i === 0 || line[i - 1]!.order < domain.order), "the line of the pool has another order");
-  for (const { request: { tenant } } of placed.keys()) {
-    const domain = state.domains.get(state.options.shared ? "" : tenant);
-    must(domain?.tenants.has(tenant) === true, "a tenant with a run is forgotten");
-  }
-  must(state.running === placed.size, `${placed.size} runs are in processes, and ${state.running} are counted`);
+  const line = [...turns.line];
+  must(line.length === inLine, "the line is not that of the tenants with a run that waits");
+  must(line.every((tenant) => turns.tenants.get(tenant.name) === tenant), "a tenant that is forgotten stands in line");
+  must(line.every(({ turn }, i) => i === 0 || line[i - 1]!.turn < turn), "the line has another order than the turns");
+  for (const { request: { tenant } } of placed.keys()) must(turns.tenants.has(tenant), "a tenant with a run is forgotten");
+  must(turns.running === placed.size, `${placed.size} runs are in processes, and ${turns.running} are counted`);
   must(placed.size <= maxRuns, "more runs than `maxRuns`");
   for (const run of state.runs) {
     must(placed.has(run) !== waiting.has(run), "a run is nowhere, or waits and has a process");
@@ -101,7 +86,8 @@ export function broken(pool: Pool): string[] {
   // What each process holds.
   const now = performance.now();
   for (const process of processes) {
-    const { runs, heapMiB, texts, textBytes, isReady, wasEnded, leavingSince, session, outbox } = process.state;
+    const { heapMiB, isReady, leavingSince } = process;
+    const { runs, texts, textBytes, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
     const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
     must(heap === heapMiB && heap <= HEAP_MIB, `the runs of a process have ${heap} MiB, and ${heapMiB} are counted`);
