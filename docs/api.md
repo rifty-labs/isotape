@@ -402,9 +402,11 @@ export interface Limits {
   generated function with 500 variables and as many `if`s took 160 MiB, and one with 1000 more than is
   allowed. Split such a function.
 - **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
-  `'memory'` until the others fit: those of the tenant who holds the most, the largest first. In
-  `'shared-process'` that can still be a tenant who did nothing wrong, if many others each hold a little
-  less. In the default placement all programs of a process are one tenant's.
+  `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
+  whoever took the last of it. In the default placement all programs of a process are one tenant's.
+  **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
+  another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
+  bound, and one of the eight ends. Only a tenant who holds less than another is safe from that.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   inside one of them cannot go on. Its run reports `'memory'`, and its process ends as above.
 - Starting from the state of an `environment` takes working memory that is not counted: about as much
@@ -427,7 +429,7 @@ export interface Limits {
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
-  program's memory, and each into one message of less than 4 GiB. A larger one counts as a value that
+  program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. An answer whose bytes do not fit `buffersMiB`
   makes that call reject with a `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
@@ -655,6 +657,7 @@ next `input`.
 | Between tenants stands | the operating system's process boundary, and the isolate | the isolate only |
 | A security hole in V8 | exposes only that tenant's own runs | can expose every tenant's data in the process, call your functions and forge results in their name |
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
+| [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant | one process |
 
