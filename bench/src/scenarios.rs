@@ -22,14 +22,16 @@ pub struct Scenario {
     pub program: Program,
 }
 
-/// A classic script and its result: the last expression as JSON, `null` for `undefined`. The
-/// engine compares every result, outside the measured time. The JSON is ASCII, so that no engine
-/// needs more than one way to read it.
+/// The text of an ES module, the same for every engine, so that V8 does the same work in each. Its
+/// default export is the result as a string of JSON, or `undefined`, which counts as `null`. With
+/// [`SharedBytes`] it is a function that takes an array of them and returns that string. The
+/// engine compares every result, outside the measured time. The source and the JSON are ASCII, so
+/// that no engine needs more than one way to write or read them.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Program {
     pub source: String,
     pub result: Value,
-    /// How many [`SharedBytes`] it finds, as an array `shared`.
+    /// How many [`SharedBytes`] it is called with.
     pub shared: u32,
 }
 
@@ -90,11 +92,11 @@ pub fn all() -> Vec<Scenario> {
         )
     };
     let read = |shared: u32| Program {
+        source: "export default (shared) => \
+                 JSON.stringify(shared.reduce((sum, bytes) => sum + bytes[0], 0))"
+            .into(),
+        result: shared.into(),
         shared,
-        ..program(
-            "shared.reduce((sum, bytes) => sum + bytes[0], 0)",
-            &shared.to_string(),
-        )
     };
 
     vec![
@@ -154,9 +156,13 @@ pub fn all() -> Vec<Scenario> {
     ]
 }
 
-fn program(source: &str, result: &str) -> Program {
+/// Of an expression. An empty one stands for a program that does nothing.
+fn program(expression: &str, result: &str) -> Program {
     Program {
-        source: source.into(),
+        source: match expression {
+            "" => "export default undefined".into(),
+            _ => format!("export default JSON.stringify({expression})"),
+        },
         result: serde_json::from_str(result).expect("the results above are JSON"),
         shared: 0,
     }
