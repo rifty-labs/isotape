@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProtocolError, ValueError } from "../../src/protocol/errors.ts";
 import { MAX_VALUE_BYTES, readValue, writeValue } from "../../src/protocol/value.ts";
@@ -294,16 +295,31 @@ test("a message grown by uneven pieces is copied less than twice", (t) => {
   writeValue(writer, pieces, () => undefined);
   // What is copied into a buffer is no more than the one before held.
   for (const [i, size] of sizes.entries()) assert.ok(size >= 2 * (sizes[i - 1] ?? 65_536), sizes.join(" "));
+});
 
-  // The next message grows by the room it had, not by the size of the buffer it began in.
-  const other = new Writer();
-  other.begin();
-  writeValue(other, new Array(10_000).fill(0.5), () => undefined);
-  other.finish();
-  sizes.length = 0;
-  other.begin();
-  writeValue(other, new Uint8Array(100_000), () => undefined);
-  assert.deepEqual(sizes, [other.finish().length]);
+test("the buffer of a large message is not kept", async () => {
+  const writer = new Writer();
+  const next = () => {
+    writer.begin();
+    writeValue(writer, 1, () => undefined);
+    return writer.finish().buffer.byteLength;
+  };
+  const large = () => {
+    writer.begin();
+    writeValue(writer, new Array(100_000).fill(0.5), () => undefined);
+    return new WeakRef(writer.finish().buffer);
+  };
+  // Not even until the next message: there may be none for long.
+  const buffer = large();
+  await new Promise((resolve) => setImmediate(resolve));
+  setFlagsFromString("--expose-gc");
+  (runInNewContext("gc") as () => void)();
+  assert.ok(buffer.deref() === undefined, "the writer keeps it");
+  assert.equal(next(), 65_536);
+  // Nor that of one that was refused.
+  writer.begin();
+  assert.throws(() => writeValue(writer, [new Uint8Array(100_000), new Map()], () => undefined), ValueError);
+  assert.equal(next(), 65_536);
 });
 
 test("bytes have their real length, whatever `length` says", () => {
@@ -316,7 +332,7 @@ test("bytes have their real length, whatever `length` says", () => {
 });
 
 test("a bigint is not read by way of text, which takes six times its size", (t) => {
-  const values = [1n << 64n, -(1n << 64n), (1n << 1000n) - 1n, -(1n << 100_000n)];
+  const values = [1n << 64n, -(1n << 511n), 3n ** 323n, -(1n << 512n), (1n << 1000n) - 1n, -(1n << 100_000n)];
   const encoded = values.map(encode);
   const strings = t.mock.method(Buffer.prototype, "toString");
   assert.deepEqual(encoded.map(decode), values);

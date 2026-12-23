@@ -101,7 +101,7 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
   room for every index below, and a lone key `"1000"` takes 12 KiB.
 - `valueBytes` is at most 1 GiB. An object with more than 2²³ names takes V8 seconds for each further
   one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
-- The size is what the value takes once it is there. While a bigint of more than one word is read, a copy
+- The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
   of its words exists beside it, one bigint at a time.
 
 `node --expose-gc packages/isotape/test/protocol/memory.ts` compares the charges with the real heap for
@@ -136,7 +136,7 @@ On top of that:
   hexadecimal text when the service writes one.
 
 A small message costs the service no buffer of its own: messages are written into shared 64 KiB
-slabs. In `isotape-protocol`, writing a value into a buffer with room and reading one allocate nothing,
+slabs. A larger one gets its own, which the writer does not keep. In `isotape-protocol`, writing a value into a buffer with room and reading one allocate nothing,
 except for bigints.
 
 ## The seam to V8

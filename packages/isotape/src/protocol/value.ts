@@ -7,6 +7,8 @@ import { byteLength, MAX_U32, type Reader, type Writer } from "./wire.ts";
 const MAX_DEPTH = 100;
 /** V8's own limit for a bigint: 2^30 bits. */
 const MAX_BIGINT_WORDS = 2 ** 24;
+/** Up to this length shifting word by word is faster than a call into V8. It is quadratic. */
+const SHORT_BIGINT_WORDS = 8;
 const MAX_DATE = 8.64e15;
 const HIGHEST_INDEX = 2 ** 32 - 2;
 
@@ -170,15 +172,18 @@ function readBigInt(reader: Reader): bigint {
   const words = Math.floor(head / 2);
   if (words > MAX_BIGINT_WORDS) throw new ProtocolError("bad-bigint");
   reader.charge(Charge.other + words * 8);
-  if (words === 0) {
-    if (head !== 0) throw new ProtocolError("bad-bigint");
-    return 0n;
-  }
+  if (head === 1) throw new ProtocolError("bad-bigint");
   const start = reader.take(words * 8);
-  const last = reader.buffer.readBigUInt64LE(reader.position - 8);
-  if (last === 0n) throw new ProtocolError("bad-bigint");
-  if (words === 1) return head % 2 === 1 ? -last : last;
-  return makeBigInt(head % 2 === 1, reader.buffer.subarray(start, reader.position));
+  if (words > 0 && reader.buffer.readBigUInt64LE(reader.position - 8) === 0n) {
+    throw new ProtocolError("bad-bigint");
+  }
+  const negative = head % 2 === 1;
+  if (words > SHORT_BIGINT_WORDS) return makeBigInt(negative, reader.buffer.subarray(start, reader.position));
+  let magnitude = 0n;
+  for (let at = reader.position - 8; at >= start; at -= 8) {
+    magnitude = (magnitude << 64n) | reader.buffer.readBigUInt64LE(at);
+  }
+  return negative ? -magnitude : magnitude;
 }
 
 /**

@@ -7,7 +7,7 @@ use std::io::{self, Cursor, Read, Write};
 use common::{Random, cases, check_frames};
 use isotape_protocol::{FrameReader, HEADER_BYTES, MAX_PAYLOAD, ReadError, Violation, frames};
 
-/// Gives at most a few bytes at a time, as a pipe may.
+/// Gives at most a few bytes at a time and is interrupted now and then, as a pipe may be.
 struct Pieces {
     bytes: Cursor<Vec<u8>>,
     random: Random,
@@ -16,6 +16,9 @@ struct Pieces {
 
 impl Read for Pieces {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if self.random.below(4) == 0 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let most = into.len().min(1 + self.random.below(self.most));
         self.bytes.read(&mut into[..most])
     }
@@ -211,6 +214,21 @@ fn a_payload_can_be_read_where_it_belongs() {
     }
     assert!(place == body);
     assert_eq!(last, [false, true]);
+}
+
+/// What `body` collected of one message does not get into the next.
+#[test]
+fn a_message_may_be_given_up_halfway() {
+    let mut wire = Vec::new();
+    for frame in frames(1, 1, &vec![7; MAX_PAYLOAD + 1]).chain(frames(1, 2, b"next")) {
+        frame.write_to(&mut wire).unwrap();
+    }
+    let mut reader = FrameReader::new(Cursor::new(wire));
+    let first = reader.next_frame().unwrap().unwrap();
+    assert_eq!(reader.body(first, u32::MAX).unwrap(), None);
+    reader.next_frame().unwrap();
+    let next = reader.next_frame().unwrap().unwrap();
+    assert_eq!(reader.body(next, 4).unwrap().unwrap(), b"next");
 }
 
 /// Else `io::copy` of one frame waits until the other side sends the next.

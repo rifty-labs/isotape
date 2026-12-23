@@ -5,7 +5,7 @@ mod common;
 use common::{
     Model, cases, check_value, decode, encode, encode_into, error_name, object, size, units,
 };
-use isotape_protocol::{EncodeError, MAX_DEPTH, Problem};
+use isotape_protocol::{EncodeError, MAX_DEPTH, Problem, Shape, Source, write_value};
 use serde_json::Value as Json;
 
 fn vectors() -> Json {
@@ -218,5 +218,57 @@ fn a_value_over_the_limit_is_not_written() {
             );
             assert_eq!(message, b"before");
         }
+    }
+}
+
+/// Else a program makes the worker copy a value of any size, to find out that it is too large.
+#[test]
+fn nothing_over_the_limit_is_copied() {
+    struct Untouched;
+    impl Source for Untouched {
+        type Value = Shape<()>;
+        type Keys = ();
+
+        fn shape(&mut self, value: &Shape<()>) -> Shape<()> {
+            value.clone()
+        }
+        fn copy_bigint(&mut self, _: &Shape<()>, _: &mut [u64]) {
+            panic!("copies a bigint");
+        }
+        fn copy_string(&mut self, _: &Shape<()>, _: &mut [u8]) {
+            panic!("copies a string");
+        }
+        fn copy_bytes(&mut self, _: &Shape<()>, _: &mut [u8]) {
+            panic!("copies bytes");
+        }
+        fn element(&mut self, _: &Shape<()>, _: u32) -> Result<Shape<()>, Problem> {
+            unreachable!()
+        }
+        fn key(&mut self, (): &(), _: u32) -> Shape<()> {
+            Shape::String {
+                units: 1000,
+                two_byte: false,
+            }
+        }
+        fn property(&mut self, _: &Shape<()>, _: &Shape<()>) -> Result<Shape<()>, Problem> {
+            unreachable!()
+        }
+    }
+
+    let text = |two_byte| Shape::String {
+        units: 1000,
+        two_byte,
+    };
+    let bigint = Shape::BigInt {
+        negative: false,
+        words: 125,
+    };
+    let object = Shape::Object { count: 1, keys: () };
+    for value in [text(false), text(true), bigint, Shape::Bytes(1000), object] {
+        assert_eq!(
+            write_value(&mut Vec::new(), &mut Untouched, &value, 1000),
+            Err(EncodeError::TooLarge),
+            "{value:?}"
+        );
     }
 }

@@ -8,6 +8,7 @@ export const MAX_STRING_UNITS = 2 ** 29 - 24;
 export const MAX_U32 = 0xffff_ffff;
 
 const SLAB_BYTES = 64 * 1024;
+const NOTHING = Buffer.alloc(0);
 const NOT_LATIN1 = /[^\x00-\xff]/;
 /** Below this length a loop in JavaScript is faster than a call into Node. */
 const SHORT = 24;
@@ -22,7 +23,8 @@ export function byteLength(bytes: Uint8Array): number {
 
 /**
  * Writes messages one after another into shared slabs, so that a small message costs one view and
- * no allocation of its own. Bytes given out are never written again.
+ * no allocation of its own. A large one gets a buffer that the writer does not keep. Bytes given out are
+ * never written again.
  */
 export class Writer {
   #buffer = Buffer.allocUnsafeSlow(SLAB_BYTES);
@@ -31,6 +33,7 @@ export class Writer {
 
   /** Starts a message. One that was started and not finished is dropped. */
   begin(): void {
+    this.#dropLarge();
     this.#position = this.#start;
     this.#reserve(HEADER_BYTES);
     this.#position += HEADER_BYTES;
@@ -40,7 +43,14 @@ export class Writer {
   finish(): Buffer {
     const message = this.#buffer.subarray(this.#start, this.#position);
     this.#start = this.#position;
+    this.#dropLarge();
     return message;
+  }
+
+  #dropLarge(): void {
+    if (this.#buffer.length <= SLAB_BYTES) return;
+    this.#buffer = NOTHING;
+    this.#start = 0;
   }
 
   /** Bytes in this message so far. */
@@ -55,8 +65,8 @@ export class Writer {
 
   #grow(needed: number): void {
     const written = this.#position - this.#start;
-    // Twice the room this message had: then all copies of it together are less than twice its length.
-    const size = needed <= SLAB_BYTES ? SLAB_BYTES : Math.max(needed, (this.#buffer.length - this.#start) * 2);
+    // Twice the room there was: then all copies of a message together are less than twice its length.
+    const size = needed <= SLAB_BYTES ? SLAB_BYTES : Math.max(needed, this.#buffer.length * 2);
     const next = Buffer.allocUnsafeSlow(size);
     this.#buffer.copy(next, 0, this.#start, this.#position);
     this.#buffer = next;
