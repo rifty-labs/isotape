@@ -238,8 +238,7 @@ fn a_full_stack_loses_the_program_and_not_its_neighbours() {
         .map(|name| format!("import '{name}';"))
         .collect();
     let last = MODULES - 1;
-    let main =
-        format!("await import('all'); const {{ x }} = await import('last'); export default 1");
+    let main = "await import('all'); await import('last'); export default 1";
     let user = format!("import {{ x }} from 'm{last}'");
     let mut modules: Vec<(&str, &str)> = vec![("all", &all), ("last", &user)];
     modules.extend(
@@ -251,7 +250,7 @@ fn a_full_stack_loses_the_program_and_not_its_neighbours() {
     lost_job(&Job {
         modules: &modules,
         heap_mib: 512,
-        ..Job::new(&main)
+        ..Job::new(main)
     })
     .assert_limit("memory");
 }
