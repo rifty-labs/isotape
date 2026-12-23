@@ -122,6 +122,20 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(8));
     });
   },
+  /**
+   * Its first run ends at a limit, and only later it says that it leaves for that: when the third comes. By then the
+   * second has begun, and ends well.
+   */
+  "leaves after an end": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) ended(run, Uint8Array.of(2, 0));
+      if (run < 3) return;
+      if (run === 3) send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(8));
+      if (run === 3) setTimeout(ended, 50, 2, ok);
+    });
+  },
   /** Hands back every run. */
   "leaves": () => {
     send(Kind.hello, 0, writeHello);

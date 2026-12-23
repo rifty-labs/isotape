@@ -63,14 +63,21 @@ export interface IsotapeOptions {
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
-- **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait, first come first served; a tenant at its
-  own maximum does not hold back the others. **But there are no turns yet:** when places in `maxRuns`, processes or, in
-  `'shared-process'`, the heap that all runs share are short, a tenant with a long queue may make the others
-  wait for all of it, also while it is at its own maximum: a process stays for the runs of its tenant that came
-  first. Keep `maxRunsPerTenant` well below `maxRuns`, also when you lower that, and `maxProcesses`
-  above the number of tenants at work at once. The queue has no maximum length, and each run holds
-  its input and the source texts you gave it until it ends: to give up on a waiting run, pass a `signal`. Waiting
-  never counts against the program's limits.
+- **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
+  the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
+  the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for
+  its next run if that is ahead of theirs.
+  Tenants with waiting runs take turns, whatever is short: places in `maxRuns`, processes, or the heap of a shared
+  process. While a run is the next of its tenant, each other tenant gets ahead of it at most once with something it could
+  have used. That is one run, or up to `maxRunsPerTenant` at once if a new process has just been started for that tenant.
+  Runs that take nothing the waiting one could use do not count, and there may be any number of them: while its tenant
+  is at its own maximum, while it needs a process and the others have theirs, or while the process of its tenant has no
+  heap left for it, is kept for a tenant ahead or still has to end.
+  Turns count runs, not time: a tenant with long runs keeps its places as long as its limits allow, so keep
+  `maxRunsPerTenant` below `maxRuns`. isotape knows tenants by the names you give; a customer with many names gets many
+  turns.
+  The queue has no maximum length, and each run holds its input and the source texts you gave it until it ends: to give
+  up on a waiting run, pass a `signal`. Waiting never counts against the program's limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
   collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
@@ -86,10 +93,12 @@ export interface IsotapeOptions {
   `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When the next run needs a new process and `maxProcesses` exist, an idle one is ended: the longest idle of those
-  no run waits for, or else the one whose next run came last, if that is later than this one. If there is
+  no run waits for, or else the one whose tenant's turn comes last, if that is after this one's. If there is
   none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile. The process
-  that is to be idle first gets no new runs until then, so runs of its tenant wait too. A tenant with a
-  [program that does not stop](#limits) gets no place of another tenant until that process has ended.
+  that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
+  wait too; only one that has just been started still takes runs until it is ready. While `maxProcesses` exist, a tenant
+  that needs a new process because of a [program that does not stop](#limits) waits until the old one has ended, and no
+  process of another tenant makes room for it.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
@@ -411,6 +420,13 @@ Whole numbers:
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
+- **A program cannot use all of `heapMiB`.** An eighth of it, at most 16 MiB, is only for new objects. What a
+  program holds at one time has to fit the rest, and V8 counts that in whole pages of 256 KiB, half empty
+  ones too. With the default, about 108 MiB of small objects fit. Objects of about 30 to 128 KiB, such as long
+  strings, can leave up to half of each page empty, and then only half as much fits. Just below what fits,
+  the same program may end with `'memory'` in one run and not in the next.
+- **A program that holds little may still fill `heapMiB` and `buffersMiB`.** V8 often frees what a program
+  has dropped only when one of them is nearly full. Set both no higher than you need.
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 4094: what it stores, no larger than the
   two, travels in one message of less than 4 GiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
@@ -687,6 +703,8 @@ next `input`.
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
+- In `'shared-process'` a [program that does not stop](#limits) costs others time: runs in the same process that have
+  not begun go back to the queue, and wait there for another turn of their tenant.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
