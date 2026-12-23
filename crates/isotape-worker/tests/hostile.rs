@@ -36,8 +36,17 @@ fn hostile(wall_ms: u32, source: &str) -> Ended {
 fn hostile_job(job: &Job) -> Ended {
     let mut service = Service::new();
     let first = service.run(job);
-    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
-    service.close().assert_quiet();
+    let next = service.run(&Job::script(NEXT));
+    let end = service.close();
+    assert!(
+        matches!(next.outcome, Outcome::Ok(_)),
+        "after {:?} with {:?}, which ended as {:?}: {next:?} {end:?}",
+        job.code,
+        job.input,
+        first.outcome
+    );
+    next.assert_value(NEXT_RESULT);
+    end.assert_quiet();
     first
 }
 
