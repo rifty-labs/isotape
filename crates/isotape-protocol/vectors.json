@@ -51,6 +51,7 @@
     { "name": "Latin-1 text as UTF-16", "bytes": "07 05 68 00 69 00", "value": { "string": "hi" } },
     { "name": "a key twice: last value, first place", "bytes": "0b 03 02 61 01 02 62 01 02 61 03", "value": { "object": [["a", { "bool": true }], ["b", "null"]] } },
     { "name": "__proto__ twice", "bytes": "0b 02 12 5f 5f 70 72 6f 74 6f 5f 5f 0b 00 12 5f 5f 70 72 6f 74 6f 5f 5f 01", "value": { "object": [["__proto__", "null"]] } },
+    { "name": "the highest array index", "bytes": "0b 02 14 34 32 39 34 39 36 37 32 39 34 01 02 35 02", "value": { "object": [["5", { "bool": false }], ["4294967294", "null"]] } },
     { "name": "array indexes come first", "bytes": "0b 03 02 62 01 02 37 01 02 30 01", "value": { "object": [["0", "null"], ["7", "null"], ["b", "null"]] } }
   ],
   "wrong": [

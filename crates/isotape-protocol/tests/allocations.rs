@@ -151,7 +151,7 @@ fn the_hot_path_allocates_only_the_message() {
             }
         }
     });
-    assert_eq!(body.len(), long.len());
+    assert_eq!((body.len(), body.capacity()), (long.len(), long.len()));
     // The read buffer, the table of unfinished messages, and 7 for the body: 1, 2, 4 … 40 frames.
     assert_eq!(calls, 9, "receiving 40 frames");
 

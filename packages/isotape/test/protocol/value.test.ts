@@ -265,6 +265,33 @@ test("no value within the largest limit has more names than V8 bears in one obje
   assert.ok(MAX_VALUE_BYTES / name < 2 ** 23);
 });
 
+test("a value that meets the end of the buffer is written whole", () => {
+  const short = ["", "a", "é".repeat(23), "Ω", "Ω".repeat(23), "a".repeat(24), "Ω".repeat(24)];
+  const values = [undefined, true, -1, 2 ** 31 - 1, 0.5, 2n ** 64n, new Date(1), new Uint8Array(9), [1], { é: 1, Ω: 2 }, ...short];
+  for (const value of values) {
+    const expected = Buffer.from(encode(value));
+    // An even and an odd place in the message: UTF-16 is padded in one of them.
+    const padded = Buffer.from(encode([null, value]));
+    for (let left = 0; left < 80; left++) {
+      const writer = new Writer();
+      const fill = () => {
+        writer.begin();
+        writer.raw(new Uint8Array(65_536 - 2 * HEADER_BYTES - left));
+        writer.finish();
+      };
+      const written = (value: unknown) => {
+        writer.begin();
+        writeValue(writer, value, () => undefined);
+        return writer.finish().subarray(HEADER_BYTES);
+      };
+      fill();
+      assert.ok(written(value).equals(expected), `${left} bytes before the end`);
+      fill();
+      assert.ok(written([null, value]).equals(padded), `${left} bytes before the end, in an array`);
+    }
+  }
+});
+
 test("a long message makes the buffer grow by doubling", (t) => {
   const writer = new Writer();
   writer.begin();
@@ -343,8 +370,11 @@ test("a bigint is not read by way of text, which takes six times its size", (t) 
   const values = [1n << 64n, -(1n << 511n), 3n ** 323n, -(1n << 512n), (1n << 1000n) - 1n, -(1n << 100_000n)];
   const encoded = values.map(encode);
   const strings = t.mock.method(Buffer.prototype, "toString");
+  const words = t.mock.method(Buffer.prototype, "readBigUInt64LE");
   assert.deepEqual(encoded.map(decode), values);
   assert.equal(strings.mock.callCount(), 0);
+  // Nor word by word when it is long: that is quadratic.
+  assert.ok(words.mock.callCount() < 50);
 });
 
 test("bytes over 4 GiB are refused", () => {
