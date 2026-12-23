@@ -8,6 +8,16 @@ export const HEADER_BYTES = 12;
 export const MAX_STRING_UNITS = 2 ** 29 - 24;
 export const MAX_U32 = 0xffff_ffff;
 
+/**
+ * The largest body, in MiB and in bytes. A worker keeps one in one piece of memory, and V8's allocator, which it
+ * uses for that, ends the process when asked for about 2 GiB at once.
+ */
+export const MAX_BODY_MIB = 2032;
+export const MAX_BODY = MAX_BODY_MIB * 1024 * 1024;
+
+/** What is said of a value or a message that is too large. */
+export const TOO_LARGE = `is larger than ${MAX_BODY_MIB} MiB.`;
+
 const SLAB_BYTES = 64 * 1024;
 const NOTHING = Buffer.alloc(0);
 const NOT_LATIN1 = /[^\x00-\xff]/;

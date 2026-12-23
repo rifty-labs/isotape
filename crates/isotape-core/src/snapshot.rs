@@ -1,160 +1,197 @@
+//! A stored state: what a setup left, in V8's own format, and what a program needs to start from it.
+
 use std::sync::{Arc, mpsc};
-use std::thread;
 use std::time::Duration;
 
 use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
-use crate::control::Control;
-use crate::isolate;
 use crate::limits::Limits;
-use crate::malloc::Account;
-use crate::ops::{self, Rejected};
+use crate::ops;
 use crate::program::Program;
-use crate::run::{self, End, Outlet};
-use crate::{Error, engine, uncounted};
+use crate::run::{self, Outlet};
+use crate::{Error, uncounted};
 
-/// The state of a context after some source ran in it. Programs start from it instead of
-/// running that source again. Cheap to clone.
+const MIB: usize = 1024 * 1024;
+
+/// The state [`prepare`](crate::prepare) stored. Programs start from it, each with a copy of its own,
+/// without running the setup again. Cheap to clone.
 ///
-/// The source is trusted: it runs without limits, and whatever it leaves behind is there in
-/// every program that starts from the snapshot.
+/// The memory is ordinary and private to this process, and nobody writes to it: what a program changes
+/// is its copy.
 ///
-/// ```
-/// use isotape_core::{Program, Snapshot};
-///
-/// # use std::sync::mpsc;
-/// # struct End(mpsc::Sender<Vec<u8>>);
-/// # impl isotape_core::Outlet for End {
-/// #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
-/// #     fn leaving(&self) {}
-/// #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
-/// #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
-/// # }
-/// # let (end, ended) = mpsc::channel();
-/// let snapshot = Snapshot::build("globalThis.double = (number) => number * 2")?;
-/// let program = Program::new("export default double(21)").snapshot(&snapshot);
-/// isotape_core::start(program, End(end))?; // `End` as in the example of the crate
-/// // Finished, with the whole number 42.
-/// assert_eq!(ended.recv()?[..3], [0, 4, 84]);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-///
-/// V8 cannot store everything. When it meets something it cannot store or load again, such as
-/// an `Intl` object, a frozen `globalThis` or a changed `Error.stackTraceLimit`, it ends the
-/// process with a message. That happens in [`build`](Self::build), which also starts
-/// from the snapshot, and not later in a run.
-///
-/// The source finds no `SharedArrayBuffer`, `WebAssembly` or `Temporal`, and not the newest
-/// functions such as `Iterator.concat`: V8 adds them when a program starts. It must not define
-/// them.
-///
-/// A snapshot can only be used by the process that built it. V8 does not check the bytes well
-/// enough to take them from anywhere else, and they fit only this build of isotape.
+/// Several can be used in one process, also beside programs without one.
 #[derive(Clone)]
 pub struct Snapshot {
-    bytes: Arc<[u8]>,
-    needs: Needs,
+    /// [`HEAD`] bytes of ours, then V8's.
+    state: Arc<Vec<u8>>,
 }
 
-/// What a snapshot takes in every run before the program starts.
-#[derive(Clone, Copy, Default)]
+/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as two numbers
+/// of 8 bytes. V8 wants its own part aligned, so this is a multiple of 16.
+const HEAD: usize = 32;
+
+/// What a state takes in every run before the program starts.
+#[derive(Clone, Copy)]
 struct Needs {
     heap_bytes: usize,
     array_buffer_bytes: usize,
 }
 
+impl Needs {
+    fn least_limits(&self) -> LeastLimits {
+        LeastLimits {
+            heap_mib: Limits::heap_bytes_for_old(self.heap_bytes).div_ceil(MIB) as u32,
+            buffers_mib: self.array_buffer_bytes.div_ceil(MIB) as u32,
+        }
+    }
+}
+
+/// The least limits a program can start with, in the units of the protocol.
+#[derive(Clone, Copy)]
+pub(crate) struct LeastLimits {
+    pub(crate) heap_mib: u32,
+    pub(crate) buffers_mib: u32,
+}
+
+impl LeastLimits {
+    pub(crate) fn fit(&self, limits: &Limits) -> bool {
+        self.heap_mib as usize * MIB <= limits.heap_bytes
+            && self.buffers_mib as usize * MIB <= limits.array_buffer_bytes
+    }
+}
+
 impl Snapshot {
-    /// Runs `source` and keeps the state it leaves.
+    /// Takes the state out of the message `ended` of a setup.
     ///
-    /// The operations on `isotape` can be stored in it but not called: they belong to a run.
+    /// # Errors
     ///
-    /// Then it runs an empty program from the snapshot, to be sure that programs can start. That
-    /// needs heap like any run, so it can fail with [`Error::NoHeapLeft`].
+    /// [`Error::ForeignState`] if another version of isotape stored it.
     ///
-    /// V8 ends the process if the source leaves more than about 1 GiB.
-    pub fn build(source: &str) -> Result<Self, Error> {
-        engine::start(engine::abort);
-        // On a thread of its own: V8 wants isolates on one thread to nest, and the caller may
-        // be inside another one.
-        let mut snapshot = thread::scope(|threads| {
-            thread::Builder::new()
-                .name("isotape-snapshot".into())
-                .stack_size(4 * 1024 * 1024)
-                .spawn_scoped(threads, || build(source))
-                .map_err(|error| Error::System("a thread", error))?
-                .join()
-                .map_err(|_| Error::ThreadPanicked)?
-        })?;
-        snapshot.prove_needs()?;
-        Ok(snapshot)
+    /// # Safety
+    ///
+    /// The bytes are what [`prepare`](crate::prepare) gave, in a process of this same program, and
+    /// nobody else could change them since. V8 trusts them blindly: whoever writes them owns this
+    /// process. What is checked here finds a mistake, not an attack.
+    pub unsafe fn from_state(state: Arc<Vec<u8>>) -> Result<Self, Error> {
+        if state.len() <= HEAD || state[..16] != build(&ops::names()) {
+            return Err(Error::ForeignState);
+        }
+        Ok(Self { state })
     }
 
-    /// Runs an empty program with the least heap [`check`](Self::check) accepts, and raises
-    /// that until it starts: [`START_ROOM`] is measured, not promised by V8.
-    fn prove_needs(&mut self) -> Result<(), Error> {
-        let most = Limits {
-            heap_bytes: Limits::MAX_HEAP_BYTES,
-            ..Limits::default()
+    /// Starts from V8's bytes as a program does, and measures what that takes. Gives the state with
+    /// what was measured, or what is wrong with it. If V8 cannot load them, it ends the process.
+    pub(crate) fn prove(blob: &[u8]) -> Result<Arc<Vec<u8>>, String> {
+        if has_lost_contents(blob) {
+            return Err(
+                "It looks as if the setup left an `Intl.PluralRules`, an `Intl.DisplayNames` or segments \
+                 of an `Intl.Segmenter`. V8 cannot store what is inside. Create it on first use instead. \
+                 If the setup left none, other data of it, such as a string or an `ArrayBuffer`, has by \
+                 chance the nine bytes that isotape looks for, 01 07 39 10 60 00 00 00 00. Then build \
+                 that data on first use."
+                    .into(),
+            );
+        }
+        let mut state = Vec::with_capacity(HEAD + blob.len());
+        state.extend(build(&ops::names()));
+        state.resize(HEAD, 0);
+        state.extend(blob);
+        let mut snapshot = Self {
+            state: Arc::new(state),
         };
+        snapshot.set_needs(snapshot.load()?);
+        snapshot.prove_needs()?;
+        Ok(snapshot.state)
+    }
+
+    fn needs(&self) -> Needs {
+        let number = |at: usize| {
+            let bytes = self.state[at..at + 8].try_into().expect("8 bytes");
+            u64::from_le_bytes(bytes) as usize
+        };
+        Needs {
+            heap_bytes: number(16),
+            array_buffer_bytes: number(24),
+        }
+    }
+
+    /// Only while there is no clone of it.
+    fn set_needs(&mut self, needs: Needs) {
+        let state = Arc::get_mut(&mut self.state).expect("nobody else has it yet");
+        state[16..24].copy_from_slice(&(needs.heap_bytes as u64).to_le_bytes());
+        state[24..32].copy_from_slice(&(needs.array_buffer_bytes as u64).to_le_bytes());
+    }
+
+    pub(crate) fn least_limits(&self) -> LeastLimits {
+        self.needs().least_limits()
+    }
+
+    /// Runs an empty program with the least limits, and raises them until it starts: [`START_ROOM`] is
+    /// measured, not promised by V8.
+    fn prove_needs(&mut self) -> Result<(), String> {
+        let mut needs = self.needs();
         loop {
-            let tried = self.needs.heap_bytes;
+            let LeastLimits {
+                heap_mib,
+                buffers_mib,
+            } = needs.least_limits();
             let limits = Limits {
-                heap_bytes: Limits::heap_bytes_for_old(tried).min(most.heap_bytes),
-                array_buffer_bytes: self.needs.array_buffer_bytes,
+                heap_bytes: heap_mib as usize * MIB,
+                array_buffer_bytes: buffers_mib as usize * MIB,
                 wall_time: Duration::MAX,
                 cpu_time: Duration::MAX,
                 ..Limits::default()
             };
+            if limits.heap_bytes > Limits::MAX_HEAP_BYTES {
+                return Err(format!(
+                    "A program would need a `heapMiB` of {heap_mib} to start from what the setup left, \
+                     and the most is {}.",
+                    Limits::MAX_HEAP_BYTES / MIB
+                ));
+            }
             let empty = Program::new("export default 0")
                 .snapshot(self)
                 .limits(limits);
             let (says_end, end) = mpsc::channel();
-            // Refused here if it needs more than any run can have.
-            run::start(empty, Proof(says_end))?;
-            let ended = end.recv().map_err(|_| Error::ThreadPanicked)?;
+            run::start(empty, Proof(says_end)).map_err(|error| error.to_string())?;
+            let ended = end.recv().expect("a run says how it ended");
             match ended[..] {
                 // A value.
-                [0, ..] => return Ok(()),
-                // The limit `memory`, or no room for the input.
-                [2, 0, ..] | [4, ..] => {
-                    let more = tried + tried / 16;
-                    let room = most.old_heap_bytes();
-                    self.needs.heap_bytes = if tried < room { more.min(room) } else { more };
+                [0, ..] => {
+                    // Until its thread is done with it the run has a clone.
+                    let _ = end.recv();
+                    self.set_needs(needs);
+                    return Ok(());
                 }
-                // An error, or the process is about to end, maybe for the program before this one.
-                _ => return Err(Error::SnapshotNotProven),
+                // The limit `memory`, or no room for the input. V8 may have lost the thread over it: then
+                // the next one does not begin.
+                [2, 0, ..] | [4, ..] => needs.heap_bytes += needs.heap_bytes / 16,
+                _ => return Err("An empty program does not run from what the setup left.".into()),
             }
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    /// V8 ends the process if there is no room for a snapshot, so that must not be tried.
-    pub(crate) fn check(&self, limits: &Limits) -> Result<(), Error> {
-        let Needs {
-            heap_bytes,
-            array_buffer_bytes,
-        } = self.needs;
-        if heap_bytes > limits.old_heap_bytes() {
-            return Err(Error::SnapshotHeap {
-                needed: Limits::heap_bytes_for_old(heap_bytes),
-                limit: limits.heap_bytes,
-            });
-        }
-        if array_buffer_bytes > limits.array_buffer_bytes {
-            return Err(Error::SnapshotBuffers {
-                needed: array_buffer_bytes,
-                limit: limits.array_buffer_bytes,
-            });
-        }
-        Ok(())
+    /// Starts from the state once, as a run does, and measures it.
+    fn load(&self) -> Result<Needs, String> {
+        let array_buffers = Budget::new(usize::MAX);
+        let params = v8::CreateParams::default()
+            .external_references(ops::external_references())
+            .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
+            // SAFETY: the isolate is gone when this function returns, `self` is not.
+            .snapshot_blob(unsafe { self.startup_data() });
+        let mut isolate = v8::Isolate::new(params);
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::from_snapshot(scope, 0, Default::default())
+            .ok_or("V8 cannot load what it stored.")?;
+        let scope = &mut v8::ContextScope::new(scope, context);
+        v8::tc_scope!(let caught, scope);
+        uncounted::close_rest(caught).ok_or("V8 cannot finish what it loaded.")?;
+        Ok(Needs {
+            // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
+            heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
+            array_buffer_bytes: array_buffers.used(),
+        })
     }
 
     /// # Safety
@@ -162,56 +199,61 @@ impl Snapshot {
     /// The caller keeps a clone of this snapshot until everything made from the result is
     /// gone.
     pub(crate) unsafe fn startup_data(&self) -> v8::StartupData {
+        let bytes: *const [u8] = &self.state[HEAD..];
         // SAFETY: the bytes do not move or change, and the caller keeps them alive.
-        let bytes: &'static [u8] = unsafe { &*Arc::as_ptr(&self.bytes) };
+        let bytes: &'static [u8] = unsafe { &*bytes };
         bytes.into()
     }
 }
 
-fn build(source: &str) -> Result<Snapshot, Error> {
-    let mut isolate = v8::Isolate::snapshot_creator(Some(ops::external_references()), None);
-    isolate::configure(&mut isolate);
-    isolate.set_slot(Rejected::default());
-
-    let (ran, names_are_free) = {
-        v8::scope!(let scope, &mut isolate);
-        let default = v8::Context::new(scope, Default::default());
-        scope.set_default_context(default);
-        let context = v8::Context::new(scope, Default::default());
-        scope.add_context(context);
-        let scope = &mut v8::ContextScope::new(scope, context);
-        let ready = uncounted::close_for_snapshot(scope).and_then(|()| ops::install(scope));
-        let ran = match ready {
-            Some(()) => run::evaluate(
-                scope,
-                source,
-                "setup.js",
-                &Control::new(Duration::MAX, Duration::MAX, Account::default()),
-            )
-            .map(|_| ()),
-            None => Err(End::Stopped),
-        };
-        (ran, uncounted::names_are_free(scope))
+/// Some of V8's own objects are only a shell around one in C++. V8 stores the shell with a null pointer
+/// and says nothing, and a program that touches the object ends its process. All such shells are of one
+/// kind, whatever is inside, so this finds those of later versions too, under a text that does not name
+/// them. Other ways to hold C++ from JavaScript make V8 refuse to store.
+///
+/// It looks for how V8 writes one: a new object in the old space, its map by the number in V8's list of
+/// roots, and four bytes of zeros. This goes for the version of V8 we build with; tests with all kinds
+/// a setup can make say when it changes. Data of the setup can hold the same bytes. That is refused too:
+/// telling the two apart would take V8's own reader, and a mistake there would end the processes of programs.
+fn has_lost_contents(blob: &[u8]) -> bool {
+    const SHELL: [u8; 9] = [0x01, 0x07, 0x39, 0x10, 0x60, 0, 0, 0, 0];
+    // SAFETY: both ranges are what the slices say, and nothing is written.
+    let found = unsafe {
+        libc::memmem(
+            blob.as_ptr().cast(),
+            blob.len(),
+            SHELL.as_ptr().cast(),
+            SHELL.len(),
+        )
     };
-    isolate.remove_slot::<Rejected>();
-    // V8 wants this call even if the source failed.
-    let blob = isolate.create_blob(v8::FunctionCodeHandling::Keep);
+    !found.is_null()
+}
 
-    match ran {
-        Ok(()) => {}
-        Err(End::Error(error)) => return Err(Error::SnapshotSource(error)),
-        Err(End::Stopped | End::TooLarge) => return Err(Error::SnapshotNotWritten),
-    }
-    if names_are_free != Some(true) {
-        return Err(Error::SnapshotReservedName);
-    }
-    let blob = blob.ok_or(Error::SnapshotNotWritten)?;
-    let mut snapshot = Snapshot {
-        bytes: Arc::from(&blob[..]),
-        needs: Needs::default(),
+/// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
+/// begun. Measured: up to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
+const START_ROOM: usize = 2 * MIB;
+
+/// Stands for what a state depends on: the format, V8 and how it was built, and the native functions it
+/// refers to by their place in a list. When a service is updated while it runs, its next process may be another program.
+fn build(names: &[&str]) -> [u8; 16] {
+    let mut mark = *b"isotape\0\0\0\0\0\0\0\0\0";
+    // The one way in which our builds of V8 differ. Its version does not tell.
+    let pointers = if cfg!(feature = "ptrcomp") {
+        "ptrcomp"
+    } else {
+        ""
     };
-    snapshot.needs = load(&snapshot)?;
-    Ok(snapshot)
+    let texts = [env!("CARGO_PKG_VERSION"), v8::V8::get_version(), pointers];
+    // FNV-1a.
+    let hash = texts
+        .into_iter()
+        .chain(names.iter().copied())
+        .flat_map(|text| text.bytes().chain([0]))
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    mark[8..].copy_from_slice(&hash.to_le_bytes());
+    mark
 }
 
 /// The empty program calls nothing; only its end is of interest.
@@ -232,57 +274,43 @@ impl Outlet for Proof {
     }
 }
 
-/// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
-/// begun. Measured: up to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
-const START_ROOM: usize = 2 * 1024 * 1024;
-
-/// Starts from `snapshot` once, as a run does, and measures it.
-fn load(snapshot: &Snapshot) -> Result<Needs, Error> {
-    let array_buffers = Budget::new(usize::MAX);
-    let params = v8::CreateParams::default()
-        .external_references(ops::external_references())
-        .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
-        // SAFETY: the isolate is gone when this function returns, `snapshot` is not.
-        .snapshot_blob(unsafe { snapshot.startup_data() });
-    let mut isolate = v8::Isolate::new(params);
-    v8::scope!(let scope, &mut isolate);
-    let context = v8::Context::from_snapshot(scope, 0, Default::default())
-        .ok_or(Error::SnapshotNotWritten)?;
-    let scope = &mut v8::ContextScope::new(scope, context);
-    v8::tc_scope!(let caught, scope);
-    uncounted::close_rest(caught).ok_or(Error::SnapshotNotWritten)?;
-    Ok(Needs {
-        // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
-        heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
-        array_buffer_bytes: array_buffers.used(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The first guess is enough for every snapshot tried, so this test makes it smaller. The
-    /// snapshot is large enough that V8 stops the run, as in earnest, and not the process.
+    /// A state calls them by their place, so in another order it would call the wrong ones.
+    #[test]
+    fn the_mark_of_a_build_changes_with_its_functions() {
+        let ours = ops::names();
+        assert!(ours.starts_with(&ops::GLOBALS));
+        let mut others = ours.clone();
+        others.swap(0, 1);
+        assert_ne!(build(&others), build(&ours));
+        assert_ne!(build(&ours[1..]), build(&ours));
+    }
+
+    /// The first guess is enough for every state tried, so this test makes it smaller. The state is
+    /// large enough that V8 stops the run, as in earnest, and not the process.
     #[test]
     fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
-        let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
-        let mut snapshot = Snapshot::build(source).unwrap();
-        snapshot.needs.heap_bytes -= 2 * START_ROOM;
-        let too_small = snapshot.needs.heap_bytes;
-        snapshot.prove_needs().unwrap();
-        assert!(snapshot.needs.heap_bytes > too_small);
-        let limits = Limits {
-            heap_bytes: Limits::heap_bytes_for_old(snapshot.needs.heap_bytes),
-            ..Limits::default()
-        };
-        let program = Program::new("export default m.size")
-            .snapshot(&snapshot)
-            .limits(limits);
         let (says_end, end) = mpsc::channel();
-        run::start(program, Proof(says_end)).unwrap();
-        // A value: a whole number, written as a varint of twice as much.
+        let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
+        crate::prepare(crate::Setup::new(source), Proof(says_end)).unwrap();
         let ended = end.recv().unwrap();
-        assert_eq!(ended[..5], [0, 4, 0xc0, 0xcf, 0x24], "{ended:?}");
+        // The outcome, the length of the state as a varint, and the state.
+        assert_eq!(ended[0], 6);
+        // Room was made for all of it at once: growth would copy the state once more.
+        assert!(ended.capacity() < ended.len() + ended.len() / 2);
+        let at = 2 + ended[1..].iter().position(|byte| *byte < 0x80).unwrap();
+        let length =
+            (ended[1..at].iter().rev()).fold(0, |n, byte| n << 7 | usize::from(byte & 0x7f));
+        let state = Arc::new(ended[at..at + length].to_vec());
+        // SAFETY: this process has just stored it.
+        let mut snapshot = unsafe { Snapshot::from_state(state) }.unwrap();
+        let mut needs = snapshot.needs();
+        needs.heap_bytes -= 2 * START_ROOM;
+        snapshot.set_needs(needs);
+        snapshot.prove_needs().unwrap();
+        assert!(snapshot.needs().heap_bytes > needs.heap_bytes);
     }
 }

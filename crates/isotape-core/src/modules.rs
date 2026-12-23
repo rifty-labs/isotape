@@ -8,6 +8,7 @@ use isotape_protocol::Str;
 use crate::codec;
 use crate::guest_error;
 use crate::malloc;
+use crate::ops::Handler;
 use crate::outcome::GuestError;
 use crate::run::{End, RunState, why};
 use crate::text::Text;
@@ -18,6 +19,8 @@ pub(crate) struct Modules {
     /// No name is longer; a longer one is not copied out of the heap to look.
     longest: usize,
     compiled: RefCell<HashMap<Name, v8::Global<v8::Module>>>,
+    /// What `import()` of these gave when the module had to wait for something itself.
+    waited: RefCell<HashMap<Name, v8::Global<v8::Promise>>>,
 }
 
 /// UTF-16, so that two names are the same exactly when JavaScript says so.
@@ -48,6 +51,7 @@ impl Modules {
             longest: texts.keys().map(|name| name.len()).max().unwrap_or(0),
             texts,
             compiled: RefCell::default(),
+            waited: RefCell::default(),
         }
     }
 
@@ -66,7 +70,7 @@ impl Modules {
 fn modules<'a>(scope: &'a v8::PinScope<'_, '_>) -> &'a Modules {
     scope
         .get_slot()
-        .expect("set before the program is compiled")
+        .expect("set before the main module is compiled")
 }
 
 /// Why a module was not compiled.
@@ -89,12 +93,13 @@ impl From<GuestError> for Failure {
     }
 }
 
-/// Compiles the program and all it imports. Nothing has run then.
-pub(crate) fn load_program<'s>(
+/// Compiles `code` and all it imports. Nothing has run then. `name` stands for it in stack traces.
+pub(crate) fn load_main<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code: &Text,
+    name: &str,
 ) -> Result<v8::Local<'s, v8::Module>, End> {
-    let name = Text::from("main.js");
+    let name = Text::from(name);
     let module = compile(scope, code, &name).map_err(|failure| failure.end)?;
     load_imports(scope, module, name).map_err(|failure| failure.end)?;
     Ok(module)
@@ -292,8 +297,15 @@ pub(crate) fn import<'s>(
     specifier: v8::Local<'s, v8::String>,
     attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
+    let loaded = match plain_import(v8::ModuleImportPhase::kEvaluation, attributes.length()) {
+        Err(error) => Err(error.into()),
+        Ok(()) => match find(scope, specifier) {
+            Err(error) => return missing(scope, specifier, error),
+            Ok((key, text)) => load(scope, specifier, key, text),
+        },
+    };
     let resolver = v8::PromiseResolver::new(scope)?;
-    match load(scope, specifier, attributes.length()) {
+    match loaded {
         Ok(()) => {
             let import = v8::Array::new_with_elements(scope, &[resolver.into(), specifier.into()]);
             let job = v8::Function::builder(run_import)
@@ -328,13 +340,41 @@ pub(crate) fn import<'s>(
     Some(resolver.get_promise(scope))
 }
 
+/// Tells the program's handler first. What that throws is what the promise rejects with then.
+fn missing<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    specifier: v8::Local<'s, v8::String>,
+    error: GuestError,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let mut reason = None;
+    if let Some(handler) = Handler::MissingImport.get(scope) {
+        v8::tc_scope!(let caught, scope);
+        let undefined = v8::undefined(caught);
+        if handler
+            .call(caught, undefined.into(), &[specifier.into()])
+            .is_none()
+        {
+            if caught.has_terminated() {
+                return None;
+            }
+            reason = caught.exception();
+        }
+    }
+    let reason = match reason {
+        Some(reason) => reason,
+        None => error.to_exception(scope)?,
+    };
+    let resolver = v8::PromiseResolver::new(scope)?;
+    resolver.reject(scope, reason)?;
+    Some(resolver.get_promise(scope))
+}
+
 fn load(
     scope: &mut v8::PinScope<'_, '_>,
     specifier: v8::Local<v8::String>,
-    attributes: usize,
+    key: Name,
+    text: Text,
 ) -> Result<(), Failure> {
-    plain_import(v8::ModuleImportPhase::kEvaluation, attributes)?;
-    let (key, text) = find(scope, specifier)?;
     let name = in_text(scope, specifier);
     let module = compile_once(scope, &key, &text, &name)?;
     if module.get_status() == v8::ModuleStatus::Uninstantiated {
@@ -370,7 +410,7 @@ fn run_import<'s>(
     };
     let failed = {
         v8::tc_scope!(let caught, scope);
-        match link_and_run(caught, resolver, module) {
+        match link_and_run(caught, resolver, module, name) {
             Some(()) => return,
             // V8 goes on with it. Rejecting would give the program another turn.
             None if caught.has_terminated() => return,
@@ -382,15 +422,30 @@ fn run_import<'s>(
     }
 }
 
+/// The name of a module that an `import()` still waits for. V8 cannot store that: its own functions would
+/// go on with the module, which is not in the state, and [`give_namespace`] is not a function a state may hold.
+pub(crate) fn unfinished_import(scope: &v8::PinScope<'_, '_>) -> Option<String> {
+    let waited = modules(scope).waited.borrow();
+    waited
+        .iter()
+        .find(|(_, promise)| v8::Local::new(scope, *promise).state() == v8::PromiseState::Pending)
+        .map(|(name, _)| String::from_utf16_lossy(name))
+}
+
 fn link_and_run<'s>(
     scope: &v8::PinScope<'s, '_>,
     resolver: v8::Local<'s, v8::PromiseResolver>,
     module: v8::Local<'s, v8::Module>,
+    name: Name,
 ) -> Option<()> {
     if module.get_status() == v8::ModuleStatus::Uninstantiated {
         module.instantiate_module(scope, resolve)?;
     }
     let evaluated = module.evaluate(scope)?.cast::<v8::Promise>();
+    if evaluated.state() == v8::PromiseState::Pending {
+        let kept = v8::Global::new(scope, evaluated);
+        modules(scope).waited.borrow_mut().insert(name, kept);
+    }
     let data = [resolver.into(), module.get_module_namespace()];
     let data = v8::Array::new_with_elements(scope, &data).into();
     let give = v8::Function::builder(give_namespace)

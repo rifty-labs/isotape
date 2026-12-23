@@ -141,7 +141,8 @@ fn just_below_the_heap_limit(forever: &str) -> String {
     )
 }
 
-/// Only the wall time ends it: how full a heap is does not depend on how long collecting takes.
+/// Only the wall time ends it: what it keeps fits, and each full collection takes all the garbage,
+/// however long that lasts.
 #[test]
 fn garbage_just_below_the_heap_limit_reaches_the_wall_time() {
     let garbage = "const passing = [];
@@ -160,7 +161,7 @@ fn a_thread_that_goes_on_after_the_wall_time_has_an_end() {
         ..Job::new(
             "export default async (_, host) => {
                await host.wait();
-               await new Promise((done) => isotape.startTimer(done, 100));
+               await new Promise((done) => setTimeout(done, 100));
                return 'finished';
              }",
         )
@@ -241,7 +242,7 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
 fn a_leaked_program_keeps_what_it_wrote() {
     let report = lost(
         LONG,
-        "isotape.write(1, 'before'); new Array(2 ** 28).fill(0)",
+        "isotape.write('stdout', 'before'); new Array(2 ** 28).fill(0)",
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
@@ -253,10 +254,10 @@ fn a_leaked_program_keeps_what_it_wrote() {
 fn running_out_of_heap_inside_a_write_ends_the_run() {
     let report = lost(
         LONG,
-        "isotape.write(1, 'before');
+        "isotape.write('stdout', 'before');
          const long = 'ab'.repeat(2 ** 27), a = [];
          for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
-         isotape.write(1, long)",
+         isotape.write('stdout', long)",
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
@@ -394,16 +395,13 @@ fn no_words_of_a_program_end_the_process() {
                promise.constructor = {{ [Symbol.species]: Species }};
                promise.then(() => 1, () => 1);
              }}
-             await new Promise((done) => isotape.startTimer(done, 0));
-             export default 'alive'"
+             export default 1"
         );
-        hostile_job(&Job::new(&left)).assert_value("\"alive\"");
         for code in [
+            left,
             format!("throw ({thrown})"),
             format!("Promise.reject({thrown}); await new Promise(() => {{}})"),
-            format!(
-                "isotape.startTimer(() => {{ throw ({thrown}) }}, 0); await new Promise(() => {{}})"
-            ),
+            format!("setTimeout(() => {{ throw ({thrown}) }}, 0); await new Promise(() => {{}})"),
         ] {
             let ended = hostile_job(&Job::new(&code));
             assert!(matches!(ended.outcome, Outcome::Error(_)), "{ended:?}");
@@ -602,17 +600,30 @@ fn a_large_value_counts_toward_its_own_limit_only() {
 /// The same for output: a text on its way there takes up to three times its length.
 #[test]
 fn large_output_counts_toward_its_own_limit_only() {
-    let mut service = Service::new();
-    let mut ended = service.run(&Job {
-        heap_mib: 512,
-        output_bytes: 300 << 20,
-        ..Job::script("isotape.write(1, 'x'.repeat(95e6)); 'done'")
-    });
-    // First, so that no failure prints it.
-    let written = std::mem::take(&mut ended.stdout);
-    ended.assert_value("\"done\"");
-    assert_eq!(written.len(), 95_000_000);
-    service.close().assert_quiet();
+    for (source, length) in [
+        (
+            "isotape.write('stdout', 'x'.repeat(95e6)); 'done'",
+            95_000_000,
+        ),
+        ("console.log('x'.repeat(95e6)); 'done'", 95_000_001),
+        // Grows step by step.
+        (
+            "const text = 'x'.repeat(1e6); console.log(...Array(150).fill(text)); 'done'",
+            150_000_150,
+        ),
+    ] {
+        let mut service = Service::new();
+        let mut ended = service.run(&Job {
+            heap_mib: 512,
+            output_bytes: 300 << 20,
+            ..Job::script(source)
+        });
+        // First, so that no failure prints it.
+        let written = std::mem::take(&mut ended.stdout);
+        ended.assert_value("\"done\"");
+        assert_eq!(written.len(), length);
+        service.close().assert_quiet();
+    }
 }
 
 /// A function of 4000 branches takes the optimizing compiler of V8 about 50 MiB. That counts, and fits.
@@ -693,10 +704,10 @@ fn what_a_timer_returns_is_not_kept() {
            let left = 200;
            const tick = () => {
              if (--left === 0) return done('done');
-             isotape.startTimer(tick, 0);
+             setTimeout(tick, 0);
              return new Uint8Array(1 << 20);
            };
-           isotape.startTimer(tick, 0);
+           setTimeout(tick, 0);
          })",
     );
     report.assert_value("\"done\"");
@@ -867,9 +878,9 @@ fn endless_programs_reach_the_wall_time() {
         "(function f() { Promise.resolve().then(f) })()",
         "/^(a+)+$/.test('a'.repeat(40) + 'b')",
         "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)",
-        "new Promise(() => isotape.startTimer(() => {}, 1e9))",
-        "new Promise(() => isotape.startTimer(() => {}, 0, true))",
-        "new Promise(() => (function f() { isotape.startTimer(f, 0) })())",
+        "new Promise(() => setTimeout(() => {}, 1e9))",
+        "new Promise(() => setInterval(() => {}, 0))",
+        "new Promise(() => (function f() { setTimeout(f, 0) })())",
     ] {
         hostile(SHORT, source).assert_limit("wall");
     }
@@ -881,7 +892,7 @@ fn endless_programs_reach_the_wall_time() {
 fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
     let report = lost(
         SHORT,
-        "isotape.write(1, 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
+        "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
     );
     report.assert_limit("wall");
     assert_eq!(report.stdout, b"before");
@@ -894,7 +905,7 @@ fn filling_random_bytes_in_a_loop_can_be_stopped() {
     let report = hostile(
         SHORT,
         "const bytes = new Uint8Array(4 << 20);
-         while (true) try { isotape.fillRandom(bytes) } catch {}",
+         while (true) try { crypto.getRandomValues(bytes) } catch {}",
     );
     report.assert_limit("wall");
 }
@@ -905,7 +916,7 @@ fn filling_one_huge_array_with_random_bytes_can_be_stopped() {
     hostile_job(&Job {
         buffers_mib: 1024,
         wall_ms: SHORT,
-        ..Job::script("isotape.fillRandom(new Uint8Array(2 ** 30))")
+        ..Job::script("crypto.getRandomValues(new Uint8Array(2 ** 30))")
     })
     .assert_limit("wall");
 }
@@ -951,7 +962,7 @@ fn a_poisoned_global_does_not_reach_the_next_program() {
 #[test]
 fn reading_an_error_runs_no_guest_code() {
     // Each trap would write if it ran, and then never return.
-    const TRAP: &str = "const trap = () => { isotape.write(2, 'ran'); while (true) {} };";
+    const TRAP: &str = "const trap = () => { isotape.write('stderr', 'ran'); while (true) {} };";
     for (source, message) in [
         (
             "throw new Proxy({}, { get: trap, has: trap, getPrototypeOf: trap, ownKeys: trap,
@@ -1032,7 +1043,7 @@ fn a_huge_error_is_not_copied_out() {
 /// would write and then never return.
 #[test]
 fn reading_the_result_runs_no_guest_code() {
-    const TRAP: &str = "const trap = () => { isotape.write(2, 'ran'); while (true) {} };
+    const TRAP: &str = "const trap = () => { isotape.write('stderr', 'ran'); while (true) {} };
          const set = (o, key) => Object.defineProperty(o, key, { get: trap, set: trap });";
     for (source, value) in [
         ("({ toJSON: 1, valueOf: 2, a: 1 })", r#"{"toJSON":1,"valueOf":2,"a":1}"#),
@@ -1108,11 +1119,27 @@ fn reading_the_result_runs_no_guest_code() {
         ("set(Array.prototype, 1); [0, , 2]", "`[1]` "),
         // V8 stops JavaScript in a getter, but not its own functions or ours.
         (
-            "Object.defineProperty({}, 'a', { get: isotape.now, enumerable: true })",
+            "Object.defineProperty({}, 'a', { get: performance.now, enumerable: true })",
             "`a` is a getter",
         ),
         (
-            "Object.defineProperty({}, 'a', { get: isotape.write.bind(null, 2, 'ran'), enumerable: true })",
+            "Object.defineProperty({}, 'a', { get: isotape.write.bind(null, 'stderr', 'ran'), enumerable: true })",
+            "`a` is a getter",
+        ),
+        (
+            "Object.defineProperty({}, 'a', { get: console.error.bind(null, 'ran'), enumerable: true })",
+            "`a` is a getter",
+        ),
+        (
+            "Object.defineProperty({}, 'a', { get: setTimeout.bind(null, trap), enumerable: true })",
+            "`a` is a getter",
+        ),
+        (
+            "Object.defineProperty({}, 'a', { get: queueMicrotask.bind(null, trap), enumerable: true })",
+            "`a` is a getter",
+        ),
+        (
+            "Object.defineProperty({}, 'a', { get: isotape.onUnhandledRejection.bind(null, trap), enumerable: true })",
             "`a` is a getter",
         ),
     ] {
@@ -1164,7 +1191,7 @@ fn a_value_may_be_as_large_as_the_limit_and_no_larger() {
 fn a_thenable_result_is_not_called() {
     let report = hostile(
         LONG,
-        "({ then() { isotape.write(2, 'ran'); while (true) {} }, a: 1 })",
+        "({ then() { isotape.write('stderr', 'ran'); while (true) {} }, a: 1 })",
     );
     report.assert_error("TypeError: `then` is a function.");
     assert_eq!(report.stderr, b"");
@@ -1176,8 +1203,8 @@ fn a_thenable_result_is_not_called() {
 fn output_over_the_limit_is_dropped_and_said_so() {
     let report = hostile(
         LONG,
-        "for (let i = 0; i < 5000; i++) { isotape.write(1, 'x'.repeat(1000)); isotape.write(2, 'é') }
-         isotape.write(1, new Uint8Array(1 << 21)); 'done'",
+        "for (let i = 0; i < 5000; i++) { isotape.write('stdout', 'x'.repeat(1000)); isotape.write('stderr', 'é') }
+         isotape.write('stdout', new Uint8Array(1 << 21)); 'done'",
     );
     report.assert_value("\"done\"");
     assert!(report.truncated);
@@ -1189,9 +1216,9 @@ fn output_over_the_limit_is_dropped_and_said_so() {
 fn output_that_is_dropped_takes_no_heap() {
     let report = hostile(
         LONG,
-        "isotape.write(1, 'x'.repeat(1 << 21));
+        "isotape.write('stdout', 'x'.repeat(1 << 21));
          const parts = Array.from('abcdefgh', (c) => c.repeat(20 << 20));
-         for (const part of parts) isotape.write(2, part);
+         for (const part of parts) isotape.write('stderr', part);
          parts.length",
     );
     report.assert_value("8");
@@ -1200,37 +1227,482 @@ fn output_that_is_dropped_takes_no_heap() {
 
 #[test]
 fn an_endless_flood_of_output_reaches_the_wall_time() {
-    let report = hostile(SHORT, "while (true) isotape.write(1, 'x'.repeat(1000))");
+    let report = hostile(
+        SHORT,
+        "while (true) isotape.write('stdout', 'x'.repeat(1000))",
+    );
     report.assert_limit("wall");
 }
 
 #[test]
 fn one_timer_too_many_throws() {
-    let report = hostile(LONG, "while (true) isotape.startTimer(() => {}, 1e6)");
-    report.assert_error("RangeError: isotape.startTimer: 10000 timers");
+    let report = hostile(LONG, "while (true) setTimeout(() => {}, 1e6)");
+    report.assert_error("RangeError: setTimeout: 10000 timers");
     // Cleared ones do not count.
     let report = hostile(
         LONG,
-        "for (let i = 0; i < 30000; i++) isotape.clearTimer(isotape.startTimer(() => {}, 1e6)); 1",
+        "for (let i = 0; i < 30000; i++) clearTimeout(setTimeout(() => {}, 1e6)); 1",
     );
     report.assert_value("1");
 }
 
+// What a program finds. What it does when nobody is hostile is in the tests of `isotape-core`.
+
+/// Every way a program could get its code to run while `console` makes text of a value.
 #[test]
-fn operations_convert_nothing_and_refuse_what_they_do_not_take() {
+fn console_runs_no_guest_code() {
+    const TRAP: &str = "const { log } = console;
+         const trap = () => { isotape.write('stderr', 'ran'); while (true) {} };
+         const how = { __proto__: null, get: trap, set: trap, enumerable: true };
+         const set = (o, key) => Object.defineProperty(o, key, how);";
+    for (source, said) in [
+        ("log(set({}, 'a'), set([1, 2], 0))", "{ a: [Getter/Setter] } [ [Getter/Setter], 2 ]"),
+        (
+            "const all = new Proxy({}, { get: () => trap });
+             log(new Proxy({}, all), [new Proxy(() => {}, all)], { a: new Proxy([], all) },
+                 { __proto__: { a: 1 } })",
+            "[Proxy] [ [Proxy] ] { a: [Proxy] } {}",
+        ),
+        (
+            "log(Object.create(new Proxy({}, { get: trap, getPrototypeOf: trap })))",
+            "{}",
+        ),
+        (
+            "for (const key of ['0', 'value', 'get', 'length', 'name', 'constructor', 'toJSON', 'then'])
+               set(Object.prototype, key);
+             log({ __proto__: null, a: 1 }, [, 1], () => {})",
+            "[Object: null prototype] { a: 1 } [ <1 empty>, 1 ] [Function (anonymous)]",
+        ),
+        (
+            "const own = { toString: trap, valueOf: trap, toJSON: trap, inspect: trap,
+                           [Symbol.toPrimitive]: trap };
+             set(own, Symbol.toStringTag); log(own)",
+            "{ toString: [Function: trap], valueOf: [Function: trap], toJSON: [Function: trap], \
+             inspect: [Function: trap], [Symbol(Symbol.toPrimitive)]: [Function: trap], \
+             [Symbol(Symbol.toStringTag)]: [Getter/Setter] }",
+        ),
+        (
+            "class C { get [Symbol.toStringTag]() { return trap() } static get name() { return trap() } }
+             log([C], new Map([[1, 2]]), new Set([3]), new Date(0), 5n, Symbol('s'));",
+            "[ [Function (anonymous)] ] Map(1) { 1 => 2 } Set(1) { 3 } 1970-01-01T00:00:00.000Z 5n Symbol(s)",
+        ),
+        (
+            "const values = [new Map([[1, 2]]), new Date(0), 5n, 1.5, [1], 'a', Symbol('s'), /a/,
+                             Promise.resolve(1), new Uint8Array(1)];
+             const [a, b, c, d, e, f, g, h, i, j] = values;
+             Map.prototype.entries = Map.prototype[Symbol.iterator] = Set.prototype.values = trap;
+             Date.prototype.toISOString = BigInt.prototype.toString = Number.prototype.toString = trap;
+             Array.prototype.join = Array.prototype[Symbol.iterator] = Object.keys = Reflect.ownKeys = trap;
+             String.prototype.replace = Symbol.prototype.toString = RegExp.prototype.toString = trap;
+             set(Map.prototype, 'size'); set(RegExp.prototype, 'source'); set(Promise.prototype, 'then');
+             set(Symbol.prototype, 'description'); set(Uint8Array.prototype, 'length');
+             log(a, b, c, d, e, f, g, h, i, j)",
+            "Map(1) { 1 => 2 } 1970-01-01T00:00:00.000Z 5n 1.5 [ 1 ] a Symbol(s) RegExp /a/ \
+             Promise { 1 } Uint8Array(1) [ 0 ]",
+        ),
+        (
+            "Error.prepareStackTrace = trap;
+             const e = new Error('m'); set(e, 'name'); set(e, 'cause'); set(e, 'stack');
+             log([e, set(new Error('n'), 'message')])",
+            "[ [m], [Error: <an error whose message cannot be read without running its code>] ]",
+        ),
+        // Ours are native, and V8 enters native functions also where it stops JavaScript.
+        (
+            "log(Object.defineProperty({}, 'a', { get: console.error.bind(null, 'ran'), enumerable: true }))",
+            "{ a: [Getter/Setter] }",
+        ),
+        (
+            "globalThis.log = 1; console.log = trap; globalThis.isotape = { write: trap }; log({ a: 1 })",
+            "{ a: 1 }",
+        ),
+    ] {
+        let ended = hostile(LONG, &format!("{TRAP} {source}; 1"));
+        ended.assert_value("1");
+        assert_eq!(String::from_utf8_lossy(&ended.stderr), "", "{source}");
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), format!("{said}\n"), "{source}");
+    }
+}
+
+/// `a` in a list of a hundred, that a hundred times, and so on: a small thing with an endless text.
+const ENDLESS: &str = "let a = ['x']; for (let i = 0; i < 6; i++) a = new Array(100).fill(a);";
+
+#[test]
+fn console_stays_within_the_limits() {
+    let ended = hostile(
+        LONG,
+        &format!("{ENDLESS} console.log(a); console.error(a); 1"),
+    );
+    ended.assert_value("1");
+    assert!(ended.truncated);
+    assert_eq!(ended.stdout.len() + ended.stderr.len(), 1 << 20);
+
+    // With room for all of it, time is the limit. One such object is shown too soon on a fast machine.
+    let many = "console.log(...new Array(50).fill({ a, b: [a, a], c: [a] }))";
+    for (source, limit) in [
+        (format!("{ENDLESS} {many}"), "wall"),
+        ("while (true) console.log({ a: 1 }, ['b'])".into(), "wall"),
+        ("while (true) console.log()".into(), "wall"),
+        ("console.log(1n << (2n ** 27n))".into(), "wall"),
+    ] {
+        let ended = hostile_job(&Job {
+            wall_ms: SHORT,
+            output_bytes: (1 << 29) - 24,
+            ..Job::script(&source)
+        });
+        ended.assert_limit(limit);
+    }
+}
+
+#[test]
+fn console_at_the_heap_limit_ends_the_run_and_nothing_else() {
+    for source in [
+        "const a = []; while (true) { a.push({ x: 'a'.repeat(99) }); if (a.length % 999 === 0) console.log(a.slice(-99)) }",
+        "const m = new Map(); for (let i = 0; ; i++) { m.set(i, {}); if (i % 9999 === 0) console.log(m) }",
+        "const o = {}; for (let i = 0; ; i++) { o['k' + i] = i; if (i % 99999 === 0) console.log(o) }",
+    ] {
+        hostile(LONG, source).assert_limit("memory");
+    }
+}
+
+#[test]
+fn timers_stay_within_the_limits() {
+    for (source, limit) in [
+        // What a timer holds is on the heap of the program.
+        (
+            "while (true) setTimeout(() => {}, 1e6, new Array(1e4).fill(0.5))",
+            "memory",
+        ),
+        ("while (true) queueMicrotask(() => {})", "memory"),
+        ("(function f() { queueMicrotask(f) })()", "wall"),
+        (
+            "new Promise(() => { for (let i = 0; i < 9999; i++) setInterval(() => {}, 0) })",
+            "wall",
+        ),
+        (
+            "while (true) clearInterval(setInterval(() => {}, 0))",
+            "wall",
+        ),
+        (
+            "setTimeout(() => {}, { valueOf() { while (true); } })",
+            "wall",
+        ),
+        ("clearTimeout({ valueOf() { while (true); } })", "wall"),
+    ] {
+        let wall_ms = if limit == "wall" { SHORT } else { LONG };
+        hostile(wall_ms, source).assert_limit(limit);
+    }
+    // The number is asked for while no borrow of ours is open.
     let report = hostile(
         LONG,
-        "const trap = () => { while (true) {} };
-         const bad = { toString: trap, valueOf: trap, [Symbol.toPrimitive]: trap };
-         const errors = [];
-         for (const [name, ...args] of [
-           ['write', bad, 'x'], ['write', 1, bad], ['write', 3, 'x'], ['write'],
-           ['fillRandom', bad], ['fillRandom', new ArrayBuffer(8)], ['fillRandom'],
-           ['startTimer', bad, 1], ['startTimer', trap, bad], ['startTimer', trap, NaN],
-           ['startTimer', trap, -1], ['startTimer', trap, 1e300], ['sharedBytes', bad],
-         ]) try { isotape[name](...args); errors.push(name) } catch (e) { errors.push(e.name) }
-         isotape.clearTimer(bad); isotape.clearTimer(-1); isotape.clearTimer(4e9);
-         [new Set(errors).size, errors[0], isotape.sharedBytes('none') === undefined]",
+        "const seen = [], again = (n) => ({ valueOf() { if (n) setTimeout(() => seen.push(n), again(n - 1)); return 0 } });
+         setTimeout(() => seen.push('last'), again(50)); clearTimeout({ valueOf: () => setTimeout(() => {}, 0) });
+         new Promise((done) => setTimeout(() => done(seen.length), 1))",
     );
-    report.assert_value("[1,\"TypeError\",true]");
+    report.assert_value("51");
+}
+
+/// A stopped program gets no other turn: not by a timer that is due, nor by one it starts on its way
+/// out.
+#[test]
+fn no_timer_fires_once_the_program_is_stopped() {
+    const DUE: &str =
+        "setTimeout(() => console.log('late'), 0); setInterval(() => console.log('late'), 0);";
+    for source in [
+        "Promise.resolve().then(() => { while (true); })",
+        "Promise.resolve().then(() => { try { while (true); } finally { setTimeout(() => console.log('late'), 0) } })",
+        "(async () => { while (true) try { while (true); } catch {} finally { await 0; console.log('late') } })()",
+        "const all = []; while (true) all.push([])",
+    ] {
+        let limit = if source.contains("all.push") {
+            "memory"
+        } else {
+            "wall"
+        };
+        let wall_ms = if limit == "wall" { SHORT } else { LONG };
+        let ended = hostile(wall_ms, &format!("{DUE} {source}; new Promise(() => {{}})"));
+        ended.assert_limit(limit);
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), "", "{source}");
+    }
+
+    // `console` is silent in a stopped program, so a loop has to tell: a timer that came after the stop
+    // would keep the thread, and the process with it.
+    hostile(
+        SHORT,
+        "setTimeout(() => { while (true); }, 0); Promise.resolve().then(() => { while (true); });
+         new Promise(() => {})",
+    )
+    .assert_limit("wall");
+
+    // Stopped inside the callback of one timer while others are due.
+    let ended = hostile(
+        SHORT,
+        "for (let i = 0; i < 3; i++) setTimeout(() => { console.log(i); while (true); }, 0);
+         new Promise(() => {})",
+    );
+    ended.assert_limit("wall");
+    assert_eq!(ended.stdout, b"0\n");
+}
+
+#[test]
+fn a_program_with_only_timers_left_ends_at_its_wall_limit() {
+    for source in [
+        "setTimeout(() => console.log('late'), 1e6)",
+        // Longer than any program lives.
+        "setInterval(() => console.log('late'), Infinity)",
+        "for (let i = 0; i < 10000; i++) setTimeout(() => console.log('late'), 1e6 + i)",
+    ] {
+        // Waiting takes no processor time. Little of it, so that turning in circles would show.
+        let ended = hostile_job(&Job {
+            wall_ms: 2000,
+            cpu_ms: 1000,
+            ..Job::script(&format!("{source}; new Promise(() => {{}})"))
+        });
+        ended.assert_limit("wall");
+        assert_eq!(ended.stdout, b"");
+    }
+    // Nothing waits for timers when the result is there.
+    hostile(
+        LONG,
+        "setInterval(() => {}, 0); setTimeout(() => {}, 1e6); 1",
+    )
+    .assert_value("1");
+}
+
+#[test]
+fn a_flood_of_output_is_cut_at_its_limit() {
+    for write in [
+        "console.log('é'.repeat(1000))",
+        "console.error(big)",
+        "isotape.write('stdout', big)",
+        "isotape.write('stderr', bytes)",
+        "isotape.write('stdout', new Uint8Array(bytes.buffer, 1, 7))",
+    ] {
+        // Enough for the smallest of them to pass the limit, however slow the machine is. Floods without
+        // an end are in `an_endless_flood_of_output_reaches_the_wall_time`.
+        let ended = hostile(
+            LONG,
+            &format!(
+                "const big = 'x'.repeat(1 << 24), bytes = new Uint8Array(32 << 20).fill(120);
+                 for (let i = 0; i < 200000; i++) {write}; 1"
+            ),
+        );
+        ended.assert_value("1");
+        assert!(ended.truncated, "{write}");
+        let kept = ended.stdout.len() + ended.stderr.len();
+        // A character that does not fit whole is left out.
+        assert!(((1 << 20) - 1..=1 << 20).contains(&kept), "{write}: {kept}");
+    }
+}
+
+#[test]
+fn bytes_and_text_stay_within_the_limits() {
+    for (source, limit) in [
+        (
+            "const bytes = new Uint8Array(32 << 20).fill(97), all = [];
+             while (true) all.push(new TextDecoder().decode(bytes))",
+            "memory",
+        ),
+        (
+            "const bytes = new Uint8Array(4 << 20).fill(255);
+             while (true) new TextDecoder().decode(bytes)",
+            "wall",
+        ),
+        (
+            "const text = 'é'.repeat(8 << 20), encoder = new TextEncoder(); while (true) encoder.encode(text)",
+            "wall",
+        ),
+        ("while (true) new TextDecoder()", "wall"),
+    ] {
+        let wall_ms = if limit == "wall" { SHORT } else { LONG };
+        hostile(wall_ms, source).assert_limit(limit);
+    }
+    hostile(LONG, "new TextEncoder().encode('é'.repeat(40 << 20))")
+        .assert_error("RangeError: Array buffer allocation failed");
+}
+
+/// Code of the program that runs between a look at the arguments and the work on them.
+#[test]
+fn bytes_that_go_away_under_an_operation_are_not_touched() {
+    let report = hostile(
+        LONG,
+        "const make = () => new Uint8Array(1 << 20).fill(97), out = [];
+         let bytes = make();
+         const take = () => { bytes.buffer.transfer(0); new Array(1e5).fill(0.5); return 'xyz' };
+         out.push(new TextDecoder().decode(bytes, { get stream() { take(); return true } }).length);
+         bytes = make();
+         out.push(new TextEncoder().encodeInto({ toString: take }, bytes).written);
+         bytes = make();
+         const decoder = new TextDecoder();
+         out.push(decoder.decode(bytes, { get stream() { decoder.decode(new Uint8Array([0xe2]), { stream: true }); return false } }).length);
+         class Mine extends TextDecoder { constructor() { super({ toString() { return 'utf8' } }, { get fatal() { return {} } }) } }
+         out.push(new Mine().fatal);
+         out",
+    );
+    report.assert_value("[0,0,1048577,true]");
+}
+
+#[test]
+fn handlers_cannot_keep_a_run_from_its_end() {
+    for (source, limit) in [
+        (
+            "isotape.onUnhandledRejection(() => { while (true); }); Promise.reject(1); 0",
+            "wall",
+        ),
+        (
+            "isotape.onUnhandledRejection(() => { Promise.reject(1) }); Promise.reject(1); 0",
+            "wall",
+        ),
+        (
+            "const set = () => { isotape.onUnhandledRejection(() => { set(); Promise.reject(1) }) }; set(); Promise.reject(1); 0",
+            "wall",
+        ),
+        (
+            "const all = []; isotape.onUnhandledRejection((_, promise) => { all.push(promise, new Array(999)); Promise.reject(1) }); Promise.reject(1); 0",
+            "memory",
+        ),
+        (
+            "isotape.onMissingImport(() => { while (true); }); import('x')",
+            "wall",
+        ),
+    ] {
+        let wall_ms = if limit == "wall" { SHORT } else { LONG };
+        hostile(wall_ms, source).assert_limit(limit);
+    }
+    for (source, error) in [
+        (
+            "isotape.onUnhandledRejection((e) => { throw new RangeError('mine ' + e) }); Promise.reject(1); 0",
+            "RangeError: mine 1",
+        ),
+        (
+            "isotape.onUnhandledRejection(() => { isotape.onUnhandledRejection(() => { throw new Error('new') }) });
+             Promise.reject(1); Promise.reject(2); 0",
+            "Error: new",
+        ),
+        // It calls itself until the stack is full.
+        (
+            "isotape.onMissingImport((name) => { import(name) }); import('x').catch(() => {})",
+            "RangeError: Maximum call stack size exceeded",
+        ),
+    ] {
+        hostile(LONG, source).assert_error(error);
+    }
+}
+
+/// The way of the client: an argument of the command, and nothing a program can see.
+#[test]
+fn only_a_shared_process_has_coarse_clocks() {
+    const FINE: &str = "let fine = 0;
+         for (let i = 0; i < 1000; i++) {
+           if (Temporal.Now.instant().epochNanoseconds % 100000n) fine++;
+           const now = performance.now(); if (Math.round(now * 10) / 10 !== now) fine++;
+         }
+         fine > 0";
+    for shared in [false, true] {
+        let mut command = service::command();
+        if shared {
+            command.arg("--shared-process");
+        }
+        let mut service = Service::with(command);
+        let ended = service.run(&Job::script(FINE));
+        ended.assert_value(if shared { "false" } else { "true" });
+        service.close().assert_quiet();
+    }
+}
+
+#[test]
+fn the_time_zone_is_always_utc() {
+    hostile(
+        LONG,
+        "[new Date(0).getTimezoneOffset(), (1234.5).toLocaleString(),
+          Intl.DateTimeFormat().resolvedOptions().timeZone]",
+    )
+    .assert_value(r#"[0,"1,234.5","UTC"]"#);
+}
+
+/// V8 asks what left a job for its text, and a stop in there reaches no caller of V8's.
+#[test]
+fn a_program_stopped_in_the_text_of_what_it_threw_runs_no_other_job() {
+    for source in [
+        "queueMicrotask(() => { throw { toString() { while (true); } } });
+         queueMicrotask(() => { console.log('late'); while (true); })",
+        "queueMicrotask(() => { throw { toString() { while (true); } } });
+         queueMicrotask(function next() { queueMicrotask(next) })",
+        // No built-in here that would throw in a stopped program.
+        "queueMicrotask(() => { throw { toString() { while (true); } } });
+         queueMicrotask(() => { while (true); })",
+        "queueMicrotask(() => { throw { toString() { while (true); } } });
+         (function next() { Promise.resolve().then(next) })()",
+        "const all = [];
+         queueMicrotask(() => { throw { toString() { while (true) all.push([]) } } });
+         queueMicrotask(() => { while (true) all.push([]) })",
+        "const all = [];
+         queueMicrotask(() => { throw { toString() { while (true) all.push([]) } } });
+         queueMicrotask(() => { console.log('late'); while (true) all.push([]) })",
+    ] {
+        let limit = if source.contains("all.push") {
+            "memory"
+        } else {
+            "wall"
+        };
+        let wall_ms = if limit == "wall" { SHORT } else { LONG };
+        let ended = hostile(wall_ms, source);
+        ended.assert_limit(limit);
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), "", "{source}");
+    }
+}
+
+/// V8's own functions still run as jobs then: V8 does not look for the stop before them. The limits hold
+/// for them as before, and the program has all of its time for them.
+#[test]
+fn limits_go_on_after_an_exception_that_left_a_job() {
+    const LEFT: &str = "queueMicrotask(() => { throw new Error('left') });";
+    let ended = Service::new().run(&Job {
+        heap_mib: 16,
+        ..Job::script(&format!(
+            "{LEFT} queueMicrotask(JSON.parse.bind(null, '[' + '[],'.repeat(2 ** 21) + '0]'))"
+        ))
+    });
+    ended.assert_limit("memory");
+    // Busy for longer than a program has to stop once it reached a limit.
+    let ended = hostile(
+        LONG,
+        &format!(
+            "{LEFT} const parse = JSON.parse.bind(null, '[' + '0,'.repeat(2 ** 20) + '0]');
+             for (let i = 0; i < 500; i++) queueMicrotask(parse)"
+        ),
+    );
+    ended.assert_error("Error: left");
+}
+
+/// As after an exception in a timer: no other JavaScript of the program runs, and it asks the service
+/// for nothing more. Only what makes text of a thrown object runs, such as its `toString`: V8 calls it
+/// before we hear of it.
+#[test]
+fn nothing_runs_after_an_exception_that_left_a_job() {
+    const LEFT: &str = "const boom = () => { throw new Error('left') }, promise = Promise.resolve();
+         promise.constructor = { [Symbol.species]: class { constructor(give) { give(boom, boom) } } };
+         promise.then(() => 1);";
+    for thrown in ["queueMicrotask(() => { throw new Error('left') });", LEFT] {
+        for then in [
+            "queueMicrotask(() => { console.log('late'); host.record(1) })",
+            // No JavaScript, so V8 does not look for the stop before it.
+            "queueMicrotask(console.log.bind(null, 'late')); queueMicrotask(host.record.bind(null, 1))",
+            "(function next() { queueMicrotask(next) })()",
+            "Promise.reject(new Error('later'))",
+        ] {
+            let mut service = Service::new();
+            service.start(&Job {
+                host: &["record"],
+                ..Job::new(&format!(
+                    "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
+                ))
+            });
+            let first = service.next();
+            let Message::Ended(_, ended) = first else {
+                panic!("{first:?}: {thrown} {then}");
+            };
+            ended.assert_error("Error: left");
+            assert_eq!(ended.stdout, b"", "{thrown} {then}");
+        }
+    }
 }

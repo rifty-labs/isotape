@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use isotape_protocol::Usage;
 
 use crate::malloc::Account;
-use crate::outcome::Limit;
+use crate::outcome::{GuestError, Limit};
 use crate::program::Answer;
 use crate::sys::ThreadClock;
 use crate::watchdog;
@@ -39,6 +39,9 @@ pub(crate) struct Control {
 #[derive(Default)]
 struct State {
     phase: Phase,
+    /// What left a job. The program is told to stop, but V8's own functions still run as jobs, so its
+    /// limits go on and go before it.
+    thrown: Option<GuestError>,
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<(u32, Answer)>,
@@ -81,11 +84,20 @@ pub(crate) enum Stop {
 }
 
 /// What the end of a run says beside its result.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct Finish {
     pub(crate) stopped: Option<Stop>,
+    /// What left a job, if nothing stopped the run.
+    pub(crate) thrown: Option<GuestError>,
     /// `None` if no guest code has run.
     pub(crate) usage: Option<Usage>,
+}
+
+impl Finish {
+    /// Whether the run did not come to its own end.
+    pub(crate) fn is_early(&self) -> bool {
+        self.stopped.is_some() || self.thrown.is_some()
+    }
 }
 
 /// What [`Control::look`] found.
@@ -163,7 +175,19 @@ impl Control {
         true
     }
 
-    /// Whether the run was told to stop.
+    /// An exception has left a job, on the run's own thread. Others are waiting, and none may run
+    /// JavaScript.
+    pub(crate) fn fail(&self, thrown: GuestError) {
+        let mut state = self.lock();
+        state.thrown.get_or_insert(thrown);
+        self.is_stopped.store(true, Ordering::Relaxed);
+        // Also if the run was stopped before: V8 forgets that when it asks what was thrown for its text.
+        if let Some(isolate) = &state.isolate {
+            isolate.terminate_execution();
+        }
+    }
+
+    /// Whether the program was told to stop.
     pub(crate) fn is_stopped(&self) -> bool {
         self.is_stopped.load(Ordering::Relaxed)
     }
@@ -208,7 +232,7 @@ impl Control {
             (Phase::Finished, _) => return None,
             (Phase::Stopped { why, .. }, _) => Some(why),
             // The watchdog was not quick enough.
-            (Phase::Running, Some(_)) if self.memory.is_over() => Some(Stop::Limit(Limit::Memory)),
+            (Phase::Running, _) if self.memory.is_over() => Some(Stop::Limit(Limit::Memory)),
             (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
                 Some(Stop::Limit(Limit::Wall))
             }
@@ -276,8 +300,10 @@ impl State {
         // They may be large, and nobody takes them any more.
         self.answers = VecDeque::new();
         let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        let thrown = self.thrown.take().filter(|_| stopped.is_none());
         Finish {
             stopped,
+            thrown,
             usage: usage.map(|(wall, cpu)| Usage {
                 wall_ms: ms(wall),
                 cpu_ms: ms(cpu),
@@ -301,6 +327,30 @@ mod tests {
         control.stop(Stop::Cancelled);
         let finish = control.finish().unwrap();
         assert_eq!(finish.stopped, Some(Stop::Limit(Limit::Memory)));
+    }
+
+    #[test]
+    fn a_limit_goes_before_an_exception_that_left_a_job() {
+        crate::engine::start(crate::engine::abort);
+        let ends = |wall_time, cpu_time, stop: Option<Stop>| {
+            let control = Control::new(wall_time, cpu_time, Account::default());
+            let isolate = &mut v8::Isolate::new(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            control.fail(GuestError::ours("Error", "left a job".into()));
+            if let Some(stop) = stop {
+                control.stop(stop);
+            }
+            let finish = control.finish().unwrap();
+            assert_eq!(finish.thrown.is_some(), finish.stopped.is_none());
+            finish.stopped
+        };
+        const NO_LIMIT: Duration = Duration::MAX;
+        let (wall, cpu) = (Stop::Limit(Limit::Wall), Stop::Limit(Limit::Cpu));
+        let memory = Stop::Limit(Limit::Memory);
+        assert_eq!(ends(Duration::ZERO, NO_LIMIT, None), Some(wall));
+        assert_eq!(ends(NO_LIMIT, Duration::ZERO, None), Some(cpu));
+        assert_eq!(ends(NO_LIMIT, NO_LIMIT, Some(memory)), Some(memory));
+        assert_eq!(ends(NO_LIMIT, NO_LIMIT, None), None);
     }
 
     #[test]

@@ -344,10 +344,10 @@ fn rejections_keep_the_original_error() {
         .assert_error("RangeError: lost");
     // From a timer, while the result is still pending.
     run("export default new Promise(() =>
-           isotape.startTimer(() => { Promise.reject(new Error('late')) }, 0))")
+           setTimeout(() => { Promise.reject(new Error('late')) }, 0))")
     .assert_error("Error: late");
     run("export default new Promise(() =>
-           isotape.startTimer(() => { throw new Error('timer') }, 0))")
+           setTimeout(() => { throw new Error('timer') }, 0))")
     .assert_error("Error: timer");
 }
 
@@ -427,38 +427,32 @@ fn what_cannot_cross_is_refused_with_its_place() {
 }
 
 #[test]
-fn there_is_no_console_yet_and_a_program_hears_about_it() {
-    run("console.log(1)").assert_error("ReferenceError: console is not defined");
-}
-
-#[test]
 fn timers_run_in_the_order_they_are_due() {
-    run("const seen = [], { startTimer, clearTimer } = isotape;
+    run("const seen = [];
          export default new Promise((done) => {
-           startTimer(() => seen.push('first'), 0);
-           startTimer(() => { seen.push('second'); Promise.resolve().then(() => seen.push('job')) }, 0);
-           clearTimer(startTimer(() => seen.push('cleared'), 0));
+           setTimeout(() => seen.push('first'), 0);
+           setTimeout(() => { seen.push('second'); Promise.resolve().then(() => seen.push('job')) }, 0);
+           clearTimeout(setTimeout(() => seen.push('cleared'), 0));
            let left = 3;
-           const id = startTimer(() => {
+           const id = setInterval(() => {
              seen.push(left);
-             if (--left === 0) { clearTimer(id); done(seen) }
-           }, 0, true);
+             if (--left === 0) { clearInterval(id); done(seen) }
+           }, 0);
          })")
     .assert_value(r#"["first","second","job",3,2,1]"#);
 }
 
 #[test]
 fn timers_nobody_waits_for_are_dropped() {
-    run("isotape.startTimer(() => { throw 1 }, 1e6); export default 'done'")
-        .assert_value(r#""done""#);
+    run("setTimeout(() => { throw 1 }, 1e6); export default 'done'").assert_value(r#""done""#);
 }
 
 #[test]
 fn clocks_and_random_numbers_are_real() {
     run(
-        "const a = isotape.now(), b = isotape.now(), random = new Uint8Array(64);
-         isotape.fillRandom(random);
-         export default [a >= 0, b >= a, isotape.timeOrigin() > 1.7e12, new Set(random).size > 8]",
+        "const a = performance.now(), b = performance.now(), random = new Uint8Array(64);
+         crypto.getRandomValues(random);
+         export default [a >= 0, b >= a, performance.timeOrigin > 1.7e12, new Set(random).size > 8]",
     )
     .assert_value("[true,true,true,true]");
 }
@@ -471,8 +465,10 @@ fn random_numbers_differ_between_runs() {
 
 #[test]
 fn output_keeps_its_bytes_and_streams_apart() {
-    let ended = run("isotape.write(1, 'a\\u00e9'); isotape.write(2, 'e');
-         isotape.write(1, new Uint8Array([0, 255, 1]).subarray(1)); export default 1");
+    let ended = run(
+        "isotape.write('stdout', 'a\\u00e9'); isotape.write('stderr', 'e');
+         isotape.write('stdout', new Uint8Array([0, 255, 1]).subarray(1)); export default 1",
+    );
     assert_eq!(ended.stdout, b"a\xc3\xa9\xff\x01");
     assert_eq!(ended.stderr, b"e");
     assert!(!ended.truncated);
@@ -481,7 +477,8 @@ fn output_keeps_its_bytes_and_streams_apart() {
 #[test]
 fn what_is_kept_of_the_output_is_its_beginning() {
     // The é does not fit any more. What comes after it must not take its place.
-    let code = "isotape.write(1, 'a\\u00e9'); isotape.write(1, 'b'); export default 1";
+    let code =
+        "isotape.write('stdout', 'a\\u00e9'); isotape.write('stdout', 'b'); export default 1";
     let runs = program(code).limits(Limits {
         output_bytes: 2,
         ..small()

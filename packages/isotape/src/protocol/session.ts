@@ -1,5 +1,5 @@
 import type { Buffer } from "node:buffer";
-import { ProtocolError } from "./errors.ts";
+import { ProtocolError, ValueError } from "./errors.ts";
 import { cutBody, cutMessage, type Frame, FrameReader } from "./frame.ts";
 import {
   type Answer,
@@ -23,7 +23,7 @@ import {
   writeStart,
 } from "./messages.ts";
 import { type SharedBytesId, writeValue } from "./value.ts";
-import { compose, HEADER_BYTES, MAX_U32 } from "./wire.ts";
+import { compose, HEADER_BYTES, MAX_BODY, MAX_U32, TOO_LARGE } from "./wire.ts";
 
 /** Setup code has no output limit of its own; this is the default of a run. */
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
@@ -46,6 +46,8 @@ interface Work {
   readonly hostCalls: number;
   readonly valueBytes: number;
   readonly outputBytes: number;
+  /** Most bytes of the state it gives. */
+  readonly stateBytes: number;
   /** Most bytes of the last message. */
   readonly endedBytes: number;
   /** Calls without an answer, with the size of their argument. */
@@ -65,7 +67,9 @@ const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "li
  * it cannot cross.
  */
 export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8Array {
-  return compose((writer) => writeValue(writer, input, sharedBytesId)).subarray(HEADER_BYTES);
+  const body = compose((writer) => writeValue(writer, input, sharedBytesId)).subarray(HEADER_BYTES);
+  if (body.length > MAX_BODY) throw new ValueError("", TOO_LARGE);
+  return body;
 }
 
 /**
@@ -81,31 +85,36 @@ export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8
  * brought it; `release` goes after every message that names the object. A run and an object may have
  * the same id and nothing to do with each other.
  *
- * A message of 4 GiB or more is refused with `ValueError`, and nothing has changed then.
+ * A message larger than `MAX_BODY` is refused with `ValueError`, and nothing has changed then.
  */
 export class Session {
   readonly #reader = new FrameReader();
   readonly #sharedBytesId: SharedBytesId;
   readonly #work = new Map<number, Work>();
   readonly #objects = new Set<number>();
-  #lastWork: number;
+  /** The next run gets the id after this one. For tests. */
+  lastRun = 0;
   /** What the worker has said so far. */
   #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
   #leaving = false;
   #broken: { readonly error: unknown } | undefined;
 
-  /**
-   * `sharedBytesId` finds the handles in what host functions return. The first run gets the id after
-   * `lastRun`.
-   */
-  constructor(sharedBytesId: SharedBytesId, lastRun = 0) {
+  /** `sharedBytesId` finds the handles in what host functions return. */
+  constructor(sharedBytesId: SharedBytesId) {
     this.#sharedBytesId = sharedBytesId;
-    this.#lastWork = lastRun;
   }
 
   /** The first frames to write. Others may follow at once, without waiting for the worker. */
   hello(): Frame[] {
     return cutMessage(Kind.hello, 0, compose(writeHello));
+  }
+
+  /** For the tests: the runs the worker owes an end, and what it has sent of each. */
+  get state() {
+    return {
+      partial: this.#reader.partial,
+      runs: [...this.#work].map(([id, { calls, callsSize }]) => ({ id, calls: calls.size, callsSize })),
+    };
   }
 
   /** Whether the worker has been sent this text, these shared bytes or this environment. */
@@ -126,6 +135,7 @@ export class Session {
       hostCalls,
       valueBytes,
       outputBytes,
+      stateBytes: 0,
       endedBytes: valueBytes + outputBytes + ENDED_ROOM,
     };
     return this.#add(work, Kind.start, message, start.input);
@@ -141,6 +151,7 @@ export class Session {
       hostCalls: 0,
       valueBytes: 0,
       outputBytes: PREPARE_OUTPUT_BYTES,
+      stateBytes,
       endedBytes: stateBytes + PREPARE_OUTPUT_BYTES + ENDED_ROOM,
     };
     return this.#add(work, Kind.prepare, message);
@@ -168,6 +179,11 @@ export class Session {
     if (work === undefined || work.cancelled) return undefined;
     work.cancelled = true;
     return empty(Kind.cancel, run);
+  }
+
+  /** The frames of its `start` were not written, and never will be. */
+  forget(run: number): void {
+    this.#work.delete(run);
   }
 
   /** Source text of a program or a module. Runs name it by its id. */
@@ -275,7 +291,8 @@ export class Session {
     // It overtook the pieces of another one, which would stay in memory for good.
     if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
     const ended = readEnded(body, work.valueBytes);
-    const { type } = ended.outcome;
+    const { outcome } = ended;
+    const { type } = outcome;
     if (
       !work.outcomes.has(type) ||
       (type === "cancelled" && !work.cancelled) ||
@@ -285,6 +302,7 @@ export class Session {
       throw new ProtocolError("out-of-order");
     }
     if (ended.stdout.length + ended.stderr.length > work.outputBytes) throw new ProtocolError("too-large");
+    if (outcome.type === "environment" && outcome.state.length > work.stateBytes) throw new ProtocolError("too-large");
     this.#work.delete(id);
     return ended;
   }
@@ -302,10 +320,12 @@ export class Session {
     tail?: Uint8Array,
   ): { readonly run: number; readonly frames: Frame[] } {
     if (this.#leaving) throw new Error("The worker is leaving and takes nothing more");
-    // No run outlives the 2^32 after it. The worker would refuse the id as `run-in-use`.
-    const run = this.#lastWork === MAX_U32 ? 1 : this.#lastWork + 1;
+    let run = this.lastRun;
+    // After 2^32 runs the ids start over, and a long one may still have its own.
+    do run = run === MAX_U32 ? 1 : run + 1;
+    while (this.#work.has(run));
     const frames = cutMessage(kind, run, message, tail);
-    this.#lastWork = run;
+    this.lastRun = run;
     this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false });
     return { run, frames };
   }

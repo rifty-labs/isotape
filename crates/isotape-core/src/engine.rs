@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use crate::isolate;
 use crate::malloc;
@@ -34,6 +34,16 @@ pub const V8_FLAGS: &[&str] = &[
     // V8's own functions, it may lose its thread there, as `Outlet::leaving` says.
     // https://github.com/rifty-labs/isotape/issues/24
     "--no-detect-ineffective-gcs-near-heap-limit",
+    // By default V8 begins a full collection on other threads while the program runs. What dies
+    // after they have looked at it still counts, and right after such a collection V8 compares
+    // with the limit: how fast those threads were decided whether a program that fits was ended.
+    // Without it the program waits while V8 looks at the whole heap, still on several threads.
+    // https://github.com/rifty-labs/isotape/issues/45
+    // Cost: memory. V8 no longer begins a full collection because what survives the young ones, or
+    // the `ArrayBuffer`s, have grown. What died among them often stays until a limit is near, so a
+    // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
+    // Some programs also take more processor time: `bench/README.md` has a hint of how much.
+    "--no-incremental-marking",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
     // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
     "--intl-date-time-pattern-generator-cache-eviction",
@@ -115,10 +125,27 @@ pub fn start(die: fn(&str) -> !) {
 
 /// The process cannot go on.
 pub(crate) fn die(why: &str) -> ! {
+    let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
+    let why = match *doing {
+        Some(doing) => format!("{doing}: {why}"),
+        None => why.into(),
+    };
     match DIE.get() {
-        Some(die) => die(why),
-        None => abort(why),
+        Some(die) => die(&why),
+        None => abort(&why),
     }
+}
+
+/// For the whole process, since V8 has threads of its own that may be the ones to fail.
+static DOING: Mutex<Option<&str>> = Mutex::new(None);
+
+/// If the process ends in `body`, the reason begins with `what`.
+pub(crate) fn while_doing<R>(what: &'static str, body: impl FnOnce() -> R) -> R {
+    let set = |doing| *DOING.lock().unwrap_or_else(PoisonError::into_inner) = doing;
+    set(Some(what));
+    let result = body();
+    set(None);
+    result
 }
 
 /// For [`start`] in a process that does not care how it ends.
@@ -141,7 +168,7 @@ fn broken(_: &str, _: i32, message: &str) {
 /// <https://github.com/rifty-labs/isotape/issues/11>
 ///
 /// A program must not be able to say any of this. V8 prints words of a program only for an exception
-/// that leaves a job of V8's own and that nobody listens to, and in isolates of runs somebody does.
+/// that leaves a job and that nobody listens to, and [`left_a_job`](crate::ops::left_a_job) does.
 ///
 /// Only these texts, one after the other, have that meaning. After any other, V8 may be in any state,
 /// and the process ends at once. So it does too if a new V8 says it differently; a test of
@@ -173,9 +200,7 @@ enum Meaning {
 }
 
 fn meaning(text: &[u8], after_header: bool) -> Meaning {
-    // V8 begins with it, after some of these. The trusted code of a snapshot can get a text of its
-    // own printed. V8 puts a name before that, but a long text comes in pieces, and a piece that
-    // happened to begin with this word would end the process.
+    // V8 begins with it, after some of these.
     let words = text.iter().position(|byte| !b"\n# ".contains(byte));
     let says_fatal = words.is_some_and(|at| text[at..].starts_with(b"Fatal"));
     if after_header && text.starts_with(TOO_LONG) {

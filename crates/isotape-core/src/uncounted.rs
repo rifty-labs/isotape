@@ -7,8 +7,6 @@
 //! the function that closes the rest when a program starts from it. That function holds on to
 //! everything it uses, so nothing the snapshot's source does to the globals can break it.
 
-use crate::run;
-
 /// Gives a function that takes the name of a global and closes it.
 ///
 /// `WebAssembly` becomes an object that is still there for `typeof` and throws at every use,
@@ -79,18 +77,69 @@ pub(crate) fn close_for_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()>
     (scope.add_context_data(context, close) == CLOSER_INDEX).then_some(())
 }
 
-/// Whether the source of a snapshot left the names alone that V8 adds later. V8 does not look
-/// whether a name is taken: the global object would have it twice, we would close one of them,
-/// and a program that deletes that one would get the other.
-pub(crate) fn names_are_free(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
-    let global = scope.get_current_context().global(scope);
-    for name in ADDED_LATE {
-        let name = v8::String::new(scope, name)?;
-        if global.has_own_property(scope, name.into())? {
-            return Some(false);
-        }
+/// Gives a function that finds what the setup did to the names V8 adds only when a program starts: a
+/// text about the first, or `undefined`. It holds the objects V8 will add them to, whatever the setup
+/// puts in their place.
+///
+/// V8 does not look whether a name is taken or an object is frozen. It would have the name twice, we
+/// would close one of them, and a program that deletes that one would get the other; or V8 ends the
+/// process.
+///
+/// A test compares the names with what V8 really adds.
+const WATCHER: &str = r#"
+(() => {
+  "use strict";
+  const { deleteProperty, getOwnPropertyDescriptor, isExtensible, setPrototypeOf } = Reflect;
+  const late = [
+    globalThis, "", "SharedArrayBuffer Temporal WebAssembly",
+    Date.prototype, "Date.prototype", "toTemporalInstant",
+    Error, "Error", "stackTraceLimit",
+    Iterator, "Iterator", "concat zip zipKeyed",
+    Iterator.prototype, "Iterator.prototype", "includes join",
+  ];
+  for (let i = 2; i < late.length; i += 3) late[i] = late[i].split(" ");
+  // V8 gives an error no stack while this is not there. Taken away again before V8 adds its own.
+  Error.stackTraceLimit = 10;
+  return () => {
+    for (let i = 0; i < late.length; i += 3) {
+      const object = late[i], path = late[i + 1], names = late[i + 2];
+      if (!isExtensible(object)) {
+        return `The setup froze or sealed \`${path || "globalThis"}\`. V8 still has to add to it when a ` +
+          `program starts. Do it on first use instead.`;
+      }
+      for (let j = 0; j < names.length; j++) {
+        const property = getOwnPropertyDescriptor(object, names[j]);
+        // Or the setup could add to it by way of `Object.prototype`.
+        if (property !== undefined) setPrototypeOf(property, null);
+        // `Error.stackTraceLimit` has to be as it was made above.
+        if (object === late[6]) {
+          if (property?.value === 10 && property.writable && property.enumerable &&
+            deleteProperty(object, names[j])) continue;
+        } else if (property === undefined) continue;
+        return `The setup ${property === undefined ? "deleted" : "assigned to"} \`${path && path + "."}${names[j]}\`. V8 adds its own when a ` +
+          `program starts, so this cannot be kept. Do it on first use instead.`;
+      }
     }
-    Some(true)
+  };
+})()
+"#;
+
+/// Before the setup runs. For [`late_names_taken`] after it.
+pub(crate) fn watch_late_names<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<v8::Local<'s, v8::Function>> {
+    evaluate(scope, WATCHER)
+}
+
+/// What the setup did that V8 cannot live with, for a person.
+pub(crate) fn late_names_taken(
+    scope: &mut v8::PinScope<'_, '_>,
+    watcher: v8::Local<v8::Function>,
+) -> Option<String> {
+    let undefined = v8::undefined(scope).into();
+    // It throws nothing; without a result the setup was stopped, and that is what counts then.
+    let found = watcher.call(scope, undefined, &[])?;
+    found.is_string().then(|| found.to_rust_string_lossy(scope))
 }
 
 /// Closes the rest in a context that came out of a snapshot.
@@ -104,17 +153,27 @@ pub(crate) fn close_rest(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     Some(())
 }
 
-/// What V8 adds to a context only when it is about to run programs.
+/// What we close of the names V8 adds only when a program starts. [`WATCHER`] has all of them.
 const ADDED_LATE: [&str; 2] = ["SharedArrayBuffer", "WebAssembly"];
 
 /// Nothing else is put into a snapshot this way.
 const CLOSER_INDEX: usize = 0;
 
 fn closer<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
-    let source = v8::String::new(scope, CLOSER)?;
-    let origin = run::origin(scope, "isotape")?;
-    let closer = v8::Script::compile(scope, source, Some(&origin))?.run(scope)?;
-    closer.try_cast().ok()
+    evaluate(scope, CLOSER)
+}
+
+/// Runs a script of ours, whose result is a function.
+fn evaluate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let source = v8::String::new(scope, source)?;
+    let name = v8::String::new(scope, "isotape")?.into();
+    let origin =
+        v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+    let result = v8::Script::compile(scope, source, Some(&origin))?.run(scope)?;
+    result.try_cast().ok()
 }
 
 fn call(

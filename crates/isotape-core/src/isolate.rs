@@ -14,13 +14,13 @@ use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::engine;
-use crate::limits::HEAP_CUSHION;
+use crate::limits::{HEAP_CUSHION, Limits};
 use crate::malloc;
-use crate::modules;
+use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
 use crate::program::Program;
-use crate::run::Running;
+use crate::run::{RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::sys::{self, Semaphore};
 
@@ -34,14 +34,31 @@ struct Watched {
 /// still there.
 pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
-    _watched: Rc<Watched>,
+    watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
-    _memory: malloc::Owner,
+    memory: malloc::Owner,
 }
 
 impl RunIsolate {
     pub(crate) fn new(program: &Program, running: Arc<Running>) -> Self {
-        let limits = &program.limits;
+        let snapshot = program.snapshot.clone();
+        Self::make(&program.limits, running, snapshot, v8::Isolate::new)
+    }
+
+    /// One whose state can be stored. Only [`into_blob`](Self::into_blob) may end it: V8 has no other
+    /// way. Whoever cannot call that has to forget it.
+    pub(crate) fn for_setup(limits: &Limits, running: Arc<Running>) -> Self {
+        Self::make(limits, running, None, |params| {
+            v8::Isolate::snapshot_creator(Some(ops::external_references()), Some(params))
+        })
+    }
+
+    fn make(
+        limits: &Limits,
+        running: Arc<Running>,
+        snapshot: Option<Snapshot>,
+        make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
+    ) -> Self {
         let memory = malloc::Owner::enter(running.control.memory.clone());
         let array_buffers = Budget::new(limits.array_buffer_bytes);
         let mut params = v8::CreateParams::default()
@@ -49,13 +66,13 @@ impl RunIsolate {
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
             .set_max_young_generation_size_in_bytes(limits.young_heap_bytes())
             .set_max_old_generation_size_in_bytes(limits.old_heap_bytes());
-        if let Some(snapshot) = &program.snapshot {
+        if let Some(snapshot) = &snapshot {
             // SAFETY: `_snapshot` below keeps the bytes alive until the isolate is gone.
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
         }
 
-        // Loading a snapshot is no act of the program: see `Limits::heap_bytes`.
-        let mut isolate = malloc::uncounted(|| v8::Isolate::new(params));
+        // Making an isolate and loading its state is no act of the program: see `Limits::heap_bytes`.
+        let mut isolate = malloc::uncounted(|| make(params));
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
             running,
@@ -66,31 +83,62 @@ impl RunIsolate {
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         configure(&mut isolate);
-        // Not in `configure`: V8 cannot write it into a snapshot.
-        isolate.add_message_listener(nobody_hears);
+        if snapshot.is_none() {
+            // A state brings it along: V8 keeps it on the heap.
+            isolate.add_message_listener(ops::left_a_job);
+        }
         isolate.set_slot(ops::Rejected::default());
         isolate.set_slot(Walking::default());
         isolate.set_host_import_module_dynamically_callback(modules::import);
         Self {
             isolate,
-            _watched: watched,
-            _snapshot: program.snapshot.clone(),
-            _memory: memory,
+            watched,
+            _snapshot: snapshot,
+            memory,
         }
+    }
+
+    /// Objects on the heap, garbage included.
+    pub(crate) fn used_heap_bytes(&mut self) -> usize {
+        self.isolate.get_heap_statistics().used_heap_size()
+    }
+
+    pub(crate) fn collect_garbage(&mut self) {
+        self.isolate.low_memory_notification();
+    }
+
+    /// Bytes in `ArrayBuffer`s, garbage included.
+    pub(crate) fn array_buffer_bytes(&self) -> usize {
+        self.watched.array_buffers.used()
+    }
+
+    /// Stores the state of the isolate, and ends it.
+    pub(crate) fn into_blob(mut self) -> Option<v8::StartupData> {
+        // V8 stores nothing while a `v8::Global` is left. Those in slots have to go here: when V8 takes
+        // the slots down itself, they stay.
+        self.isolate.remove_slot::<Modules>();
+        self.isolate.remove_slot::<RefCell<RunState>>();
+        self.isolate.remove_slot::<ops::Rejected>();
+        // V8 collects garbage first, and may ask for more heap then.
+        let _watched = self.watched;
+        // The code is done. V8 writes the state into a buffer that doubles, up to 1 GiB.
+        malloc::uncounted(|| self.isolate.create_blob(v8::FunctionCodeHandling::Keep))
+    }
+
+    /// Leaves it as it is, until the process ends. What it holds counts for nobody any more, and nor
+    /// does what comes on this thread.
+    pub(crate) fn abandon(self) {
+        drop(self.memory);
+        std::mem::forget((self.isolate, self.watched, self._snapshot));
     }
 }
 
-/// Settings that isolates for runs and for snapshots share.
-pub(crate) fn configure(isolate: &mut v8::Isolate) {
+fn configure(isolate: &mut v8::Isolate) {
     // Jobs run when we say so, not whenever a call returns.
     isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
     isolate.set_promise_reject_callback(ops::promise_rejected);
     isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 32);
 }
-
-/// An exception that leaves a job reaches no caller. Without a listener V8 prints its text, and a
-/// program must not print through V8: see `printed` in `engine.rs`.
-unsafe extern "C" fn nobody_hears(_: v8::Local<v8::Message>, _: v8::Local<v8::Value>) {}
 
 /// V8 calls this when it is about to go over the heap limit, and also when the allocator has
 /// refused an `ArrayBuffer` and V8 is about to collect garbage for it a last time.
@@ -114,10 +162,11 @@ thread_local! {
 }
 
 /// If V8 cannot go on in `body`, the end of `running` is reported.
-pub(crate) fn guarded(running: &Arc<Running>, body: impl FnOnce()) {
+pub(crate) fn guarded<R>(running: &Arc<Running>, body: impl FnOnce() -> R) -> R {
     RUNNING.set(Some(running.clone()));
-    body();
+    let result = body();
     RUNNING.set(None);
+    result
 }
 
 /// V8 calls this when an allocation failed for good.
@@ -222,5 +271,61 @@ pub(crate) fn lose_this_thread(why: &str) -> ! {
     hand_over();
     loop {
         thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Collections {
+        began_beside_the_program: Cell<u32>,
+        full: Cell<u32>,
+    }
+
+    unsafe extern "C" fn begins(
+        _: v8::UnsafeRawIsolatePtr,
+        kind: v8::GCType,
+        _: v8::GCCallbackFlags,
+        data: *mut c_void,
+    ) {
+        // SAFETY: the test keeps it until its isolate is gone, and only its thread uses it.
+        let collections = unsafe { &*data.cast::<Collections>() };
+        let count = match kind {
+            v8::GCType::kGCTypeIncrementalMarking => &collections.began_beside_the_program,
+            v8::GCType::kGCTypeMarkSweepCompact => &collections.full,
+            _ => return,
+        };
+        count.set(count.get() + 1);
+    }
+
+    /// What dies after V8 has looked at it stays until the next collection, and counts for the heap
+    /// limit. If V8 looks while the program runs, chance decides how much that is.
+    #[test]
+    fn a_full_collection_never_begins_beside_the_program() {
+        engine::start(engine::abort);
+        let collections = Collections::default();
+        let params = v8::CreateParams::default().heap_limits(0, 64 << 20);
+        let mut isolate = v8::Isolate::new(params);
+        let data = ptr::from_ref(&collections).cast_mut().cast();
+        isolate.add_gc_prologue_callback(begins, data, v8::GCType::kGCTypeAll);
+        {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let source = "for (let round = 0; round < 20; round++) {
+                 const kept = [];
+                 for (let i = 0; i < 500000; i++) kept.push({ i });
+               }";
+            let source = v8::String::new(scope, source).unwrap();
+            let script = v8::Script::compile(scope, source, None).unwrap();
+            script.run(scope).unwrap();
+        }
+        drop(isolate);
+        assert_ne!(collections.full.get(), 0, "it has to be tried");
+        assert_eq!(collections.began_beside_the_program.get(), 0);
     }
 }

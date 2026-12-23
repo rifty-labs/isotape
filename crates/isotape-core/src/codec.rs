@@ -12,6 +12,7 @@ use isotape_protocol::{DecodeError, Elements, Members, Problem, Shape, Sink, Sou
 
 use crate::control::Control;
 use crate::malloc;
+use crate::shared_bytes::{NotShared, Shared};
 
 /// Longer names of classes are cut in the text of a refusal.
 const LONGEST_NAME: usize = 100;
@@ -43,6 +44,21 @@ pub(crate) fn walk<R>(
     control: &Control,
     read: impl FnOnce(&mut Values<'_, '_, '_>) -> R,
 ) -> R {
+    without_code(scope, |scope| {
+        read(&mut Values {
+            scope,
+            control,
+            prototypes: [None; 4],
+            arrays_inherit: None,
+        })
+    })
+}
+
+/// No code of the program runs in `body`, whatever it asks of V8.
+pub(crate) fn without_code<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    body: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
+) -> R {
     let set = |scope: &v8::PinScope<'_, '_>, now| {
         let walking = scope.get_slot::<Walking>().expect("set with the isolate");
         walking.now.set(now);
@@ -58,12 +74,7 @@ pub(crate) fn walk<R>(
         v8::disallow_javascript_execution_scope!(
             let scope, caught, v8::OnFailure::ThrowOnFailure
         );
-        read(&mut Values {
-            scope,
-            control,
-            prototypes: [None; 4],
-            arrays_inherit: None,
-        })
+        body(scope)
     };
     set(scope, false);
     result
@@ -543,8 +554,17 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         Ok(array.ok_or(NoRoom::Buffers)?.into())
     }
 
-    fn shared_bytes(&mut self, _: u32) -> Result<Self::Value, NoRoom> {
-        Err(NoRoom::UnknownBytes)
+    fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        let shared = self
+            .scope
+            .get_slot::<Shared>()
+            .ok_or(NoRoom::UnknownBytes)?;
+        match shared.array(self.scope, id) {
+            Ok(array) => Ok(array.into()),
+            Err(NotShared::Unknown) => Err(NoRoom::UnknownBytes),
+            Err(NotShared::NoRoom) => Err(NoRoom::Heap),
+        }
     }
 
     fn array(
