@@ -1,0 +1,126 @@
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::thread;
+
+use crate::machine::{Machine, Ticks};
+
+pub fn facts() -> Result<Machine, String> {
+    let cpuinfo = read("/proc/cpuinfo")?;
+    let mut models = cpuinfo.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == "model name").then(|| value.trim().to_owned())
+    });
+    // Virtual machines often have none.
+    let governor = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    let governor = governor.map_or_else(|_| "unknown".into(), |text| text.trim().to_owned());
+    Ok(Machine {
+        processor: models.next().unwrap_or_else(|| "unknown".into()),
+        processors: thread::available_parallelism().map_or(1, usize::from),
+        power: format!("governor {governor}"),
+        system: format!("Linux {}", read("/proc/sys/kernel/osrelease")?.trim()),
+    })
+}
+
+/// The governor is in the facts. Heat is not looked at: Linux has no one answer for it.
+pub fn trouble() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+pub fn ticks() -> Result<Ticks, String> {
+    parse(&read("/proc/stat")?, &read("/proc/self/stat")?)
+        .ok_or_else(|| "cannot make sense of /proc/stat and /proc/self/stat".into())
+}
+
+fn parse(machine: &str, own: &str) -> Option<Ticks> {
+    let numbers = |text: &str| -> Option<Vec<u64>> {
+        text.split_whitespace().map(|n| n.parse().ok()).collect()
+    };
+    // user nice system idle iowait irq softirq steal; the guest columns after them are part of
+    // user and nice already.
+    let total = numbers(machine.lines().next()?.strip_prefix("cpu ")?)?;
+    let total = total.get(..8)?;
+    let all: u64 = total.iter().sum();
+    let is_one = |line: &&str| line.starts_with("cpu") && !line.starts_with("cpu ");
+    // The name of the program is in parentheses and may hold anything. After it come the state
+    // and ten more fields, then utime, stime, cutime and cstime.
+    let (_, fields) = own.rsplit_once(')')?;
+    let own = fields.split_whitespace().skip(11).take(4);
+    let own: Vec<u64> = own.map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    Some(Ticks {
+        all,
+        busy: all - total[3] - total[4],
+        stolen: total[7],
+        processors: machine.lines().filter(is_one).count() as u64,
+        own: (own.len() == 4).then(|| own.iter().sum())?,
+    })
+}
+
+fn read(path: &str) -> Result<String, String> {
+    fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {path}, which the harness needs: {error}"))
+}
+
+/// Bytes that can be mapped many times, each mapping with writes of its own.
+pub struct SharedBytes {
+    file: File,
+    len: usize,
+}
+
+impl SharedBytes {
+    pub fn new(bytes: &[u8]) -> Self {
+        // SAFETY: the name is a valid C string; the call has no other requirement.
+        let fd = unsafe { libc::memfd_create(c"bare-shared".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "the system gives a memory file");
+        // SAFETY: `fd` was just opened and nothing else owns it.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(bytes).expect("the bytes fit in memory");
+        Self {
+            file,
+            len: bytes.len(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// A new mapping of `len` bytes, to read and to write. `munmap` gives it back.
+    pub fn map(&self) -> *mut c_void {
+        // SAFETY: a new private mapping at an address the system picks touches no other memory.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                self.len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                self.file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(start, libc::MAP_FAILED, "the system maps the bytes");
+        start
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_of_others_is_what_is_busy_and_not_ours() {
+        let before = parse(
+            "cpu  100 0 100 5000 50 0 0 0 0 0\ncpu0 1\ncpu1 1\nintr 1",
+            "7 (a) b) S 1 1 1 0 -1 0 0 0 0 0 10 10 0 0 20",
+        );
+        // 1000 ticks on each of two processors: 700 user, 100 system, 100 stolen by another
+        // virtual machine, 100 waiting for a disk, 1000 idle. Of the busy 900, 400 are ours.
+        let after = parse(
+            "cpu  800 0 200 6000 150 0 0 100 0 0\ncpu0 1\ncpu1 1\nintr 1",
+            "7 (a) b) S 1 1 1 0 -1 0 0 0 0 0 20 20 300 80 20",
+        );
+        let others = after.unwrap().others_since(&before.unwrap());
+        assert_eq!((others.busy, others.stolen), (0.5, 0.1));
+    }
+}

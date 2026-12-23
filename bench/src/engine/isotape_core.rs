@@ -14,6 +14,8 @@ pub struct IsotapeCore {
 }
 
 impl Side for IsotapeCore {
+    const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
+
     type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {

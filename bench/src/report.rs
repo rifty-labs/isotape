@@ -18,11 +18,13 @@ pub struct Report {
     /// UTC.
     pub started: String,
     pub commit: String,
+    /// Such as `linux-x86_64`. Figures of one platform say nothing about another.
+    pub platform: String,
     pub rustc: String,
     pub machine: Machine,
     /// Right before the first launch.
     pub load: Load,
-    /// Launches during which other processes were busy. They were done again.
+    /// Launches that were disturbed, by other processes or by heat. They were done again.
     pub launches_thrown_away: usize,
     /// The most that others took during a launch that was kept.
     pub others_at_most: Others,
@@ -34,8 +36,8 @@ pub struct Report {
 pub struct Build {
     /// Features of the `v8` crate.
     pub v8_features: Vec<String>,
-    pub v8_flags: String,
-    pub v8: Identity,
+    /// The V8 of each side, in the order of the sides in every scenario.
+    pub v8: Vec<Identity>,
     pub scenarios: Vec<Measured>,
 }
 
@@ -62,14 +64,14 @@ impl fmt::Display for Report {
         let Machine {
             processor,
             processors,
-            governor,
-            kernel,
+            power,
+            system,
         } = &self.machine;
         writeln!(f, "isotape bench, commit {}, {}", self.commit, self.started)?;
         writeln!(
             f,
-            "{processor}, {processors} processors, governor {governor}, Linux {kernel}, {}",
-            self.rustc
+            "figures for {} only: {processor}, {processors} processors, {power}, {system}, {}",
+            self.platform, self.rustc
         )?;
         writeln!(
             f,
@@ -85,15 +87,23 @@ impl fmt::Display for Report {
                 [] => "no features".into(),
                 features => features.join(", "),
             };
+            let Some(baseline) = build.v8.first() else {
+                return writeln!(f, "\nno V8 in this file");
+            };
             writeln!(
                 f,
                 "\nV8 {} with {features}, {}, heap ceiling {:.1} GiB",
-                build.v8.version,
-                build.v8_flags,
-                build.v8.heap_ceiling as f64 / f64::from(1 << 30)
+                baseline.version,
+                baseline.flags.join(" "),
+                baseline.heap_ceiling as f64 / f64::from(1 << 30)
             )?;
+            let same_flags: Vec<bool> = build
+                .v8
+                .iter()
+                .map(|side| side.flags == baseline.flags)
+                .collect();
             for scenario in &build.scenarios {
-                scenario.write(f, !self.not_valid_because.is_empty())?;
+                scenario.write(f, &same_flags, !self.not_valid_because.is_empty())?;
             }
         }
         Ok(())
@@ -101,7 +111,13 @@ impl fmt::Display for Report {
 }
 
 impl Measured {
-    fn write(&self, f: &mut fmt::Formatter<'_>, not_valid: bool) -> fmt::Result {
+    /// `same_flags` says of each side whether its V8 has the flags of the baseline.
+    fn write(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        same_flags: &[bool],
+        not_valid: bool,
+    ) -> fmt::Result {
         let mark = if not_valid { "  [NOT VALID]" } else { "" };
         let [baseline, again, others @ ..] = &self.sides[..] else {
             return writeln!(f, "\n  {}: no baseline in this file", self.title);
@@ -109,7 +125,7 @@ impl Measured {
         let middle = median(&baseline.launches);
         let unit = Unit::fitting(middle);
         let line = |name: &str, value: f64, rest: &str| {
-            let mut line = format!("    {name:<14}{:>12}", unit.show(value));
+            let mut line = format!("    {name:<24}{:>12}", unit.show(value));
             if !rest.is_empty() {
                 let _ = write!(line, "   {rest}");
             }
@@ -127,8 +143,13 @@ impl Measured {
                 unit.show(noise.overhead.abs())
             );
         }
-        for side in others {
-            let mut found = Comparison::new(&baseline.launches, &side.launches);
+        for (side, same_flags) in others.iter().zip(&same_flags[2..]) {
+            // With V8's default flags bare V8 is the base, and the flags are what is added.
+            let mut found = if *same_flags {
+                Comparison::new(&baseline.launches, &side.launches)
+            } else {
+                Comparison::new(&side.launches, &baseline.launches)
+            };
             // What the baseline strays from itself is noise in every comparison with it.
             found.spread = found.spread.max(noise.furthest);
             let spread = unit.show(found.spread);
@@ -137,13 +158,18 @@ impl Measured {
             } else {
                 let sign = if found.overhead < 0.0 { "-" } else { "+" };
                 let overhead = unit.show(found.overhead.abs());
-                let doubt = if found.overhead < 0.0 {
+                let doubt = if *same_flags && found.overhead < 0.0 {
                     "; faster than its baseline, so they do not do the same work"
                 } else {
                     ""
                 };
+                let what = if *same_flags {
+                    "overhead"
+                } else {
+                    "isotape's flags cost"
+                };
                 format!(
-                    "overhead {sign}{overhead} ({:.2}x), spread {spread}{doubt}",
+                    "{what} {sign}{overhead} ({:.2}x), spread {spread}{doubt}",
                     found.ratio
                 )
             };
@@ -176,10 +202,14 @@ mod tests {
     use super::*;
 
     fn text(again: [f64; 3], core: [f64; 3], not_valid: bool) -> String {
+        text_of([again, core, SAME], not_valid)
+    }
+
+    fn text_of([again, core, default_flags]: [[f64; 3]; 3], not_valid: bool) -> String {
         struct Shown(Measured, bool);
         impl fmt::Display for Shown {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.write(f, self.1)
+                self.0.write(f, &[true, true, true, false], self.1)
             }
         }
         let side = |name: &str, launches: [f64; 3]| Side {
@@ -193,6 +223,7 @@ mod tests {
                 side("bare V8", [2e6, 2.1e6, 1.9e6]),
                 side("bare V8 again", again),
                 side("isotape-core", core),
+                side("bare V8, default flags", default_flags),
             ],
         };
         Shown(measured, not_valid).to_string()
@@ -228,6 +259,18 @@ mod tests {
     }
 
     #[test]
+    fn flags_cost_what_the_baseline_takes_longer_than_without_them() {
+        let text = text_of([SAME, SAME, [1.5e6, 1.6e6, 1.4e6]], false);
+        assert!(
+            text.contains("isotape's flags cost +0.500 ms (1.33x), spread 0.010 ms"),
+            "{text}"
+        );
+        let text = text_of([SAME, SAME, [2.5e6, 2.6e6, 2.4e6]], false);
+        assert!(text.contains("isotape's flags cost -0.500 ms"), "{text}");
+        assert!(!text.contains("do not do the same work"), "{text}");
+    }
+
+    #[test]
     fn a_baseline_that_differs_from_itself_gives_no_result() {
         let text = text([2.5e6, 2.6e6, 2.4e6], [3e6, 3.2e6, 2.9e6], false);
         assert!(text.contains("no result"), "{text}");
@@ -245,7 +288,7 @@ mod tests {
     fn every_figure_of_a_run_that_is_not_valid_says_so() {
         let text = text(SAME, [3e6, 3.2e6, 2.9e6], true);
         let figures: Vec<_> = text.lines().filter(|line| line.contains(" ms")).collect();
-        assert_eq!(figures.len(), 2);
+        assert_eq!(figures.len(), 3);
         assert!(
             figures.iter().all(|line| line.contains("[NOT VALID]")),
             "{text}"

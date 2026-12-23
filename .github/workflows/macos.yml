@@ -1,0 +1,69 @@
+# Apart from ci.yml because GitHub bills a minute on macOS like many on Linux: it runs only when
+# Rust code or the build changes, and keeps what it has built.
+name: macOS
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "bench/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/macos.yml"
+      - "!bench/results/**"
+      - "!**/*.md"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Runs of main each have their own group.
+concurrency:
+  group: macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # The prebuilt V8 for this platform; see ci.yml.
+  RUSTY_V8_ARCHIVE_SHA256: b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab
+
+jobs:
+  # Needs no Mac, so it does not run on one.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup target add aarch64-apple-darwin
+      - run: >
+          cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin --
+          -D warnings -D clippy::undocumented_unsafe_blocks
+
+  test:
+    runs-on: macos-15 # arm64
+    timeout-minutes: 15
+    env:
+      # Saves nothing in a fresh checkout and makes what is kept larger.
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The crates and V8, built. Cargo builds our own crates again every time.
+          path: |
+            ~/.cargo/registry
+            target
+          key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml') }}
+          restore-keys: macos-
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      # isotape-protocol has nothing that differs between systems; ci.yml tests it.
+      - run: cargo test --locked -p isotape-core -p isotape-sandbox -p isotape-worker -p isotape-bench
+      - name: The scenarios of the bench harness run once
+        run: cargo run --locked -p isotape-bench -- check

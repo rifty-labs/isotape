@@ -6,13 +6,14 @@ mod machine;
 mod report;
 mod scenarios;
 mod stats;
+mod sys;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use driver::{Engine, Plan, SIDES};
-use machine::{Load, Machine, Others, Ticks, ask, command};
+use machine::{Load, Others, ask, command};
 use report::{Build, FORMAT, Measured, Report, Side};
 use scenarios::Scenario;
 
@@ -108,7 +109,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     let mut others_at_most = Others::default();
     let mut builds = Vec::new();
     for (features, program) in BUILDS.iter().zip(&programs) {
-        let mut identity = None;
+        let mut identities = None;
         let mut measured = Vec::new();
         for scenario in &scenarios {
             eprintln!("measuring {} with {features:?}", scenario.id);
@@ -121,24 +122,35 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                 .collect();
             let mut number = 0;
             while number < plan.launches {
-                let before = Ticks::now()?;
+                let before = sys::ticks()?;
                 let launch = driver::launch(program, scenario, &plan, number)?;
-                let others = Ticks::now()?.others_since(&before);
-                driver::verify(&launch.identity, features.contains(&"ptrcomp"))?;
-                if *identity.get_or_insert_with(|| launch.identity.clone()) != launch.identity {
+                let others = sys::ticks()?.others_since(&before);
+                let trouble = sys::trouble()?;
+                for identity in &launch.identities {
+                    driver::verify(identity, features.contains(&"ptrcomp"))?;
+                }
+                if *identities.get_or_insert_with(|| launch.identities.clone()) != launch.identities
+                {
                     return Err("V8 or its flags changed during the run".into());
                 }
-                if others.is_too_much() {
+                if others.is_too_much() || trouble.is_some() {
+                    let reason = match &trouble {
+                        Some(trouble) => trouble.clone(),
+                        None => format!("others took {others}"),
+                    };
                     thrown_away += 1;
                     if strict && thrown_away > MOST_THROWN_AWAY {
                         return Err(format!(
                             "the machine did not stay quiet: {thrown_away} launches were \
-                             disturbed, the last by others that took {others}. Nothing was \
-                             written"
+                             disturbed, the last because {reason}. Nothing was written"
                         ));
                     }
                     if strict {
-                        eprintln!("others took {others}; once more");
+                        eprintln!("{reason}; once more");
+                        if trouble.is_some() {
+                            // It does not go away while we work.
+                            machine::wait_for_quiet()?;
+                        }
                         continue;
                     }
                 }
@@ -156,8 +168,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         }
         builds.push(Build {
             v8_features: features.iter().map(|&name| name.into()).collect(),
-            v8_flags: isotape_core::V8_FLAGS.join(" "),
-            v8: identity.ok_or("nothing was measured")?,
+            v8: identities.ok_or("nothing was measured")?,
             scenarios: measured,
         });
     }
@@ -175,13 +186,15 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             plan.launches
         ));
     }
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let report = Report {
         format: FORMAT,
         not_valid_because: complaints,
         started: started.clone(),
         commit: commit.clone(),
+        platform: platform.clone(),
         rustc: ask("rustc", &["--version"])?,
-        machine: Machine::this()?,
+        machine: sys::facts()?,
         load,
         launches_thrown_away: thrown_away,
         others_at_most,
@@ -194,7 +207,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         target_directory()
     };
     let name = if strict {
-        format!("{started}-{}", &commit[..8])
+        format!("{started}-{platform}-{}", &commit[..8])
     } else {
         "trial".into()
     };
@@ -300,7 +313,7 @@ fn show(file: &str) -> Result<(), String> {
 /// nothing about time.
 fn check() -> Result<(), String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut first = None;
+    let mut identities = Vec::new();
     for scenario in scenarios::all() {
         for (_, side) in SIDES {
             let mut engine = Engine::start(&program, side, &scenario)?;
@@ -308,12 +321,11 @@ fn check() -> Result<(), String> {
             let identity = engine.identity()?;
             engine.finish()?;
             driver::verify(&identity, cfg!(feature = "ptrcomp"))?;
-            if *first.get_or_insert_with(|| identity.clone()) != identity {
-                return Err(format!("{side} runs another V8, or with other flags"));
-            }
+            identities.push(identity);
         }
         println!("{}: ran", scenario.id);
     }
+    driver::agree(&identities)?;
     Ok(())
 }
 

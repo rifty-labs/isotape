@@ -12,10 +12,10 @@ It is not part of the test suite. CI only checks that it compiles and that every
 cargo run -p isotape-bench
 ```
 
-Needs linux-x64, a commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or
-`.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first. It
-builds isotape as it is released, once with pointer compression in V8 and once without, measures all
-scenarios for some minutes, prints the table and writes it to `results/`.
+Needs linux-x64 or macOS-arm64, a commit without local changes, no `config.toml` for cargo
+(`~/.cargo/config.toml`, or `.cargo/config.toml` in the repository or above it), and a quiet machine: close
+everything else first, and plug a laptop in. It builds isotape as it is released, once with pointer compression
+in V8 and once without, measures all scenarios for some minutes, prints the table and writes it to `results/`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
@@ -35,8 +35,9 @@ The numbers here are invented:
 
 ```text
   fresh isolate, empty program
-    bare V8           5.000 ms
-    isotape-core      6.000 ms   overhead +1.010 ms (1.20x), spread 0.100 ms
+    bare V8                     5.000 ms
+    isotape-core                6.000 ms   overhead +1.010 ms (1.20x), spread 0.100 ms
+    bare V8, default flags      4.500 ms   isotape's flags cost +0.500 ms (1.11x), spread 0.050 ms
 ```
 
 - **5.000 ms, 6.000 ms**: how long the scenario takes on each side.
@@ -47,6 +48,10 @@ The numbers here are invented:
   the overhead was 0.1 ms away from the figure given. If bare V8 differed from itself by more than that in any
   start, that larger difference is the spread.
 
+- **isotape's flags cost +0.500 ms (1.11x)**: isotape starts V8 with flags of its own, most of them for safety.
+  `bare V8` has the same flags, so the overhead leaves their price out. The last line gives it: bare V8 takes
+  0.5 ms longer with isotape's flags than with V8's own settings. A minus means that the flags save time.
+
 Three other endings:
 
 - **no difference found: it is within the spread**: the starts do not agree well enough to name an overhead.
@@ -56,7 +61,8 @@ Three other endings:
 - **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong.
 
 Compare the two sides of one scenario. Do not compare lines of two results: another day, another commit, or
-another machine is another run. For a before and after, run both commits on the same machine, one right after
+another machine is another run. Figures for macOS are figures for macOS: they say nothing about Linux, nor the
+other way round. The second line of a table names the platform. For a before and after, run both commits on the same machine, one right after
 the other, and compare their overheads.
 
 ## The scenarios
@@ -79,8 +85,11 @@ What the baseline does:
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
 - V8 is set up as isotape sets it up: the same flags, platform and heap sizes. Flags and sizes are read from
-  `isotape-core`, so the two cannot drift apart. One of the flags makes a program wait while V8 compiles its hot
+  `isotape-core`, so the two cannot drift apart. Two of the flags make a program wait while V8 compiles its hot
   functions, for safety. Both sides pay for that, so **the overhead does not show it**.
+- That price is on the line `bare V8, default flags`: the same baseline without isotape's flags. It keeps one of
+  them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
+  process, and without the flag V8 then corrupts memory. What that one flag costs is not measured.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
@@ -98,18 +107,21 @@ What the baseline does:
   one processor. Others are all other processes and, on a virtual machine, the time its host gave to somebody
   else ("stolen"). The harness waits up to 5 minutes for that, then gives up. What others take is checked again for
   every start. A disturbed one is thrown away and repeated; after 20 of them the run ends without a result.
+- **A machine at full speed.** On macOS the harness also refuses to run on battery. If the system says after a
+  start that it slows the machine down because of heat, that start is thrown away, and the harness waits until the
+  machine has cooled down. On Linux it only writes down the governor.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but the
   few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
   version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants about 4. The
-  run stops if the sides differ or if the answer does not fit the build. This matters because the `v8` crate keeps
-  the libraries of all feature sets in one file: two builds in one target directory can link the wrong one without
-  a word. Each build here has its own directory.
+  run stops if two sides with the same flags differ or if the answer does not fit the build. This matters because
+  the `v8` crate keeps the libraries of all feature sets in one file: two builds in one target directory can link
+  the wrong one without a word. Each build here has its own directory.
 
 ## Results
 
-`results/<UTC time>-<commit>.json` holds the median of every start for every side, with the commit, the V8 version,
-its features and flags, the processor and the kernel. The `.txt` next to it is the table, made from the `.json`.
+`results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit, the V8
+version, its features and flags, the processor and the operating system. The `.txt` next to it is the table, made from the `.json`.
 Commit both, unedited, in a commit of their own. `src/report.rs` describes the fields.
 
 ## Add to it
@@ -119,3 +131,4 @@ Commit both, unedited, in a commit of their own. `src/report.rs` describes the f
 - **A layer of isotape**: an engine, and its line in `SIDES` in `src/driver.rs`. An engine is a process that reads
   the scenario as one line of JSON and then answers commands, one line each; `src/engine/mod.rs` lists them. It
   needs no Rust.
+- **A platform**: a file in `src/sys/`, and one in `src/sys/` of `isotape-core`.
