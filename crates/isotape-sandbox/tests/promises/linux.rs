@@ -2,7 +2,7 @@ use std::ffi::{c_int, c_long, c_void};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -12,7 +12,9 @@ use std::{ptr, thread};
 
 use isotape_sandbox::Unavailable;
 
-use crate::common::{End, command, end, lock, named, run, say, try_lock, wait_for_test};
+use crate::common::{
+    End, close, command, end, lock, lock_after, named, run, say, try_close, wait_for_test,
+};
 
 pub fn main() -> ExitCode {
     crate::common::main(
@@ -28,6 +30,7 @@ pub fn main() -> ExitCode {
             early_thread,
             late_thread,
             reading_threads,
+            late_close,
             aborts,
             every_call,
             arguments,
@@ -40,6 +43,7 @@ pub fn main() -> ExitCode {
             cannot_lock,
             wrong_thread,
             blocked_signal,
+            starting_thread,
             silent,
         ],
         named![
@@ -56,6 +60,7 @@ pub fn main() -> ExitCode {
             it_leaves_no_core_dump,
             it_ends_with_its_parent,
             threads_may_read_files_during_the_lock,
+            a_file_open_during_the_lock_shares_its_number_with_nobody,
             threads_from_before_and_after_are_locked,
             no_call_is_open_that_is_not_listed_here,
             arguments_are_checked,
@@ -681,12 +686,13 @@ fn it_ends_with_its_parent() {
 // All threads.
 
 fn early_thread(_: &[String]) {
+    let closed = close(&[]);
     let (go, wait) = mpsc::channel();
     let early = thread::spawn(move || {
         wait.recv().unwrap();
         File::open("/etc/passwd").unwrap();
     });
-    lock(&[]);
+    lock_after(closed);
     go.send(()).unwrap();
     early.join().unwrap();
 }
@@ -705,14 +711,14 @@ fn late_thread(_: &[String]) {
 /// What V8's threads do when they start, and so perhaps during the lock: looking into a file, and
 /// going on without it if they cannot.
 fn reading_threads(_: &[String]) {
+    let closed = close(&[]);
     let (reading, wait) = mpsc::channel();
     let start = || {
         let reading = reading.clone();
         thread::spawn(move || {
             let path = c"/sys/devices/system/cpu/online".as_ptr();
             let mut text = [0_u8; 64];
-            // SAFETY: the path ends in zero, `text` is alive and 64 bytes long, and errors
-            // that come from a descriptor closed by the lock change nothing.
+            // SAFETY: the path ends in zero, `text` is alive and 64 bytes long.
             unsafe {
                 loop {
                     let fd = libc::open(path, libc::O_RDONLY);
@@ -720,7 +726,7 @@ fn reading_threads(_: &[String]) {
                         break;
                     }
                     libc::read(fd, text.as_mut_ptr().cast(), text.len());
-                    libc::close(fd);
+                    assert_eq!(libc::close(fd), 0, "somebody else closed it");
                     let _ = reading.send(());
                 }
             }
@@ -728,7 +734,7 @@ fn reading_threads(_: &[String]) {
     };
     let threads = [start(), start(), start()];
     wait.recv().unwrap();
-    lock(&[]);
+    lock_after(closed);
     for thread in threads {
         thread.join().unwrap();
     }
@@ -743,6 +749,35 @@ fn reading_threads(_: &[String]) {
 
 fn threads_may_read_files_during_the_lock() {
     run("reading_threads", &[]).assert_ok("none open\n");
+}
+
+/// One that began to look into a file before the lock and closes it long after.
+fn late_close(_: &[String]) {
+    let closed = close(&[]);
+    let (opened, wait) = mpsc::channel();
+    let (go_on, told) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let file = File::open("/sys/devices/system/cpu/online").unwrap();
+        opened.send(()).unwrap();
+        told.recv().unwrap();
+        // Not by dropping it, which tells nobody of an error.
+        call(libc::SYS_close, [file.into_raw_fd() as u64, 0, 0, 0, 0, 0])
+    });
+    wait.recv().unwrap();
+    lock_after(closed);
+    let name = c"test".as_ptr() as u64;
+    let own = call(libc::SYS_memfd_create, [name, 3, 0, 0, 0, 0]).unwrap() as u64;
+    go_on.send(()).unwrap();
+    thread.join().unwrap().unwrap();
+    let text = "ours";
+    let written = call(libc::SYS_write, [own, text.as_ptr() as u64, 4, 0, 0, 0]);
+    say(&format!("{written:?}"));
+}
+
+/// Else it closes what somebody else opened after the lock: the file of shared bytes, whose number goes to the next
+/// ones then, and a program reads what is for another.
+fn a_file_open_during_the_lock_shares_its_number_with_nobody() {
+    run("late_close", &[]).assert_ok("Ok(4)\n");
 }
 
 fn threads_from_before_and_after_are_locked() {
@@ -1360,10 +1395,15 @@ fn forbid(forbidden: c_long, errno: c_int) {
 }
 
 fn cannot_lock(args: &[String]) {
+    // One that has to be there before the descriptors are closed, and the others before the lock.
+    if args[0] == "proc" {
+        forbid(libc::SYS_openat, libc::ENOENT);
+    }
+    let closed = try_close(&[]);
     match &args[0][..] {
         "seccomp" => forbid(libc::SYS_seccomp, libc::EPERM),
         "prctl" => forbid(libc::SYS_prctl, libc::EPERM),
-        "proc" => forbid(libc::SYS_openat, libc::ENOENT),
+        "proc" => {}
         "thread" => {
             let (ready, wait) = mpsc::channel();
             thread::spawn(move || {
@@ -1377,12 +1417,20 @@ fn cannot_lock(args: &[String]) {
         }
         _ => unreachable!(),
     }
-    let error = try_lock(&[]).unwrap_err();
+    // SAFETY: nothing here uses the environment.
+    let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_down(closed) });
+    let error = locked.unwrap_err();
     say(&format!("{error:?}\n{error}"));
 }
 
 fn wrong_thread(_: &[String]) {
-    let result = thread::spawn(|| try_lock(&[])).join().unwrap();
+    // First: a thread that has ended still counts for a moment.
+    let closed = close(&[]);
+    let result = thread::spawn(|| try_close(&[])).join().unwrap();
+    assert!(matches!(result, Err(Unavailable::NotAlone)));
+    // SAFETY: nothing here uses the environment.
+    let lock = move || unsafe { isotape_sandbox::lock_down(closed) };
+    let result = thread::spawn(lock).join().unwrap();
     assert!(matches!(result, Err(Unavailable::NotMainThread)));
     say("refused");
 }
@@ -1423,11 +1471,31 @@ fn blocked_signal(_: &[String]) {
     File::open("/dev/urandom").unwrap();
 }
 
+/// Makes a call in the state in which the C library starts a thread: with all signals blocked.
+fn starting_thread(args: &[String]) {
+    lock(&[]);
+    let path = args[0].clone();
+    let opened = thread::spawn(|| {
+        // SAFETY: the set lives as long as both calls run, and the first one fills it.
+        unsafe {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &all, ptr::null_mut());
+        }
+        File::open(path)
+    });
+    let opened = opened.join().unwrap();
+    say(if opened.is_ok() { "opened" } else { "refused" });
+}
+
 fn silent(_: &[String]) {
     // SAFETY: neither pointer is null, and the inside uses no other descriptor.
     let stdout = unsafe { BorrowedFd::borrow_raw(1) };
     // SAFETY: nothing else in this process uses a descriptor or the environment.
-    unsafe { isotape_sandbox::lock_down(&[stdout]) }.unwrap();
+    unsafe {
+        let closed = isotape_sandbox::close_inherited(&[stdout]).unwrap();
+        isotape_sandbox::lock_down(closed).unwrap();
+    }
     let _ = call(libc::SYS_getppid, [0; 6]);
 }
 
@@ -1447,6 +1515,22 @@ fn a_forbidden_call_is_named() {
     said.assert_forbidden("openat");
     assert!(said.stderr.contains("path /dev/urandom;"), "{said:?}");
     assert_eq!(said.stderr.lines().count(), 1, "{said:?}");
+
+    // Nor can a thread go on that has blocked the signal. The second file is one that others may ask for
+    // and get an error.
+    for path in ["/etc/passwd", "/sys/devices/system/cpu/online"] {
+        let End {
+            signal,
+            stdout,
+            stderr,
+            ..
+        } = run("starting_thread", &[path]);
+        assert_eq!(
+            (signal, &stdout[..], &stderr[..]),
+            (Some(libc::SIGSYS), "", ""),
+            "{path}"
+        );
+    }
 
     // Without stderr there is still the signal.
     let End { signal, stderr, .. } = run("silent", &[]);

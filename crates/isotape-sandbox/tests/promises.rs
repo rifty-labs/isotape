@@ -18,7 +18,10 @@ fn main() -> std::process::ExitCode {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() {
     // SAFETY: this process uses neither descriptors nor the environment afterwards.
-    let result = unsafe { isotape_sandbox::lock_down(&[]) };
+    let result = unsafe {
+        let closed = isotape_sandbox::close_inherited(&[]).unwrap();
+        isotape_sandbox::lock_down(closed)
+    };
     assert!(matches!(
         result,
         Err(isotape_sandbox::Unavailable::Platform)

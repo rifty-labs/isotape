@@ -71,8 +71,8 @@ impl Scenario {
 
 const NATIVE_CALLS: u32 = 100_000;
 const SHARED_ARRAYS: u32 = 64;
-/// Small enough that all arrays together stay under the 64 MiB of buffers at which V8 begins to
-/// collect garbage because of them. The time to map does not depend on it.
+/// Small enough that all arrays together stay under the 64 MiB of buffers at which V8 with its default
+/// flags begins to collect garbage because of them. The time to map does not depend on it.
 const SHARED_BYTES: usize = 512 * 1024;
 
 pub fn all() -> Vec<Scenario> {
