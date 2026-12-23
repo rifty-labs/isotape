@@ -59,7 +59,7 @@ pub(crate) fn read(
 
 /// The value of a data property of `object` or of what it inherits from. `None` if there is
 /// none, or if looking would run code.
-fn data<'s>(
+pub(crate) fn data<'s>(
     scope: &v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     key: &str,

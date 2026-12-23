@@ -226,6 +226,11 @@ impl Service {
         }
     }
 
+    /// Of the process.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// The worker may have ended already: whoever cares looks at its end.
     pub fn write(&mut self, bytes: &[u8]) {
         let _ = self.input.as_mut().unwrap().write_all(bytes);

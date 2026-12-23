@@ -96,7 +96,8 @@ impl Outlet for Line {
 /// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
 pub type Lock = unsafe fn(&[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable>;
 
-pub fn serve(lock_down: Lock) -> ! {
+/// `shared` if tenants that do not trust each other share this process.
+pub fn serve(lock_down: Lock, shared: bool) -> ! {
     allow_reports();
     std::panic::set_hook(Box::new(|panic| {
         end(&format!(
@@ -150,7 +151,7 @@ pub fn serve(lock_down: Lock) -> ! {
         end(&format!("the system refused a thread: {error}"));
     }
     worker.outbox.send(Kind::Hello, 0, &mut write_hello());
-    read(worker, input)
+    read(worker, input, shared)
 }
 
 /// The lock reports a forbidden call by SIGSYS. Whoever started this process may have blocked it, and
@@ -180,7 +181,7 @@ fn do_not_wait(pipe: &File) -> io::Result<()> {
 }
 
 /// Reads until the service closes the pipe. Never waits for a program.
-fn read(worker: &'static Worker, input: File) -> ! {
+fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
     let mut texts: HashMap<u32, Text> = HashMap::new();
     let mut reader = FrameReader::new(input);
     loop {
@@ -219,7 +220,10 @@ fn read(worker: &'static Worker, input: File) -> ! {
                 texts.remove(&id);
             }
             ToWorker::Start(start) => {
-                let program = program(&body, &start, &texts);
+                let mut program = program(&body, &start, &texts);
+                if shared {
+                    program = program.coarse_clock();
+                }
                 // The run may end before it is in the map: its end waits for the lock.
                 let mut open = worker.lock();
                 match isotape_core::start(program, Line { worker, run: id }) {

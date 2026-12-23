@@ -1,0 +1,580 @@
+//! Values as text for people, for `console`. Runs no code of the program: getters are named and not
+//! called, a Proxy is not asked, and names of classes are V8's own knowledge.
+//!
+//! Not everything is shown. What is left out says so in the text, so that a large object makes a
+//! readable line, and the text is bounded by the room for output. V8 lists all names or entries of an
+//! object first, on the heap of the program.
+
+use crate::control::Control;
+use crate::guest_error;
+
+type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
+
+/// Objects deeper than this are only named.
+const DEEPEST: usize = 4;
+/// Elements, entries or properties of one object.
+const MOST: u32 = 100;
+/// UTF-16 units of a string inside an object. A string that is an argument itself is not cut.
+const LONGEST_STRING: usize = 10_000;
+const LONGEST_NAME: usize = 100;
+
+/// The text so far, never longer than there is room for.
+pub(crate) struct Line {
+    bytes: Vec<u8>,
+    room: usize,
+    cut: bool,
+}
+
+/// The objects around the one that is shown.
+struct Around<'a> {
+    object: v8::Local<'a, v8::Object>,
+    next: Option<&'a Around<'a>>,
+    depth: usize,
+}
+
+impl Around<'_> {
+    fn has(&self, object: v8::Local<v8::Object>) -> bool {
+        let same = self.object.strict_equals(object.into());
+        same || self.next.is_some_and(|next| next.has(object))
+    }
+}
+
+/// Writes what is between the parts of a list.
+struct List {
+    open: &'static str,
+    close: &'static str,
+    any: bool,
+}
+
+impl List {
+    const OBJECT: Self = Self::new("{", "}");
+    const ARRAY: Self = Self::new("[", "]");
+
+    const fn new(open: &'static str, close: &'static str) -> Self {
+        Self {
+            open,
+            close,
+            any: false,
+        }
+    }
+
+    fn next(&mut self, line: &mut Line) {
+        if !self.any {
+            line.push(self.open);
+        }
+        line.push(if self.any { ", " } else { " " });
+        self.any = true;
+    }
+
+    fn end(self, line: &mut Line) {
+        if self.any {
+            line.push(" ");
+        } else {
+            line.push(self.open);
+        }
+        line.push(self.close);
+    }
+}
+
+impl Line {
+    pub(crate) fn new(room: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            room,
+            cut: false,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Whether something did not fit.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.cut
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.bytes.len() == self.room
+    }
+
+    /// Once something was cut, nothing more is added: what is kept is a beginning.
+    pub(crate) fn push(&mut self, text: &str) {
+        if self.cut {
+            return;
+        }
+        let left = self.room - self.bytes.len();
+        if text.len() <= left {
+            return self.bytes.extend_from_slice(text.as_bytes());
+        }
+        let end = (0..=left).rev().find(|&at| text.is_char_boundary(at));
+        self.bytes
+            .extend_from_slice(&text.as_bytes()[..end.unwrap_or(0)]);
+        self.cut = true;
+    }
+
+    /// The whole string as UTF-8, straight from V8.
+    pub(crate) fn text(&mut self, scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>) {
+        let length = text.length();
+        if self.cut || length == 0 {
+            return;
+        }
+        let start = self.bytes.len();
+        // A UTF-16 unit is at most 3 bytes of UTF-8.
+        let most = length.saturating_mul(3).min(self.room - start);
+        if most == 0 {
+            // V8 would copy a string put together from parts just to write nothing.
+            self.cut = true;
+            return;
+        }
+        self.bytes.resize(start + most, 0);
+        let mut taken = 0;
+        let flags = v8::WriteFlags::kReplaceInvalidUtf8;
+        let into = &mut self.bytes[start..];
+        let written = text.write_utf8_v2(scope, into, flags, Some(&mut taken));
+        self.bytes.truncate(start + written);
+        self.cut = taken < length;
+    }
+
+    /// An argument of `console.log`. Call it in [`codec::without_code`](crate::codec::without_code).
+    pub(crate) fn argument(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        value: v8::Local<v8::Value>,
+    ) {
+        v8::scope!(let scope, scope);
+        if let Ok(text) = value.try_cast::<v8::String>() {
+            return self.text(scope, text);
+        }
+        self.value(scope, control, value, None);
+    }
+
+    fn value(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        value: v8::Local<v8::Value>,
+        around: Option<&Around<'_>>,
+    ) {
+        if self.cut || control.is_stopped() {
+            return;
+        }
+        if let Ok(object) = value.try_cast::<v8::Object>() {
+            return self.object(scope, control, object, around);
+        }
+        if let Ok(text) = value.try_cast::<v8::String>() {
+            return self.quoted(scope, text);
+        }
+        if let Ok(symbol) = value.try_cast::<v8::Symbol>() {
+            return self.symbol(scope, symbol);
+        }
+        if let Ok(number) = value.try_cast::<v8::Number>()
+            && number.value() == 0.0
+            && number.value().is_sign_negative()
+        {
+            return self.push("-0");
+        }
+        // The rest has a text of its own, and asking for it runs no code.
+        if let Some(text) = value.to_string(scope) {
+            self.text(scope, text);
+        }
+        if value.is_big_int() {
+            self.push("n");
+        }
+    }
+
+    fn quoted(&mut self, scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>) {
+        self.push("'");
+        for char in guest_error::cut(scope, text, LONGEST_STRING).chars() {
+            match char {
+                '\'' | '\\' => self.push(&format!("\\{char}")),
+                char if char.is_control() => self.push(&char.escape_default().to_string()),
+                char => self.push(char.encode_utf8(&mut [0; 4])),
+            }
+            if self.cut {
+                return;
+            }
+        }
+        self.push("'");
+        if text.length() > LONGEST_STRING {
+            let more = text.length() - LONGEST_STRING;
+            self.push(&format!("... {more} more characters"));
+        }
+    }
+
+    fn symbol(&mut self, scope: &v8::PinScope<'_, '_>, symbol: v8::Local<v8::Symbol>) {
+        self.push("Symbol(");
+        if let Ok(text) = symbol.description(scope).try_cast::<v8::String>() {
+            self.push(&guest_error::cut(scope, text, LONGEST_NAME));
+        }
+        self.push(")");
+    }
+
+    fn object(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        object: v8::Local<v8::Object>,
+        around: Option<&Around<'_>>,
+    ) {
+        if object.is_proxy() {
+            return self.push("[Proxy]");
+        }
+        if around.is_some_and(|around| around.has(object)) {
+            return self.push("[Circular]");
+        }
+        v8::scope!(let scope, scope);
+        let class = guest_error::cut(scope, object.get_constructor_name(), LONGEST_NAME);
+        if object.is_native_error() {
+            return self.error(scope, control, object, around);
+        }
+        if let Ok(date) = object.try_cast::<v8::Date>() {
+            let time = date.value_of();
+            return if time.is_nan() {
+                self.push("Invalid Date")
+            } else {
+                self.text(scope, date.to_iso_string(scope))
+            };
+        }
+        if let Ok(expression) = object.try_cast::<v8::RegExp>() {
+            // V8 has no way to ask for the flags without running code.
+            self.push("RegExp /");
+            self.text(scope, expression.get_source(scope));
+            return self.push("/");
+        }
+        let depth = around.map_or(1, |around| around.depth + 1);
+        if depth > DEEPEST {
+            return self.push(&format!("[{class}]"));
+        }
+        let object = v8::Local::new(scope, object);
+        let around = Around {
+            object,
+            next: around,
+            depth,
+        };
+        if object.is_function() {
+            self.push("[Function");
+            let name = guest_error::data(scope, object, "name")
+                .and_then(|name| name.try_cast::<v8::String>().ok())
+                .filter(|name| name.length() > 0);
+            match name {
+                Some(name) => {
+                    self.push(": ");
+                    self.push(&guest_error::cut(scope, name, LONGEST_NAME));
+                }
+                None => self.push(" (anonymous)"),
+            }
+            self.push("]");
+            return self.more(scope, control, &around);
+        }
+        if let Ok(array) = object.try_cast::<v8::Array>() {
+            let length = array.length();
+            if class != "Array" {
+                self.push(&format!("{class}({length}) "));
+            }
+            return self.elements(scope, control, &around, length as usize);
+        }
+        if let Ok(array) = object.try_cast::<v8::TypedArray>() {
+            self.push(&format!("{class}({}) ", array.length()));
+            return self.elements(scope, control, &around, array.length());
+        }
+        self.content(scope, control, &around, &class);
+    }
+
+    /// With the stack if the error is an argument itself, else in one line.
+    fn error(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        object: v8::Local<v8::Object>,
+        around: Option<&Around<'_>>,
+    ) {
+        let message = v8::Exception::create_message(scope, object.into());
+        let error = guest_error::read(scope, object.into(), message);
+        let nested = around.is_some();
+        if nested {
+            self.push("[");
+        }
+        self.push(&error.name);
+        if !error.name.is_empty() && !error.message.is_empty() {
+            self.push(": ");
+        }
+        self.push(&error.message);
+        if nested {
+            return self.push("]");
+        }
+        for place in error.stack.lines() {
+            self.push("\n    ");
+            self.push(place);
+        }
+        let around = Around {
+            object,
+            next: None,
+            depth: 1,
+        };
+        self.more(scope, control, &around);
+        if let Some(cause) = guest_error::data(scope, object, "cause") {
+            self.push("\n    cause: ");
+            self.value(scope, control, cause, Some(&around));
+        }
+    }
+
+    /// Everything that is not a list of elements.
+    fn content(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        around: &Around<'_>,
+        class: &str,
+    ) {
+        let object = around.object;
+        let mut list = List::OBJECT;
+        if object.is_map() || object.is_set() {
+            let size = match (object.try_cast::<v8::Map>(), object.try_cast::<v8::Set>()) {
+                (Ok(map), _) => map.size(),
+                (_, Ok(set)) => set.size(),
+                _ => 0,
+            };
+            self.push(&format!("{class}({size}) "));
+            self.entries(scope, control, around, &mut list);
+        } else if let Ok(promise) = object.try_cast::<v8::Promise>() {
+            self.push(&format!("{class} "));
+            list.next(self);
+            match promise.state() {
+                v8::PromiseState::Pending => self.push("<pending>"),
+                state => {
+                    if state == v8::PromiseState::Rejected {
+                        self.push("<rejected> ");
+                    }
+                    let result = promise.result(scope);
+                    self.value(scope, control, result, Some(around));
+                }
+            }
+        } else if let Some(length) = bytes_of(object) {
+            self.push(&format!("{class} "));
+            list.next(self);
+            self.push(&format!("byteLength: {length}"));
+        } else if object.is_weak_map() || object.is_weak_set() || object.is_weak_ref() {
+            self.push(&format!("{class} "));
+            list.next(self);
+            self.push("<items unknown>");
+        } else if object
+            .get_prototype(scope)
+            .is_some_and(|prototype| prototype.is_null())
+        {
+            self.push(&format!("[{class}: null prototype] "));
+        } else if class != "Object" {
+            self.push(&format!("{class} "));
+        }
+        self.properties(scope, control, around, &mut list, true);
+        list.end(self);
+    }
+
+    /// The properties of something that is shown already, if it has any.
+    fn more(&mut self, scope: Scope<'_, '_, '_>, control: &Control, around: &Around<'_>) {
+        let mut list = List::new(" {", "}");
+        self.properties(scope, control, around, &mut list, true);
+        if list.any {
+            list.end(self);
+        }
+    }
+
+    fn elements(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        around: &Around<'_>,
+        length: usize,
+    ) {
+        let mut list = List::ARRAY;
+        let shown = length.min(MOST as usize) as u32;
+        let mut holes = 0;
+        for index in 0..=shown {
+            if self.cut || control.is_stopped() {
+                return;
+            }
+            v8::scope!(let scope, scope);
+            let found = if index < shown {
+                let key = v8::Integer::new_from_unsigned(scope, index);
+                match key.to_string(scope) {
+                    Some(key) => property(scope, around.object, key.into()),
+                    None => return,
+                }
+            } else {
+                Property::Unreadable
+            };
+            if let Property::Missing = found {
+                holes += 1;
+                continue;
+            }
+            if holes > 0 {
+                list.next(self);
+                self.push(&format!("<{holes} empty>"));
+                holes = 0;
+            }
+            if index < shown {
+                list.next(self);
+                self.found(scope, control, around, found);
+            }
+        }
+        if length > shown as usize {
+            list.next(self);
+            self.push(&format!("... {} more", length - shown as usize));
+        }
+        self.properties(scope, control, around, &mut list, false);
+        list.end(self);
+    }
+
+    fn entries(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        around: &Around<'_>,
+        list: &mut List,
+    ) {
+        let (Some(entries), pairs) = around.object.preview_entries(scope) else {
+            return;
+        };
+        let step = if pairs { 2 } else { 1 };
+        let count = entries.length() / step;
+        for index in 0..count.min(MOST) {
+            if self.cut || control.is_stopped() {
+                return;
+            }
+            v8::scope!(let scope, scope);
+            list.next(self);
+            for part in 0..step {
+                if part == 1 {
+                    self.push(" => ");
+                }
+                // An array V8 made just now, with all its elements.
+                if let Some(value) = entries.get_index(scope, index * step + part) {
+                    self.value(scope, control, value, Some(around));
+                }
+            }
+        }
+        if count > MOST {
+            list.next(self);
+            self.push(&format!("... {} more", count - MOST));
+        }
+    }
+
+    fn properties(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        around: &Around<'_>,
+        list: &mut List,
+        indices: bool,
+    ) {
+        let object = around.object;
+        let names = v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE,
+            index_filter: if indices {
+                v8::IndexFilter::IncludeIndices
+            } else {
+                v8::IndexFilter::SkipIndices
+            },
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+        };
+        let Some(names) = object.get_property_names(scope, names) else {
+            return;
+        };
+        for index in 0..names.length().min(MOST) {
+            if self.cut || control.is_stopped() {
+                return;
+            }
+            v8::scope!(let scope, scope);
+            let name = names.get_index(scope, index);
+            let Some(name) = name.and_then(|name| name.try_cast::<v8::Name>().ok()) else {
+                continue;
+            };
+            list.next(self);
+            self.key(scope, name);
+            self.push(": ");
+            let found = property(scope, object, name);
+            self.found(scope, control, around, found);
+        }
+        if names.length() > MOST {
+            list.next(self);
+            self.push(&format!("... {} more", names.length() - MOST));
+        }
+    }
+
+    fn key(&mut self, scope: &v8::PinScope<'_, '_>, name: v8::Local<v8::Name>) {
+        if let Ok(symbol) = name.try_cast::<v8::Symbol>() {
+            self.push("[");
+            self.symbol(scope, symbol);
+            return self.push("]");
+        }
+        let text = name.cast::<v8::String>();
+        let start = guest_error::cut(scope, text, LONGEST_NAME + 1);
+        let plain = |char: char| char == '_' || char == '$' || char.is_alphanumeric();
+        if text.length() <= LONGEST_NAME && !start.is_empty() && start.chars().all(plain) {
+            self.push(&start);
+        } else {
+            self.quoted(scope, text);
+        }
+    }
+
+    fn found(
+        &mut self,
+        scope: Scope<'_, '_, '_>,
+        control: &Control,
+        around: &Around<'_>,
+        found: Property<'_>,
+    ) {
+        match found {
+            Property::Value(value) => self.value(scope, control, value, Some(around)),
+            Property::Accessor => self.push("[Getter/Setter]"),
+            Property::Missing | Property::Unreadable => self.push("<not readable>"),
+        }
+    }
+}
+
+enum Property<'s> {
+    Value(v8::Local<'s, v8::Value>),
+    /// Its value is known only to code of the program.
+    Accessor,
+    Missing,
+    /// Such as an export of a module that has not run yet.
+    Unreadable,
+}
+
+fn property<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    object: v8::Local<v8::Object>,
+    name: v8::Local<v8::Name>,
+) -> Property<'s> {
+    // An object V8 made just now, with properties of its own; nothing of the program's.
+    let Some(found) = object.get_own_property_descriptor(scope, name) else {
+        return Property::Unreadable;
+    };
+    let Ok(found) = found.try_cast::<v8::Object>() else {
+        return Property::Missing;
+    };
+    let Some(value) = v8::String::new(scope, "value") else {
+        return Property::Unreadable;
+    };
+    // An accessor has no `value`, and `get` would go on to `Object.prototype`.
+    match found.has_own_property(scope, value.into()) {
+        Some(true) => found
+            .get(scope, value.into())
+            .map_or(Property::Unreadable, Property::Value),
+        Some(false) => Property::Accessor,
+        None => Property::Unreadable,
+    }
+}
+
+fn bytes_of(object: v8::Local<v8::Object>) -> Option<usize> {
+    if let Ok(buffer) = object.try_cast::<v8::ArrayBuffer>() {
+        return Some(buffer.byte_length());
+    }
+    if let Ok(buffer) = object.try_cast::<v8::SharedArrayBuffer>() {
+        return Some(buffer.byte_length());
+    }
+    let view = object.try_cast::<v8::DataView>().ok()?;
+    Some(view.byte_length())
+}

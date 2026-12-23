@@ -65,7 +65,7 @@ pub struct Limits {
     /// that thread and counts; most of the work of collecting garbage does not. A program that
     /// reaches it is stopped and cannot catch that. Default: 1 s.
     pub cpu_time: Duration,
-    /// What `isotape.write` keeps, stdout and stderr together. More is dropped and
+    /// What `console` and `isotape.write` keep, stdout and stderr together. More is dropped and
     /// the end of the run says so. Default: 1 MiB.
     pub output_bytes: usize,
     /// The size of the largest value that may leave the isolate, and of the arguments of all host
@@ -76,7 +76,7 @@ pub struct Limits {
     pub value_bytes: u32,
     /// Host calls in flight at once. More wait, on the program's heap. At least 1. Default: 64.
     pub host_calls: usize,
-    /// Timers waiting at the same time. One more makes `isotape.startTimer` throw a
+    /// Timers waiting at the same time. One more makes `setTimeout` throw a
     /// `RangeError`. Default: 10 000.
     pub timers: usize,
 }
