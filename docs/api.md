@@ -403,7 +403,8 @@ export interface Limits {
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
-  program's memory. An answer whose bytes do not fit `buffersMiB` makes that call reject with a
+  program's memory, and each into one message of less than 4 GiB. A larger one counts as a value that
+  cannot cross; send such data with `shareBytes`, in parts. An answer whose bytes do not fit `buffersMiB` makes that call reject with a
   `RangeError`; one that does not fit `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
   `buffersMiB` too small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least

@@ -12,6 +12,10 @@ const GREETING: &[u8; 8] = b"isotape\0";
 /// cuts them.
 const MAX_ERROR_TEXT: usize = 8192;
 
+/// The most output of a preparation, both streams together. The rest is dropped, as with
+/// [`Start::output_bytes`].
+pub const PREPARE_OUTPUT_BYTES: u32 = 1 << 20;
+
 /// What a message is. The numbers are the wire's; docs/protocol.md has the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -68,7 +72,7 @@ pub enum ToWorker<'a> {
         /// What to settle the call's promise with.
         answer: Answer<'a>,
     },
-    /// Stop the run and end it as cancelled, unless it ends by itself first.
+    /// Stop the run or the preparation and end it as cancelled, unless it ends by itself first.
     Cancel,
     /// Run setup code and store the state it leaves.
     Prepare(Prepare<'a>),
@@ -256,23 +260,24 @@ pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
     body
 }
 
-/// A program calls a host function. Kind [`Kind::Call`], the id is the run's.
+/// A program calls a host function. Kind [`Kind::Call`], the id is the run's. Replaces what is in
+/// `body`; with room there, nothing is allocated.
 ///
 /// `call` is any number no other waiting call of this run has; `function` is the place of the name
-/// in [`Start::host`]. The second number returned is the size of the value. The sizes of all calls
+/// in [`Start::host`]. The number returned is the size of the value. The sizes of all calls
 /// without an answer together have to stay within [`Start::value_bytes`].
 pub fn write_call<S: Source>(
+    body: &mut Vec<u8>,
     call: u32,
     function: u32,
     source: &mut S,
     value: &S::Value,
     most: u32,
-) -> Result<(Vec<u8>, u32), EncodeError> {
-    let mut body = Vec::new();
-    put_varint(&mut body, call);
-    put_varint(&mut body, function);
-    let size = write_value(&mut body, source, value, most)?;
-    Ok((body, size))
+) -> Result<u32, EncodeError> {
+    body.clear();
+    put_varint(body, call);
+    put_varint(body, function);
+    write_value(body, source, value, most)
 }
 
 /// Limits that end a run.
@@ -303,7 +308,7 @@ pub enum Outcome<'a> {
     Error(ErrorText<'a>),
     /// It reached a limit.
     Limit(Limit),
-    /// A run that was cancelled. Only after [`ToWorker::Cancel`].
+    /// A run or a preparation that was cancelled. Only after [`ToWorker::Cancel`].
     Cancelled,
     /// Nothing of the program ran: the input does not fit into its memory limits.
     InputTooLarge,
@@ -330,35 +335,41 @@ pub struct Usage {
 }
 
 /// The last message about a run or a preparation, being written. Kind [`Kind::Ended`], the id is
-/// the run's.
+/// the run's. Replaces what is in the buffer it is given; with room there, nothing is allocated.
 ///
 /// The value comes first and the output after it, because a value that cannot cross turns into
 /// another outcome.
 #[derive(Debug)]
-pub struct Ended(Vec<u8>);
+pub struct Ended<'a>(&'a mut Vec<u8>);
 
-impl Ended {
+impl<'a> Ended<'a> {
     /// The program finished with `value`.
-    pub fn ok<S: Source>(source: &mut S, value: &S::Value, most: u32) -> Result<Self, EncodeError> {
-        let mut body = vec![0];
-        write_value(&mut body, source, value, most)?;
+    pub fn ok<S: Source>(
+        body: &'a mut Vec<u8>,
+        source: &mut S,
+        value: &S::Value,
+        most: u32,
+    ) -> Result<Self, EncodeError> {
+        body.clear();
+        body.push(0);
+        write_value(body, source, value, most)?;
         Ok(Self(body))
     }
 
     /// It ended in another way.
-    pub fn other(outcome: Outcome<'_>) -> Self {
-        let mut body = Vec::new();
+    pub fn other(body: &'a mut Vec<u8>, outcome: Outcome<'_>) -> Self {
+        body.clear();
         match outcome {
             Outcome::Error(error) => {
                 body.push(1);
                 for text in [error.name, error.message, error.stack] {
-                    put_text(&mut body, text, MAX_ERROR_TEXT);
+                    put_text(body, text, MAX_ERROR_TEXT);
                 }
                 match error.code {
                     Code::None => body.push(0),
                     Code::Text(code) => {
                         body.push(1);
-                        put_text(&mut body, code, MAX_ERROR_TEXT);
+                        put_text(body, code, MAX_ERROR_TEXT);
                     }
                     Code::Number(code) => {
                         body.push(2);
@@ -374,36 +385,30 @@ impl Ended {
                 buffers_mib,
             } => {
                 body.push(5);
-                put_varint(&mut body, heap_mib);
-                put_varint(&mut body, buffers_mib);
+                put_varint(body, heap_mib);
+                put_varint(body, buffers_mib);
             }
             Outcome::Environment(state) => {
                 body.push(6);
-                put_bytes(&mut body, state);
+                put_bytes(body, state);
             }
             Outcome::CannotBeKept(message) => {
                 body.push(7);
-                put_text(&mut body, message, MAX_ERROR_TEXT);
+                put_text(body, message, MAX_ERROR_TEXT);
             }
         }
         Self(body)
     }
 
-    /// Adds what the program printed, at most [`Start::output_bytes`] together, and its times.
-    pub fn finish(
-        mut self,
-        stdout: &[u8],
-        stderr: &[u8],
-        truncated: bool,
-        usage: Usage,
-    ) -> Vec<u8> {
-        let body = &mut self.0;
+    /// Adds what the program printed, at most [`Start::output_bytes`] or
+    /// [`PREPARE_OUTPUT_BYTES`] together, and its times. The message is complete then.
+    pub fn finish(self, stdout: &[u8], stderr: &[u8], truncated: bool, usage: Usage) {
+        let body = self.0;
         put_bytes(body, stdout);
         put_bytes(body, stderr);
         body.push(u8::from(truncated));
         for ms in [usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());
         }
-        self.0
     }
 }

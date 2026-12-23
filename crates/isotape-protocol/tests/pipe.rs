@@ -58,16 +58,25 @@ fn send_all(messages: Receiver<(u16, u32, Vec<u8>)>, mut pipe: impl Write) {
     }
 }
 
-fn finish(ended: Ended) -> Vec<u8> {
+fn finish(ended: Ended<'_>) {
     let usage = Usage {
         wall_ms: 1.0,
         cpu_ms: 0.5,
     };
-    ended.finish(b"out", b"", false, usage)
+    ended.finish(b"out", b"", false, usage);
+}
+
+fn other(outcome: Outcome<'_>) -> Vec<u8> {
+    let mut body = Vec::new();
+    finish(Ended::other(&mut body, outcome));
+    body
 }
 
 fn ok(value: &Model) -> Vec<u8> {
-    finish(Ended::ok(&mut ModelSource::default(), &source(value), 8 << 20).unwrap())
+    let mut body = Vec::new();
+    let mut from = ModelSource::default();
+    finish(Ended::ok(&mut body, &mut from, &source(value), 8 << 20).unwrap());
+    body
 }
 
 #[test]
@@ -120,7 +129,7 @@ fn a_session_with_node_over_pipes() {
             ToWorker::Prepare(_) => {
                 assert!(session.ended(id));
                 let state = vec![6; 300_000];
-                let ended = finish(Ended::other(Outcome::Environment(&state)));
+                let ended = other(Outcome::Environment(&state));
                 say(Kind::Ended, id, ended);
             }
             ToWorker::Start(start) => match texts[&start.code].as_str() {
@@ -135,8 +144,8 @@ fn a_session_with_node_over_pipes() {
                         assert!(session.called(id, call));
                         let value = Model::Number(index.into());
                         let mut from = ModelSource::default();
-                        let (body, _) =
-                            write_call(call, 1, &mut from, &source(&value), 1000).unwrap();
+                        let mut body = Vec::new();
+                        write_call(&mut body, call, 1, &mut from, &source(&value), 1000).unwrap();
                         say(Kind::Call, id, body);
                     }
                 }
@@ -174,7 +183,7 @@ fn a_session_with_node_over_pipes() {
             }
             ToWorker::Cancel => {
                 assert!(session.ended(id));
-                let ended = finish(Ended::other(Outcome::Cancelled));
+                let ended = other(Outcome::Cancelled);
                 say(Kind::Ended, id, ended);
             }
         }

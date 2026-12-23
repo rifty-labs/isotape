@@ -16,8 +16,9 @@ mod wire;
 pub use error::{ReadError, Violation};
 pub use frame::{Frame, FrameReader, HEADER_BYTES, Header, MAX_PAYLOAD, frames};
 pub use message::{
-    Answer, Code, Ended, ErrorText, Kind, Limit, Outcome, PROTOCOL_VERSION, Prepare, SetupLimits,
-    Start, ToWorker, Unavailable, Usage, write_call, write_hello, write_unavailable,
+    Answer, Code, Ended, ErrorText, Kind, Limit, Outcome, PREPARE_OUTPUT_BYTES, PROTOCOL_VERSION,
+    Prepare, SetupLimits, Start, ToWorker, Unavailable, Usage, write_call, write_hello,
+    write_unavailable,
 };
 pub use session::Session;
 pub use value::{

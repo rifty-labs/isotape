@@ -8,8 +8,11 @@ use std::{
     io::Cursor,
 };
 
-use common::{Model, encode, encode_into};
-use isotape_protocol::{EncodedValue, FrameReader, MAX_PAYLOAD, Sink, Str, frames};
+use common::{Model, ModelSource, encode, encode_into, source};
+use isotape_protocol::{
+    EncodeError, EncodedValue, Ended, FrameReader, Limit, MAX_PAYLOAD, Outcome, Sink, Str, Usage,
+    frames, write_call,
+};
 
 struct Counting;
 
@@ -116,6 +119,26 @@ fn the_hot_path_allocates_only_the_message() {
     let mut message = Vec::with_capacity(bytes.len());
     let (_, calls, _) = count(|| encode_into(&mut message, &value, u32::MAX).unwrap());
     assert_eq!(calls, 0, "writing into a buffer with room");
+
+    let mut from = ModelSource::default();
+    let handle = source(&value);
+    let usage = Usage {
+        wall_ms: 1.0,
+        cpu_ms: 1.0,
+    };
+    let mut body = Vec::with_capacity(bytes.len() + 100);
+    let (_, calls, _) = count(|| {
+        write_call(&mut body, 1, 1, &mut from, &handle, u32::MAX).unwrap();
+        let ended = Ended::ok(&mut body, &mut from, &handle, u32::MAX).unwrap();
+        ended.finish(b"out", b"", false, usage);
+        // A result over its limit ends the run in another way, in the same buffer.
+        let ended = match Ended::ok(&mut body, &mut from, &handle, 1000) {
+            Err(EncodeError::TooLarge) => Ended::other(&mut body, Outcome::Limit(Limit::Value)),
+            _ => panic!("the limit is lower than the size"),
+        };
+        ended.finish(b"out", b"", false, usage);
+    });
+    assert_eq!(calls, 0, "writing messages into a buffer with room");
 
     let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
     assert_eq!(calls, 0, "reading");

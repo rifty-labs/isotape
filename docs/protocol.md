@@ -53,7 +53,7 @@ twice that.
 | 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; one byte 0 if this offset is odd; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
-| 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source |
+| 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source. Of its output, 1 MiB is sent, the rest dropped as over `outputBytes` |
 | 6 | `text` | object | source of a program or module |
 | 7 | `bytes` | object | shared bytes |
 | 8 | `environment` | object | a stored state |
@@ -74,7 +74,7 @@ string, or `2` and a double. The outcomes:
 | 0 | finished | the result, a value | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
 | 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value | both |
-| 3 | cancelled | | run, after `cancel` |
+| 3 | cancelled | | both, after `cancel` |
 | 4 | input too large | nothing of the program ran | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
@@ -101,7 +101,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run; an outcome of the wrong kind; `cancelled` without `cancel` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5) after a `call`; `unavailable` after a `call` or `ended`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`) | |
 |---|---|
@@ -234,9 +234,10 @@ On top of that:
 - **Zeros.** The worker fills the place of a string or of bytes with zeros before V8 writes there. A known gap:
   the core may close it.
 
-A small message costs the service no buffer of its own: messages are written into shared 64 KiB
-slabs. A larger one gets its own, which the writer does not keep. In `isotape-protocol`, writing a value
-into a buffer with room and reading one allocate nothing, except for bigints.
+A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
+all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
+writing a value or a message into a buffer with room and reading one allocate nothing, except for
+bigints.
 
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.

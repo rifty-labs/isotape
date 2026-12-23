@@ -22,7 +22,7 @@ import {
   writeStart,
 } from "./messages.ts";
 import { type SharedBytesId, writeValue } from "./value.ts";
-import { HEADER_BYTES, MAX_U32, Writer } from "./wire.ts";
+import { compose, HEADER_BYTES, MAX_U32 } from "./wire.ts";
 
 /** Setup code has no output limit of its own; this is the default of a run. */
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
@@ -48,22 +48,21 @@ interface Work {
   /** Calls without an answer, with the size of their argument. */
   readonly calls: Map<number, number>;
   callsSize: number;
+  /** Whether there was a call: then the program did run. */
+  called: boolean;
   cancelled: boolean;
 }
 
 const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small"] as const);
-const ofPreparation = new Set(["environment", "cannot-be-kept", "error", "limit"] as const);
-
-const inputs = new Writer();
+const ofPreparation = new Set(["environment", "cannot-be-kept", "error", "limit", "cancelled"] as const);
+const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small"]);
 
 /**
  * Copies the input of a run, before it is known which process will get it. Throws `ValueError` if
  * it cannot cross.
  */
 export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8Array {
-  inputs.begin();
-  writeValue(inputs, input, sharedBytesId);
-  return inputs.finish().subarray(HEADER_BYTES);
+  return compose((writer) => writeValue(writer, input, sharedBytesId)).subarray(HEADER_BYTES);
 }
 
 /**
@@ -76,15 +75,17 @@ export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8
  * Frames may be sent in turns with those of other messages, so that none holds up the others. Three
  * rules bind the order: messages with the same id go one after the other; one that names an object
  * goes after the one that brought it; `release` goes after every message that names the object.
+ *
+ * A message of 4 GiB or more is refused with `ValueError`, and nothing has changed then.
  */
 export class Session {
-  readonly #writer = new Writer();
   readonly #reader = new FrameReader();
   readonly #sharedBytesId: SharedBytesId;
   readonly #work = new Map<number, Work>();
   readonly #objects = new Set<number>();
   #lastWork: number;
-  #greeted = false;
+  /** What the worker has said so far. */
+  #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
   #broken: ProtocolError | undefined;
 
   /**
@@ -98,9 +99,7 @@ export class Session {
 
   /** The first frames to write. Others may follow at once, without waiting for the worker. */
   hello(): Frame[] {
-    this.#writer.begin();
-    writeHello(this.#writer);
-    return cutMessage(Kind.hello, 0, this.#writer.finish());
+    return cutMessage(Kind.hello, 0, compose(writeHello));
   }
 
   /** Whether the worker has been sent this text, these shared bytes or this environment. */
@@ -113,34 +112,32 @@ export class Session {
     this.#mustHave(start.code);
     for (const [, text] of start.modules) this.#mustHave(text);
     if (start.environment !== undefined) this.#mustHave(start.environment);
-    this.#writer.begin();
-    writeStart(this.#writer, start);
+    const message = compose((writer) => writeStart(writer, start));
     const { hostCalls, valueBytes, outputBytes } = start.limits;
-    const run = this.#add({
+    const work = {
       outcomes: ofRun,
       functions: start.host.length,
       hostCalls,
       valueBytes,
       outputBytes,
       endedBytes: valueBytes + outputBytes + ENDED_ROOM,
-    });
-    return { run, frames: cutMessage(Kind.start, run, this.#writer.finish(), start.input) };
+    };
+    return this.#add(work, Kind.start, message, start.input);
   }
 
   prepare(prepare: Prepare): { readonly run: number; readonly frames: Frame[] } {
-    this.#writer.begin();
-    writePrepare(this.#writer, prepare);
+    const message = compose((writer) => writePrepare(writer, prepare));
     // The stored state holds no more than the setup was allowed to make.
     const stateBytes = (prepare.limits.heapMiB + prepare.limits.buffersMiB) * 1024 * 1024;
-    const run = this.#add({
+    const work = {
       outcomes: ofPreparation,
       functions: 0,
       hostCalls: 0,
       valueBytes: 0,
       outputBytes: PREPARE_OUTPUT_BYTES,
       endedBytes: stateBytes + PREPARE_OUTPUT_BYTES + ENDED_ROOM,
-    });
-    return { run, frames: cutMessage(Kind.prepare, run, this.#writer.finish()) };
+    };
+    return this.#add(work, Kind.prepare, message);
   }
 
   /**
@@ -152,11 +149,11 @@ export class Session {
     if (work === undefined) return undefined;
     const size = work.calls.get(call);
     if (size === undefined) throw new Error(`Host call ${call} of run ${run} is not waiting for an answer`);
-    this.#writer.begin();
-    writeAnswer(this.#writer, call, answer, this.#sharedBytesId);
+    const message = compose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
+    const frames = cutMessage(Kind.answer, run, message);
     work.calls.delete(call);
     work.callsSize -= size;
-    return cutMessage(Kind.answer, run, this.#writer.finish());
+    return frames;
   }
 
   /** Undefined when the run has ended or was cancelled before. */
@@ -164,34 +161,29 @@ export class Session {
     const work = this.#work.get(run);
     if (work === undefined || work.cancelled) return undefined;
     work.cancelled = true;
-    return this.#empty(Kind.cancel, run);
+    return empty(Kind.cancel, run);
   }
 
   /** Source text of a program or a module. Runs name it by its id. */
   loadText(object: number, source: string): Frame[] {
-    this.#bring(object);
-    this.#writer.begin();
-    this.#writer.string(source);
-    return cutMessage(Kind.text, object, this.#writer.finish());
+    return this.#bring(object, cutMessage(Kind.text, object, compose((writer) => writer.string(source))));
   }
 
   /** `bytes` must not change until the frames are written. */
   shareBytes(object: number, bytes: Uint8Array): Frame[] {
-    this.#bring(object);
-    return cutBody(Kind.bytes, object, bytes);
+    return this.#bring(object, cutBody(Kind.bytes, object, bytes));
   }
 
   /** Only for the state a preparation gave: V8 trusts these bytes blindly. */
   loadEnvironment(object: number, state: Uint8Array): Frame[] {
-    this.#bring(object);
-    return cutBody(Kind.environment, object, state);
+    return this.#bring(object, cutBody(Kind.environment, object, state));
   }
 
   /** The worker forgets a text, shared bytes or an environment. Runs that have it keep it. */
   release(object: number): Frame[] {
     this.#mustHave(object);
     this.#objects.delete(object);
-    return this.#empty(Kind.release, object);
+    return empty(Kind.release, object);
   }
 
   /**
@@ -210,13 +202,18 @@ export class Session {
   }
 
   readonly #limit = (kind: number, id: number): number => {
-    if (!this.#greeted && kind !== Kind.hello) throw new ProtocolError("no-hello");
+    if (this.#stage === "nothing" && kind !== Kind.hello) throw new ProtocolError("no-hello");
+    if (this.#stage === "unavailable") throw new ProtocolError("out-of-order");
     switch (kind) {
       case Kind.hello:
       case Kind.unavailable:
-        if (id !== 0 || (kind === Kind.hello && this.#greeted)) throw new ProtocolError("out-of-order");
+        // `unavailable` says that nothing has run, so that the caller may try again elsewhere.
+        if (id !== 0 || this.#stage !== (kind === Kind.hello ? "nothing" : "hello")) {
+          throw new ProtocolError("out-of-order");
+        }
         return ENDED_ROOM;
       case Kind.call:
+        if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
         return this.#expect(id).valueBytes + CALL_ROOM;
       case Kind.ended:
         // A call that has begun to arrive has to arrive whole before the end.
@@ -231,13 +228,18 @@ export class Session {
     switch (kind) {
       case Kind.hello:
         readHello(body);
-        this.#greeted = true;
+        this.#stage = "hello";
         return { type: "ready" };
-      case Kind.unavailable:
-        return { type: "unavailable", ...readUnavailable(body) };
+      case Kind.unavailable: {
+        const unavailable = readUnavailable(body);
+        this.#stage = "unavailable";
+        return { type: "unavailable", ...unavailable };
+      }
       case Kind.call:
+        this.#stage = "of runs";
         return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
       default:
+        this.#stage = "of runs";
         return { type: "ended", run: id, ...this.#acceptEnded(id, body) };
     }
   }
@@ -250,14 +252,21 @@ export class Session {
     if (work.calls.has(call.call)) throw new ProtocolError("call-in-use");
     work.calls.set(call.call, call.size);
     work.callsSize += call.size;
+    work.called = true;
     return call;
   }
 
   #acceptEnded(id: number, body: Buffer): Ended {
     const work = this.#expect(id);
+    // It overtook the pieces of another one, which would stay in memory for good.
+    if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
     const ended = readEnded(body, work.valueBytes);
     const { type } = ended.outcome;
-    if (!work.outcomes.has(type) || (type === "cancelled" && !work.cancelled)) {
+    if (
+      !work.outcomes.has(type) ||
+      (type === "cancelled" && !work.cancelled) ||
+      (work.called && nothingRan.has(type))
+    ) {
       throw new ProtocolError("out-of-order");
     }
     if (ended.stdout.length + ended.stderr.length > work.outputBytes) throw new ProtocolError("too-large");
@@ -271,24 +280,31 @@ export class Session {
     return work;
   }
 
-  #add(work: Omit<Work, "calls" | "callsSize" | "cancelled">): number {
+  #add(
+    work: Omit<Work, "calls" | "callsSize" | "called" | "cancelled">,
+    kind: number,
+    message: Buffer,
+    tail?: Uint8Array,
+  ): { readonly run: number; readonly frames: Frame[] } {
     // No run outlives the 2^32 after it. The worker would refuse the id as `run-in-use`.
-    this.#lastWork = this.#lastWork === MAX_U32 ? 1 : this.#lastWork + 1;
-    this.#work.set(this.#lastWork, { ...work, calls: new Map(), callsSize: 0, cancelled: false });
-    return this.#lastWork;
+    const run = this.#lastWork === MAX_U32 ? 1 : this.#lastWork + 1;
+    const frames = cutMessage(kind, run, message, tail);
+    this.#lastWork = run;
+    this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false });
+    return { run, frames };
   }
 
-  #bring(object: number): void {
+  #bring(object: number, frames: Frame[]): Frame[] {
     if (this.#objects.has(object)) throw new Error(`The worker has an object ${object} already`);
     this.#objects.add(object);
+    return frames;
   }
 
   #mustHave(object: number): void {
     if (!this.#objects.has(object)) throw new Error(`The worker has no object ${object}`);
   }
+}
 
-  #empty(kind: number, id: number): Frame[] {
-    this.#writer.begin();
-    return cutMessage(kind, id, this.#writer.finish());
-  }
+function empty(kind: number, id: number): Frame[] {
+  return cutMessage(kind, id, compose(() => {}));
 }

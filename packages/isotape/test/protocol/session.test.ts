@@ -112,12 +112,32 @@ test("nothing comes before the greeting, and it comes once", () => {
 });
 
 test("a worker that cannot run programs says so", () => {
-  const { session } = open();
+  const { session, start } = open();
+  const run = start();
   const bytes = hex("00 02 78");
   assert.deepEqual(receive(session, wire(cutBody(Kind.unavailable, 0, bytes))), [
     { type: "unavailable", what: "sandbox", message: "x" },
   ]);
-  refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 1, bytes)));
+  refuses(session, "out-of-order", ended(run, ok));
+  refuses(open().session, "out-of-order", wire(cutBody(Kind.unavailable, 1, bytes)));
+
+  // The caller of `run` may repeat it then, so nothing may have run before.
+  for (const first of [(run: number) => call(run, 1, 0), (run: number) => ended(run, ok)]) {
+    const { session, start } = open();
+    receive(session, first(start()));
+    refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 0, bytes)));
+  }
+});
+
+test("a run that has called did run", () => {
+  for (const outcome of [hex("04"), hex("05 01 01")]) {
+    const { session, start } = open();
+    receive(session, ended(start(), outcome));
+    const run = start();
+    receive(session, call(run, 1, 0));
+    session.answer(run, 1, { type: "failed" });
+    refuses(session, "out-of-order", ended(run, outcome));
+  }
 });
 
 test("kinds that do not go to the service", () => {
@@ -219,6 +239,7 @@ test("the last message has room for all the output, and for a state as large as 
 
 test("a cancelled end needs a cancel", () => {
   const { session, start } = open();
+  const { session: setups } = open();
   const run = start();
   assert.equal(session.cancel(run)!.length, 1);
   assert.equal(session.cancel(run), undefined);
@@ -229,6 +250,10 @@ test("a cancelled end needs a cancel", () => {
   session.cancel(second);
   receive(session, ended(second, ok));
   refuses(session, "out-of-order", ended(start(), cancelled));
+
+  const { run: setup } = setups.prepare({ trustedCode: "x", modules: [], limits });
+  assert.equal(setups.cancel(setup)!.length, 1);
+  receive(setups, ended(setup, cancelled));
 });
 
 test("a run and a preparation end in their own ways", () => {
@@ -259,6 +284,17 @@ test("a run does not end in the middle of its call", () => {
   refuses(session, "out-of-order", ended(run, ok));
 });
 
+test("nothing of a run comes in the middle of its end, and no end stays behind half arrived", () => {
+  for (const next of [(run: number) => ended(run, ok), (run: number) => call(run, 1, 0)]) {
+    const { session, start } = open();
+    const large = { outputBytes: 1 << 20 };
+    const [run, other] = [start({}, large), start({}, large)];
+    const cut = HEADER_BYTES + MAX_PAYLOAD;
+    receive(session, ended(run, ok, 100_000).subarray(0, cut), call(other, 1, 0), ended(other, ok));
+    refuses(session, "out-of-order", next(run));
+  }
+});
+
 test("the first error is the last word; what came before it stands", () => {
   const { session, start } = open();
   const run = start();
@@ -279,6 +315,51 @@ test("an answer goes to a call that waits, once", () => {
   assert.throws(() => session.answer(run, 1, { type: "failed" }), /not waiting/);
   receive(session, call(run, 2, 0), ended(run, ok));
   assert.equal(session.answer(run, 2, { type: "failed" }), undefined);
+});
+
+test("what is too large to send changes nothing", (t) => {
+  const { session, start } = open();
+  // Never touched, so the system gives no memory for it.
+  const large = new Uint8Array(2 ** 32);
+  const tooLarge = { name: "ValueError", message: /4 GiB/ };
+  assert.throws(() => session.shareBytes(3, large), tooLarge);
+  assert.throws(() => session.loadEnvironment(3, large), tooLarge);
+  assert.equal(session.has(3), false);
+
+  const run = start();
+  assert.throws(() => start({ input: large }), tooLarge);
+  assert.equal(session.cancel(run + 1), undefined);
+
+  receive(session, call(run, 1, 0));
+  // Stands for an answer of 4 GiB, which the test must not take memory for.
+  const answer = Buffer.from(new ArrayBuffer(2 ** 32 + HEADER_BYTES));
+  const finish = Writer.prototype.finish;
+  t.after(() => (Writer.prototype.finish = finish));
+  Writer.prototype.finish = () => answer;
+  assert.throws(() => session.answer(run, 1, { type: "value", value: null }), tooLarge);
+  Writer.prototype.finish = finish;
+  assert.ok(session.answer(run, 1, { type: "failed" }));
+});
+
+test("a message begun while another is written spoils neither", () => {
+  const { session, start } = open();
+  const [run, other] = [start(), start()];
+  receive(session, call(run, 1, 0));
+  // The service runs a getter at an array index. It may well start or cancel a run.
+  const value: unknown[] = [];
+  let during: () => void;
+  Object.defineProperty(value, 0, { get: () => (during(), 42) });
+  let inner: Uint8Array | undefined;
+  during = () => (inner = encodeInput("inner", noSharedBytes));
+  const plain = (what: unknown) => hex(body((writer) => writeValue(writer, what, noSharedBytes)).toString("hex"));
+  assert.deepEqual(Buffer.from(encodeInput(value, noSharedBytes)), plain([42]));
+  assert.deepEqual(Buffer.from(inner!), plain("inner"));
+
+  let cancel: Frame[] | undefined;
+  during = () => (cancel = session.cancel(other));
+  const answer = wire(session.answer(run, 1, { type: "value", value })!);
+  assert.deepEqual(wire(cancel!), wire(cutBody(Kind.cancel, other, new Uint8Array(0))));
+  assert.deepEqual(answer.subarray(HEADER_BYTES), Buffer.concat([hex("01 00"), plain([42])]));
 });
 
 test("objects are sent once and named only while the worker has them", () => {

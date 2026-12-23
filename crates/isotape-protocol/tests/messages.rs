@@ -147,7 +147,9 @@ fn write(message: &Json) -> Vec<u8> {
         }
         "call" => {
             let value = model(&message["value"]);
-            let (body, size) = write_call(
+            let mut body = b"what was there".to_vec();
+            let size = write_call(
+                &mut body,
                 u32(&message["call"]),
                 u32(&message["fn"]),
                 &mut ModelSource::default(),
@@ -160,38 +162,51 @@ fn write(message: &Json) -> Vec<u8> {
         }
         "ended" => {
             let outcome = &message["outcome"];
+            let mut body = b"what was there".to_vec();
+            let to = &mut body;
             let ended = match outcome["type"].as_str().unwrap() {
                 "ok" => {
                     let value = model(&outcome["value"]);
-                    Ended::ok(&mut ModelSource::default(), &source(&value), u32::MAX).unwrap()
+                    Ended::ok(to, &mut ModelSource::default(), &source(&value), u32::MAX).unwrap()
                 }
                 "error" => {
                     let error = &outcome["error"];
-                    Ended::other(Outcome::Error(ErrorText {
-                        name: error["name"].as_str().unwrap(),
-                        message: error["message"].as_str().unwrap(),
-                        stack: error["stack"].as_str().unwrap(),
-                        code: match &error["code"] {
-                            Json::String(code) => Code::Text(code),
-                            Json::Number(code) => Code::Number(code.as_f64().unwrap()),
-                            _ => Code::None,
-                        },
-                    }))
+                    Ended::other(
+                        to,
+                        Outcome::Error(ErrorText {
+                            name: error["name"].as_str().unwrap(),
+                            message: error["message"].as_str().unwrap(),
+                            stack: error["stack"].as_str().unwrap(),
+                            code: match &error["code"] {
+                                Json::String(code) => Code::Text(code),
+                                Json::Number(code) => Code::Number(code.as_f64().unwrap()),
+                                _ => Code::None,
+                            },
+                        }),
+                    )
                 }
-                "limit" => Ended::other(Outcome::Limit(match outcome["limit"].as_str().unwrap() {
-                    "memory" => Limit::Memory,
-                    "cpu" => Limit::Cpu,
-                    "wall" => Limit::Wall,
-                    _ => Limit::Value,
-                })),
-                "cancelled" => Ended::other(Outcome::Cancelled),
-                "input-too-large" => Ended::other(Outcome::InputTooLarge),
-                "limits-too-small" => Ended::other(Outcome::LimitsTooSmall {
-                    heap_mib: u32(&outcome["heapMiB"]),
-                    buffers_mib: u32(&outcome["buffersMiB"]),
-                }),
-                "environment" => Ended::other(Outcome::Environment(&hex(&str(&outcome["state"])))),
-                _ => Ended::other(Outcome::CannotBeKept(&str(&outcome["message"]))),
+                "limit" => Ended::other(
+                    to,
+                    Outcome::Limit(match outcome["limit"].as_str().unwrap() {
+                        "memory" => Limit::Memory,
+                        "cpu" => Limit::Cpu,
+                        "wall" => Limit::Wall,
+                        _ => Limit::Value,
+                    }),
+                ),
+                "cancelled" => Ended::other(to, Outcome::Cancelled),
+                "input-too-large" => Ended::other(to, Outcome::InputTooLarge),
+                "limits-too-small" => Ended::other(
+                    to,
+                    Outcome::LimitsTooSmall {
+                        heap_mib: u32(&outcome["heapMiB"]),
+                        buffers_mib: u32(&outcome["buffersMiB"]),
+                    },
+                ),
+                "environment" => {
+                    Ended::other(to, Outcome::Environment(&hex(&str(&outcome["state"]))))
+                }
+                _ => Ended::other(to, Outcome::CannotBeKept(&str(&outcome["message"]))),
             };
             ended.finish(
                 &hex(&str(&message["stdout"])),
@@ -201,7 +216,8 @@ fn write(message: &Json) -> Vec<u8> {
                     wall_ms: message["wallMs"].as_f64().unwrap(),
                     cpu_ms: message["cpuMs"].as_f64().unwrap(),
                 },
-            )
+            );
+            body
         }
         other => panic!("{other} does not go to the service"),
     }
@@ -225,9 +241,12 @@ fn arguments_and_results_keep_to_their_limit() {
     let value = Model::Null;
     let call = |most| {
         let mut from = ModelSource::default();
-        write_call(1, 0, &mut from, &source(&value), most).map(|(_, size)| size)
+        write_call(&mut Vec::new(), 1, 0, &mut from, &source(&value), most)
     };
-    let ok = |most| Ended::ok(&mut ModelSource::default(), &source(&value), most).map(|_| ());
+    let ok = |most| {
+        let mut from = ModelSource::default();
+        Ended::ok(&mut Vec::new(), &mut from, &source(&value), most).map(|_| ())
+    };
     assert_eq!((call(40), ok(40)), (Ok(40), Ok(())));
     assert_eq!(call(39), Err(EncodeError::TooLarge));
     assert_eq!(ok(39), Err(EncodeError::TooLarge));
@@ -246,7 +265,9 @@ fn error_texts_are_cut_between_characters() {
             wall_ms: f64::NAN,
             cpu_ms: -1.0,
         };
-        Ended::other(outcome).finish(b"", b"", false, usage)
+        let mut body = Vec::new();
+        Ended::other(&mut body, outcome).finish(b"", b"", false, usage);
+        body
     };
     // The end, an empty name, then the length: 8192 units, 8191, and 8192 wide ones.
     let a = |count| "a".repeat(count);
