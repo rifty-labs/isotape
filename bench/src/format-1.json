@@ -9,14 +9,14 @@
   "rustc": "rustc 1.0.0",
   "machine": {
     "processor": "A Processor",
-    "processors": 8,
-    "power": "governor performance",
+    "processors_to_use": 8,
+    "power": "driver a-driver, governor performance",
     "system": "Linux 1.0"
   },
   "plan": {
     "launches": 3,
-    "warm_up": 30,
-    "per_turn": 10,
+    "warm_up_samples": 30,
+    "samples_per_turn": 10,
     "processes_per_turn": 2
   },
   "limits": {
@@ -79,6 +79,7 @@
         {
           "id": "empty",
           "title": "fresh isolate, empty program",
+          "samples_per_launch": 80,
           "sides": [
             {
               "name": "bare V8",

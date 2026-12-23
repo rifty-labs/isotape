@@ -201,6 +201,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                     launches: Vec::new(),
                 })
                 .collect();
+            let mut samples_per_launch = 0;
             let mut number = 0;
             while number < plan.launches {
                 let before = sys::ticks()?;
@@ -239,6 +240,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
                     }
                 }
                 others_at_most = others_at_most.or_worse(others);
+                samples_per_launch = launch.samples;
                 for (side, median) in sides.iter_mut().zip(launch.medians) {
                     side.launches.push(median);
                 }
@@ -247,6 +249,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             measured.push(Measured {
                 id: scenario.id.clone(),
                 title: scenario.title.clone(),
+                samples_per_launch,
                 sides,
             });
         }

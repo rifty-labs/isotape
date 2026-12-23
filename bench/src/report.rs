@@ -73,6 +73,9 @@ pub struct Build {
 pub struct Measured {
     pub id: String,
     pub title: String,
+    /// How many samples each median is of. A sample is one run of the program, or one new process
+    /// in the scenario of that; where a scenario is about one operation, it is the time of one.
+    pub samples_per_launch: usize,
     /// The baseline first, then the baseline a second time, then what is compared with it.
     pub sides: Vec<Side>,
 }
@@ -278,6 +281,7 @@ mod tests {
         let measured = Measured {
             id: "x".into(),
             title: "x".into(),
+            samples_per_launch: 1,
             sides: vec![
                 side("bare V8", [2e6, 2.1e6, 1.9e6]),
                 side("bare V8 again", again),
@@ -302,12 +306,14 @@ mod tests {
         let text = format!(
             r#"{{"format": {FORMAT}, "not_valid_because": [], "started": "", "commit": "",
             "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
-            "machine": {{"processor": "", "processors": 1, "power": "", "system": ""}},
-            "plan": {{"launches": 1, "warm_up": 0, "per_turn": 1, "processes_per_turn": 1}},
+            "machine": {{"processor": "", "processors_to_use": 1, "power": "", "system": ""}},
+            "plan": {{"launches": 1, "warm_up_samples": 0, "samples_per_turn": 1,
+            "processes_per_turn": 1}},
             "limits": {{"others_processors": 0, "load_average": 0, "launches_thrown_away": 0}},
             "load": {{"load_average": 0, "others": {none}}},
             "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "", "v8": [{v8}],
-            "scenarios": [{{"id": "x", "title": "some title", "sides": [{sides}]}}]}}]}}"#
+            "scenarios": [{{"id": "x", "title": "some title", "samples_per_launch": 1,
+            "sides": [{sides}]}}]}}]}}"#
         );
         Report::parse(&text).map(|report| report.to_string())
     }

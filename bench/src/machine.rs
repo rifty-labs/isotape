@@ -24,6 +24,7 @@ const LOOK: Duration = Duration::from_secs(5);
 pub struct Machine {
     pub processor: String,
     /// How many the harness may use. The machine can have more.
+    #[serde(rename = "processors_to_use")]
     pub processors: usize,
     /// What the system says about how fast it lets the processors run.
     pub power: String,

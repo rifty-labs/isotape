@@ -30,9 +30,11 @@ pub struct Plan {
     /// processors moves its times more than one run differs from the next.
     pub launches: usize,
     /// Samples a new process takes before the first that counts.
+    #[serde(rename = "warm_up_samples")]
     pub warm_up: usize,
     /// Samples that count per turn. One more is taken first and dropped: the turn before was
     /// another side's.
+    #[serde(rename = "samples_per_turn")]
     pub per_turn: usize,
     /// The same for [`Measure::NewProcess`], where a sample is a process.
     pub processes_per_turn: usize,
@@ -41,6 +43,8 @@ pub struct Plan {
 pub struct Launch {
     /// The median of each side, in nanoseconds.
     pub medians: Vec<f64>,
+    /// How many samples each median is of.
+    pub samples: usize,
     /// The V8 of each side.
     pub identities: Vec<Identity>,
 }
@@ -96,6 +100,7 @@ pub fn launch(
     agree(&identities)?;
     Ok(Launch {
         medians: samples.iter().map(|samples| median(samples)).collect(),
+        samples: samples[0].len(),
         identities,
     })
 }

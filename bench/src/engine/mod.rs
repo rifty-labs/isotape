@@ -41,8 +41,8 @@ pub struct Identity {
     /// The flags the engine has set. Two engines that say the same must have the same
     /// `cache_tag`.
     pub flags: Vec<String>,
-    /// What V8 stamps a code cache with. It differs when the version, the processor features V8
-    /// uses, or a flag that changes compiled code differ, but not for every flag.
+    /// What V8 stamps a code cache with. It changes with the version, with pointer
+    /// compression and with most flags, but not with all.
     pub cache_tag: u32,
     /// What V8 grants when asked for a heap of 16 GiB: about 4 GiB with pointer compression.
     #[serde(rename = "heap_ceiling_bytes")]

@@ -4,7 +4,8 @@ The harness runs the same program twice: with the least code around V8 that give
 isotape. What isotape takes longer is its **overhead**. That is the figure to look at. The milliseconds
 themselves say something about one machine only.
 
-It is not part of the test suite. CI only checks that it compiles and that every scenario runs.
+It is not part of the test suite. CI measures nothing: it checks that the harness compiles, that every scenario
+runs, and that a virtual Mac is refused.
 
 ## Run it
 
@@ -95,7 +96,8 @@ What the baseline does:
   lists the flags of both.
 - Known gap: the line does not show what two more flags cost, because no scenario does what they change.
   `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
-  `--intl-date-time-pattern-generator-cache-eviction` to one that formats dates for 9 or more locales.
+  `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
+  for more than 9 locales.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
@@ -118,13 +120,14 @@ What the baseline does:
 - **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. It
   says so at once, before it builds anything, and looks again after every start. If the system says after a
   start that it slows the machine down because of heat, that start is thrown away, and the harness waits until
-  the machine has cooled down. On Linux it only writes down the governor.
+  the machine has cooled down. On Linux it only writes down how the processors are set: driver, governor,
+  preference and boost, as far as the system says.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in
   `src/main.rs`; the hash is in the result.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
-  version, processor features and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
+  version, pointer compression and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
   about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. The
   tag leaves out `--no-concurrent-recompilation` and `--no-concurrent-sparkplug`: for these two a result has
   only the harness's word. That V8 knows every flag at all is a test in `isotape-core`. All this

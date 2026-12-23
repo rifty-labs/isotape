@@ -12,18 +12,37 @@ pub fn facts() -> Result<Machine, String> {
         let (key, value) = line.split_once(':')?;
         (key.trim() == "model name").then(|| value.trim().to_owned())
     });
-    // Virtual machines often have none.
-    let governor = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
-    let governor = governor.map_or_else(|_| "unknown".into(), |text| text.trim().to_owned());
     Ok(Machine {
         processor: models.next().unwrap_or_else(|| "unknown".into()),
         processors: thread::available_parallelism().map_or(1, usize::from),
-        power: format!("governor {governor}"),
+        power: power(),
         system: format!("Linux {}", read("/proc/sys/kernel/osrelease")?.trim()),
     })
 }
 
-/// The governor is in the facts.
+/// How the first processor is set. The governor alone does not say: `powersave` is the lowest speed
+/// with one driver and the usual way to run with another.
+fn power() -> String {
+    let settings = [
+        ("driver", "scaling_driver"),
+        ("governor", "scaling_governor"),
+        ("preference", "energy_performance_preference"),
+        ("boost", "boost"),
+    ];
+    let told = settings.iter().filter_map(|(name, file)| {
+        let path = format!("/sys/devices/system/cpu/cpu0/cpufreq/{file}");
+        let value = fs::read_to_string(path).ok()?;
+        Some(format!("{name} {}", value.trim()))
+    });
+    let told: Vec<String> = told.collect();
+    if told.is_empty() {
+        // Virtual machines often have none.
+        return "unknown".into();
+    }
+    told.join(", ")
+}
+
+/// How the processors are set is in the facts.
 pub fn obstacle() -> Result<Option<String>, String> {
     Ok(None)
 }
