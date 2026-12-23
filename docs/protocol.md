@@ -89,9 +89,13 @@ down: the service closes the pipe between two messages, and the worker ends.
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
 have it keep it. An id means the same in every process and names one thing at a time.
 
-**Order.** Frames of different messages may take turns, with three rules for the writer: messages with
-the same id go one after the other; a message that names an object goes after the one that brought it;
-`release` goes after every message that names the object.
+**Order.** Frames of different messages may take turns, with three rules for the writer:
+
+- Messages about the same run go one after the other, and so do those about the same object. Only `cancel`
+  may overtake an `answer`: a large one must not delay it. Runs and objects are numbered apart: run 2 does
+  not wait for object 2.
+- A message that names an object goes after the one that brought it.
+- `release` goes after every message that names the object.
 
 What each side holds the other to, before it acts on a message:
 
@@ -236,8 +240,9 @@ On top of that:
 
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
-writing a value or a message into a buffer with room and reading one allocate nothing, except for
-bigints.
+writing a value, a `call` or an `ended` into a buffer with room allocates nothing, and neither does
+reading a value, except for bigints. Reading `start` and `prepare` makes a list of the modules and one of
+the host functions, if there are any.
 
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.

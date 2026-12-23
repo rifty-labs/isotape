@@ -350,17 +350,19 @@ pub fn opened() -> Session {
     session
 }
 
-/// The same for any bytes as the body of any message to the worker.
-pub fn check_message(kind: u16, body: &[u8]) {
+/// The same for any bytes as the body of any message to the worker. Whether they are one.
+pub fn check_message(kind: u16, body: &[u8]) -> bool {
     let header = Header {
         kind,
-        id: 1,
+        // The run that is there, an object that is there, or an id not in use.
+        id: if matches!(kind, 3 | 4 | 9) { 1 } else { 2 },
         length: 0,
         offset: 0,
         total: 0,
     };
     let mut session = if kind == 1 { Session::new() } else { opened() };
-    match session.receive(&header, body) {
+    let received = session.receive(&header, body);
+    match &received {
         Ok(Some(ToWorker::Start(start))) => {
             assert!(3 * start.modules.len() + start.host.len() <= body.len());
             let _ = decode_value(&start.input);
@@ -369,10 +371,11 @@ pub fn check_message(kind: u16, body: &[u8]) {
             answer: Answer::Value(value),
             ..
         })) => {
-            let _ = decode_value(&value);
+            let _ = decode_value(value);
         }
         _ => {}
     }
+    received.is_ok()
 }
 
 /// The same for any bytes that come out of a pipe.

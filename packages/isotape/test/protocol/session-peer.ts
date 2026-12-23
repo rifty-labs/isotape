@@ -18,7 +18,9 @@ import { Random } from "./random.ts";
 
 const random = new Random(3);
 const shared = new Uint8Array(200_000).fill(5);
-const sharedBytesId: SharedBytesId = (value) => (value === shared ? 9 : undefined);
+/** Stands for `shared` in an input or an answer: only its id goes to the worker. */
+const handle = new (class SharedBytes {})();
+const sharedBytesId: SharedBytesId = (value) => (value === handle ? 9 : undefined);
 const session = new Session(sharedBytesId);
 
 const limits: RunLimits = {
@@ -31,13 +33,13 @@ const limits: RunLimits = {
   hostCalls: 8,
 };
 
-/** Frames wait in one lane for each id, and the lanes take turns. */
-const lanes = new Map<number, Frame[]>();
+/** Frames wait in one lane for each run and each object, and the lanes take turns. */
+const lanes = new Map<`run ${number}` | `object ${number}`, Frame[]>();
 let flushing: Promise<void> | undefined;
 
-function send(id: number, frames: Frame[] | undefined): Promise<void> {
-  const lane = lanes.get(id);
-  if (lane === undefined) lanes.set(id, frames ?? []);
+function send(name: `run ${number}` | `object ${number}`, frames: Frame[] | undefined): Promise<void> {
+  const lane = lanes.get(name);
+  if (lane === undefined) lanes.set(name, frames ?? []);
   else lane.push(...(frames ?? []));
   flushing ??= flush().finally(() => (flushing = undefined));
   return flushing;
@@ -72,7 +74,7 @@ function run(name: string, code: number, input: unknown, environment?: number): 
     input: encodeInput(input, sharedBytesId),
     limits,
   });
-  void send(run, frames);
+  void send(`run ${run}`, frames);
   return new Promise<Outcome>((resolve) => ends.set(run, resolve)).finally(() => order.push(name));
 }
 
@@ -84,11 +86,11 @@ function answer(message: FromWorker): void {
       const { run, call, fn, value } = message;
       assert.equal(fn, 1);
       const frames = [
-        () => session.answer(run, call, { type: "value", value: [value, shared] }),
+        () => session.answer(run, call, { type: "value", value: [value, handle] }),
         () => session.answer(run, call, { type: "error", message: "nein €", code: 7 }),
         () => session.answer(run, call, { type: "failed" }),
       ][value as number]!();
-      return void send(run, frames);
+      return void send(`run ${run}`, frames);
     }
     case "ended":
       assert.equal(message.stdout.toString(), "out");
@@ -102,15 +104,15 @@ function answer(message: FromWorker): void {
 async function scenario(): Promise<void> {
   const [echo, ask, wait, state, damage] = [1, 2, 3, 4, 5];
   const texts = ["echo", "ask", "wait €", "state", "damage"];
-  for (const [index, text] of texts.entries()) void send(index + 1, session.loadText(index + 1, text));
-  await send(9, session.shareBytes(9, shared));
+  for (const [index, text] of texts.entries()) void send(`object ${index + 1}`, session.loadText(index + 1, text));
+  await send("object 9", session.shareBytes(9, shared));
 
   const large = { rows: Array.from({ length: 5_000 }, (_, id) => ({ id, name: `Zeile ${id} Ω`, none: undefined })) };
   const waiting = run("wait", wait, null);
   const cancel = session.cancel(1);
-  void send(1, cancel);
+  void send("run 1", cancel);
   const results = await Promise.all([
-    run("large", echo, [large, shared, -0, 2n ** 70n]),
+    run("large", echo, [large, handle, -0, 2n ** 70n]),
     run("small", echo, "small"),
     run("ask", ask, null),
     waiting,
@@ -126,12 +128,12 @@ async function scenario(): Promise<void> {
   assert.ok(order.indexOf("small") < order.indexOf("large"), "a large message held up a small one");
 
   const { run: id, frames } = session.prepare({ trustedCode: "setup", modules: [["m", "x"]], limits });
-  void send(id, frames);
+  void send(`run ${id}`, frames);
   const prepared = await new Promise<Outcome>((resolve) => ends.set(id, resolve));
   assert.ok(prepared.type === "environment" && prepared.state.length === 300_000);
-  await send(10, session.loadEnvironment(10, prepared.state));
+  await send("object 10", session.loadEnvironment(10, prepared.state));
   assert.deepEqual(await run("state", state, null, 10), { type: "ok", value: 300_000 });
-  await send(10, session.release(10));
+  await send("object 10", session.release(10));
 
   void run("damage", damage, null);
 }
@@ -147,4 +149,4 @@ process.stdin.on("data", (chunk: Buffer) => {
   }
 });
 process.stdin.on("end", () => assert.fail("the worker ended first"));
-void send(0, session.hello());
+void send("run 0", session.hello());

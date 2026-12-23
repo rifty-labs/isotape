@@ -155,15 +155,16 @@ let idle: Writer | undefined = new Writer();
 
 /** Writes one message, with `HEADER_BYTES` of room in front. */
 export function compose(write: (writer: Writer) => void): Buffer {
-  // A value can run a getter of the service, and that can begin a message of its own. When the value
-  // is refused, the writer goes with what it has written.
+  // A value can run a getter of the service, and that can begin a message of its own.
   const writer = idle ?? new Writer();
   idle = undefined;
   writer.begin();
-  write(writer);
-  const message = writer.finish();
-  idle = writer;
-  return message;
+  try {
+    write(writer);
+    return writer.finish();
+  } finally {
+    idle = writer;
+  }
 }
 
 const KEYS = 512;

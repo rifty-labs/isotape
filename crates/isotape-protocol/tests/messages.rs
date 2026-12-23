@@ -424,6 +424,9 @@ fn damaged_messages_give_a_message_or_an_error() {
             (kind, hex(vector["body"].as_str().unwrap()))
         })
         .collect();
+    for (kind, body) in &bodies {
+        assert!(check_message(*kind, body), "kind {kind}, not damaged yet");
+    }
     let (count, mut random) = cases(50_000);
     for _ in 0..count {
         let (kind, mut body) = random.pick(&bodies);

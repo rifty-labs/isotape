@@ -10,8 +10,8 @@ use std::{
 
 use common::{Model, ModelSource, encode, encode_into, source};
 use isotape_protocol::{
-    EncodeError, EncodedValue, Ended, FrameReader, Limit, MAX_PAYLOAD, Outcome, Sink, Str, Usage,
-    frames, write_call,
+    EncodeError, EncodedValue, Ended, FrameReader, Header, Kind, Limit, MAX_PAYLOAD, Outcome, Sink,
+    Str, Usage, frames, write_call,
 };
 
 struct Counting;
@@ -142,6 +142,22 @@ fn the_hot_path_allocates_only_the_message() {
 
     let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
     assert_eq!(calls, 0, "reading");
+
+    // One module and one host function; the lists are all that reading makes.
+    let mut start = vec![
+        1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f', 0,
+    ];
+    start.resize(start.len().next_multiple_of(2), 0);
+    let mut session = common::opened();
+    let header = Header {
+        kind: Kind::Start as u16,
+        id: 2,
+        length: 0,
+        offset: 0,
+        total: 0,
+    };
+    let (_, calls, _) = count(|| session.receive(&header, &start).unwrap().is_some());
+    assert_eq!(calls, 2, "reading a start");
 
     let (_, calls, _) = count(|| {
         for frame in frames(1, 1, &bytes) {

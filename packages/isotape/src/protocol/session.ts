@@ -73,8 +73,10 @@ export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8
  * 2^32-1, that mean the same in every process and are not used twice at a time.
  *
  * Frames may be sent in turns with those of other messages, so that none holds up the others. Three
- * rules bind the order: messages with the same id go one after the other; one that names an object
- * goes after the one that brought it; `release` goes after every message that names the object.
+ * rules bind the order: messages about the same run go one after the other, and so do those about the
+ * same object, but `cancel` may overtake an answer; one that names an object goes after the one that
+ * brought it; `release` goes after every message that names the object. A run and an object may have
+ * the same id and nothing to do with each other.
  *
  * A message of 4 GiB or more is refused with `ValueError`, and nothing has changed then.
  */

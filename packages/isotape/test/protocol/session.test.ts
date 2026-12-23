@@ -237,6 +237,14 @@ test("the last message has room for all the output, and for a state as large as 
   refuses(session, "too-large", end((8 << 20) + (1 << 20)));
 });
 
+test("a preparation sends at most 1 MiB of output", () => {
+  const { session } = open();
+  const failed = (output: number) =>
+    ended(session.prepare({ trustedCode: "x", modules: [], limits }).run, failedSetup, output);
+  receive(session, failed(1 << 20));
+  refuses(session, "too-large", failed((1 << 20) + 1));
+});
+
 test("a cancelled end needs a cancel", () => {
   const { session, start } = open();
   const { session: setups } = open();
@@ -331,13 +339,10 @@ test("what is too large to send changes nothing", (t) => {
   assert.equal(session.cancel(run + 1), undefined);
 
   receive(session, call(run, 1, 0));
-  // Stands for an answer of 4 GiB, which the test must not take memory for.
-  const answer = Buffer.from(new ArrayBuffer(2 ** 32 + HEADER_BYTES));
-  const finish = Writer.prototype.finish;
-  t.after(() => (Writer.prototype.finish = finish));
-  Writer.prototype.finish = () => answer;
-  assert.throws(() => session.answer(run, 1, { type: "value", value: null }), tooLarge);
-  Writer.prototype.finish = finish;
+  // Node must not really copy 4 GiB: that would take the memory.
+  const copyNothing = t.mock.method(Buffer.prototype, "set", () => {});
+  assert.throws(() => session.answer(run, 1, { type: "value", value: large.subarray(1) }), tooLarge);
+  copyNothing.mock.restore();
   assert.ok(session.answer(run, 1, { type: "failed" }));
 });
 
@@ -360,6 +365,16 @@ test("a message begun while another is written spoils neither", () => {
   const answer = wire(session.answer(run, 1, { type: "value", value })!);
   assert.deepEqual(wire(cancel!), wire(cutBody(Kind.cancel, other, new Uint8Array(0))));
   assert.deepEqual(answer.subarray(HEADER_BYTES), Buffer.concat([hex("01 00"), plain([42])]));
+});
+
+test("small messages share a buffer, also after one was refused", () => {
+  const buffers = new Set<ArrayBufferLike>();
+  for (let i = 0; i < 1000; i++) {
+    buffers.add(encodeInput(i, noSharedBytes).buffer);
+    assert.throws(() => encodeInput(new Map(), noSharedBytes), { name: "ValueError" });
+  }
+  // 1000 times 16 bytes: in one slab, or over the end of one.
+  assert.ok(buffers.size <= 2, `${buffers.size} buffers`);
 });
 
 test("objects are sent once and named only while the worker has them", () => {
