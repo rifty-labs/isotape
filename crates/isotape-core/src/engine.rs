@@ -6,6 +6,28 @@ use std::sync::{Once, OnceLock};
 use crate::isolate;
 use crate::sys;
 
+/// The flags isotape starts V8 with. They hold for the whole process.
+///
+/// ```
+/// println!("V8 runs with {}", isotape_core::V8_FLAGS.join(" "));
+/// ```
+pub const V8_FLAGS: &[&str] = &[
+    // Isolates in one process share V8's read-only heap, which the first of them fills. By
+    // default a snapshot may bring its own; V8 then does not notice when the next isolate needs
+    // another one, and corrupts memory. Without this, a process could not use two snapshots, or
+    // one snapshot and none.
+    "--no-extensible-ro-snapshot",
+    // V8 compiles hot functions on threads of its own, and puts the code on the program's heap.
+    // If that is full, such a thread can neither stop the program nor ask us for room, and V8
+    // ends the process. On the thread of the run both work. Cost: the program waits for its
+    // compiler. https://github.com/rifty-labs/isotape/issues/15
+    "--no-concurrent-recompilation",
+    "--no-concurrent-sparkplug",
+    // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
+    // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
+    "--intl-date-time-pattern-generator-cache-eviction",
+];
+
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
 /// Starts V8 if this process has not done so yet. The first run does it by itself; call this if
@@ -28,20 +50,9 @@ pub fn start(die: fn(&str) -> !) {
         // By default V8 opens a file for each isolate, and takes the clock if it cannot.
         v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
         v8::icu::set_default_locale("en-US");
-        // Isolates in one process share V8's read-only heap, which the first of them fills. By
-        // default a snapshot may bring its own; V8 then does not notice when the next isolate
-        // needs another one, and corrupts memory. Without this, a process could not use two
-        // snapshots, or one snapshot and none.
-        v8::V8::set_flags_from_string("--no-extensible-ro-snapshot");
-        // V8 compiles hot functions on threads of its own, and puts the code on the program's
-        // heap. If that is full, such a thread can neither stop the program nor ask us for
-        // room, and V8 ends the process. On the thread of the run both work. Cost: the
-        // program waits for its compiler. https://github.com/rifty-labs/isotape/issues/15
-        v8::V8::set_flags_from_string("--no-concurrent-recompilation");
-        v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
-        // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
-        // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
-        v8::V8::set_flags_from_string("--intl-date-time-pattern-generator-cache-eviction");
+        for flag in V8_FLAGS {
+            v8::V8::set_flags_from_string(flag);
+        }
         // 0 threads means V8 picks a number that suits the machine.
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
