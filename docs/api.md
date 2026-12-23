@@ -61,9 +61,9 @@ export interface IsotapeOptions {
   limits.
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
-  collected, up to `outputBytes`; the shared bytes that
-  runs write to, up to `byteLength` for each handle in each run, in whole memory pages; and the margin
-  by which a program can pass its [limits](#limits).
+  collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; the shared
+  bytes that runs write to, up to `byteLength` for each handle in each run, in whole memory pages; and
+  the margin by which a program can pass its [limits](#limits).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. What your
   functions keep comes on top, and so does an argument they attach to an error they throw, because
@@ -534,10 +534,10 @@ const result = await isotape.run({
 - **What setup does not have:** `WebAssembly`, `SharedArrayBuffer`, `Temporal`, and the newest functions of
   `Iterator` and `Iterator.prototype`, such as `Iterator.concat`. V8 adds them when a program starts, also
   when the setup deleted them. Look them up on first use; to take them away from programs, delete them in
-  the run, before the program's code. Do not fill in a missing `Iterator` function in the setup: V8 then
-  fails when it adds its own.
+  the run, before the program's code. Do not assign to these names in the setup. V8 adds its own all the
+  same: a program can still reach the real `WebAssembly`, and a filled-in `Iterator` function makes V8 fail.
 - **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`,
-  timers still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error`,
+  timers still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error`, `Iterator`,
   `Iterator.prototype` or `globalThis`. Do those on first use too. V8 has more it cannot keep, and it
   ends the process when it meets one, some only when it loads the state again. So `prepare` also loads
   the state once. It rejects `ISOTAPE_SETUP_FAILED` for all of these, for an error in the setup, and for
