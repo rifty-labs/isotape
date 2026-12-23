@@ -104,7 +104,15 @@ pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
         return Err(failed("to forbid core dumps")(io::Error::last_os_error()));
     }
     report::install().map_err(failed("a handler for SIGSYS"))?;
+    let before = sockets()?;
     install_profile()?;
+    // While it reads the profile, the system's library writes to its log. It cannot reach that one any
+    // more, so it connects to the older one and leaves the connection open. V8 makes no sockets, and
+    // now nobody can open anything, so no thread gets the number after this.
+    for new in sockets()?.iter().filter(|fd| !before.contains(fd)) {
+        // SAFETY: only that library knows the descriptor. It expects errors from its log.
+        unsafe { libc::close(*new) };
+    }
 
     // SAFETY: the caller promises that nobody else uses the environment.
     unsafe { erase(environment) };
@@ -163,10 +171,31 @@ fn install_profile() -> Result<(), Unavailable> {
     Err(Unavailable::Profile(why))
 }
 
+fn sockets() -> Result<Vec<RawFd>, Unavailable> {
+    let open = open_descriptors().map_err(failed("to list the open descriptors"))?;
+    let sockets = open
+        .iter()
+        .filter(|one| one.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32);
+    Ok(sockets.map(|one| one.proc_fd).collect())
+}
+
 /// # Safety
 ///
 /// There is no other thread, and nobody needs a descriptor that is not in `keep`.
 unsafe fn close_all_but(keep: &[BorrowedFd<'_>]) -> io::Result<()> {
+    let keep: Vec<RawFd> = keep.iter().map(AsRawFd::as_raw_fd).collect();
+    for fd in open_descriptors()?
+        .iter()
+        .map(|one| one.proc_fd)
+        .filter(|fd| !keep.contains(fd))
+    {
+        // SAFETY: by the contract of this function nobody needs it.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
+fn open_descriptors() -> io::Result<Vec<libc::proc_fdinfo>> {
     const ONE: usize = size_of::<libc::proc_fdinfo>();
     let mut open: Vec<libc::proc_fdinfo> = Vec::with_capacity(64);
     loop {
@@ -187,21 +216,11 @@ unsafe fn close_all_but(keep: &[BorrowedFd<'_>]) -> io::Result<()> {
         if len < open.capacity() {
             // SAFETY: the kernel has written this many.
             unsafe { open.set_len(len) };
-            break;
+            return Ok(open);
         }
         // There may be more.
         open.reserve(2 * open.capacity());
     }
-    let keep: Vec<RawFd> = keep.iter().map(AsRawFd::as_raw_fd).collect();
-    for fd in open
-        .iter()
-        .map(|one| one.proc_fd)
-        .filter(|fd| !keep.contains(fd))
-    {
-        // SAFETY: by the contract of this function nobody needs it.
-        unsafe { libc::close(fd) };
-    }
-    Ok(())
 }
 
 /// Where the kernel put the variables when the program started: behind the arguments, in front of

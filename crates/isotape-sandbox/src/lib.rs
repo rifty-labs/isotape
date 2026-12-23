@@ -178,8 +178,8 @@
 //!
 //! It costs once per process. [`close_inherited`]: one question for the number of threads, one for the
 //! open descriptors and one call to close each that is not kept, and two lists of the rights, with a few
-//! calls for each. The lock: compiling the rules, a list of the rights again, one thread. After that the
-//! kernel looks at its rules before each system call.
+//! calls for each. The lock: compiling the rules, two lists of the open descriptors, a list of the rights
+//! again, one thread. After that the kernel looks at its rules before each system call.
 
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),

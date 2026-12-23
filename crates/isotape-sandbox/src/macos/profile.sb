@@ -29,6 +29,8 @@
 
 ; A thread gives itself a name.
 (allow process-info-setcontrol (target self))
+; `lock_down` looks which connections the system's library has opened during the lock.
+(allow process-info-pidinfo (target self))
 ; V8 asks how many processors there are, and how fast the clock that counts for it is.
 (allow sysctl-read (sysctl-name "hw.ncpu" "hw.cpufrequency_compat"))
 
