@@ -13,9 +13,9 @@ use isotape_protocol::Str;
 
 use crate::counts;
 
-// V8 is called here by the names its compiler made. They have the types of all arguments in them, so with others this
-// does not link. What is inside `std::span`, `std::string_view` and `v8::Local` they do not say, nor what V8 takes for
-// granted about the names of the properties.
+// One function of V8 is called here by the name its compiler made. It has the types of all arguments in it, so with others
+// this does not link. What is inside `std::span` and `v8::Local` it does not say, nor what V8 takes for granted about the
+// names of the properties.
 const _: () = assert!(
     v8::MAJOR_VERSION == 15 && v8::MINOR_VERSION == 8,
     "another V8: compare `shapes.rs` with its `DictionaryTemplate`, see docs/v8-bump.md, then change this number"
@@ -68,7 +68,7 @@ enum Place {
 
 struct Template {
     names: Box<[Box<[u8]>]>,
-    template: v8::Global<v8::Data>,
+    template: v8::Global<v8::DictionaryTemplate>,
 }
 
 impl Default for Shapes {
@@ -224,47 +224,38 @@ fn one_byte<'a>(name: &Str<'a>) -> &'a [u8] {
     }
 }
 
-/// `std::string_view` of the C++ library that V8 is built with.
-#[repr(C)]
-struct View {
-    start: *const u8,
-    length: usize,
-}
-
-/// `None` if a name comes twice: V8 ends the process when it makes an object from such a template. `names` have passed [`hash`].
-fn template(scope: &mut v8::PinScope<'_, '_>, names: &[Str<'_>]) -> Option<v8::Global<v8::Data>> {
-    let mut sorted: Vec<&[u8]> = names.iter().map(one_byte).collect();
+/// `None` if a name comes twice: V8 ends the process when it makes an object from such a template. `names` have passed
+/// [`hash`], so all are ASCII and none is an index of an array: for others this would panic, or V8 end the process.
+fn template(
+    scope: &mut v8::PinScope<'_, '_>,
+    names: &[Str<'_>],
+) -> Option<v8::Global<v8::DictionaryTemplate>> {
+    let text = |name| str::from_utf8(one_byte(name)).expect("`hash` lets only ASCII pass");
+    let names: Vec<&str> = names.iter().map(text).collect();
+    let mut sorted = names.clone();
     sorted.sort_unstable();
     if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
         return None;
     }
-    let views: Vec<View> = names
-        .iter()
-        .map(|name| View {
-            start: one_byte(name).as_ptr(),
-            length: one_byte(name).len(),
-        })
-        .collect();
     v8::scope!(let scope, scope);
-    // SAFETY: the isolate is entered on this thread, with a scope for the handle. `views` are as many as we say, each over
-    // bytes that live until the call is over; V8 copies them. All are ASCII and none is an index of an array, which `hash`
-    // has seen to.
-    let template = unsafe { v8_template(v8_isolate(), views.as_ptr(), views.len()) };
-    // SAFETY: a `v8::Local` is a pointer to a handle, and this one is of `scope`. V8's templates are `v8::Data`.
-    let template: v8::Local<v8::Data> = unsafe { std::mem::transmute(template) };
+    let template = v8::DictionaryTemplate::new(scope, &names);
     Some(v8::Global::new(scope, template))
 }
+
+// Rust does not promise it. If it fits in a pointer, null is all that is left for `None`.
+const _: () = assert!(size_of::<Option<v8::Local<'_, v8::Value>>>() == size_of::<*const c_void>());
 
 fn new_instance<'s>(
     scope: &v8::PinScope<'s, '_>,
     context: v8::Local<'_, v8::Context>,
-    template: &v8::Global<v8::Data>,
+    template: &v8::Global<v8::DictionaryTemplate>,
     values: &mut [Option<v8::Local<'s, v8::Value>>],
 ) -> v8::Local<'s, v8::Object> {
     let template = v8::Local::new(scope, template);
-    // SAFETY: `template` is one of `v8_template`, of this isolate. `values` are as many as it has names, and none is empty.
-    // `Option<Local>` is a pointer or null, as V8's `MaybeLocal`. V8 may put another handle in place of one, of the scope
-    // that is open now, which is `scope`: all handles in `values` live as long as that.
+    // SAFETY: `template` and `context` are of this isolate, which is entered on this thread. No name of the template comes
+    // twice. `values` are as many as it has names, and none is empty. `Option<Local>` is a pointer or null, as V8's
+    // `MaybeLocal`, and the assertion above holds that. V8 may put another handle in place of one, of the scope that is open
+    // now, which is `scope`: all handles in `values` live as long as that. What V8 gives back is never empty.
     unsafe {
         let object = v8_new_instance(
             &raw const *template,
@@ -278,15 +269,11 @@ fn new_instance<'s>(
 }
 
 unsafe extern "C" {
-    // The `v8` crate does not have these. `std::span` goes as a pointer and a number, `v8::Local` as a pointer, each in a
-    // register.
-    #[link_name = "_ZN2v87Isolate13TryGetCurrentEv"]
-    fn v8_isolate() -> *mut c_void;
-    #[link_name = "_ZN2v818DictionaryTemplate3NewEPNS_7IsolateENSt4__Cr4spanIKNS3_17basic_string_viewIcNS3_11char_traitsIcEEEELm18446744073709551615EEE"]
-    fn v8_template(isolate: *mut c_void, names: *const View, count: usize) -> NonNull<v8::Data>;
+    // `new_instance` of the `v8` crate allocates twice for each object, so V8 is called without it. `std::span` goes as a
+    // pointer and a number, `v8::Local` as a pointer, each in a register.
     #[link_name = "_ZN2v818DictionaryTemplate11NewInstanceENS_5LocalINS_7ContextEEENSt4__Cr4spanINS_10MaybeLocalINS_5ValueEEELm18446744073709551615EEE"]
     fn v8_new_instance(
-        template: *const v8::Data,
+        template: *const v8::DictionaryTemplate,
         context: *const v8::Context,
         values: *mut c_void,
         count: usize,
