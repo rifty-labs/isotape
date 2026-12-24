@@ -354,15 +354,23 @@ test("one tenant may take all the room until its process ends, and the others ge
   assert.deepEqual(places, [1]);
 });
 
-test("whoever waited for the place of a process finds the room of its file free", { ...time, ...needsFile }, async (t) => {
+test("a run that waited for the place of a process that is lost finds the room of its file free", { ...time, ...needsFile }, async (t) => {
+  const starts = watchStarts(t);
   const { run } = open(t, { maxProcesses: 1 });
   await run("a");
   t.after(() => goByMemory(MUCH));
   // So there is 1 MiB for all files.
   goByMemory(8 * MIB);
   const places = watchPlaces(t);
-  for (const tenant of ["a", "b", "c"]) valueOf(await run(tenant, { code: CHECK, input: pattern(MIB) }));
-  assert.deepEqual(places, [1, 1, 1]);
+  const began = Promise.withResolvers<void>();
+  const host = { wait: () => (began.resolve(), new Promise(() => {})) };
+  const lost = run("a", { code: "export default (_, host) => host.wait()", input: pattern(MIB), host });
+  await began.promise;
+  const waits = run("b", { code: CHECK, input: pattern(MIB) });
+  await starts[0]!.kill();
+  assert.equal((await lost).status, "lost");
+  assert.deepEqual(valueOf(await waits), [MIB, 0, true]);
+  assert.deepEqual(places, [1, 1]);
 });
 
 test("a run that its process hands back gets the same bytes in the next one", { ...time, ...needsFile }, async (t) => {
@@ -499,7 +507,8 @@ test("files go with their processes, however these end", { ...time, ...needsFile
   const { result } = await held("a");
   const lost = run("a", { code: "export default (_, host) => host.wait()", input: pattern(MIB), host: { wait: () => new Promise(() => {}) } });
   await until(() => bytesTaken() >= MIB);
-  await starts[0]!.kill();
+  // The first one was for the setup.
+  await starts[1]!.kill();
   assert.deepEqual([(await result).status, (await lost).status], ["lost", "lost"]);
   assert.deepEqual(valueOf(await run("a", { code: CHECK, input: pattern(MIB) })), [MIB, 0, true]);
   await isotape.close();

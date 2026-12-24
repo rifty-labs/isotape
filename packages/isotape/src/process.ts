@@ -681,7 +681,8 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   gone(reason: string): void {
-    // In one step: what may start in the place of this one finds the room of its file free.
+    // In one step: a run that waited for a place, and gets this one's now, finds the room of its file free. One that was given
+    // the place while this one was still ending has put its long bytes somewhere already.
     this.#owner.step(() => {
       for (const run of this.#runs.values()) {
         if (!run.settled) {

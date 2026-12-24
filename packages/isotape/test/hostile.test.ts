@@ -94,7 +94,7 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
 test("answers that no program takes do not pile up in the service", time, async (t) => {
   const run = open(t, "takes nothing");
   let calls = 0;
-  const host = { ask: () => (calls++, new Uint8Array(ANSWER_WINDOW)) };
+  const host = { ask: () => (calls++, byPipe(ANSWER_WINDOW)) };
   const result = await run({ host, limits: { hostCalls: 4 } });
   assert.ok(result.status === "lost");
   assert.match(result.reason, /\(too-many-calls\)/);

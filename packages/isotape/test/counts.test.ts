@@ -159,11 +159,12 @@ test("answers of 2 MiB together cost one message, which says that the program ha
   const take = watch(t);
   const code = "export default async (times, host) => { for (let i = 0; i < times; i++) await host.get(); }";
   const calls = async (times: number, size: number) => {
-    await run("a", { code, input: times, host: { get: () => new Uint8Array(size) } });
+    await run("a", { code, input: times, host: { get: () => "x".repeat(size) } });
     return take().received.filter((kind) => kind !== "call" && kind !== "hello");
   };
+  // Text: large bytes may go by a file, and then only the rest of their message counts.
   assert.deepEqual(await calls(100, 20_000), ["ended"]);
-  // Two of them are a little more than 2 MiB with what stands before the bytes.
+  // Two of them are a little more than 2 MiB with what stands before the text.
   assert.deepEqual(await calls(10, 2 ** 20), ["taken", "taken", "taken", "taken", "taken", "ended"]);
   assert.deepEqual(await calls(1, 2 ** 24), ["taken", "ended"]);
 });
