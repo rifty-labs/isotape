@@ -65,7 +65,7 @@ nobody has written to costs next to nothing.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; wall and processor time in milliseconds, two doubles |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts |
@@ -119,8 +119,12 @@ until `ended` has arrived and the answers under way to the run are written, and 
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
-the order of the `start` messages, so a run waits only for runs that had ended before its own `start` was read. A
-`cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
+the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
+own. A long `start` can be overtaken on its way, so those can also be runs that were sent later. Mostly they have ended
+by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
+state also waits for what the pages of that state waste. Neither is known to the service, so a run can wait until the
+last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
+the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
 ends loudly.
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
@@ -185,11 +189,12 @@ read.
 program may have been there. The worker ends loudly if a `prepare` comes after anything but `hello`, or anything
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
-**A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape, for V8, how it was built and its flags, and for the native functions a state can refer to; and two numbers
-of 8 bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+**A state** is 48 bytes of isotape's, then V8's. The 48 are the 8 bytes `isotape\0`; 8 that stand for the version
+of isotape and of this format, for V8, how it was built and its flags, and for the native functions a state can refer to; and four
+numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, and the addresses
+that takes. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
-bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
+bytes or gives them out. The 48 bytes find a mistake, such as a worker that was replaced while the service ran. They
 are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
@@ -502,7 +507,7 @@ On top of that:
   that goes along. Both only up to 4096 bytes.
 - **An answer that waits in the service** is copied once more if the buffer it was written into is more than an eighth
   longer: a small one, which shares its buffer with others, and a large one whose buffer grew beyond it.
-- **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
+- **A state**, in the setup's process: V8's own bytes → one buffer with the 48 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
   for each isolate.

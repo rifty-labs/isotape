@@ -277,15 +277,15 @@ fn heap_bytes(isolate: &mut v8::Isolate) -> usize {
 }
 
 /// The program of this isolate came to its result, and that was said. Makes the forms that its next runs start from,
-/// on the processor time of nobody's limit. So there is at most one such work for a tenant at a time, and none
-/// while a run could be waiting for the heap of this one. What V8 takes from `malloc` for it counts as the program's.
+/// on the processor time of nobody's limit. So there is at most one such work for a tenant at a time, and no form is
+/// begun while a run waits for the heap of this one, or the next one could. What V8 takes from `malloc` for it counts as the program's.
 /// What is not done now, the next run does.
 pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32) {
     let mut compiled = modules(scope).without_form.take();
     let Some(base) = modules(scope).base.clone() else {
         return;
     };
-    if compiled.is_empty() || !heap::is_half_free() || heap_bytes(scope) > MOST_ON_THE_HEAP {
+    if compiled.is_empty() || heap_bytes(scope) > MOST_ON_THE_HEAP {
         return;
     }
     // A text with two names came once.
@@ -302,7 +302,7 @@ pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32) {
     }
     let mut written = 0;
     for (text, script) in compiled {
-        if written > MOST_ON_THE_HEAP {
+        if written > MOST_ON_THE_HEAP || !heap::is_half_free() {
             break;
         }
         if !text.wants_form(&base) {

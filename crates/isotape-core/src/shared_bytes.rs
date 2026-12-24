@@ -290,9 +290,17 @@ mod tests {
         engine::start(engine::abort);
         let program = Program::new("");
         let account = Account::default();
-        let running =
-            Running::accept(&program.limits, account, false, Nobody, Grace::USUAL).unwrap();
-        let mut run = RunIsolate::new(&program, running);
+        let running = Running::accept(
+            &program.limits,
+            crate::heap::Held::default(),
+            account,
+            false,
+            Nobody,
+            Grace::USUAL,
+        )
+        .unwrap();
+        let share = running.share().unwrap();
+        let mut run = RunIsolate::new(&program, running, share);
         run.isolate.add_gc_prologue_callback(
             count,
             (&raw const counter).cast_mut().cast(),

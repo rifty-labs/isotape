@@ -140,6 +140,8 @@ pub use counts::{Counts, counts};
 pub use engine::{Identity, set_up as set_up_v8, v8_identity};
 pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version};
 pub use error::Error;
+#[doc(hidden)]
+pub use heap::{heap_range, heap_sums};
 pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;

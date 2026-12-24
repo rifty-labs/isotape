@@ -2,14 +2,16 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
+use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
+use crate::heap::{self, Held, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::kept_text::{Base, KeptText};
 use crate::limits::Limits;
@@ -22,7 +24,7 @@ use crate::output::SharedOutput;
 use crate::program::{Answer, Answered, Program};
 use crate::snapshot::Snapshot;
 use crate::timers::{Callback, Timers};
-use crate::{Error, counts, engine, guest_error, heap, host, pages, threads, wasm, watchdog};
+use crate::{Error, counts, engine, guest_error, host, pages, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -168,8 +170,15 @@ impl Run {
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
 /// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
-/// But whoever an ended run belongs to, the new one waits while its compiled forms are made. That has no limit of
-/// time, but little to do, see [`KeptText`](crate::KeptText).
+/// But whoever an ended run belongs to, the new one waits for a compiled form that is being made from it. That has no
+/// limit of time, but little to do, see [`KeptText`](crate::KeptText).
+///
+/// It also waits while programs hold more than their limits because they waste addresses, see
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes), and until there is room for what the state of its snapshot
+/// wastes. That can take until those programs end. No run that comes later takes its room.
+///
+/// It does not wait for limits: if those of the programs that run leave too little for its own, that is
+/// [`Error::NoHeapLeft`] at once.
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
@@ -179,11 +188,26 @@ pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
 
 fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run, Error> {
     let account = Account::of(program.tenant);
-    let running = Running::accept(&program.limits, account, false, outlet, grace)?;
+    let running = Running::accept(
+        &program.limits,
+        held_by(&program),
+        account,
+        false,
+        outlet,
+        grace,
+    )?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(running, program)))
         .map_err(|error| Error::System("a thread", error))?;
     Ok(run)
+}
+
+fn held_by(program: &Program) -> Held {
+    program
+        .snapshot
+        .as_ref()
+        .map(Snapshot::held)
+        .unwrap_or_default()
 }
 
 /// Does now what is done once in a process, so that the first run need not: starts V8 and a thread for
@@ -218,8 +242,10 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// `held`: what its state has.
     pub(crate) fn accept(
         limits: &Limits,
+        held: Held,
         memory: Account,
         is_setup: bool,
         outlet: impl Outlet,
@@ -231,7 +257,7 @@ impl Running {
         Ok(Arc::new(Self {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
-            claim: heap::Claim::new(limits.heap_bytes)?,
+            claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Box::new(outlet),
             is_setup,
         }))
@@ -239,8 +265,9 @@ impl Running {
 
     /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
     /// need begin that was cancelled: that is reported then.
-    pub(crate) fn share(&self) -> Option<heap::Share> {
-        let share = self.claim.take(|| self.control.is_stopped());
+    pub(crate) fn share(&self) -> Option<Rc<Share>> {
+        let is_cancelled = || self.control.is_stopped();
+        let share = self.claim.take(&self.control.memory, is_cancelled);
         if share.is_none() {
             self.end_unstarted(Outcome::NotBegun);
         }
@@ -342,13 +369,8 @@ impl Running {
 
     fn write_end(&self, ended: Ended<'_>, finish: &Finish) {
         let output = self.output.take();
-        let nothing = Usage {
-            wall_ms: 0.0,
-            cpu_ms: 0.0,
-        };
         let (stdout, stderr) = (&output.stdout, &output.stderr);
-        let usage = finish.usage.unwrap_or(nothing);
-        ended.finish(stdout, stderr, output.truncated, usage);
+        ended.finish(stdout, stderr, output.truncated, finish.usage);
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
@@ -365,10 +387,10 @@ impl Running {
         if let Some(thrown) = &finish.thrown {
             return Outcome::Error(thrown.as_text());
         }
-        match (finish.stopped, finish.usage) {
+        match (finish.stopped, finish.has_begun) {
             (Some(Stop::Cancelled), _) => Outcome::Cancelled,
             // Only the input was there to fill the memory. A setup has none.
-            (_, None) if !self.is_setup => Outcome::InputTooLarge,
+            (_, false) if !self.is_setup => Outcome::InputTooLarge,
             (Some(Stop::Limit(limit)), _) => Outcome::Limit(limit.on_the_wire()),
             (None, _) => unreachable!("code that ran to its end has a result"),
         }
@@ -393,8 +415,9 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
         return;
     };
     isolate::guarded(&running, || {
-        let mut isolate = RunIsolate::new(&program, running.clone());
-        let ended = in_isolate(&mut isolate.isolate, &mut program, &running);
+        let room = Room::make(&share);
+        let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, room);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -423,6 +446,8 @@ fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
     running: &Arc<Running>,
+    share: &Share,
+    room: Room,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
@@ -433,6 +458,8 @@ fn in_isolate(
         }),
         None => counts::context(scope),
     };
+    drop(room);
+    share.run(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
     match program.snapshot {
@@ -849,7 +876,7 @@ pub(crate) mod tests {
         let running = Arc::new(Running {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
             output: SharedOutput::new(0),
-            claim: heap::Claim::new(limits.heap_bytes).unwrap(),
+            claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
             is_setup: false,
         });
@@ -938,9 +965,10 @@ pub(crate) mod tests {
             return;
         }
         let hears = on_a_thread(|running| {
+            let share = running.share().unwrap();
             let isolate =
                 malloc::holding(&running.control.memory, (512 << 20) - (128 << 10), || {
-                    RunIsolate::new(&Program::new(""), running.clone())
+                    RunIsolate::new(&Program::new(""), running.clone(), share)
                 });
             drop(isolate);
             running.outlet.worn_out(0);
@@ -959,7 +987,8 @@ pub(crate) mod tests {
         on_a_thread(move |running| {
             let before = malloc::held_by_all();
             let held = || malloc::held_by_all().saturating_sub(before) >> 20;
-            let isolate = RunIsolate::for_setup(&Limits::default(), running.clone());
+            let share = running.share().unwrap();
+            let isolate = RunIsolate::for_setup(&Limits::default(), running.clone(), share);
             take(10 << 20);
             let with_it = held();
             isolate.abandon();
@@ -999,7 +1028,9 @@ pub(crate) mod tests {
     ) -> R {
         let (sender, receiver) = mpsc::channel();
         on_a_thread(move |running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            let program = Program::new("");
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&program, running.clone(), share);
             take(250 << 20);
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
@@ -1066,6 +1097,7 @@ pub(crate) mod tests {
             let limits = Limits::default();
             Running::accept(
                 &limits,
+                Held::default(),
                 Account::default(),
                 is_setup,
                 End(says_end),
@@ -1227,6 +1259,44 @@ pub(crate) mod tests {
         false
     }
 
+    /// Where V8 reads near address 0 the thread is lost, and where it follows a pointer to nowhere the process ends.
+    /// The system reports both with the address 0 on x86.
+    #[test]
+    fn a_wild_pointer_is_no_null_pointer() {
+        const WILD: &str = "ISOTAPE_TEST_WILD";
+        let name = "run::tests::a_wild_pointer_is_no_null_pointer";
+        let Some(address) = std::env::var_os(WILD) else {
+            for (address, is_lost) in [("16", true), ("4702111234474983744", false)] {
+                let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(WILD, address)
+                    .output()
+                    .unwrap();
+                // A test that fails ends with a code.
+                let is_killed =
+                    std::os::unix::process::ExitStatusExt::signal(&ended.status).is_some();
+                assert_eq!(
+                    (ended.status.success(), is_killed),
+                    (is_lost, !is_lost),
+                    "{address}: {ended:?}"
+                );
+            }
+            return;
+        };
+        engine::start(engine::abort);
+        let address = address.to_str().unwrap().parse().unwrap();
+        let hears = on_a_thread(move |_| {
+            sys::lost_at_zero(|| {
+                let nothing: *const u64 = std::ptr::without_provenance(address);
+                // SAFETY: nothing is there, so by the rules of Rust this must not be. A volatile read is one load of the
+                // processor, and what the system does about that is the point. Nothing goes on after it on this thread.
+                std::hint::black_box(unsafe { nothing.read_volatile() });
+            });
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+        assert_eq!(hears.recv(), Ok("ended"));
+    }
+
     /// Runs `body` where a program would run. What is said of the run can be heard.
     pub(crate) fn on_a_thread(
         body: impl FnOnce(&Arc<Running>) + Send + 'static,
@@ -1309,8 +1379,8 @@ pub(crate) mod tests {
         fn ended(&self, body: Vec<u8>) {
             let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
             _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
-            // Before the two times.
-            let said = match body[body.len() - 17] >> 1 {
+            // Before the three times.
+            let said = match body[body.len() - 25] >> 1 {
                 0 => Said::Ended,
                 _ => Said::Stays,
             };
@@ -1678,7 +1748,8 @@ pub(crate) mod tests {
 
         let (hand_over, ours) = mpsc::channel();
         let hears = on_a_thread(move |running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
             let handle = isolate.isolate.thread_safe_handle();
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
@@ -1744,7 +1815,8 @@ pub(crate) mod tests {
             return;
         }
         let hears = on_a_thread(|running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
@@ -1774,7 +1846,8 @@ pub(crate) mod tests {
         engine::start(engine::abort);
         let (running, _hears) = running();
         let program = Program::new("");
-        let mut isolate = RunIsolate::new(&program, running.clone());
+        let share = running.share().unwrap();
+        let mut isolate = RunIsolate::new(&program, running.clone(), share);
         let isolate = &mut isolate.isolate;
         {
             v8::scope!(let scope, isolate);

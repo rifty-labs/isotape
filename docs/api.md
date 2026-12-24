@@ -421,7 +421,7 @@ export interface HostError {
 }
 
 export interface Usage {
-  /** From the call of `run` to the start of the program: queue and process start. */
+  /** From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. */
   readonly waitedMs: number;
   /** From the start of the program to its end. Compiling its code is part of it. */
   readonly wallMs: number;
@@ -456,8 +456,9 @@ call open and wait for the time to run out. Do not bill anybody on them.
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
   a program that uses it and has hardly any left. Or they hold all of the 512 MiB that a process has for machine code, and
-  a regular expression finds no room for its own. Or they fill the [4 GiB](#placement) that all heaps of a process share: V8 lets
-  each program make one string of up to 1 GiB, whatever its `heapMiB`. A program that needs more heap then ends with
+  a regular expression finds no room for its own. Or its large strings and arrays took more than its part of the heaps, and
+  the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
+  small pieces, and none is large enough for one array or string. The program that needs it then ends with
   `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
@@ -557,12 +558,12 @@ Whole numbers:
   broken out of V8 and owns the process can make that about 17, there also for a tenant that has done nothing.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
-  taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
+  taken that down. All this is in `waitedMs`, and never in `wallMs`. With
   `'shared-process'` nobody waits for such a thread, see [Placement](#placement).
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
-  the prepared state.
+  the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
 - **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
   `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
   reports `'memory'`, and its process ends as above. The same goes for
@@ -573,6 +574,18 @@ Whole numbers:
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
   WebAssembly memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until
   the program lets go of it.
+- **One large value needs its whole size at once.** A single string or array that does not fit beside what
+  the program already holds ends the run with `'memory'`, also if the program would drop it at once. With the
+  default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
+  of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
+  at the same time: a `Map` of numbers has room for 4 million entries. If your programs need more, raise
+  `heapMiB`.
+- **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
+  [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
+  itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
+  number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
+  which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
+  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -1088,15 +1101,28 @@ next `input`.
   this about with every run it has, so it has at most `maxRunsPerTenant` times that. No limit counts them, `'process-memory'` neither. Each run has its own 4 MiB: one
   that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
-  linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
-  than 32 runs at once with the default 128.
+  linux-x64 and macOS). 3.5 of them are for programs, and each counts with 48 MiB more than its `heapMiB`: 20 runs
+  at once with the default 128. Runs that no longer fit wait.
+- **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
+  `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
+  `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
+  those that wait may begin one after another. Once a run waits, those that are there get no more, and no later run gets
+  its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
+  The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
+  one tenant must not delay another, use `'process-per-tenant'`.
+- isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
+  in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
+  process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
+  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. A run
+  whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
+  its process ends in the same way.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
-  made, and with it those of the modules it imports. None is made while more than half is taken, so others wait only for
-  what the rest has no room for: many runs that begin meanwhile, or one with a very large `heapMiB`. They wait until all
-  forms of that run are made. The bounds named there keep that work small, usually far below a second, but it is a bound
-  of the work and not of the time. A tenant can cause it again with each new source it sends twice, for one program at a
-  time. And while more than half is taken, no tenant gets a new form; with the default `heapMiB` that is from 11 runs at
-  once on. Forms that are there stay in use.
+  made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
+  half, so others wait only if the rest has no room for them: many runs that begin meanwhile, or one with a very large
+  `heapMiB`. They wait for the one form that is being made. The bounds named there keep that work small, usually far below
+  a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
+  twice, for one program at a time. And while more than half is taken, no tenant gets a new form; with the default
+  `heapMiB` that is from 11 runs at once on. Forms that are there stay in use.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
   [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:
   - *In the default placement* isotape ends a process only if the runs of its own tenant hold more than half of all memory. Other

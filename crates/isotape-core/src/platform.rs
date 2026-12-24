@@ -4,7 +4,7 @@ use std::ffi::c_void;
 
 use v8::PagePermission;
 
-use crate::pages;
+use crate::{heap, pages};
 
 struct Platform;
 
@@ -33,7 +33,10 @@ impl v8::PlatformImpl for Platform {
 
     fn on_pages_allocated(&self, start: *mut c_void, len: usize, permission: PagePermission) {
         match permission {
-            PagePermission::NoAccess => pages::reserved(start.addr(), len),
+            PagePermission::NoAccess => {
+                heap::reserved(start.addr(), len);
+                pages::reserved(start.addr(), len);
+            }
             PagePermission::NoAccessWillJitLater => pages::reserved_for_code(start.addr(), len),
             _ => {}
         }
@@ -49,7 +52,15 @@ impl v8::PlatformImpl for Platform {
         len: usize,
         permission: PagePermission,
     ) -> bool {
-        permission != PagePermission::ReadWrite || pages::may_open(start.addr(), len)
+        match permission {
+            PagePermission::ReadWrite => heap::may_open(start.addr(), len)
+                .unwrap_or_else(|| pages::may_open(start.addr(), len)),
+            PagePermission::NoAccess => {
+                heap::close(start.addr(), len);
+                true
+            }
+            _ => true,
+        }
     }
     fn on_recommit_pages(
         &self,

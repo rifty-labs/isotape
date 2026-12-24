@@ -175,12 +175,12 @@ export class Run {
 
   /** The worker's last word about it. */
   end(ended: Ended): void {
-    const { outcome } = ended;
+    const { outcome, wallMs, cpuMs } = ended;
     const { limits } = this.request;
     const base = {
       hostErrors: this.#hostErrors,
       output: outputOf(ended),
-      usage: { waitedMs: this.startedAt - this.#called, wallMs: ended.wallMs, cpuMs: ended.cpuMs },
+      usage: { waitedMs: this.startedAt - this.#called + ended.waitedMs, wallMs, cpuMs },
     };
     switch (outcome.type) {
       case "ok":

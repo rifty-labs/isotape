@@ -6,7 +6,9 @@ use std::time::Duration;
 use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
+use crate::heap::{self, Claim, Held};
 use crate::limits::Limits;
+use crate::malloc::Account;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
@@ -27,15 +29,19 @@ pub struct Snapshot {
     state: Arc<Vec<u8>>,
 }
 
-/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as two numbers
+/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as four numbers
 /// of 8 bytes. V8 wants its own part aligned, so this is a multiple of 16.
-const HEAD: usize = 32;
+const HEAD: usize = 48;
+
+/// Another number for each change of what stands there. A service can be updated while it runs.
+const FORMAT: &str = "2";
 
 /// What a state takes in every run before the program starts.
 #[derive(Clone, Copy)]
 struct Needs {
     heap_bytes: usize,
     array_buffer_bytes: usize,
+    held: Held,
 }
 
 impl Needs {
@@ -71,7 +77,7 @@ impl Snapshot {
     ///
     /// # Errors
     ///
-    /// [`Error::ForeignState`] if another version of isotape stored it.
+    /// [`Error::ForeignState`] if another version of isotape stored it, or its numbers cannot be true.
     ///
     /// # Safety
     ///
@@ -82,7 +88,12 @@ impl Snapshot {
         if state.len() <= HEAD || state[..16] != build(&ops::names(), V8_FLAGS) {
             return Err(Error::ForeignState);
         }
-        Ok(Self { state })
+        let snapshot = Self { state };
+        if !snapshot.held().can_be() {
+            // A run would wait for that much for ever.
+            return Err(Error::ForeignState);
+        }
+        Ok(snapshot)
     }
 
     /// Starts from V8's bytes as a program does, and measures what that takes. Gives the state with
@@ -118,14 +129,26 @@ impl Snapshot {
         Needs {
             heap_bytes: number(16),
             array_buffer_bytes: number(24),
+            held: Held {
+                bytes: number(32),
+                addresses: number(40),
+            },
         }
     }
 
     /// Only while there is no clone of it.
     fn set_needs(&mut self, needs: Needs) {
         let state = Arc::get_mut(&mut self.state).expect("nobody else has it yet");
-        state[16..24].copy_from_slice(&(needs.heap_bytes as u64).to_le_bytes());
-        state[24..32].copy_from_slice(&(needs.array_buffer_bytes as u64).to_le_bytes());
+        let numbers = [
+            needs.heap_bytes,
+            needs.array_buffer_bytes,
+            needs.held.bytes,
+            needs.held.addresses,
+        ];
+        let (places, _) = state[16..HEAD].as_chunks_mut();
+        for (place, number) in places.iter_mut().zip(numbers) {
+            *place = (number as u64).to_le_bytes();
+        }
     }
 
     pub(crate) fn least_limits(&self) -> LeastLimits {
@@ -168,6 +191,10 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn held(&self) -> Held {
+        self.needs().held
+    }
+
     /// The message `ended` of an empty program that starts from the state. Nothing of its run is left then, so
     /// it has no clone of this any more.
     fn run_empty(&self, limits: Limits) -> Result<Vec<u8>, String> {
@@ -187,6 +214,15 @@ impl Snapshot {
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
             // SAFETY: the isolate is gone when this function returns, `self` is not.
             .snapshot_blob(unsafe { self.startup_data() });
+        // Not known yet how much room this takes.
+        heap::empty_the_store();
+        let account = Arc::new(Account::default());
+        // Only to see what is opened. It goes after the isolate.
+        let share = Claim::new(Limits::MIN_HEAP_BYTES, Held::default())
+            .map_err(|error| error.to_string())?
+            .take(&account, || false)
+            .ok_or("The process is about to end.")?;
+        let _inside = share.enter();
         let mut isolate = counts::isolate_from_a_state(params);
         // Only now, as for a run. The buffers come with the context.
         let _pages = pages::Owner::enter(array_buffers.clone());
@@ -203,6 +239,7 @@ impl Snapshot {
             // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
             heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
             array_buffer_bytes: array_buffers.used(),
+            held: share.held(caught),
         };
         // After the measuring, since it changes the heap. It goes through all objects a few times, so not for nothing.
         if needs.array_buffer_bytes > 0 && !views::all_point_into_their_buffers(caught, context) {
@@ -271,6 +308,10 @@ const START_ROOM: usize = 2 * MIB;
 /// Stands for what a state depends on: the format, V8, how it was built and its flags, and the native functions it
 /// refers to by their place in a list. When a service is updated while it runs, its next process may be another program.
 fn build(names: &[&str], flags: &[&str]) -> [u8; 16] {
+    build_with(FORMAT, names, flags)
+}
+
+fn build_with(format: &str, names: &[&str], flags: &[&str]) -> [u8; 16] {
     let mut mark = *b"isotape\0\0\0\0\0\0\0\0\0";
     // The one way in which our builds of V8 differ. Its version does not tell.
     let pointers = if cfg!(feature = "ptrcomp") {
@@ -278,7 +319,8 @@ fn build(names: &[&str], flags: &[&str]) -> [u8; 16] {
     } else {
         ""
     };
-    let texts = [env!("CARGO_PKG_VERSION"), v8::V8::get_version(), pointers];
+    let version = env!("CARGO_PKG_VERSION");
+    let texts = [version, format, v8::V8::get_version(), pointers];
     // FNV-1a.
     let hash = texts
         .into_iter()
@@ -359,6 +401,12 @@ mod tests {
         assert_ne!(build(&others), build(&ours));
         assert_ne!(build(&ours[1..]), build(&ours));
         assert_ne!(super::build(&ours, &V8_FLAGS[1..]), build(&ours));
+    }
+
+    #[test]
+    fn the_mark_of_a_build_changes_with_the_format() {
+        let names = ops::names();
+        assert_ne!(build_with("1", &names, V8_FLAGS), build(&names, V8_FLAGS));
     }
 
     /// Large enough that V8 stops a run that has too little heap for it, as in earnest, and not the process.

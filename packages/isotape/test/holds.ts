@@ -153,6 +153,7 @@ export function broken(pool: Pool): string[] {
     for (const one of held.keys()) must(one.holders.has(process), "a process has a state or shared bytes nobody knows of");
     if (wasEnded) continue;
     // From here on for those that go on.
+    let begins = now;
     for (const run of own) {
       // One that is settled and stays has an answer that the worker has not taken.
       must(!run.settled || run.unsent > 0, "a settled run keeps its place for nothing");
@@ -163,7 +164,10 @@ export function broken(pool: Pool): string[] {
       must(run.takeable <= run.untaken, "a program may take more than it was sent");
       if (!isReady) continue;
       const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
-      must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
+      // In the worker it can wait for those whose `start` was there before its own.
+      const since = run.settled || run.cancelled ? now : begins;
+      must(run.deadline <= since + left + LATE_MS, "nothing ends the process in time if a run does not end");
+      if (run.start?.sent === true) begins = Math.max(begins, run.deadline);
     }
     const owed = own.filter(({ settled }) => !settled).map(({ id }) => id);
     must(session.runs.length === owed.length, "the session has other runs");
@@ -311,7 +315,7 @@ export function watchSteps(t: TestContext): Seen {
   /** Those with more processes than `maxProcesses`. */
   const haveMore = new WeakSet<Pool>();
   /** Of each run, in the process it is in. */
-  const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
+  const deadlines = new WeakMap<Run, { readonly handed: number; readonly mayGrow: boolean; readonly deadline: number }>();
   const seen: Seen = {
     wrong: [],
     steps: 0,
@@ -372,9 +376,14 @@ export function watchSteps(t: TestContext): Seen {
       const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true);
       stuck.set(process, { fullSince, runs: unsent });
       for (const run of runs.values()) {
+        const { handed, deadline, cancelled } = run;
+        const isSent = run.start?.sent === true;
         const last = deadlines.get(run);
-        if (last?.handed === run.handed && run.deadline > last.deadline) tell("the end of a run is put off");
-        deadlines.set(run, { handed: run.handed, deadline: run.deadline });
+        // Once, when its `start` is out: only then it is known for which others it may have to wait. One that was
+        // cancelled waits for nobody.
+        const hasGrown = last?.handed === handed && deadline > last.deadline;
+        if (hasGrown && !(isSent && last.mayGrow)) tell("the end of a run is put off");
+        deadlines.set(run, { handed, mayGrow: !isSent && !cancelled, deadline });
       }
     }
     const live = [...processes].filter(({ isLaunched }) => isLaunched);

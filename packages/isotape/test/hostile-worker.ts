@@ -151,6 +151,7 @@ function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = fal
     writer.u8(random.below(2) + (stays ? 2 : 0));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
+    writer.f64(random.pick([0, 0.5, 1e9]));
   });
 }
 

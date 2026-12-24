@@ -59,8 +59,7 @@ function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays =
     writer.bytes(Buffer.alloc(stdout));
     writer.bytes(Buffer.alloc(stderr));
     writer.u8(stays ? 2 : 0);
-    writer.f64(1);
-    writer.f64(1);
+    for (let i = 0; i < 3; i++) writer.f64(1);
   });
   return wire(cutBody(Kind.ended, run, bytes));
 }
