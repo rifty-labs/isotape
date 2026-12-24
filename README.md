@@ -278,9 +278,9 @@ What isotape does **not** protect against:
 
 ## When V8 has a hole
 
-Holes are found in V8 again and again, and Chrome gets the fix first. isotape takes V8 ready-built from the
-[`v8` crate](https://crates.io/crates/v8). We follow its newest version, but the V8 in it is behind Chrome: by weeks, and at
-times by months. Even within one line of V8, such as 15.8, Chrome can have fixes that the newest crate does not, and those are
+Holes are found in V8 again and again, and Chrome usually gets the fix first. isotape takes V8 ready-built from the
+[`v8` crate](https://crates.io/crates/v8). We follow its newest version, but the V8 in it is usually behind Chrome: by weeks,
+and at times by months. Even within one line of V8, such as 15.8, Chrome can have fixes that the newest crate does not, and those are
 public. So expect that somebody knows a hole that is still open here.
 
 That is why V8 is not the only barrier. Behind it stand two more:

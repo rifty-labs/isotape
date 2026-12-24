@@ -542,10 +542,14 @@ Whole numbers:
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
   isotape does not bound this yet. If you run hostile code, put one limit around your service and its
   worker processes together, and leave enough for the rest of the machine. It has to cover swap too, or they can fill
-  that. With Docker, `--memory 4g --memory-swap 4g` gives a container 4 GiB and no swap; with systemd it is `MemoryMax=4G`
-  and `MemorySwapMax=0`. `ulimit` and the options of Node do not do this: they count each process alone. On macOS run both
-  in a virtual machine. If a worker process fills the limit, the system can end your service too, so let something start
-  it again.
+  that. With Docker, `--memory 4g --memory-swap 4g` gives a container 4 GiB and no swap; for a service of systemd it is
+  `MemoryMax=4G` and `MemorySwapMax=0`. An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more
+  than a warning. So look before you rely on it: in the container,
+  `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 4294967296 and 0. For systemd the two files are
+  in the folder of the service, such as `/sys/fs/cgroup/system.slice/my-service.service`. If they are not there or say
+  something else, do not count on the limit. Neither `ulimit` nor Node's memory options limit the service and its workers
+  together. On macOS run both in a virtual machine. If a worker process fills the limit, the system can end your service
+  too, so let something start it again.
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`.
@@ -907,7 +911,7 @@ next `input`.
   the [last resort](#macos) there. On Linux [a limit around your service and its workers](#limits) stops that. Where a
   lock cannot be set up, `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** Holes are
-  found in V8 again and again, and [isotape gets the fixes later than Chrome](../README.md#when-v8-has-a-hole). It suits programs
+  found in V8 again and again, and [isotape usually gets the fixes later than Chrome](../README.md#when-v8-has-a-hole). It suits programs
   you would also run side by side in one process of your own: your own team's rules, or one customer per service instance.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
