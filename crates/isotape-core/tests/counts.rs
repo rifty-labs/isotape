@@ -335,10 +335,14 @@ fn objects_with_names_that_come_often_are_made_in_one_call() {
     let many = kinds(1000, 40, 0);
     assert!(many <= 128 * 40, "{many}");
 
-    // What is known stays so for the answers of host functions.
+    // What is known stays so for the answers of host functions, and what was looked at in vain counts for its own message.
     let asks = program(
         "export default async (_, { get }) => { for (let i = 0; i < 3; i++) await get(); return 1; }",
     );
+    let in_vain = (0..300)
+        .map(|at| object(&[&format!("a{at}"), "b"]))
+        .collect();
+    let asks = asks.input(common::input(&Model::Array(in_vain)));
     let before = counts().objects_at_once;
     let some = Model::Array(vec![object(&["id", "name"]); 64]);
     common::answered(asks.host_function("get"), &some, false)
