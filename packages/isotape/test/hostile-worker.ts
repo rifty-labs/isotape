@@ -9,7 +9,7 @@ import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
-import { pattern, Random } from "./protocol/random.ts";
+import { pattern, patternOf, Random } from "./protocol/random.ts";
 
 const [, , seed] = process.argv;
 const { ppid } = process;
@@ -26,6 +26,7 @@ interface Run {
   readonly valueBytes: number;
   /** Calls without an answer. */
   readonly open: Map<number, { readonly size: number; readonly seed: number }>;
+  hasCalled: boolean;
   cancelled: boolean;
   /** Bytes of answers that it has not said it took. */
   taken: number;
@@ -36,6 +37,8 @@ const runs = new Map<number, Run>();
 const over: Run[] = [];
 /** Those of them whose threads go on. */
 const staying: number[] = [];
+/** The long bytes each run was given, and where in the file: until its end is said, or its thread is back. */
+const places = new Map<number, { readonly at: number; readonly bytes: Uint8Array }[]>();
 const texts = new Map<number, string>();
 let tenant: string | undefined;
 /** What the service calls it. */
@@ -132,6 +135,7 @@ function call(run: Run, over: Call = {}): void {
   if (!deaf && over.anyway !== true && used + size > run.valueBytes) return;
   const id = over.id ?? nextCall++;
   run.open.set(id, { size, seed });
+  run.hasCalled = true;
   send(Kind.call, run.id, (writer) => {
     writer.varint(id);
     writer.varint(fn);
@@ -142,16 +146,20 @@ function call(run: Run, over: Call = {}): void {
 /** `outcome` writes the outcome; then come output with the run's token, and times. */
 function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false): void {
   runs.delete(run.id);
+  // A second end does not count: with the first one the places may be another run's.
+  if (!stays || over.includes(run)) places.delete(run.id);
   over.push(run);
   if (stays) staying.push(run.id);
   send(Kind.ended, run.id, (writer) => {
     outcome(writer);
     writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
-    writer.u8(random.below(2) + (stays ? 2 : 0));
+    const callsNotSent = !stays && run.hasCalled ? random.pick([0, 3, 0xffff_ffff]) : 0;
+    writer.u8(random.below(2) + (stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
+    if (callsNotSent > 0) writer.varint(callsNotSent);
   });
 }
 
@@ -284,7 +292,13 @@ function wearOut(): void {
 }
 
 function comeBack(): void {
-  send(Kind.back, staying.splice(random.below(staying.length), 1)[0]!);
+  const [id] = staying.splice(random.below(staying.length), 1);
+  // It could have read there until now.
+  for (const { at, bytes } of places.get(id!) ?? []) {
+    if (Buffer.compare(inFile(at, bytes.length), bytes) !== 0) wrong("the bytes of a program that goes on are not there any more");
+  }
+  places.delete(id!);
+  send(Kind.back, id!);
 }
 
 function act(run: Run): void {
@@ -308,7 +322,11 @@ function inFile(at: number, length: number): Uint8Array {
 input.on("data", (chunk: Buffer) =>
   reader.receive(chunk, () => Infinity, (kind, id, body) => {
     const message = new Reader(body);
-    message.file = inFile;
+    message.file = (at, length) => {
+      const bytes = inFile(at, length);
+      if (!over.some((run) => run.id === id)) places.set(id, [...(places.get(id) ?? []), { at, bytes }]);
+      return bytes;
+    };
     switch (kind) {
       case Kind.text:
         texts.set(id, message.string(0));
@@ -346,15 +364,19 @@ function onStart(id: number, message: Reader): void {
   for (let i = 0; i < functions; i++) message.string(0);
   while (message.position % 8 !== 0) message.u8();
   const { token, begins, large } = readValue(message, Infinity).value as { token: string; begins: string; large?: Uint8Array };
-  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
+  if (large !== undefined && Buffer.compare(large, patternOf(token, large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
   const of = token.split(",")[0]!;
   if (tenant === undefined) [tenant, number] = [of, calledSo];
   if (number !== calledSo) wrong(`${tenant} has two numbers`);
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
-  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false, taken: 0 };
+  const run = {
+    id, token, functions, hostCalls, valueBytes, open: new Map(), hasCalled: false, cancelled: false, taken: 0,
+  };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
+  // With long bytes it often goes on after its end: nobody else may get their places then.
+  if (places.has(id) && random.below(2) === 0) return end(run, nothing(2, 1), "", true);
   runs.set(id, run);
   if (greeted) act(run);
 }
@@ -375,8 +397,10 @@ function onAnswer(id: number, message: Reader, bytes: number): void {
   if (answer.token !== run.token) wrong(`${run.token} gets an answer for ${answer.token}`);
   else if (answer.seed !== seed) wrong(`${run.token} gets the answer to another call`);
   const { large } = answer as { large?: Uint8Array };
-  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
-  if (runs.has(id)) act(run);
+  // A real worker drops what comes after the end: its place may be another run's by then.
+  if (!runs.has(id)) return;
+  if (large !== undefined && Buffer.compare(large, patternOf(run.token, large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
+  act(run);
 }
 
 setTimeout(() => {

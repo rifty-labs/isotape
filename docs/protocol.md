@@ -65,7 +65,7 @@ nobody has written to costs next to nothing.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
@@ -194,9 +194,10 @@ but `cancel` comes after it. The service starts a process for each `prepare` and
 of isotape and of this format, for V8, how it was built and its flags, and for the native functions a state can refer to; and four
 numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, and the addresses
 that takes. V8 believes every byte of its part. So the service
-sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
-bytes or gives them out. The 48 bytes find a mistake, such as a worker that was replaced while the service ran. They
-are no protection.
+sends only what came as outcome 6 from a process it had started for that `prepare`, now or, with `cacheDirectory`,
+before it was started again: from a file that only its user can write, in a directory that only its user can change,
+checked as a whole in memory. Nothing in its API takes such bytes or gives them out. The 48 bytes find a mistake, such
+as a worker that was replaced while the service ran. They are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
 
@@ -216,11 +217,16 @@ own, and nobody else waits for it. When the run is cancelled or has ended, what 
 
 Both sides count the length of the body, also of an answer whose long bytes are in [the file](#the-file): then that is a few bytes. Those
 bytes are in no memory of the worker until the program is given them, and then they count toward its limits. What bounds them is the
-file: at most 64 MiB for the answers of one run, whether the program has taken them or not, until the run ends. The next go by the pipe,
+file: at most 64 MiB for the answers of one run, whether the program has taken them or not, until no thread reads there any more. The next go by the pipe,
 in the body, and count.
 
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
-Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
+Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams. And
+only while the buffers in which that lies count for less than 1 MiB: a small message keeps the whole 64 KiB buffer it was
+written into, so a few bytes in each of thousands would keep hundreds of MiB for a process that stops reading. The same
+buffer can count more than once, so it may be less that is kept. A buffer that is larger belongs to one message and counts as
+64 KiB: the ends of up to 16 large messages can keep more, until the pipe has written them. An answer the pipe was not
+given is still a call in flight, so `hostCalls` bounds those.
 What waits before that can still be overtaken.
 
 What each side holds the other to, before it acts on a message:
@@ -231,7 +237,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -435,26 +441,16 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 **Places.** Each array has a place of its own, from the start of a page of 4096 bytes. The service
 
 - writes the bytes first and sends the message after that;
-- keeps the place until the `ended` of the run has arrived, or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
+- keeps the place until no thread of the worker reads there any more: until the `ended` of the run has arrived and, if that says that the thread goes on, its `back` too; or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
 - never makes the file shorter while the worker lives: the system ends a process that reads behind the end of a file;
 - writes all long bytes of a message there or none, and makes the file longer only if there is room for all;
 - overwrites nothing for secrecy. The bytes of a run stay until those of a later run of the worker are written over them, or the worker ends;
 - closes the file when the worker has ended and its pipes are read to the end. Until then its last words can hand a run back, whose
   input the service reads from there. Then the system frees the memory, and the next worker may have the room.
 
-**The worker looks after it has copied.** The `ended` of a run whose thread does not come back in time is said without
-that thread, and it may still be copying when the service writes the bytes of another run to the place. So it copies
-at most 1 MiB, then looks whether its run was stopped, and if so throws the bytes away. No program has
-seen them by then, and V8 has not either: the array is made after the last look. The look finds every such case, by this order:
-
-1. the run is marked as stopped;
-2. after that the worker writes its `ended`;
-3. after that the service reads it, and writes to the place;
-4. the thread reads some of these new bytes;
-5. after that, held there by an acquire fence, it looks at the mark of step 1.
-
-To read what another process may be writing is a data race for an ordinary copy. The worker loads 8 bytes at a time,
-each load atomic and relaxed, which on the machines isotape runs on is an ordinary load.
+So the service never writes to a place while a thread reads it, and the worker copies it like any other memory. The other
+processes that could write there are trusted not to. A thread that is lost never says `back`, and its places are kept until
+the process is gone: about 15 seconds after the `ended`, or 17 if a program owns the process, see "Leaving".
 
 **How large.** All files of a service together have at most 256 MiB, at most half of `/dev/shm`, and at most an eighth of the memory
 there is: the kernel counts their pages for the group of whoever writes them first, which is the service, and so toward the limit of
@@ -602,7 +598,8 @@ On top of that:
   the core may close it.
 
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
-all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
+all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
+each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.

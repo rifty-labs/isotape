@@ -2,8 +2,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -12,6 +13,7 @@ import type { IsotapeOptions, Limits, RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import type { WorkerProcess } from "../src/process.ts";
 import { cutBody } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
@@ -102,6 +104,15 @@ function clock(t: TestContext) {
 
 /** Every process that was told to end is gone. */
 const cleared = (pool: Pool) => until(() => [...pool.state.processes].every(({ isEnding }) => !isEnding));
+
+/** Where long bytes go by a file in memory. */
+const needsFile = { ...time, skip: process.platform !== "linux" && "here all bytes go by the pipe" };
+
+/** The messages with a run that a process still keeps after the pipe was not given them. */
+const startsKept = (old: WorkerProcess) => {
+  const texts = [...old.state.tenants.values()].flatMap(({ texts }) => [...texts.values()]);
+  return texts.flatMap(({ message }) => (message as { followers?: { frames: unknown[]; onSent: unknown }[] }).followers ?? []);
+};
 
 /** Time enough for what must not happen. */
 const quiet = async () => {
@@ -536,8 +547,7 @@ test("one that the system does not end keeps no run waiting, of its tenant or of
   assert.equal(started.length, 4, "one more for each of the two tenants");
   assert.ok(!hangs.hasEnded && pool.state.runs.size === 0);
   const old = [...pool.state.processes].find(({ isEnding }) => isEnding)!;
-  const kept = [...old.state.tenants.values()].flatMap(({ texts }) => [...texts.values()].map(({ message }) => message));
-  const starts = kept.flatMap((message) => (message as { followers?: { frames: unknown[]; onSent: unknown }[] }).followers ?? []);
+  const starts = startsKept(old);
   assert.equal(starts.length, 2);
   assert.ok(starts.every(({ frames, onSent }) => frames.length === 0 && onSent === undefined), "it keeps no run and no input");
   // It still has its place, and nobody knows whether the next one would hang as well.
@@ -616,7 +626,7 @@ test("one that was ended because nothing was in it is not one that broke, also b
   await result;
 });
 
-test("the long bytes of a run go with it from one that hung, as the caller gave them", { ...time, skip: process.platform !== "linux" && "here all bytes go by the pipe" }, async (t) => {
+test("the long bytes of a run go with it from one that hung, as the caller gave them", needsFile, async (t) => {
   const { pass } = clock(t);
   const { pool, run, started, spare } = open(t, {}, ahead("silent"));
   await run("a");
@@ -634,6 +644,42 @@ test("the long bytes of a run go with it from one that hung, as the caller gave 
   await cleared(pool);
   assert.equal(child.file, undefined, "it is closed");
   assert.equal(started.length, 3);
+});
+
+test("an input that cannot be read back from one that hung rejects its own run, and no other one", needsFile, async (t) => {
+  const { pass } = clock(t);
+  const { pool, run, spare } = open(t, {}, ahead("silent"));
+  await run("a");
+  const hangs = await spare();
+  hangs.staysOn = true;
+  // The second array of the first run, so that one is read by then.
+  const input = [new Uint8Array(100_000), new Uint8Array(200_000)];
+  const [long, short] = [run("b", { input }), run("b")];
+  const { readSync } = fs;
+  t.mock.method(fs, "readSync", (...given: Parameters<typeof readSync>) => {
+    if ((given[1] as Uint8Array).length === 200_000) throw new Error("no memory");
+    return readSync(...given);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const rejected = assert.rejects(long, (error: Error & { code: string }) => {
+    assert.equal(error.code, "ISOTAPE_WORKER_START_FAILED");
+    assert.match(error.message, /its input could not be read again/);
+    assert.equal((error.cause as Error).message, "no memory");
+    return true;
+  });
+  pass(6000);
+  pass(1000);
+  assert.equal(hangs.kills, 1);
+  await rejected;
+  assert.equal((await short).status, "ok");
+  const starts = startsKept([...pool.state.processes].find(({ isEnding }) => isEnding)!);
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every(({ frames, onSent }) => frames.length === 0 && onSent === undefined), "it keeps no run and no input");
+  await hangs.kill();
 });
 
 test("a run gets no second one after one that hung, however long it has to wait", time, async (t) => {

@@ -1,9 +1,8 @@
 # API reference
 
 This API is being built. All methods work from this repository; there is no package to install.
-Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
-does not work yet; an error says so. Also not there yet: isotape has no limit for the memory of a whole worker
-process, only a [last resort](#when-memory-runs-out). For a first look, read the [README](../README.md).
+Not there yet: in programs, `Atomics.waitAsync` does not work; an error says so. And isotape has no limit for the memory
+of a whole worker process, only a [last resort](#when-memory-runs-out). For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -59,12 +58,13 @@ export interface IsotapeOptions {
   readonly maxProcesses?: number;
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
-  /** A directory to keep prepared environments in between service starts. Default: not kept. */
+  /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
 }
 ```
 
-- The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process.
+- The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process,
+  unless `prepare` finds in `cacheDirectory` what it needs.
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option, `ISOTAPE_UNSUPPORTED_NODE` if Node is too old, and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
@@ -129,7 +129,7 @@ export interface IsotapeOptions {
   much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
-  [large bytes](#large-bytes) for each run lie in a file instead, and count for neither. An answer is
+  [large bytes](#large-bytes) for each run lie in a file instead, and do not wait for the program. An answer is
   copied as soon as your function has returned it, or its promise is fulfilled, so it takes this memory beside what you keep yourself.
   [The bound for one run, and an example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -152,6 +152,7 @@ export interface IsotapeOptions {
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
+  The heaps of programs that have ended go back to the system about half a minute later, see [Placement](#placement).
 - **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
   wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
   it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
@@ -176,10 +177,9 @@ export interface IsotapeOptions {
   It costs the memory of one idle worker process, and a start: if your service has pauses longer than `idleProcessMs`, each
   time two processes start where one may do. It does not keep your service from ending, and ends with `close()`, or when no
   run has begun for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
-- **`cacheDirectory`** saves the work of `prepare` across service starts. Whoever can write to that
-  directory controls your worker processes, because V8 does not verify what is stored there. isotape
-  refuses, with `ISOTAPE_CACHE_DIRECTORY_UNSAFE`, a directory that is not owned by the current user
-  or that others can write to. Do not fill it from a download, an upload or a shared cache.
+- **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
+  [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
+  processes.
 
 ## run
 
@@ -272,8 +272,8 @@ await isotape.close();
   [host calls](#host-functions) nobody awaited: your service starts them in their order before the promise of `run`
   settles. It does not wait for them, and what they return or throw after that goes nowhere.
   - Only calls that were in flight. At most `hostCalls` are at once, with arguments of at most `valueBytes`
-    together. Those that still waited for room end with the program, and nothing says so. A program that makes more
-    calls and needs all of them awaits them.
+    together. Those that still waited for room end with the program, and [`callsNotSent`](#calls-that-were-never-sent)
+    says how many. A program that makes more calls and needs all of them awaits them.
   - Only if the program came to its own end, with a result or an error. If a limit, a cancel or a crash ended it, each
     of these calls may have started or not.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
@@ -361,6 +361,12 @@ export interface ResultBase {
   readonly output: Output;
   /** Failures of your own host functions in this run, the first 16. */
   readonly hostErrors: readonly HostError[];
+  /**
+   * Host calls that still waited for room when the program ended: your service never saw them. `undefined` if nobody
+   * knows how many: after `'lost'`, and after a `'limit'` or `'cancelled'` whose program did not stop when told, or
+   * that V8 had to give up in the middle of one of its functions, such as when the memory is full there.
+   */
+  readonly callsNotSent: number | undefined;
 }
 
 /** The program finished. */
@@ -439,7 +445,7 @@ Where to look first, without reading a message. The first line that fits counts:
 
 | `status` | Look at | Suggested answer to the customer |
 |---|---|---|
-| `'ok'` | nothing | the value, once you have checked it |
+| `'ok'` | `callsNotSent`, if your functions must see every call the program makes | the value, once you have checked it |
 | `'error'`, `hostErrors` empty | the program | 422 with `error.message` |
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'` with `limit: 'process-memory'` | the programs of its process together, in `'shared-process'` those of all tenants: see below | 503 |
@@ -498,6 +504,46 @@ call open and wait for the time to run out. Do not bill anybody on them.
   the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
   these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. And a program that
   broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
+
+### Calls that were never sent
+
+A program can end while some of its [host calls](#host-functions) still wait for room, because `hostCalls` or
+`valueBytes` is used up by others. Your service never sees them, and `callsNotSent` is their number. This is a file,
+[`calls-not-sent.ts`](../packages/isotape/examples/calls-not-sent.ts):
+
+```ts
+import { Isotape } from 'isotape';
+
+const isotape = new Isotape();
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  // Awaits none of its calls, so it ends while three of them still wait for room.
+  code: 'export default (lines, host) => { for (const line of lines) host.save(line) }',
+  input: ['a', 'b', 'c', 'd', 'e'],
+  host: { save: (line) => console.log('saved', line) }, // For 'a' and 'b'.
+  limits: { hostCalls: 2 },
+});
+
+if (result.callsNotSent === undefined) console.warn('some calls may be missing, nobody knows how many');
+else if (result.callsNotSent > 0) console.warn(`${result.callsNotSent} calls never reached us`); // 3
+
+await isotape.close();
+```
+
+| The run | `callsNotSent` |
+|---|---|
+| `'ok'`, `'error'` | the number; 0 if there was none |
+| `'limit'`, `'cancelled'` | the same, counted when the program had stopped. `undefined` if nobody could count: it did not stop when told, or V8 had to give it up in the middle of one of its functions, such as when the memory is full there |
+| `'cancelled'` before it started | 0 |
+| `'lost'` | `undefined`: the number was gone with the process |
+
+- **It counts no other call.** A call that failed did reach your function, or was refused inside the program because its
+  argument could not cross or was too large, or because it had more than one. One that your service received and that had
+  no answer yet is not in it either: after a limit see `waitingFor`.
+- **`undefined` is not 0.** `if (result.callsNotSent)` takes both for "nothing is missing".
+- Like all that comes out of a program, it is no proof: one that broke V8 can report any number up to 4 294 967 295.
+  isotape only passes it on.
 
 ## Limits
 
@@ -737,8 +783,8 @@ const result = await isotape.run({
   `ErrorForGuest` is not, since it is an answer and not a fault. For a value that cannot cross, it holds an
   `ISOTAPE_VALUE_CANNOT_CROSS` that names the place.
 - **At most `hostCalls` in flight.** Further calls wait in the program's own memory and are sent as
-  earlier ones finish. The number of calls in a whole run is not limited: count them in your function
-  if they cost you something.
+  the program takes the answers to earlier ones. Those that still wait when the program ends [are never sent](#calls-that-were-never-sent). The
+  number of calls in a whole run is not limited: count them in your function if they cost you something.
 - **If your functions return large values, choose `hostCalls` by their size.** A program can make that many calls and
   then compute until its time is over, and the answers wait in your service meanwhile. With the default of 64 calls and
   files of 16 MiB that is up to 1 GiB for one run, and 32 GiB for the default `maxRuns` of 32. With `hostCalls: 4` it is 64 MiB
@@ -750,11 +796,15 @@ const result = await isotape.run({
   left over from that stays until the garbage collector of Node frees it. A text in which one character
   is outside Latin-1 takes two bytes for each of its characters. How large an answer is, only
   your functions decide: isotape refuses none that a message can carry. `limits.hostCalls` lowers the bound for
-  a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. A known gap: a program that broke V8 and
-  stops its process from reading can make small answers keep about 270 MiB for each process, and none of these options lowers
-  that ([#198](https://github.com/rifty-labs/isotape/issues/198)). `maxProcesses` bounds how many processes there are.
-- **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends.
-  They do not count toward the 4 MiB, and their calls are not in flight any more. What finds no room there is an answer like any other.
+  a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. On top of that
+  comes what small messages keep of such buffers while they are written to the process: about 1 MiB at most for each
+  process, also if a program that broke V8 stops its process from reading. At a time there are
+  at most as many processes as the larger of `maxProcesses` and `maxRuns + 1` ([Processes](#isotape)), and up to
+  `maxProcesses` more while setups run.
+- **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends, or for a
+  [program that does not stop](#placement) until its thread is back or its process has ended.
+  They do not count toward the 4 MiB. Your service counts their calls as in flight only until the process was sent where the bytes are;
+  calls that wait in the program still wait until it takes these answers. What finds no room there is an answer like any other.
 - **Answers of 4 MiB and more that go through the pipe go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
@@ -828,9 +878,11 @@ const result = await isotape.run({
   name run code ahead of every tenant. Data goes in the `input` of a run.
 - **Never put a secret there,** nor one customer's data. Every program can read all of it.
 - isotape neither accepts nor hands out stored states or compiled code as bytes. V8 trusts such bytes
-  blindly, so whoever could supply them would own the process. Each setup runs in a worker process of its
+  blindly, so whoever could supply them would own the process. That is why a [directory that keeps
+  them](#keep-it-for-the-next-start) has to be yours alone. Each setup runs in a worker process of its
   own, which never runs a program and ends with it. Setups do not wait for runs, nor runs for setups: there are
-  up to `maxProcesses` more processes while setups run. Further setups wait, and start in the order of the calls.
+  up to `maxProcesses` more processes while setups run. Further setups wait, and start in the order of the calls. With
+  `cacheDirectory` it is the order in which isotape has found that there is no file for them.
 - `modules` are for the setup alone. An `import()` that runs later, in a function the setup left, looks in the
   `modules` of the run. So import in the setup what your functions need.
 - A program can change its copy, for instance replace `formatPrice` or `Array.prototype.map`. The
@@ -885,6 +937,80 @@ const result = await isotape.run({
 - An environment belongs to the `Isotape` that made it. Another one refuses it with `ISOTAPE_BAD_OPTION`.
 - `close()` lets setups finish, waiting ones too. With `cancelRuns: true` it ends all of them, and `prepare` rejects
   `ISOTAPE_CLOSED`.
+
+### Keep it for the next start
+
+With `cacheDirectory`, `prepare` writes what a setup left into a file. When your service starts again and calls
+`prepare` with the same setup, it reads that file, and your setup code does not run. No run gets faster by it.
+
+```ts
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { Isotape } from 'isotape';
+
+await using isotape = new Isotape({ cacheDirectory: join(homedir(), '.cache', 'price-service') });
+
+// The first start of the service runs this setup. Later ones read what it left.
+const environment = await isotape.prepare({
+  trustedCode: `
+    globalThis.prices = new Map(Array.from({ length: 10_000 }, (_, i) => ['article-' + i, i * 5]));
+  `,
+});
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  environment,
+  code: 'export default (article) => prices.get(article)',
+  input: 'article-250',
+}); // result.value is 1250
+```
+
+- **Whoever can write to this directory can run code of their own in your worker processes.** V8 believes every byte of a
+  state. isotape finds a file that is damaged, and cannot find one that somebody made on purpose. So fill the directory with
+  nothing: no download, no upload, no copy from another machine or a build cache. Let nothing else in your service write there.
+- **Give it a directory of its own.** isotape makes it if it is missing, for this user only (mode 700). At each `prepare` it
+  looks at the directory, at all those above it and at all links on the way, and rejects `ISOTAPE_CACHE_DIRECTORY_UNSAFE` if
+  - the directory belongs to another user, or its group or every user can write to it;
+  - one above it, or a link, belongs to someone who is neither this user nor root, or if others can write to one above it.
+    They could put another directory in its place. The sticky bit prevents that, so below `/tmp` is fine.
+
+  The message names the directory and what to do. Often it is `chmod go-w`: some systems, such as Ubuntu, let the group write
+  to every directory a user makes. A volume in Kubernetes often belongs to root and is open to all: mount it with an owner and
+  mode that fit, or change them in an init container. If others could write there until now, first delete the `.state`
+  files in the directory: isotape cannot tell whether they are its own.
+- **What isotape does not see:** access lists of macOS (`ls -le`) and of network file systems, and who else can write to the disk
+  by another way, such as another machine that has mounted it, or another container with the same user number.
+- **Programs cannot get there.** The file is written by your service, with what the process of the setup gave, and no program
+  ever runs in that process. A worker process has no access to files.
+- **The same setup** means the same `trustedCode`, `modules` and `limits`, and the same build of the worker, which isotape
+  recognizes by the hash of its program file. After an update of isotape each environment is prepared once more. isotape does
+  not know what else a setup depends on, such as a clock: if it is to be made anew, change its text, for example a comment.
+- **What the setup computed from the clock or from randomness stays the same over restarts too,** also a key from
+  `crypto.getRandomValues`.
+- **No secret and no customer's data may be anywhere in the setup,** since it is on the disk now: what the setup left, what it
+  printed, and the text of its code, also of parts that left nothing, such as a local variable or a comment. The files are for
+  this user only (mode 600), so root and your backups can read them too. A file stays when you change the setup. If a secret got
+  into one, delete all files with `.state` in their names.
+- **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the setup
+  runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets any of it.
+- **What it takes.** `prepare` resolves when the file is written. An `Isotape` writes one at a time, so that can be after
+  others. The first start is a little slower for that. Later ones read the file and hash it. If the worker's program file is
+  not the very file that made the state, but a copy, as in a new container or after a new installation, isotape also hashes
+  that, 50 MB, once for each `Isotape`. It does so at every start until the state is made again: delete the files if you want
+  to be rid of it. The hashing runs on the thread of your service, 1 MiB at a time.
+- **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it deletes those
+  that were not used for the longest time, also what a service has left that was killed while it wrote. A file is a little larger
+  than its state, at most about 2 GiB. You may delete files at any time. Several services of the same user can share a directory.
+  While they write at the same time, the files can be over the 4 GiB by one file for each service, until one of them writes again.
+- **If the file cannot be written,** `prepare` still gives the environment, and leaves nothing of the file. isotape does not look
+  at how much room there is: on a full disk nothing new is kept until you make room. Nor is anything kept where a network file
+  system gives every file the mode of its mount, unless only this user has rights by it, as with 600. You see it by a warning
+  with the code `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output), once for
+  each `Isotape`:
+  ``isotape: a prepared environment was not kept in `cacheDirectory`, so the next start prepares it again. Error: ENOSPC: …``.
+  A path that cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
+- With a file there, `prepare` starts no process. So if worker processes cannot start on this machine, it is the first `run`
+  that says so.
 
 ## Shared bytes
 
@@ -1027,6 +1153,17 @@ next `input`.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
+- **The heaps of programs that have ended stay in their process for about half a minute.** The next programs there begin
+  sooner with that memory, whoever's they are. It is at most 4 GiB for a process, together with the heaps of programs
+  that still run. In `'shared-process'` one tenant can leave that much beside the runs of all others.
+  What no program has taken by then goes back to the system, except for 16 MiB at most. isotape does not take it away
+  itself: every 15 seconds it asks V8 to, and V8 does it beside the runs. So no run waits while it goes back, no tenant can
+  put it off by starting runs or making garbage, and half a minute is no guarantee. In 30 processes that did nothing more after
+  a burst of runs, all of it was gone after 3 to 18 seconds; measured on linux-x64.
+  Asking takes 8 MiB of the 4 GiB for a moment. If just these are missing for a run that begins, whoever's it is, that run waits for
+  this moment, at most once in 15 seconds. If the programs at work may still take all but these 8 MiB, isotape does not ask, and tries again
+  15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
+  room, it goes back at once.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
@@ -1116,6 +1253,10 @@ next `input`.
   that room, and a process keeps what it once had. Large inputs take it, and so do large answers of your host functions, which a
   program can ask for again and again. A process stays as long as a run comes now and then. The others lose
   only speed: their large bytes go through the pipe, and arrive the same.
+- **A [program that does not stop](#limits) keeps the large bytes it was given in that file** until its thread is back or its
+  process has ended, so for about 15 seconds at most, or 17 if it has broken out of V8 and owns the process. Until then nobody else's bytes are written there. That counts for its own
+  tenant, whose next runs may find less room. It can also cost the others, for as long, because all files share one bound: their large
+  inputs may go through the pipe, and so may what your host functions return to them. That is slower, and never fails or waits for it.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue. A tenant
@@ -1134,7 +1275,7 @@ next `input`.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
-  those that wait may begin one after another. Once a run waits, those that are there get no more, and no later run gets
+  those that wait may begin one after another. Reading the `input` of each comes on top, see [large bytes](#large-bytes). Once a run waits, those that are there get no more, and no later run gets
   its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
   The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
   one tenant must not delay another, use `'process-per-tenant'`.
@@ -1461,12 +1602,12 @@ export type IsotapeErrorCode =
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
-| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
+| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run, or your service had no memory to read a [large](#large-bytes) `input` again for the next process | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
 | `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
 | `ISOTAPE_UNSUPPORTED_NODE` | this version of Node is too old | the message names it and the versions that work: install one of them |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
 | `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
-| `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
+| `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user owns `cacheDirectory`, could write to it, or could put another in its place | the message names the directory and what to change; or give the service [a directory of its own](#keep-it-for-the-next-start) |
 
 Errors a program sees when a host call fails:
 
@@ -1492,7 +1633,8 @@ short script of isotape's.
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects. [Large bytes](#large-bytes) in the `input`: once into a file in memory, once out of it |
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
-| `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
+| `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service; with `cacheDirectory` once more into a file |
+| `prepare` that finds its file in `cacheDirectory` | none | the state: once from the file into your service |
 | each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#host-functions) that go through the pipe. For each 2 MiB of these at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
@@ -1545,7 +1687,7 @@ for that, and a program cannot tell.
   the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of modules and
   host functions are in that message too. So give large bytes alone, or with little beside them.
 - **The copy of an answer from the file to the program counts toward `cpuMs`,** as the copy of any other answer does. Through the pipe large bytes that come
-  alone cost none. The copy of an `input` never counts: it comes before the time of the run begins.
+  alone cost none. The copy of an `input` counts toward no limit: it comes before the time of the run begins, and is in `usage.waitedMs`.
 - A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## Not in the API
