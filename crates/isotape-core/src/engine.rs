@@ -125,15 +125,18 @@ pub fn start(die: fn(&str) -> !) {
 
 /// The process cannot go on.
 pub(crate) fn die(why: &str) -> ! {
-    let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
-    let why = match *doing {
-        Some(doing) => format!("{doing}: {why}"),
-        None => why.into(),
-    };
-    match DIE.get() {
-        Some(die) => die(&why),
-        None => abort(&why),
-    }
+    // A program without room must not be lost here: others would wait for the locks, and nobody would hear why.
+    malloc::uncounted(|| {
+        let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
+        let why = match *doing {
+            Some(doing) => format!("{doing}: {why}"),
+            None => why.into(),
+        };
+        match DIE.get() {
+            Some(die) => die(&why),
+            None => abort(&why),
+        }
+    })
 }
 
 /// For the whole process, since V8 has threads of its own that may be the ones to fail.
@@ -157,7 +160,7 @@ pub(crate) fn abort(why: &str) -> ! {
 /// V8 found itself broken: one of its own checks failed. Its memory may be corrupt, so nothing of it
 /// may run any more.
 fn broken(_: &str, _: i32, message: &str) {
-    die(&format!("V8 failed a check of its own: {message}"));
+    malloc::uncounted(|| die(&format!("V8 failed a check of its own: {message}")));
 }
 
 /// V8 ends the process when a program asks for an array longer than V8 can make, such as
@@ -185,7 +188,9 @@ fn printed(text: &[u8]) -> sys::Printer {
     match meaning(text, after_header) {
         Meaning::None => sys::Printer::GoesOn,
         Meaning::TooLong => sys::Printer::IsLost,
-        Meaning::Fatal => die(&format!("V8 says: {}", String::from_utf8_lossy(text))),
+        Meaning::Fatal => {
+            malloc::uncounted(|| die(&format!("V8 says: {}", String::from_utf8_lossy(text))))
+        }
     }
 }
 

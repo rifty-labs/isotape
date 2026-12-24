@@ -5,6 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::Error;
+use crate::malloc;
 use crate::sys::SharedMemory;
 
 /// Bytes that many programs read without a copy each.
@@ -110,7 +111,8 @@ pub(crate) enum NotShared {
 impl Shared {
     pub(crate) fn new(bytes: &HashMap<u32, SharedBytes>) -> Self {
         Self {
-            bytes: bytes.clone(),
+            // What the service lends, not what the program takes.
+            bytes: malloc::uncounted(|| bytes.clone()),
             mapped: RefCell::default(),
         }
     }

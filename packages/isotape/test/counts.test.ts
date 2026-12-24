@@ -110,6 +110,29 @@ test("each text goes to a process once, also when several runs share it", time, 
   assert.deepEqual(tenants, [1, 2, 1]);
 });
 
+test("a tenant with a run in the process keeps its number, however many others come and go", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  const take = watch(t);
+  const { end, result } = await held("a");
+  // None of them is sent, but each is given a number.
+  const others = Array.from({ length: 10_001 }, (_, i) => {
+    const controller = new AbortController();
+    const other = run(`other ${i}`, { signal: controller.signal });
+    controller.abort();
+    return other;
+  });
+  for (const other of await Promise.all(others)) assert.equal(other.status, "cancelled");
+  // The worker adds up what the programs of one tenant hold by this number.
+  await run("a");
+  end();
+  await result;
+  assert.deepEqual(take().tenants, [1, 1]);
+  // Nothing runs, so all can be forgotten: the oldest goes for each new one.
+  await run("one more");
+  await run("a");
+  assert.deepEqual(take().tenants, [10_003, 10_004]);
+});
+
 test("a process keeps 8 MiB of texts; the one not used for longest leaves first and comes back", time, async (t) => {
   const { run } = open(t);
   const code = (i: number) => `export default ${i}; //${"x".repeat(1 << 20)}`;

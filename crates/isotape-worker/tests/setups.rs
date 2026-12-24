@@ -91,6 +91,31 @@ fn what_storing_and_loading_a_state_takes_counts_for_nobody() {
     }
 }
 
+/// Not counting ends with the loading, before the first line of the program: what it makes V8 take then is
+/// its own, also through a function and into an array that the setup left.
+#[test]
+fn a_program_pays_for_what_it_does_with_a_state() {
+    let state = state(
+        "globalThis.kept = []
+         globalThis.hold = (text, words) => { while (true) kept.push(words.segment(text)) }",
+    );
+    let mut service = Service::new();
+    let environment = service.environment(&state);
+    let ended = service.run(&Job {
+        environment,
+        heap_mib: 1024,
+        ..Job::new("hold('a b '.repeat(1 << 20), new Intl.Segmenter('en'))")
+    });
+    ended.assert_limit("memory");
+    // It was stopped, not lost: the process goes on.
+    let next = service.run(&Job {
+        environment,
+        ..Job::new("export default kept.length")
+    });
+    next.assert_value("0");
+    service.close().assert_quiet();
+}
+
 #[test]
 fn programs_in_other_processes_start_from_a_state() {
     let state = state_of(&Job {

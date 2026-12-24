@@ -52,9 +52,10 @@ pub struct Limits {
     /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
     /// the largest first, until the others fit. One of those that asks for more past 3 GiB in all is lost.
     ///
-    /// Loading a [snapshot](crate::Snapshot) is not counted: V8 takes about as much again as the
-    /// snapshot's heap for it, and gives it back before the program starts. Nor is storing one, after the
-    /// code of the [setup](crate::Setup) has run; that code itself has the same bounds as a program.
+    /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
+    /// program. It goes by the number of objects: up to about 4 times the size of the state for many small
+    /// ones, of which up to half can stay. Nor is storing one counted, after the code of the
+    /// [setup](crate::Setup) has run; that code itself has the same bounds as a program.
     ///
     /// Some of what is counted outlives the program, and is counted for nobody then. V8 keeps what
     /// it works out for `Intl` in the process: tables of dates for the Islamic, Hebrew, Chinese and
