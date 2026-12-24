@@ -1485,6 +1485,47 @@ mod tests {
         });
     }
 
+    /// The run has emptied V8's store while the isolate was still there, and V8 keeps some pages of it.
+    #[test]
+    fn a_run_begins_when_a_spare_isolate_is_gone_and_nothing_else_happens() {
+        if !is_alone(
+            "heap::tests::a_run_begins_when_a_spare_isolate_is_gone_and_nothing_else_happens",
+        ) {
+            return;
+        }
+        empty_the_store();
+        // It needs all but this, which stays open always.
+        let least = nobodys();
+        let spare = spare::tests::ready_one();
+        let waits = accepted(200 * MIB);
+        let others = ((ROOM - 200 * MIB - least) / PIECE) as u64;
+        STEPS.fetch_add(others, Ordering::Relaxed);
+        thread::scope(|threads| {
+            let run = threads.spawn(|| waits.take(&Arc::default(), || false, || ()).is_some());
+            // It has tried all it can.
+            while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            let before = crate::counts().isolates;
+            assert!(spare.wait().is_none());
+            assert!(run.join().unwrap());
+            // It has emptied the store once more. V8 does so too, but many seconds later.
+            assert_eq!(crate::counts().isolates - before, 1);
+        });
+    }
+
+    /// Lost while it holds the lock, a program would keep it. This can fail on macOS only.
+    #[test]
+    fn a_program_that_wakes_the_runs_that_wait_takes_no_memory() {
+        if !is_alone("heap::tests::a_program_that_wakes_the_runs_that_wait_takes_no_memory") {
+            return;
+        }
+        // Its first use takes memory there too, but nobody has it then.
+        drop(lock());
+        // No run has waited yet.
+        malloc::without_room(&Arc::default(), wake);
+    }
+
     /// The one that was promised room does not close anything if V8 had pages for it.
     #[test]
     fn a_run_begins_when_an_isolate_no_run_waits_for_needs_its_room_no_more() {
