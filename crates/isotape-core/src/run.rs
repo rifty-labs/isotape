@@ -1428,20 +1428,23 @@ mod tests {
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
-            // Only functions of V8's own, which take no memory but for the list.
-            let code = "const place = new Int32Array(new SharedArrayBuffer(4)), many = Array(1e6).fill(0);
-                 many.every.bind(many, many.every.bind(many, Atomics.wait.bind(null, place, 0, 0, 0)))";
-            let code = v8::String::new(scope, code).unwrap();
-            let name = v8::String::empty(scope).into();
-            let origin =
-                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-            let script = counts::script(scope, code, &origin).unwrap();
-            let waits = script.run(scope).unwrap().cast::<v8::Function>();
+            // Only functions of V8's own, which take no memory but for the list. The first is called with no
+            // JavaScript around it: then V8 has the least to go by when it is asked for its state.
+            let waits_once = function(
+                scope,
+                "Atomics.wait.bind(null, new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)",
+            );
+            let waits = function(
+                scope,
+                "const place = new Int32Array(new SharedArrayBuffer(4)), many = Array(1e6).fill(0);
+                 many.every.bind(many, many.every.bind(many, Atomics.wait.bind(null, place, 0, 0, 0)))",
+            );
             let undefined = v8::undefined(scope).into();
             running.control.attach(handle).unwrap();
             hand_over.send(running.clone()).unwrap();
             let memory = &running.control.memory;
             malloc::without_room(memory, || {
+                assert!(waits_once.call(scope, undefined, &[]).is_some());
                 assert!(
                     waits.call(scope, undefined, &[]).is_none(),
                     "it was stopped"
@@ -1463,6 +1466,40 @@ mod tests {
         IS_STOPPED.store(true, Ordering::Relaxed);
         ours.recv().unwrap().control.stop(Stop::Cancelled);
         is_lost.join().unwrap();
+    }
+
+    /// Before a small block past the bound is refused, V8 is asked for its state. It must stand that at any
+    /// place, also where it was called with no JavaScript around it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_is_lost_at_a_small_block_with_no_javascript_around_it() {
+        if !is_alone("a_program_is_lost_at_a_small_block_with_no_javascript_around_it") {
+            return;
+        }
+        let hears = on_a_thread(|running| {
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            v8::scope!(let scope, &mut isolate.isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // The first it asks for is a copy of the name, a few bytes.
+            let takes_a_small_block = function(scope, "Intl.getCanonicalLocales.bind(null, 'en')");
+            let undefined = v8::undefined(scope).into();
+            malloc::without_room(&running.control.memory, || {
+                takes_a_small_block.call(scope, undefined, &[])
+            });
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+    }
+
+    /// What `code` comes to.
+    #[cfg(feature = "ptrcomp")]
+    fn function<'s>(scope: &mut v8::PinScope<'s, '_>, code: &str) -> v8::Local<'s, v8::Function> {
+        let code = v8::String::new(scope, code).unwrap();
+        let name = v8::String::empty(scope).into();
+        let origin =
+            v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+        let script = counts::script(scope, code, &origin).unwrap();
+        script.run(scope).unwrap().cast()
     }
 
     #[test]

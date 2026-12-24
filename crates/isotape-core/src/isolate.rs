@@ -313,12 +313,15 @@ pub(crate) fn lose_in_malloc() -> ! {
 /// Whether V8 has this thread in `Atomics.wait`, or in what WebAssembly has like it.
 ///
 /// Can be called inside `malloc`: V8 made this for profilers that interrupt a thread anywhere, so it neither
-/// allocates nor waits for a lock.
+/// allocates nor waits for a lock. It goes on to walk the stack, also where no frame is asked for, and that
+/// it must not do here: `NO_STACK` keeps it from the first step.
 pub(crate) fn is_in_atomics_wait() -> bool {
-    /// `v8::RegisterState`. Zeros: the thread itself asks, and V8 knows where it was entered.
+    /// `v8::RegisterState`: `pc`, `sp`, `fp`, `lr`, and a pointer that may be null.
     #[repr(C)]
-    #[derive(Default)]
     struct Registers([usize; 5]);
+    /// V8 reads the stack only from `sp` up to where it was entered. From here up there is nothing.
+    /// With 0 every address was on the stack for it, and it read at 0.
+    const NO_STACK: Registers = Registers([0, usize::MAX, 0, 0, 0]);
     /// `v8::SampleInfo`
     #[repr(C)]
     #[derive(Default)]
@@ -347,16 +350,9 @@ pub(crate) fn is_in_atomics_wait() -> bool {
     let mut of_us = Sample::default();
     if !isolate.is_null() {
         // SAFETY: the isolate is entered on this thread, so nobody takes it down meanwhile. V8 only reads the
-        // registers, writes no frame, as there is room for none, and fills the sample.
-        unsafe {
-            sample(
-                isolate,
-                &Registers::default(),
-                ptr::null_mut(),
-                0,
-                &mut of_us,
-            )
-        };
+        // registers, finds no address between `sp` and the end of the stack, so it reads none, writes no frame,
+        // as there is room for none, and fills the sample.
+        unsafe { sample(isolate, &NO_STACK, ptr::null_mut(), 0, &mut of_us) };
     }
     of_us.state == ATOMICS_WAIT
 }
