@@ -143,8 +143,8 @@ impl fmt::Display for Problem {
 pub enum Step {
     /// `[3]`
     Index(u32),
-    /// `.total`
-    Key(String),
+    /// `.total`, in UTF-16: a key may hold half of a surrogate pair, which a `String` cannot.
+    Key(Vec<u16>),
 }
 
 /// A value that does not cross, and where it is. As text:
@@ -167,13 +167,19 @@ impl Refusal {
         for step in self.steps.iter().rev() {
             match step {
                 Step::Index(index) => path += &format!("[{index}]"),
-                Step::Key(key) if is_name(key) => {
-                    if !path.is_empty() {
-                        path.push('.');
+                Step::Key(key) => match String::from_utf16(key) {
+                    Ok(name) if is_name(&name) => {
+                        if !path.is_empty() {
+                            path.push('.');
+                        }
+                        path += &name;
                     }
-                    path += key;
-                }
-                Step::Key(key) => path += &format!("[{key:?}]"),
+                    _ => {
+                        path.push('[');
+                        push_quoted(&mut path, key);
+                        path.push(']');
+                    }
+                },
             }
         }
         if let Some((end, _)) = path.char_indices().nth(MAX_PATH) {
@@ -182,6 +188,26 @@ impl Refusal {
         }
         path
     }
+}
+
+/// Appends `key` as `JSON.stringify` writes it, which the service's writer shows its keys with.
+fn push_quoted(path: &mut String, key: &[u16]) {
+    path.push('"');
+    for unit in char::decode_utf16(key.iter().copied()) {
+        match unit {
+            Ok('"') => *path += "\\\"",
+            Ok('\\') => *path += "\\\\",
+            Ok('\u{8}') => *path += "\\b",
+            Ok('\t') => *path += "\\t",
+            Ok('\n') => *path += "\\n",
+            Ok('\u{c}') => *path += "\\f",
+            Ok('\r') => *path += "\\r",
+            Ok(char @ ..'\u{20}') => *path += &format!("\\u{:04x}", u32::from(char)),
+            Ok(char) => path.push(char),
+            Err(half) => *path += &format!("\\u{:04x}", half.unpaired_surrogate()),
+        }
+    }
+    path.push('"');
 }
 
 fn is_name(key: &str) -> bool {
@@ -426,14 +452,25 @@ impl<S: Source> Encoder<'_, S> {
 const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
-fn key_at(message: &[u8], at: usize) -> String {
-    const MOST: usize = MAX_PATH + 1;
-    match Reader::at(message, at).string() {
-        Ok(Str::OneByte(bytes)) => Str::OneByte(&bytes[..bytes.len().min(MOST)]),
-        Ok(Str::TwoByte(bytes)) => Str::TwoByte(&bytes[..bytes.len().min(2 * MOST)]),
-        Err(_) => Str::OneByte(b"?"),
+fn key_at(message: &[u8], at: usize) -> Vec<u16> {
+    // A character has at most two units.
+    const MOST: usize = 2 * (MAX_PATH + 1);
+    let mut key: Vec<u16> = match Reader::at(message, at).string() {
+        Ok(Str::OneByte(bytes)) => bytes.iter().take(MOST).map(|&byte| byte.into()).collect(),
+        Ok(Str::TwoByte(bytes)) => bytes
+            .as_chunks()
+            .0
+            .iter()
+            .take(MOST)
+            .map(|&unit| u16::from_le_bytes(unit))
+            .collect(),
+        Err(_) => vec![u16::from(b'?')],
+    };
+    // Half a character, left by this cut, would make a name look like a key to be quoted.
+    if key.len() == MOST && matches!(key.last(), Some(0xd800..=0xdbff)) {
+        key.pop();
     }
-    .to_string_lossy()
+    key
 }
 
 /// Where a value goes when a message is read: V8's heap, in the worker.

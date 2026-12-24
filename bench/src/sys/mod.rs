@@ -5,6 +5,7 @@
 //! - `ticks`: the system's counters of processor time;
 //! - `obstacle`: why the machine cannot be measured on until somebody changes something;
 //! - `heat`: why it is slower than it can be right now, if the system says so;
+//! - `CLOCK`: the clock of [`now`];
 //! - `SharedBytes`: what the baseline needs for `sharedBytes`.
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
@@ -20,7 +21,7 @@ pub fn now() -> std::time::Duration {
         tv_nsec: 0,
     };
     // SAFETY: the pointer is to a local.
-    let code = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let code = unsafe { libc::clock_gettime(CLOCK, &mut now) };
     assert_eq!(code, 0, "{}", std::io::Error::last_os_error());
     std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
