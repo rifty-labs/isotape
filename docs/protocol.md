@@ -113,16 +113,17 @@ Descriptor 2 is for people, one line about why the process ends. The service rea
 process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has
 lost a program waits with its line and never sends `leaving`. It still ends 10 seconds later.
 
-**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
-it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
-until `ended` has arrived and the answers under way to the run are written, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB`, 48 MiB that V8 may take beyond
+it while it stops the program, and what the state it starts from wastes there; the shares together are at most 3584 MiB. What a state wastes
+is in its first 48 bytes: bytes 32 to 40 say what its objects take, and 40 to 48 how many addresses that takes, both as little-endian numbers. The
+difference is wasted, and nothing if it is negative. The worker refuses a state with more than 632 MiB of that. The service counts a share, rounded up to whole MiB, from `start`
+until `ended` has arrived and the answers under way to the run are written, and gives a process no run that does not fit. In the worker a share comes back when the isolate
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
 the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
 own. A long `start` can be overtaken on its way, so those can also be runs that were sent later. Mostly they have ended
-by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
-state also waits for what the pages of that state waste. Neither is known to the service, so a run can wait until the
+by then. But a program can take more of the 4 GiB than its share while nobody needs that. The service does not know of that, so a run can wait until the
 last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
 the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
 ends loudly.

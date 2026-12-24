@@ -1,10 +1,27 @@
 import { badOption, IsotapeError } from "./errors.ts";
-import { Held } from "./held.ts";
+import { Held, type HeldOwner } from "./held.ts";
 import type { Frame, Session } from "./protocol/index.ts";
 import type { Output } from "./types.ts";
 
+const MIB = 1024 * 1024;
+/** The numbers of ours that stand before V8's bytes: `HEAD` in crates/isotape-core/src/snapshot.rs. */
+const HEAD_BYTES = 48;
+/** The worker takes no state that says it wastes more: `MOST_WASTED` in crates/isotape-core/src/heap.rs. */
+const MOST_WASTED_MIB = 504 + 128;
+
 /** What a setup left, as V8 stored it. Its bytes go from the setup's process to workers, and nowhere else. */
 export class State extends Held {
+  /**
+   * What each run that starts from it takes of the heap of its process beyond its limits: V8 gives out the heap in steps, and
+   * large objects leave a part of theirs unused. The worker reads the same from the same bytes.
+   */
+  readonly wastedMiB: number;
+
+  constructor(bytes: Uint8Array, owner: HeldOwner) {
+    super(bytes, owner);
+    this.wastedMiB = wastedBy(bytes);
+  }
+
   protected refusal(why: "foreign" | "released"): IsotapeError {
     if (why === "foreign") {
       return badOption("`environment` was made by another Isotape. Prepare it with the one that runs the program.");
@@ -18,6 +35,15 @@ export class State extends Held {
   bring(session: Session): Frame[] {
     return session.loadEnvironment(this.id, this.bytes);
   }
+}
+
+/** In whole MiB, never too little. Numbers that cannot be true must not make a run wait for ever, so there is a most. */
+function wastedBy(bytes: Uint8Array): number {
+  // The worker refuses it.
+  if (bytes.length < HEAD_BYTES) return 0;
+  const head = new DataView(bytes.buffer, bytes.byteOffset, HEAD_BYTES);
+  const [held, addresses] = [head.getBigUint64(32, true), head.getBigUint64(40, true)];
+  return Math.min(Math.max(0, Math.ceil(Number(addresses - held) / MIB)), MOST_WASTED_MIB);
 }
 
 /** For the constructor, which takes nothing: a caller could reach it. */

@@ -61,7 +61,7 @@ export function broken(pool: Pool): string[] {
       must(!isLeaving || taken === 1, "a process that waits to be launched takes no runs, and is not for one alone");
     }
     if (successor !== undefined) must(successor.predecessor === process, "a process is replaced by one that does not wait");
-    const isOpen = turns.open.get(process.domain) === process;
+    const isOpen = turns.open.get(process.domain)?.includes(process) === true;
     must(isLeaving !== isOpen, "a process takes runs and is not found for them, or the reverse");
   }
 
@@ -80,15 +80,27 @@ export function broken(pool: Pool): string[] {
     }
   }
   const waiting = new Set<Run>();
-  for (const process of turns.open.values()) must(state.processes.has(process), "a process that is gone takes runs");
+  for (const [domain, open] of turns.open) {
+    must(open.length > 0 && open.every((process) => state.processes.has(process) && process.domain === domain), "a process that is gone or another's takes runs");
+    must(state.options.shared || open.length === 1, "a tenant has several processes that take its runs");
+    must(processes.filter((process) => open.includes(process)).every((process, i) => process === open[i]), "the processes of all are not in the order they came");
+  }
+  if (turns.kept !== undefined) {
+    const { tenant, process } = turns.kept;
+    must(state.options.shared && !process.isLeaving, "a process is kept for a run and takes none");
+    must(turns.tenants.get(tenant.name) === tenant && tenant.next !== undefined, "a process is kept for a run that is not there");
+    must(tenant.running === 0, "a process is kept for a tenant that has a run at work");
+  }
   let inLine = 0;
-  for (const [name, { waiting: own, next, running, turn }] of turns.tenants) {
+  for (const [name, { waiting: own, next, running, turn, heapMiB }] of turns.tenants) {
     for (const run of own) {
       waiting.add(run);
       must(run.request.tenant === name && run.process === undefined, "a run waits in the wrong place");
       must(next === run || next!.order < run.order, "a later run of a tenant is its next");
     }
-    const placedOwn = [...placed.keys()].filter(({ request }) => request.tenant === name).length;
+    const ownPlaced = [...placed.keys()].filter(({ request }) => request.tenant === name);
+    const placedOwn = ownPlaced.length;
+    must(heapMiB === ownPlaced.reduce((sum, run) => sum + shareOf(run), 0), "the runs of a tenant take another part of the heaps than is counted");
     // One whose thread goes on, and that still has its place, counts once.
     const goOn = processes.flatMap(({ state: { runs, staying } }) => [...staying].filter(([id]) => !runs.has(id)));
     const left = goOn.filter(([, { tenant }]) => tenant === name).length;
@@ -142,7 +154,7 @@ export function broken(pool: Pool): string[] {
     const { heapMiB, isReady } = process;
     const { runs, staying, tenants, texts, textBytes, held, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
-    const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
+    const heap = own.reduce((sum, run) => sum + shareOf(run), 0);
     must(heap === heapMiB && heap <= HEAP_MIB, `the runs of a process have ${heap} MiB, and ${heapMiB} are counted`);
     const until = own.reduce((max, run) => {
       const { settled, cancelled, startedAt, stoppedAt, request } = run;
@@ -273,6 +285,11 @@ export function broken(pool: Pool): string[] {
   must(taking + spares > 0 || placed.size >= maxRuns || !isAsked, "all processes take no more runs, and one waits for them");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
+}
+
+/** docs/protocol.md, "Heap". */
+function shareOf({ request: { limits, environment } }: Run): number {
+  return limits.heapMiB + HEAP_MARGIN_MIB + (environment?.wastedMiB ?? 0);
 }
 
 function neededBy({ request: { environment }, sharedBytes = new Set() }: Run): Held[] {

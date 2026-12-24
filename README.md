@@ -237,8 +237,8 @@ const together = new Isotape({ placement: 'shared-process' });
 
 - **`'process-per-tenant'`, the default.** Each tenant has a process of its own. Choose it when tenants are
   strangers to each other: customers, their agents, the public.
-- **`'shared-process'`.** All tenants share one process, which costs less memory and start-up. Only V8 (the
-  JavaScript engine of Node and Chrome) stands between them. Choose it when a leak from one tenant to another
+- **`'shared-process'`.** Any tenants may share a process, which costs less memory and start-up. There is one until the memory
+  limits of the runs [need more](docs/api.md#placement). Only V8 (the JavaScript engine of Node and Chrome) stands between them. Choose it when a leak from one tenant to another
   would be a bug and not a disaster, such as rules written by your own teams.
 
 Nothing else in your code changes between the two.

@@ -7,6 +7,7 @@ import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { Isotape, type IsotapeOptions, type Limits, type PreparedEnvironment, type RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
+import { stateOf } from "../src/environment.ts";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
@@ -50,7 +51,7 @@ test("a process is in a group of its own, so Ctrl+C in a terminal does not reach
   assert.equal(groupOf(worker), worker);
 });
 
-test("in `shared-process` all have one", time, async (t) => {
+test("in `shared-process` all have the same one while it has room", time, async (t) => {
   const { run } = open(t, { placement: "shared-process" });
   const results = await Promise.all(["a", "b", "c", "a"].map((tenant) => run(tenant, { input: tenant })));
   assert.deepEqual(results.map((result) => result.status === "ok" && result.value), ["a", "b", "c", "a"]);
@@ -104,20 +105,18 @@ test("runs over `maxRuns` wait, and tenants with as many take turns in the order
 });
 
 test("one run waits for one of each other tenant, not for their queues, whatever is short", time, async (t) => {
-  const cases: [string, IsotapeOptions, Limits][] = [
-    ["places", { maxRuns: 2 }, {}],
-    ["processes", { maxProcesses: 1, maxRunsPerTenant: 1 }, {}],
-    ["heap", { placement: "shared-process" }, { heapMiB: 1700 }],
+  const cases: [string, IsotapeOptions][] = [
+    ["places", { maxRuns: 2 }],
+    ["processes", { maxProcesses: 1, maxRunsPerTenant: 1 }],
   ];
-  for (const [what, options, limits] of cases) {
+  for (const [what, options] of cases) {
     const { run, held } = open(t, options);
     const began: string[] = [];
-    const see = (tenant: string, limits: Limits = {}) =>
-      run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void began.push(tenant) }, limits });
-    const own = { wallMs: 20_000, ...limits };
-    const first = await held("a", own);
-    const second = options.maxRunsPerTenant === 1 ? undefined : await held("a", own);
-    const queue = Array.from({ length: 20 }, () => see("a", limits));
+    const see = (tenant: string) =>
+      run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void began.push(tenant) } });
+    const first = await held("a");
+    const second = options.maxRunsPerTenant === 1 ? undefined : await held("a");
+    const queue = Array.from({ length: 20 }, () => see("a"));
     const others = [see("b"), see("c"), see("b")];
     first.end();
     for (const { status } of await Promise.all(others)) assert.equal(status, "ok", what);
@@ -193,30 +192,78 @@ test("runs whose heaps do not fit into one process wait", time, async (t) => {
   assert.ok(small!.status === "ok" && small!.usage.waitedMs >= 300);
 });
 
-// docs/api.md, "Placement": also the wait of a tenant that has done nothing has an end, with that of a run there.
-test("in a shared process a run without heap holds back those of others that would fit, until a run has ended", time, async (t) => {
-  const { run, held } = open(t, { placement: "shared-process" });
-  const started: string[] = [];
+/** The tenants whose runs are given to a process, in that order, and how many processes that was. */
+function starts(t: TestContext) {
+  const [tenants, processes]: [string[], Set<WorkerProcess>] = [[], new Set()];
   const { start } = WorkerProcess.prototype;
   t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
-    started.push(run.request.tenant);
+    tenants.push(run.request.tenant);
+    processes.add(this);
     start.call(this, run);
   });
+  return { tenants, processes };
+}
+
+// docs/api.md, "Placement".
+test("in `shared-process` no run waits for the heap that another tenant holds", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  const started = starts(t);
   const limits = { wallMs: 20_000, heapMiB: 2048 };
+  const large = [await held("a", limits), await held("a", limits), await held("a", limits)];
+  assert.equal(workers().length, 3);
+  for (let i = 0; i < 4; i++) assert.equal((await run("b")).status, "ok");
+  assert.equal((await run("b", { limits: { heapMiB: 2048 } })).status, "ok");
+  assert.deepEqual(started.tenants, ["a", "a", "a", "b", "b", "b", "b", "b"]);
+  // All of them go on. The small runs had room beside the first, and the large one had not.
+  assert.equal(await Promise.race([...large.map(({ result }) => result), "goes on"]), "goes on");
+  assert.equal(started.processes.size, 4);
+  for (const { end } of large) end();
+});
+
+test("with one process for all, a tenant leaves room in it, and a run without room holds back nobody", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process", maxProcesses: 1 });
+  const started = starts(t);
+  const limits = { wallMs: 20_000, heapMiB: 900 };
   const first = await held("a", limits);
+  // It would have room, and is more than one tenant may have. So the next one has some.
   const next = held("a", limits);
-  const neighbour = run("b");
-  // Whether a run may start is decided as soon as it is there.
-  await new Promise(setImmediate);
-  assert.deepEqual(started, ["a"]);
+  const beside = await held("c", { ...limits, heapMiB: 1440 });
+  const large = held("d", { ...limits, heapMiB: 2048 });
+  assert.equal((await run("b")).status, "ok");
+  assert.deepEqual(started.tenants, ["a", "c", "b"]);
+  beside.end();
+  (await large).end();
   first.end();
-  assert.equal((await neighbour).status, "ok");
-  assert.deepEqual(started, ["a", "a", "b"]);
-  // It has not waited for this one, which goes on.
-  const second = await next;
-  assert.equal(await Promise.race([second.result, "goes on"]), "goes on");
+  (await next).end();
+  assert.equal(workers().length, 1);
+});
+
+test("a process of all that is not needed any more ends in time, also while a tenant waits for its own runs", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 1, idleProcessMs: 100 });
+  const limits = { wallMs: 20_000, heapMiB: 2048 };
+  const [first, second] = [await held("a", limits), await held("b", limits)];
+  const waits = run("a");
+  assert.equal(workers().length, 2);
   second.end();
-  assert.deepEqual([(await first.result).status, (await second.result).status], ["ok", "ok"]);
+  await until(() => workers().length === 1);
+  first.end();
+  assert.equal((await waits).status, "ok");
+});
+
+test("what a prepared state wastes of the heap counts here as it does in the worker", time, async (t) => {
+  const { isotape, held } = open(t, { placement: "shared-process" });
+  // Each takes two steps of 256 KiB, and has little more than one.
+  const trustedCode = "globalThis.all = Array.from({ length: 200 }, () => new Array(35_000).fill(1.5))";
+  const environment = await isotape.prepare({ trustedCode });
+  const { wastedMiB } = stateOf(environment)!;
+  assert.ok(wastedMiB >= 40, `${wastedMiB} MiB`);
+  const started = starts(t);
+  // Three would fit by their limits alone. A worker that has other numbers ends loudly, and all are lost.
+  const heapMiB = Math.floor(3584 / 3) - 48;
+  const runs = await Promise.all(["a", "b", "c"].map((tenant) => held(tenant, { wallMs: 20_000, heapMiB }, undefined, environment)));
+  assert.equal(started.processes.size, 2);
+  for (const { end } of runs) end();
+  for (const { result } of runs) assert.equal((await result).status, "ok");
 });
 
 test("a new tenant gets the place of the longest idle process", time, async (t) => {

@@ -196,8 +196,7 @@ export class Pool implements Owner, HeldOwner {
   }
 
   leaving(process: WorkerProcess): void {
-    const { open } = this.#turns;
-    if (open.get(process.domain) === process) open.delete(process.domain);
+    this.#turns.closes(process);
     this.#mark(process);
     this.update();
   }
@@ -371,15 +370,14 @@ export class Pool implements Owner, HeldOwner {
    * Whether the run has to wait until the spare one is gone. That has its place until then, in a moment, and those behind in
    * line wait with the first. It is there only if `nextStep` finds a place free.
    */
-  #waitsForSpare({ tenant, isAlone }: Step<Run, WorkerProcess>): boolean {
-    if (this.#spare === undefined || this.#spareFor(isAlone) !== undefined) return false;
-    const needsPlace = isAlone || !this.#turns.open.has(domainOf(tenant.name, this.#options));
-    return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses;
+  #waitsForSpare({ process, isAlone }: Step<Run, WorkerProcess>): boolean {
+    if (this.#spare === undefined || process !== undefined || this.#spareFor(isAlone) !== undefined) return false;
+    return this.#processes.size + 1 >= this.#options.maxProcesses;
   }
 
-  #next(): Step<Run, WorkerProcess> | undefined {
+  #next(): ReturnType<typeof nextStep<Run, WorkerProcess>> {
     const step = nextStep(this.#options, this.#turns, this.#processes);
-    return step === undefined || this.#waitsForSpare(step) ? undefined : step;
+    return step !== undefined && "tenant" in step && this.#waitsForSpare(step) ? undefined : step;
   }
 
   /** For the tests: test/holds.ts has what must be true of it after every step. */
@@ -404,6 +402,10 @@ export class Pool implements Owner, HeldOwner {
   #advance(): boolean {
     const step = nextStep(this.#options, this.#turns, this.#processes);
     if (step === undefined) return false;
+    if ("keep" in step) {
+      this.#turns.kept = step.keep;
+      return true;
+    }
     if (this.#waitsForSpare(step)) {
       // If it ends already, this does nothing.
       this.#spare!.retire();
@@ -421,17 +423,17 @@ export class Pool implements Owner, HeldOwner {
     return true;
   }
 
-  #start(run: Run, { isAlone, instead }: Step<Run, WorkerProcess>): void {
+  #start(run: Run, { process: open, isAlone, instead }: Step<Run, WorkerProcess>): void {
     this.#keepLooking();
     this.#lastStart = performance.now();
-    const domain = domainOf(run.request.tenant, this.#options);
-    let process = isAlone ? undefined : this.#turns.open.get(domain);
+    let process = open;
     const isNew = process === undefined;
     if (process === undefined) {
+      const domain = domainOf(run.request.tenant, this.#options);
       const spare = this.#spareFor(isAlone);
       process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone);
       if (spare !== undefined) this.#spare = undefined;
-      if (!isAlone) this.#turns.open.set(domain, process);
+      if (!isAlone) this.#turns.opens(process);
       this.#processes.add(process);
       if (instead !== undefined) {
         instead.successor = process;
@@ -465,11 +467,15 @@ export class Pool implements Owner, HeldOwner {
     if (!this.#endIfUnused(process, idleMs)) process.sleep();
   }
 
-  /** Not one whose tenant has a run waiting, such as for a place in `maxRuns`. */
+  /**
+   * Not the only one that takes runs of a tenant that has some waiting, such as for a place in `maxRuns`. Of several that take
+   * those of all the oldest with room gets the next run, so one that is idle for so long is not needed.
+   */
   #endIfUnused(process: WorkerProcess, idleMs: number): boolean {
     if (!process.idle || process.isLeaving || performance.now() - process.idleSince < idleMs) return false;
-    const { line, tenants } = this.#turns;
-    if (this.#options.shared ? line.size > 0 : tenants.get(process.domain)?.next !== undefined) return false;
+    const { line, tenants, open } = this.#turns;
+    const isAwaited = this.#options.shared ? line.size > 0 : tenants.get(process.domain)?.next !== undefined;
+    if (isAwaited && open.get(process.domain)?.length === 1) return false;
     process.end();
     return true;
   }
