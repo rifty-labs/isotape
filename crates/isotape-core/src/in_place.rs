@@ -77,10 +77,10 @@ impl Message {
     }
 }
 
-/// What goes when the array has gone.
+/// What goes when the array has gone, in this order: the limit has room again only when the memory is free.
 struct Kept {
-    _held: Held,
     _bytes: Arc<Vec<u8>>,
+    _held: Held,
 }
 
 /// V8 calls it on any thread.

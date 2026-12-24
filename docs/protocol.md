@@ -470,5 +470,8 @@ cargo fuzz run -s none message -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none session -- -runs=100000000 -max_len=4096
 ```
 
+A `Uint8Array` is padded from 64 KiB on, which is more than these inputs have, so of the padding they only reach the
+errors. Whole and damaged ones go through both languages in `tests/differential.rs`.
+
 `-s none` lets it build with the stable compiler. The crate has no `unsafe` code for a sanitizer to
 look into.

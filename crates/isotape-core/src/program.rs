@@ -54,7 +54,8 @@ impl Input {
     /// `start` is what [`Vec::as_mut_ptr`] gave for the message before it was shared, and the message was not
     /// changed since. This value goes to one program, once: neither it nor the [`Program`] is cloned. From
     /// [`start`](crate::start) or [`Run::answer_all`](crate::Run::answer_all) on nobody but the program uses the
-    /// bytes of the value, not even to read them. A [`Text`] from another part of the message is no use of them.
+    /// message, not even to read it. So there is no [`Text`] in it: that would also keep the whole message after the
+    /// program has let go of the array.
     pub unsafe fn in_place(mut self, start: *mut u8) -> Self {
         // SAFETY: the caller promises more than that.
         self.in_place = Some(unsafe { Message::new(self.message.clone(), start) });

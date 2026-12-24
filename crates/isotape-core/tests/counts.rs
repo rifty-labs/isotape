@@ -131,6 +131,22 @@ fn a_run_costs_what_is_written_here() {
         // And whoever cannot promise that nobody else uses the message gets a copy.
         assert_eq!(copies(common::input(&bytes(len)), &len.to_string()), 1);
     }
+    // The rest of the message may be a sixteenth, and not a byte more. Here it is a list of two, the bytes with
+    // 4 of head and up to 7 of padding, and a string that takes what is left.
+    for (more, expected) in [(0, 0), (1, 1)] {
+        let rest = |filler: usize| {
+            let value = Model::Array(vec![bytes(LARGE), string(&"x".repeat(filler))]);
+            (
+                common::model::encode(&value, u32::MAX).unwrap().len() - LARGE,
+                value,
+            )
+        };
+        let filler = LARGE / 16 - (rest(LARGE / 32).0 - LARGE / 32) + more;
+        let (rest, value) = rest(filler);
+        assert_eq!(rest, LARGE / 16 + more);
+        let lengths = format!("{LARGE},{filler}");
+        assert_eq!(copies(common::input_in_place(&value), &lengths), expected);
+    }
     // One that fits into a frame is copied as ever, and that is not counted.
     assert_eq!(
         copies(common::input_in_place(&bytes(64 * 1024 - 1)), "65535"),
