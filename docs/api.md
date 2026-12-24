@@ -82,8 +82,9 @@ export interface IsotapeOptions {
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
   collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
   that a process has used and you have not released; the shared bytes that runs write to, up to
-  `byteLength` for each handle in each run, in whole memory pages; and the margin by which a
-  program can pass its [limits](#limits). For prepared states see [there](#prepared-environment).
+  `byteLength` for each handle in each run, in whole memory pages; the margin by which a
+  program can pass its [limits](#limits); and all that a program which does not stop still holds after its run
+  has ended, for [15 seconds at most](#limits). For prepared states see [there](#prepared-environment).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
@@ -436,8 +437,9 @@ Whole numbers:
   the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds to finish;
   those that do not are `'lost'`. So a stopped program can keep a processor and its heap for 15 seconds at most.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
-  another process, where it may have to wait for a place. The 4 seconds are never in `wallMs`. They are in `waitedMs`
-  only if the run went back to the queue. With `'shared-process'` there is no such wait, see [Placement](#placement).
+  another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
+  taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
+  `'shared-process'` nobody waits for such a thread, see [Placement](#placement).
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input` or of the prepared state.
@@ -737,9 +739,11 @@ next `input`.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue, and wait
-  there for another turn of their tenant. A tenant can do this again and again, and a program with a large full heap can
-  do it without meaning to. Each time costs the others the start of a process. Only when `maxProcesses` exist, all wait
-  until an old one has ended, 10 seconds at most each time. So with `'shared-process'` keep `maxProcesses` well above 1.
+  there for another turn of their tenant; one that three processes in a row hand back is rejected with
+  `ISOTAPE_WORKER_START_FAILED`. A tenant can do this again and again, and a program with a large full heap can
+  do it without meaning to. Each time costs the others the start of a process. If `maxProcesses`
+  is not larger than `maxRuns`, all places can be taken by old processes. Then all wait until one of them has ended, 10
+  seconds at most each time, and a tenant can repeat that too. With the default options there is always a place.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.

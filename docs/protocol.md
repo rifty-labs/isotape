@@ -98,8 +98,8 @@ as hostile text, and kills a process that writes more than 64 KiB there.
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
 it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
 until `ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
-is gone: a little after `ended` was written, or up to 4 seconds after it if the program did not stop when told and the
-process is not a shared one.
+is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
+thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
 the order of the `start` messages, so a run waits only for runs that had ended before its own `start` was read. A
 `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker

@@ -10,7 +10,8 @@ use crate::limits::HEAP_CUSHION;
 const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
     3584 * 1024 * 1024
 } else {
-    usize::MAX
+    // No limit, but less than a `Hold` needs.
+    usize::MAX - 1
 };
 
 struct Heap {
@@ -164,7 +165,8 @@ impl Claim {
         loop {
             if heap.leaving == Leaving::Said || is_cancelled() {
                 heap.unqueue(self.place);
-                // Those behind it may begin.
+                // `wake` wakes all at once. One behind this one may have looked first, found it still in the
+                // queue and gone back to sleep. No test can force that order.
                 CHANGED.notify_all();
                 return None;
             }

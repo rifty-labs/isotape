@@ -111,6 +111,11 @@ impl Program {
     /// - Every clock the program can read goes in steps of 0.1 ms.
     /// - No run waits for its thread. One that is not back [`STOP_GRACE`](crate::STOP_GRACE) after the
     ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
+    ///
+    /// ```
+    /// # use isotape_core::Program;
+    /// let program = Program::new("export default Date.now()").among_strangers();
+    /// ```
     pub fn among_strangers(mut self) -> Self {
         self.among_strangers = true;
         self

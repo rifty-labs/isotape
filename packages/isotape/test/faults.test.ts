@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Limits, RunResult } from "isotape";
+import type { RunResult } from "isotape";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
 
@@ -230,31 +230,27 @@ test("a program that ignores its stop costs its process, but not the runs beside
   await until(() => workers().length === 1);
 });
 
+// That no run waits for a thread that is not back is a matter of time here. It is tested where no clock is needed, in
+// isotape-core: `nobody_waits_for_the_thread_of_a_stranger`.
 test("in a shared process, a tenant whose programs do not stop, again and again, does not stop the others", time, async (t) => {
   const { run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 2 });
-  const beside = await held("neighbour");
-  // One is busy where V8 looks for no stop. The other fills its heap, and V8 collects garbage before it stops.
-  const FULL = "let all; while (true) all = [all]";
-  const ends: string[] = [];
-  let stop = false;
-  const attack = async (code: string, limits: Limits) => {
-    while (!stop) ends.push((await run("hostile", { code, limits })).status);
-  };
-  const attacks = [attack(DEAF, { wallMs: 100 }), attack(FULL, { heapMiB: 256 })];
-  try {
-    for (let i = 0; ends.length < 8; i++) {
-      const result = await run("neighbour", { input: i });
-      assert.ok(result.status === "ok" && result.value === i, result.status);
-      if (ends.length > 0) beside.end();
-    }
-  } finally {
-    stop = true;
+  for (let round = 0; round < 4; round++) {
+    const beside = await held("neighbour");
+    await until(() => workers().length === 1);
+    const [lost] = workers();
+    // One is busy where V8 looks for no stop. The other fills its heap, and V8 collects garbage before it stops.
+    const deaf = run("hostile", { code: DEAF, limits: { wallMs: 100 } });
+    const full = run("hostile", { code: "let all; while (true) all = [all]", limits: { heapMiB: 256 } });
+    assert.equal((await deaf).status, "limit");
+    // The next run goes on in another process, while the old one is still there for the run in it.
+    const next = await run("neighbour", { input: round });
+    assert.ok(next.status === "ok" && next.value === round, next.status);
+    assert.ok(workers().includes(lost!) && workers().length === 2);
+    beside.end();
+    assert.equal((await beside.result).status, "ok");
+    assert.equal((await full).status, "limit");
+    await until(() => !workers().includes(lost!));
   }
-  await Promise.all(attacks);
-  assert.deepEqual(new Set(ends), new Set(["limit"]));
-  assert.equal((await beside.result).status, "ok");
-  // Only the last process is left: nothing keeps those that were lost.
-  await until(() => workers().length <= 1);
 });
 
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
