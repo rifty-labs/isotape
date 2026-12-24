@@ -134,7 +134,8 @@ mod tests {
                 assert!(full > 60_000, "{full}");
                 let sender = sender.clone();
                 thread::spawn(move || sender.send((false, Box::new(|| ()))));
-                wait(&jobs, Duration::ZERO);
+                let (_, body) = wait(&jobs, Duration::ZERO);
+                body();
                 malloc::kept_by_this_thread() < 20_000
             });
             assert!(is_empty_after_a_wait);
