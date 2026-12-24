@@ -295,6 +295,11 @@ fn in_isolate(
     .expect("no program has run in this context yet that could make this fail");
 
     scope.set_slot(Modules::new(&program.modules));
+    if program.is_proof {
+        // A state that is larger than the limit ends its programs at the first collection of all garbage. A
+        // program as short as this one would not come to that.
+        scope.low_memory_notification();
+    }
     let mut body = Vec::with_capacity(SMALL);
     let input = program.input.value().read(&mut Maker { scope, control });
     let input = match input {

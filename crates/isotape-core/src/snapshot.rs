@@ -248,8 +248,8 @@ impl Outlet for Proof {
     }
 }
 
-/// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
-/// begun. Measured: up to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
+/// What V8 wants free on top of a snapshot, or the heap is full at the first collection of garbage. Measured: up
+/// to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
 const START_ROOM: usize = 2 * 1024 * 1024;
 
 /// Starts from `snapshot` once, as a run does, and measures it.
