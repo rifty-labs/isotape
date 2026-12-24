@@ -175,6 +175,19 @@ const attacks: Record<string, () => void> = {
     onStart((run) => call(run, 1));
     on(Kind.answer, (run) => send(Kind.taken, run, (writer) => writer.varint(TAKEN_STEP)));
   },
+  /** Says that its program has taken an answer once that begins to come, and reads no more of it. */
+  "takes too early": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      call(run, 1);
+      setImmediate(() =>
+        input.once("data", () => {
+          input.pause();
+          send(Kind.taken, run, (writer) => writer.varint(TAKEN_STEP));
+        }),
+      );
+    });
+  },
   /** Leaves though it was given nothing. */
   "leaves at once": () => {
     send(Kind.hello, 0, writeHello);

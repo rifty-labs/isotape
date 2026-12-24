@@ -106,6 +106,14 @@ test("a program that has taken more than it was sent", time, async (t) => {
   assert.match(result.reason, /\(out-of-order\)/);
 });
 
+test("a program that has taken an answer the pipe was not given yet", time, async (t) => {
+  // If that were believed, all its answers would go into the queue of the pipe, in buffers of up to twice their length.
+  const run = open(t, "takes too early");
+  const result = await run({ host: { ask: () => new Uint8Array(16 << 20) }, limits: { wallMs: 5_000 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(out-of-order\)/);
+});
+
 test("a process that closes its input is ended at the next answer to it, if not at once", time, async (t) => {
   const result = await open(t, "closes its input")({ host: { ask: () => 1 } });
   assert.ok(result.status === "lost" && result.alone);

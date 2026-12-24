@@ -658,8 +658,10 @@ const result = await isotape.run({
   files of 16 MiB that is up to 1 GiB for one run, and 32 GiB for the default `maxRuns` of 32. With `hostCalls: 4` it is 64 MiB
   and 2 GiB. When the run ends, in whatever way, those that wait are gone at once, and those already sent, at most 4 MiB and
   one answer, when its process has read them.
-  The bound for one run, also a hostile one, is `hostCalls` answers of the largest size your functions return, and an eighth of
-  that on top; those on their way to the process can take up to twice their size until it has them. A text in which one character
+- **The most that answers to one run, also a hostile one, take in your service** is `hostCalls` answers of the largest size your functions return, one more whose end the
+  pipe has not written yet, and about an eighth of all that on top. Those on their way to the process, at most 4 MiB and two answers, can take
+  up to twice their size. While an answer is copied, it needs up to three times its size, one answer at a time, and what is
+  left over from that stays until the garbage collector of Node frees it. A text in which one character
   is outside Latin-1 takes two bytes for each of its characters. How large an answer is, only
   your functions decide: isotape refuses none that a message can carry. `limits.hostCalls` lowers the bound for
   a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service.

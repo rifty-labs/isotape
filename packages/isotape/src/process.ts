@@ -529,7 +529,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** The program was given answers of so many bytes, so the next ones may go. */
   #tookAnswers(run: Run, bytes: number): void {
-    if (bytes > run.untaken) throw new ProtocolError("out-of-order");
+    if (bytes > run.takeable) throw new ProtocolError("out-of-order");
+    run.takeable -= bytes;
     run.untaken -= bytes;
     while (run.heldAnswers.length > 0 && run.untaken < ANSWER_WINDOW) {
       const { frames, after } = run.heldAnswers.shift()!;
@@ -557,10 +558,12 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   #handOver(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
-    run.untaken += bodyLength(frames);
+    const bytes = bodyLength(frames);
+    run.untaken += bytes;
     run.unsent++;
     run.lastAnswer = this.#child.outbox.send(frames, [run.lastAnswer, ...after], () => {
       run.unsent--;
+      run.takeable += bytes;
       if (run.settled && run.unsent === 0) this.#free(run);
     });
   }

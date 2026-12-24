@@ -91,6 +91,8 @@ export class Run {
   lastAnswer: Outgoing | undefined;
   /** Bytes of answers that were sent and that the program has not taken, as far as the worker has said. */
   untaken = 0;
+  /** The part of these that the pipe was given whole. The program cannot have taken more. */
+  takeable = 0;
   /** Answers that wait until it has, in their order. */
   heldAnswers: HeldAnswer[] = [];
   /** Host calls that have come and whose functions were not called yet. */

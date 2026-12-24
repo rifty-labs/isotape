@@ -185,7 +185,7 @@ are no protection.
 answers. No limit of the run counts those that wait beside it, and in a shared process they would take the memory of all
 tenants. So the service sends a run no more answers while 4 MiB of them were sent and not `taken`; the last one may go
 beyond. The rest wait in the order the host functions finished, and a call whose answer waits is still in flight. The
-worker says `taken` once a program was given 2 MiB, so runs with small answers never cause this message. What it has not
+worker says `taken` once a program was given 2 MiB, so a run whose answers have less than that in all never causes this message. What it has not
 said is always less than the window: the next answer never waits for a word that does not come. The window is each run's
 own, and nobody else waits for it. When the run is cancelled or has ended, what waits is dropped.
 
@@ -201,7 +201,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than was sent; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|

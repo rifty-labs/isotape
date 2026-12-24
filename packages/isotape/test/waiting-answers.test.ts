@@ -128,9 +128,9 @@ test("answers that wait go with the run: it has a result", time, async (t) => {
 });
 
 test("answers that wait go with the run: it reaches a limit", time, async (t) => {
-  // Long enough for all calls to be answered before, on a busy machine too.
-  const limits = { ...small, cpuMs: 3_000 };
-  const { result, isEmpty } = await answered(t, `${CALLS} for (;;);`, { limits });
+  const limits = { ...small, buffersMiB: 8, cpuMs: 500 };
+  // It computes once it has an answer. All of them were given by then, however slow the machine is.
+  const { result, isEmpty } = await answered(t, `${CALLS} return calls[0].then(() => { for (;;); });`, { limits });
   const { status, ...rest } = await result;
   assert.deepEqual([status, "limit" in rest && rest.limit], ["limit", "cpu"]);
   await isEmpty();

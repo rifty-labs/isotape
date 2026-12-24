@@ -144,6 +144,7 @@ export function broken(pool: Pool): string[] {
       const answers = run.heldAnswers.length;
       must(answers === 0 || !(run.settled || run.cancelled), "answers are kept for a run that takes none any more");
       must(answers === 0 || run.untaken >= ANSWER_WINDOW, "an answer waits, and the worker may have it");
+      must(run.takeable <= run.untaken, "a program may take more than it was sent");
       if (!isReady) continue;
       const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
       must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
