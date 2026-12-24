@@ -204,6 +204,17 @@ fn the_hot_path_allocates_only_the_message() {
     });
     assert_eq!(with_more, alone, "small values after a large one");
 
+    // Also if the value is as large as it may be, when there is only what a message needs beside its value.
+    let alone = three_mib();
+    let alone = source(&alone);
+    let size = write_call(&mut body, 1, 1, &mut from, &alone, u32::MAX).unwrap();
+    let mut body = Vec::with_capacity(100);
+    let (_, calls, _) = count(|| {
+        let ended = Ended::ok(&mut body, &mut from, &alone, size).unwrap();
+        ended.finish(b"", b"", false, usage);
+    });
+    assert_eq!(calls, 1, "a result exactly at its limit");
+
     // One module and one host function; the lists are all that reading makes.
     let mut start = vec![
         1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f',
