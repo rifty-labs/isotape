@@ -256,6 +256,8 @@ export function watchSteps(t: TestContext): Seen {
   const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Those that had runs when they took no more. */
   const wereBusy = new WeakSet<WorkerProcess>();
+  /** Those with more processes than `maxProcesses`. */
+  const haveMore = new WeakSet<Pool>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
   const seen: Seen = {
@@ -311,8 +313,13 @@ export function watchSteps(t: TestContext): Seen {
         deadlines.set(run, { handed: run.handed, deadline: run.deadline });
       }
     }
-    const usual = [...processes].filter((process) => process.isLaunched && !wereBusy.has(process)).length;
-    if (usual + (spare === undefined ? 0 : 1) > options.maxProcesses) tell("more than `maxProcesses`, and not because of those that take no more");
+    const live = [...processes].filter(({ isLaunched }) => isLaunched);
+    if (live.length + (spare === undefined ? 0 : 1) <= options.maxProcesses) haveMore.delete(pool);
+    else if (!haveMore.has(pool)) {
+      // It may take a moment longer than these: of two that end at once, a new one takes the place of either.
+      if (!live.some((process) => wereBusy.has(process))) tell("more than `maxProcesses`, and not because of those that take no more");
+      haveMore.add(pool);
+    }
   };
   const { update, run, close, released: release } = Pool.prototype;
   const { receive } = Session.prototype;

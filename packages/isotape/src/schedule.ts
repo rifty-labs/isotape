@@ -300,8 +300,8 @@ interface Candidate<P> {
  * The first to give up are the idle ones, then comes the one that is idle first; those that are not ready come last. Of
  * the idle ones that whose tenant is last in line or not there, then the longest idle.
  *
- * One that ends has its place until it is gone, so there are more than `maxProcesses` only while some are leaving that
- * still have runs.
+ * One that ends has its place until it is gone. So more than `maxProcesses` come about only while some are leaving that
+ * still have runs, and are left when those have ended for no longer than it takes the system to end a process.
  */
 function roomOf<R extends Work, P extends Place>(
   rules: Rules,

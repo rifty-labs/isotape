@@ -102,6 +102,8 @@ class Round {
   events = 0;
   came = 0;
   started = 0;
+  /** Whether there are more than `maxProcesses`. */
+  hasMore = false;
   /** How many runs came back for the first time, and how many again. */
   readonly handedBack = [0, 0, 0];
   /** In the order they came. */
@@ -199,8 +201,12 @@ class Round {
     const { all, taking } = this.places();
     assert.ok(taking <= maxProcesses, "more processes take runs than `maxProcesses`");
     assert.ok(all <= this.most, "more processes than there may ever be");
-    const isUsual = this.processes.every(({ wasBusy }) => !wasBusy);
-    assert.ok(all <= maxProcesses || !isUsual, "more than `maxProcesses`, and none is left with runs");
+    // It may take a moment longer: of two that end at once, a new one takes the place of either.
+    if (all <= maxProcesses) this.hasMore = false;
+    else if (!this.hasMore) {
+      assert.ok(this.processes.some(({ wasBusy }) => wasBusy), "more than `maxProcesses`, and none was left with runs");
+      this.hasMore = true;
+    }
   }
 
   /** All steps there are now, each checked. */
@@ -213,8 +219,8 @@ class Round {
       const step = nextStep(this.rules, this.turns, new Set(this.processes));
       if (places <= 0) return assert.equal(step, undefined, "more than `maxRuns` run");
       const owners = this.owners(tenants);
-      const own = tenants.find(({ name }) => name === step?.tenant.name)?.process;
-      const isBeside = own !== undefined && isPromised(own, owners);
+      const next = tenants.find(({ name }) => name === step?.tenant.name);
+      const isBeside = next !== undefined && isPromised(next, owners);
       // An extra run beside the first ones of its process comes last: only if nobody at all could start.
       if (isBeside) for (const asks of tenants) assert.ok(!this.couldStart(asks, owners), "an extra run starts, and another could");
       for (const asks of tenants) {
@@ -232,7 +238,7 @@ class Round {
   couldStart(asks: Asks, owners: Map<Process, Asks>): boolean {
     if (asks.isAtMost || asks.isBehind) return false;
     if (asks.needsProcess) return this.candidates(asks, owners).some(({ idle, isEnding }) => idle || isEnding);
-    return asks.fits && (asks.process === undefined || !isPromised(asks.process, owners));
+    return asks.fits && !isPromised(asks, owners);
   }
 
   /** With places left, each that waits must have a reason. What is wrong if it has none. */
@@ -272,7 +278,7 @@ class Round {
     const { process } = asks;
     if (process !== undefined) {
       assert.equal(instead, undefined, "a process was ended for a run that has one");
-      if (!isPromised(process, owners)) return;
+      if (!isPromised(asks, owners)) return;
       assert.ok(process.isStarting, "a run took the process that was to be idle for one that waits for longer");
       assert.ok(process.taken < this.rules.maxRunsPerTenant, "a process that is not ready takes more and more");
       return;
@@ -308,7 +314,7 @@ class Round {
       if (needsProcess && isNew && (asks.isAlone || !isAlone)) count(waits.housed, "a process");
       const isFree = this.candidates(asks, owners).some(({ idle, isEnding }) => idle || isEnding);
       // One that has waited for longer may be promised its process, and then it needs another one.
-      const mayLose = process !== undefined && isPromised(process, owners);
+      const mayLose = isPromised(asks, owners);
       // In a shared process, heap is what the others have.
       if (shared || (needsProcess ? isFree : fits && !mayLose)) count(waits.passed, "a run");
     }
@@ -531,10 +537,9 @@ function goneBy({ isEnding, idle, idleSince, idleBy }: Process): number {
   return isEnding || idle ? idleSince - 1e9 : idleBy;
 }
 
-/** Whether another tenant than its own waits for it. */
-function isPromised(process: Process, owners: Map<Process, Asks>): boolean {
-  const owner = owners.get(process);
-  return owner !== undefined && owner.name !== process.domain;
+/** Whether the process that takes its runs is for another one that has waited for longer. */
+function isPromised({ process, waits }: Asks, owners: Map<Process, Asks>): boolean {
+  return process !== undefined && (owners.get(process)?.waits.since ?? Infinity) < waits.since;
 }
 
 /** A tenant with a run that waits, and what is in its way. */
