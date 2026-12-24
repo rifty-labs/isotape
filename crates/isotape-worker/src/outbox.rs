@@ -265,7 +265,8 @@ mod tests {
         assert!(place((2, 5, 1)).unwrap() < place((2, 6, 1)).unwrap());
     }
 
-    /// Counts the pieces of memory with room for [`HUGE`] bytes, more than any other test here takes at once.
+    /// Counts the pieces of memory with room for half of [`HUGE`] bytes, more than any other test here takes
+    /// at once. Half, because a copy of what is left after the first frame is a little smaller than the whole.
     struct Counting;
 
     const HUGE: usize = 16 << 20;
@@ -274,7 +275,7 @@ mod tests {
     // SAFETY: every call goes to `System` unchanged, those with default methods by way of these two.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if layout.size() >= HUGE {
+            if layout.size() >= HUGE / 2 {
                 HUGE_PIECES.fetch_add(1, Relaxed);
             }
             // SAFETY: the caller keeps the contract of `alloc`, which is the same here.

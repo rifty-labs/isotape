@@ -7,8 +7,12 @@ const HARNESS: &str = env!("CARGO_PKG_NAME");
 /// The part of isotape that a service starts. It has the same features as the harness.
 const WORKER: &str = "isotape-worker";
 
-/// Both, built from the sources as they are now. There is no other way to get one: a program that lies
-/// about may be of any age, and nothing in a result would show it.
+/// Both, as cargo has just built them. There is no other way to get one: a program that lies about may
+/// be of any age, and nothing in a result would show it.
+///
+/// Cargo goes by the times of files. It does not see a source that is dated before the last build, nor a
+/// program that was overwritten in place. A measurement does not depend on that: it has V8 removed first,
+/// and then cargo builds everything that uses it again.
 pub struct Programs {
     harness: PathBuf,
     worker: PathBuf,
