@@ -4,6 +4,7 @@ import { createHook } from "node:async_hooks";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
+import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { Isotape, type IsotapeOptions, type Limits, type PreparedEnvironment, type RunOptions } from "isotape";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -815,6 +816,52 @@ test("texts of cancelled runs that others push out while they are being read are
   // These overtake the large ones, and leave no room for them.
   const small = tenants.map((tenant) => run(tenant, { code: `export default 2; //${"x".repeat(0.4 * 2 ** 20)}` }));
   for (const { status } of await Promise.all(small)) assert.equal(status, "ok");
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("texts of runs that cannot be sent do not pile up, however many are refused in a row", time, async (t) => {
+  const seen = watchSteps(t);
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const { start } = Session.prototype;
+  let refused = 0;
+  t.mock.method(Session.prototype, "start", function (this: Session, message: Parameters<typeof start>[0]) {
+    if (refused++ < 20) throw new Error("too large");
+    return start.call(this, message);
+  });
+  for (let i = 0; i < 20; i++) {
+    const code = `export default ${i}; //${"x".repeat(5 << 20)}`;
+    await assert.rejects(run("a", { code }), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+    // The pipe is given what waits.
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal((await run("a")).status, "ok");
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("texts of runs that are cancelled in the middle of a write do not pile up", time, async (t) => {
+  const seen = watchSteps(t);
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const results: Promise<{ status: string }>[] = [];
+  let controller: AbortController | undefined;
+  const next = () => {
+    controller?.abort();
+    controller = new AbortController();
+    results.push(run("a", { code: `export default ${results.length}; //${"x".repeat(5 << 20)}`, signal: controller.signal }));
+  };
+  // Such as a hook of the service that Node calls while the pipe is given something.
+  let writes = 0;
+  const prototype = Socket.prototype as Required<Socket>;
+  const { _writev } = prototype;
+  t.mock.method(prototype, "_writev", function (this: Socket, ...args: Parameters<typeof _writev>) {
+    if (writes++ % 4 === 0 && results.length < 7) next();
+    return _writev.apply(this, args);
+  });
+  next();
+  await until(() => results.length === 7);
+  const ended = await Promise.all(results);
+  assert.deepEqual(ended.map(({ status }) => status), [...Array(6).fill("cancelled"), "ok"]);
   assert.deepEqual(seen.wrong, []);
 });
 
