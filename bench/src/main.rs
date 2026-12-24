@@ -10,6 +10,7 @@ mod stats;
 mod sys;
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -176,6 +177,9 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     complaints.extend(sys::obstacle()?);
     if strict && !complaints.is_empty() {
         return Err(complaints.join("; "));
+    }
+    if std::env::var_os(BUILT_ANEW).is_none() {
+        return go_on_built_anew(&platform);
     }
 
     let programs: Vec<Programs> = BUILDS
@@ -421,6 +425,22 @@ fn build(v8: &V8, archive: &Archive) -> Result<Programs, String> {
         &features,
     ];
     Programs::build(cargo(), &options)
+}
+
+/// Tells a harness that [`go_on_built_anew`] has started it.
+const BUILT_ANEW: &str = "ISOTAPE_BENCH_BUILT_ANEW";
+
+/// The scenarios and the arithmetic are in this very program, and `cargo run` may have taken an old one
+/// for new, see [`Programs`]. So it is built like the engines, and the new one takes the place of this
+/// process. Only an error comes back.
+fn go_on_built_anew(platform: &str) -> Result<(), String> {
+    let [v8, ..] = &BUILDS;
+    let programs = build(v8, v8.archive(platform)?)?;
+    let error = Command::new(programs.harness())
+        .args(std::env::args_os().skip(1))
+        .env(BUILT_ANEW, "1")
+        .exec();
+    Err(format!("cannot start the harness built just now: {error}"))
 }
 
 /// Where cargo looks for settings. The repository has none, and git may ignore those in it.
