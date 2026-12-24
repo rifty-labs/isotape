@@ -655,6 +655,21 @@ scenes! {
         assert_eq!(run(&format!("{copy} let some; for (let i = 0; i < 300; i++) some = fill(300); one.at(0)")), ended("1"));
     }
 
+    /// 55 MiB of small objects, of which one in eight stays. Then the program holds 7 MiB, most of its pages are nearly
+    /// empty, and V8's first collection of all garbage does not close enough of them. So one collection is not enough
+    /// to stop a program. V8 ends this one from 57 MiB on.
+    fn a_program_with_nearly_empty_pages_is_not_ended() {
+        let count = 55 * MIB / 128;
+        let code = format!("const all = [];
+            for (let i = 0; i < {count}; i++) all.push(new Array(12).fill(1.5));
+            for (let i = 0; i < {count}; i++) if (i % 8) all[i] = null;
+            let some;
+            for (let i = 0; i < 20; i++) some = Array.from({{ length: 20_000 }}, () => new Array(12).fill(1.5));
+            return all.length + some.length");
+        let end = Actor::start(64 * MIB, &code).end();
+        assert_eq!(end, ended(&(count + 20_000).to_string()));
+    }
+
     /// `JSON.parse` does not stop when told. The 25 million arrays here would take more than 1 GiB.
     fn what_does_not_stop_does_not_go_on_growing() {
         let neighbour = Actor::start(64 * MIB, "await host.go(); return 'still here'");

@@ -45,9 +45,6 @@ pub const V8_FLAGS: &[&str] = &[
     // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
     // Some programs also take more processor time: `bench/README.md` has a hint of how much.
     "--no-incremental-marking",
-    // V8 compares with the limit after each full collection, and not only when it has tried several more in a row.
-    // Nothing can interrupt those, and a program is stopped after the first.
-    "--no-late-heap-limit-check",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
     // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
     "--intl-date-time-pattern-generator-cache-eviction",

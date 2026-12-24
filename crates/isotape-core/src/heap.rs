@@ -331,10 +331,6 @@ impl Claim {
         let slot = (heap.slots.trailing_ones() as usize).min(SLOTS - 1);
         heap.slots |= 1 << slot;
         drop(heap);
-        let limits = Limits {
-            heap_bytes: self.heap_bytes,
-            ..Limits::default()
-        };
         Some(Rc::new(Share {
             heap_bytes: self.heap_bytes,
             addresses,
@@ -348,7 +344,7 @@ impl Claim {
             has_begun: Cell::new(false),
             is_collecting: Cell::new(false),
             is_asked: Cell::new(false),
-            most_survivors: limits.old_heap_bytes(),
+            is_past_limit: Cell::new(false),
             pages_after_stop: Cell::new(0),
             refused: Cell::new(0),
             steps_to_stop: Cell::new(4),
@@ -408,8 +404,8 @@ pub(crate) struct Share {
     is_collecting: Cell<bool>,
     /// The addresses ran out after a small collection, and V8 was asked for a full one.
     is_asked: Cell<bool>,
-    /// What may survive a collection of all garbage.
-    most_survivors: usize,
+    /// See [`is_full`](Self::is_full).
+    is_past_limit: Cell<bool>,
     pages_after_stop: Cell<usize>,
     /// The size of the piece that was refused last.
     refused: Cell<usize>,
@@ -511,7 +507,12 @@ impl Share {
         }
         self.refused.set(0);
         self.refusal.last_try();
-        self.known_bytes.get() + self.since.get() + PIECE >= limit
+        let known = self.known_bytes.get() + self.since.get();
+        let is_full = known + PIECE >= limit;
+        if !is_full {
+            self.is_past_limit.set(true);
+        }
+        is_full
     }
 
     /// The program asks for a piece of `len` bytes. Whether it gets it; then it is counted as open.
@@ -599,21 +600,12 @@ impl Share {
 
     /// Asks V8 what is on the heap. `isolate` was made after [`enter`](Self::enter).
     pub(crate) fn held(&self, isolate: &mut v8::Isolate) -> Held {
-        self.look(isolate).0
-    }
-
-    /// The same, and what is not in the space for new objects, machine code included: what V8 has a limit for.
-    fn look(&self, isolate: &mut v8::Isolate) -> (Held, usize) {
-        let (mut bytes, mut large, mut old) = (0, 0, 0);
+        let (mut bytes, mut large) = (0, 0);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
                 continue;
             };
-            let name = space.space_name().to_bytes();
-            if !name.starts_with(b"new_") && name != b"read_only_space" {
-                old += space.space_size();
-            }
-            match name {
+            match space.space_name().to_bytes() {
                 // Not in this range, or shared by all.
                 b"code_space" | b"code_large_object_space" | b"read_only_space" => continue,
                 b"new_large_object_space"
@@ -625,19 +617,20 @@ impl Share {
             }
             bytes += space.space_size();
         }
-        let addresses = bytes - large + addresses_of(large, &IN_LONG_PIECES[self.slot]);
-        (Held { bytes, addresses }, old)
+        Held {
+            bytes,
+            addresses: bytes - large + addresses_of(large, &IN_LONG_PIECES[self.slot]),
+        }
     }
 
-    /// Finds out what the program has. Some of that can have been nobody's. The result is that of
-    /// [`look`](Self::look).
-    fn measure(&self, isolate: &mut v8::Isolate) -> (Held, usize) {
-        let (held, old) = self.look(isolate);
+    /// Finds out what the program has. Some of that can have been nobody's.
+    fn measure(&self, isolate: &mut v8::Isolate) -> Held {
+        let held = self.held(isolate);
         self.known_bytes.set(held.bytes);
         self.known_addresses.set(held.addresses);
         self.since.set(0);
         self.charge(held.addresses);
-        (held, old)
+        held
     }
 
     /// After a collection of garbage. Whether the program has what it may.
@@ -646,8 +639,8 @@ impl Share {
         if !self.has_begun.get() {
             return true;
         }
-        let (held, survived) = self.measure(isolate);
-        let is_past = is_full && survived > self.most_survivors;
+        let held = self.measure(isolate);
+        let is_past = is_full && self.is_past_limit.get() && held.bytes > self.heap_bytes;
         // V8 asks for that once more now, and a program that is stopped first keeps its thread.
         let next = if self.refusal.is_last() {
             self.refused.get()
