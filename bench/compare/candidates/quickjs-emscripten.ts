@@ -29,7 +29,8 @@ export async function open(): Promise<Candidate> {
         vm.dispose();
         runtime.dispose();
       };
-      // Numbers as in its README. There is no call that takes any value of the service, so all but bytes cross as JSON.
+      // Numbers as in its README. There is no call that takes any value of the service, so what has no call of its own
+      // crosses as JSON.
       // `parse` is taken before the program runs, which could put another in its place.
       const direct = typeof input === "number" || input === null || input instanceof Uint8Array;
       const parse =
