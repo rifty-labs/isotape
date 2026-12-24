@@ -6,7 +6,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
-import { setImmediate as turn, setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as turn } from "node:timers/promises";
 import type { IsotapeOptions, RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
@@ -68,6 +68,19 @@ function program(name: string, script: string): string {
   return file;
 }
 
+/** From now on time stands still, and `pass` lets it go on: also for the pool, which looks once then. */
+function clock(t: TestContext) {
+  // Whole, so that sums and differences are exact.
+  let now = Math.ceil(performance.now());
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.method(performance, "now", () => now);
+  const pass = (ms: number) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+  };
+  return { pass };
+}
+
 /** Time enough for what must not happen. */
 const quiet = async () => {
   for (let i = 0; i < 20; i++) await turn();
@@ -113,12 +126,14 @@ test("nothing stands ready before the first run", time, async (t) => {
 });
 
 test("the next one is not started before the first runs in the last one have ended", time, async (t) => {
-  // The pool looks once a second whether that takes too long, and here it never does.
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { pass } = clock(t);
   const { run, held, started, spare } = open(t);
   await run("a");
   await spare();
+  // However near the next look of the pool is.
+  pass(999);
   const b = await held("b");
+  pass(1);
   // Others go on meanwhile, also of the same tenant.
   await run("a");
   await run("b");
@@ -130,33 +145,40 @@ test("the next one is not started before the first runs in the last one have end
   assert.equal(started.length, 3);
 });
 
-test("while a run waits, none is started", time, async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  const { run, held, started, spare } = open(t, { maxRunsPerTenant: 1 });
-  await run("a");
-  // Before the pool gets to it.
-  const first = held("a");
-  const waits = run("a");
-  const { end, result } = await first;
-  await quiet();
-  assert.equal(started.length, 1);
-  end();
-  await Promise.all([result, waits]);
-  await spare();
-});
-
-test("a long first run does not put it off for ever", time, async (t) => {
+test("a long first run puts it off for a second, not for ever", time, async (t) => {
+  const { pass } = clock(t);
   const { run, held, started, spare, hasSpare } = open(t);
   await run("a");
   await spare();
   const b = await held("b");
+  pass(999);
+  await quiet();
   assert.ok(!hasSpare());
-  let isOver = false;
-  void b.result.then(() => (isOver = true));
-  await spare();
-  assert.ok(started.length === 3 && !isOver);
+  pass(1);
+  assert.ok(hasSpare() && started.length === 3);
   b.end();
   await b.result;
+});
+
+test("a tenant with more runs than it may have at once does not keep it from the others", time, async (t) => {
+  const { run, held, started, spare } = open(t, { maxRunsPerTenant: 1 });
+  // One is at work and at least one waits, at every moment.
+  const runs = [held("a"), held("a")];
+  const next = async () => {
+    runs.push(held("a"));
+    const { end, result } = await runs.shift()!;
+    end();
+    await result;
+  };
+  await next();
+  await spare();
+  for (const [i, tenant] of ["b", "c", "d"].entries()) {
+    assert.equal((await run(tenant)).status, "ok");
+    await next();
+    await spare();
+    assert.equal(started.length, i + 3);
+  }
+  for (const run of runs) (await run).end();
 });
 
 test("of many new tenants at once one gets it, and the others wait for a start as without it", time, async (t) => {
@@ -260,6 +282,17 @@ test("one that was given up is tried once for each process that is started, not 
   assert.ok(!hasSpare() && started.length === 6);
 });
 
+test("one that was given up is not tried again for a process that did not start", time, async (t) => {
+  const broken = join(folder, "breaks-later.broken");
+  const { run, started, hasSpare, lose } = open(t, {}, program("breaks later", `[ -e '${broken}' ] && exit 1\nexec '${workerBinary()}' "$@"`));
+  await run("a");
+  for (let i = 0; i < 3; i++) await lose();
+  writeFileSync(broken, "");
+  for (const tenant of ["b", "c"]) await assert.rejects(run(tenant), { code: "ISOTAPE_WORKER_START_FAILED" });
+  await quiet();
+  assert.ok(!hasSpare() && started.length === 6, "one start for each of the two runs");
+});
+
 test("one that says it leaves, or says what it cannot know, is not used", time, async (t) => {
   for (const does of ["leaves at once", "ends a run at once"]) {
     const { run, started, hasSpare } = open(t, {}, ahead(does));
@@ -324,17 +357,41 @@ test("with a shared process, or if nothing may be idle, there is none", time, as
 });
 
 test("it ends when no run has begun for as long as a process may be idle", time, async (t) => {
+  const { pass } = clock(t);
   const { run, spare, started } = open(t, { idleProcessMs: 300 });
   await run("a");
   await spare();
+  pass(299);
+  await quiet();
+  assert.equal(workers().length, 2);
+  pass(1);
   await until(() => workers().length === 0);
-  await sleep(50);
+  await quiet();
   assert.equal(started.length, 2, "and no other takes its place");
   assert.equal((await run("b")).status, "ok");
   // Also if it is the only process left.
   await spare();
   await started[2]!.kill();
+  await until(() => workers().length === 1);
+  pass(300);
   await until(() => workers().length === 0);
+});
+
+test("one that ended because no run began is not one that broke: it comes back each time", time, async (t) => {
+  const { pass } = clock(t);
+  const { run, held, started, spare, hasSpare } = open(t, { idleProcessMs: 300 });
+  // Its process stays, because something runs in it.
+  const { end, result } = await held("a");
+  pass(1000);
+  for (let i = 0; i < 5; i++) {
+    await run("a");
+    await spare();
+    pass(300);
+    await until(() => !hasSpare());
+  }
+  assert.equal(started.length, 6);
+  end();
+  await result;
 });
 
 test("`close` ends it, and starts none after the last run", time, async (t) => {

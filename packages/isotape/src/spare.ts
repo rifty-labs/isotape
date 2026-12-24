@@ -7,12 +7,13 @@ import type { Starter } from "./starter.ts";
  */
 export class Spare implements ChildOwner {
   readonly #child: Child;
-  readonly #onGone: () => void;
+  readonly #onGone: (broke: boolean) => void;
   #given = false;
   #ending = false;
+  #retired = false;
 
-  /** `onGone` is called when it has ended, unless it was given away. */
-  constructor(starter: Starter, onGone: () => void) {
+  /** `onGone` is called when it has ended, unless it was given away. `broke` if nobody asked for that. */
+  constructor(starter: Starter, onGone: (broke: boolean) => void) {
     this.#onGone = onGone;
     this.#child = new Child(starter, "later", this);
   }
@@ -39,7 +40,9 @@ export class Spare implements ChildOwner {
 
   /** Ends it, because nobody needs it. */
   retire(): void {
-    if (this.isFree) this.#child.end();
+    if (!this.isFree) return;
+    this.#retired = true;
+    this.#child.end();
   }
 
   /** Ends it if it is late. Called from time to time. */
@@ -67,6 +70,6 @@ export class Spare implements ChildOwner {
   }
 
   gone(): void {
-    this.#onGone();
+    this.#onGone(!this.#retired);
   }
 }

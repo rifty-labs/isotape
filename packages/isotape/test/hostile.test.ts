@@ -140,7 +140,7 @@ test("a process may take runs after one that ended at a limit, and leave for tha
 function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, ready() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
   const worker = new WorkerProcess(lonely(t, name), false, "a", owner);
   worker.launch();
   t.after(() => worker.end());
@@ -430,7 +430,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 /** A process that takes the place of one that does not go. */
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, ready() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
   const worker = new WorkerProcess(lonely(t, "endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());

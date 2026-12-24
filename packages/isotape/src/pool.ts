@@ -19,8 +19,10 @@ const LOOK_MS = 1000;
 const LOOK_LEAST_MS = 10;
 /** After so many processes that ended before they began it, a run is given up. */
 const MOST_HANDED = 3;
-/** After so many spare processes in a row that ended before a tenant came, a process that works has to be started for a run before the next. */
+/** After so many spare processes in a row that broke before a tenant came, a process that works has to be started for a run before the next. */
 const MOST_SPARES_LOST = 3;
+/** So long the first runs of a tenant that has just got its process hold back the next spare one. */
+const FIRST_RUNS_MS = 1000;
 
 /** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
 export class Pool implements Owner, HeldOwner {
@@ -34,7 +36,7 @@ export class Pool implements Owner, HeldOwner {
   readonly #setups = new Set<Setup>();
   /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
   #spare: Spare | undefined;
-  /** In a row, since one was given away. */
+  /** That broke, in a row, since one was given away. */
   #sparesLost = 0;
   #spareSoon: NodeJS.Immediate | undefined;
   /** When a run was last given to a process. */
@@ -178,6 +180,11 @@ export class Pool implements Owner, HeldOwner {
     );
   }
 
+  /** One started for a run works, which allows one more try. */
+  ready(): void {
+    this.#sparesLost = Math.min(this.#sparesLost, MOST_SPARES_LOST - 1);
+  }
+
   leaving(process: WorkerProcess): void {
     const { open } = this.#turns;
     if (open.get(process.domain) === process) open.delete(process.domain);
@@ -271,35 +278,38 @@ export class Pool implements Owner, HeldOwner {
       this.#closing?.resolve(this.#starter.close());
     }
     // Not now: what a run has just given should reach the service first.
-    if (this.#spareSoon === undefined && this.#wantsSpare(false)) {
-      this.#spareSoon = setImmediate(() => this.#makeSpare(false)).unref();
+    if (this.#spareSoon === undefined && this.#wantsSpare()) {
+      this.#spareSoon = setImmediate(() => this.#makeSpare()).unref();
     }
   }
 
   /**
    * Whether it is time to start a spare process. That takes a processor from those that work, so it
-   * waits for a moment when no run is about to start, and the first ones in each tenant's process are over: whoever
-   * has just been given the spare one does not pay for the next. `isLate` leaves out the last, or long runs would put it
-   * off.
+   * waits until the first runs in each tenant's process are over or have gone on for a while: whoever has just been
+   * given the spare one does not pay for the next. Runs that wait do not put it off, or one tenant that always has some
+   * would keep it from all.
    */
-  #wantsSpare(isLate: boolean): boolean {
+  #wantsSpare(): boolean {
     const { maxProcesses, idleProcessMs, shared } = this.#options;
     // All tenants of a shared process have it already. And with 0 nothing is to be idle.
     if (shared || this.#closing !== undefined || this.#spare !== undefined) return false;
-    if (this.#sparesLost >= MOST_SPARES_LOST || performance.now() - this.#lastStart >= idleProcessMs) return false;
-    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses || this.#turns.line.size > 0) return false;
-    for (const { isReady, isNew } of this.#processes) if (!isReady || (isNew && !isLate)) return false;
+    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses) return false;
+    const now = performance.now();
+    if (this.#sparesLost >= MOST_SPARES_LOST || now - this.#lastStart >= idleProcessMs) return false;
+    for (const { isReady, isNew, since } of this.#processes) {
+      if (!isReady || (isNew && now - since < FIRST_RUNS_MS)) return false;
+    }
     return true;
   }
 
-  #makeSpare(isLate: boolean): void {
+  #makeSpare(): void {
     this.#spareSoon = undefined;
     // Node calls hooks of the service on the way.
-    if (this.#wantsSpare(isLate)) {
+    if (this.#wantsSpare()) {
       this.step(() => {
-        const spare = new Spare(this.#starter, () => {
+        const spare = new Spare(this.#starter, (broke) => {
           this.#spare = undefined;
-          this.#sparesLost++;
+          if (broke) this.#sparesLost++;
           this.update();
         });
         this.#spare = spare;
@@ -377,9 +387,10 @@ export class Pool implements Owner, HeldOwner {
     if (process === undefined) {
       const spare = this.#spare?.isFree ? this.#spare : undefined;
       process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare);
-      if (spare !== undefined) this.#spare = undefined;
-      // One started for a run allows one more try, if it works.
-      this.#sparesLost = spare !== undefined ? 0 : Math.min(this.#sparesLost, MOST_SPARES_LOST - 1);
+      if (spare !== undefined) {
+        this.#spare = undefined;
+        this.#sparesLost = 0;
+      }
       this.#turns.open.set(domain, process);
       this.#processes.add(process);
       if (instead !== undefined) {
@@ -435,7 +446,7 @@ export class Pool implements Owner, HeldOwner {
     if (now - this.#lastStart >= this.#options.idleProcessMs) this.#spare?.retire();
     this.#spare?.check(now);
     this.#starter.check(now);
-    this.#makeSpare(true);
+    this.#makeSpare();
     if (this.#processes.size + this.#setups.size > 0 || this.#spare !== undefined) return;
     clearInterval(this.#timer);
     this.#timer = undefined;
