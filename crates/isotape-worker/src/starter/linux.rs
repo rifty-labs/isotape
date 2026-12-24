@@ -16,23 +16,40 @@ pub const HAS_ANOTHER_BOUND: bool = true;
 /// Less than one part of so many is left: then memory is short.
 const SHORT_PART: u64 = 8;
 
-const GROUPS: &str = "/sys/fs/cgroup";
-const OWN_GROUPS: &str = "/proc/self/cgroup";
+/// Where a system says which groups this process is in, and what each may have. Tests have files of their own.
+struct Groups<'a> {
+    own: &'a Path,
+    root: &'a Path,
+}
+
+impl Groups<'_> {
+    fn of_this_system() -> Self {
+        Self {
+            own: Path::new("/proc/self/cgroup"),
+            root: Path::new("/sys/fs/cgroup"),
+        }
+    }
+}
 
 /// The bytes a worker may have while memory is short: half of what there is for this process.
 pub fn most_memory() -> io::Result<u64> {
     // Later a number that is missing means that the worker is about to end.
     memory_of(std::process::id())
         .map_err(|error| io::Error::other(format!("how much memory a process has: {error}")))?;
-    let all =
-        memory().map_err(|error| io::Error::other(format!("how much memory there is: {error}")))?;
+    most_memory_in(&Groups::of_this_system())
+}
+
+fn most_memory_in(groups: &Groups<'_>) -> io::Result<u64> {
+    let all = memory(groups)
+        .map_err(|error| io::Error::other(format!("how much memory there is: {error}")))?;
     Ok(half_of(&all))
 }
 
 /// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
 /// may be full long before. A limit above what a container can see at all is not noticed.
 pub fn sees_limits() -> io::Result<()> {
-    sees_limits_of(&own_groups(Path::new(OWN_GROUPS))?, Path::new(GROUPS))
+    let Groups { own, root } = Groups::of_this_system();
+    sees_limits_of(&own_groups(own)?, root)
 }
 
 fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
@@ -64,6 +81,9 @@ fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
 }
 
 /// The limit of a group of cgroups v1, or a lower one of a group it lies in. None if it is not to be seen.
+///
+/// One case goes unnoticed: a container with a cgroup namespace of its own that sees all groups of its machine. There `path`
+/// is `/`, and the group in that place is the one of the machine, which has no limit.
 fn old_limit(path: &str, root: &Path) -> Option<u64> {
     // In a container `path` is often that of the whole machine, and `root` one of the groups on it. Which one it does not
     // say, so names are left out from the front until there is such a group.
@@ -88,9 +108,13 @@ fn old_limit(path: &str, root: &Path) -> Option<u64> {
 /// with a level, for tests: 1 as long as all is well.
 pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
     match stand_in {
-        None => Ok(is_any_short(&memory()?)),
+        None => is_short_in(&Groups::of_this_system()),
         Some(file) => Ok(fs::read_to_string(file)?.trim() != "1"),
     }
+}
+
+fn is_short_in(groups: &Groups<'_>) -> io::Result<bool> {
+    Ok(is_any_short(&memory(groups)?))
 }
 
 /// The bytes a process has. ESRCH if it is about to end, or has ended and was not looked at.
@@ -174,8 +198,8 @@ fn own_groups(file: &Path) -> io::Result<String> {
 }
 
 /// Of the machine, and of each group with a limit.
-fn memory() -> io::Result<Vec<Memory>> {
-    memory_in(&own_groups(Path::new(OWN_GROUPS))?, Path::new(GROUPS))
+fn memory(groups: &Groups<'_>) -> io::Result<Vec<Memory>> {
+    memory_in(&own_groups(groups.own)?, groups.root)
 }
 
 fn machine() -> io::Result<Memory> {
@@ -322,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_worker_may_have_half_of_the_machine_or_less_if_its_group_has_less() {
-        let machine = memory().unwrap()[0].size;
+        let machine = machine().unwrap().size;
         let most = most_memory().unwrap();
         assert!(most > 0 && most <= machine / 2, "{most} of {machine}");
     }
@@ -377,6 +401,28 @@ mod tests {
             assert_eq!(memory.is_short(), files == 0, "{name}");
             fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    /// From the files of the system to what the starter goes by. The machine alone would say something else: it has more than
+    /// 64 MiB.
+    #[test]
+    fn a_limit_of_a_group_decides_how_much_a_worker_may_have_and_when_memory_is_short() {
+        let root = group(
+            "decides",
+            &[
+                ("own", "0::/inner\n"),
+                ("memory.max", &(64 * MIB).to_string()),
+                ("memory.current", &(60 * MIB).to_string()),
+                ("memory.stat", ""),
+            ],
+        );
+        let groups = Groups {
+            own: &root.join("own"),
+            root: &root,
+        };
+        assert_eq!(most_memory_in(&groups).unwrap(), 32 * MIB);
+        assert!(is_short_in(&groups).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A container on a machine that has much more.
