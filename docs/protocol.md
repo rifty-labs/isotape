@@ -85,10 +85,15 @@ string, or `2` and a double. The outcomes:
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
-do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
+do not fit always say so (`wrong-version`) instead of misreading each other. The
+worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
+If `hello` does not come within about 30 seconds of its start, the
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
+too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
-between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
-kills it: the worker asked for this at its start.
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, Linux
+kills it: the worker asked for this at its start. macOS has nothing like it, and such a process may live on.
 
 **The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of only
 `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:

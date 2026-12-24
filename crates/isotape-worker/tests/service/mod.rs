@@ -116,13 +116,34 @@ impl<'a> Job<'a> {
     }
 }
 
-/// The worker the tests run in. isotape has a sandbox for Linux only, and without one the real worker
-/// refuses, see `without_the_lock_nothing_runs`.
-#[cfg(target_os = "linux")]
+/// Whether isotape has a sandbox for this system.
+pub const HAS_SANDBOX: bool = cfg!(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+));
+
+/// The worker the tests run in: the real one, but where isotape has no sandbox it refuses, see
+/// `without_the_lock_nothing_runs`.
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
-#[cfg(all(not(target_os = "linux"), feature = "unlocked-for-tests"))]
+#[cfg(all(
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    feature = "unlocked-for-tests"
+))]
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker-unlocked");
-#[cfg(all(not(target_os = "linux"), not(feature = "unlocked-for-tests")))]
+#[cfg(all(
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    not(feature = "unlocked-for-tests")
+))]
 compile_error!(
     "isotape has no sandbox here: `cargo test --features isotape-worker/unlocked-for-tests`"
 );
@@ -246,7 +267,7 @@ impl Service {
         stdout: Stdio,
         output: impl FnOnce(Option<ChildStdout>) -> R,
     ) -> Self {
-        let is_unlocked = cfg!(not(target_os = "linux")) && command.get_program() == WORKER;
+        let is_unlocked = !HAS_SANDBOX && command.get_program() == WORKER;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(stdout)

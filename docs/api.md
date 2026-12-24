@@ -511,8 +511,8 @@ Whole numbers:
   bound, and one of the eight ends. A program that has to end for this and still asks for memory when all
   hold more than 3 GiB (64 MiB more if it asks for small pieces) cannot go on, and the process ends as above.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
-  (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, and its
-  process ends as above.
+  (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had
+  been stopped for another reason before, and its process ends as above in any case.
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
@@ -839,8 +839,9 @@ next `input`.
 
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
-  needs no root and no user namespaces: on Linux it is a filter on system calls (seccomp) that a process
-  puts on itself, which ordinary containers allow. Where it cannot be set up, `run` rejects
+  needs no root and no user namespaces. On Linux it is a filter on system calls (seccomp) that a process
+  puts on itself, which ordinary containers allow. On macOS it is the one browsers use there, and
+  [weaker](#macos) than on Linux. Where it cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
@@ -878,6 +879,29 @@ next `input`.
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
 
+### macOS
+
+The npm package does not run on macOS yet. This is what its worker process does there.
+
+macOS is the weaker one of the two platforms. The sandbox refuses the same things as on Linux: files,
+network, new programs, reading or signalling other processes. It is weaker in these points:
+
+- Apple calls the interface deprecated and does not document it. A new version of macOS may break it.
+  At each start of a worker process isotape tries out that files and sockets are refused, and does not run
+  if they are not. It does not try every rule. macOS 15.8 is the oldest version it accepts.
+- It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
+  rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
+- If a program has broken out of V8 *and* your service dies, or the thread of Node its `Isotape` is in ends, the
+  worker process may live on. It still cannot open files or connections, but it can use processor time and
+  memory until you end it. On Linux the kernel ends it.
+- Such a program can learn how many groups of processes the system runs and how many processes are in each,
+  by number and without names.
+- When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
+  and stacks, on the machine.
+
+As on Linux, a program that has broken out of V8 can run machine code of its own, use processor time and
+memory, and learn whether a process with a given number exists.
+
 ## Life cycle
 
 ```ts signature
@@ -898,11 +922,11 @@ export interface CloseOptions {
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
   handed to it go to a new process. Nothing has to be reset.
 - **Your service dies**, or is killed. The operating system then ends the worker processes, programs included. A
-  program cannot prevent that, not even one that broke V8.
+  program cannot prevent that. On Linux not even one that broke V8 can; [on macOS](#macos) such a one may live on.
 - **In a worker thread of Node** an `Isotape` works too. Its worker processes belong to that thread: when the thread
-  ends, they are ended with everything in them, also while the rest of your service goes on. So always `await` its
-  `close` before the thread ends: that lets its runs finish, and without it the system keeps an entry of each ended
-  process until your service ends.
+  ends, they are ended with everything in them, also while the rest of your service goes on; [on macOS](#macos) with
+  the same exception. So always `await` its `close` before the thread ends: that lets its runs finish, and without it
+  the system keeps an entry of each ended process until your service ends.
 - **Ctrl+C in a terminal** goes to your service only, so that it can still `close` in peace.
 
 ```ts

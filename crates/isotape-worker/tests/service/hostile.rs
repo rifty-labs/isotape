@@ -1,6 +1,6 @@
 //! One hostile program and what is beside it or comes after it.
 
-use super::{Ended, Job, Outcome, Service, show, string};
+use super::{Ended, Job, Message, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 pub const NEXT: &str = "
@@ -59,10 +59,11 @@ pub fn lost_job(job: &Job) -> Ended {
     let first = service.start(job);
     let first = service.end_of(first);
     // On a busy machine the end may come before the worker knows that the program is lost. A run waits
-    // until it does.
-    let next = service.run(&Job::script(NEXT));
-    assert_eq!(next.outcome, Outcome::NotBegun);
-    service.leaving();
+    // until it does, and is handed back only after the word that the process leaves.
+    let next = service.start(&Job::script(NEXT));
+    let leaving = service.next();
+    assert!(matches!(leaving, Message::Leaving), "{leaving:?}");
+    assert_eq!(service.end_of(next).outcome, Outcome::NotBegun);
     service.answer(&call, &string("waited"));
     service
         .end_of(beside)
