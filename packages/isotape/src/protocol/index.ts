@@ -1,6 +1,6 @@
 /** The wire protocol, as docs/protocol.md describes it. Internal: not part of the public API. */
 export { ProtocolError, type ProtocolErrorReason, ValueError } from "./errors.ts";
-export type { Frame } from "./frame.ts";
+export { bodyLength, type Frame } from "./frame.ts";
 export type {
   Answer,
   Call,
@@ -14,6 +14,6 @@ export type {
   Start,
   Unavailable,
 } from "./messages.ts";
-export { MAX_ERROR_TEXT } from "./messages.ts";
+export { ANSWER_WINDOW, MAX_ERROR_TEXT } from "./messages.ts";
 export { encodeInput, type FromWorker, Session } from "./session.ts";
 export type { SharedBytesId } from "./value.ts";

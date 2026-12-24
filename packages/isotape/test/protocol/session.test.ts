@@ -9,7 +9,7 @@ import {
   Session,
   type Start,
 } from "../../src/protocol/index.ts";
-import { Kind, writeHello } from "../../src/protocol/messages.ts";
+import { Kind, TAKEN_STEP, writeHello } from "../../src/protocol/messages.ts";
 import { writeValue } from "../../src/protocol/value.ts";
 import { HEADER_BYTES, Writer } from "../../src/protocol/wire.ts";
 import { cases } from "./random.ts";
@@ -194,7 +194,7 @@ test("a run that has called did run", () => {
 });
 
 test("kinds that do not go to the service", () => {
-  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 22, 0xffff]) {
+  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 23, 0xffff]) {
     const { session, start } = open();
     refuses(session, "unknown-kind", wire(cutBody(kind, start(), ok)));
   }
@@ -348,8 +348,23 @@ test("a run does not end in the middle of its call", () => {
   refuses(session, "out-of-order", ended(run, ok));
 });
 
+test("a run does not end in the middle of what it says it has taken, or the piece would stay for good", () => {
+  const { session, start } = open();
+  const run = start();
+  // The first byte of four, as a frame of its own.
+  const piece = hex("80");
+  const header = Buffer.alloc(HEADER_BYTES);
+  header.writeUInt16LE(Kind.taken, 0);
+  header.writeUInt16LE(piece.length, 2);
+  header.writeUInt32LE(run, 4);
+  header.writeUInt32LE(4, 8);
+  receive(session, Buffer.concat([header, piece]));
+  refuses(session, "out-of-order", ended(run, ok));
+});
+
 test("nothing of a run comes in the middle of its end, and no end stays behind half arrived", () => {
-  for (const next of [(run: number) => ended(run, ok), (run: number) => call(run, 1, 0)]) {
+  const taken = (run: number) => wire(cutBody(Kind.taken, run, hex("80 80 80 01")));
+  for (const next of [(run: number) => ended(run, ok), (run: number) => call(run, 1, 0), taken]) {
     const { session, start } = open();
     const large = { outputBytes: 1 << 20 };
     const [run, other] = [start({}, large), start({}, large)];
@@ -509,9 +524,25 @@ test("large bytes and inputs are cut without a copy", () => {
   }
 });
 
+test("a program has taken answers: only of a run that goes on, and never a little", () => {
+  const { session, start } = open();
+  const run = start();
+  const taken = (id: number, bytes: number) => wire(cutBody(Kind.taken, id, body((writer) => writer.varint(bytes))));
+  assert.deepEqual(receive(session, taken(run, TAKEN_STEP)), [{ type: "taken", run, bytes: TAKEN_STEP }]);
+  receive(session, ended(run, ok));
+  refuses(session, "unknown-run", taken(run, TAKEN_STEP));
+  const little = open();
+  refuses(little.session, "bad-field", taken(little.start(), TAKEN_STEP - 1));
+  const long = open();
+  refuses(long.session, "too-large", wire(cutBody(Kind.taken, long.start(), new Uint8Array(6))));
+  const setup = open();
+  const { run: id } = setup.session.prepare({ trustedCode: "", modules: [], limits });
+  refuses(setup.session, "out-of-order", taken(id, TAKEN_STEP));
+});
+
 test("any messages give an event or a ProtocolError", () => {
   const { count, random } = cases(20_000);
-  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving, Kind.wornOut];
+  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving, Kind.wornOut, Kind.taken];
   for (let i = 0; i < count; i++) {
     const { session, start } = open();
     const run = start();
@@ -519,7 +550,7 @@ test("any messages give an event or a ProtocolError", () => {
       for (let step = 0; step < 6; step++) {
         const kind = random.pick(kinds);
         const { body: bytes } = random.pick(vectors.toService.filter((vector) => vector.kind === kind));
-        const id = kind === Kind.call || kind === Kind.ended ? run : 0;
+        const id = kind === Kind.call || kind === Kind.ended || kind === Kind.taken ? run : 0;
         const message = wire(cutBody(kind, id, hex(bytes)));
         receive(session, random.below(3) === 0 ? random.mutate(message) : message);
       }

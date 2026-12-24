@@ -16,7 +16,7 @@ use crate::codec::{self, NoRoom, Walking};
 use crate::control::{Control, Stop};
 use crate::malloc;
 use crate::outcome::{GuestError, Limit};
-use crate::program::{Answer, Program};
+use crate::program::{Answer, Answered, Program};
 use crate::run::{End, Running, unmappable};
 use crate::text::Text;
 
@@ -37,7 +37,7 @@ struct State {
     bytes: u32,
     waiting: Option<Waiting>,
     /// Answers that came, but the program was not given yet.
-    arrived: VecDeque<(u32, Answer)>,
+    arrived: VecDeque<Answered>,
     /// Messages are written here. Most go to the pipe at once, and the next one uses it again.
     body: Vec<u8>,
 }
@@ -330,7 +330,7 @@ impl Calls {
 }
 
 /// Keeps answers for [`give_next`].
-pub(crate) fn arrive(scope: &v8::PinScope<'_, '_>, answers: VecDeque<(u32, Answer)>) {
+pub(crate) fn arrive(scope: &v8::PinScope<'_, '_>, answers: VecDeque<Answered>) {
     if let Some(calls) = calls(scope) {
         calls.state.borrow_mut().arrived.extend(answers);
     }
@@ -341,24 +341,27 @@ pub(crate) fn give_next(scope: &mut v8::PinScope<'_, '_>) -> Result<bool, End> {
     let Some(calls) = calls(scope) else {
         return Ok(false);
     };
-    let (call, answer) = {
+    let (call, answer, bytes) = {
         let mut state = calls.state.borrow_mut();
-        let Some((id, answer)) = state.arrived.pop_front() else {
+        let Some(next) = state.arrived.pop_front() else {
             return Ok(false);
         };
         let call = state
             .in_flight
-            .remove(&id)
+            .remove(&next.call)
             .expect("only calls in flight are answered, and once");
         state.bytes -= call.size;
-        (call, answer)
+        (call, next.answer, next.bytes)
     };
     v8::scope!(let scope, scope);
     // Settling a promise can run code of the program: a getter `then` on `Object.prototype`. No
     // borrow of ours is open here. What it throws, V8 puts into the promise.
     v8::tc_scope!(let scope, scope);
     let promise = v8::Local::new(scope, &call.promise);
-    match calls.value_of(scope, &call, answer)? {
+    let value = calls.value_of(scope, &call, answer)?;
+    // Its message is gone, and what the program has now counts toward its limits.
+    malloc::uncounted(|| calls.running.outlet.taken(bytes));
+    match value {
         Ok(value) => promise.resolve(scope, value),
         Err(Some(error)) => promise.reject(scope, error),
         Err(None) => None,
