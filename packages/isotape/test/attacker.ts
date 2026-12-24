@@ -18,11 +18,13 @@ function send(kind: number, id: number, write: (writer: Writer) => void = () => 
   for (const frame of cutBody(kind, id, writer.finish().subarray(HEADER_BYTES))) output.write(Buffer.concat(frame));
 }
 
-/** An outcome without content, then no output and no times. */
-const ended = (run: number, outcome: Uint8Array) =>
+/** An outcome without content, then no output and no times but how long it waited. */
+const ended = (run: number, outcome: Uint8Array, waitedMs = 0) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
-    writer.raw(new Uint8Array(3 + 16));
+    writer.raw(new Uint8Array(3));
+    writer.f64(waitedMs);
+    writer.raw(new Uint8Array(16));
   });
 const call = (run: number, id: number) =>
   send(Kind.call, run, (writer) => {
@@ -75,6 +77,11 @@ const attacks: Record<string, () => void> = {
         }),
       );
     });
+  },
+  /** Ends its run, and says that it had to wait for a day before that. */
+  "waited": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, ok, 86_400_000));
   },
   /** Ends runs it has not read. */
   "early": () => {

@@ -57,7 +57,7 @@ pub const V8_FLAGS: &[&str] = &[
     "--no-track-array-buffer-views",
     // V8 keeps the places of large new objects that are garbage, up to 32 MiB, and gives them to the next program that
     // needs one, without asking us. We know whose a large object is only from the moment it is opened, see `heap.rs`:
-    // the new owner was charged for it twice, and a neighbour's garbage could end a program that kept to its limit.
+    // the program that had dropped it still paid for it, and could be ended for what a neighbour keeps.
     // Cost: V8 opens and closes a piece for each such object. The store of pages for small objects stays.
     "--no-large-page-pool",
     // The same for WebAssembly: V8 compiles hot functions on the program's thread. On threads of V8's

@@ -111,6 +111,7 @@ fn the_hot_path_allocates_only_the_message() {
     let mut from = ModelSource::default();
     let handle = source(&value);
     let usage = Usage {
+        waited_ms: 1.0,
         wall_ms: 1.0,
         cpu_ms: 1.0,
     };

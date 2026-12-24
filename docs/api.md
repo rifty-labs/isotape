@@ -378,7 +378,7 @@ export interface HostError {
 }
 
 export interface Usage {
-  /** From the call of `run` to the start of the program: queue and process start. */
+  /** From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. */
   readonly waitedMs: number;
   /** From the start of the program to its end. Compiling its code is part of it. */
   readonly wallMs: number;
@@ -497,7 +497,7 @@ Whole numbers:
   [shared bytes](#shared-bytes) it was given, for 15 seconds at most.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
-  taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
+  taken that down. All this is in `waitedMs`, and never in `wallMs`. With
   `'shared-process'` nobody waits for such a thread, see [Placement](#placement).
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
@@ -522,9 +522,9 @@ Whole numbers:
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
-  number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape how many
-  bytes are in a single step, so those of nearly 256 KiB count twice. A program that holds hundreds of such objects can
-  end with `'memory'` below its `heapMiB` if the other programs need the rest.
+  number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
+  which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
+  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -949,7 +949,7 @@ next `input`.
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer: once a run waits, those that are
   there get no more, and no later run gets its room. The waiting run's own time limits have not begun, and you can
-  cancel it. If one tenant must not delay another, use
+  cancel it. `usage.waitedMs` says how long it waited. If one tenant must not delay another, use
   `'process-per-tenant'`.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
   in many small pieces. A neighbour that then needs one very large piece, such as an array of 100 MiB, ends

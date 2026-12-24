@@ -132,6 +132,11 @@ test("a run that every process hands back is given up after the third", time, as
   await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message: /^No worker process took the run: 3,/ });
 });
 
+test("what a run waited in its process is a part of what it waited", time, async (t) => {
+  const result = await open(t, "waited")();
+  assert.ok(result.status === "ok" && result.usage.waitedMs > 86_400_000);
+});
+
 test("a process may take runs after one that ended at a limit, and leave for that one then", time, async (t) => {
   const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 4, maxRunsPerTenant: 4 }), starterOf("leaves after an end"));
   t.after(() => pool.close(true));

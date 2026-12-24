@@ -108,6 +108,8 @@ export interface Ended {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly truncated: boolean;
+  /** In the process, until its code began to run or was given up. */
+  readonly waitedMs: number;
   readonly wallMs: number;
   readonly cpuMs: number;
 }
@@ -224,10 +226,11 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const stdout = reader.bytes();
   const stderr = reader.bytes();
   const truncated = reader.bool();
+  const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   reader.end();
-  return { outcome, stdout, stderr, truncated, wallMs, cpuMs };
+  return { outcome, stdout, stderr, truncated, waitedMs, wallMs, cpuMs };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

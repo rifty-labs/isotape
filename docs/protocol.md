@@ -64,7 +64,7 @@ twice that.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | |
 

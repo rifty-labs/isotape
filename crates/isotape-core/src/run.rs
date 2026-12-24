@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
+use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
@@ -321,13 +321,8 @@ impl Running {
 
     pub(crate) fn complete(&self, ended: Ended<'_>, finish: &Finish) {
         let output = self.output.take();
-        let nothing = Usage {
-            wall_ms: 0.0,
-            cpu_ms: 0.0,
-        };
         let (stdout, stderr) = (&output.stdout, &output.stderr);
-        let usage = finish.usage.unwrap_or(nothing);
-        malloc::uncounted(|| ended.finish(stdout, stderr, output.truncated, usage));
+        malloc::uncounted(|| ended.finish(stdout, stderr, output.truncated, finish.usage));
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
@@ -342,10 +337,10 @@ impl Running {
         if let Some(thrown) = &finish.thrown {
             return Outcome::Error(thrown.as_text());
         }
-        match (finish.stopped, finish.usage) {
+        match (finish.stopped, finish.has_begun) {
             (Some(Stop::Cancelled), _) => Outcome::Cancelled,
             // Only the input was there to fill the memory. A setup has none.
-            (_, None) if !self.is_setup => Outcome::InputTooLarge,
+            (_, false) if !self.is_setup => Outcome::InputTooLarge,
             (Some(Stop::Limit(limit)), _) => Outcome::Limit(limit.on_the_wire()),
             (None, _) => unreachable!("code that ran to its end has a result"),
         }

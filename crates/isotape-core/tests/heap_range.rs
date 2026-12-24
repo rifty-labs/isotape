@@ -253,10 +253,12 @@ const WILD: &str = "let all = [];
         () => { for (let i = 0; i < 50; i++) new Array(1 << (10 + r(9))).fill(1.5); return 0 },
         () => { for (const it of all) if (it instanceof WebAssembly.Table && r(3) === 0) it.grow(1 << r(16)); return 0 },
     ];
+    // Mostly one shape: a mistake about one would drown among the others.
+    const favourite = shapes[r(shapes.length)];
     for (;;) {
         await host.go();
         for (let i = 1 + r(6); i > 0; i--) {
-            try { all.push(shapes[r(shapes.length)]()) } catch {}
+            try { all.push((r(3) ? favourite : shapes[r(shapes.length)])()) } catch {}
         }
         if (r(12) === 0) all = [];
     }";
@@ -351,31 +353,60 @@ scenes! {
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
 
-    /// V8 could give the place of a large array that is garbage to another program, without a question to us. Then the
-    /// other one was charged for it twice.
-    fn garbage_of_a_neighbour_costs_nothing() {
-        // With these and the two below no address is left beyond the shares.
-        let others = [2048, 1088].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+    /// They take the addresses they have bytes, or little more. Shares take the whole range, and each program may use
+    /// all its limit has room for.
+    fn large_arrays_count_once() {
+        let others = [2048, 1136].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
         let calls = others.each_ref().map(|other| other.waits().unwrap());
-        let neighbour = Actor::start(128 * MIB, "for (;;) {
-                await host.go();
-                let last; for (let i = 0; i < 20; i++) last = new Array(1 << 17).fill(1.5);
-            }");
-        let mut drops = neighbour.waits().unwrap();
-        let run = Actor::start(128 * MIB, "const all = [];
-            for (let i = 0; i < 50; i++) {
-                await host.go();
-                for (let j = 0; j < 2; j++) all.push(new Array(1 << 17).fill(1.5));
-            }
-            // V8 collects garbage, and the program is counted.
-            for (let i = 0; i < 100; i++) Array.from({ length: 10_000 }, (_, i) => ({ i }));
-            return all.length");
-        for _ in 0..50 {
-            neighbour.go(drops);
-            drops = neighbour.waits().unwrap();
-            run.go(run.waits().unwrap());
+        // 220 MiB each time, in pieces of 1 MiB, 512 KiB and 256 KiB that are nearly full.
+        for (count, length) in [(220, 130_000), (440, 64_500), (880, 32_000)] {
+            let run = Actor::start(256 * MIB, &format!("const all = [];
+                const large = new Array({length}).fill(1.5);
+                for (let i = 0; i < {count}; i++) all.push(large.slice());
+                return all.length"));
+            assert_eq!(run.end(), ended(&count.to_string()), "{length}");
+            run.gone();
         }
-        assert_eq!(run.end(), ended("100"));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
+    /// V8 could give the place of a large array that is garbage to another program, without a question to us. Then it
+    /// still counted for the one that had dropped it, and the more the other one kept, the less was left for that.
+    fn whoever_drops_large_arrays_does_not_pay_for_a_neighbour() {
+        // With these and the two below no address is left beyond the shares.
+        let others = [2048, 1056].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        // A copy makes one large object. `fill` would make a second one that is dropped.
+        let large = "const large = new Array(130_000).fill(1.5);";
+        // V8 collects garbage after enough small objects. Then the large ones are gone.
+        let drops = Actor::start(32 * MIB, &format!("{large} for (let round = 0; round < 44; round++) {{
+                await host.go();
+                for (let i = 0; i < 12; i++) large.slice();
+                for (let i = 0; i < 200; i++) Array.from({{ length: 10_000 }}, (_, i) => ({{ i }}));
+            }}
+            // About half of its limit.
+            return Array.from({{ length: 800_000 }}, (_, i) => ({{ i }})).length"));
+        let keeps = Actor::start(256 * MIB, &format!("{large} const all = [];
+            for (let round = 0; round < 44; round++) {{
+                await host.go();
+                for (let i = 0; i < 5; i++) all.push(large.slice());
+            }}
+            await host.go();
+            return all.length"));
+        let mut call = drops.waits().unwrap();
+        for round in 0..44 {
+            drops.go(call);
+            match drops.waits() {
+                Ok(next) => call = next,
+                Err(end) => assert_eq!((round, end), (43, ended("800000"))),
+            }
+            keeps.go(keeps.waits().unwrap());
+        }
+        keeps.go(keeps.waits().unwrap());
+        assert_eq!(keeps.end(), ended("220"));
         for (other, call) in others.iter().zip(calls) {
             other.go(call);
             assert_eq!(other.end(), ended("1"));

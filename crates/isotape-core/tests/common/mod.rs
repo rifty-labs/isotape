@@ -44,6 +44,7 @@ pub struct Ended {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
+    pub waited_ms: f64,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -89,6 +90,7 @@ impl Ended {
             stdout,
             stderr,
             truncated: reader.u8() == 1,
+            waited_ms: reader.f64(),
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
         };

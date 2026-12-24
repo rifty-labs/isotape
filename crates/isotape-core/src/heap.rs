@@ -36,6 +36,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
@@ -263,8 +264,8 @@ impl Held {
 /// that is gone. Whoever hears of the end of a run may use its share again at once: the claim ends
 /// with [`release`](Self::release), and the next run waits until the memory is really there.
 ///
-/// Not counted yet, see <https://github.com/rifty-labs/isotape/issues/3>: machine code, which has 512 MiB of
-/// its own for all programs together. If that is full, a regular expression ends its program as if the
+/// Not shared out yet, see <https://github.com/rifty-labs/isotape/issues/3>: the 512 MiB that machine code has of
+/// its own for all programs together. If they are full, a regular expression ends its program as if the
 /// heap were full.
 pub(crate) struct Claim {
     heap_bytes: usize,
@@ -346,6 +347,7 @@ impl Claim {
             known_code: Cell::new(0),
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
             since: Cell::new(0),
+            marked: Cell::default(),
             charged: Cell::new(0),
             has_begun: Cell::new(false),
             is_collecting: Cell::new(false),
@@ -403,6 +405,8 @@ pub(crate) struct Share {
     known_addresses: Cell<usize>,
     /// Pieces opened since then.
     since: Cell<usize>,
+    /// All its marks in [`OWNERS`] are within these steps.
+    marked: Cell<Range<usize>>,
     /// Its part of [`CHARGED`]. Never more than `addresses` and `more` together.
     charged: Cell<usize>,
     /// Everything the program starts from is there.
@@ -466,6 +470,15 @@ impl Share {
         if is_short {
             make_room(0);
         }
+    }
+
+    fn marks_steps(&self, steps: Range<usize>) {
+        let before = self.marked.take();
+        self.marked.set(if before.is_empty() {
+            steps
+        } else {
+            before.start.min(steps.start)..before.end.max(steps.end)
+        });
     }
 
     /// Whether what is opened on this thread is for the program, and not for V8's own work.
@@ -690,13 +703,11 @@ impl Share {
 
 impl Drop for Share {
     fn drop(&mut self) {
-        // V8 has closed them all. What is left is a piece that the system refused after we had counted it.
-        if MARKED[self.slot].load(Ordering::Relaxed) != 0 {
-            for owner in &OWNERS {
-                let mark = owner.load(Ordering::Relaxed);
-                if slot_of(mark) == Some(self.slot) {
-                    disown(owner, mark);
-                }
+        // V8 keeps pages for others. From here on they are nobody's.
+        for owner in &OWNERS[self.marked.take()] {
+            let mark = owner.load(Ordering::Relaxed);
+            if slot_of(mark) == Some(self.slot) {
+                disown(owner, mark);
             }
         }
         self.charge(0);
@@ -731,15 +742,15 @@ impl Drop for Hold {
     }
 }
 
-/// The most addresses that large objects of `bytes` in all can take, of which `known` are in steps we know:
-/// see [`OWNERS`].
+/// The most addresses that large objects of `bytes` in all can take, for a program that has `marked`: see [`OWNERS`].
 ///
-/// The others look like any page when V8 opens them. Each has at least [`LARGE_OBJECT`], so they take less than
-/// twice their bytes.
-fn addresses_of(bytes: usize, known: &AtomicU64) -> usize {
-    let known = known.load(Ordering::Relaxed) as usize;
-    let (steps, pages) = (known >> 32, known & 0xffff_ffff);
-    steps * PIECE + bytes.saturating_sub(pages * PAGE) / LARGE_OBJECT * PIECE
+/// Those in one step each look like any page when V8 opens them. There are no more of them than steps that look so,
+/// and each has at least [`LARGE_OBJECT`] of the bytes that are not in steps we know.
+fn addresses_of(bytes: usize, marked: &AtomicU64) -> usize {
+    let marked = marked.load(Ordering::Relaxed);
+    let count = |unit: u64| (marked / unit % (1 << 20)) as usize;
+    let rest = bytes.saturating_sub(count(1) * PAGE);
+    (count(LARGE) + (rest / LARGE_OBJECT).min(count(SINGLE))) * PIECE
 }
 
 thread_local! {
@@ -788,13 +799,15 @@ fn open_or_promised(steps: u64) -> usize {
     ((steps >> 32) + (steps & 0xffff_ffff)) as usize * PIECE
 }
 
-/// For each step of the range 0, or if we know that a large object is there, a [`mark`] of whose it is. We know it
-/// of a piece longer than one step, and of one whose end V8 has given back because the object was cut short.
+/// For each step of the range 0, or a mark: whose it was when it was opened, and what we know of it.
+///
+/// That a large object is there we know of a piece longer than one step, and of one whose end V8 has given back because
+/// the object was cut short: see [`mark`]. A step that was opened alone is a [`single`]: a large object, or a page for
+/// small ones. Such a page can have come to another program since. A large object cannot: `--no-large-page-pool`.
 static OWNERS: [AtomicU16; RANGE_BYTES / PIECE] =
     [const { AtomicU16::new(0) }; RANGE_BYTES / PIECE];
 
-/// For each slot what its program has in the steps that are marked: their number times 2^32, plus the pages in
-/// them that we know to be open.
+/// For each slot what its program has in the steps that are marked, see [`weight`].
 static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
 /// As many as a `u64` has bits, for [`Heap::slots`].
@@ -806,18 +819,34 @@ const _: () = assert!(
         || SHARED_HEAP_BYTES / (Limits::MIN_HEAP_BYTES + HEAP_CUSHION) <= SLOTS
 );
 
-/// `bytes` of the step are open, or more.
+/// A step of a large object. `bytes` of it are open, or more.
 fn mark(slot: usize, bytes: usize) -> u16 {
     ((bytes / PAGE) as u16) << 8 | (slot as u16 + 1)
 }
+
+/// A step that was opened alone.
+fn single(slot: usize) -> u16 {
+    IS_SINGLE << 8 | (slot as u16 + 1)
+}
+
+/// In place of the pages. A step has 64 at most.
+const IS_SINGLE: u16 = 0xff;
 
 fn slot_of(mark: u16) -> Option<usize> {
     usize::from(mark & 0xff).checked_sub(1)
 }
 
+/// The units of [`MARKED`]: steps of large objects, and steps that were opened alone. 1 is a page in the former that we
+/// know to be open. The range has 2^20 pages, and no program has all of them.
+const LARGE: u64 = 1 << 20;
+const SINGLE: u64 = 1 << 40;
+
 /// What the step counts in [`MARKED`].
 fn weight(mark: u16) -> u64 {
-    (1 << 32) + u64::from(mark >> 8)
+    match mark >> 8 {
+        IS_SINGLE => SINGLE,
+        pages => LARGE + u64::from(pages),
+    }
 }
 
 fn own(owner: &AtomicU16, mark: u16) {
@@ -869,12 +898,13 @@ pub fn heap_range() -> (usize, usize) {
 }
 
 /// The steps of the range that these addresses begin in.
-fn steps(start: usize, len: usize) -> Option<&'static [AtomicU16]> {
+fn steps(start: usize, len: usize) -> Option<Range<usize>> {
     let range = START.load(Ordering::Relaxed);
     let from = start
         .checked_sub(range)
         .filter(|from| range != 0 && *from < RANGE_BYTES)?;
-    OWNERS.get(from.div_ceil(PIECE)..(from + len).div_ceil(PIECE))
+    let steps = from.div_ceil(PIECE)..(from + len).div_ceil(PIECE);
+    (steps.end <= OWNERS.len()).then_some(steps)
 }
 
 /// V8 is about to open `len` bytes from `start`. Whether it may, or `None` if they are not in the range.
@@ -885,7 +915,8 @@ fn steps(start: usize, len: usize) -> Option<&'static [AtomicU16]> {
 /// V8 also asks here to make a large object longer in place. After a refusal it does not collect garbage
 /// but at once asks for a new piece of the new length, which puts [`Refusal`] right.
 pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
-    let owners = steps(start, len)?;
+    let steps = steps(start, len)?;
+    let owners = &OWNERS[steps.clone()];
     // SAFETY: `Inside` keeps the share alive while the pointer is set, and only this thread sets it.
     let program = unsafe { INSIDE.get().as_ref() };
     if let Some(share) = program.filter(|share| share.is_running()) {
@@ -893,18 +924,25 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
             return Some(false);
         }
     } else {
-        let steps = owners.len() as u64;
-        let promised = PROMISED.get().min(steps);
+        let count = owners.len() as u64;
+        let promised = PROMISED.get().min(count);
         PROMISED.set(PROMISED.get() - promised);
         // More than what is taken off is there: this thread has promised it.
-        STEPS.fetch_add(steps.wrapping_sub(promised << 32), Ordering::Relaxed);
+        STEPS.fetch_add(count.wrapping_sub(promised << 32), Ordering::Relaxed);
     }
-    if let Some(share) = program.filter(|_| owners.len() > 1) {
-        for (at, owner) in owners.iter().enumerate() {
-            // V8 has rounded `len` up to whole steps, so the last one may hold next to nothing.
-            let is_last = at + 1 == owners.len();
-            own(owner, mark(share.slot, if is_last { 0 } else { PIECE }));
+    if let Some(share) = program {
+        share.marks_steps(steps);
+    }
+    match (program, owners) {
+        (Some(share), [owner]) => own(owner, single(share.slot)),
+        (Some(share), [full @ .., last]) => {
+            for owner in full {
+                own(owner, mark(share.slot, PIECE));
+            }
+            // V8 has rounded `len` up to whole steps, so this one may hold next to nothing.
+            own(last, mark(share.slot, 0));
         }
+        _ => {}
     }
     Some(true)
 }
@@ -914,21 +952,22 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
 /// If they start inside of a step, that one stays open. V8 cuts off the end of a large object like this when the
 /// object was cut short.
 pub(crate) fn close(start: usize, len: usize) -> bool {
-    let Some(owners) = steps(start, len) else {
+    let Some(closed) = steps(start, len) else {
         return false;
     };
-    for owner in owners {
+    let count = closed.len() as u64;
+    for owner in &OWNERS[closed] {
         disown(owner, owner.load(Ordering::Relaxed));
     }
     let left = start % PIECE;
     // SAFETY: as in `may_open`.
     if let Some(share) = unsafe { INSIDE.get().as_ref() }.filter(|_| left != 0)
-        && let Some([cut]) = steps(start - left, PIECE)
+        && let Some(cut) = steps(start - left, PIECE)
     {
-        own(cut, mark(share.slot, left));
+        own(&OWNERS[cut.start], mark(share.slot, left));
     }
     // In this order, see `is_short_until_closed`.
-    STEPS.fetch_sub(owners.len() as u64, Ordering::SeqCst);
+    STEPS.fetch_sub(count, Ordering::SeqCst);
     let enough = ENOUGH_BELOW.load(Ordering::SeqCst);
     if enough != 0 && nobodys() < enough {
         // Whoever still waits after that says so again.
@@ -1154,13 +1193,22 @@ mod tests {
         assert!(lock().is_short(PIECE));
     }
 
-    /// 264 KiB have two steps of their own, and that is all they take.
+    /// 264 KiB have two steps of their own, and that is all they take. So have 512.
     #[test]
-    fn a_long_piece_counts_once() {
-        let long = AtomicU64::new(weight(mark(0, PIECE)) + weight(mark(0, 0)));
-        assert_eq!(addresses_of(264 * 1024, &long), 2 * PIECE);
-        assert_eq!(addresses_of(2 * PIECE, &long), 3 * PIECE);
-        assert_eq!(addresses_of(LARGE_OBJECT, &AtomicU64::new(0)), PIECE);
+    fn a_large_object_counts_once() {
+        let long = weight(mark(0, PIECE)) + weight(mark(0, 0));
+        let addresses = |bytes, marked| addresses_of(bytes, &AtomicU64::new(marked));
+        assert_eq!(addresses(264 * 1024, long), 2 * PIECE);
+        assert_eq!(addresses(2 * PIECE, long), 2 * PIECE);
+        // Which of these are pages for small objects we do not know.
+        let singles = 3 * weight(single(0));
+        assert_eq!(addresses(LARGE_OBJECT, singles), PIECE);
+        assert_eq!(addresses(3 * PIECE, singles), 3 * PIECE);
+        assert_eq!(addresses(3 * PIECE, long + singles), 5 * PIECE);
+        // One object as large as the range.
+        let steps = (RANGE_BYTES / PIECE) as u64;
+        let all = (steps - 1) * weight(mark(0, PIECE)) + weight(mark(0, 0));
+        assert_eq!(addresses(RANGE_BYTES - PIECE, all), RANGE_BYTES);
     }
 
     /// V8 gives back all but one page of an array that is cut short, and its step stays open.

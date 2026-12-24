@@ -144,6 +144,7 @@ function end(run: Run, outcome: (writer: Writer) => void, more = ""): void {
     writer.u8(random.below(2));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
+    writer.f64(random.pick([0, 0.5, 1e9]));
   });
 }
 

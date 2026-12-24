@@ -219,6 +219,7 @@ fn write(message: &Json) -> Vec<u8> {
                 &hex(&str(&message["stderr"])),
                 message["truncated"].as_bool().unwrap(),
                 Usage {
+                    waited_ms: message["waitedMs"].as_f64().unwrap(),
                     wall_ms: message["wallMs"].as_f64().unwrap(),
                     cpu_ms: message["cpuMs"].as_f64().unwrap(),
                 },
@@ -269,6 +270,7 @@ fn error_texts_are_cut_between_characters() {
             code: Code::None,
         });
         let usage = Usage {
+            waited_ms: f64::NEG_INFINITY,
             wall_ms: f64::NAN,
             cpu_ms: -1.0,
         };
@@ -282,7 +284,7 @@ fn error_texts_are_cut_between_characters() {
     assert_eq!(body(&(a(8191) + "😀"))[..5], [1, 0, 0xfe, 0x7f, b'a']);
     assert_eq!(body(&(a(8190) + "😀"))[..7], [1, 0, 0x81, 0x80, 1, 0, b'a']);
     assert!(
-        body("").ends_with(&[0; 16]),
+        body("").ends_with(&[0; 24]),
         "a time is never NaN or below 0"
     );
 }
