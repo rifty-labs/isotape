@@ -2,7 +2,9 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::io::{self, Cursor, Read, Write};
+use std::rc::Rc;
 
 use common::{Random, cases, check_frames};
 use isotape_protocol::{FrameReader, HEADER_BYTES, MAX_PAYLOAD, ReadError, Violation, frames};
@@ -254,6 +256,48 @@ fn a_payload_ends_without_a_look_at_the_pipe() {
         assert_eq!(reader.read(&mut place).unwrap(), body.len());
         assert_eq!(reader.read(&mut place).unwrap(), 0);
     }
+}
+
+/// `has_next` says whether the next frame can be taken without a look at the pipe.
+#[test]
+fn a_frame_that_is_there_is_known_before_it_is_taken() {
+    struct Counted<R>(R, Rc<Cell<u32>>);
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            self.1.set(self.1.get() + 1);
+            self.0.read(into)
+        }
+    }
+    let mut wire = Vec::new();
+    for size in [0, 1, 300, 5000, 0, 20_000, 7] {
+        for frame in frames(6, 1, &vec![1; size]) {
+            frame.write_to(&mut wire).unwrap();
+        }
+    }
+    let (count, mut random) = cases(200);
+    let mut without_a_read = 0;
+    for _ in 0..count {
+        let reads = Rc::new(Cell::new(0));
+        let pipe = Pieces {
+            bytes: Cursor::new(wire.clone()),
+            random: Random(random.next()),
+            most: random.pick(&[20, 5000, 1 << 20]),
+        };
+        let mut reader = FrameReader::new(Counted(pipe, reads.clone()));
+        loop {
+            let (is_there, before) = (reader.has_next(), reads.get());
+            let Some(header) = reader.next_frame().unwrap() else {
+                assert!(!is_there);
+                break;
+            };
+            let has_payload = header.length > 0;
+            assert!(!(has_payload && reader.has_next()), "it is not taken yet");
+            reader.body(header, u32::MAX).unwrap();
+            assert_eq!(is_there, reads.get() == before);
+            without_a_read += u32::from(is_there);
+        }
+    }
+    assert!(without_a_read > 0);
 }
 
 #[test]

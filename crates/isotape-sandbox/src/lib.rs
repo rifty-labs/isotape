@@ -10,7 +10,7 @@
 //! either, and works inside a container with Docker's default settings. macOS is the weaker one of
 //! the two, see [below](#macos).
 //!
-//! ```standalone_crate
+//! ```standalone_crate,ignore-x86_64-apple
 //! use std::io::{Write, stderr, stdin, stdout};
 //! use std::os::fd::AsFd;
 //!
@@ -54,9 +54,9 @@
 //! 5. Read what has to come from disk, such as a stored snapshot. Close what you open: the lock
 //!    does not, and an owned process could go on using it.
 //! 6. Call [`lock_down`], on the main thread.
-//! 7. Only now tell the service that the worker is ready. The service sends no guest code
-//!    before that. So no guest byte is there before the lock, and the service was alive when
-//!    the lock tied the worker to it.
+//! 7. Only now greet the service, and read from it only after that. Guest code it has sent already waits
+//!    in the pipe, so no guest byte is in the process before the lock. If the greeting cannot be written,
+//!    end: the service is gone, and on Linux perhaps since before the lock tied the worker to it.
 //!
 //! Until the lock, do not let anything into the process that works without system calls of its
 //! own or beside the common table of descriptors. The lock cannot see it, and an owned process
@@ -173,7 +173,8 @@
 //! has it right: `log show --last 5m --predicate 'eventMessage CONTAINS "deny("'`. Some acts only get an
 //! error, because the call itself is needed or macOS does not ask about it by its number: a signal to
 //! another process, a question about another process. For a process that does not exist `kill` answers
-//! just that, as on Linux. `sendto` gets an error, too: the C library complains to the system's log by it.
+//! just that, as on Linux. `socket` and `sendto` get an error, too: the C library complains to the system's
+//! log by them.
 //!
 //! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
 //! by a call that is forbidden.

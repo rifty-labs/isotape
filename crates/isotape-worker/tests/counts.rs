@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use service::{Job, Model, Outcome, Service};
 
 #[test]
-fn a_run_is_one_write_and_so_is_each_call() {
+fn a_run_is_one_write_and_calls_made_together_are_two() {
     let (mut service, writes) = Service::counting_writes();
     let since = || writes.swap(0, Ordering::Relaxed);
     assert_eq!(since(), 1, "hello");
@@ -36,14 +36,36 @@ fn a_run_is_one_write_and_so_is_each_call() {
 
     let run = service.start(&Job {
         host: &["get"],
-        ..Job::new("export default (_, host) => Promise.all([1, 2, 3].map(() => host.get()))")
+        ..Job::new(
+            "export default (_, { get }) => Promise.all([1, 2, 3].map(async () => {
+               await get();
+               return get();
+             }))",
+        )
     });
-    let calls = [(); 3].map(|()| service.call_of(run));
-    assert_eq!(since(), 3, "three calls at once");
-    for call in &calls {
-        service.answer(call, &Model::Null);
+    for time in ["first", "second"] {
+        let calls = [(); 3].map(|()| service.call_of(run));
+        // The first, then the others: `calls.rs` has the exact test. Here it depends on the machine
+        // whether the program is so slow that somebody else sends the second.
+        let writes = since();
+        assert!(
+            (2..=3).contains(&writes),
+            "{writes} for three calls, the {time} time"
+        );
+        service.at_once(|service| {
+            for call in &calls {
+                service.answer(call, &Model::Null);
+            }
+        });
     }
     service.end_of(run).assert_value("[null,null,null]");
     assert_eq!(since(), 1, "the end after them");
+
+    let ended = service.run(&Job {
+        host: &["log"],
+        ..Job::new("export default (_, { log }) => { log(1); log(2); return 3 }")
+    });
+    ended.assert_value("3");
+    assert!((2..=3).contains(&since()), "calls nobody waits for");
     service.close().assert_quiet();
 }

@@ -249,11 +249,13 @@ impl Control {
         Some(state.finish(Some(stopped), usage))
     }
 
-    /// Gives the program what a host function answered. Dropped if the run is over.
-    pub(crate) fn answer(&self, call: u32, answer: Answer) {
+    /// Gives the program what host functions answered. Dropped if the run is over.
+    pub(crate) fn answer(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
         let mut state = self.lock();
         if matches!(state.phase, Phase::Running) {
-            state.answers.push_back((call, answer));
+            state.answers.extend(answers);
+            // Before that the program would wake to find the lock taken, and sleep once more.
+            drop(state);
             self.news.notify_all();
         }
     }
@@ -365,7 +367,7 @@ mod tests {
     fn stopping_and_answers_end_a_wait() {
         let control = endless();
         std::thread::scope(|threads| {
-            threads.spawn(|| control.answer(7, Answer::Failed));
+            threads.spawn(|| control.answer([(7, Answer::Failed)]));
             let News::Answers(answers) = control.wait(None) else {
                 panic!("no answers");
             };
