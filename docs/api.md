@@ -95,7 +95,8 @@ export interface IsotapeOptions {
   | What is left: more gaps, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB |
   | **Together** | | **6.4 GiB** | **9.9 GiB** |
 
-  To this add what you give the process: its shared bytes if programs write to them, the texts, states and messages below. Honest
+  To this add what you give the process: its shared bytes if programs write to them, the texts, states and messages below; and once for all processes
+  together the 256 MiB for [large bytes](#large-bytes). Honest
   programs take far less: the last three lines are mostly there for hostile ones. The process can pass the sum for a
   moment, because isotape [looks](#limits) at it a few times a second, by what programs take until they have stopped.
 

@@ -90,35 +90,41 @@ fn with_little_room() -> Service {
     service
 }
 
-/// What came until all of `runs` have ended. Lets those that `meet` go on when `together` of them wait; the calls
-/// of others stay open.
-fn until_ended(
-    service: &mut Service,
-    runs: &[u32],
-    meet: &[u32],
-) -> (HashMap<u32, Ended>, Vec<u32>) {
-    let mut waiting: HashMap<u32, Call> = HashMap::new();
-    let (mut ended, mut worn_out) = (HashMap::new(), Vec::new());
-    while !runs.iter().all(|run| ended.contains_key(run)) {
-        match service.next() {
-            Message::Call(call) if meet.contains(&call.run) => {
-                waiting.insert(call.run, call);
+/// Those that wait for each other in `meet`.
+#[derive(Default)]
+struct Meeting(HashMap<u32, Call>);
+
+impl Meeting {
+    /// What came until all of `runs` have ended. Lets `both` go on when all of them wait that have not ended; the calls of
+    /// others stay open.
+    fn until_ended(
+        &mut self,
+        service: &mut Service,
+        runs: &[u32],
+        both: &[u32],
+    ) -> (HashMap<u32, Ended>, Vec<u32>) {
+        let (mut ended, mut worn_out) = (HashMap::new(), Vec::new());
+        while !runs.iter().all(|run| ended.contains_key(run)) {
+            let mut left = both.iter().filter(|run| !ended.contains_key(*run));
+            if left.all(|run| self.0.contains_key(run)) {
+                for (_, call) in self.0.drain() {
+                    service.answer(&call, &Model::Undefined);
+                }
             }
-            Message::Call(_) | Message::Taken(..) => {}
-            Message::Ended(run, end) => {
-                ended.insert(run, end);
+            match service.next() {
+                Message::Call(call) if both.contains(&call.run) => {
+                    self.0.insert(call.run, call);
+                }
+                Message::Call(_) | Message::Taken(..) => {}
+                Message::Ended(run, end) => {
+                    ended.insert(run, end);
+                }
+                Message::WornOut(by) => worn_out.push(by),
+                other => panic!("{other:?}"),
             }
-            Message::WornOut(by) => worn_out.push(by),
-            other => panic!("{other:?}"),
         }
-        let all = meet.iter().filter(|run| !ended.contains_key(run));
-        if all.clone().all(|run| waiting.contains_key(run)) {
-            for (_, call) in waiting.drain() {
-                service.answer(&call, &Model::Undefined);
-            }
-        }
+        (ended, worn_out)
     }
-    (ended, worn_out)
 }
 
 fn goes_on(mut service: Service) {
@@ -148,13 +154,13 @@ fn a_tenant_pays_for_what_its_programs_do_together() {
         input: sizes(&SIZES),
         ..job(1, KEEPS)
     });
-    let mut end = None;
+    let (mut end, mut meeting) = (None, Meeting::default());
     for size in SIZES {
         let fills = service.start(&Job {
             input: sizes(&[size]),
             ..job(1, FILLS)
         });
-        let (mut ended, worn_out) = until_ended(&mut service, &[fills], &[fills, keeps]);
+        let (mut ended, worn_out) = meeting.until_ended(&mut service, &[fills], &[fills, keeps]);
         assert_eq!(worn_out, []);
         end = ended.remove(&keeps);
         if end.is_some() {
@@ -181,7 +187,7 @@ fn if_nobody_has_more_than_its_part_all_go() {
         })
     });
     let all = [fills, keeps, neighbour];
-    let (ended, worn_out) = until_ended(&mut service, &all, &[fills, keeps]);
+    let (ended, worn_out) = Meeting::default().until_ended(&mut service, &all, &[fills, keeps]);
     for run in all {
         ended[&run].assert_limit("process-memory");
     }
@@ -217,10 +223,98 @@ fn honest_programs_may_leave_holes_within_their_limits() {
             })
         })
         .collect();
-    let (ended, worn_out) = until_ended(&mut service, &runs, &runs);
+    let (ended, worn_out) = Meeting::default().until_ended(&mut service, &runs, &runs);
     for end in ended.values() {
         end.assert_value("\"done\"");
     }
     assert_eq!(worn_out, []);
     goes_on(service);
+}
+
+/// What ended programs have left in V8 stays, and it counts for the tenant that had them: 2 GiB are for what is
+/// left and what the running ones hold. Those that leave it run two at a time, so that what is held never comes near 2 GiB by itself.
+#[test]
+fn a_tenant_pays_for_what_its_ended_programs_have_left() {
+    // Each text takes 10 MiB.
+    const HOLDS: &str = "export default async (texts, host) => {
+        const kept = [], text = 'a b '.repeat(1 << 20);
+        const words = new Intl.Segmenter('en');
+        for (let i = 0; i < texts; i++) kept.push(words.segment(text));
+        await host.meet();
+        return 'done';
+      }";
+    // V8 remembers each pair of an imported signature and a number of parameters, 1.2 million here, and never forgets one:
+    // about 160 MiB.
+    const LEAVES: &str = "export default async (round, host) => {
+        await host.meet();
+        const leb = (n) => { const out = []; do { const low = n % 128; n = Math.floor(n / 128); out.push(n ? low | 128 : low) } while (n); return out };
+        const N = 20000, types = leb(N), imports = leb(N), kinds = [0x7f, 0x7e, 0x7d, 0x7c];
+        for (let i = 0; i < N; i++) {
+          types.push(0x60, 8);
+          for (let k = 0, n = i; k < 8; k++, n >>= 2) types.push(kinds[n & 3]);
+          types.push(0);
+          imports.push(0, 0, 0, ...leb(i));
+        }
+        const module = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
+          1, ...leb(types.length), ...types, 2, ...leb(imports.length), ...imports]));
+        for (let n = round * 60; n < round * 60 + 60; n++) {
+          const f = new Function(...Array.from({ length: n }, (_, i) => 'a' + i), '');
+          new WebAssembly.Instance(module, { '': { '': f } });
+        }
+        return 'done';
+      }";
+    let mut service = Service::new();
+    let mut start = |tenant, code, input| {
+        let run = service.start(&Job {
+            input: Model::Number(input),
+            ..job(tenant, code)
+        });
+        (run, service.call_of(run))
+    };
+    // The neighbour holds the most of all.
+    let (neighbour, neighbours) = start(2, HOLDS, 24.0);
+    let holders: Vec<_> = (0..7).map(|_| start(1, HOLDS, 19.0)).collect();
+    // They begin before there is much, because a process that is worn out takes no more.
+    let leavers: Vec<_> = (0..4).map(|n| start(1, LEAVES, f64::from(n))).collect();
+
+    let (mut ended, mut worn_out) = (HashMap::new(), Vec::new());
+    for two in leavers.chunks(2) {
+        // Not yet, so it is not for what is held.
+        assert!(!holders.iter().any(|(run, _)| ended.contains_key(run)));
+        for (_, call) in two {
+            service.answer(call, &Model::Undefined);
+        }
+        let runs: Vec<u32> = two.iter().map(|(run, _)| *run).collect();
+        let (more, by) = Meeting::default().until_ended(&mut service, &runs, &[]);
+        ended.extend(more);
+        worn_out.extend(by);
+    }
+    // That the process is worn out is said when the last one is gone, and the one that has to go may end after it.
+    while worn_out.is_empty() || !holders.iter().any(|(run, _)| ended.contains_key(run)) {
+        match service.next() {
+            Message::Ended(run, end) => {
+                ended.insert(run, end);
+            }
+            Message::WornOut(by) => worn_out.push(by),
+            other => panic!("{other:?}"),
+        }
+    }
+    for (run, _) in &leavers {
+        ended[run].assert_value("\"done\"");
+    }
+    assert_eq!(worn_out, [1]);
+    service.answer(&neighbours, &Model::Undefined);
+    service.end_of(neighbour).assert_value("\"done\"");
+    let mut stopped = 0;
+    for (run, call) in holders {
+        if let Some(end) = ended.remove(&run) {
+            end.assert_limit("process-memory");
+            stopped += 1;
+        } else {
+            service.answer(&call, &Model::Undefined);
+            service.end_of(run).assert_value("\"done\"");
+        }
+    }
+    assert_eq!(stopped, 1);
+    service.close().assert_quiet();
 }
