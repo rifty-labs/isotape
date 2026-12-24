@@ -14,9 +14,12 @@ test("the version of a release comes from [workspace.package]", () => {
   assert.match(releaseVersion(), /^\d+\.\d+\.\d+/);
 });
 
-test("the workflows pin one prebuilt V8 for each platform", () => {
-  const hashes = new Set(workflows.flatMap((file) => read(file).match(/\b[0-9a-f]{64}\b/g) ?? []));
-  assert.equal(hashes.size, 2, [...hashes].join("\n"));
+test("the packages are built with the prebuilt V8 that the tests run with", () => {
+  const hashes = (name: string, text: string) => [...text.matchAll(new RegExp(`\\b${name}: ([0-9a-f]{64})\\b`, "g"))].map(([, hash]) => hash);
+  const shipped = hashes("v8", read(".github/workflows/packaging.yml"));
+  assert.equal(shipped.length, 2);
+  const tested = new Set(workflows.flatMap((file) => hashes("RUSTY_V8_ARCHIVE_SHA256", read(file))));
+  assert.deepEqual([...tested].sort(), shipped.sort());
 });
 
 test("the oldest Node is the one CI runs and the documents name", () => {
