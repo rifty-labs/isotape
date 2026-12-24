@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use common::{Ended, model::Model, program, state, string};
-use isotape_core::{Counts, Input, Program, counts};
+use isotape_core::{Counts, Input, Limits, Program, counts};
 
 /// Counts the pieces of memory with room for [`LARGE`] bytes.
 struct Counting;
@@ -152,6 +152,25 @@ fn a_run_costs_what_is_written_here() {
         copies(common::input_in_place(&bytes(64 * 1024 - 1)), "65535"),
         0
     );
+
+    // Answers the same, however many. V8 collects those that the program does not keep when they come to about 64 MiB,
+    // as it does with a program's own, and not only when its limit is full.
+    let code = "
+        export default async (_, { get }) => {
+            let sum = 0;
+            for (let i = 0; i < 300; i++) sum += (await get()).length;
+            return sum;
+        }";
+    let limits = Limits {
+        array_buffer_bytes: 1 << 30,
+        ..common::small()
+    };
+    let before = counts().long_copies;
+    let program_of_calls = program(code).host_function("get").limits(limits);
+    let (ended, most) = common::answered(program_of_calls, &bytes(LARGE));
+    ended.assert_value("314572800");
+    assert_eq!(counts().long_copies, before);
+    assert!(most < 150, "{most} at once");
 
     // And into the message that the service gets, which is the one large piece.
     let text = "export default 'x'.repeat(2 ** 20 + 1)";

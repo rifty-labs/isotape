@@ -17,7 +17,7 @@ pub struct Counts {
     /// Source texts of ours and of programs. What a program compiles by itself, as with `eval`, is not in it.
     pub compiles: u32,
     /// `Uint8Array`s of 64 KiB or more that were copied out of a message. One that is nearly all of its
-    /// message is not: see [`Input::in_place`](crate::Input::in_place).
+    /// message is not, if the program's limit has room for it: see [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
 }
 

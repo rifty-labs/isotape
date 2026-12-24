@@ -269,6 +269,54 @@ pub fn input_in_its_message(value: &Model) -> (Input, Weak<Vec<u8>>) {
     (input, Arc::downgrade(&message))
 }
 
+/// For [`answered`].
+struct Service(mpsc::Sender<Said>);
+
+enum Said {
+    Call(u32),
+    Ended(Ended),
+}
+
+impl Outlet for Service {
+    fn call(&self, call: u32, _: &mut Vec<u8>) {
+        self.0.send(Said::Call(call)).unwrap();
+    }
+    fn leaving(&self, _: Lost) {
+        eprintln!("a program did not stop");
+        std::process::abort();
+    }
+    fn ended(&self, body: Vec<u8>) {
+        self.0.send(Said::Ended(Ended::read(&body))).unwrap();
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("{violation}")
+    }
+}
+
+/// Runs `program` and answers each of its calls with `value`, which it may have in place. How it ended, and the most
+/// of these messages that were in memory at once.
+pub fn answered(program: Program, value: &Model) -> (Ended, usize) {
+    let (mut messages, mut most) = (Vec::new(), 0);
+    let (says, hears) = mpsc::channel();
+    let run = isotape_core::start(program, Service(says)).unwrap();
+    let ended = loop {
+        match hears.recv().unwrap() {
+            Said::Call(call) => {
+                let (input, message) = input_in_its_message(value);
+                messages.push(message);
+                messages.retain(|message| message.strong_count() > 0);
+                most = most.max(messages.len());
+                run.answer(call, Answer::Value(input));
+            }
+            Said::Ended(ended) => break ended,
+        }
+    };
+    drop(run);
+    // Until the isolate is gone.
+    assert!(hears.recv().is_err());
+    (ended, most)
+}
+
 /// For programs that call no host functions.
 pub struct Quiet(mpsc::Sender<Vec<u8>>);
 

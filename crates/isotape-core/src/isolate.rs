@@ -31,7 +31,7 @@ use crate::sys::{self, Semaphore};
 pub(crate) struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
-    /// Bytes of messages that the program was given in place since one was last copied for V8 to collect.
+    /// Bytes of messages that the program was given in place since V8 last had to look at its buffers.
     pub(crate) in_place: Cell<usize>,
     /// Memory that V8 points into and never frees.
     pub(crate) views: Views,

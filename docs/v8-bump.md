@@ -38,6 +38,7 @@ Nothing to do if they are green. If one is red, begin here.
 | How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `isotape-core/tests/snapshots.rs` |
 | The names V8 adds only when a program starts | `WATCHER` in `uncounted.rs` | `isotape-core/tests/snapshots.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
+| V8 collects young buffers at 64 MiB, and looks when it makes one of any size (`Heap::AllocateExternalBackingStore`) | `LOOK_AFTER` in `in_place.rs` | `isotape-core/tests/counts.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 
