@@ -194,7 +194,7 @@ test("a run that has called did run", () => {
 });
 
 test("kinds that do not go to the service", () => {
-  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 21, 0xffff]) {
+  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 22, 0xffff]) {
     const { session, start } = open();
     refuses(session, "unknown-kind", wire(cutBody(kind, start(), ok)));
   }

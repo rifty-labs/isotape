@@ -482,7 +482,8 @@ Whole numbers:
   again as the state itself, until your code starts.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
-  for it. When programs have left more than 256 MiB, isotape replaces the process, and the runs in it finish.
+  for it. When programs have left more than 256 MiB, isotape replaces the process; for the runs in it
+  see [Placement](#placement).
 - V8 also holds memory that is not counted. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
@@ -774,6 +775,12 @@ next `input`.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
+- **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
+  [WebAssembly](#webassembly). When it is too much, the process takes no more runs, and those in it have all the time
+  of their limits. Only while a run of another tenant waits for a place and `maxProcesses` exist do they have 10
+  seconds, and those that do not finish are `'lost'`. So no tenant can wear out one process after another and hold
+  all places with a long run in each. With `maxProcesses` above `maxRuns`, as by default, there is always a place, and this never
+  happens.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
@@ -863,8 +870,8 @@ It works as in a browser, with these differences:
   yet. `compileStreaming` and `instantiateStreaming` do not exist, as there is no `Response`.
 - Types stay in the process after the program has ended, and so does the code V8 makes for calls from
   WebAssembly to JavaScript that run often, and a note for each pair of an imported signature and a number of
-  parameters of the function given for it. When there is too much of any, isotape replaces the process. Runs
-  that are in it finish. Until then the types of earlier programs can take about 1 MiB from the heap of a run that
+  parameters of the function given for it. When there is too much of any, isotape replaces the process; for the runs
+  in it see [Placement](#placement). Until then the types of earlier programs can take about 1 MiB from the heap of a run that
   uses WebAssembly.
 - An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
   value that can leave the program: a result or an argument with one in it is a `TypeError`.

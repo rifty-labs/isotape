@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { RunOptions } from "isotape";
+import type { RunOptions, RunResult } from "isotape";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
@@ -345,6 +345,81 @@ test("the place of a process that was leaving goes to the next run as soon as it
   await until(() => next.isLeaving);
   next.end();
   assert.equal((await second).status, "lost");
+});
+
+for (const placement of ["shared-process", "process-per-tenant"] as const) {
+  for (const maxProcesses of [undefined, 8, 1]) {
+    const held = Math.min(maxProcesses ?? 8, 8);
+    const which = `${placement}, ${maxProcesses ?? "the default"} processes`;
+    test(`a tenant with a long run in each process it has worn out does not hold the places of others: ${which}`, time, async (t) => {
+      const options = maxProcesses === undefined ? { placement } : { placement, maxProcesses };
+      const pool = new Pool(readPoolOptions(options), attacker("worn out"));
+      const all = () => [...pool.state.processes];
+      t.after(async () => {
+        const closed = pool.close(true);
+        for (const process of all()) process.end();
+        await closed;
+        assert.deepEqual(seen.wrong, []);
+      });
+      const seen = watchSteps(t);
+      const long = { limits: { heapMiB: 8, wallMs: 2 ** 31 - 1 } };
+      const runs: Promise<RunResult>[] = [];
+      for (let i = 0; i < held; i++) {
+        runs.push(pool.run(request(long)));
+        await until(() => all().length === i + 1 && all().every(({ isWornOut }) => isWornOut));
+      }
+      // One more of its own changes nothing.
+      const own = new AbortController();
+      const more = pool.run(request({ ...long, signal: own.signal }));
+      const old = all();
+      assert.equal(old.length, held);
+      assert.ok(old.every(({ leavingSince }) => leavingSince === Infinity));
+      own.abort();
+      await more;
+      void pool.run(request({ ...long, tenant: "b" }));
+      if (maxProcesses === undefined) {
+        // The defaults: more processes than runs at once, so there is always a place.
+        assert.equal(all().length, held + 1);
+        assert.ok(old.every(({ leavingSince }) => leavingSince === Infinity));
+        return;
+      }
+      assert.equal(all().length, held);
+      const [first, ...others] = old.filter(({ leavingSince }) => leavingSince < Infinity);
+      assert.ok(first !== undefined && others.length === 0);
+      const look = (ms: number) => old.forEach((process) => (process.check(first.leavingSince + ms), process.check(first.leavingSince + ms + 600)));
+      look(9_000);
+      assert.equal(first.isEnding, false);
+      look(10_100);
+      const result = await runs[old.indexOf(first)]!;
+      assert.ok(result.status === "lost");
+      assert.equal(
+        result.reason,
+        "isotape ended the worker process. Programs had left too much in it, and a run of another tenant waited for its place.",
+      );
+      await until(() => all().some(({ runs }) => [...runs].some(({ request }) => request.tenant === "b")));
+      assert.deepEqual(old.filter((process) => pool.state.processes.has(process)), old.filter((process) => process !== first));
+    });
+  }
+}
+
+test("a process that is worn out keeps its time when the run that waited for its place is gone", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("worn out"));
+  t.after(async () => {
+    const closed = pool.close(true);
+    process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  void pool.run(request({ limits: { wallMs: 100_000 } }));
+  const process = [...pool.state.processes][0]!;
+  await until(() => process.isWornOut);
+  const controller = new AbortController();
+  const other = pool.run(request({ tenant: "b", signal: controller.signal }));
+  assert.ok(process.leavingSince < Infinity);
+  controller.abort();
+  assert.equal((await other).status, "cancelled");
+  await until(() => process.leavingSince === Infinity);
 });
 
 for (const count of [1, 2]) {
