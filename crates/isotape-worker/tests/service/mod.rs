@@ -481,9 +481,16 @@ impl Service {
 
     #[track_caller]
     fn receive(&mut self) -> Message {
-        self.messages
-            .recv()
-            .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
+        if let Ok(message) = self.messages.recv() {
+            return message;
+        }
+        let status = self.child.wait();
+        let errors = std::mem::replace(&mut self.errors, thread::spawn(String::new));
+        let said = errors.join().unwrap();
+        panic!(
+            "the worker ended: {status:?}, {said:?}, after {:?}",
+            self.kept
+        )
     }
 
     /// The first message that `wanted` takes. The others are kept, in their order.

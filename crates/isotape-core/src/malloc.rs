@@ -77,7 +77,7 @@ const GRAIN: usize = 4096;
 /// eight programs reach it that stay below their own mark.
 const PROCESS_STOP_AT: usize = 2048 * MIB;
 
-/// Past this, a program that is over its mark is lost at its next block. Those that are not may pass it
+/// Past this, a program that has to stop is lost at its next block. Those that are not may pass it
 /// too, each up to its own bounds, until the watchdog has marked enough of them.
 const PROCESS_LOSE_AT: usize = 3072 * MIB;
 
@@ -91,8 +91,8 @@ pub(crate) struct Account {
     /// Bytes times 2, plus 1 once the account is closed. One number, so that a block is taken off
     /// `TOTAL` exactly once: when it is freed or when the account is closed.
     held: AtomicUsize,
-    /// It has passed `STOP_AT`, maybe only for a moment, or was among those that hold the most when
-    /// all together had too much.
+    /// Its program has to stop, or was told to for another reason. It has passed `STOP_AT`, maybe only
+    /// for a moment, or was among those that hold the most when all together had too much.
     over: AtomicBool,
 }
 
@@ -108,6 +108,11 @@ impl Account {
     /// Whether its program has to stop.
     pub(crate) fn is_over(&self) -> bool {
         self.over.load(Ordering::Relaxed)
+    }
+
+    /// Its program was told to stop. Nobody else has to go for what it still holds.
+    pub(crate) fn mark(&self) {
+        self.over.store(true, Ordering::Relaxed);
     }
 
     fn held(&self) -> usize {
@@ -148,6 +153,12 @@ impl Account {
     }
 }
 
+/// For tests.
+#[cfg(test)]
+pub(crate) fn held_by_all() -> usize {
+    TOTAL.load(Ordering::Relaxed)
+}
+
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
 /// others are within bounds. Returns whether they do.
 ///
@@ -179,7 +190,7 @@ fn stop_until_the_rest_fits(running: &[&Account]) {
         })
     {
         let (held, largest) = rest.swap_remove(at);
-        largest.over.store(true, Ordering::Relaxed);
+        largest.mark();
         *tenants.entry(largest.tenant).or_default() -= held;
     }
 }

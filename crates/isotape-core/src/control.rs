@@ -265,6 +265,7 @@ impl Control {
         let worked = worked.unwrap_or_default();
         let told = Told { at, worked };
         state.phase = Phase::Stopped { why, told };
+        self.memory.mark();
         self.is_stopped.store(true, Ordering::Relaxed);
         if let Some(isolate) = &state.isolate {
             isolate.terminate_execution();
@@ -532,6 +533,16 @@ mod tests {
         assert_eq!(control.finish().unwrap().stopped, None);
         control.stop(Stop::Cancelled);
         assert!(!control.is_stopped());
+    }
+
+    /// Whoever is marked is left out when all together hold too much, see `malloc::stop_largest`.
+    #[test]
+    fn no_other_has_to_go_for_what_a_stopped_program_holds() {
+        let control = endless();
+        assert!(!control.memory.is_over());
+        control.stop(Stop::Cancelled);
+        assert!(control.memory.is_over());
+        assert_eq!(control.finish().unwrap().stopped, Some(Stop::Cancelled));
     }
 
     #[test]

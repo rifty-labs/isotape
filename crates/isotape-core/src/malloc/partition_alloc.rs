@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use super::{Account, MIB, Owner, admit, allocated, freed};
 
+#[cfg(target_os = "macos")]
+#[path = "apple.rs"]
+mod apple;
+
 type Context = *const c_void;
 type Token = usize;
 type Function = *const c_void;
@@ -207,17 +211,6 @@ unsafe extern "C" fn batch_free(blocks: *mut *mut c_void, count: c_uint, context
     }
     forward!(batch_free(blocks, count, context));
 }
-
-// What PartitionAlloc calls on macOS.
-#[cfg(target_os = "macos")]
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {}
-#[cfg(target_os = "macos")]
-#[link(name = "Foundation", kind = "framework")]
-unsafe extern "C" {}
-#[cfg(target_os = "macos")]
-#[link(name = "Security", kind = "framework")]
-unsafe extern "C" {}
 
 unsafe extern "C" {
     /// `allocator_shim::GetAllocatorDispatchChainHeadForTesting()`

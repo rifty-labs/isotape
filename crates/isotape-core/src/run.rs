@@ -84,8 +84,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
-    /// anything else here, and on a thread that neither uses V8 nor waits for one that does. It may
-    /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
+    /// anything else here, and on a thread that neither uses V8 nor waits for one that does. In a
+    /// build that does not count what V8 takes from `malloc`, it may hold the lock of that too: do not
+    /// allocate before that, and have the thread ready.
     fn leaving(&self);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -1279,6 +1280,7 @@ mod tests {
             take(200 << 20);
         });
         assert_eq!(hears.recv(), Ok("ended"));
+        assert!(malloc::held_by_all() >= 400 << 20);
         process.start_small("next");
         process.says_nothing();
         go_on.send(()).unwrap();

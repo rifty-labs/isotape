@@ -32,3 +32,17 @@ fn it_says_which_v8_it_runs() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
 }
+
+/// They connect to services of the system before `main`. One such right that ended by itself while the
+/// worker gave them back made it refuse to run.
+#[test]
+#[cfg(target_os = "macos")]
+fn it_loads_no_framework_of_apple() {
+    let output = Command::new("otool")
+        .args(["-L", env!("CARGO_BIN_EXE_isotape-worker")])
+        .output()
+        .unwrap();
+    let libraries = String::from_utf8(output.stdout).unwrap();
+    assert!(libraries.contains("/usr/lib/libSystem"), "{libraries}");
+    assert!(!libraries.contains(".framework/"), "{libraries}");
+}

@@ -496,7 +496,8 @@ Whole numbers:
   1000 more than is allowed. Split such a function. Large JSON is another: one array of more than about 8
   million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one `JSON.stringify`,
   passes the bound, because V8 holds a list twice while it grows. Do it in parts.
-- **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
+- **The programs in one process share a bound too**, 2 GiB of working memory, without those that were told to
+  stop already. Past it, programs end with
   `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
   whoever took the last of it. In the default placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of

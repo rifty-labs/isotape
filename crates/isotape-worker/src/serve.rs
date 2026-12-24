@@ -81,8 +81,8 @@ impl Outlet for Line {
 
     fn leaving(&self) {
         // First of all, and without a lock: the lost thread may hold one of V8's, and others may
-        // wait for it with one of ours. It may also hold the one of `malloc`, so nothing up to here
-        // may allocate. Starting a thread would.
+        // wait for it with one of ours. In a build that does not count, it may also hold
+        // the one of `malloc`, so nothing up to here may allocate. Starting a thread would.
         LEAVES.store(true, Ordering::Release);
         self.0.worker.leave.unpark();
         let mut open = self.0.worker.lock();
