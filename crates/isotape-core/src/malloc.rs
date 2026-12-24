@@ -843,10 +843,14 @@ pub(crate) fn install() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::tests::is_alone;
 
-    /// Programs of other tests move `TOTAL` at the same time, by a few MiB.
+    /// In a process of its own: with this much in `TOTAL`, a program of another test would have to stop, or be lost.
     #[test]
     fn whoever_holds_the_most_goes_until_all_fit() {
+        if !is_alone("malloc::tests::whoever_holds_the_most_goes_until_all_fit") {
+            return;
+        }
         let accounts: [Account; 5] = Default::default();
         let running = accounts.each_ref();
         for (account, mib) in accounts.iter().zip([200, 250, 256, 100, 240]) {
@@ -917,12 +921,6 @@ mod tests {
         drop(owner);
         assert_eq!(account.held(), 150 * MIB);
         has_left(0);
-
-        // Nothing of all this stays: the programs of other tests would find the process worn out.
-        for account in &running {
-            account.take_off(account.held());
-            account.close();
-        }
     }
 
     #[test]

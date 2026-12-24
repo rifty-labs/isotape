@@ -115,7 +115,7 @@ lost a program waits with its line and never sends `leaving`. It still ends 10 s
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
 it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
-until `ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+until `ended` has arrived and the answers under way to the run are written, and lets runs wait that do not fit. In the worker a share comes back when the isolate
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
@@ -136,7 +136,8 @@ ends the process as soon as nothing is left in it. The worker does not do that i
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 For a thread that is lost `back` never comes. Until `back`, or until the process has ended, the service counts the
 program toward `maxRunsPerTenant` of its tenant. A process that says neither `back` nor `leaving` within 10 seconds of
-such an `ended` is killed, and one that says `leaving` 15 seconds after that `ended` at the latest.
+such an `ended` is late. One that says `leaving` is late 10 seconds after that or 15 after the `ended`, whichever comes first. By default the
+service looks once a second. It ends a process that is still late when it looks again, half a second later or more: normally within 2 seconds.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same

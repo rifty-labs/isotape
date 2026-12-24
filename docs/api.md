@@ -105,7 +105,8 @@ export interface IsotapeOptions {
   **A small `maxProcesses` does not bound what hostile programs can take.** A process that takes no more programs stays
   until its last run has ended, and a new one starts beside it, see [Processes](#isotape). Each such process needs a run
   that is still going on, so one tenant can keep up to `maxRunsPerTenant` of them, and all tenants together `maxRuns`.
-  Each comes with all of the above: the process itself, up to 2 GiB of working memory and its own copy of the shared bytes.
+  Each comes with all of the above: the process itself, its own copy of the shared bytes, and its working memory. If its running
+  programs hold more than 2 GiB of that together, isotape stops some, and what these still hold until they are gone [comes on top](#limits).
   **A program that [does not stop](#limits) counts toward `maxRunsPerTenant` until it is gone,** but not toward `maxRuns`,
   or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant` programs in memory, and
   all together can have more than `maxRuns`. With the other options at their defaults, and 256 MiB for a program:
@@ -116,7 +117,7 @@ export interface IsotapeOptions {
   | one tenant | up to 9; with `'shared-process'` up to 33, all but 10 of them for 10 seconds at most unless other tenants leave more than it, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
-  The programs that do not stop are gone 15 seconds later at most, but a tenant can bring new ones. These are the highest
+  The programs that do not stop are gone [about 15 seconds](#limits) later, but a tenant can bring new ones. These are the highest
   counts the rules allow; the last ones take 33 hostile tenants or more. If you run hostile code, lower `maxRuns`,
   `maxRunsPerTenant` and the limits of the runs to what your machine has, do not let one customer come under many names,
   and give the service a memory limit of its own, such as that of a container.
@@ -1014,8 +1015,8 @@ next `input`.
   How that adds up: a process is worn out when programs have left more than 256 MiB. Those at work in it then go on, whoever's they
   are, and each can leave up to 256 MiB more, or [576](#limits) in rare cases. We measured 600 to 800 MiB where a tenant had one
   program at a time, and almost 2 GiB where it had 8 at once, each with some seconds of `cpuMs`. The other figures are calculated.
-  It lasts until the last run in the process has ended: at most the longest `wallMs` of those in it, whoever's they are, and the
-  seconds it takes to end one that does not stop. A lower `maxRunsPerTenant` or `cpuMs` makes it less, a shorter `wallMs` makes it end sooner.
+  It lasts until the last run in the process is over, whoever's it is: at most the longest `wallMs` of those in it, and what
+  "How long a run waits for a process" below adds to that. A lower `maxRunsPerTenant` or `cpuMs` makes it less, a shorter `wallMs` makes it end sooner.
   A lower `maxProcesses` does neither, because a worn-out process does not count there.
 
 - **Several hostile tenants wear out one process each.** So N of them can keep N worn-out processes, about N × 2 GiB, for as long as
@@ -1028,9 +1029,8 @@ next `input`.
   other one's runs each wait for the start of a process, and their texts and prepared states are sent anew, and so are
   shared bytes, a copy for each run. They have all their limits and share a process with nobody. But each compiles its program
   anew, as the first run in any process does, and that counts for its `cpuMs` and `wallMs`: so set these for a first run, or one
-  that only just fits can reach its limit. All that lasts until the old process is gone: the longest `wallMs` of the runs in it,
-  and the seconds it takes to end one that does not stop. The hostile one has the process of all until it has worn out that one too, and
-  is then the one with the most itself, unless yet another tenant has left more. So for each process that it wears out beyond its
+  that only just fits can reach its limit. All that lasts until the old process is gone, as long as above. The hostile one has
+  the process of all until it has worn out that one too, and is then the one with the most itself, unless yet another tenant has left more. So for each process that it wears out beyond its
   own one, some other tenant must have left more there than it: if nobody else leaves anything, more than half of all. That one then
   has up to `maxRunsPerTenant` processes of its own as well. All together stay within [the bound for all](#isotape). When the
   old process is gone, the same can happen again.
@@ -1042,13 +1042,19 @@ next `input`.
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
-  How long a run waits for a process: with `maxProcesses` above `maxRuns`, as by default, not at all, but for the start.
-  Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of
-  it in line. Each time that takes at most the `wallMs` of the runs in it, and about 12 seconds more if the process does not end them, or 42
-  if it does not even read them. A tenant can bring that about at each of its turns, so where strangers share few processes, keep `wallMs` short.
+- **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. It may
+  wait for its own process to start, and before that for the system to end an idle one whose place it gets, mostly a moment.
+  Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of it in line.
+  A process is idle when its runs have ended and it has taken the answers that were on their way to them. Before the `wallMs` of a run
+  begins, its process has to start if it is new, and to read what the run was given: with a large `input` or new shared bytes that can take
+  longer than the program.
+  isotape ends a process that is late: a new one that is not up after about 30 seconds, and one in which a run is not over about 10 seconds after
+  its `wallMs`, or 40 if the process is slow to read what the run was given. A process that is stuck while something is sent to it has 30 seconds.
+  A tenant can bring such a wait about at each of its turns, so where strangers share few processes, keep `wallMs` and what runs are given small.
 - **In `'shared-process'` a run can also wait for heap,** with the default options too. If the next run in line does not fit into
   the 3584 MiB of the process, all behind it wait, also those that would fit, or it might wait for ever. Each run counts with its
-  `heapMiB` and 48 more. It takes until enough runs there have ended, so at most the `wallMs` of the longest, and a tenant can bring
+  `heapMiB` and 48 more, from the moment it is given to the process. It takes until enough runs there are
+  over, with all that this takes as above. A tenant can bring
   it about at each of its turns: with `heapMiB: 2048` two runs are enough. So if strangers share the process, keep `heapMiB` small,
   for all runs that one tenant may have at once well below 3584 together, and `wallMs` short
   ([#177](https://github.com/rifty-labs/isotape/issues/177)).
@@ -1249,7 +1255,8 @@ export interface CloseOptions {
 }
 ```
 
-- **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive.
+- **Start.** Processes start when needed, and one [ahead of time](#isotape). A worker process that waits for runs does not keep your service alive. A
+  program that [has not stopped](#limits) when its run ended does, until it stops or its process ends.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one, Linux copies
   the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this
