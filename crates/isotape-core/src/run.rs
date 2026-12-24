@@ -57,8 +57,13 @@ impl RunState {
 pub trait Outlet: Send + Sync + 'static {
     /// The program calls a host function. `body` is a complete message `call`, and `call` the id in
     /// it. Give the answer with [`Run::answer`]. What is left in `body` is of no use to anybody,
-    /// but its memory is used again.
+    /// but its memory is used again. The message may be held back until [`Self::waits`] or
+    /// [`Self::ended`], so that calls made together go out together.
     fn call(&self, call: u32, body: &mut Vec<u8>);
+
+    /// The program can do nothing more until an answer comes or a timer is due. What [`Self::call`]
+    /// held back has to go out now: the program may wait for its answer.
+    fn waits(&self) {}
 
     /// The program does not stop, or V8 cannot go on with it. Its thread and its memory are lost
     /// until the process ends, so **the process has to end soon**. Until then the other runs go
@@ -93,7 +98,12 @@ pub struct Run(pub(crate) Arc<Running>);
 impl Run {
     /// Answers the host call `call`, once. Goes nowhere if the run is over.
     pub fn answer(&self, call: u32, answer: Answer) {
-        self.0.control.answer(call, answer);
+        self.answer_all([(call, answer)]);
+    }
+
+    /// Answers several host calls, and wakes the program once for all of them.
+    pub fn answer_all(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
+        self.0.control.answer(answers);
     }
 
     /// Stops the program. Its outcome is "cancelled", unless it had another one before.
@@ -546,6 +556,9 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
             "The program waits for a promise that nothing can settle: no timer and no host call \
              is pending. (Atomics.waitAsync does not work yet.)",
         ));
+    }
+    if let Some(state) = state(scope) {
+        state.borrow().running.outlet.waits();
     }
     match control.wait(due) {
         News::Stopped => Err(End::Stopped),

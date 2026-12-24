@@ -86,7 +86,7 @@ string, or `2` and a double. The outcomes:
 sends more. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
-If `hello` does not come within 30 seconds of its start, the
+If `hello` does not come within about 30 seconds of its start, the
 service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
@@ -283,6 +283,8 @@ On top of that:
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **A call that has to wait** for `hostCalls` or `valueBytes` is copied twice more: as a message onto the
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
+- **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
+  that goes along. Both only up to 4096 bytes.
 - **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
@@ -305,6 +307,13 @@ reading a value, except for bigints. Reading `start` and `prepare` makes their l
 
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.
+
+The worker sends the first `call` a program makes at once. It holds back those that follow until the program
+waits, so that calls made together are two writes if they may all be in flight at once, are together below
+64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on
+without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
+4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
+reads together wake their program once.
 
 ## The seam to V8
 

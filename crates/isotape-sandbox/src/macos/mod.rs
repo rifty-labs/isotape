@@ -12,6 +12,7 @@ use crate::Unavailable;
 unsafe extern "C" {
     fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
     fn tzset();
+    static mut bootstrap_port: libc::mach_port_t;
     static mut environ: *const *const c_char;
     fn _NSGetArgc() -> *mut c_int;
     fn _NSGetArgv() -> *mut *mut *mut c_char;
@@ -35,15 +36,20 @@ pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unav
         return Err(Unavailable::NotAlone);
     }
     unblock_faults().map_err(failed("to take signals"))?;
-    // The C library reads the file of a time zone when it is first asked for the time of day, and
-    // tells the system to report changes. It does both now, and never again for the same zone.
+    // The C library reads the file of a time zone when it is first asked for the time of day. It does so
+    // now, and never again for the same zone, unless the system tells it that the file has changed: under the
+    // lock reading it again would end the process. It asks to be told only if it finds the system's services,
+    // so for this moment it does not.
     // SAFETY: the strings end in zero, there is no other thread, and the caller promises that nobody has a
     // pointer into the environment.
     unsafe {
         if libc::setenv(c"TZ".as_ptr(), c"UTC".as_ptr(), 1) != 0 {
             return Err(failed("to set the time zone")(io::Error::last_os_error()));
         }
+        let services = bootstrap_port;
+        bootstrap_port = 0;
         tzset();
+        bootstrap_port = services;
     }
     ports::give_back()?;
     // SAFETY: the caller promises that nobody else uses the other descriptors.
@@ -115,7 +121,7 @@ pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
     report::install().map_err(failed("a handler for SIGSYS"))?;
     let before = sockets()?;
     install_profile()?;
-    // While it reads the profile, the system's library writes to its log. It cannot reach that one any
+    // While it reads the profile, the system's library may write to its log. It cannot reach that one any
     // more, so it connects to the older one and leaves the connection open. V8 makes no sockets, and
     // now nobody can open anything, so no thread gets the number after this.
     for new in sockets()?.iter().filter(|fd| !before.contains(fd)) {
@@ -210,6 +216,7 @@ fn open_descriptors() -> io::Result<Vec<libc::proc_fdinfo>> {
     loop {
         // SAFETY: the kernel writes at most the given number of bytes, for which there is room.
         let bytes = unsafe {
+            *libc::__error() = 0;
             libc::proc_pidinfo(
                 libc::getpid(),
                 libc::PROC_PIDLISTFDS,
@@ -218,8 +225,10 @@ fn open_descriptors() -> io::Result<Vec<libc::proc_fdinfo>> {
                 (open.capacity() * ONE) as c_int,
             )
         };
-        if bytes <= 0 {
-            return Err(io::Error::last_os_error());
+        // 0 stands for an error, and for no descriptor at all.
+        let error = io::Error::last_os_error();
+        if bytes <= 0 && error.raw_os_error() != Some(0) {
+            return Err(error);
         }
         let len = bytes as usize / ONE;
         if len < open.capacity() {
