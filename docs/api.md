@@ -47,7 +47,10 @@ export interface IsotapeOptions {
   readonly placement?: 'process-per-tenant' | 'shared-process';
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
-  /** Programs of one tenant running at once. Others wait. At least 1. Default 8. */
+  /**
+   * Programs of one tenant running at once, with those that have ended for you but do not stop. Others wait. At least 1.
+   * Default 8.
+   */
   readonly maxRunsPerTenant?: number;
   /**
    * Worker processes that take programs, busy and idle together. At least 1. Default 64. Not a bound for all: old ones
@@ -100,19 +103,21 @@ export interface IsotapeOptions {
   **A small `maxProcesses` does not bound what hostile programs can take.** A process that takes no more programs stays
   until its last run has ended, and a new one starts beside it, see [Processes](#isotape). Each such process needs a run
   that is still going on, so one tenant can keep up to `maxRunsPerTenant` of them, and all tenants together `maxRuns`.
-  Each comes with all of the above: the process itself, up to 2 GiB of working memory, its own copy of the shared bytes,
-  and the programs in it that do not stop. With `maxProcesses: 1` and the other defaults:
+  Each comes with all of the above: the process itself, up to 2 GiB of working memory and its own copy of the shared bytes.
+  **A program that [does not stop](#limits) counts toward `maxRunsPerTenant` until it is gone,** but not toward `maxRuns`,
+  or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant` programs in memory, and
+  all together can have more than `maxRuns`. With the other options at their defaults, and 256 MiB for a program:
 
-  | Who attacks | Processes, with the one that takes programs | Programs in memory at once, at 256 MiB each |
-  |---|---|---|
-  | nobody | 1 | 32, the maximum of `maxRuns`: 8 GiB |
-  | one tenant | up to 9 | up to 8 + 7 + … + 1 = 36 of its own: 9 GiB. The others may have 24 more |
-  | many tenants | up to 33 | up to 32 + 31 + … + 1 = 528: 132 GiB |
+  | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
+  |---|---|---|---|
+  | nobody | 1 | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+  | one tenant | up to 9 | 64 | up to 8: 2 GiB. The others may have 32 beside them |
+  | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
   The programs that do not stop are gone 15 seconds later at most, but a tenant can bring new ones. These are the highest
-  counts the rules allow. That of the programs is the same with every `maxProcesses`, also with the default. If you run
-  hostile code, lower `maxRuns` and the limits of the runs to what your machine has, and give the service a memory limit of its own, such as
-  that of a container.
+  counts the rules allow; the last ones take 33 hostile tenants or more. If you run hostile code, lower `maxRuns`,
+  `maxRunsPerTenant` and the limits of the runs to what your machine has, do not let one customer come under many names,
+  and give the service a memory limit of its own, such as that of a container.
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
@@ -519,6 +524,11 @@ Whole numbers:
   the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds to finish;
   those that do not are `'lost'`. So a stopped program can keep a processor and all its memory, with the
   [shared bytes](#shared-bytes) it was given, for 15 seconds at most.
+- **Until such a program is gone, it takes one of its tenant's `maxRunsPerTenant` places,** though its run has ended for
+  you. It takes none from other tenants. The place is free as soon as the thread is back, or else when the process has
+  ended: at once if no other run is in it, or else with the last of them, after 14 seconds at most. With
+  `maxRunsPerTenant: 1` the next run of this tenant waits for that. In `'shared-process'` the others in the process can be
+  those of other tenants, and it waits for 10 seconds at most, however long theirs may go on.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
   taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With

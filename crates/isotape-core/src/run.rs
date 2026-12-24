@@ -9,7 +9,7 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violatio
 
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
-use crate::control::{Control, Finish, GivenUp, Grace, News, Stop};
+use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
 use crate::lost::Lost;
@@ -110,6 +110,11 @@ pub trait Outlet: Send + Sync + 'static {
     /// and [`call`](Self::call) and [`waits`](Self::waits) from its thread: ignore these two. Its share
     /// of the heap may be given to the next run.
     fn ended(&self, body: Vec<u8>);
+
+    /// The program had not stopped when its end was said, and has now: its thread is back, and holds nothing more. Never
+    /// for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
+    /// [`ended`](Self::ended) has not returned yet.
+    fn back(&self) {}
 
     /// The input or an answer is not what the protocol says. That is a bug in the service, not of
     /// the program, so there is no outcome for it.
@@ -227,7 +232,7 @@ impl Running {
 
     /// Nothing of it has run, for the reason `outcome`, unless it was stopped before.
     fn end_unstarted(&self, outcome: Outcome<'_>) {
-        if let Some(finish) = self.control.finish() {
+        if let Ok(finish) = self.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
             let outcome = match finish.stopped {
                 Some(_) => self.no_result(&finish),
@@ -250,7 +255,10 @@ impl Running {
     pub(crate) fn finish(self: &Arc<Self>) -> Option<Finish> {
         let finish = self.control.finish();
         watchdog::forget(self);
-        finish
+        if matches!(finish, Err(Late::Back)) {
+            malloc::uncounted(|| self.outlet.back());
+        }
+        finish.ok()
     }
 
     /// The program did not stop, and its thread is not waited for any more.
@@ -285,9 +293,10 @@ impl Running {
         heap::leave(|| self.outlet.worn_out());
     }
 
+    /// The end of a program whose thread is not back.
     fn end(&self, finish: &Finish) {
         let mut body = Vec::with_capacity(SMALL);
-        let ended = Ended::other(&mut body, self.no_result(finish));
+        let ended = Ended::other(&mut body, self.no_result(finish)).staying();
         self.complete(ended, finish);
         self.say_end(body);
     }
@@ -405,7 +414,7 @@ fn in_isolate(
         }
         Err(DecodeError::Sink(NoRoom::Heap | NoRoom::Buffers)) => None,
         Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
-            let finish = control.finish()?;
+            let finish = control.finish().ok()?;
             let why = GuestError::ours("Error", unmappable("the input", &error));
             let outcome = match finish.stopped {
                 Some(_) => running.no_result(&finish),
@@ -418,7 +427,7 @@ fn in_isolate(
     let arguments = input.and_then(|input| Some((input, host::install(scope, program, running)?)));
     let started = arguments.and_then(|arguments| Some((arguments, control.attach(handle)?)));
     let Some(((input, host), started)) = started else {
-        let finish = control.finish()?;
+        let finish = control.finish().ok()?;
         running.complete(Ended::other(&mut body, running.no_result(&finish)), &finish);
         return Some(body);
     };
@@ -1098,6 +1107,9 @@ pub(crate) mod tests {
         Leaving(&'static str),
         /// The number of its outcome in docs/protocol.md.
         Ended(&'static str, u8),
+        /// The same, and its thread is not back.
+        Stays(&'static str, u8),
+        Back(&'static str),
     }
 
     /// Does `when_called` on the thread of the program: V8 cannot stop it there.
@@ -1123,7 +1135,15 @@ pub(crate) mod tests {
         fn ended(&self, body: Vec<u8>) {
             let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
             _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
-            self.said.send(Said::Ended(self.name, body[0])).unwrap();
+            // Before the two times.
+            let said = match body[body.len() - 17] >> 1 {
+                0 => Said::Ended,
+                _ => Said::Stays,
+            };
+            self.said.send(said(self.name, body[0])).unwrap();
+        }
+        fn back(&self) {
+            self.said.send(Said::Back(self.name)).unwrap();
         }
         fn broken(&self, violation: Violation) -> ! {
             panic!("{violation}")
@@ -1170,6 +1190,16 @@ pub(crate) mod tests {
         #[track_caller]
         fn says(&self, expected: Said) {
             assert_eq!(self.1.recv().unwrap(), expected);
+        }
+
+        /// These, in any order.
+        #[track_caller]
+        fn says_all(&self, mut expected: Vec<Said>) {
+            while !expected.is_empty() {
+                let said = self.1.recv().unwrap();
+                let at = expected.iter().position(|it| *it == said);
+                expected.remove(at.unwrap_or_else(|| panic!("{said:?}, not one of {expected:?}")));
+            }
         }
 
         /// For as long as a small program would need.
@@ -1241,7 +1271,7 @@ pub(crate) mod tests {
         });
         process.says(Said::Called("late", 1));
         late.cancel();
-        process.says(Said::Ended("late", CANCELLED));
+        process.says(Said::Stays("late", CANCELLED));
 
         let began = Instant::now();
         let (_, wall_ms) = process.start_small("next");
@@ -1255,7 +1285,7 @@ pub(crate) mod tests {
         let waited = started.elapsed();
         come_back.send(()).unwrap();
 
-        process.says(Said::Ended("next", OK));
+        process.says_all(vec![Said::Back("late"), Said::Ended("next", OK)]);
         let ran = began.elapsed() - waited;
         let wall_ms = wall_ms.recv().unwrap();
         assert!(wall_ms <= ran.as_secs_f64() * 1000.0, "{wall_ms} {ran:?}");
@@ -1283,7 +1313,7 @@ pub(crate) mod tests {
         process.says(Said::Called("lost", 1));
         lost.cancel();
         process.says(Said::Leaving("lost"));
-        process.says(Said::Ended("lost", CANCELLED));
+        process.says(Said::Stays("lost", CANCELLED));
         process.start_small("next");
         process.says(Said::Ended("next", NOT_BEGUN));
     }
@@ -1309,7 +1339,7 @@ pub(crate) mod tests {
         });
         process.says(Said::Called("lost", 1));
         lost.cancel();
-        process.says(Said::Ended("lost", CANCELLED));
+        process.says(Said::Stays("lost", CANCELLED));
         process.start_small("next");
         process.says_nothing();
         work.send(()).unwrap();
@@ -1392,7 +1422,7 @@ pub(crate) mod tests {
         hostile.cancel();
         // In this order the service hears that it needs a new process before it could send one more here.
         process.says(Said::Leaving("hostile"));
-        process.says(Said::Ended("hostile", CANCELLED));
+        process.says(Said::Stays("hostile", CANCELLED));
         process.start_small("neighbour");
         process.says(Said::Ended("neighbour", NOT_BEGUN));
     }
@@ -1424,9 +1454,9 @@ pub(crate) mod tests {
         // then the program is lost.
         let fills = Program::new("let all; while (true) all = [all]");
         process.start("fills", fills.limits(limits(256 << 20)), grace, || {});
-        process.says(Said::Ended("fills", LIMIT));
+        process.says(Said::Stays("fills", LIMIT));
         process.start_small("next");
-        process.says(Said::Ended("next", OK));
+        process.says_all(vec![Said::Back("fills"), Said::Ended("next", OK)]);
         beside.answer(1, Answer::Failed);
         process.says(Said::Ended("beside", OK));
     }

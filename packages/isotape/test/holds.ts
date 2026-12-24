@@ -84,7 +84,10 @@ export function broken(pool: Pool): string[] {
       must(next === run || next!.order < run.order, "a later run of a tenant is its next");
     }
     const placedOwn = [...placed.keys()].filter(({ request }) => request.tenant === name).length;
-    must(running === placedOwn, `a tenant has ${placedOwn} runs in processes, and ${running} are counted`);
+    // One whose thread goes on, and that still has its place, counts once.
+    const goOn = processes.flatMap(({ state: { runs, staying } }) => [...staying].filter(([id]) => !runs.has(id)));
+    const left = goOn.filter(([, { tenant }]) => tenant === name).length;
+    must(running === placedOwn + left, `a tenant has ${placedOwn} runs in processes and ${left} programs that go on, and ${running} are counted`);
     must(running <= maxRunsPerTenant, "a tenant is over its maximum");
     must(running > 0 || next !== undefined, "a tenant is kept for nothing");
     if (next === undefined) continue;
@@ -127,7 +130,7 @@ export function broken(pool: Pool): string[] {
   const now = performance.now();
   for (const process of processes) {
     const { heapMiB, isReady } = process;
-    const { runs, tenants, texts, textBytes, held, wasEnded, session, outbox } = process.state;
+    const { runs, staying, tenants, texts, textBytes, held, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
     const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
     must(heap === heapMiB && heap <= HEAP_MIB, `the runs of a process have ${heap} MiB, and ${heapMiB} are counted`);
@@ -150,6 +153,7 @@ export function broken(pool: Pool): string[] {
     }
     const owed = own.filter(({ settled }) => !settled).map(({ id }) => id);
     must(session.runs.length === owed.length, "the session has other runs");
+    must(session.staying.join() === [...staying.keys()].join(), "the session knows of other programs that go on");
     // What a worker can make the service hold: no more than the limits of the runs it still has.
     for (const { id, calls, callsSize } of session.runs) {
       const run = runs.get(id);

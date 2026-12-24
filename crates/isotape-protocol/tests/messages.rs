@@ -214,6 +214,10 @@ fn write(message: &Json) -> Vec<u8> {
                 "not-begun" => Ended::other(to, Outcome::NotBegun),
                 other => panic!("{other} is no outcome"),
             };
+            let ended = match message["stays"].as_bool() {
+                Some(true) => ended.staying(),
+                _ => ended,
+            };
             ended.finish(
                 &hex(&str(&message["stdout"])),
                 &hex(&str(&message["stderr"])),
@@ -225,7 +229,7 @@ fn write(message: &Json) -> Vec<u8> {
             );
             body
         }
-        "leaving" | "worn-out" => Vec::new(),
+        "leaving" | "worn-out" | "back" => Vec::new(),
         other => panic!("{other} does not go to the service"),
     }
 }

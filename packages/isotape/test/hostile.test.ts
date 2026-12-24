@@ -22,7 +22,7 @@ const folder = mkdtempSync(join(tmpdir(), "isotape-"));
 after(() => rmSync(folder, { recursive: true }));
 
 function attacker(name: string): string {
-  const file = join(folder, name.replace(" ", "-"));
+  const file = join(folder, name.replaceAll(" ", "-"));
   // The process starts with an empty environment, so nothing can look for `node`.
   writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}' ${process.pid}\n`);
   chmodSync(file, 0o755);
@@ -136,7 +136,7 @@ test("a process may take runs after one that ended at a limit, and leave for tha
 function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
   const worker = new WorkerProcess(attacker(name), false, "a", owner);
   worker.launch();
   t.after(() => worker.end());
@@ -309,6 +309,78 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
   await gone;
 });
 
+test("a process in which a program goes on after its end has 10 seconds to say what became of it", time, async (t) => {
+  const { worker, run, owner, early, late, gone } = lone(t, "goes on", { limits: { wallMs: 100_000 } });
+  const heard: unknown[] = [];
+  owner.freed = (_process, _run, stays) => heard.push(stays);
+  owner.back = (tenant) => heard.push(tenant);
+  assert.equal((await run.result).status, "limit");
+  early(8_000);
+  assert.deepEqual(heard, [true]);
+  late(10_100);
+  assert.equal(worker.isEnding, true);
+  await gone;
+  assert.deepEqual(heard, [true, "a"]);
+});
+
+test("a program that is gone before its run gives up its place counts once", time, async (t) => {
+  const host = { ask: () => new Uint8Array(10 << 20) };
+  const { worker, run, owner, late, gone } = lone(t, "holds and comes back", { host, limits: { wallMs: 100_000 } });
+  const heard: unknown[] = [];
+  owner.freed = (_process, _run, stays) => heard.push(stays);
+  owner.back = (tenant) => heard.push(tenant);
+  const back = t.mock.method(worker, "message");
+  assert.equal((await run.result).status, "limit");
+  await until(() => back.mock.calls.some(({ arguments: [{ type }] }) => type === "back"));
+  assert.deepEqual([worker.idle, worker.state.staying.size, heard], [false, 0, []]);
+  late(10_100);
+  await gone;
+  assert.deepEqual(heard, [false]);
+});
+
+test("a process that is leaving for a program that goes on has 10 seconds from then", time, async (t) => {
+  const { worker, run, late, gone } = lone(t, "goes on", { limits: { wallMs: 100_000 } });
+  assert.equal((await run.result).status, "limit");
+  const beside = new Run(run.request, 1);
+  beside.process = worker;
+  worker.start(beside);
+  // One that was not sent would never reach the worker.
+  await until(() => beside.start?.sent === true);
+  worker.cancel(beside);
+  await until(() => worker.isLeaving);
+  // As if it had taken 5 seconds to find out that the program is lost.
+  const { staying, leavingSince } = worker.state;
+  for (const [id, one] of staying) staying.set(id, { ...one, since: one.since - 5_000 });
+  worker.check(leavingSince + 8_000);
+  worker.check(leavingSince + 8_600);
+  assert.equal(worker.isEnding, false);
+  late(10_100);
+  assert.equal(worker.isEnding, true);
+  await gone;
+});
+
+test("a program that goes on takes a place of its tenant until its thread is back, and none from the others", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxRuns: 2, maxRunsPerTenant: 2 }), attacker("comes back"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const controllers = [new AbortController(), new AbortController()] as const;
+  const running = () => pool.state.turns.tenants.get("a")?.running;
+  assert.equal((await pool.run(request())).status, "limit");
+  const [second, third] = controllers.map(({ signal }) => pool.run(request({ signal })));
+  assert.deepEqual([running(), pool.state.turns.running], [2, 1]);
+  assert.equal(pool.state.turns.tenants.get("a")!.next?.order, 2);
+  assert.equal((await pool.run(request({ tenant: "b" }))).status, "limit");
+  controllers[0].abort();
+  assert.equal((await second!).status, "cancelled");
+  await until(() => running() === 1 && pool.state.turns.running === 1);
+  assert.equal(pool.state.turns.tenants.get("a")!.next, undefined);
+  controllers[1].abort();
+  assert.equal((await third!).status, "cancelled");
+});
+
 test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
   const { worker, run, owner, gone } = lone(t, "worn out after an end");
   // The two messages may come in one piece, and then nobody sees the time between them but the owner.
@@ -435,7 +507,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 /** A process that takes the place of one that does not go. */
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
   const worker = new WorkerProcess(attacker("endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());

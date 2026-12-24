@@ -21,6 +21,7 @@ export const Kind = {
   ended: 19,
   leaving: 20,
   wornOut: 21,
+  back: 22,
 } as const;
 
 /** Raised with every change of the format; both sides must have the same. */
@@ -108,6 +109,8 @@ export interface Ended {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly truncated: boolean;
+  /** The program did not stop, and its thread goes on. */
+  readonly stays: boolean;
   readonly wallMs: number;
   readonly cpuMs: number;
 }
@@ -223,11 +226,12 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const outcome = readOutcome(reader, valueBytes);
   const stdout = reader.bytes();
   const stderr = reader.bytes();
-  const truncated = reader.bool();
+  const flags = reader.u8();
+  if (flags > 3) throw new ProtocolError("bad-field");
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   reader.end();
-  return { outcome, stdout, stderr, truncated, wallMs, cpuMs };
+  return { outcome, stdout, stderr, truncated: (flags & 1) !== 0, stays: (flags & 2) !== 0, wallMs, cpuMs };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

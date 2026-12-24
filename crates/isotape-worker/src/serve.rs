@@ -104,6 +104,10 @@ impl Outlet for Line {
         self.0.ended(body);
     }
 
+    fn back(&self) {
+        self.0.back();
+    }
+
     fn broken(&self, violation: Violation) -> ! {
         end(&violation.to_string())
     }

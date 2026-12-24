@@ -258,6 +258,26 @@ test("in a shared process, a tenant whose programs do not stop, again and again,
 });
 
 for (const placement of ["shared-process", "process-per-tenant"] as const) {
+  test(`a program that is lost takes a place of its own tenant until its process is gone: ${placement}`, time, async (t) => {
+    const { run, held } = open(t, { placement, maxRuns: 3, maxRunsPerTenant: 2 });
+    const beside = await held(placement === "shared-process" ? "neighbour" : "hostile");
+    const [lost] = workers();
+    const deaf = () => run("hostile", { code: DEAF, limits: { cpuMs: 100 } });
+    // As many as it may have, with the run beside them.
+    const lose = placement === "shared-process" ? [deaf(), deaf()] : [deaf()];
+    for (const { status } of await Promise.all(lose)) assert.equal(status, "limit");
+    let hasRun = false;
+    const next = run("hostile").finally(() => (hasRun = true));
+    // The others have all other places.
+    assert.deepEqual(statuses(await Promise.all([run("neighbour"), run("b"), run("c"), run("b")])), ["ok", "ok", "ok", "ok"]);
+    assert.ok(workers().includes(lost!));
+    assert.equal(hasRun, false);
+    beside.end();
+    assert.equal((await beside.result).status, "ok");
+    assert.equal((await next).status, "ok");
+    assert.ok(!workers().includes(lost!));
+  });
+
   test(`with \`maxProcesses: 1\` a process that was lost keeps nobody waiting: ${placement}`, time, async (t) => {
     const { run, held } = open(t, { placement, maxProcesses: 1 });
     const beside = await held("hostile");

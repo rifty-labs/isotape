@@ -54,7 +54,7 @@ export interface Tenant<R> {
   readonly name: string;
   /** Lower is further ahead. */
   readonly turn: number;
-  /** Its runs that have a place in a process. */
+  /** Its runs that have a place in a process, and its programs that have ended and whose threads go on. */
   readonly running: number;
   /** The first of its runs that wait. */
   readonly next: R | undefined;
@@ -159,11 +159,19 @@ export class Turns<R extends Work, P> {
     else this.#toTheBack(tenant);
   }
 
-  /** It has given up its place. */
-  left(run: R): void {
-    const tenant = this.tenants.get(run.request.tenant)!;
-    tenant.running--;
+  /**
+   * It has given up its place. If its program did not stop, its thread `stays`: it takes a processor and holds its memory,
+   * so it counts for its tenant until `back`. Not for the others, or one tenant could take all of `maxRuns`.
+   */
+  left(run: R, stays = false): void {
     this.running--;
+    if (!stays) this.back(run.request.tenant);
+  }
+
+  /** A run of this tenant is gone, with its thread. */
+  back(name: string): void {
+    const tenant = this.tenants.get(name)!;
+    tenant.running--;
     this.#forget(tenant);
   }
 
@@ -330,7 +338,8 @@ function roomOf<R extends Work, P extends Place>(
 
 function candidate<P extends Place>(rules: Rules, process: P, owner: Tenant<Work> | undefined): Candidate<P> {
   const { idle, isReady } = process;
-  // It is idle and its tenant ahead only if that is at its maximum with runs elsewhere, which may take long.
+  // It is idle and its tenant ahead only if that is at its maximum, with runs elsewhere or programs that did not stop. That
+  // may take long.
   const isAwaited = owner?.next !== undefined && !needsOwn(owner.next) && !(idle && owner.running >= rules.maxRunsPerTenant);
   // Before it is ready it does not even give back a run that was cancelled.
   return { process, turn: isAwaited ? owner.turn : Infinity, isIdle: idle, isReady, busyUntil: busyUntil(process) };

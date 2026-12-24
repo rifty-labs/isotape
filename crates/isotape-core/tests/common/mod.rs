@@ -44,6 +44,8 @@ pub struct Ended {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
+    /// Its thread is not back.
+    pub stays: bool,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -84,11 +86,14 @@ impl Ended {
             reader.take(length).to_vec()
         };
         let (stdout, stderr) = (output(), output());
+        let flags = reader.u8();
+        assert!(flags < 4, "{flags}");
         let ended = Self {
             outcome,
             stdout,
             stderr,
-            truncated: reader.u8() == 1,
+            truncated: flags & 1 != 0,
+            stays: flags & 2 != 0,
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
         };

@@ -229,12 +229,6 @@ export class Reader {
     return this.buffer[this.take(1)]!;
   }
 
-  bool(): boolean {
-    const byte = this.u8();
-    if (byte > 1) throw new ProtocolError("bad-field");
-    return byte === 1;
-  }
-
   varint(): number {
     let byte = this.u8();
     if (byte < 0x80) return byte;

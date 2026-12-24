@@ -12,6 +12,8 @@ const LATE = 10_000;
 const HANDED_BACK = 2;
 /** One that is not ready is ended after this long. */
 const START = 20_000;
+/** A program that does not stop is back after this long, or lost. */
+const LOST = 4000;
 /** What takes a moment takes less than this: the end of a process, or of a run that was cancelled. */
 const MOMENT = 100;
 const HEAP = 3584;
@@ -26,6 +28,8 @@ interface Run extends Work {
 class Process implements Place {
   readonly domain: string;
   runs: Run[] = [];
+  /** Programs that have ended and whose threads go on: whose, and when that is decided. */
+  staying: { readonly tenant: string; until: number }[] = [];
   taken = 0;
   idleSince: number;
   isReady = false;
@@ -163,8 +167,10 @@ class Round {
     return Math.max(this.rules.maxProcesses, this.rules.maxRuns + 1);
   }
 
+  /** Its runs that have a place, and its programs that did not stop: as long as they or their processes live. */
   running(name: string): number {
-    return this.processes.flatMap(({ runs }) => runs).filter(({ request }) => request.tenant === name).length;
+    const runs = this.processes.flatMap(({ runs }) => runs).filter(({ request }) => request.tenant === name);
+    return runs.length + this.processes.flatMap(({ staying }) => staying).filter(({ tenant }) => tenant === name).length;
   }
 
   /**
@@ -417,7 +423,8 @@ class Round {
           at(process.idleSince + START, () => this.end(process));
         }
       }
-      for (const run of process.runs) at(run.endsAt, () => this.leavePlace(run, process));
+      for (const run of process.runs) at(run.endsAt, () => this.leavePlace(run, process, process.isReady && this.random.below(10) === 0));
+      if (!process.isEnding) for (const one of process.staying) at(one.until, () => this.decide(one, process));
     }
     if (next.at === Infinity || next.at > until) return false;
     this.now = Math.max(this.now, next.at);
@@ -438,12 +445,25 @@ class Round {
   lose(process: Process): void {
     this.leave(process);
     for (const run of process.runs) this.turns.left(run);
+    for (const { tenant } of process.staying) this.turns.back(tenant);
     this.processes.splice(this.processes.indexOf(process), 1);
   }
 
-  leavePlace(run: Run, process: Process): void {
+  /** Whether the thread of a program that did not stop is back, or lost: then it goes with its process. */
+  decide(one: Process["staying"][number], process: Process): void {
+    if (this.random.below(2) === 0) {
+      process.staying.splice(process.staying.indexOf(one), 1);
+      return this.turns.back(one.tenant);
+    }
+    one.until = Infinity;
+    if (process.idle) this.end(process);
+    else this.leave(process);
+  }
+
+  leavePlace(run: Run, process: Process, stays = false): void {
     process.runs.splice(process.runs.indexOf(run), 1);
-    this.turns.left(run);
+    this.turns.left(run, stays);
+    if (stays) process.staying.push({ tenant: run.request.tenant, until: this.now + this.random.below(LOST) });
     if (!process.idle) return;
     if (process.isReady) process.idleSince = this.now;
     if (process.isLeaving) this.end(process);
@@ -612,6 +632,28 @@ test("nobody waits for the runs in processes that take no more, however many ten
           assert.ok(round.processes.length <= 9);
         }
       }
+    }
+  }
+});
+
+test("programs that did not stop count for their tenant until they are gone, and for nobody else", () => {
+  for (const shared of [false, true]) {
+    for (const maxProcesses of [1, 2, 9]) {
+      const rules = { maxRuns: 3, maxRunsPerTenant: 3, maxProcesses, shared };
+      const { round, all: [process], comes } = scene(rules, [{ runs: ["a", "a", "a", "b"], is: "leaving" }]);
+      const [first, second, third] = process!.runs as [Run, Run, Run];
+      for (const run of [first, second, third]) round.leavePlace(run, process!, true);
+      // `b` still runs there, and all that `a` has is lost.
+      assert.equal(comes("a"), undefined);
+      assert.ok(comes("x") !== undefined && comes("x") !== undefined, "the places of `maxRuns` are free");
+      assert.equal(comes("x"), undefined, "and there are three");
+      round.leavePlace(process!.runs[0]!, process!);
+      round.settle();
+      assert.equal(round.running("a"), 3, "until the process is gone");
+      round.lose(process!);
+      round.settle();
+      assert.equal(round.running("a"), 0, "the third `x` is ahead");
+      assert.ok(round.turns.tenants.has("a"));
     }
   }
 });

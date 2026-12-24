@@ -37,6 +37,13 @@ export interface Tenant {
   recent: Text[];
 }
 
+/** A program that has ended and whose thread goes on. */
+interface Staying {
+  readonly tenant: string;
+  /** When its end came. */
+  readonly since: number;
+}
+
 export interface Text {
   readonly tenant: Tenant;
   readonly key: TextKey;
@@ -86,8 +93,13 @@ export interface Owner extends HeldOwner {
    * wait until all counts agree again.
    */
   step(change: () => void): void;
-  /** The run has left the process: it is settled, or `handBack` was called before. */
-  freed(process: WorkerProcess, run: Run): void;
+  /**
+   * The run has left the process: it is settled, or `handBack` was called before. If its program did not stop, its
+   * thread `stays`, until `back`.
+   */
+  freed(process: WorkerProcess, run: Run, stays: boolean): void;
+  /** The thread of a run of this tenant that stayed is back, or gone with its process. */
+  back(tenant: string): void;
   /** Nothing of the run has begun. It is for another process. */
   handBack(run: Run): void;
   /** The process takes no more runs. Those in it may still end. */
@@ -117,6 +129,8 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #child: Child;
   /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
+  /** Programs that have ended and whose threads go on, by the ids of their runs. */
+  readonly #staying = new Map<number, Staying>();
   /** Of all tenants, the longest unused first. Those that a run on its way names are not in it, and do not count. */
   readonly #texts = new Set<Text>();
   #textBytes = 0;
@@ -157,6 +171,7 @@ export class WorkerProcess implements ChildOwner, Place {
     return {
       child: this.#child,
       runs: this.#runs,
+      staying: this.#staying,
       tenants: this.#tenants,
       texts: this.#texts,
       textBytes: this.#textBytes,
@@ -330,6 +345,10 @@ export class WorkerProcess implements ChildOwner, Place {
     }
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
+    // If it is leaving, it may go on for longer than this, and has an end above.
+    if (this.#leavingSince === Infinity) {
+      for (const { since } of this.#staying.values()) if (now - since > LATE_MS) return "A program in it did not stop.";
+    }
     return undefined;
   }
 
@@ -460,6 +479,7 @@ export class WorkerProcess implements ChildOwner, Place {
       if (this.idle) this.end();
       return;
     }
+    if (message.type === "back") return this.#back(message.run);
     const run = this.#runs.get(message.run)!;
     // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
     if (run.start?.sent !== true) throw new ProtocolError("unknown-run");
@@ -497,8 +517,17 @@ export class WorkerProcess implements ChildOwner, Place {
       this.#free(run);
       return;
     }
+    if (message.stays) this.#staying.set(run.id, { tenant: run.request.tenant, since: performance.now() });
     if (run.unsent === 0) return this.#free(run);
     this.#moved([run]);
+  }
+
+  /** The thread of this run has ended after all, or will with the process. */
+  #back(id: number): void {
+    const { tenant } = this.#staying.get(id)!;
+    this.#staying.delete(id);
+    // Else the run still has its place, and gives up all with that.
+    if (!this.#runs.has(id)) this.#owner.back(tenant);
   }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
@@ -572,7 +601,7 @@ export class WorkerProcess implements ChildOwner, Place {
       this.isNew = false;
     }
     if (!run.settled) this.#owner.handBack(run);
-    this.#owner.freed(this, run);
+    this.#owner.freed(this, run, this.#staying.has(run.id));
     if (this.idle && this.isLeaving) this.end();
   }
 
@@ -599,6 +628,7 @@ export class WorkerProcess implements ChildOwner, Place {
       }
       this.#free(run);
     }
+    for (const id of this.#staying.keys()) this.#back(id);
     for (const { texts } of this.#tenants.values()) for (const { id } of texts.values()) this.#owner.ids.free(id);
     for (const held of this.#held.keys()) held.holders.delete(this);
     this.#owner.gone(this);

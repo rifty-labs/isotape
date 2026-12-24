@@ -149,10 +149,15 @@ export class Pool implements Owner, HeldOwner {
     run.endUnstarted();
   }
 
-  freed(process: WorkerProcess, run: Run): void {
+  freed(process: WorkerProcess, run: Run, stays: boolean): void {
     // It may let go of a state, and tell the worker.
-    this.step(() => this.#leavePlace(process, run));
+    this.step(() => this.#leavePlace(process, run, stays));
     this.#rest(process);
+  }
+
+  back(tenant: string): void {
+    this.#turns.back(tenant);
+    this.update();
   }
 
   step(change: () => void): void {
@@ -201,9 +206,9 @@ export class Pool implements Owner, HeldOwner {
     this.update();
   }
 
-  #leavePlace(process: WorkerProcess, run: Run): void {
+  #leavePlace(process: WorkerProcess, run: Run, stays: boolean): void {
     run.process = undefined;
-    this.#turns.left(run);
+    this.#turns.left(run, stays);
     if (run.settled) this.#forget(run);
     else this.#turns.wait(run);
     this.#endIfNeverUsed(process);

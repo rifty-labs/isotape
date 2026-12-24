@@ -48,6 +48,7 @@ pub enum Message {
     Ended(u32, Ended),
     Leaving,
     WornOut,
+    Back(u32),
 }
 
 #[derive(Debug)]
@@ -618,6 +619,10 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
         21 => {
             assert_eq!((id, body.len()), (0, 0));
             Message::WornOut
+        }
+        22 => {
+            assert_eq!(body.len(), 0);
+            Message::Back(id)
         }
         other => panic!("no message to the service has the kind {other}"),
     }

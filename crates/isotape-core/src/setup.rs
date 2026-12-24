@@ -202,7 +202,7 @@ fn evaluate(
 
     let nothing = Left::State;
     let Some(started) = control.attach(handle) else {
-        return Some((control.finish()?, nothing));
+        return Some((control.finish().ok()?, nothing));
     };
     watchdog::add(running, started);
     // It shares its process with nobody, so its clocks need not be coarse.

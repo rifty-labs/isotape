@@ -19,10 +19,11 @@ function send(kind: number, id: number, write: (writer: Writer) => void = () => 
 }
 
 /** An outcome without content, then no output and no times. */
-const ended = (run: number, outcome: Uint8Array) =>
+const ended = (run: number, outcome: Uint8Array, stays = false) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
-    writer.raw(new Uint8Array(3 + 16));
+    writer.raw(Uint8Array.of(0, 0, stays ? 2 : 0));
+    writer.raw(new Uint8Array(16));
   });
 const call = (run: number, id: number) =>
   send(Kind.call, run, (writer) => {
@@ -44,6 +45,20 @@ function on(what: number, does: (run: number) => void): void {
   );
 }
 
+/** Calls, and reads no more than the begin of the answer. */
+function hold(then: (run: number) => void): void {
+  send(Kind.hello, 0, writeHello);
+  onStart((run) => {
+    call(run, 1);
+    setImmediate(() =>
+      input.once("data", () => {
+        input.pause();
+        then(run);
+      }),
+    );
+  });
+}
+
 const attacks: Record<string, () => void> = {
   /** Never says that it is ready. */
   "silent": () => {},
@@ -52,18 +67,13 @@ const attacks: Record<string, () => void> = {
   /** Reads nothing, or no more than it has to. */
   "deaf": () => send(Kind.hello, 0, writeHello),
   /** Calls, and ends its run once the answer begins to come. Reads no more of that. */
-  "holds": () => {
-    send(Kind.hello, 0, writeHello);
-    onStart((run) => {
-      call(run, 1);
-      setImmediate(() =>
-        input.once("data", () => {
-          input.pause();
-          ended(run, ok);
-        }),
-      );
-    });
-  },
+  "holds": () => hold((run) => ended(run, ok)),
+  /** The same, but its program reaches a limit and goes on for a moment. */
+  "holds and comes back": () =>
+    hold((run) => {
+      ended(run, Uint8Array.of(2, 1), true);
+      send(Kind.back, run);
+    }),
   /** Ends runs it has not read. */
   "early": () => {
     send(Kind.hello, 0, writeHello);
@@ -112,6 +122,21 @@ const attacks: Record<string, () => void> = {
       // Twice would break the protocol.
       if (!told) send(Kind.leaving, 0);
       told = true;
+    });
+  },
+  /** Its first program reaches a limit and goes on, and nothing ever comes of that. It leaves when the second is cancelled. */
+  "goes on": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), true));
+    on(Kind.cancel, () => send(Kind.leaving, 0));
+  },
+  /** The same first program, but it is back when the second run is cancelled. */
+  "comes back": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), true));
+    on(Kind.cancel, (run) => {
+      if (run === 2) send(Kind.back, 1);
+      ended(run, Uint8Array.of(3));
     });
   },
   /** Is worn out, and goes on with its run. A cancelled one makes it leave. */

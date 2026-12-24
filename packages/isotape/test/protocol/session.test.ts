@@ -53,12 +53,12 @@ const notBegun = hex("08");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
 const wornOut = wire(cutBody(Kind.wornOut, 0, new Uint8Array(0)));
 
-function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0): Buffer {
+function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false): Buffer {
   const bytes = body((writer) => {
     writer.raw(outcome);
     writer.bytes(Buffer.alloc(stdout));
     writer.bytes(Buffer.alloc(stderr));
-    writer.u8(0);
+    writer.u8(stays ? 2 : 0);
     writer.f64(1);
     writer.f64(1);
   });
@@ -181,6 +181,46 @@ test("a worker that is worn out takes nothing more, and may still have to leave"
   refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, new Uint8Array(1))));
 });
 
+const back = (run: number) => wire(cutBody(Kind.back, run, new Uint8Array(0)));
+
+test("a thread that goes on after the end of its run comes back once, and nobody has its id until then", () => {
+  const { session, start } = open();
+  const [first, second] = [start(), start()];
+  refuses(open().session, "unknown-run", back(1));
+  assert.ok(session.cancel(first));
+  const [end] = receive(session, ended(first, cancelled, 0, 0, true));
+  assert.ok(end!.type === "ended" && end.stays && !end.truncated);
+  // As after 2^32 runs.
+  session.lastRun = first - 1;
+  assert.equal(start(), second + 1);
+  assert.deepEqual(receive(session, leaving, back(first)), [{ type: "leaving" }, { type: "back", run: first }]);
+  assert.deepEqual(session.state.staying, []);
+  refuses(session, "unknown-run", back(first));
+
+  const next = open();
+  next.session.lastRun = 6;
+  const run = next.start();
+  receive(next.session, ended(run, hex("02 01"), 0, 0, true), back(run));
+  next.session.lastRun = 6;
+  assert.equal(next.start(), run);
+  refuses(next.session, "unknown-run", back(run));
+});
+
+test("only a program that was told to stop goes on after its end, and `back` is empty", () => {
+  for (const outcome of [ok, hex("01 00 00 00 00"), hex("05 01 01"), notBegun]) {
+    const { session, start } = open();
+    const run = start();
+    if (outcome === notBegun) receive(session, leaving);
+    refuses(session, "out-of-order", ended(run, outcome, 0, 0, true));
+  }
+  for (const outcome of [hex("02 00"), hex("04")]) {
+    const { session, start } = open();
+    const run = start();
+    assert.equal(receive(session, ended(run, outcome, 0, 0, true)).length, 1);
+    refuses(session, "too-large", wire(cutBody(Kind.back, run, new Uint8Array(1))));
+  }
+});
+
 test("a run that has called did run", () => {
   for (const outcome of [hex("04"), hex("05 01 01"), notBegun]) {
     const { session, start } = open();
@@ -194,7 +234,7 @@ test("a run that has called did run", () => {
 });
 
 test("kinds that do not go to the service", () => {
-  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 22, 0xffff]) {
+  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 23, 0xffff]) {
     const { session, start } = open();
     refuses(session, "unknown-kind", wire(cutBody(kind, start(), ok)));
   }
@@ -511,7 +551,7 @@ test("large bytes and inputs are cut without a copy", () => {
 
 test("any messages give an event or a ProtocolError", () => {
   const { count, random } = cases(20_000);
-  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving, Kind.wornOut];
+  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving, Kind.wornOut, Kind.back];
   for (let i = 0; i < count; i++) {
     const { session, start } = open();
     const run = start();
@@ -519,7 +559,7 @@ test("any messages give an event or a ProtocolError", () => {
       for (let step = 0; step < 6; step++) {
         const kind = random.pick(kinds);
         const { body: bytes } = random.pick(vectors.toService.filter((vector) => vector.kind === kind));
-        const id = kind === Kind.call || kind === Kind.ended ? run : 0;
+        const id = kind === Kind.call || kind === Kind.ended || kind === Kind.back ? run : 0;
         const message = wire(cutBody(kind, id, hex(bytes)));
         receive(session, random.below(3) === 0 ? random.mutate(message) : message);
       }
