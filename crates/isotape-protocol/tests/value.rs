@@ -7,7 +7,10 @@ mod vectors;
 use common::{
     Model, cases, check_value, decode, encode, encode_into, error_name, object, size, units,
 };
-use isotape_protocol::{EncodeError, MAX_DEPTH, Problem, Shape, Source, write_value};
+use isotape_protocol::{
+    DecodeError, Elements, EncodeError, EncodedValue, MAX_DEPTH, Members, Problem, Shape, Sink,
+    Source, Str, write_value,
+};
 use vectors::{hex, list, model, vectors};
 
 #[test]
@@ -235,4 +238,72 @@ fn nothing_over_the_limit_is_copied() {
             "{value:?}"
         );
     }
+}
+
+/// Counts what it reads, and makes mistakes with arrays.
+struct Careless {
+    /// Asks again after an error. Otherwise it is content with the first element.
+    retries: bool,
+}
+
+impl Sink for Careless {
+    type Value = u32;
+    type Error = ();
+
+    fn undefined(&mut self) -> u32 {
+        1
+    }
+    fn null(&mut self) -> u32 {
+        1
+    }
+    fn bool(&mut self, _: bool) -> u32 {
+        1
+    }
+    fn int(&mut self, _: i32) -> u32 {
+        1
+    }
+    fn number(&mut self, _: f64) -> u32 {
+        1
+    }
+    fn bigint(&mut self, _: bool, _: &[u64]) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn string(&mut self, _: Str<'_>) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn date(&mut self, _: f64) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn bytes(&mut self, _: &[u8]) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn shared_bytes(&mut self, _: u32) -> Result<u32, ()> {
+        Err(())
+    }
+    fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<u32, DecodeError<()>> {
+        let first = elements.next(self);
+        if self.retries && first.is_err() && elements.left() == 1 {
+            return Ok(elements.next(self)?.unwrap_or(0));
+        }
+        Ok(first?.unwrap_or(0))
+    }
+    fn object(&mut self, members: &mut Members<'_, '_>) -> Result<u32, DecodeError<()>> {
+        Ok(members.next(self)?.map_or(0, |(_, value)| value))
+    }
+}
+
+/// What follows would be read as the rest of the array.
+#[test]
+#[should_panic = "half an array"]
+fn a_sink_cannot_stop_halfway() {
+    // [[null, null]]
+    _ = EncodedValue::at(&[10, 1, 10, 2, 1, 1], 0).read(&mut Careless { retries: false });
+}
+
+/// `true` would be taken for the inner array.
+#[test]
+#[should_panic = "went on after an error"]
+fn a_sink_cannot_go_on_after_an_error() {
+    // [[shared bytes 7, true]]
+    _ = EncodedValue::at(&[10, 1, 10, 2, 12, 7, 3], 0).read(&mut Careless { retries: true });
 }

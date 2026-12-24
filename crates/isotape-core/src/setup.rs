@@ -8,6 +8,7 @@ use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 use crate::control::{Control, Finish, Grace};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
+use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
 use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
@@ -66,7 +67,8 @@ impl Setup {
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
-    let running = Running::accept(&setup.limits, outlet, Grace::USUAL)?;
+    let account = Account::default();
+    let running = Running::accept(&setup.limits, account, true, outlet, Grace::USUAL)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(&setup, &running)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -102,15 +104,19 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     let (mut isolate, ended) = ended;
     let Some((finish, left)) = ended else {
         // It was given up while it ran, and that has been said.
-        return std::mem::forget((isolate, share));
+        isolate.abandon();
+        return std::mem::forget(share);
     };
     let left = match left {
-        Left::State if !finish.is_early() => cannot_be_stored(&mut isolate).unwrap_or(Left::State),
+        // The code is done: what V8 takes from here on is ours.
+        Left::State if !finish.is_early() => {
+            malloc::uncounted(|| cannot_be_stored(&mut isolate)).unwrap_or(Left::State)
+        }
         left => left,
     };
     let mut body = Vec::new();
     let outcome = match &left {
-        _ if finish.is_early() => run::no_result(&finish),
+        _ if finish.is_early() => running.no_result(&finish),
         Left::State => {
             let stored = engine::while_doing(CANNOT_KEEP, || {
                 let blob = isolate.into_blob();
@@ -147,7 +153,8 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     };
     running.complete(Ended::other(&mut body, outcome), &finish);
     running.say_end(body);
-    std::mem::forget((isolate, share));
+    isolate.abandon();
+    std::mem::forget(share);
 }
 
 /// V8 writes a state into a buffer that doubles when it is full, and its allocator ends the process

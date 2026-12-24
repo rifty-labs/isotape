@@ -7,6 +7,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
+import { ObjectIds } from "../src/process.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
@@ -249,6 +250,34 @@ test("texts on their way push out nobody's", time, async (t) => {
   assert.deepEqual(take().sent, others.map(() => "start"));
 });
 
+test("a tenant with a run in the process keeps its number, however many others come and go", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  const take = watch(t);
+  const { end, result } = await held("a");
+  // None of them is sent, but each is given a number. Their texts have no room together: each counts more than 4 KiB.
+  const others = Array.from({ length: 17_000 }, (_, i) => {
+    const controller = new AbortController();
+    const other = run(`other ${i}`, { signal: controller.signal });
+    controller.abort();
+    return other;
+  });
+  for (const other of await Promise.all(others)) assert.equal(other.status, "cancelled");
+  // The worker adds up what the programs of one tenant hold by this number.
+  await run("a");
+  // The oldest of the others was forgotten with its text.
+  await run("other 0");
+  end();
+  await result;
+  assert.deepEqual(take().tenants, [1, 1, 17_002]);
+});
+
+test("a number in use is not given again when the numbers start anew", () => {
+  const ids = new ObjectIds(3);
+  assert.deepEqual([ids.take(), ids.take(), ids.take()], [1, 2, 3]);
+  ids.free(2);
+  assert.equal(ids.take(), 2);
+});
+
 test("a tenant has one number for as long as it has a run, also if all its texts leave", time, async (t) => {
   const { run, held } = open(t, { placement: "shared-process" });
   const take = watch(t);
@@ -272,7 +301,7 @@ test("a tenant has one number for as long as it has a run, also if all its texts
 });
 
 test("very many tenants with tiny texts do not stay, nor do those with long names", { timeout: 120_000 }, async (t) => {
-  // The least one counts: 4 KiB, and its name, two bytes a letter.
+  // The least one counts: 4 KiB, or its name, two bytes a letter, if that is more.
   for (const [name, least] of [["", 4096], ["x".repeat(1 << 20), 2 << 20]] as const) {
     const { run } = open(t, { placement: "shared-process" });
     const most = (64 << 20) / least;

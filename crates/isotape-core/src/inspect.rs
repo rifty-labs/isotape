@@ -8,6 +8,7 @@
 
 use crate::control::Control;
 use crate::guest_error;
+use crate::malloc;
 
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
@@ -112,12 +113,21 @@ impl Line {
         }
         let left = self.room - self.bytes.len();
         if text.len() <= left {
+            self.reserve(text.len());
             return self.bytes.extend_from_slice(text.as_bytes());
         }
+        self.reserve(left);
         let end = (0..=left).rev().find(|&at| text.is_char_boundary(at));
         self.bytes
             .extend_from_slice(&text.as_bytes()[..end.unwrap_or(0)]);
         self.cut = true;
+    }
+
+    /// Output has a limit of its own, which bounds this too.
+    fn reserve(&mut self, more: usize) {
+        if self.bytes.capacity() - self.bytes.len() < more {
+            malloc::uncounted(|| self.bytes.reserve(more));
+        }
     }
 
     /// The whole string as UTF-8, straight from V8.
@@ -134,6 +144,7 @@ impl Line {
             self.cut = true;
             return;
         }
+        self.reserve(most);
         self.bytes.resize(start + most, 0);
         let mut taken = 0;
         let flags = v8::WriteFlags::kReplaceInvalidUtf8;
@@ -739,6 +750,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::malloc::Account;
 
     /// Such a list is as large as the object, however little room there is.
     #[test]
@@ -750,7 +762,7 @@ mod tests {
         v8::scope!(let scope, isolate);
         let context = crate::counts::context(scope);
         let scope = &mut v8::ContextScope::new(scope, context);
-        let control = Control::new(Duration::MAX, Duration::MAX);
+        let control = Control::new(Duration::MAX, Duration::MAX, Account::default());
         for (source, begin) in [
             ("[map]", "[ Map(400000) "),
             ("[new Set(map)]", "[ Set(400000) "),

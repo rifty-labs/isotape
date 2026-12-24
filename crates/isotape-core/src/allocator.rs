@@ -6,11 +6,17 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
+use crate::malloc;
+
 // V8 can be built to keep small typed arrays on its heap and to move them out when a program
 // asks for `.buffer`. If the allocator refuses then, V8 gives up on the isolate instead of
 // throwing. This build of V8 does not do that; with one that does, small requests must always
 // be granted.
 const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
+
+/// The most one buffer can hold. `malloc` here is the one that comes with V8, and that ends the
+/// process when it is asked for about 2 GiB at once, whatever the system has.
+const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 
 pub(crate) struct Budget {
     limit: usize,
@@ -52,13 +58,14 @@ impl Budget {
     fn reserve(&self, len: usize) -> bool {
         // Buffers are freed on V8's own threads, so the count is atomic. It guards no other
         // memory, so relaxed ordering is enough.
-        let granted = self
-            .used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                let total = used.checked_add(len)?;
-                (total <= self.limit).then_some(total)
-            })
-            .is_ok();
+        let granted = len <= LARGEST_BUFFER
+            && self
+                .used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    let total = used.checked_add(len)?;
+                    (total <= self.limit).then_some(total)
+                })
+                .is_ok();
         let refusal = if granted || self.refusal.load(Ordering::Relaxed) == LAST_TRY {
             NONE
         } else {
@@ -76,7 +83,8 @@ impl Budget {
         if !self.reserve(len) {
             return std::ptr::null_mut();
         }
-        let data = get(len.max(1));
+        // The budget counts it.
+        let data = malloc::uncounted(|| get(len.max(1)));
         if data.is_null() {
             self.release(len);
         }
@@ -87,12 +95,12 @@ impl Budget {
 /// An allocator for one isolate, bounded by `budget`.
 pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
     unsafe extern "C" fn allocate(budget: &Budget, len: usize) -> *mut c_void {
-        // SAFETY: `calloc` takes any size and returns zeroed memory or null.
+        // SAFETY: `calloc` returns zeroed memory or null for any size up to `LARGEST_BUFFER`.
         budget.allocate(len, |size| unsafe { libc::calloc(size, 1) })
     }
     unsafe extern "C" fn allocate_uninitialized(budget: &Budget, len: usize) -> *mut c_void {
-        // SAFETY: `malloc` takes any size. V8 calls this only for buffers it fills itself
-        // before the program can read them.
+        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. V8 calls this only for
+        // buffers it fills itself before the program can read them.
         budget.allocate(len, |size| unsafe { libc::malloc(size) })
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {

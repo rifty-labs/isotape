@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::codec;
 use crate::inspect::Line;
+use crate::malloc;
 use crate::ops::{throw, with_state};
 use crate::outcome::Output;
 
@@ -48,7 +49,8 @@ impl SharedOutput {
             Stream::Err => &mut output.stderr,
         };
         let taken = &bytes[..bytes.len().min(*room)];
-        target.extend_from_slice(taken);
+        // It has a limit of its own.
+        malloc::uncounted(|| target.extend_from_slice(taken));
         *room -= taken.len();
         if !all || taken.len() < bytes.len() {
             output.truncated = true;
