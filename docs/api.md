@@ -929,7 +929,8 @@ next `input`.
   or goes back to the queue.
 - **In `'shared-process'` one tenant can wear out one process in which the runs of others go on, and then no other.** A
   worn-out process says whose programs have left the most in it, whoever's was the last. For as long as that process is
-  there, each run of this tenant gets a process of its own, which takes no other run and ends with it. When the old one is gone,
+  there, no run of this tenant goes to a process that others use: each gets one of its own, which takes no other run and ends
+  with it. One process at a time takes the runs of all, so that makes one for each such tenant. When the old one is gone,
   because the runs in it have ended or because it crashed, the tenant's next run goes to the process of all again. In the
   default placement a tenant wears out only its own processes, and nothing changes for its next runs. So a tenant that does its worst
   can hold this much, with the default `maxRunsPerTenant` of 8:

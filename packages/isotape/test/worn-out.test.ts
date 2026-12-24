@@ -1,5 +1,6 @@
 /** Who pays when a process that all tenants share is worn out: docs/api.md, "Placement". Real workers. */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -131,6 +132,12 @@ test("one that means no harm and has left the most loses nothing but time", time
   const back = await held("honest");
   assert.equal(back.process, open.process);
   for (const { end } of [back, open]) await end();
+});
+
+test("nobody can work out the number of a tenant from its name", () => {
+  const plain = createHash("sha256").update("a", "utf16le").digest().readUInt32LE(0);
+  assert.notEqual(numberOf("a"), plain);
+  assert.notEqual(numberOf("\ud800"), numberOf("\ud801"), "UTF-8 would make these one");
 });
 
 test("a tenant is found by its name though it had another number in the process", time, async (t) => {

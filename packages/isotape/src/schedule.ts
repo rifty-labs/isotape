@@ -138,9 +138,9 @@ export class Turns<R extends Work, P> {
   /** The processes that take runs, by whose. */
   readonly open = new Map<string, P>();
   /**
-   * The numbers of those whose programs have worn out a process of all tenants that is still there. Meanwhile each of their
-   * runs gets a process that takes no other. So a tenant has one such process at a time in which runs of others go on, and
-   * however often it leaves too much after that, it is alone with it. That goes by what they have left and not by who
+   * The numbers of those whose programs have worn out a process of all tenants that is still there. Meanwhile none of their
+   * runs goes to any process of all, and each gets one that takes no other. So a tenant can have worn out only those that
+   * were open to it before. One at a time is open, so that is one. That goes by what programs have left and not by who
    * meant to, so it must cost no more than time: the start of a process for each run.
    */
   marked: ReadonlySet<number> = new Set();
