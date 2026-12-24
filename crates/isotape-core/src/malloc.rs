@@ -279,7 +279,12 @@ fn stop_until_the_rest_fits(running: &[&Account]) {
         })
     {
         let (held, largest) = rest.swap_remove(at);
-        largest.set_over(OVER_TOGETHER);
+        // Its own thread may be between counting a block and saying so.
+        largest.set_over(if held > STOP_AT {
+            OVER_ITS_OWN
+        } else {
+            OVER_TOGETHER
+        });
         *tenants.entry(largest.tenant).or_default() -= held;
     }
 }
@@ -940,6 +945,11 @@ mod tests {
             panic!("it has ended");
         };
         assert_eq!(finish.stopped, Some(Stop::Limit(Limit::Memory)));
+        // Its thread has counted a block and not yet said that it is over.
+        let own = &stay[1].memory;
+        own.held.store(1800 * MIB * 2, Ordering::Relaxed);
+        stop_until_the_rest_fits(&running);
+        assert_eq!(own.limit(), Some(Limit::Memory));
     }
 
     /// The count of small blocks is right on average, and never by luck of their size.

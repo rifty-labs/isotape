@@ -48,6 +48,7 @@ export async function standstill(
     if ((await v8Of(release.num)) !== v8) break;
     first = release;
   }
+  if (Number.isNaN(Date.parse(first.created_at))) throw new Error(`crates.io gives v8 ${first.num} the date "${first.created_at}"`);
   const days = (now.getTime() - Date.parse(first.created_at)) / 86_400_000;
   return days > 30 ? { v8, since: first.created_at.slice(0, 10) } : undefined;
 }
@@ -68,7 +69,7 @@ async function ask(path: string): Promise<Response> {
 
 /** The number of V8 itself. The README of each crate has it. */
 async function v8Of(crate: string): Promise<string> {
-  const v8 = /V8 Version: (\d+(?:\.\d+){3})/.exec(await (await ask(`/${crate}/readme`)).text())?.[1];
+  const v8 = /V8 Version: (\d+(?:\.\d+){2,3})/.exec(await (await ask(`/${crate}/readme`)).text())?.[1];
   if (v8 === undefined) throw new Error(`the README of v8 ${crate} does not say which V8 it has`);
   return v8;
 }
