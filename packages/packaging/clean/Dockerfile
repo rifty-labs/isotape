@@ -2,7 +2,8 @@
 # happens here. The tests then run without one.
 ARG BASE NODE
 FROM ${NODE} AS node
-RUN npm install --global --ignore-scripts --prefix /opt/pnpm pnpm@12.30.1 \
+# The script of pnpm itself puts its program for this system in place.
+RUN npm install --global --prefix /opt/pnpm pnpm@12.30.1 \
  && npm install --global --ignore-scripts --prefix /opt/yarn4 @yarnpkg/cli-dist@4.19.0
 FROM ${BASE}
 # For the node images this changes nothing. Others get the same Node, built by the Node project.

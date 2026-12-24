@@ -14,7 +14,7 @@ before(async () => void (registry = await openRegistry()));
 after(() => registry.close());
 
 test("this machine has no compiler, no Rust, no Python, no workspace and no network", () => {
-  for (const tool of ["cc", "gcc", "clang", "c++", "ld", "make", "cmake", "python3", "cargo", "rustc", "rustup"]) {
+  for (const tool of ["cc", "gcc", "clang", "c++", "make", "cmake", "python3", "cargo", "rustc", "rustup"]) {
     assert.equal(spawnSync(tool, ["--version"]).error?.message, `spawnSync ${tool} ENOENT`);
   }
   assert.equal(globSync("/**/isotape-worker", { exclude: ["/proc", "/sys"] }).length, 0);

@@ -27,10 +27,13 @@ const yarnrc = (linker: string) => (registry: string) => ({
   ].join("\n"),
 });
 
+// pnpm takes the address from no variable.
+const npmrc = (registry: string) => ({ ".npmrc": `registry=${registry}\n` });
+
 export const MANAGERS: readonly Manager[] = [
   { name: "npm", add: ["npm", "install", "isotape"] },
   { name: "npm --ignore-scripts", add: ["npm", "install", "--ignore-scripts", "isotape"] },
-  { name: "pnpm", path: "/opt/pnpm/bin", add: ["pnpm", "add", "isotape"] },
+  { name: "pnpm", path: "/opt/pnpm/bin", add: ["pnpm", "add", "isotape"], files: npmrc },
   { name: "yarn 1", add: ["yarn", "add", "isotape"] },
   { name: "yarn 4, node_modules", path: YARN4, add: ["yarn", "add", "isotape"], files: yarnrc("node-modules") },
   { name: "yarn 4, Plug'n'Play", path: YARN4, add: ["yarn", "add", "isotape"], files: yarnrc("pnp"), node: ["yarn", "node"] },

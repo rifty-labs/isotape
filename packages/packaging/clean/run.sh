@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Installs the packed packages on machines like those of users: in containers, without a network.
 #
-#   node packages/packaging/src/pack.ts --worker linux-x64=<file> && packages/packaging/clean/run.sh [row]...
+#   node packages/packaging/src/pack.ts --worker linux-x64=<file> --worker darwin-arm64=<file>
+#   packages/packaging/clean/run.sh [row]...
 #
+# Yarn wants to see the packages of all systems. Without a Mac, any file will do for the second one.
 # LIMITS holds more options for `docker run`.
 set -euo pipefail
 cd "$(dirname "$0")"
