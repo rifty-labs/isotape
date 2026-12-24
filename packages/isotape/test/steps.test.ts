@@ -38,10 +38,11 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   let deaf = random.below(6) === 0 ? 2 : 0;
   const tenants = isHeavy ? 2 : isBusy ? 3 : 6;
   const maxProcesses = isBusy ? 2 : 1 + random.below(3);
+  const maxRuns = isBusy ? 1000 : random.pick([1, 3, 8, 1000]);
   const isotape = new Isotape({
     placement: isBusy ? "process-per-tenant" : random.pick(["process-per-tenant", "process-per-tenant", "shared-process"]),
     maxProcesses,
-    maxRuns: isBusy ? 1000 : random.pick([1, 3, 8, 1000]),
+    maxRuns,
     maxRunsPerTenant: random.pick([1, 2, 8]),
     idleProcessMs: random.pick([0, 20, 10_000]),
   });
@@ -158,7 +159,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     }
     if (random.below(5) === 0) await sleep(random.below(8));
     seen.look();
-    if (random.below(8) === 0 && workers().length > maxProcesses * (hasStates ? 2 : 1)) seen.wrong.push("more processes live than may");
+    if (random.below(8) === 0 && workers().length > Math.max(maxProcesses, maxRuns + 1) + (hasStates ? maxProcesses : 0)) seen.wrong.push("more processes live than may");
   }
   await isotape.close({ cancelRuns: random.below(2) === 0 });
   stop();

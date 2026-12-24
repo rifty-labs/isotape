@@ -138,8 +138,8 @@ impl Outbox {
     fn send_message(&self, id: u32, mut message: Message, memory: &mut Vec<u8>) {
         let mut lanes = self.lock();
         if lanes.is_empty() {
-            self.write(&mut message);
-            if message.is_out() {
+            // A message without a body also looks as if it were out before anything of it has gone.
+            if self.write(&mut message) && message.is_out() {
                 *memory = message.body;
                 return;
             }
@@ -273,6 +273,29 @@ mod tests {
         assert!(place((1, 1, whole)).unwrap() < place((1, 3, 1)).unwrap());
         assert!(place((2, 2, whole)).unwrap() < place((2, 5, 1)).unwrap());
         assert!(place((2, 5, 1)).unwrap() < place((2, 6, 1)).unwrap());
+    }
+
+    /// Nothing of it has gone out then, and nothing is left of its body either.
+    #[test]
+    fn a_message_without_a_body_waits_too_if_the_pipe_is_full() {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut full = 0;
+        for size in [4096, 1] {
+            while let Ok(written) = ours.write(&vec![0; size]) {
+                full += written;
+            }
+        }
+        let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
+        let outbox: &'static Outbox = Box::leak(Box::new(outbox));
+        outbox.send(Kind::Back, 7, &mut Vec::new());
+        // Else the reader below would wait for ever.
+        assert_eq!(outbox.lock().len(), 1);
+        std::thread::spawn(|| outbox.write_out());
+
+        theirs.read_exact(&mut vec![0; full]).unwrap();
+        let header = FrameReader::new(theirs).next_frame().unwrap().unwrap();
+        assert_eq!((header.kind, header.id), (Kind::Back as u16, 7));
     }
 
     /// A program wears the process out, and before that has gone out another one does not stop.

@@ -141,7 +141,10 @@
     {"name": "leaving", "kind": 20, "body": "", "message": {"type": "leaving"}},
     {"name": "worn out", "kind": 21, "body": "", "message": {"type": "worn-out"}},
     {"name": "taken, the least that is said", "kind": 22, "body": "80 80 80 01", "message": {"type": "taken", "bytes": 2097152}},
-    {"name": "taken, one answer of 2032 MiB", "kind": 22, "body": "80 80 80 f8 07", "message": {"type": "taken", "bytes": 2130706432}}
+    {"name": "taken, one answer of 2032 MiB", "kind": 22, "body": "80 80 80 f8 07", "message": {"type": "taken", "bytes": 2130706432}},
+    {"name": "ended, and its thread goes on", "kind": 19, "body": "02 01 01 6f 00 02 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "limit", "limit": "cpu"}, "stdout": "6f", "stderr": "", "truncated": false, "stays": true, "wallMs": 2.5, "cpuMs": 1}},
+    {"name": "ended with too much output, and its thread goes on", "kind": 19, "body": "03 00 01 ff 03 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "cancelled"}, "stdout": "", "stderr": "ff", "truncated": true, "stays": true, "wallMs": 2.5, "cpuMs": 1}},
+    {"name": "back", "kind": 23, "body": "", "message": {"type": "back"}}
   ],
   "wrongToWorker": [
     {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 01 00 00 00", "error": "no-hello"},
@@ -176,7 +179,7 @@
     {"name": "an end there is not", "kind": 19, "body": "09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "a limit there is not", "kind": 19, "body": "02 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "an error code of a kind there is not", "kind": 19, "body": "01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
-    {"name": "truncated is neither 0 nor 1", "kind": 19, "body": "03 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
+    {"name": "a flag there is not", "kind": 19, "body": "03 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "time that is NaN", "kind": 19, "body": "03 00 00 00 00 00 00 00 00 00 f8 7f 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "time below 0", "kind": 19, "body": "03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f0 bf", "error": "bad-field"},
     {"name": "time without end", "kind": 19, "body": "03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f0 7f", "error": "bad-field"},

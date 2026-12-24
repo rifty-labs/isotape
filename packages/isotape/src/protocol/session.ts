@@ -43,8 +43,10 @@ export type FromWorker =
   | ({ readonly type: "call"; readonly run: number } & Call)
   /** The program was given answers whose messages have so many bytes together, since this was said last. */
   | { readonly type: "taken"; readonly run: number; readonly bytes: number }
-  /** The last message about this run. What its calls still get as an answer goes nowhere. */
-  | ({ readonly type: "ended"; readonly run: number } & Ended);
+  /** What its calls still get as an answer goes nowhere. The last message about this run, unless its thread `stays`. */
+  | ({ readonly type: "ended"; readonly run: number } & Ended)
+  /** The thread that stayed is back. Never comes for one that is lost. */
+  | { readonly type: "back"; readonly run: number };
 
 /** What the worker owes for one id. */
 interface Work {
@@ -67,6 +69,8 @@ interface Work {
 
 const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun"] as const);
 const ofPreparation = new Set(["environment", "cannot-be-kept", "error", "limit", "cancelled", "not-begun"] as const);
+/** The ends of a program that was told to stop. */
+const ofStopped: ReadonlySet<Outcome["type"]> = new Set(["limit", "cancelled", "input-too-large"]);
 const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun"]);
 
 /**
@@ -99,6 +103,8 @@ export class Session {
   readonly #reader = new FrameReader();
   readonly #sharedBytesId: SharedBytesId;
   readonly #work = new Map<number, Work>();
+  /** Runs that have ended, and whose threads are not back. No other one gets such an id. */
+  readonly #staying = new Set<number>();
   readonly #objects = new Set<number>();
   /** The next run gets the id after this one. For tests. */
   lastRun = 0;
@@ -122,6 +128,7 @@ export class Session {
   get state() {
     return {
       partial: this.#reader.partial,
+      staying: [...this.#staying],
       runs: [...this.#work].map(([id, { calls, callsSize }]) => ({ id, calls: calls.size, callsSize })),
     };
   }
@@ -251,6 +258,9 @@ export class Session {
       case Kind.wornOut:
         if (id !== 0 || !this.#takesMore) throw new ProtocolError("out-of-order");
         return ENDED_ROOM;
+      case Kind.back:
+        if (!this.#staying.has(id)) throw new ProtocolError("unknown-run");
+        return 0;
       case Kind.call:
         if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
         return this.#expect(id).valueBytes + CALL_ROOM;
@@ -290,6 +300,9 @@ export class Session {
         this.#stage = "of runs";
         this.#wornOut = true;
         return { type: "worn-out" };
+      case Kind.back:
+        this.#staying.delete(id);
+        return { type: "back", run: id };
       case Kind.call:
         this.#stage = "of runs";
         return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
@@ -326,13 +339,15 @@ export class Session {
       !work.outcomes.has(type) ||
       (type === "cancelled" && !work.cancelled) ||
       (type === "not-begun" && this.#takesMore) ||
-      (work.called && nothingRan.has(type))
+      (work.called && nothingRan.has(type)) ||
+      (ended.stays && !ofStopped.has(type))
     ) {
       throw new ProtocolError("out-of-order");
     }
     if (ended.stdout.length + ended.stderr.length > work.outputBytes) throw new ProtocolError("too-large");
     if (outcome.type === "environment" && outcome.state.length > work.stateBytes) throw new ProtocolError("too-large");
     this.#work.delete(id);
+    if (ended.stays) this.#staying.add(id);
     return ended;
   }
 
@@ -356,7 +371,7 @@ export class Session {
     let run = this.lastRun;
     // After 2^32 runs the ids start over, and a long one may still have its own.
     do run = run === MAX_U32 ? 1 : run + 1;
-    while (this.#work.has(run));
+    while (this.#work.has(run) || this.#staying.has(run));
     const frames = cutMessage(kind, run, message, tail);
     this.lastRun = run;
     this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false });

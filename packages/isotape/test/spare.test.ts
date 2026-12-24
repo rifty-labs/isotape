@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import type { IsotapeOptions, RunOptions } from "isotape";
+import type { IsotapeOptions, Limits, RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
@@ -42,10 +42,10 @@ function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinar
   const run = (tenant: string, over: Partial<RunOptions> = {}) =>
     pool.run(readRunOptions({ tenant, code: "export default 1", ...over }));
   /** A run that has begun and goes on until `end` is called. */
-  const held = async (tenant: string) => {
+  const held = async (tenant: string, limits: Limits = {}) => {
     const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const host = { wait: () => (began.resolve(), end.promise) };
-    const result = run(tenant, { code: "export default (_, host) => host.wait()", host, limits: { wallMs: 25_000 } });
+    const result = run(tenant, { code: "export default (_, host) => host.wait()", host, limits: { wallMs: 25_000, ...limits } });
     await began.promise;
     return { end: end.resolve, result };
   };
@@ -276,6 +276,86 @@ test("one that ends has its place until it is gone", time, async (t) => {
   assert.equal((await b).status, "ok");
   assert.equal(ready.exit?.signal, "SIGKILL");
   assert.equal(workers().length, 2);
+});
+
+/** Of `a`: one run at work and one for which its process has no heap. An idle process of `b`, and the spare one. */
+async function crowded(t: TestContext, { maxProcesses = 3, binary = workerBinary() } = {}) {
+  const all = open(t, { maxProcesses, maxRuns: 2 }, binary);
+  const { pool, run, held, spare } = all;
+  await run("b");
+  const limits = { heapMiB: 2048 };
+  const beside = await held("a", limits);
+  const next = run("a", { limits });
+  await spare();
+  assert.equal(pool.state.processes.size, 2);
+  const waiting = [...pool.state.runs].find((one) => one.process === undefined)!;
+  /** From now on it is to have a process that takes no other. */
+  const handBackTwice = () => {
+    waiting.handed = 2;
+    pool.update();
+  };
+  return { ...all, beside, next, waiting, handBackTwice };
+}
+
+test("a run that gets a process of its own waits for the end of the spare one too, and else takes it", time, async (t) => {
+  for (const retires of [true, false]) {
+    const { pool, beside, next, waiting, handBackTwice, started } = await crowded(t);
+    const before = started.length;
+    if (retires) pool.state.spare!.retire();
+    // It does not wait in one that is not up: the next test.
+    else await until(() => pool.state.spare!.isReady);
+    handBackTwice();
+    assert.equal(waiting.process === undefined, retires);
+    assert.equal(started.length, before);
+    assert.equal((await next).status, "ok");
+    beside.end();
+    assert.equal((await beside.result).status, "ok");
+    await pool.close(false);
+  }
+});
+
+test("a run that gets a process of its own does not wait in a spare one that may hang", time, async (t) => {
+  for (const maxProcesses of [3, 4]) {
+    await t.test(maxProcesses === 3 ? "that has the last place, and gives it up" : "while there is another place", async (t) => {
+      const { pool, beside, next, waiting, handBackTwice, started, spare } = await crowded(t, { maxProcesses, binary: ahead("silent") });
+      const hangs = await spare();
+      // Time stands still from here on.
+      clock(t);
+      const hanging = pool.state.spare;
+      handBackTwice();
+      assert.equal(waiting.process === undefined, maxProcesses === 3);
+      assert.equal(hangs.kills, maxProcesses === 3 ? 1 : 0);
+      assert.equal((await next).status, "ok");
+      assert.deepEqual([waiting.handed, waiting.neverUp], [3, 0], "it never was in that one");
+      if (maxProcesses === 3) {
+        // Nothing broke, so the next one does not wait for the ten seconds after that, which would never pass.
+        await until(() => pool.state.spare !== undefined && pool.state.spare !== hanging);
+        assert.equal(started.length, 5);
+      } else assert.equal(pool.state.spare, hanging);
+      beside.end();
+      assert.equal((await beside.result).status, "ok");
+      await pool.close(true);
+    });
+  }
+});
+
+test("a process for one run ends with it, also if the run cannot be sent", time, async (t) => {
+  const { pool, beside, next, handBackTwice } = await crowded(t);
+  // Or it would be ended first, and the run would wait for that.
+  await until(() => pool.state.spare!.isReady);
+  const start = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  const rejected = assert.rejects(next, { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  const old = [...pool.state.processes];
+  handBackTwice();
+  start.mock.restore();
+  await rejected;
+  const own = [...pool.state.processes].filter((process) => !old.includes(process));
+  assert.ok(own.every(({ state }) => state.wasEnded));
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+  await pool.close(false);
 });
 
 test("one that ends is given to nobody", time, async (t) => {
@@ -620,7 +700,7 @@ test("one that hangs in its start does not cost a worn-out process beside it its
   const { pool, run, started, spare } = open(t, { maxProcesses: 2 }, binary);
   const long = run("a", { limits: { wallMs: 100_000 } });
   const [worn] = pool.state.processes;
-  await until(() => worn!.isWornOut);
+  await until(() => worn!.isLeaving);
   writeFileSync(mark, "");
   pass(1000);
   const hangs = await spare();
@@ -632,7 +712,7 @@ test("one that hangs in its start does not cost a worn-out process beside it its
   // It comes from the place of that one, so nobody else has to make room.
   assert.equal((await result).status, "ok");
   assert.equal(started.length, 3);
-  assert.ok(worn!.leavingSince === Infinity && started[0]!.kills === 0);
+  assert.ok(worn!.state.leavingSince === Infinity && started[0]!.kills === 0);
   // It would never end its run, and time stands still.
   await started[0]!.kill();
   assert.equal((await long).status, "lost");
