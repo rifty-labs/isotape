@@ -9,7 +9,11 @@ use isotape_core::Lost;
 /// it before the line is out.
 static SAID: Mutex<bool> = Mutex::new(false);
 
-/// Says why the process will end soon. Allocates nothing: the lost thread may hold the lock of `malloc`.
+/// Call it before the first program begins, for [`say_lost`].
+pub fn get_ready() {}
+
+/// Says why the process will end soon. Allocates nothing once [`get_ready`] has run: the lost thread may
+/// hold the lock of `malloc`.
 pub fn say_lost(why: Lost) {
     let mut line = [0; 200];
     let mut rest = &mut line[..];

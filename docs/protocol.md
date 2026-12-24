@@ -127,7 +127,8 @@ stack is full just where V8 takes memory can stop all threads of the process. Th
 anything else but the line on descriptor 2, and the process ends after the same 10 seconds.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
-text for each. Only the first program that is lost counts.
+text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
+moment, for either.
 
 | Name | What the program did |
 |---|---|

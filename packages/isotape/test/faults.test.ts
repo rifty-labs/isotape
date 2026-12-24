@@ -264,7 +264,8 @@ test("a run that is lost with its process says what the process was lost to", ti
     "out-of-memory": { code: "export default () => 'a'.repeat(2 ** 28).replace(/a/g, 'bb')" },
     "array-too-long": { code: "export default () => 'a'.repeat(2 ** 28).split('')" },
     "stack-full": { code: "import { x0 } from 'names'", modules: { names: `${names.join("")}export let x26000` } },
-    "did-not-stop": { code: DEAF, limits: { wallMs: 200 } },
+    // Processor time, or on a busy machine it could be stopped before it gets there.
+    "did-not-stop": { code: DEAF, limits: { cpuMs: 100 } },
   };
   await Promise.all(
     Object.entries(ways).map(async ([name, way]) => {

@@ -22,7 +22,7 @@ use isotape_protocol::{
 use isotape_sandbox::{Closed, close_inherited};
 
 use crate::calls::{Calls, Late};
-use crate::end::{end, exit, say_lost};
+use crate::end::{end, exit, get_ready, say_lost};
 use crate::outbox::Outbox;
 
 /// How long the other runs may go on after a program that did not stop. docs/protocol.md has it too.
@@ -130,6 +130,7 @@ impl For {
 
 pub fn serve(lock_down: Lock, whom: For) -> ! {
     allow_reports();
+    get_ready();
     std::panic::set_hook(Box::new(|panic| {
         end(&format!(
             "this is a bug in isotape, please report it: {panic}"
