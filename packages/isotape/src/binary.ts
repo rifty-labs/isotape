@@ -8,7 +8,7 @@ export function workerBinary(): string {
   if (!["linux-x64", "darwin-arm64"].includes(`${platform}-${arch}`)) {
     throw new IsotapeError(
       "ISOTAPE_UNSUPPORTED_PLATFORM",
-      `There is no isotape worker for ${platform}-${arch}. Supported: linux-x64 with glibc, darwin-arm64 (macOS 15 or newer).`,
+      `There is no isotape worker for ${platform}-${arch}. Supported: linux-x64 with glibc, darwin-arm64 (macOS 15.8 or newer).`,
     );
   }
   const [debug, release] = ["debug", "release"].map((build) => {
