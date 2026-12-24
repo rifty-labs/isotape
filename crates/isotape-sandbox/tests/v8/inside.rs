@@ -34,9 +34,16 @@ fn start_v8() {
     v8::V8::initialize();
 }
 
+#[cfg(target_os = "linux")]
 fn random(bytes: &mut [u8]) -> bool {
     // SAFETY: the pointer and length describe `bytes`.
     unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) == bytes.len() as isize }
+}
+
+#[cfg(target_os = "macos")]
+fn random(bytes: &mut [u8]) -> bool {
+    // SAFETY: the pointer and length describe `bytes`. V8 asks for a few at a time.
+    unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) == 0 }
 }
 
 fn start_and_lock() {
@@ -239,8 +246,8 @@ fn out_of_memory_ends_the_process_in_the_way_of_v8() {
     );
 }
 
-/// Whoever starts V8 has to give it a source of random numbers, see the crate's
-/// documentation. If that is forgotten, V8 would quietly use the clock.
+/// On Linux whoever starts V8 has to give it a source of random numbers, see the crate's documentation.
+/// If that is forgotten, V8 would quietly use the clock. On macOS it takes them from the C library.
 fn no_entropy(_: &[String]) {
     let closed = close(&[]);
     start_v8();
@@ -252,6 +259,10 @@ fn no_entropy(_: &[String]) {
 
 fn random_numbers_from_the_clock_are_noticed() {
     let end = run("no_entropy", &[]);
+    if cfg!(target_os = "macos") {
+        // No clock and no file: `arc4random_buf`, which works under the lock.
+        return end.assert_ok("locked\nnot noticed\n");
+    }
     end.assert_forbidden("openat");
     let End { stdout, stderr, .. } = end;
     assert_eq!(stdout, "locked\n");

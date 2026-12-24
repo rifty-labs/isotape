@@ -35,7 +35,7 @@ jobs:
           node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --features isotape-worker/unlocked-for-tests -- -D warnings -D clippy::undocumented_unsafe_blocks
-      # The feature adds a program for tests on macOS. Here it has to take the lock like the other.
+      # The feature adds a program for tests where isotape has no sandbox. Here it has to take the lock like the other.
       - run: cargo test --locked --features isotape-worker/unlocked-for-tests
       # How deep a stack is depends on the compiler. A lost program has made a release build stand
       # still for ever where a debug build did not.
