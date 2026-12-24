@@ -113,8 +113,8 @@ What the baseline does:
   random numbers from, and that its `malloc` keeps small blocks for each thread. V8 by itself leaves that off, and a
   program that makes many small buffers is slower then. Whoever uses V8 can switch it on, so it is no merit of isotape
   and both sides have it, the line with the default flags too. The heap sizes come from there as well. So the two cannot
-  drift apart. Two of the flags make a program wait while V8 compiles its hot functions, for safety. Both sides pay for that, so **the
-  overhead does not show it**.
+  drift apart. Two of the flags make a program wait while V8 compiles its hot functions, for safety. Both sides pay for
+  that, so **the overhead does not show it**.
 - That price is on the line `bare V8, default flags`: the same baseline without isotape's flags. It keeps one of
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
