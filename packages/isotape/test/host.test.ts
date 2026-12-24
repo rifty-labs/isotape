@@ -261,6 +261,6 @@ test("a result over `valueBytes`, and an input that does not fit", time, async (
   await assert.rejects(run("a", { input, limits: { buffersMiB: 1 } }), {
     code: "ISOTAPE_INPUT_TOO_LARGE",
     message:
-      "The input does not fit into the program's memory: `limits.heapMiB` is 128, `limits.buffersMiB` is 1. Raise the one it needs.",
+      "The input does not fit into the program's memory: `limits.heapMiB` is 128, `limits.buffersMiB` is 1. Raise the one it needs. An array or object of 16 million entries and more does not fit whatever they are: split it.",
   });
 });

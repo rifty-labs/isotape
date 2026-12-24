@@ -293,12 +293,25 @@ export class WorkerProcess implements ChildOwner, Place {
   #tenant(name: string): number {
     let number = this.#tenants.get(name);
     if (number === undefined) {
-      // Who is forgotten gets a new number, and what was compiled under the old one is not used.
-      if (this.#tenants.size === TENANTS) this.#tenants.delete(this.#tenants.keys().next().value!);
+      if (this.#tenants.size >= TENANTS) this.#forgetTenant();
       number = this.#lastTenant = (this.#lastTenant % 0xffff_ffff) + 1;
       this.#tenants.set(name, number);
     }
     return number;
+  }
+
+  /**
+   * Who is forgotten gets a new number, and what was compiled under the old one is not used. Never one with a run
+   * here: the worker adds up by the number what the programs of a tenant hold.
+   */
+  #forgetTenant(): void {
+    const here = new Set<string>();
+    for (const run of this.#runs.values()) here.add(run.request.tenant);
+    for (const name of this.#tenants.keys()) {
+      if (here.has(name)) continue;
+      this.#tenants.delete(name);
+      return;
+    }
   }
 
   #text(source: string, place: number): Text {

@@ -744,6 +744,11 @@ pub(crate) mod tests {
         // A setup looks only at whether its end was early: it must not store what has not run.
         assert!(!began && finish.is_early());
         assert!(matches!(no_result(&finish), Outcome::InputTooLarge));
+        let of_a_setup = crate::setup::early(&finish);
+        assert!(matches!(
+            of_a_setup,
+            Outcome::Limit(isotape_protocol::Limit::Memory)
+        ));
         let (began, finish) = with_6_mib_left(|scope, control| {
             let began = control.attach(scope.thread_safe_handle()).is_some();
             take(10 << 20);

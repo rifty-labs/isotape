@@ -478,8 +478,9 @@ Whole numbers:
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
   isotape does not bound this yet. If you run hostile code, give the service a memory limit of its own, such
   as that of a container.
-- Starting from the state of an `environment` takes working memory that is not counted: about as much
-  again as the state itself, until your code starts.
+- Starting from the state of an `environment` takes working memory that is not counted, because your own setup
+  decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
+  runs is counted as without an `environment`.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
   for it. When programs have left more than 256 MiB, isotape replaces the process; for the runs in it
@@ -675,7 +676,11 @@ const result = await isotape.run({
 - **Memory.** Your service holds the state, and so does each process that has used it, until you `release` it;
   each run then takes its own copy inside its `heapMiB` and `buffersMiB`. Limits too small for that reject
   `ISOTAPE_BAD_OPTION` with the least that works. Loading the copy happens before the program starts: it
-  counts toward no time limit, and `usage` does not show it.
+  counts toward no time limit, and `usage` does not show it. V8 needs working memory for it, on top of those limits
+  and for each run that starts. For a few large strings, arrays of whole numbers and `ArrayBuffer`s that is less
+  than 1 MiB. For many small things it goes by their number: for millions of small objects, arrays or numbers we
+  measured up to 4 times the size of the state while it loads, and up to twice the size, for small
+  `ArrayBuffer`s, that stay until the run ends or the program lets go of them.
 - What setup computes from the clock or from randomness is the same in every run: a key from
   `crypto.getRandomValues` too, and every tenant can read it. The functions themselves (`Date.now`, `Math.random`,
   `performance.now`, `crypto.getRandomValues`) work afresh in each run, also where setup kept a reference. So
