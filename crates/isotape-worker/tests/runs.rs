@@ -867,46 +867,30 @@ fn a_message_too_large_for_malloc_is_refused_by_name() {
 fn without_the_lock_nothing_runs() {
     use std::os::unix::process::CommandExt;
 
-    let workers: &[&str] = &[
-        env!("CARGO_BIN_EXE_isotape-worker"),
-        // It goes on only where isotape has no sandbox at all.
-        #[cfg(feature = "unlocked-for-tests")]
-        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
-    ];
-    for worker in workers {
-        let mut command = service::command_for(worker);
-        // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
-        unsafe { command.pre_exec(refuse_seccomp) };
-        assert_refuses(command);
-    }
+    let mut command = service::command();
+    // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
+    unsafe { command.pre_exec(refuse_seccomp) };
+    assert_refuses(command);
 }
 
 /// macOS takes no second sandbox: here the first one allows everything, in an app it has rules.
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn without_the_lock_nothing_runs() {
-    let workers: &[&str] = &[
-        env!("CARGO_BIN_EXE_isotape-worker"),
-        // It goes on only where isotape has no sandbox at all.
-        #[cfg(feature = "unlocked-for-tests")]
-        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
-    ];
-    for worker in workers {
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.args(["-p", "(version 1)(allow default)", worker, "serve"]);
-        assert_refuses(command);
-    }
+    let worker = env!("CARGO_BIN_EXE_isotape-worker");
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.args(["-p", "(version 1)(allow default)", worker, "serve"]);
+    assert_refuses(command);
 }
 
-/// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in
-/// `isotape-worker-unlocked`.
+/// Where isotape has no sandbox yet. The other tests of the worker need one that runs, so they fail there.
 #[test]
 #[cfg(not(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 )))]
 fn without_the_lock_nothing_runs() {
-    assert_refuses(service::command_for(env!("CARGO_BIN_EXE_isotape-worker")));
+    assert_refuses(service::command());
 }
 
 /// The zone of the machine is none of a program's business, and the lock hides its file.

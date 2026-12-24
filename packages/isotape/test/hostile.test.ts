@@ -516,7 +516,8 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
 for (const attack of ["worn out", "goes on"]) {
   for (const how of ["dead", "silent"]) {
     test(`a starter that is ${how} ends a process as well whose program ${attack === "goes on" ? attack : "wore it out"}`, time, async (t) => {
-      const pool = new Pool(readPoolOptions({ maxProcesses: 2, maxRuns: 3, maxRunsPerTenant: 2 }), starterOf(attack));
+      const own = starterOf(attack);
+      const pool = new Pool(readPoolOptions({ maxProcesses: 2, maxRuns: 3, maxRunsPerTenant: 2 }), own);
       const all = () => [...pool.state.processes];
       t.after(async () => {
         const closed = pool.close(true);
@@ -532,7 +533,8 @@ for (const attack of ["worn out", "goes on"]) {
       const second = run("a");
       await until(() => all().every(({ isReady, runs }) => isReady && [...runs].every(({ start }) => start?.sent)));
       const old = all();
-      const [starter] = starters();
+      // Of this pool: one of a test before could still be about to end.
+      const starter = own.pid;
       if (how === "silent") {
         process.kill(starter!, "SIGSTOP");
         t.after(() => starters().includes(starter!) && process.kill(starter!, "SIGKILL"));
@@ -551,7 +553,7 @@ for (const attack of ["worn out", "goes on"]) {
       void run("a").catch(() => {});
       await until(() => all().length > 0 && all().every(({ isReady }) => isReady));
       assert.equal(pool.state.turns.tenants.get("a")!.running, 2);
-      assert.notEqual(starters()[0], starter);
+      assert.notEqual(own.pid, starter);
     });
   }
 }
