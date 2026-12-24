@@ -100,6 +100,9 @@ function clock(t: TestContext) {
   return { pass };
 }
 
+/** Every process that was told to end is gone. */
+const cleared = (pool: Pool) => until(() => [...pool.state.processes].every(({ isEnding }) => !isEnding));
+
 /** Time enough for what must not happen. */
 const quiet = async () => {
   for (let i = 0; i < 20; i++) await turn();
@@ -478,7 +481,7 @@ test("one that hangs in its start costs a tenant some seconds, and no run", time
   for (const maxProcesses of [2, 8]) {
     await t.test(`the tenant was there before, with places for ${maxProcesses}`, async (t) => {
       const { pass } = clock(t);
-      const { run, started, spare } = open(t, { maxProcesses }, ahead("silent"));
+      const { pool, run, started, spare } = open(t, { maxProcesses }, ahead("silent"));
       await run("a");
       const hangs = await spare();
       const results = [run("b"), run("b", { code: "export default 2" })];
@@ -498,6 +501,7 @@ test("one that hangs in its start costs a tenant some seconds, and no run", time
       assert.deepEqual((await Promise.all(results)).map((result) => result.status === "ok" && result.value), [1, 2]);
       assert.equal((await cancelled).status, "cancelled");
       assert.equal(started.length, 3, "one for both runs");
+      await cleared(pool);
       assert.equal(hangs.exit?.signal, "SIGKILL");
     });
 
@@ -516,6 +520,97 @@ test("one that hangs in its start costs a tenant some seconds, and no run", time
   }
 });
 
+test("one that the system does not end keeps no run waiting, of its tenant or of another", time, async (t) => {
+  const { pass } = clock(t);
+  const { pool, run, started, spare, hasSpare } = open(t, { maxRuns: 2, maxRunsPerTenant: 2 }, ahead("silent"));
+  await run("a");
+  const hangs = await spare();
+  hangs.staysOn = true;
+  // Two are in that one, and the others wait for their turn.
+  const results = ["b", "b", "b", "c", "c"].map((tenant) => run(tenant));
+  assert.equal([...pool.state.processes].find(({ domain }) => domain === "b")!.state.runs.size, 2);
+  pass(6000);
+  pass(1000);
+  assert.equal(hangs.kills, 1);
+  assert.ok((await Promise.all(results)).every(({ status }) => status === "ok"));
+  assert.equal(started.length, 4, "one more for each of the two tenants");
+  assert.ok(!hangs.hasEnded && pool.state.runs.size === 0);
+  // It still has its place, and nobody knows whether the next one would hang as well.
+  pass(11_000);
+  await quiet();
+  assert.ok(!hasSpare() && pool.state.processes.size === 4);
+  await hangs.kill();
+  await cleared(pool);
+  pass(10_000);
+  await spare();
+});
+
+test("runs that leave one that hung keep their order among those of their tenant", time, async (t) => {
+  const { pass } = clock(t);
+  const { pool, run, held, spare } = open(t, {}, ahead("silent"));
+  await run("a");
+  await spare();
+  // One process has no room for both.
+  const limits = { heapMiB: 2048 };
+  const first = held("b", limits);
+  const second = held("b", limits);
+  pass(6000);
+  pass(1000);
+  const { end, result } = await first;
+  assert.deepEqual([...pool.state.runs].map(({ process }) => process !== undefined), [true, false]);
+  end();
+  assert.equal((await result).status, "ok");
+  (await second).end();
+  assert.equal((await (await second).result).status, "ok");
+});
+
+test("one that says it is up costs no run if the service cannot write to it", time, async (t) => {
+  const { pass } = clock(t);
+  const hello = join(folder, "hello without a pipe");
+  writeFileSync(hello, Buffer.concat(new Session(() => undefined).hello().flat()));
+  const { binary, goOn } = heldBack("has no pipe", `cat '${hello}'; exec ${attacker("silent")}`);
+  const { pool, run, started, spare } = open(t, {}, binary);
+  watchStarts(t, (start) => void (start.lacksStdin = started.length === 2));
+  const { receive } = Session.prototype;
+  let heard = 0;
+  await run("a");
+  await spare();
+  const { child } = pool.state.spare!.state;
+  child.session.receive = function (...args) {
+    receive.apply(this, args);
+    heard++;
+  };
+  const result = run("b");
+  await goOn();
+  await until(() => heard > 0);
+  assert.ok(!child.isReady);
+  pass(6000);
+  pass(1000);
+  assert.equal((await result).status, "ok");
+  assert.equal(started.length, 3);
+});
+
+test("one that was ended because nothing was in it is not one that broke, also before it was up", time, async (t) => {
+  const { pass } = clock(t);
+  const { pool, run, held, started, spare } = open(t, { idleProcessMs: 3000 }, ahead("silent"));
+  // Its process stays, because something runs in it.
+  const { end, result } = await held("a");
+  pass(1000);
+  const hangs = await spare();
+  const cancel = new AbortController();
+  const cancelled = run("b", { signal: cancel.signal });
+  cancel.abort();
+  assert.equal((await cancelled).status, "cancelled");
+  pass(3000);
+  assert.equal(hangs.kills, 1);
+  await cleared(pool);
+  await run("a");
+  await spare();
+  assert.equal(started.length, 3);
+  end();
+  await result;
+});
+
 test("a run gets no second one after one that hung, however long it has to wait", time, async (t) => {
   const { pass } = clock(t);
   const { pool, run, held, started, spare, hasSpare } = open(t, { maxRuns: 1 }, ahead("silent"));
@@ -530,6 +625,7 @@ test("a run gets no second one after one that hung, however long it has to wait"
   const [waiting] = [...pool.state.runs].filter(({ request }) => request.tenant === "b");
   assert.ok(waiting!.process === undefined && waiting!.handed === 1 && waiting!.neverUp === 1);
   assert.ok(waiting!.start === undefined && waiting!.texts.length === 0, "it keeps nothing of that process");
+  await cleared(pool);
   pass(11_000);
   await quiet();
   assert.ok(!hasSpare());
@@ -542,7 +638,7 @@ test("a run gets no second one after one that hung, however long it has to wait"
 
 test("a run that waits after one that hung keeps the next one from all until it is cancelled", time, async (t) => {
   const { pass } = clock(t);
-  const { run, held, spare, hasSpare } = open(t, { maxRuns: 1 }, ahead("silent"));
+  const { pool, run, held, spare, hasSpare } = open(t, { maxRuns: 1 }, ahead("silent"));
   await run("a");
   await spare();
   const cancel = new AbortController();
@@ -551,6 +647,7 @@ test("a run that waits after one that hung keeps the next one from all until it 
   pass(6000);
   pass(1000);
   const { end, result: other } = await a;
+  await cleared(pool);
   pass(11_000);
   await quiet();
   assert.ok(!hasSpare());
@@ -563,7 +660,7 @@ test("a run that waits after one that hung keeps the next one from all until it 
 
 test("one that hung when a tenant had it is replaced after a while, as if nobody had", time, async (t) => {
   const { pass } = clock(t);
-  const { run, held, started, spare, hasSpare } = open(t, {}, ahead("silent"));
+  const { pool, run, held, started, spare, hasSpare } = open(t, {}, ahead("silent"));
   await run("a");
   await spare();
   const b = held("b");
@@ -571,6 +668,7 @@ test("one that hung when a tenant had it is replaced after a while, as if nobody
   pass(1000);
   // It has a process now and goes on, which keeps the next one from nobody.
   const { end, result } = await b;
+  await cleared(pool);
   pass(9000);
   await quiet();
   assert.ok(!hasSpare() && started.length === 3);
@@ -595,10 +693,11 @@ test("one that broke counts for that while also if its tenant has cancelled all 
       assert.equal(hangs.kills, 1);
       cancel.abort();
       assert.equal((await result).status, "cancelled");
-      await until(() => pool.state.processes.size === 1);
+      await cleared(pool);
       pass(9000);
       await quiet();
-      assert.ok(!hasSpare() && started.length === 2);
+      // If it was not cancelled by then, it was given to another one at once.
+      assert.ok(!hasSpare() && started.length === (isCancelledFirst ? 2 : 3));
       pass(1000);
       await spare();
     });
@@ -609,7 +708,7 @@ test("the while after one that hung begins when it is gone, however late that is
   // First, so that the starter goes on before the pool closes, also if the test fails.
   t.after(() => starters().forEach((starter) => process.kill(starter, "SIGCONT")));
   const { pass } = clock(t);
-  const { run, started, spare, hasSpare } = open(t, {}, ahead("silent"));
+  const { pool, run, started, spare, hasSpare } = open(t, {}, ahead("silent"));
   await run("a");
   const hangs = await spare();
   const result = run("b");
@@ -622,6 +721,7 @@ test("the while after one that hung begins when it is gone, however late that is
   assert.ok(!hangs.hasEnded);
   process.kill(starter!, "SIGCONT");
   assert.equal((await result).status, "ok");
+  await cleared(pool);
   pass(9000);
   await quiet();
   assert.ok(!hasSpare() && started.length === 3);

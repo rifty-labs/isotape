@@ -11,6 +11,10 @@ export class Start {
   stdin: Socket | undefined;
   /** How often the service gave the order to kill it. */
   kills = 0;
+  /** Whether the system does not end it when told to, as one that hangs in the kernel. `kill` here still does. */
+  staysOn = false;
+  /** Whether the service has no room for the pipe it would write to. */
+  lacksStdin = false;
   /** How many of its three pipes have come. */
   pipes = 0;
   exit: { readonly code: number | null; readonly signal: string | null } | undefined;
@@ -39,6 +43,7 @@ Starter.prototype.start = function (whom, asker) {
   for (const listener of [...listeners]) listener(seen);
   const heard: Asker = {
     piped: (name, pipe) => {
+      if (seen.lacksStdin && name === "stdin") return void pipe.destroy();
       seen.pipes++;
       if (name === "stdin") seen.stdin = pipe;
       asker.piped(name, pipe);
@@ -63,7 +68,7 @@ Starter.prototype.start = function (whom, asker) {
     },
     kill: () => {
       seen.kills++;
-      asked.kill();
+      if (!seen.staysOn) asked.kill();
     },
     keepsService: (keeps) => asked.keepsService(keeps),
   };
