@@ -129,6 +129,18 @@ test("a run is one message there and one back, in one write", time, async (t) =>
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
 });
 
+test("a new tenant's first run in a spare process that is up is sent in one write, and its next one too", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 2 });
+  const take = watch(t);
+  await run("a");
+  take();
+  await spareGreets(take);
+  await run("b");
+  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [1] });
+  await run("b");
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+});
+
 test("a call nobody awaits is one message, and the end of the run waits for none", time, async (t) => {
   const { run } = open(t);
   const take = watch(t);

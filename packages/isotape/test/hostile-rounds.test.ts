@@ -149,7 +149,12 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
         if (!isRight) wrong.push(`${token} gets the error ${name}: ${message}, ${code}, ${stack}`);
       }
       if (result.status === "cancelled" && !controller.signal.aborted) wrong.push(`${token} was not cancelled by anybody`);
-      if (result.status === "lost" && !/^[\x20-\x7e]{1,500}$/.test(result.reason)) wrong.push(`${token}: odd reason`);
+      if (result.status === "lost") {
+        // What isotape says, and behind it the line of the worker, which may be as long as docs/api.md says for `reason`.
+        const [, ours = "", its = ""] = /^(.*?)(?: Its last line: (.*))?$/s.exec(result.reason)!;
+        const isRight = /^[\x20-\x7e]{1,500}$/.test(ours) && /^[\x20-\x7e]{0,300}$/.test(its);
+        if (!isRight) wrong.push(`${token}: odd reason: ${JSON.stringify(result.reason.slice(0, 2000))}`);
+      }
       const { stdout, stderr } = result.output;
       const hasOutput = result.status !== "lost" && result.status !== "cancelled";
       if ((hasOutput || stdout + stderr !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {
