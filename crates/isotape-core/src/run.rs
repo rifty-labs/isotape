@@ -20,7 +20,7 @@ use crate::program::{Answer, Program};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 use crate::timers::{Callback, Timers};
-use crate::{Error, engine, guest_error, heap, host, threads, uncounted, watchdog};
+use crate::{Error, counts, engine, guest_error, heap, host, threads, uncounted, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -298,9 +298,10 @@ fn in_isolate(
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
     let context = match program.snapshot {
-        Some(_) => v8::Context::from_snapshot(scope, 0, Default::default())
-            .expect("a snapshot has a context at index 0"),
-        None => v8::Context::new(scope, Default::default()),
+        Some(_) => {
+            counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
+        }
+        None => counts::context(scope),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
     match program.snapshot {

@@ -7,7 +7,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
-import { left } from "./garbage.ts";
+import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { workers } from "./processes.ts";
 
@@ -119,6 +119,37 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     assert.deepEqual(take().sent.sort(), [...releases, "start", "start", ...(isShared ? ["text"] : ["text", "text"])]);
     t.mock.restoreAll();
   }
+});
+
+test("large bytes have one place in the service on their way in, and three on their way out", time, async (t) => {
+  const { isotape, run } = open(t);
+  const large = 1 << 20;
+  /**
+   * What `work` takes for arrays, in times `large`. A copy needs a place, so the usual ways to make one all show. One
+   * made piece by piece, or in memory that is no array's, does not.
+   */
+  const places = async (work: () => Promise<unknown>) => {
+    // Now, so that none comes while `work` goes on and gives places back. V8 frees them on another thread after a
+    // collection, and waits for that before the next one.
+    collect();
+    collect();
+    const before = process.memoryUsage().arrayBuffers;
+    await work();
+    // Beside the bytes there is what the pipe is read into, 64 KiB at a time.
+    return Math.round((process.memoryUsage().arrayBuffers - before) / large);
+  };
+  const value = async (input: unknown) => {
+    const code = `export default (x) => (x.length === undefined ? new Uint8Array(${large}) : x.length)`;
+    const result = await run("a", { code, input });
+    return result.status === "ok" ? result.value : result;
+  };
+  await value([]);
+  const input = new Uint8Array(large);
+  // The message.
+  assert.equal(await places(async () => assert.equal(await value(input), large)), 1);
+  // The pieces that the pipe gives, the message they make, and an array of the caller's own.
+  assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 3);
+  assert.equal(await places(() => isotape.shareBytes(input)), 1);
 });
 
 test("a host call is one message each way, and calls overlap", time, async (t) => {

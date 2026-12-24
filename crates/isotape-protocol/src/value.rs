@@ -376,6 +376,10 @@ impl<S: Source> Encoder<'_, S> {
     /// Appends `bytes` zeros for the source to write over, and says where.
     fn space(&mut self, bytes: usize) -> usize {
         let at = self.message.len();
+        if self.message.capacity() - at < bytes {
+            // Without room for the end, the message would grow, and be copied, once more for that.
+            self.message.reserve(bytes + ENDED_TAIL);
+        }
         self.message.resize(at + bytes, 0);
         at
     }
@@ -393,6 +397,10 @@ impl<S: Source> Encoder<'_, S> {
         Ok(())
     }
 }
+
+/// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing: two lengths, a flag
+/// and two times.
+const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> String {
