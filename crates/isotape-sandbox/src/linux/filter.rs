@@ -82,6 +82,8 @@ const SYS_SETXATTRAT: c_long = 463;
 const SYS_REMOVEXATTRAT: c_long = 466;
 const SYS_OPEN_TREE_ATTR: c_long = 467;
 const SYS_FILE_SETATTR: c_long = 469;
+/// What the kernel calls so. In the `libc` crate it is 0, because the C library here sets it by itself.
+const O_LARGEFILE: c_int = 0o100_000;
 
 fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
     use Rule::{Allow, AllowIf, Fail};
@@ -268,7 +270,7 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
         | libc::O_NONBLOCK
         | libc::O_NOFOLLOW
         | libc::O_DIRECTORY
-        | libc::O_LARGEFILE
+        | O_LARGEFILE
         | libc::O_NOCTTY
         | libc::O_NOATIME
         | libc::O_PATH;
@@ -386,11 +388,20 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
         libc::SYS_rt_sigqueueinfo,
         libc::SYS_rt_tgsigqueueinfo,
         libc::SYS_perf_event_open,
+        // What processes share by a key or a name. An id is a small number, and enough for the calls after the first.
         libc::SYS_shmget,
         libc::SYS_shmat,
+        libc::SYS_shmctl,
         libc::SYS_semget,
+        libc::SYS_semop,
+        libc::SYS_semtimedop,
+        libc::SYS_semctl,
         libc::SYS_msgget,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+        libc::SYS_msgctl,
         libc::SYS_mq_open,
+        libc::SYS_mq_unlink,
         // Another view of the machine, or another user.
         libc::SYS_unshare,
         libc::SYS_setns,

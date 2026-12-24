@@ -237,6 +237,9 @@ Every order has its answer, and that to an order to kill waits until the pipes o
 missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
+A starter that cannot lock itself says `{"unavailable":"…"}`, with what the system lacks, and ends without an answer to any
+order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`.
+
 **Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a
 line each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends
 the service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the
@@ -265,7 +268,10 @@ After the start only the service and the worker have them.
 - opening a file for writing, and the calls that make, change, move or remove one by its name;
 - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and those that
   send it a signal, but for SIGKILL and SIGABRT;
-- the calls for mounting, other namespaces, other users, and what root could do to the machine.
+- the calls for shared memory, semaphores and message queues with a key or a name;
+- the calls for mounting, other namespaces and other users;
+- those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
+  name, its log, swap, accounting, quotas and access to devices by port.
 
 This is a promise about these calls and not about what else leads to the same: a list of what is refused cannot give that.
 Known to stay open: it can start programs and read files, because the start of a worker is just that. Files show other

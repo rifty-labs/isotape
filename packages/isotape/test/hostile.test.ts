@@ -10,6 +10,7 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
+import { Session } from "../src/protocol/session.ts";
 import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
@@ -223,10 +224,12 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
     ["endless", 165_100, "ISOTAPE_SETUP_FAILED", /isotape ended the worker process\. The setup did not stop\. What the setup printed is lost\.$/],
   ];
   for (const [name, ms, code, message] of cases) {
+    const begun = performance.now();
     const { setup, gone } = start(name);
     await until(() => (name === "endless" ? setup.deadline !== Infinity : starts.at(-1)!.pid !== undefined));
     const rejects = assert.rejects(setup.result, { code, message });
-    for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
+    // Not late, however slow this machine is: nothing began before `begun`.
+    for (const early of [ms - 1_500, ms - 1_000]) setup.check(begun + early);
     assert.equal(starts.at(-1)!.kills, 0);
     for (const late of [ms, ms + 500]) setup.check(performance.now() + late);
     assert.equal(starts.at(-1)!.kills, 1);
@@ -387,12 +390,15 @@ for (const count of [1, 2]) {
 
 test("a run that is cancelled and then handed back is over", time, async (t) => {
   const run = open(t, "too late");
+  const starts = watchStarts(t);
+  const cancels = t.mock.method(Session.prototype, "cancel");
   const controller = new AbortController();
   const result = run({ signal: controller.signal });
   // It has to be sent, or the worker never hears of it.
-  await new Promise((resolve) => setImmediate(resolve));
+  await until(() => starts[0]!.pipes === 3);
   controller.abort();
   assert.equal((await result).status, "cancelled");
+  assert.equal(cancels.mock.callCount(), 1);
 });
 
 /** Each phase a process can be in, and when it says it is idle: at the wall limit of its run, or when it was cancelled. */

@@ -41,9 +41,9 @@ function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinar
     return { end: end.resolve, result };
   };
   const hasSpare = () => pool.state.spare !== undefined;
-  /** The process that stands ready now. */
+  /** The process that stands ready now. The system knows it already. */
   const spare = async () => {
-    await until(hasSpare);
+    await until(() => hasSpare() && started.at(-1)!.pid !== undefined);
     return started.at(-1)!;
   };
   /** It dies, and the pool has heard of it. */

@@ -1545,11 +1545,19 @@ fn starter(_: &[String]) {
     unsafe { isotape_sandbox::lock_starter(close(&[])) }.unwrap();
     started(&[]);
     let program = std::env::current_exe().unwrap();
-    let status = Command::new(program)
+    let status = Command::new(&program)
         .args(["--inside", "started"])
         .status()
         .unwrap();
     assert!(status.success(), "{status:?}");
+    // What a worker's own lock forbids ends it as if there were no other: by SIGSYS, with its line.
+    let worker = Command::new(&program)
+        .args(["--inside", "blocked_signal"])
+        .output()
+        .unwrap();
+    assert_eq!(worker.status.signal(), Some(libc::SIGSYS), "{worker:?}");
+    let said = String::from_utf8(worker.stderr).unwrap();
+    assert!(said.contains("the system call openat "), "{said}");
 }
 
 fn started(_: &[String]) {
@@ -1557,7 +1565,11 @@ fn started(_: &[String]) {
     // The system numbers processes below 2^22.
     let no_group = -(1_i64 << 23);
     let own = u64::from(std::process::id());
-    // The arguments would end in another error, if the call went through.
+    // Nor one for a process or thread, and nobody has made anything with this key.
+    let nobody = 1_u64 << 23;
+    let key = 0x7fff_fff1_u64;
+    // The arguments would end in another error, if the call went through, or change nothing. So those are not here by
+    // which root changes the machine itself, such as its clock: with some of them no argument is sure to be harmless.
     let refused = [
         (libc::SYS_socket, [1, 1, 0, 0, 0, 0]),
         (libc::SYS_socket, [2, 1, 0, 0, 0, 0]),
@@ -1568,31 +1580,95 @@ fn started(_: &[String]) {
         (libc::SYS_connect, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_bind, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_listen, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_accept, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_accept4, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_io_uring_setup, [1, 0, 0, 0, 0, 0]),
         (libc::SYS_creat, [0; 6]),
         (libc::SYS_truncate, [0; 6]),
+        (libc::SYS_rename, [0; 6]),
+        (libc::SYS_renameat, [none, 0, none, 0, 0, 0]),
         (libc::SYS_renameat2, [none, 0, none, 0, 0, 0]),
+        (libc::SYS_mkdir, [0; 6]),
         (libc::SYS_mkdirat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_rmdir, [0; 6]),
+        (libc::SYS_unlink, [0; 6]),
         (libc::SYS_unlinkat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_link, [0; 6]),
         (libc::SYS_linkat, [none, 0, none, 0, 0, 0]),
+        (libc::SYS_symlink, [0; 6]),
         (libc::SYS_symlinkat, [0, none, 0, 0, 0, 0]),
-        (libc::SYS_fchmodat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_mknod, [0; 6]),
+        (libc::SYS_mknodat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_chmod, [0; 6]),
         (libc::SYS_fchmod, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_fchmodat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_fchmodat2, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_chown, [0; 6]),
+        (libc::SYS_lchown, [0; 6]),
+        (libc::SYS_fchown, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_fchownat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_utime, [0; 6]),
+        (libc::SYS_utimes, [0; 6]),
+        (libc::SYS_futimesat, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_utimensat, [none, 0, 0, none, 0, 0]),
+        (libc::SYS_setxattr, [0; 6]),
+        (libc::SYS_lsetxattr, [0; 6]),
+        (libc::SYS_fsetxattr, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_removexattr, [0; 6]),
+        (libc::SYS_lremovexattr, [0; 6]),
+        (libc::SYS_fremovexattr, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_open_by_handle_at, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_ptrace, [16, none, 0, 0, 0, 0]),
         (libc::SYS_process_vm_readv, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_process_vm_writev, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_process_madvise, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_pidfd_getfd, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_pidfd_send_signal, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_kcmp, [nobody, nobody, 0, 0, 0, 0]),
+        (libc::SYS_tkill, [nobody, 0, 0, 0, 0, 0]),
+        (libc::SYS_rt_sigqueueinfo, [nobody, 0, 0, 0, 0, 0]),
+        (libc::SYS_rt_tgsigqueueinfo, [nobody, nobody, 0, 0, 0, 0]),
         (libc::SYS_perf_event_open, [0; 6]),
-        (libc::SYS_shmget, [0; 6]),
+        // What processes share by a key or a name. The number 2 asks how it is, and changes nothing.
+        (libc::SYS_shmget, [key, 0, 0, 0, 0, 0]),
+        (libc::SYS_shmat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_shmctl, [none, 2, 0, 0, 0, 0]),
+        (libc::SYS_semget, [key, 0, 0, 0, 0, 0]),
+        (libc::SYS_semop, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_semtimedop, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_semctl, [none, 0, 2, 0, 0, 0]),
+        (libc::SYS_msgget, [key, 0, 0, 0, 0, 0]),
+        (libc::SYS_msgsnd, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_msgrcv, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_msgctl, [none, 2, 0, 0, 0, 0]),
+        (libc::SYS_mq_open, [0; 6]),
+        (libc::SYS_mq_unlink, [0; 6]),
         (libc::SYS_unshare, [1, 0, 0, 0, 0, 0]),
         (libc::SYS_setns, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_chroot, [0; 6]),
+        (libc::SYS_pivot_root, [0; 6]),
         (libc::SYS_mount, [0; 6]),
+        (libc::SYS_umount2, [0; 6]),
+        (libc::SYS_open_tree, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_move_mount, [none, 0, none, 0, 0, 0]),
+        (libc::SYS_fsopen, [0; 6]),
+        (libc::SYS_fsconfig, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_fsmount, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_fspick, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_mount_setattr, [none, 0, 0, 0, 0, 0]),
+        // As a user or group this number stands for "as it is".
         (libc::SYS_setuid, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_setgid, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_setreuid, [none; 6]),
+        (libc::SYS_setregid, [none; 6]),
         (libc::SYS_setresuid, [none; 6]),
+        (libc::SYS_setresgid, [none; 6]),
+        (libc::SYS_setfsuid, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_setfsgid, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_setgroups, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_capset, [0; 6]),
+        (libc::SYS_add_key, [0; 6]),
+        (libc::SYS_request_key, [0; 6]),
         (libc::SYS_keyctl, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_bpf, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_quotactl, [none, 0, 0, 0, 0, 0]),
@@ -1609,6 +1685,7 @@ fn started(_: &[String]) {
         // Another signal than SIGABRT to a thread. No process has this number.
         (libc::SYS_tgkill, [none, none, 15, 0, 0, 0]),
         (libc::SYS_tgkill, [none, none, 9, 0, 0, 0]),
+        (libc::SYS_tgkill, [none, none, 31, 0, 0, 0]),
         // Another signal than SIGKILL, and one to a group. Never -1 here, which is every process of this user: if the
         // filter had a mistake, the test would end them all. No group has this number.
         (libc::SYS_kill, [own, 0, 0, 0, 0, 0]),
@@ -1670,6 +1747,8 @@ fn started(_: &[String]) {
         );
     }
     File::open("/dev/null").unwrap();
+    // As a C library may ask that knows files over 2 GiB only by O_LARGEFILE.
+    error(libc::SYS_openat, [descriptor, path, 0o100_000, 0, 0, 0]).unwrap();
     UnixStream::pair().unwrap();
     // The child ends by the one signal that is allowed.
     let mut child = Command::new("/bin/cat")
