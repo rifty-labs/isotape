@@ -7,6 +7,7 @@ use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 
 use crate::control::{Control, Finish};
 use crate::isolate::{self, RunIsolate};
+use crate::kept_text::KeptText;
 use crate::limits::Limits;
 use crate::modules::{self, Modules};
 use crate::outcome::GuestError;
@@ -18,8 +19,8 @@ use crate::{Error, counts, engine, ops, threads, uncounted, watchdog};
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
 pub struct Setup {
-    code: Text,
-    modules: Vec<(Text, Text)>,
+    code: KeptText,
+    modules: Vec<(Text, KeptText)>,
     limits: Limits,
 }
 
@@ -27,7 +28,7 @@ impl Setup {
     /// `code` is the source of an ES module. What it exports is not looked at.
     pub fn new(code: impl Into<Text>) -> Self {
         Self {
-            code: code.into(),
+            code: code.into().into(),
             modules: Vec::new(),
             limits: Limits::default(),
         }
@@ -35,7 +36,7 @@ impl Setup {
 
     /// Let it import `text` by this name.
     pub fn module(mut self, name: impl Into<Text>, text: impl Into<Text>) -> Self {
-        self.modules.push((name.into(), text.into()));
+        self.modules.push((name.into(), text.into().into()));
         self
     }
 
@@ -191,7 +192,7 @@ fn evaluate(
         .and_then(|()| ops::install(scope))
         .and_then(|()| uncounted::watch_late_names(scope))
         .expect("no code has run in this context yet that could make this fail");
-    scope.set_slot(Modules::new(&setup.modules));
+    scope.set_slot(Modules::new(&setup.modules, None));
 
     let nothing = Left::State;
     let Some(started) = control.attach(handle) else {

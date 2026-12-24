@@ -11,6 +11,7 @@ use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
 use crate::isolate::{self, RunIsolate};
+use crate::kept_text::{Base, KeptText};
 use crate::limits::Limits;
 use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
@@ -18,7 +19,6 @@ use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
 use crate::snapshot::Snapshot;
-use crate::text::Text;
 use crate::timers::{Callback, Timers};
 use crate::{Error, counts, engine, guest_error, heap, host, threads, uncounted, watchdog};
 
@@ -284,7 +284,7 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     drop(share);
 }
 
-/// The message `ended`. `None` if the run was given up meanwhile.
+/// The message `ended`, still to be sent. `None` if that was done, or the run was given up meanwhile.
 fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
@@ -313,7 +313,8 @@ fn in_isolate(
             .get_current_context()
             .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
     }
-    scope.set_slot(Modules::new(&program.modules));
+    let base = Base::of(program.snapshot.as_ref());
+    scope.set_slot(Modules::new(&program.modules, Some(base)));
     let mut body = Vec::with_capacity(SMALL);
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
@@ -356,9 +357,11 @@ fn in_isolate(
     )));
     let into = &mut body;
     let arguments = [input, host.into()];
-    let written = result(scope, program, &arguments, control).and_then(move |value| {
-        let most = program.limits.value_bytes;
-        codec::walk(scope, control, move |values| {
+    let most = program.limits.value_bytes;
+    let value = result(scope, program, &arguments, control);
+    let inside = &mut *scope;
+    let written = value.and_then(move |value| {
+        codec::walk(inside, control, move |values| {
             let value = values.own(value);
             Ended::ok(into, values, &value, most)
         })
@@ -371,9 +374,13 @@ fn in_isolate(
     let finish = control.finish();
     watchdog::forget(running);
     let finish = finish?;
+    let mut has_result = false;
     let ended = match written {
         _ if finish.is_early() => Ended::other(&mut body, no_result(&finish)),
-        Ok(ended) => ended,
+        Ok(ended) => {
+            has_result = true;
+            ended
+        }
         Err(End::Error(error)) => Ended::other(&mut body, Outcome::Error(error.as_text())),
         Err(End::TooLarge) => {
             Ended::other(&mut body, Outcome::Limit(isotape_protocol::Limit::Value))
@@ -383,6 +390,11 @@ fn in_isolate(
         }
     };
     running.complete(ended, &finish);
+    if has_result && let Some(usage) = finish.usage {
+        running.say_end(body);
+        modules::make_forms(scope, program.tenant, usage.cpu_ms);
+        return None;
+    }
     Some(body)
 }
 
@@ -438,7 +450,7 @@ fn result<'s>(
 /// a promise if there is an `await` at the top. `name` stands for the module in stack traces.
 pub(crate) fn begin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    code: &Text,
+    code: &KeptText,
     name: &str,
 ) -> Result<(v8::Local<'s, v8::Module>, v8::Local<'s, v8::Value>), End> {
     let module = modules::load_main(scope, code, name)?;

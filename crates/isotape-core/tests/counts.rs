@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use common::{Ended, model::Model, program, state, string};
-use isotape_core::{Counts, Program, counts};
+use isotape_core::{Counts, KeptText, Program, counts};
 
 /// Counts the pieces of memory with room for [`LARGE`] bytes.
 struct Counting;
@@ -64,6 +64,9 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         contexts: after.contexts - before.contexts,
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
         compiles: after.compiles - before.compiles,
+        forms_used: after.forms_used - before.forms_used,
+        forms_refused: after.forms_refused - before.forms_refused,
+        forms_made: after.forms_made - before.forms_made,
     };
     (cost, pieces)
 }
@@ -98,9 +101,43 @@ fn a_run_costs_what_is_written_here() {
         contexts_from_a_state: 1,
         // The state has the script's work in it.
         compiles: 1,
+        ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
+
+    // Texts that come again: `cost` waits for what is done after the end, too.
+    let texts = [
+        "import { one } from 'one'; export default one",
+        "export const one = 1",
+    ];
+    let texts = texts.map(KeptText::from);
+    let again = || {
+        let [code, module] = texts.clone();
+        Program::new(code)
+            .limits(common::small())
+            .module("one", module)
+    };
+    assert_eq!(cost(again(), "1"), (one_more, 0));
+    let makes = Counts {
+        forms_made: 2,
+        ..one_more
+    };
+    assert_eq!(cost(again(), "1"), (makes, 0));
+    let uses = Counts {
+        // The script of ours.
+        compiles: 1,
+        forms_used: 2,
+        ..plain
+    };
+    assert_eq!(cost(again(), "1"), (uses, 0));
+    assert_eq!(cost(again(), "1"), (uses, 0));
+    // V8 takes no form from another state, so none is offered. This one came for the first time.
+    let from_another = Counts {
+        compiles: 2,
+        ..from_a_state
+    };
+    assert_eq!(cost(again().snapshot(&state), "1"), (from_another, 0));
 
     // The value goes straight from the message into V8.
     let large = string(&"x".repeat(LARGE + 1));

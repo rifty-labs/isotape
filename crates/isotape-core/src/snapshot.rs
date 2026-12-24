@@ -1,6 +1,6 @@
 //! A stored state: what a setup left, in V8's own format, and what a program needs to start from it.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
 use isotape_protocol::Violation;
@@ -62,6 +62,11 @@ impl LeastLimits {
 }
 
 impl Snapshot {
+    /// The same for clones of this one only, for as long as it is kept.
+    pub(crate) fn address(&self) -> Weak<Vec<u8>> {
+        Arc::downgrade(&self.state)
+    }
+
     /// Takes the state out of the message `ended` of a setup.
     ///
     /// # Errors

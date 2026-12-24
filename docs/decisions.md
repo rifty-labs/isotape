@@ -18,3 +18,12 @@ differences.
 
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
 default pays a process per tenant; spare isolates are not shared between tenants.
+
+## 2026-12-24 What V8 compiled is kept in the process that compiled it, and nowhere else
+
+Manager and author. A worker keeps the compiled form of a program that comes again (V8 calls it a
+code cache). V8 trusts such bytes: of the text it compares little more than the length, and forged ones
+can make it do anything. So a form hangs on the text object it was made from and is never looked up;
+it belongs to one tenant, and is never sent, stored or shared. It does come from a process that ran
+guest code, but whoever could forge it has broken V8 there already and has every later run in that
+process anyway. Cost: each process compiles for itself, twice, and a form is lost with its process.

@@ -4,6 +4,7 @@ use isotape_protocol::{Code, DecodeError, EncodedValue};
 
 use crate::codec::{Maker, NoRoom};
 use crate::control::Control;
+use crate::kept_text::KeptText;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytesById;
 use crate::snapshot::Snapshot;
@@ -12,8 +13,9 @@ use crate::text::Text;
 /// A program and what it runs with. Cheap to clone.
 #[derive(Clone)]
 pub struct Program {
-    pub(crate) code: Text,
-    pub(crate) modules: Vec<(Text, Text)>,
+    pub(crate) code: KeptText,
+    pub(crate) modules: Vec<(Text, KeptText)>,
+    pub(crate) tenant: u32,
     pub(crate) host: Vec<Text>,
     /// `None`: `undefined`.
     pub(crate) input: Option<Input>,
@@ -70,11 +72,13 @@ pub enum Answer {
 }
 
 impl Program {
-    /// `code` is the source of an ES module.
-    pub fn new(code: impl Into<Text>) -> Self {
+    /// `code` is the source of an ES module. Give a clone of the same [`KeptText`] each time a program runs
+    /// again, and V8 need not compile it each time.
+    pub fn new(code: impl Into<KeptText>) -> Self {
         Self {
             code: code.into(),
             modules: Vec::new(),
+            tenant: 0,
             host: Vec::new(),
             input: None,
             limits: Limits::default(),
@@ -84,8 +88,23 @@ impl Program {
     }
 
     /// Let the program import `text` by this name.
-    pub fn module(mut self, name: impl Into<Text>, text: impl Into<Text>) -> Self {
+    pub fn module(mut self, name: impl Into<Text>, text: impl Into<KeptText>) -> Self {
         self.modules.push((name.into(), text.into()));
+        self
+    }
+
+    /// Who the program belongs to: any number, the same for two programs of one tenant. Without it, 0.
+    ///
+    /// What V8 compiled is kept for one program of a tenant at a time, see [`KeptText`]. So nobody can put
+    /// off that of others.
+    ///
+    /// ```
+    /// use isotape_core::Program;
+    /// let program = Program::new("export default 6 * 7").tenant(42);
+    /// # let _ = program;
+    /// ```
+    pub fn tenant(mut self, tenant: u32) -> Self {
+        self.tenant = tenant;
         self
     }
 

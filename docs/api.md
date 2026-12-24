@@ -3,8 +3,7 @@
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `WebAssembly`,
 resizable `ArrayBuffer`s and `Atomics.waitAsync` do not work yet; an error says so. Also not there yet: isotape does
-not watch how much memory a worker process keeps or how far it grows; and it keeps the
-source texts of programs, but not their compiled form, so each run compiles its own. For a first look, read the
+not watch how much memory a worker process keeps or how far it grows. For a first look, read the
 [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
@@ -749,6 +748,18 @@ nothing to free: the store has a fixed size, 8 MiB of source texts for each tena
 for the longest time leave it first. One that comes back is sent and compiled again. For `'shared-process'` see also
 [there](#placement).
 
+The compiled form is made after the second run of a text in a process, when you have the result already. It holds the
+functions that run had called; V8 compiles others when they are first called, in each run. So a program that runs once
+pays nothing for it.
+
+- **It is made only after a run** that ended `'ok'` and took at most 100 ms of processor time. For a longer one,
+  compiling is a small part.
+- **It is for one prepared environment**, or for none. If a text runs from another one twice in a row, that gets a new
+  form in place of the old. If it takes turns between two, there may be none.
+- **What it costs:** memory of the worker process, usually up to three times the source, and at most four times and
+  4 KiB. A text whose form would be larger has none. And processor time that no limit of a run counts: about as much as
+  the run itself took, once for each text, and for one text of a tenant at a time in each process.
+
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
 | `run({ tenant, code })` | isolate, heap, globals | the source and its compiled form | nothing |
@@ -928,8 +939,9 @@ Counts, not times. Tests hold the steps in V8, the messages and most of the copi
 raises one has to say why.
 
 In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
-nothing of them is used again. It compiles the program and each module it imports. A run without a prepared environment
-also compiles one short script of isotape's.
+nothing of them is used again. It compiles the program and each module it imports, unless their
+[compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
+short script of isotape's.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|

@@ -16,6 +16,11 @@ pub struct Counts {
     pub contexts_from_a_state: u32,
     /// Source texts of ours and of programs. What a program compiles by itself, as with `eval`, is not in it.
     pub compiles: u32,
+    /// Texts taken from what an earlier run compiled, instead of compiling them.
+    pub forms_used: u32,
+    /// Those V8 did not take. Each is in `compiles` too.
+    pub forms_refused: u32,
+    pub forms_made: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -23,6 +28,9 @@ static ISOLATES_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static COMPILES: AtomicU32 = AtomicU32::new(0);
+static FORMS_USED: AtomicU32 = AtomicU32::new(0);
+static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
+static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -32,6 +40,9 @@ pub fn counts() -> Counts {
         contexts: CONTEXTS.load(Relaxed),
         contexts_from_a_state: CONTEXTS_FROM_A_STATE.load(Relaxed),
         compiles: COMPILES.load(Relaxed),
+        forms_used: FORMS_USED.load(Relaxed),
+        forms_refused: FORMS_REFUSED.load(Relaxed),
+        forms_made: FORMS_MADE.load(Relaxed),
     }
 }
 
@@ -84,4 +95,35 @@ pub(crate) fn module<'s>(
 ) -> Option<v8::Local<'s, v8::Module>> {
     COMPILES.fetch_add(1, Relaxed);
     v8::script_compiler::compile_module(scope, source)
+}
+
+/// `source` has the form that an earlier run compiled. Also gives whether V8 took it; if not, it has compiled
+/// the text as always.
+pub(crate) fn module_from_a_form<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: &mut v8::script_compiler::Source,
+) -> (Option<v8::Local<'s, v8::Module>>, bool) {
+    let options = v8::script_compiler::CompileOptions::ConsumeCodeCache;
+    let reason = v8::script_compiler::NoCacheReason::NoReason;
+    let module = v8::script_compiler::compile_module2(scope, source, options, reason);
+    let is_taken = source
+        .get_cached_data()
+        .is_some_and(|form| !form.rejected());
+    match is_taken {
+        true => FORMS_USED.fetch_add(1, Relaxed),
+        false => {
+            FORMS_REFUSED.fetch_add(1, Relaxed);
+            COMPILES.fetch_add(1, Relaxed)
+        }
+    };
+    (module, is_taken)
+}
+
+/// What V8 has compiled of `module` until now.
+pub(crate) fn form(
+    scope: &v8::PinScope<'_, '_>,
+    module: v8::Local<v8::Module>,
+) -> Option<v8::UniqueRef<v8::CachedData<'static>>> {
+    FORMS_MADE.fetch_add(1, Relaxed);
+    module.get_unbound_module_script(scope).create_code_cache()
 }

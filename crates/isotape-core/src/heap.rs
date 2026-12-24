@@ -58,6 +58,12 @@ pub(crate) fn leave(say: impl FnOnce()) {
     CHANGED.notify_all();
 }
 
+/// Whether what live isolates may take is no more than half of the heap. Then the next run finds room for its share,
+/// unless many come at once or it asks for more than half.
+pub(crate) fn is_half_free() -> bool {
+    lock().taken <= SHARED_HEAP_BYTES / 2
+}
+
 /// A run's share of the heap of the process. V8 ends the process when a heap needs a page and there
 /// is none, so programs that could need more than there is must not run at the same time.
 ///
