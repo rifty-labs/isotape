@@ -130,7 +130,7 @@ unsafe fn copy_piece(from: NonNull<u8>, to: &mut [MaybeUninit<u8>]) {
 
 /// The system gives the pages when they are first written to, and zeros each. In pages of 4 KiB that takes longer than the
 /// copy, so this asks for pages of 2 MiB.
-fn get_in_large_pages(room: &mut [MaybeUninit<u8>]) {
+pub(crate) fn get_in_large_pages(room: &mut [MaybeUninit<u8>]) {
     #[cfg(target_os = "linux")]
     if room.len() >= LARGE_PAGES_FROM {
         let skipped = room.as_ptr().align_offset(PAGE);

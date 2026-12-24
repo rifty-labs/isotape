@@ -8,6 +8,7 @@ import {
   CALL_ROOM,
   type Ended,
   ENDED_ROOM,
+  findLongest,
   Kind,
   type Outcome,
   type Prepare,
@@ -27,7 +28,7 @@ import {
   writeStart,
 } from "./messages.ts";
 import { type SharedBytesId, writeValue } from "./value.ts";
-import { compose, HEADER_BYTES, type Long, MAX_U32 } from "./wire.ts";
+import { type Apart, compose, HEADER_BYTES, type Long, MAX_U32 } from "./wire.ts";
 
 /** Setup code has no output limit of its own; this is the default of a run. */
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
@@ -104,7 +105,7 @@ export type Put = (long: readonly Long[]) => readonly number[] | undefined;
  * A message larger than `MAX_BODY` is refused with `ValueError`, and nothing has changed then.
  */
 export class Session {
-  readonly #reader = new FrameReader();
+  readonly #reader = new FrameReader(findLongest);
   readonly #sharedBytesId: SharedBytesId;
   readonly #work = new Map<number, Work>();
   /** Runs that have ended, and whose threads are not back. No other one gets such an id. */
@@ -238,7 +239,7 @@ export class Session {
   receive(chunk: Buffer, deliver: (message: FromWorker) => void): void {
     if (this.#broken !== undefined) throw this.#broken.error;
     try {
-      this.#reader.receive(chunk, this.#limit, (kind, id, body) => deliver(this.#accept(kind, id, body)));
+      this.#reader.receive(chunk, this.#limit, (kind, id, body, apart) => deliver(this.#accept(kind, id, body, apart)));
     } catch (error) {
       this.#broken = { error };
       throw error;
@@ -283,7 +284,7 @@ export class Session {
     }
   };
 
-  #accept(kind: number, id: number, body: Buffer): FromWorker {
+  #accept(kind: number, id: number, body: Buffer, apart: Apart | undefined): FromWorker {
     switch (kind) {
       case Kind.hello:
         readHello(body);
@@ -310,14 +311,14 @@ export class Session {
         return { type: "back", run: id };
       case Kind.call:
         this.#stage = "of runs";
-        return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
+        return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body, apart) };
       case Kind.taken:
         this.#stage = "of runs";
         this.#expect(id);
         return { type: "taken", run: id, bytes: readTaken(body) };
       default: {
         this.#stage = "of runs";
-        const ended = this.#acceptEnded(id, body);
+        const ended = this.#acceptEnded(id, body, apart);
         const { outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent } = ended;
         // By name: for fields that are spread into an object V8 allocates again after every three.
         return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent };
@@ -325,10 +326,10 @@ export class Session {
     }
   }
 
-  #acceptCall(work: Work, body: Buffer): Call {
+  #acceptCall(work: Work, body: Buffer, apart: Apart | undefined): Call {
     if (work.calls.size >= work.hostCalls) throw new ProtocolError("too-many-calls");
     // The arguments of all calls in flight share one limit.
-    const call = readCall(body, work.valueBytes - work.callsSize);
+    const call = readCall(body, work.valueBytes - work.callsSize, apart);
     if (call.fn >= work.functions) throw new ProtocolError("unknown-call");
     if (work.calls.has(call.call)) throw new ProtocolError("call-in-use");
     work.calls.set(call.call, call.size);
@@ -337,11 +338,11 @@ export class Session {
     return call;
   }
 
-  #acceptEnded(id: number, body: Buffer): Ended {
+  #acceptEnded(id: number, body: Buffer, apart: Apart | undefined): Ended {
     const work = this.#expect(id);
     // It overtook the pieces of another one, which would stay in memory for good.
     if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
-    const ended = readEnded(body, work.valueBytes);
+    const ended = readEnded(body, work.valueBytes, apart);
     const { outcome } = ended;
     const { type } = outcome;
     if (

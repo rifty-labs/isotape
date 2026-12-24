@@ -64,7 +64,7 @@ nobody has written to costs next to nothing.
 |---|---|---|---|
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
-| 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
+| 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
@@ -76,7 +76,7 @@ string, or `2` and a double. The outcomes:
 
 | | Outcome | Content | Of |
 |---|---|---|---|
-| 0 | finished | the result, a value | run |
+| 0 | finished | the result, a value, which may begin with [its longest bytes](#the-longest-bytes) | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
 | 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
 | 3 | cancelled | | both, after `cancel` |
@@ -489,6 +489,8 @@ One tag byte, then the content. The kinds are the table "Values" in [api.md](api
 | 12 | shared bytes | varint id. Only to the worker |
 | 13 | `Uint8Array` in [the file](#the-file) | `u32` where it begins there, a multiple of 8; `u32` length, 65,536 or more; then bytes 0, up to an offset in the body that has the same remainder by 8 as the length. Only to a worker with a file |
 
+| 14 | [the longest bytes](#the-longest-bytes) | `u32` where their content begins in the body, a multiple of 8; `u32` length, 65,536 or more; then the value. Both 0: there are none. Only to the service, and only in front of the whole value |
+
 A **string** is a varint `units × 2 + wide`. Not wide: one byte a unit, Latin-1. Wide: if this offset in
 the body is odd, one byte 0; then UTF-16, two bytes a unit. At most 2²⁹−24 units, V8's own limit.
 
@@ -506,6 +508,21 @@ What readers check, in both languages with the same error name:
   message bounds that, so such a key is an error. The writers refuse one too.
 - **Keys.** `__proto__` and other names of `Object.prototype` are defined as own properties, never
   assigned. A key that comes twice has its last value at its first place, as in `JSON.parse`.
+
+### The longest bytes
+
+The service gets a message in pieces of 64 KiB, and has to put them somewhere before it can read the value. So the worker
+says in front where the longest `Uint8Array` in the value is, if one has 65,536 bytes or more. The service
+puts those into an `ArrayBuffer` of their own while they arrive, and that is what your code gets: they are copied
+once, a piece at a time, and not a second time as a whole.
+
+- The worker says it in front of every array, every object and every such `Uint8Array`, with zeros if there are no long
+  bytes. In front of other values it says nothing. The service also takes a value with nothing in front.
+- Among several, the first of the longest. The others are copied out of the message, as short ones are.
+- **It is said by the hostile side.** Memory is made only for a place inside the `total` that was allowed, and the place of
+  the bytes in the message is not made then: both together have at most 7 bytes more than the message. When the value is read, a `Uint8Array`
+  of this length must begin at this place, or the message is `bad-field`.
+- If the pipe cuts the message within its first bytes, before the length, the service takes the message as a whole and copies the bytes out of it.
 
 ### Size
 
@@ -563,7 +580,7 @@ Why like this:
 
 | | Writing | Reading |
 |---|---|---|
-| Service | value → message, once, and growth. Cutting copies nothing. Long bytes: value → [file](#the-file), once, or → message, once, without growth | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
+| Service | value → message, once, and growth. Cutting copies nothing. Long bytes: value → [file](#the-file), once, or → message, once, without growth | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once, but for [the longest bytes](#the-longest-bytes): pipe → where they stay, once |
 | Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body is over 128 MiB. Then body → V8's heap, once, but for long bytes and shared bytes: below. Long bytes in the file: file → the program's memory, once |
 
 On top of that:
@@ -573,6 +590,7 @@ On top of that:
   system hands out page by page. In the service it starts with 64 KiB; in the worker the core can
   give one that has room. In the service a small message is copied once more when it begins in a slab and
   does not fit into the rest of it.
+- **A message to the service of 4 MiB or more** is made in pages of 2 MiB, for the reason given for long bytes in the file below.
 - **The worker reads the pipe through a buffer of 16 KiB.** What it asks of the pipe in smaller pieces is
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **Long bytes that come in the message stay there.** A `Uint8Array` of 64 KiB or more is given to the program where it lies, if the rest

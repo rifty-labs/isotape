@@ -3,7 +3,7 @@ import { types } from "node:util";
 import { deserialize } from "node:v8";
 import { ProtocolError, ValueError } from "./errors.ts";
 import { HIGHEST_INDEX, isIndex, nameCharge } from "./names.ts";
-import { ALIGNED_FROM, byteLength, MAX_BODY, plainView, type Reader, TOO_LARGE, type Writer } from "./wire.ts";
+import { ALIGNED_FROM, byteLength, type Longest, MAX_BODY, plainView, type Reader, TOO_LARGE, type Writer } from "./wire.ts";
 
 const MAX_DEPTH = 100;
 /** V8's own limit for a bigint: 2^30 bits. */
@@ -27,6 +27,7 @@ export const Tag = {
   object: 11,
   sharedBytes: 12,
   bytesInFile: 13,
+  longInside: 14,
 } as const;
 
 /**
@@ -279,12 +280,27 @@ function makeBigInt(negative: boolean, words: Buffer): bigint {
 
 /**
  * Reads the one value of a message, which may take `most`, and says what it took. Everything in it
- * is new; nothing points into the message.
+ * is new or came apart; nothing points into the message.
  */
 export function readValue(reader: Reader, most: number): { readonly value: unknown; readonly size: number } {
   reader.most = most;
   const value = read(reader, 0);
   return { value, size: reader.size };
+}
+
+/** What a worker says in front of a value that may hold a long `Uint8Array`: where the longest is. */
+export function readLongest(reader: Reader): Longest | undefined {
+  if (reader.buffer[reader.position] !== Tag.longInside) return undefined;
+  reader.u8();
+  return reader.longest();
+}
+
+/** `readValue` for one that a worker sends. */
+export function readValueOfWorker(reader: Reader, most: number): { readonly value: unknown; readonly size: number } {
+  reader.expectLongest(readLongest(reader));
+  const read = readValue(reader, most);
+  if (!reader.foundLongest) throw new ProtocolError("bad-field");
+  return read;
 }
 
 function read(reader: Reader, depth: number): unknown {
@@ -321,7 +337,7 @@ function read(reader: Reader, depth: number): unknown {
     case Tag.bytes: {
       const bytes = reader.content();
       reader.charge(Charge.bytes + bytes.length);
-      return new Uint8Array(bytes);
+      return reader.isPart(bytes) ? new Uint8Array(bytes) : bytes;
     }
     case Tag.array: {
       if (depth === MAX_DEPTH) throw new ProtocolError("too-deep");

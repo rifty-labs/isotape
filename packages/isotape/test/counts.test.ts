@@ -233,7 +233,7 @@ test("shared bytes go to each process once, and a run that has them costs no mes
   }
 });
 
-test("large bytes have at most one place in the service on their way in, and three on their way out", time, async (t) => {
+test("large bytes have at most one place in the service on their way in, and two on their way out", time, async (t) => {
   const { isotape, run } = open(t);
   const large = 1 << 20;
   /**
@@ -260,8 +260,8 @@ test("large bytes have at most one place in the service on their way in, and thr
   const input = new Uint8Array(large);
   // The message, where they do not go to the worker by a file.
   assert.equal(await places(async () => assert.equal(await value(input), large)), process.platform === "linux" ? 0 : 1);
-  // The pieces that the pipe gives, the message they make, and an array of the caller's own.
-  assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 3);
+  // The pieces that the pipe gives, and the caller's array, which they go into.
+  assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 2);
   assert.equal(await places(() => isotape.shareBytes(input)), 1);
 });
 
@@ -302,6 +302,7 @@ test("a tenant's first run of a program is the same whether another tenant has r
     await run("b", program(2));
     assert.deepEqual(known, take());
     assert.deepEqual(known.sent, ["text", "start"]);
+    t.mock.restoreAll();
   }
 });
 
@@ -711,4 +712,56 @@ test("a signal that lives on, and cannot be let go of, keeps nothing of the runs
   const kept = await first();
   assert.equal(await left([kept]), 0);
   assert.equal(signal.aborted, false);
+});
+
+test("the longest array is copied once in the service, there and back, and not in one go", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const LENGTH = 3 * 2 ** 20 + 1;
+  const limits = { buffersMiB: 32 };
+  const input = new Uint8Array(LENGTH).fill(7);
+  // The first run starts the process, and before that nobody knows whether it has the file.
+  await run("a");
+
+  const made: ArrayBufferLike[] = [];
+  const { allocUnsafeSlow } = Buffer;
+  t.mock.method(Buffer, "allocUnsafeSlow", (size: number) => {
+    const buffer = allocUnsafeSlow(size);
+    made.push(buffer.buffer);
+    return buffer;
+  });
+  let copied: number[] = [];
+  const typed = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
+  const { set } = typed;
+  t.mock.method(typed, "set", function (this: Uint8Array, from: Uint8Array, at?: number) {
+    copied.push(from.length);
+    return set.call(this, from, at);
+  });
+  const isOnce = (array: Uint8Array, what: string) => {
+    const all = copied.reduce((sum, bytes) => sum + bytes, 0);
+    assert.ok(all >= LENGTH && all < LENGTH + 10_000, `${what}: ${all} bytes are copied`);
+    // The pipe gives 64 KiB at a time, and other runs have their turn in between.
+    assert.ok(Math.max(...copied) <= 2 ** 16, what);
+    assert.ok(array.length === LENGTH && array.buffer.byteLength === LENGTH && made.includes(array.buffer), what);
+    assert.ok(array.every((byte) => byte === 1), what);
+    copied = [];
+  };
+
+  const code = `export default () => ({ name: "Ω", bytes: new Uint8Array(${LENGTH}).fill(1) })`;
+  const result = await run("a", { code, limits });
+  assert.equal(result.status, "ok");
+  isOnce((result.status === "ok" && (result.value as { bytes: Uint8Array }).bytes) as Uint8Array, "a result");
+
+  let argument: Uint8Array | undefined;
+  await run("a", {
+    code: `export default (_, host) => host.take(new Uint8Array(${LENGTH}).fill(1))`,
+    host: { take: (bytes) => void (argument = bytes as Uint8Array) },
+    limits,
+  });
+  isOnce(argument!, "an argument");
+
+  // Into the file, by the system, or into the message where there is none.
+  const there = await run("a", { code: "export default (x) => x.length", input, limits });
+  assert.ok(there.status === "ok" && there.value === LENGTH);
+  const all = copied.reduce((sum, bytes) => sum + bytes, 0);
+  assert.ok(all < 10_000 || (all >= LENGTH && all < LENGTH + 10_000), `an input: ${all} bytes are copied`);
 });
