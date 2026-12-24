@@ -108,7 +108,7 @@ impl Session {
         !std::mem::replace(&mut self.leaving, true)
     }
 
-    /// Before [`Kind::WornOut`] is sent, with id 0 and an empty body: as [`leave`](Self::leave), but no
+    /// Before [`Kind::WornOut`] is sent, see [`write_worn_out`](crate::write_worn_out): as [`leave`](Self::leave), but no
     /// program was lost, nothing has a deadline, and what still comes may also run. False if this or that has been
     /// said already. After this the process may still leave.
     #[must_use]

@@ -67,7 +67,7 @@ nobody has written to costs next to nothing.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; wall and processor time in milliseconds, two doubles |
 | 20 | `leaving` | 0 | |
-| 21 | `worn-out` | 0 | |
+| 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts |
 | 23 | `back` | run | |
 
@@ -157,6 +157,17 @@ and the worker has no deadline: the runs that have begun have all the time of th
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
 for no more. The service ends the process as soon as nothing is left in it. If a program is lost
 later, `leaving` still comes, and the 10 seconds begin then.
+
+`worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
+of them together. It may have no program there any more, and the last bit may be another one's. Where the process is for all
+tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
+
+**Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants with runs in a
+process at a time have different ones. The worker adds up by it what a tenant's programs hold and what they have left. The
+service makes it from the tenant's name and a key that it chooses when it starts, 32 bits in all: so it needs no list of all
+that ever came, and a name says nothing about the number. Two names can give the same
+number, though hardly ever. If both tenants are in a process at a time, the second one gets the next free number there. So,
+just as rarely, a tenant has another number in another process, or when it has been away.
 
 **Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
 has read its `ended`, and `back` if that is to come, even if an answer to it is still being written: the worker drops what

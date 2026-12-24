@@ -110,7 +110,10 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
-    fn worn_out(&self);
+    ///
+    /// `by`: the [`tenant`](Program::tenant) whose programs have left the most of that kind, all together. Not always
+    /// that of the last program: a tenant can see to it that somebody else brings the last bit.
+    fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
     /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
@@ -287,6 +290,10 @@ impl Running {
         }
     }
 
+    pub(crate) fn tenant(&self) -> u32 {
+        self.control.memory.tenant()
+    }
+
     /// Its thread cannot go on.
     pub(crate) fn lose(&self, why: Lost) {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
@@ -303,8 +310,8 @@ impl Running {
 
     /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
     /// for no more.
-    pub(crate) fn wear_out(&self) {
-        heap::leave(|| self.outlet.worn_out());
+    pub(crate) fn wear_out(&self, by: u32) {
+        heap::leave(|| self.outlet.worn_out(by));
     }
 
     /// The end of a program whose thread is not back.
@@ -396,8 +403,16 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other.
-    if malloc::too_much_left() || pages::too_much_code_left() {
-        running.outlet.worn_out();
+    let by = if malloc::too_much_left() {
+        Some(malloc::who_left_the_most())
+    } else if pages::too_much_code_left() {
+        Some(pages::who_left_the_most_code())
+    } else {
+        None
+    };
+    if let Some(by) = by {
+        // If nobody is found, it has been given back meanwhile.
+        running.outlet.worn_out(by.unwrap_or(running.tenant()));
     }
     drop(share);
 }
@@ -807,8 +822,9 @@ pub(crate) mod tests {
             // has gone on.
             _ = self.0.send("leaving");
         }
-        fn worn_out(&self) {
-            self.0.send("worn out").unwrap();
+        fn worn_out(&self, by: u32) {
+            let said = if by == 7 { "worn out by 7" } else { "worn out" };
+            self.0.send(said).unwrap();
         }
         fn ended(&self, _: Vec<u8>) {
             self.0.send("ended").unwrap();
@@ -880,7 +896,7 @@ pub(crate) mod tests {
             static OURS: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
         }
         fn say_so(_: &str) -> ! {
-            OURS.with_borrow(|running| running.as_ref().unwrap().outlet.worn_out());
+            OURS.with_borrow(|running| running.as_ref().unwrap().outlet.worn_out(0));
             loop {
                 std::thread::park();
             }
@@ -927,7 +943,7 @@ pub(crate) mod tests {
                     RunIsolate::new(&Program::new(""), running.clone())
                 });
             drop(isolate);
-            running.outlet.worn_out();
+            running.outlet.worn_out(0);
         });
         assert_eq!(hears.recv(), Ok("worn out"));
     }
@@ -1036,7 +1052,7 @@ pub(crate) mod tests {
         impl Outlet for End {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
             fn leaving(&self, _: Lost) {}
-            fn worn_out(&self) {}
+            fn worn_out(&self, _: u32) {}
             fn ended(&self, body: Vec<u8>) {
                 self.0.send(body).unwrap();
             }
@@ -1093,13 +1109,14 @@ pub(crate) mod tests {
     }
 
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
-    /// one has left: maybe no other comes.
+    /// one has left: maybe no other comes. The one who left the most is named, and not who brought the last bit.
     #[test]
     fn code_that_stays_wears_the_process_out() {
         if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
             return;
         }
         let filled = on_a_thread(|_| {
+            let _account = malloc::Owner::enter(Arc::new(malloc::Account::of(7)));
             let _pages = pages::Owner::enter(Budget::new(0));
             pages::reserved_for_code(0x50 << 36, pages::MOST_CODE_LEFT);
         });
@@ -1113,7 +1130,7 @@ pub(crate) mod tests {
         // As much as may be left, and this one leaves nothing.
         assert_eq!(all_said("export default 1"), ["ended"]);
         let leaves_some = pages::tests::calls(1500);
-        assert_eq!(all_said(&leaves_some), ["ended", "worn out"]);
+        assert_eq!(all_said(&leaves_some), ["ended", "worn out by 7"]);
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
@@ -1286,7 +1303,7 @@ pub(crate) mod tests {
             assert_eq!(why, Lost::DidNotStop);
             self.said.send(Said::Leaving(self.name)).unwrap();
         }
-        fn worn_out(&self) {
+        fn worn_out(&self, _: u32) {
             panic!("nothing was left behind");
         }
         fn ended(&self, body: Vec<u8>) {
@@ -1389,7 +1406,7 @@ pub(crate) mod tests {
             fn leaving(&self, _: Lost) {
                 self.0.send(Said::Leaving("takes")).unwrap();
             }
-            fn worn_out(&self) {}
+            fn worn_out(&self, _: u32) {}
             fn ended(&self, body: Vec<u8>) {
                 take(600 << 20);
                 self.0.send(Said::Ended("takes", body[0])).unwrap();
