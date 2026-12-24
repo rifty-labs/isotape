@@ -263,21 +263,37 @@ test("a tenant has one number for as long as it has a run, also if all its texts
   assert.deepEqual([sent.includes("text"), tenants], [true, [1]]);
   goesOn.end();
   await goesOn.result;
+  // With neither a text nor a run it is forgotten.
+  await run("a", { code: `export default 1; //${"x".repeat(9 << 20)}` });
+  take();
+  await run("a");
+  assert.notDeepEqual(take().tenants, [1]);
 });
 
-test("very many tenants with tiny texts are forgotten, and so are some with long names", { timeout: 120_000 }, async (t) => {
-  const { run } = open(t, { placement: "shared-process" });
-  const tiny = { code: "" };
-  const all = 64 * 2 ** 20;
-  // The smallest text counts 4 KiB, and what is kept of its tenant is less.
-  for (const [count, name] of [[all / 4096 + 100, ""], [40, "x".repeat(2 ** 20)]] as const) {
+test("very many tenants with tiny texts do not stay, nor do those with long names", { timeout: 120_000 }, async (t) => {
+  // The least one counts: 4 KiB, and its name, two bytes a letter.
+  for (const [name, least] of [["", 4096], ["x".repeat(1 << 20), 2 << 20]] as const) {
+    const { run } = open(t, { placement: "shared-process" });
+    const most = (64 << 20) / least;
     const take = watch(t);
-    const names = Array.from({ length: count }, (_, i) => `${name}${i}`);
-    await Promise.all(names.map((tenant) => run(tenant, tiny)));
-    const released = take().sent.filter((kind) => kind === "release").length;
-    console.log(count, released);
+    await Promise.all(Array.from({ length: most + 100 }, (_, i) => run(`${i}${name}`, { code: "export default 1" })));
+    const left = take().sent.filter((kind) => kind === "release").length;
+    assert.ok(left >= 100 && left < 100 + most / 10, `${left}`);
     t.mock.restoreAll();
   }
+});
+
+test("a list of modules with one text under very many names is not kept", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  const modules = Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`m${i}`, ""]));
+  await run("a", { modules });
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  for (let i = 0; i < 20; i++) assert.equal((await run(`tenant ${i}`, { code: "export default 1", modules })).status, "ok");
+  await left([]);
+  // All 20 lists would be 15 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 8, `${grown} MiB`);
 });
 
 test("a process keeps 64 MiB of texts of all tenants; the one not used for longest leaves first", time, async (t) => {

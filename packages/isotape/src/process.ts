@@ -20,8 +20,8 @@ export const SEND_MS = 30_000;
 
 /**
  * What a process knows of a tenant, for as long as it has a text or a run there. So the store and the places bound how
- * many there are, and all runs that go on at a time have the same number. Texts are not shared between tenants: from the time of a first run one could tell
- * whether another tenant runs the same program.
+ * many there are, and all runs of one that go on at a time have the same number. Texts are not shared between tenants:
+ * from the time of a first run one could tell whether another tenant runs the same program.
  */
 export interface Tenant {
   readonly name: string;

@@ -265,6 +265,8 @@ export function watchSteps(t: TestContext): Seen {
   const pools = new Set<Pool>();
   const released = new Map<Held, Pool>();
   const stuck = new WeakMap<WorkerProcess, Stuck>();
+  /** The texts of each process when it was last seen, by their ids. */
+  const textIds = new Map<WorkerProcess, { readonly pool: Pool; readonly ids: readonly number[] }>();
   /** Whose each process of the system is, from when it was given to a tenant. */
   const owners = new WeakMap<Child, WorkerProcess>();
   /** What the pool went by in its last step. */
@@ -304,6 +306,16 @@ export function watchSteps(t: TestContext): Seen {
       if (held.state.isHeld) continue;
       released.delete(held);
       if (pool.ids.isUsed(held.id)) tell("a state or shared bytes are let go, and their id is not free");
+    }
+    for (const [process, { pool: owner, ids }] of textIds) {
+      if (owner !== pool || processes.has(process)) continue;
+      textIds.delete(process);
+      // Another has none of them so soon: each id taken is the next higher one.
+      if (ids.some((id) => pool.ids.isUsed(id))) tell("a process is gone, and the ids of its texts are not free");
+    }
+    for (const process of processes) {
+      const ids = [...process.state.tenants.values()].flatMap(({ texts }) => [...texts.values()].map(({ id }) => id));
+      textIds.set(process, { pool, ids });
     }
     for (const process of pool.state.processes) {
       const { fullSince, runs, wasEnded } = process.state;
