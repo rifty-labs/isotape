@@ -93,9 +93,8 @@ service kills the process, and the runs it was meant for reject with `ISOTAPE_WO
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
-between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, Linux
-kills it when the starter ends, which the end of the service brings about: see [the starter](#the-starter). macOS has
-nothing like it, and such a process may live on.
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the
+end of the service still ends it, by way of [the starter](#the-starter).
 
 **The process** is started by [the starter](#the-starter) as `isotape-worker serve`: this protocol in on descriptor 0
 and out on 1, an environment of only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of
@@ -233,10 +232,12 @@ Why like this:
 
 ## The starter
 
-On Linux the service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
+The service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
-give another one.
+give another one. They alone also say `start <program> <MiB> <file>`, which stands in for half of the machine's memory
+and for the system's level, see "Memory" below; the file may be left out. MiB that are no number end the starter with a
+line that says so, and so do any on Linux.
 
 **Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
 service counts the numbers up and uses none again.
@@ -253,15 +254,34 @@ else than these orders, such as the number of a worker that is there, ends it wi
 A starter that cannot lock itself says `{"unavailable":"…"}`, with what the system lacks, and ends without an answer to any
 order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`.
 
-**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a
-line each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends
-the service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the
-way one Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are
-Node's own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could
-not take one, for want of descriptors, the worker is killed; also if the system refuses to send one, because the
-processes of the user have too many on the way. The service sees that a pipe is missing.
+**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line
+each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends the
+service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the way one
+Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are Node's
+own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could not take
+one, for want of descriptors, the worker is killed; also if the system refuses to send one, because the processes of the
+user have too many on the way. The service sees that a pipe is missing. On macOS Node closes the whole socket if it has no descriptor left, and the starter ends,
+with all workers. So the service opens a file there for each of the three pipes before a start, to keep their place, and
+tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
-`{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived.
+`{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
+`"memory":bytes` too if the starter killed the worker for having that much. If macOS does not say what a worker has, the
+starter ends with an error, and its workers with it.
+
+**Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
+(`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
+system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
+one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
+with 64 MiB of shared bytes that 1, 4 and 12 runs only read, a worker seems to have 143, 337 and 858 MiB. On GitHub's
+Macs with 14 GiB the level rose when one process really held 6.75 to 7.75 GiB. Of `ri_phys_footprint` and `ri_resident_size`
+the larger one counts: a process can take pages out of the first and go on using them (`MADV_FREE_REUSABLE`), and the
+second has no compressed ones. So one that has much of both kinds can hold up to twice what counts, by the kernel's
+source; the sum of the two would count most pages twice. Neither has a page that the process holds and cannot reach at
+the moment: one it made inaccessible (`mprotect`), mapped again and did not touch, or sent to itself in a Mach message.
+All of them come back whole, so code that has broken out of V8 can hide memory in this way (#101). While the service
+stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
+The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
+On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
 parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
@@ -273,7 +293,9 @@ After the start only the service and the worker have them.
 
 - The service ends in any way: the orders end, and the starter kills all workers and exits.
 - The starter ends in any way: on Linux the system kills each worker (`PR_SET_PDEATHSIG`, set before the worker is a program,
-  and again by itself). The service lets what they had said arrive and gives up their runs. The next start brings a new starter.
+  and again by itself). On macOS nothing does: the service closes the input of each worker, which ends it, and its other
+  pipes a second later, because a worker that a program has taken over need not end. The service lets what they had said
+  arrive and gives up their runs. The next start brings a new starter.
 
 **What is refused to it**, and to what it starts. On Linux a filter on system calls answers these with an error:
 
@@ -299,9 +321,9 @@ So a worker starts with more rights than a guest may have. It puts on the strict
 byte from the service, and says `hello` only after that. If the lock fails, it says `hello` and `unavailable`, and ends
 with everything unread.
 
-**On macOS** there is no starter yet, and the service starts each worker itself, with `spawn` of Node. The system
-chooses between the two, not what fails: on Linux a starter that cannot run is an error. A sandbox cannot be put on
-twice there, so a starter would have none, or its workers could not put on theirs.
+**On macOS** the starter refuses itself nothing of this list. What a process starts there inherits its sandbox, and a
+sandbox cannot be put on twice: its workers could not put on theirs. Only the environment is erased, and there is no
+core dump. It also stays the only one that can end a worker that was taken over.
 
 ## Values
 

@@ -2,9 +2,9 @@
 
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
-does not work yet; an error says so. Also not there yet: isotape does not watch how much memory a worker process
-has in all or how far it grows; and it keeps the source texts of programs, but not their compiled form, so each run
-compiles its own. For a first look, read the [README](../README.md).
+does not work yet; an error says so. Also not there yet: isotape has no limit for the memory of a whole worker
+process, only a last resort [on macOS](#macos); and it keeps the source texts of programs, but not their compiled
+form, so each run compiles its own. For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -440,9 +440,11 @@ call open and wait for the time to run out. Do not bill anybody on them.
   the default placement.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
-  system ended it. Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. In
+  system ended it. Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
+  ended it because a [Mac was short of memory](#macos): then `reason` says that too, something else may have filled the
+  machine, and a repeat may succeed. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
-  `alone: true` says that it was this program or the operating system.
+  `alone: true` says that it was no other program in that process.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
   Repeat it only if they can bear a second call, and only once: a program that crashes its process does so
   every time.
@@ -851,7 +853,8 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   not toward the 256 MiB of [working memory](#limits) or the 2 GiB of all programs in a process. So a program that
   writes all over them uses up to `byteLength` more memory than its limits say, once for each handle you give it,
   in whole memory pages; plan for it. What it makes out of them, such as with `slice()`, counts toward
-  `buffersMiB`, as always.
+  `buffersMiB`, as always. On macOS they count for each run toward what [a whole process](#placement) may have when the
+  machine is short of memory.
 - **Make handles ahead of time,** not one for each host call. A process gets the bytes before the first
   run there that needs them, and that run's time does not start until they are there. If a host function is the
   first to return them, the program runs already: sending them counts toward its `wallMs`.
@@ -909,7 +912,8 @@ next `input`.
   needs no root and no user namespaces. On Linux it is a filter on system calls (seccomp) that a process
   puts on itself, which ordinary containers allow, and the [starter](#life-cycle) locks itself too, as far as
   its work allows. On macOS it is the one browsers use there, and
-  [weaker](#macos) than on Linux. Where a lock cannot be set up, `run` rejects
+  [weaker](#macos) than on Linux. Also, code that has broken out of V8 can use up the memory of a Mac: it can hide it from
+  the [last resort](#macos) there. On Linux a memory limit of your container stops that. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
@@ -950,14 +954,26 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
-- On Linux one small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
-  Should it be killed, all of them end with it. No program runs in it and no worker can reach it. Two `Isotape`s have
-  one each.
+- **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
+  Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
+  counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
+  have more than 16 GiB. As long as the machine has enough, nothing happens. When it is full, of this process or of
+  something else, such a process is ended, and in `'shared-process'` every tenant's runs in it resolve `'lost'`. So if one
+  tenant's runs may take that much together, it can do this to all others again and again. Lower `maxRuns`,
+  `maxRunsPerTenant` and the limits to make it rare. As an estimate, add up for each run its `heapMiB`, its `buffersMiB` and
+  the `byteLength` of each handle it uses, each handle once more for the process, and the rest of what a process takes, see
+  [memory to plan for](#isotape). That is no guarantee: buffers that a program has let go can leave memory behind that no
+  limit counts yet, several times its limits ([#57](https://github.com/rifty-labs/isotape/issues/57)). In the
+  default placement a tenant can lose its process too when another one has filled the machine, but only if its own runs
+  alone seem to have more than half.
+- One small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
+  Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
+  and no worker can reach it. Two `Isotape`s have one each.
 - The starter starts one worker after another. So the first process of a tenant may wait until those of others have
   started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
   the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
   process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
-  it the workers of all tenants.
+  it the workers of all tenants, with the same exception on macOS.
 
 ### macOS
 
@@ -968,10 +984,32 @@ network, new programs, reading or signalling other processes. It is weaker in th
   [versions of macOS](#versions-of-macos).
 - It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
   rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
-- If a program has broken out of V8 *and* your service dies, or the thread of Node its `Isotape` is in ends, the
-  worker process may live on. It still cannot open files or connections, but it can use processor time and
-  memory until you end it. On Linux the kernel ends it.
-- Such a program can learn how many groups of processes the system runs and how many processes are in each,
+- **Ending with your service.** If your service dies in any way, the [starter](#life-cycle) ends all worker
+  processes, also one with a program that has broken out of V8. But if the starter is killed too, or alone, nobody
+  ends such a worker. It still cannot open files or connections, but it uses processor time and memory until you end
+  it (`isotape-worker serve` in `ps`). All other workers end by themselves when their pipes close. On Linux the
+  kernel ends every worker with the starter.
+- **The starter has no lock of its own**, because a process that starts from inside a sandbox cannot set up its own.
+  It runs no program and reads nothing a program has written. On Linux it is locked as far as its work allows.
+- **A last resort against a process that takes too much memory.** The starter looks at the memory of each worker four times a second,
+  but not while your service stands still with many starts under way. It ends one that has more than half of what the
+  machine has, if macOS also reports that the machine is short of memory. The runs in it resolve `'lost'`, a
+  `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says "The machine is short of memory". It is no
+  limit to plan with: use [`limits`](#limits) for that, and see [Placement](#placement) for honest runs that have much
+  together. Until macOS reports it, a process can have more, and
+  many processes together can have more than the machine has. On Linux nobody looks yet: there only a limit of the
+  container holds, if you set one.
+- **Code that has broken out of V8 can hide memory from this,** with one call. So this helps against code that takes much
+  without care, not against code that knows of it. No program inside V8 can. But code that runs natively in
+  the worker process can put memory where neither of the two numbers isotape asks for shows it, and so fill the memory of the machine
+  until the system or you step in ([#101](https://github.com/rifty-labs/isotape/issues/101)). If your service has to
+  exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.
+- **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
+  process fails to start, as on Linux. isotape has to try that ahead here, with 11 files, because Node would close its connection to the
+  starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it,
+  and all worker processes of that `Isotape` end: their runs end as [when the starter ends](#life-cycle), and the reason names the limit.
+  With Node's `--permission`, let your service read `/dev/null`: isotape tries with that file, and no worker process starts without.
+- A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
   and stacks, on the machine.
@@ -1018,16 +1056,16 @@ export interface CloseOptions {
 ```
 
 - **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive.
-- **The starter.** On Linux the first worker process brings another small one with it, which starts all workers of this
-  `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one the system copies
+- **The starter.** The first worker process brings another small one with it, which starts all workers of this
+  `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one, Linux copies
   the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this
-  once and not for each worker. The starter never sees a program, an input or a result, stays until
-  `close()`, and does not keep your service alive. If it ends, all its workers end: their runs
+  once and not for each worker. On macOS the starter is needed to end
+  the workers. The starter never sees a program, an input or a result, stays until
+  `close()`, and does not keep your service alive. If it ends, all its workers end ([on macOS](#macos) with one exception): their runs
   resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
   run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
   you no longer need keeps its starter until you `close` it. If the starter is killed while your service is process 1 of a
-  container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`. On macOS
-  there is no starter yet: your service starts each worker itself, and stands still for that.
+  container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
@@ -1037,12 +1075,15 @@ export interface CloseOptions {
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
   handed to it go to a new process. Nothing has to be reset.
-- **Your service dies**, or is killed. The operating system then ends the worker processes, programs included. A
-  program cannot prevent that. On Linux not even one that broke V8 can; [on macOS](#macos) such a one may live on.
+- **Your service dies**, or is killed. The starter and the operating system then end the worker processes, programs
+  included. A program cannot prevent that, not even one that broke V8. [On macOS](#macos) this needs the starter: if it is
+  killed at the same moment, a program that broke V8 can live on.
+  An addon in your service that calls `fork` without `exec` keeps copies of its pipes: the worker processes then end only
+  after that copy of your service has ended too.
 - **In a worker thread of Node** an `Isotape` works too. Its worker processes belong to that thread: when the thread
-  ends, they are ended with everything in them, also while the rest of your service goes on; [on macOS](#macos) with
-  the same exception. So always `await` its `close` before the thread ends: that lets its runs finish, and without it
-  the system keeps an entry of the ended starter, or on macOS of each ended process, until your service ends.
+  ends, they are ended with everything in them, also while the rest of your service goes on. So always `await` its
+  `close` before the thread ends: that lets its runs finish, and without it the system keeps an entry of the ended
+  starter until your service ends.
 - **Ctrl+C in a terminal** goes to your service only, so that it can still `close` in peace.
 
 ```ts
@@ -1158,7 +1199,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
 | `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s |
-| `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
+| `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
@@ -1202,10 +1243,10 @@ twice its length in all. When it arrives, one over 64 KiB, or one the pipe deliv
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
 
-A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. Only
-the starter itself is a process your service starts. For the three pipes of a worker, Node reads three times and
-writes a short answer to each. On macOS your service starts each worker process itself. A run in a process that is
-there costs none of this.
+A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
+macOS it also opens `/dev/null` 11 times before a start and closes it again, the last three when the pipes come, see
+[macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
+three times and writes a short answer to each. A run in a process that is there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 

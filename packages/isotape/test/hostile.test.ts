@@ -16,7 +16,7 @@ import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
-import { needsStarter, starters, until } from "./processes.ts";
+import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -476,7 +476,7 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
 // The starter ends such a process, or should.
 for (const attack of ["worn out", "goes on"]) {
   for (const how of ["dead", "silent"]) {
-    test(`a starter that is ${how} ends a process as well whose program ${attack === "goes on" ? attack : "wore it out"}`, { ...time, ...needsStarter }, async (t) => {
+    test(`a starter that is ${how} ends a process as well whose program ${attack === "goes on" ? attack : "wore it out"}`, time, async (t) => {
       const pool = new Pool(readPoolOptions({ maxProcesses: 2, maxRuns: 3, maxRunsPerTenant: 2 }), starterOf(attack));
       const all = () => [...pool.state.processes];
       t.after(async () => {
