@@ -196,7 +196,7 @@ class StarterProcess {
       const { ended, code, signal } = message;
       const { asker, pipes } = this.#take(ended);
       if (pipes === PIPES) return asker.ended(code, nameOf(signal));
-      asker.failed("The service could not open its pipes. It may have too many files open (`ulimit -n`).", undefined);
+      asker.failed("The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).", undefined);
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;

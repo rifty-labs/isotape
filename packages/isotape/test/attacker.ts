@@ -49,13 +49,16 @@ const attacks: Record<string, () => void> = {
   "silent": () => {},
   /** Takes runs and never ends them. */
   "endless": () => (send(Kind.hello, 0, writeHello), onStart(() => {})),
-  /** Takes a run, and closes the pipe that more would come from. */
+  /** Takes a run, closes the pipe that more would come from, and calls. */
   "closes its input": () => {
     send(Kind.hello, 0, writeHello);
-    onStart(() => {
+    onStart((run) => {
       input.destroy();
-      // Node keeps descriptor 0 open.
-      setImmediate(() => closeSync(0));
+      setImmediate(() => {
+        // Node keeps descriptor 0 open.
+        closeSync(0);
+        call(run, 1);
+      });
     });
   },
   /** Reads nothing, or no more than it has to. */

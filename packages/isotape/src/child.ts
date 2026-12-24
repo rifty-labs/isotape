@@ -94,7 +94,7 @@ export class Child implements Asker {
     this.#open++;
     pipe.on("close", () => {
       this.#open--;
-      // The process has ended, or it takes nothing more.
+      // The process has ended, or it takes nothing more. A pipe of `spawn` can only be written to, and says so at the next write.
       if (name === "stdin") this.end();
       this.#finishIfOver();
     });
@@ -198,7 +198,9 @@ export class Child implements Asker {
 
   #lateness(now: number): string | undefined {
     const { fullSince = Infinity } = this.outbox;
-    if (!this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
+    // Until it has an id the starter is late, and not this one.
+    const isStarted = this.#worker?.pid !== undefined;
+    if (isStarted && !this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     return undefined;
   }

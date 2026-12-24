@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -290,12 +289,9 @@ fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
 
 #[test]
 fn a_worker_has_its_own_three_pipes_and_nothing_else() {
-    // It says when it is up, and then changes nothing: `>&2` would make the shell keep one more for a moment. It has the
-    // script itself open too.
-    let script = std::env::temp_dir().join(format!("isotape-starter-{}", std::process::id()));
-    fs::write(&script, "#!/bin/sh\necho up\nread line\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let script = script.to_str().unwrap();
+    // Not written here: a process that another test starts just then would have it open for writing too, and the system
+    // starts no such file. The shell has the script itself open.
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/up.sh");
     let mut starter = Starter::new(script);
     // Two at once: the pipes of the first are still with the starter when the second starts.
     starter.order(START, 1);
@@ -334,7 +330,6 @@ fn a_worker_has_its_own_three_pipes_and_nothing_else() {
             assert!(seen.insert(what), "two workers have the same pipe");
         }
     }
-    fs::remove_file(script).unwrap();
 }
 
 #[test]
