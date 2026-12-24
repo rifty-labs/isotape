@@ -22,8 +22,8 @@ pub(crate) struct Modules {
     texts: HashMap<Name, KeptText>,
     /// What compiled forms have to be made from to be used here. `None`: they are neither used nor made.
     base: Option<Base>,
-    /// Compiled here without a form.
-    without_form: RefCell<Vec<(KeptText, v8::Global<v8::Module>)>>,
+    /// Compiled here without a form. V8 gives the script of a module only before that has run.
+    without_form: RefCell<Vec<(KeptText, v8::Global<v8::UnboundModuleScript>)>>,
     /// No name is longer; a longer one is not copied out of the heap to look.
     longest: usize,
     compiled: RefCell<HashMap<Name, v8::Global<v8::Module>>>,
@@ -163,7 +163,8 @@ fn compile<'s>(
     match compiled {
         Some(module) => {
             if base.is_some() && form.is_none() {
-                let kept = (text.clone(), v8::Global::new(caught, module));
+                let script = module.get_unbound_module_script(caught);
+                let kept = (text.clone(), v8::Global::new(caught, script));
                 modules(caught).without_form.borrow_mut().push(kept);
             }
             Ok(module)
@@ -251,23 +252,38 @@ fn compile_once<'s>(
 /// Tenants for whom a form is being made.
 static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// The processor time of a run, up to which forms are made after it. V8 cannot be stopped while it makes one, and
-/// takes about as long as it did to compile and run the text, at most; so this bounds what comes on top of the
-/// limits. For a longer run compiling is a small part anyway.
-const MOST_CPU_MS: f64 = 100.0;
+/// Forms are made only if no more than this is on the heap, without the area for small new objects, which has
+/// [16 MiB](crate::Limits::young_heap_bytes) at most. V8 cannot be stopped while it makes a form, and neither the length
+/// of the text nor the time of the run says how long that takes: a text of 28 KB can give its functions names of a
+/// million parts, which is quickly done, and V8 writes each part. But it writes only what is on the heap, and each object once. So this
+/// bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is, not what the program
+/// added: a form can get to strings that were there before, in a state or an input.
+const MOST_ON_THE_HEAP: usize = 16 << 20;
 
-/// The program of this isolate came to its result after `cpu_ms`, and that was said. Makes the forms that its next
-/// runs start from, on the processor time of nobody's limit. So there is at most one such work for a tenant at a time,
-/// and none while a run could be waiting for the heap of this one. What V8 takes from `malloc` for it counts as the
-/// program's. What is not done now, the next run does.
-pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32, cpu_ms: f64) {
-    let compiled = modules(scope).without_form.take();
+/// Garbage included. New objects too, if they are large: V8 has no fixed bound for those.
+fn heap_bytes(isolate: &mut v8::Isolate) -> usize {
+    (0..isolate.number_of_heap_spaces())
+        .filter_map(|at| isolate.get_heap_space_statistics(at))
+        .filter(|space| space.space_name() != c"new_space")
+        .map(|space| space.space_used_size())
+        .sum()
+}
+
+/// The program of this isolate came to its result, and that was said. Makes the forms that its next runs start from,
+/// on the processor time of nobody's limit. So there is at most one such work for a tenant at a time, and none
+/// while a run could be waiting for the heap of this one. What V8 takes from `malloc` for it counts as the program's.
+/// What is not done now, the next run does.
+pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32) {
+    let mut compiled = modules(scope).without_form.take();
     let Some(base) = modules(scope).base.clone() else {
         return;
     };
-    if compiled.is_empty() || cpu_ms > MOST_CPU_MS || !heap::is_half_free() {
+    if compiled.is_empty() || !heap::is_half_free() || heap_bytes(scope) > MOST_ON_THE_HEAP {
         return;
     }
+    // A text with two names came once.
+    compiled.sort_unstable_by_key(|(text, _)| text.address());
+    compiled.dedup_by_key(|(text, _)| text.address());
     let lock = || MAKING.lock().unwrap_or_else(PoisonError::into_inner);
     {
         let mut making = lock();
@@ -277,13 +293,12 @@ pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32, cpu_ms: 
         // Under a lock that all runs share.
         malloc::uncounted(|| making.push(tenant));
     }
-    for (text, module) in compiled {
+    for (text, script) in compiled {
         if !text.wants_form(&base) {
             continue;
         }
         v8::scope!(let scope, scope);
-        let module = v8::Local::new(scope, module);
-        let form = counts::form(scope, module);
+        let form = counts::form(&v8::Local::new(scope, script));
         text.keep(&base, form.as_deref().map(|form| &**form));
     }
     lock().retain(|&other| other != tenant);

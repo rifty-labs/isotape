@@ -26,7 +26,9 @@ code cache). V8 trusts such bytes: of the text it compares little more than the 
 can make it do anything. So a form hangs on the text object it was made from and is never looked up;
 it belongs to one tenant, and is never sent, stored or shared. It does come from a process that ran
 guest code, but whoever could forge it has broken V8 there already and has every later run in that
-process anyway. Cost: each process compiles for itself, twice, and a form is lost with its process.
+process anyway. V8 cannot be stopped while it writes a form, so one is made only if the heap it is
+written from is small; no other number we tried bounds the time and memory for every text. Cost: each process
+compiles for itself, twice, a form is lost with its process, and a program with a large heap has none.
 
 ## 2026-12-23 What V8 takes from `malloc` is counted, through a hook in V8's own archive
 

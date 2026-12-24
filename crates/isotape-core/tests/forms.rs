@@ -138,19 +138,94 @@ fn a_text_of_tiny_functions_is_tried_once() {
     assert_eq!((made, used), (1, 0));
 }
 
-/// Making a form is not bounded by the limits of the run, but by what the run took.
+/// Object literals in each other, `depth` of them, and in the last one `functions`. V8 gives each function a name
+/// made of all the literals around it.
+fn names_of_many_parts(depth: usize, functions: usize) -> String {
+    let (open, close) = ("a:{".repeat(depth), "}".repeat(depth));
+    let functions = "b:()=>{},".repeat(functions);
+    format!("const all = {{{open}{functions}{close}}}; export default 1")
+}
+
+/// V8's own names of these functions begin with `length` letters that they share, until the program takes
+/// the names out of stack traces and uses them as keys: then V8 makes a copy of all letters for each.
+fn long_names(length: usize, functions: usize) -> String {
+    let name = "L".repeat(length);
+    let functions: String = (0..functions)
+        .map(|n| format!("a{n}:[function(){{return new Error().stack}}],"))
+        .collect();
+    format!(
+        "const all = {{{name}:{{{functions}}}}}.{name}, keys = {{}};
+         Error.prepareStackTrace = (_, calls) => calls[0].getFunctionName();
+         for (const [one] of Object.values(all)) keys[one()] = 1;
+         export default Object.keys(keys).length"
+    )
+}
+
+/// V8 cannot be stopped while it makes a form, and no limit of the run holds it. What is on the heap does.
 #[test]
-fn a_long_run_leaves_no_form() {
+fn a_program_with_much_on_its_heap_leaves_no_form() {
     let _alone = alone();
-    let code = "let n = 0; for (let i = 0; i < 1e9; i++) n = (n + i) | 0; export default typeof n";
     let limits = Limits {
-        cpu_time: std::time::Duration::from_secs(60),
-        wall_time: std::time::Duration::from_secs(120),
-        ..small()
+        heap_bytes: 256 << 20,
+        ..Limits::default()
     };
-    let (ends, made, _) = run(code, 2, |program| program.limits(limits.clone()));
-    ends.iter().for_each(|end| end.assert_value("\"number\""));
-    assert_eq!(made, 0);
+    let made = |code: &str| {
+        let (ends, made, _) = run(code, 3, |program| program.limits(limits.clone()));
+        let is_ok = |end: &Ended| matches!(end.outcome, common::Outcome::Ok(_));
+        assert!(ends.iter().all(is_ok), "{ends:?}");
+        made
+    };
+    // It takes V8 many times as long as to run the program.
+    assert_eq!(made(&names_of_many_parts(200, 3000)), 0);
+    // A form of 40 MB. With names long enough V8 takes more from `malloc` for it than a process survives.
+    assert_eq!(made(&long_names(1_000_000, 40)), 0);
+    // The same with less is made.
+    assert_eq!(made(&names_of_many_parts(20, 30)), 1);
+    assert_eq!(made(&long_names(1000, 3)), 1);
+}
+
+/// What was there before the program was compiled counts too: its functions can get to it.
+#[test]
+fn a_program_with_a_large_input_leaves_no_form() {
+    let _alone = alone();
+    let limits = Limits {
+        heap_bytes: 128 << 20,
+        ..Limits::default()
+    };
+    for (length, expected) in [(1000, 1), (20 << 20, 0)] {
+        let input = string(&"x".repeat(length));
+        let code = "export default (input) => input.length";
+        let with = |program: Program| program.limits(limits.clone()).input(common::input(&input));
+        assert_eq!(run(code, 3, with).1, expected, "{length}");
+    }
+}
+
+/// Or a short text could have a large form.
+#[test]
+fn what_a_program_compiles_itself_is_not_in_its_form() {
+    let _alone = alone();
+    let code = "const text = '[' + '()=>{},'.repeat(2000) + ']';
+        const all = [...eval(text), ...new Function('return ' + text)()];
+        for (const one of all) one();
+        export default all.length";
+    let (ends, made, used) = run(code, 4, |program| program);
+    ends.iter().for_each(|end| end.assert_value("4000"));
+    assert_eq!((made, used), (1, 2));
+}
+
+#[test]
+fn a_text_with_two_names_came_once() {
+    let _alone = alone();
+    let module = KeptText::from("export default 1");
+    let with = |program: Program| {
+        program
+            .module("a", module.clone())
+            .module("b", module.clone())
+    };
+    let code = "import a from 'a'; import b from 'b'; export default a + b";
+    assert_eq!(run(code, 1, with).1, 0);
+    // The module came with another program, and now a second time. This program is new.
+    assert_eq!(run(code, 1, with).1, 1);
 }
 
 #[test]
@@ -210,4 +285,34 @@ fn no_form_is_made_while_the_heap_is_more_than_half_taken() {
     neighbour.end();
     neighbour.gone();
     assert_eq!([run(), run(), run()], [0, 1, 0]);
+}
+
+/// All that one tenant can cost another by a form: a run that finds no room on the heap waits until it is made.
+/// `docs/api.md` says so under Placement.
+#[test]
+#[cfg(feature = "ptrcomp")]
+fn a_neighbour_waits_for_one_form_at_most() {
+    let _alone = alone();
+    let program = |code: &KeptText, tenant, heap_mib: usize| {
+        let limits = Limits {
+            heap_bytes: heap_mib << 20,
+            ..Limits::default()
+        };
+        Program::new(code.clone()).tenant(tenant).limits(limits)
+    };
+    let one = KeptText::from("export default 1");
+    // No more than half of the heap, so a form is made after the second run.
+    common::try_run(program(&one, 1, 1700)).unwrap();
+    let before = counts().forms_made;
+    let running = common::start(program(&one, 1, 1700)).unwrap();
+    running.end().assert_value("1");
+    // There is no room for this one before the isolate of the other is gone, and with it the work on the form.
+    let neighbour = common::start(program(&KeptText::from("export default 2"), 2, 1900)).unwrap();
+    neighbour.end().assert_value("2");
+    assert_eq!(counts().forms_made, before + 1);
+    running.gone();
+    neighbour.gone();
+    // It is there now. Nobody waits for it again.
+    common::try_run(program(&one, 1, 1700)).unwrap();
+    assert_eq!(counts().forms_made, before + 1);
 }

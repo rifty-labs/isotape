@@ -11,7 +11,8 @@ use crate::text::Text;
 /// said already. So a program that runs once pays nothing, and none waits for it. From then on V8
 /// compiles only functions that were never called before.
 ///
-/// **Never give one to programs of two tenants.** The time of a run tells whether the form was there.
+/// **Never give one to programs of two tenants.** The time of a run tells whether the form was there, and which
+/// functions had been called when it was made.
 ///
 /// ```
 /// use isotape_core::{KeptText, Program};
@@ -40,7 +41,7 @@ impl<T: Into<Text>> From<T> for KeptText {
 /// program. So a form is never looked up. It hangs on its text, and only this module puts it there.
 #[derive(Default)]
 struct Form {
-    /// Where the last run that came to a result had started from.
+    /// Where the last run had started from that used the form, or came to a result without one.
     last: Option<Base>,
     kept: Option<(Base, Arc<[u8]>)>,
     is_being_made: bool,
@@ -83,10 +84,18 @@ impl KeptText {
         self.form.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The same for clones of this one only, for as long as it is kept.
+    pub(crate) fn address(&self) -> *const () {
+        Arc::as_ptr(&self.form).cast()
+    }
+
     pub(crate) fn form(&self, base: &Base) -> Option<Arc<[u8]>> {
-        let form = self.lock();
-        let (made_from, bytes) = form.kept.as_ref()?;
-        (made_from == base).then(|| bytes.clone())
+        let mut form = self.lock();
+        let (_, bytes) = form.kept.as_ref().filter(|(from, _)| from == base)?;
+        let bytes = bytes.clone();
+        // Or runs that take turns between two states would make a new form each second time.
+        form.last = Some(base.clone());
+        Some(bytes)
     }
 
     /// A run came to a result without a form. Whether to make one now: then [`keep`](Self::keep) has to follow.
@@ -168,6 +177,11 @@ mod tests {
         text.keep(&one, Some(b"one"));
         assert_eq!(text.form(&two), None);
         assert!(text.form(&one).is_some());
+        // Turns between one that has a form and one that has none leave it.
+        for _ in 0..3 {
+            assert!(!text.wants_form(&two));
+            assert!(text.form(&one).is_some());
+        }
     }
 
     #[test]

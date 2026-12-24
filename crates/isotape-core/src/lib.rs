@@ -21,6 +21,8 @@
 //!         unreachable!("the program has no host functions");
 //!     }
 //!     fn leaving(&self, why: Lost) {
+//!         // Enough here, where `main` returns after this one program. A service that goes on has to
+//!         // end the process itself: the documentation of `Outlet::leaving` says how.
 //!         eprintln!("this process has to end soon: {}", why.reason());
 //!     }
 //!     fn ended(&self, body: Vec<u8>) {
@@ -115,6 +117,7 @@ mod text;
 mod threads;
 mod timers;
 mod uncounted;
+mod views;
 mod watchdog;
 
 pub use control::{LOST_AFTER, STOP_GRACE};

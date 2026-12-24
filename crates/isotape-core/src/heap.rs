@@ -17,8 +17,8 @@ const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
 struct Heap {
     /// Of the runs whose end was not said yet.
     claimed: usize,
-    /// Of the isolates that exist. Can hold a run more than `claimed`: its end was said, but its
-    /// isolate is still there.
+    /// Of the isolates that exist, but not that of [`warm_up`](crate::warm_up), which is small and has no
+    /// share. Can hold a run more than `claimed`: its end was said, but its isolate is still there.
     taken: usize,
     leaving: Leaving,
     /// In no order; each has its turn. Grows in [`with_a_place`] only.

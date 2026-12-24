@@ -119,11 +119,10 @@ pub(crate) fn module_from_a_form<'s>(
     (module, is_taken)
 }
 
-/// What V8 has compiled of `module` until now.
+/// What V8 has compiled of the module of `script` until now.
 pub(crate) fn form(
-    scope: &v8::PinScope<'_, '_>,
-    module: v8::Local<v8::Module>,
+    script: &v8::UnboundModuleScript,
 ) -> Option<v8::UniqueRef<v8::CachedData<'static>>> {
     FORMS_MADE.fetch_add(1, Relaxed);
-    module.get_unbound_module_script(scope).create_code_cache()
+    script.create_code_cache()
 }

@@ -25,6 +25,11 @@ const NEXT_RESULT: &str = r#"[42,[1,2,3],[],undefined,1048576,true,"Error: e",10
 
 const SHORT: u32 = 300;
 
+/// Shown if the test fails. Many tests go through a list of programs: it failed at the last one shown.
+fn announce(job: &Job) {
+    eprintln!("the program: {:?} with {}", job.code, show(&job.input));
+}
+
 /// Runs the script `source`, then [`NEXT`], in one process. Checks the second and returns the end of
 /// the first.
 fn hostile(wall_ms: u32, source: &str) -> Ended {
@@ -35,6 +40,7 @@ fn hostile(wall_ms: u32, source: &str) -> Ended {
 }
 
 fn hostile_job(job: &Job) -> Ended {
+    announce(job);
     let mut service = Service::new();
     let first = service.run(job);
     let next = service.run(&Job::script(NEXT));
@@ -82,6 +88,7 @@ fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
 
 /// The same for `job`.
 fn lost_job(job: &Job, whys: &[&str]) -> Ended {
+    announce(job);
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -90,12 +97,7 @@ fn lost_job(job: &Job, whys: &[&str]) -> Ended {
     let call = service.call_of(beside);
     let first = service.start(job);
     let first = service.end_of(first);
-    // On a busy machine the end may come before the worker knows that the program is lost. A run waits
-    // until it does, and is handed back only after the word that the process leaves.
-    let next = service.start(&Job::script(NEXT));
-    let leaving = service.next();
-    assert!(matches!(leaving, Message::Leaving), "{leaving:?}");
-    assert_eq!(service.end_of(next).outcome, Outcome::NotBegun);
+    service.leaving();
     service.answer(&call, &string("waited"));
     service
         .end_of(beside)
@@ -241,10 +243,12 @@ fn of_two_lost_programs_the_first_is_the_reason() {
 fn compiling_at_the_heap_limit_does_not_end_the_process() {
     let mut service = Service::new();
     for arrays in (196..=218).step_by(2) {
-        let ended = service.run(&Job {
+        let job = Job {
             wall_ms: 500,
             ..Job::script(&compiles_and_holds(arrays))
-        });
+        };
+        announce(&job);
+        let ended = service.run(&job);
         let limit = matches!(ended.outcome, Outcome::Limit("memory" | "wall"));
         assert!(limit, "{ended:?}");
     }
@@ -671,12 +675,14 @@ fn large_output_counts_toward_its_own_limit_only() {
             150_000_150,
         ),
     ] {
-        let mut service = Service::new();
-        let mut ended = service.run(&Job {
+        let job = Job {
             heap_mib: 512,
             output_bytes: 300 << 20,
             ..Job::script(source)
-        });
+        };
+        announce(&job);
+        let mut service = Service::new();
+        let mut ended = service.run(&job);
         // First, so that no failure prints it.
         let written = std::mem::take(&mut ended.stdout);
         ended.assert_value("\"done\"");
@@ -949,12 +955,14 @@ fn endless_programs_reach_the_wall_time() {
 /// anyway, after the grace period.
 #[test]
 fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
-    let report = lost(
-        SHORT,
-        "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
-        DID_NOT_STOP,
-    );
-    report.assert_limit("wall");
+    let source = "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+    let job = Job {
+        // Not wall time: on a busy machine that could be over before the program gets there.
+        cpu_ms: SHORT,
+        ..Job::script(source)
+    };
+    let report = lost_job(&job, DID_NOT_STOP);
+    report.assert_limit("cpu");
     assert_eq!(report.stdout, b"before");
 }
 
@@ -1779,19 +1787,22 @@ fn nothing_runs_after_an_exception_that_left_a_job() {
             "(function next() { queueMicrotask(next) })()",
             "Promise.reject(new Error('later'))",
         ] {
-            let mut service = Service::new();
-            service.start(&Job {
+            let code = format!(
+                "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
+            );
+            let job = Job {
                 host: &["record"],
-                ..Job::new(&format!(
-                    "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
-                ))
-            });
+                ..Job::new(&code)
+            };
+            announce(&job);
+            let mut service = Service::new();
+            service.start(&job);
             let first = service.next();
             let Message::Ended(_, ended) = first else {
-                panic!("{first:?}: {thrown} {then}");
+                panic!("{first:?}");
             };
             ended.assert_error("Error: left");
-            assert_eq!(ended.stdout, b"", "{thrown} {then}");
+            assert_eq!(ended.stdout, b"");
         }
     }
 }

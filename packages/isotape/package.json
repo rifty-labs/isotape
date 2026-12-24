@@ -6,7 +6,7 @@
   "type": "module",
   "exports": "./src/index.ts",
   "engines": {
-    "node": ">=24.14.1"
+    "node": "^24.14.1 || >=25.8.2"
   },
   "scripts": {
     "typecheck": "tsc",

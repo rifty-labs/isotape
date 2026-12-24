@@ -106,6 +106,9 @@ impl Bare {
             script_compiler::compile_module(scope, &mut Source::new(source, Some(&origin)))
         };
         let module = module.expect("the program compiles");
+        // V8 gives it only before the module has run.
+        let new = form.as_ref().filter(|form| form.get().is_none());
+        let new = new.map(|form| (form, module.get_unbound_module_script(scope)));
         module
             .instantiate_module(scope, |_, _, _, _| None)
             .expect("the program imports nothing");
@@ -133,9 +136,8 @@ impl Bare {
             .then(|| result.cast::<v8::String>().to_rust_string_lossy(scope));
         let ended = sys::now();
         // Once, in a run that does not count: a process warms up first.
-        if let Some(form) = form {
+        if let Some((form, script)) = new {
             form.get_or_init(|| {
-                let script = module.get_unbound_module_script(scope);
                 script
                     .create_code_cache()
                     .expect("V8 can write it")
