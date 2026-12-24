@@ -1,6 +1,6 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -24,6 +24,8 @@ after(() => rmSync(folder, { recursive: true }));
 
 function attacker(name: string): string {
   const file = join(folder, name.replace(" ", "-"));
+  // Once: the starter may be starting it for the test before this one, and then the system lets nobody write to it.
+  if (existsSync(file)) return file;
   // The process starts with an empty environment, so nothing can look for `node`.
   writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}'\n`);
   chmodSync(file, 0o755);
