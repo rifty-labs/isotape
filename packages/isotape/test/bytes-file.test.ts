@@ -21,6 +21,11 @@ const needsFile = { skip: process.platform !== "linux" && "here all bytes go by 
 const MIB = 2 ** 20;
 const placements: IsotapeOptions[] = [{ placement: "process-per-tenant" }, { placement: "shared-process" }];
 
+/** Before anybody has said how much memory there is. */
+const early = BytesFile.make();
+const earlyPlaces = early?.put(long(new Uint8Array(65_536)));
+early?.close();
+
 /** So much that it does not bound the files. Else only a starter says it. */
 const MUCH = 2 ** 40;
 goByMemory(MUCH);
@@ -35,8 +40,9 @@ function valueOf(result: RunResult): unknown {
   return result.value;
 }
 
-const long = (...all: Uint8Array[]): Long[] =>
-  all.map((bytes) => ({ start: 0, end: 0, length: bytes.length, path: "", bytes }));
+function long(...all: Uint8Array[]): Long[] {
+  return all.map((bytes) => ({ start: 0, end: 0, length: bytes.length, path: "", bytes }));
+}
 
 /** One that ends with the test. */
 function make(t: TestContext): BytesFile {
@@ -116,7 +122,8 @@ test("all files together have a bound, and what one gives back another may take"
   assert.equal(bytesTaken(), before);
 });
 
-test("the files take at most an eighth of the memory there is", needsFile, (t) => {
+test("the files take at most an eighth of the memory there is, and nothing before that is known", needsFile, (t) => {
+  assert.ok(early !== undefined && earlyPlaces === undefined);
   system(t, 100_000 * MIB);
   t.after(() => goByMemory(MUCH));
   const file = make(t);
@@ -257,6 +264,45 @@ test("one run has at most 64 MiB of the file for answers, and gets the rest all 
   assert.deepEqual(valueOf(await run("a", { code, host: { get }, limits })), first);
   assert.deepEqual(inFile, [1, 2, 3, 3, 3]);
   assert.deepEqual(seen.wrong, []);
+});
+
+test("answers by the file count toward the window by their messages only, and the file bounds them", { ...time, ...needsFile }, async (t) => {
+  const { start } = WorkerProcess.prototype;
+  let its!: Run;
+  t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
+    start.call(this, run);
+    its = run;
+  });
+  const seen = watchSteps(t);
+  const { run } = open(t);
+  await run("a");
+  const [all, stop] = [Promise.withResolvers<void>(), new AbortController()];
+  const bytes = new Uint8Array(2 * MIB);
+  const get = (i: unknown) => (i === 63 && all.resolve(), bytes);
+  // It takes none of them.
+  const code = "export default (_, { get }) => { for (let i = 0; i < 64; i++) get(i); for (;;); }";
+  const result = run("a", { code, host: { get }, limits: { hostCalls: 64, cpuMs: 50_000, wallMs: 50_000 }, signal: stop.signal });
+  await all.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  // 64 MiB are in the file. Then the pipe gets what the window lets through, and the rest waits here.
+  assert.deepEqual([its.places.length, its.heldAnswers.length], [32, 30]);
+  assert.ok(its.untaken > 4 * MIB && its.untaken < 4 * MIB + 32 * 100 + 100, `${its.untaken}`);
+  stop.abort();
+  assert.equal((await result).status, "cancelled");
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("both sides count the same of answers that are partly in the file", { ...time, ...needsFile }, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  // The text goes by the pipe: more than the window lets through at once. If the worker counted more than its service it
+  // would be ended, and if it counted less, the last ones would never come.
+  const get = (i: unknown) => ({ bytes: new Uint8Array(3 * MIB).fill(i as number), text: "x".repeat(MIB) });
+  const code = `export default async (_, { get }) => {
+    const all = await Promise.all(Array.from({ length: 16 }, (_, i) => get(i)));
+    return all.every(({ bytes, text }, i) => bytes.length === 3 * 2 ** 20 && bytes.every((byte) => byte === i) && text.length === 2 ** 20);
+  }`;
+  assert.equal(valueOf(await run("a", { code, host: { get }, limits: { cpuMs: 30_000, wallMs: 30_000 } })), true);
 });
 
 test("a run that is cancelled keeps its place until the worker has said its end", { ...time, ...needsFile }, async (t) => {
@@ -431,9 +477,24 @@ test("one file belongs to one process, so no tenant's worker ever has the bytes 
   assert.equal(new Set(all).size, all.length, "two tenants had the same file");
 });
 
+/** How many of the files this service has open. */
+function openFiles(): number {
+  const names = fs.readdirSync("/proc/self/fd").map((number) => {
+    try {
+      return fs.readlinkSync(`/proc/self/fd/${number}`);
+    } catch {
+      // The one that was open to list them.
+      return "";
+    }
+  });
+  return names.filter((name) => name.startsWith("/dev/shm/")).length;
+}
+
 test("files go with their processes, however these end", { ...time, ...needsFile }, async (t) => {
   const starts = watchStarts(t);
   const { isotape, run, held } = open(t);
+  const before = openFiles();
+  await isotape.prepare({ trustedCode: "globalThis.x = 1" });
   await run("a");
   const { result } = await held("a");
   const lost = run("a", { code: "export default (_, host) => host.wait()", input: pattern(MIB), host: { wait: () => new Promise(() => {}) } });
@@ -443,4 +504,5 @@ test("files go with their processes, however these end", { ...time, ...needsFile
   assert.deepEqual(valueOf(await run("a", { code: CHECK, input: pattern(MIB) })), [MIB, 0, true]);
   await isotape.close();
   assert.equal(bytesTaken(), 0);
+  assert.equal(openFiles(), before);
 });

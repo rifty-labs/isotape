@@ -154,6 +154,20 @@ test("a call nobody awaits is one message, and the end of the run waits for none
   });
 });
 
+test("answers of 2 MiB together cost one message, which says that the program has them, and less than that costs none", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const take = watch(t);
+  const code = "export default async (times, host) => { for (let i = 0; i < times; i++) await host.get(); }";
+  const calls = async (times: number, size: number) => {
+    await run("a", { code, input: times, host: { get: () => new Uint8Array(size) } });
+    return take().received.filter((kind) => kind !== "call" && kind !== "hello");
+  };
+  assert.deepEqual(await calls(100, 20_000), ["ended"]);
+  // Two of them are a little more than 2 MiB with what stands before the bytes.
+  assert.deepEqual(await calls(10, 2 ** 20), ["taken", "taken", "taken", "taken", "taken", "ended"]);
+  assert.deepEqual(await calls(1, 2 ** 24), ["taken", "ended"]);
+});
+
 test("a state goes to each process once, and a run from it costs no message more", time, async (t) => {
   const { isotape, run } = open(t);
   const take = watch(t);
@@ -455,8 +469,8 @@ test("a run cancelled before it was sent is never sent, and its text stays no lo
   await cancelled(`export default 2; //${"x".repeat(9 << 20)}`);
   await run("a");
   assert.deepEqual(take().sent, ["release", "release", "text", "start"]);
-  // As large, so whatever still waited would come before the end of it.
-  await run("a", { input: new Uint8Array(12 << 20) });
+  // As large, so whatever still waited would come before the end of it. Not bytes, which may go by a file.
+  await run("a", { input: "x".repeat(12 << 20) });
   assert.deepEqual(take().sent, ["start"]);
 
   // The same while the process has yet to start, beside a run that goes on.
@@ -480,8 +494,8 @@ test("a text that has to go is released after all of it was sent, not before", t
   // Its text is in the store and goes out. This one overtakes it, and leaves no room for it.
   const second = await run("a", { code: `export default 2; //${"y".repeat(2 << 20)}` });
   assert.ok(second.status === "ok" && second.value === 2);
-  // Larger, so the rest of the text and its release come before the end of it.
-  await run("a", { input: new Uint8Array(12 << 20) });
+  // Larger, so the rest of the text and its release come before the end of it. Not bytes, which may go by a file.
+  await run("a", { input: "x".repeat(12 << 20) });
   assert.equal((await run("a")).status, "ok");
   // No `hello`: a process that is told to release what it does not have yet ends. The other text is that of `run("a")`.
   assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "start", "text", "text", "text"]);

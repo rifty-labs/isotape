@@ -163,7 +163,8 @@ test("a cancel does not overtake the run it is for", time, async (t) => {
   await run("a");
   const { pid } = starts[0]!;
   const controller = new AbortController();
-  const over = { code: "for (;;);", input: new Uint8Array(20 << 20), limits: { wallMs: 3000, cpuMs: 3000 } };
+  // Bytes would go by a file, and leave the pipe free.
+  const over = { code: "for (;;);", input: "x".repeat(20 << 20), limits: { wallMs: 3000, cpuMs: 3000 } };
   // It reads nothing for now, so the pipe has the first part of the run and no more. The worker drops a cancel of a run
   // it does not know.
   process.kill(pid!, "SIGSTOP");
@@ -255,8 +256,8 @@ test("a program that ignores its stop costs its process, but not the runs beside
   const { run, held } = open(t, { maxProcesses: 2 });
   const beside = await held("a");
   const [left] = workers();
-  const limits = { wallMs: 200 };
-  const deaf = run("a", { code: DEAF, limits });
+  // Processor time, or on a busy machine it could be stopped before it gets there.
+  const deaf = run("a", { code: DEAF, limits: { cpuMs: 200 } });
   // They come at every moment, also while the worker says that it is leaving.
   let stop = false;
   const others: string[] = [];
@@ -265,7 +266,7 @@ test("a program that ignores its stop costs its process, but not the runs beside
   };
   const chains = [chain(), chain(), chain()];
   const result = await deaf;
-  assert.ok(result.status === "limit" && result.limit === "wall", result.status);
+  assert.ok(result.status === "limit" && result.limit === "cpu", result.status);
   assert.equal((await run("a")).status, "ok");
   assert.equal(workers().length, 2);
   stop = true;

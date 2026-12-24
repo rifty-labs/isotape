@@ -48,6 +48,8 @@ pub enum Message {
     Ended(u32, Ended),
     Leaving,
     WornOut,
+    /// The run, and how many bytes of answers its program has taken.
+    Taken(u32, u32),
 }
 
 #[derive(Debug)]
@@ -579,6 +581,12 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
         21 => {
             assert_eq!((id, body.len()), (0, 0));
             Message::WornOut
+        }
+        22 => {
+            let mut reader = Reader(body, 0);
+            let taken = Message::Taken(id, reader.varint());
+            assert_eq!(reader.1, body.len(), "bytes after the end");
+            taken
         }
         other => panic!("no message to the service has the kind {other}"),
     }
