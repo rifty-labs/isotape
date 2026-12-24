@@ -291,7 +291,7 @@ function openToOthers(path: string, at: string, mode: number): IsotapeError {
 }
 
 function unsafe(path: string, at: string, what: string, hint: string): IsotapeError {
-  const where = at === path ? "which" : `and ${JSON.stringify(at)} on the way there`;
+  const where = at === path ? "which" : `and leads to or through ${JSON.stringify(at)}, which`;
   return new IsotapeError(
     "ISOTAPE_CACHE_DIRECTORY_UNSAFE",
     `\`cacheDirectory\` is ${JSON.stringify(path)}, ${where} ${what}. Whoever can change what is kept there can run code of ` +

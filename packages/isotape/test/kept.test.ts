@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -39,9 +40,11 @@ function valueOf(result: RunResult): unknown {
 
 /** A directory that goes with the test. In it nothing is there yet. */
 function place(t: TestContext): string {
-  const path = mkdtempSync(join(tmpdir(), "isotape-kept-"));
+  // The real path: on macOS a link leads to the directory for such files.
+  const path = realpathSync(mkdtempSync(join(tmpdir(), "isotape-kept-")));
   t.after(() => {
-    // A test may have taken the right to change it.
+    // A test may have taken the right to change them.
+    chmodSync(path, 0o700);
     for (const name of readdirSync(path, { recursive: true, withFileTypes: true })) {
       if (name.isDirectory()) chmodSync(join(name.parentPath, name.name), 0o700);
     }
@@ -335,13 +338,13 @@ test("a directory that others can write to, or put another in its place, is refu
   // The sticky bit keeps others from changing what is there, not from adding files.
   await refuses(sticky, /which can be written to by every user, with the mode 1777\. /);
   // On the way there.
-  await refuses(join(group, "a/b"), /and ".*\/group" on the way there can be written to by its group, /);
+  await refuses(join(group, "a/b"), /and leads to or through ".*\/group", which can be written to by its group, /);
   assert.deepEqual(readdirSync(group), []);
   const mine = made("mine", 0o755);
   symlinkSync(mine, join(group, "link"));
-  await refuses(join(group, "link"), /and ".*\/group" on the way there /);
+  await refuses(join(group, "link"), /and leads to or through ".*\/group", which /);
   symlinkSync("group/link", join(at, "far"));
-  await refuses(join(at, "far/deep"), /and ".*\/group" on the way there /);
+  await refuses(join(at, "far/deep"), /and leads to or through ".*\/group", which /);
   // Of another user. This one could not write there either.
   if (process.getuid!() !== 0) await refuses("/", /which belongs to root\. .* Give the service a directory of its own/);
   // As another user sees what is there.
@@ -349,7 +352,7 @@ test("a directory that others can write to, or put another in its place, is refu
   const { geteuid } = process;
   process.geteuid = () => user + 1;
   t.after(() => void (process.geteuid = geteuid));
-  await refuses(join(mine, "kept"), new RegExp(`and ".*/isotape-kept-\\w+" on the way there belongs to another user, ${user}\\. `));
+  await refuses(join(mine, "kept"), new RegExp(`and leads to or through ".*/isotape-kept-\\w+", which belongs to another user, ${user}\\. `));
   process.geteuid = geteuid;
   assert.equal(starts.length, 0);
   // Runs do not need it.
@@ -369,6 +372,9 @@ test("a directory below a sticky one, or by way of a safe link, is fine", async 
   rmSync(directory);
   symlinkSync(join(at, "sticky/real"), directory);
   assert.equal(await get(), "kept");
+  // What is wrong with the end of a link is said of the end.
+  chmodSync(join(at, "sticky/real"), 0o775);
+  await assert.rejects(get(), unsafe(directory, /and leads to or through ".*\/sticky\/real", which can be written to by its group, /));
 });
 
 test("a path that is no directory, or cannot be used, is a wrong option", async (t) => {
@@ -398,7 +404,6 @@ test("a relative path is meant from where the service was when it made the Isota
 test("if it cannot be written the environment works, and a warning says so once", { ...time, skip: process.getuid!() === 0 }, async (t) => {
   const cacheDirectory = place(t);
   chmodSync(cacheDirectory, 0o500);
-  t.after(() => chmodSync(cacheDirectory, 0o700));
   const { isotape, run } = open(t, { cacheDirectory });
   const warnings = await warningsOf(async () => {
     for (const x of [1, 2]) {
