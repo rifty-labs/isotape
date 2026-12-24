@@ -12,7 +12,10 @@ import type { IsotapeOptions, RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import { cutBody } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
+import { Kind } from "../src/protocol/messages.ts";
+import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
 import type { Run } from "../src/run.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
@@ -445,7 +448,7 @@ test("a run gets no second one after one that hung, however long it has to wait"
   pass(1000);
   const { end, result: other } = await a;
   const [waiting] = [...pool.state.runs].filter(({ request }) => request.tenant === "b");
-  assert.ok(waiting!.process === undefined && waiting!.handed === 0);
+  assert.ok(waiting!.process === undefined && waiting!.handed === 1 && waiting!.neverUp === 1);
   assert.ok(waiting!.start === undefined && waiting!.texts.length === 0, "it keeps nothing of that process");
   pass(11_000);
   await quiet();
@@ -495,6 +498,74 @@ test("one that hung when a tenant had it is replaced after a while, as if nobody
   await spare();
   end();
   assert.equal((await result).status, "ok");
+});
+
+test("one that broke counts for that while also if its tenant has cancelled all it had there", time, async (t) => {
+  for (const isCancelledFirst of [true, false]) {
+    await t.test(isCancelledFirst ? "before it was ended" : "after that", async (t) => {
+      const { pass } = clock(t);
+      const { pool, run, started, spare, hasSpare } = open(t, {}, ahead("silent"));
+      await run("a");
+      const hangs = await spare();
+      const cancel = new AbortController();
+      const result = run("b", { signal: cancel.signal });
+      if (isCancelledFirst) cancel.abort();
+      pass(6000);
+      pass(1000);
+      assert.equal(hangs.kills, 1);
+      cancel.abort();
+      assert.equal((await result).status, "cancelled");
+      await until(() => pool.state.processes.size === 1);
+      pass(9000);
+      await quiet();
+      assert.ok(!hasSpare() && started.length === 2);
+      pass(1000);
+      await spare();
+    });
+  }
+});
+
+test("a run that was sent does not begin again, whatever its process says of itself then", time, async (t) => {
+  const { pass } = clock(t);
+  const writer = new Writer();
+  writer.begin();
+  writer.u8(0);
+  writer.string("no sandbox");
+  const refusal = cutBody(Kind.unavailable, 0, writer.finish().subarray(HEADER_BYTES)).flat();
+  const [pipe, hello, refuse] = [join(folder, "may refuse"), join(folder, "hello first"), join(folder, "refusal")];
+  execFileSync("mkfifo", [pipe]);
+  writeFileSync(hello, Buffer.concat(new Session(() => undefined).hello().flat()));
+  writeFileSync(refuse, Buffer.concat(refusal));
+  const { binary, goOn } = heldBack("refuses", `cat '${hello}'; read -r _ < '${pipe}'; cat '${refuse}'; exit 1`);
+  const { pool, run, started, spare } = open(t, {}, binary);
+  await run("a");
+  await spare();
+  const refuses = pool.state.spare!.state.child;
+  const rejected = assert.rejects(run("b"), { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
+  await goOn();
+  await until(() => refuses.isReady);
+  pass(1000);
+  await spare();
+  const other = pool.state.spare!.state.child;
+  await writeFile(pipe, "now\n");
+  await rejected;
+  await quiet();
+  assert.ok(pool.state.spare!.state.child === other && started.length === 3, "nor does it take the next spare one");
+});
+
+test("one that hung is none of the three processes after which a run is given up", time, async (t) => {
+  const { pass } = clock(t);
+  const mark = join(folder, "now they leave");
+  const leaves = `[ "$2" = --ahead ] && exec ${attacker("silent")}\n[ -e '${mark}' ] && exec ${attacker("leaves")}`;
+  const { run, started, spare } = open(t, {}, program("leaves later", `${leaves}\nexec '${workerBinary()}' "$@"`));
+  await run("a");
+  await spare();
+  writeFileSync(mark, "");
+  const rejected = assert.rejects(run("b"), { message: /^No worker process took the run: 3,/ });
+  pass(6000);
+  pass(1000);
+  await rejected;
+  assert.equal(started.length, 5);
 });
 
 test("one that hangs in its start does not cost a worn-out process beside it its time", time, async (t) => {

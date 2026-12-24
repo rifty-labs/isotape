@@ -188,6 +188,14 @@ export class WorkerProcess implements ChildOwner, Place {
     return this.#child.isReady;
   }
 
+  /**
+   * Whether it is a spare one that has not said that it is up. If it ends like that, it was sent nothing, and its runs are
+   * for another process. What it says later changes nothing: a program that owns it could have itself started again.
+   */
+  get isSpareStart(): boolean {
+    return this.#wasSpare && !this.#child.isReady;
+  }
+
   get leavingSince(): number {
     return this.#leavingSince;
   }
@@ -590,7 +598,7 @@ export class WorkerProcess implements ChildOwner, Place {
       // It may wait for long, and would keep all that waited here with it.
       run.start = undefined;
       run.texts = [];
-      this.#owner.handBack(run, this.#child.began);
+      this.#owner.handBack(run, !this.isSpareStart);
     }
     this.#owner.freed(this, run);
     if (this.idle && this.isLeaving) this.end();
@@ -617,7 +625,7 @@ export class WorkerProcess implements ChildOwner, Place {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
         // Without a spare one it would have had a process of its own. It gets that now, and any error is from there.
-        else if (!this.#wasSpare) run.reject(this.#child.refusal(reason));
+        else if (!this.isSpareStart) run.reject(this.#child.refusal(reason));
       }
       this.#free(run);
     }

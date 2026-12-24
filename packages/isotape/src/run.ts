@@ -85,6 +85,8 @@ export class Run {
   readonly unstarted: Call[] = [];
   /** How many processes it has been given to. */
   handed = 0;
+  /** How many of them were spare ones that never were up. */
+  neverUp = 0;
   startedAt = 0;
   /** When it was cancelled or settled. Its process ends it soon after that. */
   stoppedAt = Infinity;

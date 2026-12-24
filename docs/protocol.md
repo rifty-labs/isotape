@@ -91,7 +91,8 @@ do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
 If `hello` does not come within about 30 seconds of its start, the
 service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
-does so after about 5 seconds, and the runs go to a process started for them. Both times count from when the starter
+does so after about 5 seconds, and the runs go to a process started for them. They do that only if it never said `hello`:
+what comes after that, also `unavailable`, may come from a program that owns the process. Both times count from when the starter
 says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut

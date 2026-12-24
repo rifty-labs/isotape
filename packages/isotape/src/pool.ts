@@ -176,17 +176,16 @@ export class Pool implements Owner, HeldOwner {
 
   handBack(run: Run, wasUp: boolean): void {
     if (!wasUp) {
-      this.#spareBrokeAt = performance.now();
       this.#owed.add(run);
-      // That was not a process about to end, and only those count.
-      run.handed--;
+      run.neverUp++;
       return;
     }
-    if (run.handed < MOST_HANDED) return;
+    const ended = run.handed - run.neverUp;
+    if (ended < MOST_HANDED) return;
     run.reject(
       new IsotapeError(
         "ISOTAPE_WORKER_START_FAILED",
-        `No worker process took the run: ${run.handed}, one after another, were about to end when it came. ` +
+        `No worker process took the run: ${ended}, one after another, were about to end when it came. ` +
           "Nothing of the program ran. Programs of the same process that do not stop at their limit, or that leave much behind in it, cause this.",
       ),
     );
@@ -195,6 +194,8 @@ export class Pool implements Owner, HeldOwner {
   leaving(process: WorkerProcess): void {
     const { open } = this.#turns;
     if (open.get(process.domain) === process) open.delete(process.domain);
+    // Here and not with its runs: they may all be cancelled.
+    if (process.isSpareStart) this.#spareBrokeAt = performance.now();
     this.update();
   }
 
