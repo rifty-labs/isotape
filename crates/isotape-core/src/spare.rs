@@ -54,10 +54,7 @@ enum Place {
     /// `State::job` is for it.
     Taken,
     /// Its thread has yet to see that it has to go.
-    Unwanted {
-        /// There is little room, so its pages have to go too.
-        is_tight: bool,
-    },
+    Unwanted,
 }
 
 struct State {
@@ -96,16 +93,10 @@ impl State {
         self.last.filter(|_| may_be_made)
     }
 
-    fn drop_spare(&mut self, is_tight: bool) {
-        match &mut self.place {
-            Place::Making | Place::Ready => {
-                self.place = Place::Unwanted { is_tight };
-                CHANGED.notify_all();
-            }
-            Place::Unwanted {
-                is_tight: was_tight,
-            } => *was_tight |= is_tight,
-            Place::Empty | Place::Taken => {}
+    fn drop_spare(&mut self) {
+        if matches!(self.place, Place::Making | Place::Ready) {
+            self.place = Place::Unwanted;
+            CHANGED.notify_all();
         }
     }
 }
@@ -135,6 +126,8 @@ pub fn keep_a_spare() {
 /// The same for so many processors. For tests.
 #[doc(hidden)]
 pub fn keep_a_spare_beside(processors: usize) {
+    // On macOS its first use takes memory. Under the lock a program inside of V8 could be lost for that, see `let_go`.
+    CHANGED.notify_all();
     let mut state = lock();
     state.is_wanted = true;
     state.processors = processors;
@@ -154,12 +147,13 @@ fn is_busy(processors: usize) -> bool {
 pub(crate) fn keep_none() {
     let mut state = lock();
     state.is_wanted = false;
-    state.drop_spare(false);
+    state.drop_spare();
 }
 
-/// Others need the room. Returns before it is there.
+/// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
+/// thread need not empty V8's store: a run that is short of room does so.
 pub(crate) fn let_go() {
-    lock().drop_spare(true);
+    lock().drop_spare();
 }
 
 /// Hands the run to the spare isolate. Gives it back if there is none for it.
@@ -186,7 +180,7 @@ pub(crate) fn give(job: Job) -> Option<Job> {
     }
     if state.came_again {
         // The end of this run makes the place free for one that fits.
-        state.drop_spare(false);
+        state.drop_spare();
     }
     Some(job)
 }
@@ -231,16 +225,10 @@ impl Reserved {
                     set_empty(&mut state);
                     return Some((job, spare));
                 }
-                Place::Unwanted { .. } => {
+                Place::Unwanted => {
                     drop(state);
                     counts::spare_dropped();
                     drop(spare);
-                    // Only now: the room may have become short meanwhile.
-                    let is_tight = lock().place == Place::Unwanted { is_tight: true };
-                    if is_tight {
-                        // V8 has kept its pages for the next isolate.
-                        heap::empty_the_store();
-                    }
                     set_empty(&mut lock());
                     return None;
                 }
@@ -341,19 +329,17 @@ pub(crate) mod tests {
         assert_eq!(counts::counts().spares_dropped, 1);
     }
 
-    /// Else its pages would stay with V8.
+    /// Lost while it holds the lock, a program would keep it. This can fail on macOS only.
     #[test]
-    fn one_that_has_to_go_can_still_be_asked_for_its_room() {
-        if !is_alone("spare::tests::one_that_has_to_go_can_still_be_asked_for_its_room") {
+    fn a_program_that_makes_one_go_takes_no_memory() {
+        if !is_alone("spare::tests::a_program_that_makes_one_go_takes_no_memory") {
             return;
         }
-        pretend_one();
-        // A run with other limits came, and now one needs the room.
-        lock().drop_spare(false);
-        let_go();
-        assert!(lock().place == Place::Unwanted { is_tight: true });
-        lock().drop_spare(false);
-        assert!(lock().place == Place::Unwanted { is_tight: true });
+        keep_a_spare();
+        // The first one: nobody has waited for it yet, or heard of it.
+        lock().place = Place::Making;
+        crate::malloc::without_room(&Arc::default(), let_go);
+        assert!(has_to_go());
     }
 
     /// As if one waited.
@@ -362,6 +348,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn has_to_go() -> bool {
-        matches!(lock().place, Place::Unwanted { .. })
+        lock().place == Place::Unwanted
     }
 }

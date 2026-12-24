@@ -1256,12 +1256,13 @@ next `input`.
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
 - In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, whoever's
   it is. So a tenant can keep that gain from the others, for as long as it likes: if it always comes first, if its runs have other limits or
-  have to be stopped, or if as many of its programs are at work as there are processors. One that sleeps in `Atomics.wait` counts as at work,
-  so that costs it next to nothing. The runs of the others then make their isolates themselves, as without it, and wait for nothing more.
+  have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are processors is enough. One that
+  sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
+  themselves, as without it, and wait for nothing more.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
-  stopped, whether their programs are at work now, and whether the heaps are nearly full. It cannot learn that way whose runs they were, nor what
-  they were given or have computed.
+  stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
+  trying which `heapMiB` and `buffersMiB` theirs had. It cannot learn that way whose runs they were, nor their code, `input` or results.
   With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
   one tenant. But all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
@@ -1690,7 +1691,7 @@ A new isolate loads the prepared state once.
 without a prepared environment. That run then makes none of these, and its program begins sooner. No program has run in
 that isolate. `wallMs` and `cpuMs` begin with the program, as always.
 
-- It is made when a run has ended and its result is on its way, if the last two such runs in the process had the same `heapMiB` and
+- It is made when a run has ended and its result is on its way, if the last two such runs that came to the process had the same `heapMiB` and
   `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
@@ -1698,7 +1699,7 @@ that isolate. `wallMs` and `cpuMs` begin with the program, as always.
   Programs in other processes do not count there. So with a process per tenant one is made on a full machine too: in a test most runs
   were still sooner then, but the slowest ones could take longer.
 - While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
-- A run that finds none, or one that is still being made, makes its own and waits for nothing.
+- A run that finds none, or one that is still being made, makes its own and does not wait for it.
 - **It helps a service with gaps between its runs, not a burst.** There is one in a process, and none is made while the programs of
   that process keep the processors busy. So when many runs come to one process at once, nearly all make their own: 99 to 100 of 100 in a
   test with as many at a time as there are processors, or four times as many. When one comes right after the other, about half do.

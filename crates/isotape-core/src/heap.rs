@@ -1142,7 +1142,7 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
 /// The shares fit into the range, so if it is short of room, V8 keeps pages of programs that have ended.
 /// It lets go of them when an isolate hears that memory is short, and no other isolate is at hand.
 pub(crate) fn empty_the_store() {
-    // The first to go. Its thread empties the store once more after that.
+    // The first to go.
     spare::let_go();
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
@@ -1439,6 +1439,25 @@ mod tests {
         assert!(spare::tests::has_to_go());
         // Nobody had to do without.
         assert!(program.hold(program.addresses + 135 * MIB));
+    }
+
+    /// The other way in which the shares grow.
+    #[test]
+    fn a_spare_isolate_goes_when_a_run_that_begins_leaves_little() {
+        if !is_alone("heap::tests::a_spare_isolate_goes_when_a_run_that_begins_leaves_little") {
+            return;
+        }
+        let program = program();
+        spare::tests::pretend_one();
+        let begin = || accepted(200 * MIB).take(&Arc::default(), || false, || ());
+        let kept = ROOM - program.addresses - 200 * MIB - ENOUGH_FOR_A_SPARE / 2;
+        assert_eq!(may_open(RANGE_BYTES, kept), Some(true));
+        drop(begin());
+        assert!(!spare::tests::has_to_go());
+        assert_eq!(may_open(RANGE_BYTES + kept, PIECE), Some(true));
+        assert!(!spare::tests::has_to_go());
+        drop(begin());
+        assert!(spare::tests::has_to_go());
     }
 
     /// V8 closes pages of ended programs on a thread of its own, a while after it has taken them out of its store.
