@@ -1,0 +1,92 @@
+# Makes a release up to the last step and stops there: the packages, tried on clean machines, with checksums and a list
+# of what is in them, and `npm publish --dry-run`. docs/releasing.md says how the last step is switched on.
+#
+# On a pull request that changes the release itself it runs too, without the last step.
+name: Release
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packages/packaging/src/**"
+
+permissions:
+  contents: read
+
+# A release is not cancelled halfway.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+# No job here takes anything from a cache: a pull request could have put it there.
+jobs:
+  packages:
+    uses: ./.github/workflows/packaging.yml
+
+  dry-run:
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages/packaging/dist
+      - run: rustup toolchain install
+      - name: Checksums, contents, and whether the tarballs fit together
+        run: node packages/packaging/src/release-files.ts | tee packages/packaging/dist/ORDER
+      - name: What npm would publish
+        run: while read -r file; do npm publish --dry-run --access public "./packages/packaging/dist/$file"; done < packages/packaging/dist/ORDER
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            packages/packaging/dist/*.tgz
+            packages/packaging/dist/*.cdx.json
+            packages/packaging/dist/SHA256SUMS
+            packages/packaging/dist/ORDER
+          if-no-files-found: error
+
+  # Off: the variable NPM_PUBLISH does not exist. With it, a person still has to approve the environment `npm` here, and
+  # each package on npm with a second factor: `npm stage` only hands them in.
+  hand-in:
+    needs: dry-run
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'on'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      actions: read # To look at the environment.
+      id-token: write # npm knows this workflow by it. There is no token to steal.
+    steps:
+      # GitHub makes an environment that is missing, without any protection, and goes on.
+      - name: Without somebody who has to approve, stop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/npm" --jq '.protection_rules[].type' | grep -qx required_reviewers
+      # Its npm knows `npm stage`. Nothing else is installed or checked out in this job.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - run: sha256sum --check --strict SHA256SUMS
+      - run: "! grep -F -- '-0.0.0.tgz' ORDER"
+      - run: while read -r file; do npm stage publish --provenance --access public "./$file"; done < ORDER

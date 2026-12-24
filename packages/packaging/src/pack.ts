@@ -9,6 +9,7 @@ import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, write
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
+import { rustNotices, thirdPartyNotices } from "./licences.ts";
 import { releaseVersion, REPOSITORY } from "./version.ts";
 
 const HERE = join(REPOSITORY, "packages/packaging");
@@ -59,13 +60,17 @@ function platformPackage(system: string, file: string): void {
   const folder = join(DIST, worker.name.replace("@isotape/", ""));
   mkdirSync(folder, { recursive: true });
   copy(folder, "LICENSE");
+  writeFileSync(join(folder, "THIRD-PARTY-NOTICES.txt"), thirdPartyNotices(system));
+  copyFileSync(rustNotices(), join(folder, "rust-standard-library.html"));
   const program = join(folder, "isotape-worker");
   copyFileSync(file, program);
   chmodSync(program, 0o755);
   writeFileSync(
     join(folder, "README.md"),
     `# ${worker.name}\n\nThe worker process of [isotape](https://www.npmjs.com/package/isotape) for ${worker.system}.\n` +
-      "Install `isotape`, which brings this package where it fits.\n",
+      "Install `isotape`, which brings this package where it fits.\n\n" +
+      "isotape has the MIT license. The worker also contains V8 and other code of others: THIRD-PARTY-NOTICES.txt and\n" +
+      "rust-standard-library.html have their licences.\n",
   );
   pack(folder, {
     name: worker.name,

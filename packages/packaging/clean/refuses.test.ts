@@ -1,11 +1,13 @@
 // Runs in the container of `Dockerfile`, without a network: ./run.sh
 // Installs without the worker, and whether what the error says mends them.
 import assert from "node:assert/strict";
-import { globSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { type Manager, MANAGERS, newProject, type Project } from "./managers.ts";
-import { openRegistry, type Registry } from "./registry.ts";
+import { openRegistry, PACKED, type Registry } from "./registry.ts";
 import { TRY } from "./try.ts";
 
 let registry: Registry;
@@ -69,3 +71,24 @@ for (const manager of MANAGERS.filter(({ name }) => name !== "npm --ignore-scrip
     await refusesAndIsMended(manager, project, /It is there, but without its program /);
   });
 }
+
+test("npm, the worker of another version forced on it: the error names both versions, and nothing runs", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "packages-"));
+  for (const file of globSync("*.tgz", { cwd: PACKED })) cpSync(join(PACKED, file), join(folder, file));
+  const [ours] = globSync("isotape-linux-x64-gnu-*.tgz", { cwd: folder });
+  execFileSync("tar", ["-xzf", ours!], { cwd: folder });
+  const manifest = join(folder, "package/package.json");
+  writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")), version: "99.0.0" }));
+  execFileSync("tar", ["-czf", ours!, "package"], { cwd: folder });
+  const other = await openRegistry(folder);
+  after(() => other.close());
+
+  const project = newProject(manager("npm"), other.url);
+  const overrides = { "@isotape/linux-x64-gnu": "99.0.0" };
+  project.write("package.json", JSON.stringify({ name: "app", private: true, type: "module", overrides }));
+  await project.does("npm", "install", "isotape");
+  project.write("try.js", TRY);
+  const said = await project.does("node", "try.js", "run");
+  assert.match(said, /^ISOTAPE_BROKEN_INSTALL: isotape (\S+) needs the package @isotape\/linux-x64-gnu \1, and found 99\.0\.0 in /);
+  assert.match(said, /overrides the version/);
+});

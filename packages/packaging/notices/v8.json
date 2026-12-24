@@ -1,0 +1,94 @@
+{
+  "version": "158.1.0",
+  "inside": [
+    { "name": "rusty_v8, the Rust bindings to V8", "folders": [], "licence": "MIT", "texts": ["LICENSE"] },
+    {
+      "name": "V8",
+      "folders": ["v8", "v8/third_party/v8"],
+      "licence": "BSD-3-Clause; parts of it: SunPro (fdlibm), BSD-3-Clause (Strongtalk), PSF-2.0 (the sort of Python), MIT (tables of Facebook and Georgia Tech)",
+      "texts": [
+        "v8/LICENSE",
+        "v8/LICENSE.v8",
+        "v8/LICENSE.fdlibm",
+        "v8/LICENSE.strongtalk",
+        "v8/third_party/v8/builtins/LICENSE",
+        "v8/third_party/v8/codegen/LICENSE"
+      ]
+    },
+    { "name": "ICU", "folders": ["third_party/icu"], "licence": "Unicode-3.0, and those of its parts", "texts": ["third_party/icu/LICENSE"] },
+    { "name": "Abseil", "folders": ["third_party/abseil-cpp"], "licence": "Apache-2.0", "texts": ["third_party/abseil-cpp/LICENSE"] },
+    {
+      "name": "PartitionAlloc, of Chromium",
+      "folders": ["third_party/partition_alloc"],
+      "licence": "BSD-3-Clause; one header, on macOS only: APSL-2.0",
+      "texts": ["build/LICENSE", "third_party/partition_alloc/src/partition_alloc/third_party/apple_apsl/LICENSE"]
+    },
+    {
+      "name": "libc++, of LLVM",
+      "folders": ["third_party/libc++"],
+      "licence": "Apache-2.0 WITH LLVM-exception",
+      "texts": ["third_party/libc++/src/LICENSE.TXT"]
+    },
+    {
+      "name": "libc++abi, of LLVM",
+      "folders": ["third_party/libc++abi"],
+      "licence": "Apache-2.0 WITH LLVM-exception",
+      "texts": ["third_party/libc++abi/src/LICENSE.TXT"]
+    },
+    {
+      "name": "libunwind, of LLVM",
+      "folders": ["third_party/libunwind"],
+      "licence": "Apache-2.0 WITH LLVM-exception",
+      "texts": ["third_party/libunwind/src/LICENSE.TXT"]
+    },
+    {
+      "name": "libc, of LLVM",
+      "folders": ["third_party/llvm-libc", "v8/third_party/llvm-libc"],
+      "licence": "Apache-2.0 WITH LLVM-exception",
+      "texts": ["third_party/llvm-libc/src/LICENSE.TXT"]
+    },
+    { "name": "simdutf", "folders": ["third_party/simdutf"], "licence": "MIT", "texts": ["third_party/simdutf/LICENSE"] },
+    {
+      "name": "Highway",
+      "folders": ["third_party/highway", "v8/third_party/highway"],
+      "licence": "Apache-2.0",
+      "texts": ["v8/third_party/highway/LICENSE"]
+    },
+    {
+      "name": "fast_float",
+      "folders": ["third_party/fast_float", "v8/third_party/fast_float"],
+      "licence": "MIT",
+      "texts": ["third_party/fast_float/src/LICENSE-MIT"]
+    },
+    {
+      "name": "Dragonbox",
+      "folders": ["third_party/dragonbox", "v8/third_party/dragonbox"],
+      "licence": "Apache-2.0 WITH LLVM-exception OR BSL-1.0",
+      "texts": ["third_party/dragonbox/src/LICENSE-Apache2-LLVM", "third_party/dragonbox/src/LICENSE-Boost"]
+    },
+    { "name": "FP16", "folders": ["third_party/fp16", "v8/third_party/fp16"], "licence": "MIT", "texts": ["third_party/fp16/src/LICENSE"] },
+    { "name": "rapidhash", "folders": ["v8/third_party/rapidhash-v8"], "licence": "BSD-2-Clause", "texts": ["v8/third_party/rapidhash-v8/LICENSE"] },
+    { "name": "SipHash", "folders": ["v8/third_party/siphash"], "licence": "CC0-1.0", "texts": ["v8/third_party/siphash/LICENSE"] },
+    { "name": "The UTF-8 decoder of Bjoern Hoehrmann", "folders": ["v8/third_party/utf8-decoder"], "licence": "MIT", "texts": ["v8/third_party/utf8-decoder/LICENSE"] },
+    { "name": "The C API of WebAssembly", "folders": ["v8/third_party/wasm-api"], "licence": "Apache-2.0", "texts": ["v8/third_party/wasm-api/LICENSE"] },
+    { "name": "JsonCpp", "folders": ["v8/third_party/jsoncpp"], "licence": "MIT", "texts": ["v8/third_party/jsoncpp/LICENSE"] },
+    {
+      "name": "The inspector protocol of Chromium",
+      "folders": ["v8/third_party/inspector_protocol"],
+      "licence": "BSD-3-Clause",
+      "texts": ["v8/third_party/inspector_protocol/LICENSE"]
+    },
+    { "name": "Valgrind's header for its clients", "folders": ["v8/third_party/valgrind"], "licence": "BSD-4-Clause", "texts": ["v8/third_party/valgrind/LICENSE"] },
+    { "name": "Fadec", "folders": ["v8/third_party/fadec"], "licence": "BSD-3-Clause", "texts": ["v8/third_party/fadec/LICENSE"] },
+    { "name": "Disarm", "folders": ["v8/third_party/disarm"], "licence": "BSD-3-Clause", "texts": ["v8/third_party/disarm/LICENSE"] },
+    { "name": "RE2", "folders": ["v8/third_party/re2"], "licence": "BSD-3-Clause", "texts": ["v8/third_party/re2/LICENSE"] },
+    { "name": "The JIT interface of VTune", "folders": ["v8/third_party/vtune"], "licence": "BSD-3-Clause OR GPL-2.0-only; isotape takes the first", "texts": ["v8/third_party/vtune/LICENSE"] }
+  ],
+  "outside": {
+    "third_party/googletest": "V8's own tests",
+    "v8/third_party/googletest": "V8's own tests",
+    "third_party/jinja2": "writes sources while V8 is built",
+    "third_party/markupsafe": "part of jinja2",
+    "third_party/rust": "the archive has no Rust in it: cargo builds these crates from crates.io, and they are named one by one"
+  }
+}

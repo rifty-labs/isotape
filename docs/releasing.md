@@ -1,4 +1,4 @@
-# The npm packages
+# The npm packages and their release
 
 For people who build them. What a user has to know is in the [README](../README.md#install).
 
@@ -13,7 +13,7 @@ The two are optional dependencies of the first, in exactly its version. A packag
 `binary.ts` looks for the worker and refuses, by name, a system without one (`ISOTAPE_UNSUPPORTED_PLATFORM`) and a
 package that is missing, of another version, or may not be executed (`ISOTAPE_BROKEN_INSTALL`).
 
-`packages/packaging` makes them. Nothing in it can publish.
+`packages/packaging` makes them, and publishes nothing.
 
 ```sh
 export RUSTY_V8_ARCHIVE_SHA256=…  # `v8` in .github/workflows/packaging.yml, for your system
@@ -58,6 +58,67 @@ first example of the packed README and a few hostile programs.
 
 CI also installs them without a container on macOS, where they run, and on Windows and Linux on arm64, where the error
 names the system. With Node for Intel on a Mac with Apple silicon, it says to install the other one.
+
+## Versions
+
+The version stands in one place: `[workspace.package]` in `Cargo.toml`. The worker is built with it, `pack.ts` writes it
+into all packages, and refuses a worker that says another one.
+
+A client and a worker of two releases do not fit. Three things keep them apart:
+
+1. The main package asks for the platform packages in exactly its own version.
+2. If another one got there all the same, by `overrides` or a copied `node_modules`, `new Isotape()` compares the two and
+   throws `ISOTAPE_BROKEN_INSTALL` with both versions.
+3. The first message of each side has the version of the protocol, and either side ends the connection over another one
+   (`wrong-version` in [protocol.md](protocol.md)). A run is then refused with `ISOTAPE_WORKER_START_FAILED`. A change of a
+   message needs a new number there.
+
+What none of them sees: a file `isotape-worker` that somebody replaced by hand, with the same protocol.
+
+## Licences
+
+Each platform package has two files: `THIRD-PARTY-NOTICES.txt`, with V8, its libraries and every crate in the worker, and
+`rust-standard-library.html`, which comes with the compiler. The crates bring their own texts. Those of V8 and its
+libraries are missing in the `v8` crate, so they are in `packages/packaging/notices`; packing fails if they are about
+another version, or if V8 has a library that is not named. The main package has no dependencies, and
+`release-files.ts` fails if it gets one.
+
+## A release
+
+1. The version in `Cargo.toml`, then `cargo update --workspace`, in a PR.
+2. After the merge, start the workflow `Release` on `main` by hand. It builds and tries the packages like any other
+   change, writes checksums (`SHA256SUMS`) and a list of what is in each worker (`*.cdx.json`, CycloneDX), and lets npm
+   say what it would publish. All of it is in the artifact `release`. **Here it ends today.**
+3. The job `hand-in` gives the packages to npm with `npm stage publish`: they wait there, and nobody can install them.
+4. A maintainer looks at them on npm and approves each with a second factor: **the two platform packages first**, then
+   `isotape`. Yarn cannot install the main package while one of the others is missing.
+
+### Switching on the last step
+
+Only the user decides this. Nothing below has been done, and no name is reserved.
+
+1. The repository becomes public: npm writes no provenance (the proof of which commit a package was built from) for a
+   private one, and `hand-in` asks for it.
+2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`.
+3. In the settings of the repository an environment `npm`, with a required reviewer, and only the branch `main` allowed.
+4. On npm, for each of the three packages, a trusted publisher: this repository, the workflow `release.yml`, the
+   environment `npm`, and the right to stage only. That needs the package to exist, so a maintainer hands in the first
+   version from their own machine with `npm stage publish`, from the files of the artifact `release`. npm then shows a
+   public, empty version `0.0.0-stage`: from there on the name is taken. A new trusted publisher that is not used within 2
+   days expires.
+5. The variable `NPM_PUBLISH` of the repository, with the value `on`.
+6. The note "Not yet: nothing is published" goes out of the README.
+
+### Who could publish without that
+
+| Who | What stops them |
+|---|---|
+| A pull request, also one that changes the workflows | its jobs may only read; the environment `npm` takes `main` only and waits for a person; npm knows no workflow without that environment |
+| Whoever can push to `main` | the person who approves, and the second factor on npm |
+| A foreign action | each is named by its commit; the job that may talk to npm uses two of GitHub's own and checks out no code |
+| Something planted in a cache | `packaging.yml` and `release.yml` use none |
+
+There is no token of npm, neither in the repository nor in its secrets.
 
 ## Crash reports
 
