@@ -216,7 +216,7 @@ export class Pool implements Owner, HeldOwner {
 
   gone(process: WorkerProcess): void {
     // Here and not with its runs: they may all be cancelled.
-    if (process.isSpareStart) this.#spareBrokeAt = performance.now();
+    if (process.isSpareStart && !process.wasUnused) this.#spareBrokeAt = performance.now();
     this.#processes.delete(process);
     this.#mark(process);
     const { predecessor, successor } = process;

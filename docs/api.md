@@ -156,7 +156,7 @@ export interface IsotapeOptions {
   much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
-  [large bytes](#large-bytes) for each run lie in a file instead, and count for neither. An answer is
+  [large bytes](#large-bytes) for each run lie in a file instead, and do not wait for the program. An answer is
   copied as soon as your function has returned it, or its promise is fulfilled, so it takes this memory beside what you keep yourself.
   [The bound for one run, and an example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -187,8 +187,11 @@ export interface IsotapeOptions {
   have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later at the
   earliest. One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended. If a
   tenant had it by then, or if it breaks before it is up, the runs of that tenant get a process started for them, and only
-  if that one does not start either do they reject. If all places are taken by then, they wait for the next turn of their
-  tenant, and there is no new spare process before they have one of their own. If the sandbox is missing, starting
+  if that one does not start either do they reject. They leave the old one when isotape ends it and do not wait until it is
+  gone, which can take long if it hangs in the system. It keeps its place until then, and there is no new spare process.
+  If all places are taken, the runs wait for the next turn of their
+  tenant, and there is no new spare process before they have one of their own. The place they get then can be that of the old
+  one, and in that case they do wait until it is gone ([Placement](#placement)). If the sandbox is missing, starting
   again would not help: the runs reject with `ISOTAPE_SANDBOX_UNAVAILABLE`, as in any other process.
   Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
   being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
@@ -774,11 +777,13 @@ const result = await isotape.run({
   left over from that stays until the garbage collector of Node frees it. A text in which one character
   is outside Latin-1 takes two bytes for each of its characters. How large an answer is, only
   your functions decide: isotape refuses none that a message can carry. `limits.hostCalls` lowers the bound for
-  a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. A known gap: a program that broke V8 and
-  stops its process from reading can make small answers keep about 270 MiB for each process, and none of these options lowers
-  that ([#198](https://github.com/rifty-labs/isotape/issues/198)). `maxProcesses` bounds how many processes there are.
+  a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. On top of that
+  comes what small messages keep of such buffers while they are written to the process: about 1 MiB at most for each
+  process, also if a program that broke V8 stops its process from reading. At a time there are
+  at most as many processes as the larger of `maxProcesses` and `maxRuns + 1` ([Processes](#isotape)), and up to
+  `maxProcesses` more while setups run.
 - **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends.
-  They do not count toward the 4 MiB, and their calls are not in flight any more. What finds no room there is an answer like any other.
+  They do not count toward the 4 MiB, and their calls are in flight only until the process was sent where the bytes are. What finds no room there is an answer like any other.
 - **Answers of 4 MiB and more that go through the pipe go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
@@ -1101,7 +1106,8 @@ next `input`.
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
 - **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. It may
-  wait for its own process to start, and before that for the system to end an idle one whose place it gets, mostly a moment.
+  wait for its own process to start, and before that for the system to end the one whose place it gets, mostly a moment. isotape sets no
+  limit to that: if the system never ends that process, the run waits until you abort its `signal`.
   Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of it in line.
   A process is idle when its runs have ended and it has taken the answers that were on their way to them. Before the `wallMs` of a run
   begins, its process has to start if it is new, and to read what the run was given: with a large `input` or new shared bytes that can take
@@ -1219,7 +1225,7 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   With a higher one the system may end your service first: it compares memory and adds as many thousandths of all there is. Kubernetes
   gives 1000 to a pod without requests and limits (`BestEffort`), and up to 999 to one that asks for less than its limits (`Burstable`).
   Only a `Guaranteed` one gets a number below 0: the same request and limit for memory, and for the processor, in each container of the pod. The runs in the process resolve
-  `'lost'`, a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker process
+  `'lost'` (those in a [spare one](#isotape) that never was up go on in a new process), a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker process
   cannot take the mark back, also not with a program in it that has broken out of V8.
 - **Your service can still end with it.** Linux may look for the next program to end before the memory of the first is free, and that
   can be your service, or another tenant's worker process. We tried it on Linux 7.0 with 500 MiB for a service and two tenants, one of
@@ -1349,6 +1355,8 @@ export interface CloseOptions {
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
+  It finishes when every process is gone. If the system never ends one, it does not finish, also with `cancelRuns: true`:
+  put a limit of your own around it if you cannot wait.
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
   stopped as for a time limit, and resolves within one second, or as soon after as your event loop is
   free. If the run had already ended, its result stands.

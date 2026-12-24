@@ -220,7 +220,12 @@ file: at most 64 MiB for the answers of one run, whether the program has taken t
 in the body, and count.
 
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
-Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
+Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams. And
+only while the buffers in which that lies count for less than 1 MiB: a small message keeps the whole 64 KiB buffer it was
+written into, so a few bytes in each of thousands would keep hundreds of MiB for a process that stops reading. The same
+buffer can count more than once, so it may be less that is kept. A buffer that is larger belongs to one message and counts as
+64 KiB: the ends of up to 16 large messages can keep more, until the pipe has written them. An answer the pipe was not
+given is still a call in flight, so `hostCalls` bounds those.
 What waits before that can still be overtaken.
 
 What each side holds the other to, before it acts on a message:
@@ -602,7 +607,8 @@ On top of that:
   the core may close it.
 
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
-all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
+all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
+each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.

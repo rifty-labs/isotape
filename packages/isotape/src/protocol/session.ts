@@ -1,4 +1,4 @@
-import type { Buffer } from "node:buffer";
+import { Buffer } from "node:buffer";
 import { ProtocolError } from "./errors.ts";
 import { cutBody, cutMessage, type Frame, FrameReader } from "./frame.ts";
 import { composeLoose, type Loose } from "./loose.ts";
@@ -27,7 +27,7 @@ import {
   writeStart,
 } from "./messages.ts";
 import { type SharedBytesId, writeValue } from "./value.ts";
-import { compose, type Long, MAX_U32 } from "./wire.ts";
+import { compose, HEADER_BYTES, type Long, MAX_U32 } from "./wire.ts";
 
 /** Setup code has no output limit of its own; this is the default of a run. */
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
@@ -394,6 +394,7 @@ export class Session {
   }
 }
 
+/** Not in a buffer that others share: it would keep all of that while it waits, and nobody counts how many `release` do. */
 function empty(kind: number, id: number): Frame[] {
-  return cutMessage(kind, id, compose(() => {}));
+  return cutMessage(kind, id, Buffer.allocUnsafeSlow(HEADER_BYTES));
 }

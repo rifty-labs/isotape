@@ -26,7 +26,11 @@ export async function open(): Promise<Candidate> {
           const made = vm.newFunction(name, (value: JSValueHandle) => vm.hostToHandle(call(vm.dump(value))));
           vm.setProp(functions, name, made);
         }
-        const given = vm.hostToHandle(input);
+        // `hostToHandle` takes any value, but makes a call for each part of an object. A text goes in with one.
+        const parts = typeof input === "object" && input !== null && !(input instanceof Uint8Array);
+        const given = parts
+          ? vm.callFunction(vm.global.getProp("JSON").getProp("parse"), vm.undefined, vm.newString(JSON.stringify(input)))
+          : vm.hostToHandle(input);
         deadline = Date.now() + timeMs;
         const code = compiled.get(program) ?? vm.compile(`(${program})`);
         compiled.set(program, code);
