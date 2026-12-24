@@ -95,7 +95,7 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
-| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
+| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a tenant, which starts its worker process | The end of the process. From Node also the start of Node, which a service has behind it |
 
 What the baseline does:

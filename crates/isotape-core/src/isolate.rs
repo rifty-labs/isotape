@@ -40,7 +40,7 @@ pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
 }
 
 /// Fields drop in this order: the isolate goes first, while everything it points into is
-/// still there.
+/// still there. The memory of shared bytes is given back with `watched`, and counts on that.
 pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     watched: Rc<Watched>,
