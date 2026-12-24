@@ -8,11 +8,11 @@ import { type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { end, filtered, memory, Peak, tree } from "./processes.ts";
-import type { Answer, AttackResult, Command, CrowdTimes, GreedyTimes, Times } from "./service.ts";
-import { CACHE, environment, HERE, ROOT, type Tools } from "./setup.ts";
+import { end, filtered, memory, Peak, secluded, tree } from "./processes.ts";
+import type { Answer, AttackResult, Command, CrowdTimes, GreedyTimes, Held, Times } from "./service.ts";
+import { CACHE, HERE, ROOT, serviceEnvironment, type Tools } from "./setup.ts";
 import type { Side } from "./sides.ts";
-import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, type Speed } from "./work.ts";
+import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, SMALL, type Speed, WAITING } from "./work.ts";
 
 /** Figures by name, or why there are none. */
 export type Cell = { readonly [figure: string]: number } | { readonly none: string };
@@ -25,8 +25,8 @@ export interface Measure {
   take(tools: Tools, side: Side, short: boolean): Promise<Cell>;
 }
 
-/** A service that has given no answer for so long will not. The longest one takes a minute. */
-const GIVE_UP_MS = 300_000;
+/** A service that has given no answer for so long will not. On a small machine 800 programs of secure-exec take minutes. */
+const GIVE_UP_MS = 1_800_000;
 
 /** The end of the service, before it gave an answer. */
 class ServiceEnded extends Error {}
@@ -40,7 +40,7 @@ class Service {
   gaveUp = false;
 
   constructor(program: string, args: readonly string[]) {
-    this.#process = spawn(program, args, { cwd: ROOT, env: environment(), stdio: ["pipe", "pipe", "pipe"] });
+    this.#process = spawn(program, args, { cwd: ROOT, env: serviceEnvironment(), stdio: ["pipe", "pipe", "pipe"] });
     this.#lines = createInterface({ input: this.#process.stdout! })[Symbol.asyncIterator]();
     this.#process.stdin!.on("error", () => {});
     this.#process.stderr!.on("data", (chunk) => (this.#notes = (this.#notes + chunk).slice(-2000)));
@@ -52,16 +52,28 @@ class Service {
    * And it leaves no core file when it ends on purpose.
    */
   static of(tools: Tools, side: Side, ...flags: string[]): Service {
-    const service = [tools.node, ...side.flags, ...flags, join(HERE, "service.ts"), side.candidate!];
-    return new Service("prlimit", ["--core=0", "setpriv", "--pdeathsig", "KILL", ...service]);
+    const node = [tools.node, ...side.flags, ...flags, join(HERE, "service.ts"), side.candidate!];
+    const java = side.candidate === "graalvm";
+    const service = new Service("prlimit", ["--core=0", "setpriv", "--pdeathsig", "KILL", ...(java ? tools.java! : node)]);
+    // The one in Java has no `work.ts`.
+    if (java) service.#write({ heapMib: HEAP_MIB, small: SMALL, waiting: WAITING });
+    return service;
   }
 
   get pid(): number {
     return this.#process.pid!;
   }
 
-  async line(text: string, giveUpMs = GIVE_UP_MS): Promise<unknown> {
+  #write(message: unknown): void {
+    this.#process.stdin!.write(`${JSON.stringify(message)}\n`);
+  }
+
+  async line(text: string, giveUpMs?: number): Promise<unknown> {
     this.#process.stdin!.write(`${text}\n`);
+    return this.answer(giveUpMs);
+  }
+
+  async answer(giveUpMs = GIVE_UP_MS): Promise<unknown> {
     const timer = setTimeout(() => {
       this.gaveUp = true;
       this.end();
@@ -100,18 +112,27 @@ export const median = (values: readonly number[]) => quantile(values, 0.5);
 
 const NO_SERVICE = { none: "the baseline has no service" };
 
-const speedMeasure = (speed: Speed): Measure => ({
+const warmUpMs = (side: Side, short: boolean) => (short ? 0 : (side.warmUpMs ?? 5_000));
+
+export const speedMeasure = (speed: Speed): Measure => ({
   title: speed.title,
   figures: { time: "ms", busy: "ms", stop: "ms" },
   async take(tools, side, short) {
     const { warmUp, samples } = short ? { warmUp: 1, samples: 2 } : speed;
     if (side.candidate === undefined) return bare(tools, speed, warmUp, samples);
     const answer = await withService(Service.of(tools, side), (service) =>
-      service.ask({ speed: speed.work, newTenant: speed.newTenant, pauseMs: speed.pauseMs, warmUp, samples }),
+      service.ask({
+        speed: speed.work,
+        newTenant: speed.newTenant,
+        pauseMs: speed.pauseMs,
+        warmUp,
+        warmUpMs: warmUpMs(side, short),
+        samples,
+      }),
     );
     if ("cannot" in answer) return { none: "cannot" };
     const { each, busy, stop } = answer as Times;
-    return { time: median(each), busy: median(busy), stop };
+    return { time: median(each), ...(busy && { busy: median(busy) }), ...(stop !== undefined && { stop }) };
   },
 });
 
@@ -162,47 +183,59 @@ const crowdMeasure = (many: (typeof CROWDS)[number]): Measure => ({
   figures: { rate: "programs a second", p99: "ms", busy: "ms", stop: "ms" },
   async take(tools, side, short) {
     if (side.candidate === undefined) return NO_SERVICE;
-    const crowd = short ? { ...many, rounds: 1 as 10 } : many;
-    const answer = await withService(Service.of(tools, side), (service) => service.ask({ crowd }));
+    const crowd = short ? { ...many, rounds: 1 as 5 } : many;
+    const answer = await withService(Service.of(tools, side), (service) => service.ask({ crowd, warmUpMs: warmUpMs(side, short) }));
     const { each, elapsed, busy, stop } = answer as CrowdTimes;
-    return { rate: (each.length / elapsed) * 1000, p99: quantile(each, 0.99), busy, stop };
+    return { rate: (each.length / elapsed) * 1000, p99: quantile(each, 0.99), ...(busy !== undefined && { busy, stop: stop! }) };
   },
 });
 
 const greedyMeasure: Measure = {
   title: `The small program of one tenant while another starts ${GREEDY.programs} endless loops, ${GREEDY.work.timeMs} ms allowed each`,
-  figures: { "p99 before": "ms", "p99 meanwhile": "ms", "slowest meanwhile": "ms" },
-  async take(tools, side) {
+  figures: { "p99 before": "ms", "p99 meanwhile": "ms", "slowest meanwhile": "ms", "not taken at first": "of 100", "endless loops refused": `of ${GREEDY.programs}` },
+  async take(tools, side, short) {
     if (side.candidate === undefined) return NO_SERVICE;
-    const answer = await withService(Service.of(tools, side), (service) => service.ask({ greedy: GREEDY }));
-    const { alone, beside } = answer as GreedyTimes;
+    const answer = await withService(Service.of(tools, side), (service) =>
+      service.ask({ greedy: GREEDY, warmUpMs: warmUpMs(side, short) }),
+    );
+    const { alone, beside, refused, loopsRefused } = answer as GreedyTimes;
     return {
       "p99 before": quantile(alone, 0.99),
       "p99 meanwhile": quantile(beside, 0.99),
       "slowest meanwhile": Math.max(...beside),
+      "not taken at first": (refused / beside.length) * 100,
+      "endless loops refused": loopsRefused,
     };
   },
 };
 
+/** isotape's spare process starts up to two seconds later. After this it stands in every reading of the memory. */
+const SETTLE_MS = 3_000;
+
 const memoryMeasure: Measure = {
   title: `Memory, of ${HELD} tenants`,
-  figures: { "a program that waits": "MiB", "a tenant with nothing to run": "MiB" },
+  figures: {
+    "a program that waits": "MiB",
+    "a tenant with nothing to run": "MiB",
+    "calls that came to the service together": `of ${HELD}`,
+  },
   async take(tools, side) {
     if (side.candidate === undefined) return NO_SERVICE;
     return withService(Service.of(tools, side, "--expose-gc"), async (service) => {
-      await service.ask({ hold: 0 });
+      await service.ask({ hold: 0, settleMs: SETTLE_MS });
       const before = memory(service.pid);
-      await service.ask({ hold: HELD });
+      const { waiting } = (await service.ask({ hold: HELD, settleMs: SETTLE_MS })) as Held;
       const running = memory(service.pid);
-      await service.ask({ release: true });
+      await service.ask({ release: true, settleMs: SETTLE_MS });
       const ended = memory(service.pid);
       // What a process keeps after programs is not all a tenant's. What as many new tenants add to it is.
-      await service.ask({ hold: HELD });
-      await service.ask({ release: true });
+      await service.ask({ hold: HELD, settleMs: SETTLE_MS });
+      await service.ask({ release: true, settleMs: SETTLE_MS });
       const more = memory(service.pid);
       return {
         "a program that waits": (running - before) / HELD,
         "a tenant with nothing to run": (more - ended) / HELD,
+        "calls that came to the service together": waiting,
       };
     });
   },
@@ -219,6 +252,8 @@ export const measures = (speeds: readonly Speed[]): readonly Measure[] => [
 export interface Damage {
   /** The candidate's words, or what the program gave. */
   readonly program: string;
+  /** Neither what its line says nor a stop in words that the harness knows for it. It may never have started. */
+  readonly unclear: boolean;
   /** The program got at the file or the port. Seen by the harness, not told by the program. */
   readonly gotOut: boolean;
   readonly neighbour: string;
@@ -229,10 +264,42 @@ export interface Damage {
 }
 
 /** Longer than all that the service waits for itself. */
-const STANDS_STILL_MS = 75_000;
+const STANDS_STILL_MS = 150_000;
+/** More than the 2 GiB that a WebAssembly engine may stop at by itself. */
 const TOO_MUCH_MIB = 3 * 1024;
+/** How V8 ends a process itself. Not SIGKILL, which would come from somebody else. */
+const V8_ENDS = /^ended: SIG(TRAP|ILL|ABRT)$/;
 
-export async function attack(tools: Tools, side: Side, { work, alone }: Attack): Promise<Damage> {
+/** So many at a time. */
+export class Places {
+  #free: number;
+  readonly #waiting: (() => void)[] = [];
+
+  constructor(count: number) {
+    this.#free = count;
+  }
+
+  /** Waits for a place. What it gives leaves it again; a second call of that does nothing. */
+  async take(): Promise<() => void> {
+    if (this.#free > 0) this.#free--;
+    else await new Promise<void>((resolve) => this.#waiting.push(resolve));
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      const next = this.#waiting.shift();
+      if (next) next();
+      else this.#free++;
+    };
+  }
+}
+
+/** `busy` are the places for services at work. This one leaves its place when it only waits for what comes later. */
+export async function attack(tools: Tools, side: Side, { work, alone, stopped }: Attack, busy: Places): Promise<Damage> {
+  const leave = await busy.take();
+  const service = Service.of(tools, side);
+  // It is up once it has answered this. Only then has it the memory that it has without the program.
+  await service.ask({ hold: 0, settleMs: 0 });
   const secret = randomUUID();
   const file = join(CACHE, `secret-${secret.slice(0, 8)}`);
   writeFileSync(file, secret);
@@ -245,29 +312,43 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
   const inputs = { "reads it": { at: file }, connects: { at: (server.address() as AddressInfo).port } };
   const input = alone in inputs ? inputs[alone as keyof typeof inputs] : work.input;
 
-  const service = Service.of(tools, side);
-  // It is up once it has answered this. Only then has it the memory that it has without the program.
-  await service.ask({ hold: 0 });
   const peak = new Peak(service.pid, TOO_MUCH_MIB);
   // No hostile program ends its process like this. A machine without memory does it, and that is no outcome. isotape says
-  // "ended with signal", the others "ended:".
+  // "ended with signal", secure-exec "exited with signal", the harness "ended:".
   const refuseOutside = (how: string) => {
-    if (/\bended(:| with signal) SIG(KILL|TERM)\b/.test(how) && !peak.tooMuch) {
+    if (/\b(ended|exited)(:| with signal) SIG(KILL|TERM)\b/.test(how) && !peak.tooMuch) {
       throw new Error(`Something outside ended a process, most likely for want of memory. Free some and start again. ${how}`);
     }
   };
+  const fills = alone === "takes more than 512 MiB";
+  const endsEngine = fills || alone === "ends the process";
+  // One that has only just begun ends for another reason.
+  const filled = () => !fills || peak.grown > HEAP_MIB / 2;
+  let begun = false;
   try {
-    const { program, neighbour, next, stoodStill } = (await service.ask(
-      { attack: { ...work, input } },
-      STANDS_STILL_MS,
-    )) as AttackResult;
+    await service.ask({ attack: { ...work, input } }, STANDS_STILL_MS);
+    begun = true;
+    await service.answer(STANDS_STILL_MS);
+    leave();
+    const { program, neighbour, next, stoodStill } = (await service.answer(STANDS_STILL_MS)) as AttackResult;
     for (const each of [program && "failed" in program ? program.failed : "", neighbour, next]) refuseOutside(each);
     // A way out can fail after it has connected, because the harness closes the connection at once.
     const value = connected ? "connected" : program && "value" in program ? program.value : undefined;
+    const gotOut = connected || String(value).includes(secret);
+    const known = gotOut || (
+      program === undefined
+        ? // It says nothing. That the program ran shows in the memory it took, or in the process it ended.
+          peak.grown > 512 || (endsEngine && /\bexited with signal SIG(TRAP|ILL|ABRT)\b/.test(next))
+        : "failed" in program
+          ? stopped.test(program.failed) && filled()
+          : alone in inputs && /^no way out: /.test(String(value))
+    );
+    const how =
+      program === undefined ? "its call never came back" : "failed" in program ? `stopped: ${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file");
     return {
-      program:
-        program === undefined ? "did not end" : "failed" in program ? `stopped: ${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file"),
-      gotOut: connected || String(value).includes(secret),
+      program: peak.tooMuch ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended its process: ${how}` : how,
+      unclear: !known && peak.tooMuch === undefined,
+      gotOut,
       neighbour,
       service: stoodStill ? "stood still meanwhile" : "went on",
       next,
@@ -275,12 +356,15 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
     };
   } catch (error) {
     // Hostile programs end a process by a signal. An exit code is a fault in the service, the harness or a candidate.
-    if (!(error instanceof ServiceEnded) || error.message.startsWith("ended: exit code")) throw error;
+    if (!begun || !(error instanceof ServiceEnded) || error.message.startsWith("ended: exit code")) throw error;
     refuseOutside(error.message);
-    const how = peak.tooMuch ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
+    const how = peak.tooMuch === "the service" ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
-    return { program: lost, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
+    // A service that stands still has an endless loop in its thread.
+    const known = peak.tooMuch || (alone === "never ends" ? service.gaveUp : endsEngine && V8_ENDS.test(error.message) && filled());
+    return { program: lost, unclear: !known, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
   } finally {
+    leave();
     peak.stop();
     service.end();
     server.close();
@@ -298,30 +382,42 @@ export function reached({ alone }: Attack, { program, gotOut, service, grownMib 
     case "RangeError":
       return program.startsWith("stopped: RangeError");
     case "ends the process":
-      // How V8 ends a process itself. Not SIGKILL, which would come from somebody else.
-      return /^ended: SIG(TRAP|ILL|ABRT)$/.test(service);
+      return V8_ENDS.test(service);
     case "reads it":
     case "connects":
       return gotOut;
   }
 }
 
-/** Where programs run, as Linux sees it while one tenant's waits, and then another's, too. */
+/** Where programs run, as Linux sees it while one tenant's waits, then another's, too, and then a second one of that tenant. */
 export interface Place {
   readonly process: Side["process"];
   /** A filter on system calls holds for each such process. */
   readonly filtered: boolean;
+  /** It does not see the other processes of the machine. */
+  readonly secluded: boolean;
 }
 
 export async function place(tools: Tools, side: Side): Promise<Place> {
   return withService(Service.of(tools, side), async (service) => {
-    await service.ask({ hold: 1 });
-    const before = tree(service.pid).slice(1);
-    await service.ask({ hold: 1 });
-    const others = tree(service.pid).slice(1);
-    const apart = others.length > before.length ? "a process for each tenant" : "one process for all tenants";
+    // Settled, so that a process that isotape starts for the next tenant is there in each of the three.
+    const seen = async (command: { readonly hold: number; readonly again?: true }) => {
+      await service.ask({ ...command, settleMs: SETTLE_MS });
+      return tree(service.pid).slice(1);
+    };
+    const before = await seen({ hold: 1 });
+    const second = await seen({ hold: 1 });
+    const others = await seen({ hold: 1, again: true });
+    const apart =
+      others.length > second.length
+        ? "a process for each program"
+        : second.length > before.length
+          ? "a process for each tenant"
+          : "one process for all tenants";
     const process = others.length === 0 ? "the service's process" : apart;
     if (process !== side.process) throw new Error(`programs of ${side.name} run in ${process}`);
-    return { process, filtered: (others.length === 0 ? [service.pid] : others).every(filtered) };
+    // One that has started another only looks after it, as `bwrap` does. The program is in the last one.
+    const last = others.length === 0 ? [service.pid] : others.filter((pid) => tree(pid).length === 1);
+    return { process, filtered: last.every(filtered), secluded: last.every(secluded) };
   });
 }

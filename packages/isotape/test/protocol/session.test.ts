@@ -54,13 +54,14 @@ const notBegun = hex("08");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
 const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
 
-function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false): Buffer {
+function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false, callsNotSent = 0): Buffer {
   const bytes = body((writer) => {
     writer.raw(outcome);
     writer.bytes(Buffer.alloc(stdout));
     writer.bytes(Buffer.alloc(stderr));
-    writer.u8(stays ? 2 : 0);
+    writer.u8((stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0));
     for (let i = 0; i < 3; i++) writer.f64(1);
+    if (callsNotSent > 0) writer.varint(callsNotSent);
   });
   return wire(cutBody(Kind.ended, run, bytes));
 }
@@ -235,6 +236,21 @@ test("a run that has called did run", () => {
     receive(session, call(run, 1, 0));
     session.answer(run, 1, { type: "failed" });
     refuses(session, "out-of-order", ended(run, outcome));
+  }
+});
+
+test("calls are left unsent only by a run that has sent one, and any number is only handed on", () => {
+  for (const [callsNotSent, called] of [[0, false], [1, true], [0xffff_ffff, true], [1, false], [0xffff_ffff, false]] as const) {
+    const { session, start } = open();
+    const run = start();
+    if (called) receive(session, call(run, 1, 0));
+    const last = ended(run, ok, 0, 0, false, callsNotSent);
+    if (callsNotSent > 0 && !called) {
+      refuses(session, "out-of-order", last);
+      continue;
+    }
+    const [end] = receive(session, last);
+    assert.equal(end!.type === "ended" && end.callsNotSent, callsNotSent);
   }
 });
 

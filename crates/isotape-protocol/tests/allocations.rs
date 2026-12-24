@@ -143,6 +143,23 @@ fn the_hot_path_allocates_only_the_message() {
         assert_eq!(calls, 0, "writing a message into a buffer of its size");
     }
 
+    // The same with the number of the calls that were not sent, which comes last.
+    let end = |body: &mut Vec<u8>| {
+        let ended = Ended::other(body, Outcome::Cancelled).calls_not_sent(300);
+        ended.finish(b"", b"", false, usage);
+    };
+    end(&mut whole);
+    let mut body = Vec::with_capacity(whole.len());
+    let (_, calls, _) = count(|| end(&mut body));
+    assert_eq!(calls, 0, "writing that number into a buffer of its size");
+    let mut body = Vec::with_capacity(whole.len() - 1);
+    let (_, calls, _) = count(|| end(&mut body));
+    assert_eq!(
+        (calls, body.capacity()),
+        (1, whole.len()),
+        "one byte too few"
+    );
+
     let large = common::object(vec![
         ("bytes", Model::Bytes(vec![1; 2 << 20])),
         ("more", Model::Null),
