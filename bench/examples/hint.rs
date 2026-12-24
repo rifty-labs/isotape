@@ -15,6 +15,7 @@ impl Outlet for End {
         eprintln!("lost");
         std::process::abort();
     }
+    fn worn_out(&self) {}
     fn ended(&self, body: Vec<u8>) {
         self.0.send(body).unwrap();
     }
