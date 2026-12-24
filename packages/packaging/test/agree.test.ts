@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { OLDEST_NODE } from "../../isotape/src/node.ts";
 import { releaseVersion, REPOSITORY } from "../src/version.ts";
 
 const read = (file: string): string => readFileSync(join(REPOSITORY, file), "utf8");
@@ -27,7 +28,10 @@ test("each package is built with the prebuilt V8 that the tests of its system ru
 test("the oldest Node is the one CI runs and the documents name", () => {
   const oldest = /"node": "\^([\d.]+) /.exec(read("packages/isotape/package.json"))?.[1];
   assert.ok(oldest !== undefined);
-  for (const file of workflows) {
+  assert.equal(JSON.parse(read("packages/isotape/package.json")).engines.node, `^${OLDEST_NODE[0]} || >=${OLDEST_NODE[1]}`);
+  assert.ok(read("bench/src/driver.rs").includes(`const OLDEST_NODE: [&str; 2] = ["${OLDEST_NODE.join('", "')}"];`));
+  // The last job of release.yml takes a newer one, for its npm.
+  for (const file of workflows.filter((name) => !name.endsWith("release.yml"))) {
     for (const [, version] of read(file).matchAll(/node-version: (\S+)/g)) assert.equal(version, oldest, file);
   }
   for (const file of ["README.md", "docs/api.md", "packages/packaging/clean/run.sh"]) assert.ok(read(file).includes(oldest), file);
