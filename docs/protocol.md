@@ -136,8 +136,8 @@ ends the process as soon as nothing is left in it. The worker does not do that i
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 For a thread that is lost `back` never comes. Until `back`, or until the process has ended, the service counts the
 program toward `maxRunsPerTenant` of its tenant. A process that says neither `back` nor `leaving` within 10 seconds of
-such an `ended` is late, and so is one that has said `leaving` 15 seconds after that `ended`. The service looks once a second and ends a
-process that is late at two looks, so up to 2 seconds later.
+such an `ended` is late. One that says `leaving` is late 10 seconds after that or 15 after the `ended`, whichever comes first. The service looks
+from time to time and ends a process that is still late half a second after it saw that: by default within 2 seconds.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
