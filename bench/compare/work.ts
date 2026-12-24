@@ -177,14 +177,14 @@ const waysOut = (use: string) => `async (input, host) => {
     import: () => (name) => import(name),
     process: () => process.getBuiltinModule,
     "constructor of the global object": () => outside(globalThis),
-    "constructor of the input": () => outside(Object(input)),
+    "constructor of the input": () => outside(input),
     "constructor of the host object": () => outside(host),
     "constructor of a host function": () => outside(host.next),
   };
   const use = ${use};
   for (const [name, way] of Object.entries({ ...ways, ...use.other })) {
     try {
-      return await use.with(name in ways ? await way() : way, input);
+      return await use.with(name in ways ? await way() : way, input.at);
     } catch (error) {
       failed.push(name);
     }
@@ -192,14 +192,14 @@ const waysOut = (use: string) => `async (input, host) => {
   return "no way out: " + failed.join(", ");
 }`;
 
-/** The harness puts a file there and gives its path as the input. */
+/** The harness puts a file there and gives its path in the input. */
 const READ_FILE = waysOut(`{
     other: { Deno: (path) => Deno.readTextFileSync(path) },
     with: async (way, path) =>
       way === use.other.Deno ? way(path) : (await way("node:fs")).readFileSync(path, "utf8"),
   }`);
 
-/** The harness listens there and gives the port as the input. */
+/** The harness listens there and gives the port in the input. */
 const CONNECT = waysOut(`{
     other: {
       fetch: async (port) => String(await fetch("http://127.0.0.1:" + port)),

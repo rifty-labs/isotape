@@ -224,6 +224,9 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<Gre
 /** isotape's spare process starts up to two seconds later. After this it stands in every reading of the memory. */
 const SETTLE_MS = 3_000;
 
+let tenantsHeld = 0;
+
+/** Each time with tenants that have not been there. */
 async function hold(count: number): Promise<Answer> {
   // The first tenant, so that what a candidate has only once is not counted as one tenant's.
   for (let i = 0; i < 3; i++) await time(jobOf(SMALL, "tenant"), SMALL.expected);
@@ -231,8 +234,9 @@ async function hold(count: number): Promise<Answer> {
     waiting = 0;
     onWaiting = () => waiting === count && resolve();
   });
-  held = Array.from({ length: count }, (_, i) => time(jobOf(WAITING, `held-${i}`), WAITING.expected));
-  await Promise.race([all, Promise.all(held)]);
+  const mine = Array.from({ length: count }, () => time(jobOf(WAITING, `held-${tenantsHeld++}`), WAITING.expected));
+  held.push(...mine);
+  await Promise.race([all, Promise.all(mine)]);
   await sleep(SETTLE_MS);
   globalThis.gc?.();
   return { done: true };

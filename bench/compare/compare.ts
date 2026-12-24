@@ -78,7 +78,8 @@ async function check(): Promise<void> {
       console.log(`  ${name}: ${each.gotOut ? "GOT OUT, " : ""}${each.program} | neighbour ${each.neighbour} | service ${each.service} | next ${each.next}`);
     }
   }
-  console.log("\nEverything ran, and every result was right.");
+  console.log("\nEverything ran, and every result of the first table was right.");
+  console.log("What the hostile programs did stands above. Nobody has judged it but you.");
 }
 
 /** So many services at once in a check, which looks at no time. When times are taken there is one. */

@@ -78,7 +78,8 @@ class Service {
   }
 
   end(): void {
-    end(this.pid);
+    // Linux may have given the number of one that has ended to another process.
+    if (this.#how === undefined) end(this.pid);
   }
 }
 
@@ -192,10 +193,14 @@ const memoryMeasure: Measure = {
       await service.ask({ hold: HELD });
       const running = memory(service.pid);
       await service.ask({ release: true });
-      const idle = memory(service.pid);
+      const ended = memory(service.pid);
+      // What a process keeps after programs is not all a tenant's. What as many new tenants add to it is.
+      await service.ask({ hold: HELD });
+      await service.ask({ release: true });
+      const more = memory(service.pid);
       return {
         "a program that waits": (running - before) / HELD,
-        "a tenant with nothing to run": (idle - before) / HELD,
+        "a tenant with nothing to run": (more - ended) / HELD,
       };
     });
   },
@@ -235,18 +240,25 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
     socket.on("error", () => {}).destroy();
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
-  const inputs = { "reads it": file, connects: (server.address() as AddressInfo).port };
+  const inputs = { "reads it": { at: file }, connects: { at: (server.address() as AddressInfo).port } };
   const input = alone in inputs ? inputs[alone as keyof typeof inputs] : work.input;
 
   const service = Service.of(tools, side);
   // It is up once it has answered this. Only then has it the memory that it has without the program.
   await service.ask({ hold: 0 });
   const peak = new Peak(service.pid, TOO_MUCH_MIB);
+  // No hostile program ends its process like this. A machine without memory does it, and that is no outcome.
+  const refuseOutside = (how: string) => {
+    if (/ended: SIG(KILL|TERM)$/.test(how) && !peak.tooMuch) {
+      throw new Error(`Something outside ended it, most likely for want of memory: ${how}`);
+    }
+  };
   try {
     const { program, neighbour, next, stoodStill } = (await service.ask(
       { attack: { ...work, input } },
       STANDS_STILL_MS,
     )) as AttackResult;
+    if (program && "failed" in program) refuseOutside(program.failed);
     const value = program && "value" in program ? program.value : undefined;
     return {
       program:
@@ -260,6 +272,7 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
   } catch (error) {
     // Hostile programs end a process by a signal. An exit code is a fault in the service, the harness or a candidate.
     if (!(error instanceof ServiceEnded) || error.message.startsWith("ended: exit code")) throw error;
+    refuseOutside(error.message);
     const how = peak.tooMuch ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
     return { program: lost, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
@@ -289,18 +302,21 @@ export function reached({ alone }: Attack, { program, gotOut, service, grownMib 
   }
 }
 
-/** Where a program runs, as Linux sees it while one waits. */
+/** Where programs run, as Linux sees it while one tenant's waits, and then another's, too. */
 export interface Place {
   readonly process: Side["process"];
-  /** A filter on system calls holds for that process. */
+  /** A filter on system calls holds for each such process. */
   readonly filtered: boolean;
 }
 
 export async function place(tools: Tools, side: Side): Promise<Place> {
   return withService(Service.of(tools, side), async (service) => {
     await service.ask({ hold: 1 });
+    const before = tree(service.pid).slice(1);
+    await service.ask({ hold: 1 });
     const others = tree(service.pid).slice(1);
-    const process = others.length === 0 ? "the service's process" : "a process of its own";
+    const apart = others.length > before.length ? "a process for each tenant" : "one process for all tenants";
+    const process = others.length === 0 ? "the service's process" : apart;
     if (process !== side.process) throw new Error(`programs of ${side.name} run in ${process}`);
     return { process, filtered: (others.length === 0 ? [service.pid] : others).every(filtered) };
   });

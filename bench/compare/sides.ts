@@ -9,7 +9,7 @@ export interface Side {
   readonly flags: readonly string[];
   readonly version: string;
   /** Where programs run. The harness looks whether that is so. */
-  readonly process: "the service's process" | "a process of its own";
+  readonly process: "the service's process" | "one process for all tenants" | "a process for each tenant";
 }
 
 const lock = JSON.parse(readFileSync(new URL("package-lock.json", import.meta.url), "utf8")) as {
@@ -31,14 +31,14 @@ export const NOTHING: Side = {
 
 /** `commit` is that of this repository. */
 export const sides = (commit: string): readonly Side[] => [
-  { name: "bare V8", flags: [], version: `crate ${v8Crate()}`, process: "a process of its own" },
-  { name: "isotape", candidate: "isotape", flags: [], version: commit, process: "a process of its own" },
+  { name: "bare V8", flags: [], version: `crate ${v8Crate()}`, process: "a process for each tenant" },
+  { name: "isotape", candidate: "isotape", flags: [], version: commit, process: "a process for each tenant" },
   {
     name: "isotape, `shared-process`",
     candidate: "isotape-shared",
     flags: [],
     version: commit,
-    process: "a process of its own",
+    process: "one process for all tenants",
   },
   {
     name: "isolated-vm, in the service",
@@ -53,7 +53,7 @@ export const sides = (commit: string): readonly Side[] => [
     candidate: "isolated-vm-apart",
     flags: [],
     version: version("isolated-vm"),
-    process: "a process of its own",
+    process: "one process for all tenants",
   },
   {
     name: "quickjs-wasi",
