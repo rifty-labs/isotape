@@ -99,6 +99,18 @@ neither number has pages that a process holds and has made inaccessible (#101). 
 would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
 keeps itself (#57), and has to stay below this one.
 
+## 2026-12-24 In `'shared-process'` there are as many processes as the heaps of the runs need
+
+Manager, on a proposal with a model of the line (#177). All heaps of a process share 4 GiB, so with one process for all, two runs of
+one tenant could keep every run of its neighbours waiting, again and again and within its limits. Now a run without room
+gets a further process, up to `maxProcesses`, and with the default options nobody waits for heap. Cost: more memory than one
+process. All programs together stay within the bound of the default placement, and one tenant can hold more at a time than there,
+where its runs share one process; and a hostile tenant can wear out each process it
+has had runs in, not only one. Whoever wants one process sets `maxProcesses: 1`. For all who set it below `maxRuns`, one tenant's runs
+take at most half of the heap, also when it is alone, and a large run gets a process kept for it once `maxRuns` others have gone past.
+Holding everybody back for a large run, as before, was one tenant's way to stop all others; never holding anybody back would
+let small runs keep a large one waiting for ever.
+
 ## 2026-12-24 Long bytes go to a worker by a file in memory, and are copied out of it
 
 Manager, on measurements of issue 120. Through the pipe the system copies them twice, 64 KiB at a time, with
@@ -108,4 +120,5 @@ to 256 MiB of memory, or an eighth of what there is, that stays with the workers
 `/proc`, which they cannot with a pipe; a worker that was taken over can read the inputs of earlier runs in it; and
 without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has no such files and keeps the pipe.
 The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
-it. To give programs the file itself and copy nothing is a step of its own.
+it. And a place in it is used again only when no thread reads there any more, so the bytes of a program that does not stop
+stay until its thread is back or its process has ended. To give programs the file itself and copy nothing is a step of its own.
