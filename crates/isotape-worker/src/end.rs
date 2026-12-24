@@ -9,8 +9,12 @@ use isotape_core::Lost;
 /// it before the line is out.
 static SAID: Mutex<bool> = Mutex::new(false);
 
-/// Call it before the first program begins, for [`say_lost`].
-pub fn get_ready() {}
+/// Call it before the first program begins, for [`say_lost`]. On macOS a lock of the standard library takes
+/// memory when it is used for the first time, so both that the line needs are used here.
+pub fn get_ready() {
+    drop(SAID.lock());
+    drop(std::io::stderr().lock());
+}
 
 /// Says why the process will end soon. Allocates nothing once [`get_ready`] has run: the lost thread may
 /// hold the lock of `malloc`.
