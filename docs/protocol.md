@@ -364,10 +364,11 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
 - `valueBytes` is at most 1 GiB. Past 2²³ names in one object V8 is slower by orders of magnitude for each
   further one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
 - Many names with one hash would be slow too, and only Node's secret hash seed keeps a guest from finding
-  them. The service needs Node 24.14.1 or newer. In 24.0.0 to 24.4.0 the seed does not protect ordinary
-  names (CVE-2025-27209). In 24 before 24.14.1 and 25 before 25.8.2 it does not protect strings that look
-  like array indexes (CVE-2026-21717). As keys the latter did not slow the reader in any version measured,
-  22.22.1 to 26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
+  them. The service needs Node 24.14.1 or newer, in the 25 line 25.8.2, and the client refuses any
+  other. In 24.0.0 to 24.4.0 the seed does not protect ordinary names (CVE-2025-27209). In 24 before
+  24.14.1 and 25 before 25.8.2 it does not protect strings that look like array indexes
+  (CVE-2026-21717). As keys the latter did not slow the reader in any version measured, 22.22.1 to
+  26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
 - The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
   of its words exists beside it, one bigint at a time.
 

@@ -1,5 +1,6 @@
 import { workerBinary } from "./binary.ts";
 import type { PreparedEnvironment } from "./environment.ts";
+import { checkNode } from "./node.ts";
 import { copyBytes, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
 import { Pool } from "./pool.ts";
 import type { SharedBytes } from "./shared-bytes.ts";
@@ -11,6 +12,7 @@ export class Isotape {
   readonly #pool: Pool;
 
   constructor(options: IsotapeOptions = {}) {
+    checkNode();
     this.#pool = new Pool(readPoolOptions(options), new Starter(workerBinary()));
   }
 

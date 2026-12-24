@@ -1,4 +1,4 @@
-import { addAbortListener } from "node:events";
+import { EventEmitter } from "node:events"; // Not `{ addAbortListener }`: Node before 18.18 and 20.5 has none, as in process.ts.
 import { makeEnvironment, type PreparedEnvironment, State } from "./environment.ts";
 import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
@@ -130,7 +130,7 @@ export class Pool implements Owner, HeldOwner {
 
   /** Apart from `run`: the signal may live on and keep the listener, which must hold nothing of a settled run. */
   #listen(signal: AbortSignal, link: Link): Disposable {
-    return addAbortListener(signal, () => {
+    return EventEmitter.addAbortListener(signal, () => {
       const { run } = link;
       // Settled, or not accepted yet: `aborted` in `run` tells.
       if (run === undefined || !this.#runs.has(run)) return;
