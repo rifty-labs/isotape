@@ -9,13 +9,18 @@ mod calls;
 mod end;
 mod outbox;
 mod serve;
+mod starter;
 
 use isotape_sandbox::{Closed, Unavailable};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    let options: Vec<&str> = args.iter().map(String::as_str).collect();
-    let whom = serve::For::read(&options).expect("options that `isotape-worker serve` takes");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["start", program] = args[..] {
+        starter::start(starter_lock_if_there_is_one, program.into());
+    }
+    let options = args.get(1..).unwrap_or_default();
+    let whom = serve::For::read(options).expect("options that `isotape-worker serve` takes");
     serve::serve(lock_if_there_is_one, whom)
 }
 
@@ -34,6 +39,19 @@ unsafe fn lock_if_there_is_one(closed: Closed) -> Result<(), Unavailable> {
             );
             Ok(())
         }
+        done => done,
+    }
+}
+
+/// The same for the process that starts workers. The workers say what is missing.
+///
+/// # Safety
+///
+/// That of [`isotape_sandbox::lock_starter`].
+unsafe fn starter_lock_if_there_is_one(closed: Closed) -> Result<(), Unavailable> {
+    // SAFETY: the caller promises the same.
+    match unsafe { isotape_sandbox::lock_starter(closed) } {
+        Err(Unavailable::Platform) => Ok(()),
         done => done,
     }
 }

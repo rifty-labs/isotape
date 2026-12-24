@@ -51,8 +51,8 @@ pub const OUT_OF_MEMORY: &[&str] = &["out-of-memory: "];
 pub const ARRAY_TOO_LONG: &[&str] = &["array-too-long: "];
 pub const STACK_FULL: &[&str] = &["stack-full: "];
 pub const DID_NOT_STOP: &[&str] = &["did-not-stop: "];
-/// For a program that is told to stop at its heap limit and goes on filling the heap, in a function of
-/// V8's own. It depends on the machine what is over first: the memory, or its time to stop.
+/// For a program that is told to stop at a limit of memory and goes on taking it, in a function of V8's
+/// own. It depends on the machine what is over first: the memory, or its time to stop.
 pub const FULL_OR_LATE: &[&str] = &["out-of-memory: ", "did-not-stop: "];
 
 #[track_caller]

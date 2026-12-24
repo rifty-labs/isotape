@@ -1,16 +1,17 @@
 import { addAbortListener } from "node:events";
-import { inNoContext } from "./child.ts";
 import { makeEnvironment, type PreparedEnvironment, State } from "./environment.ts";
 import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
+import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
 import { domainOf, nextStep, type Step, toMakeRoom, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
+import type { Starter } from "./starter.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -27,7 +28,7 @@ const FIRST_RUNS_MS = 1000;
 export class Pool implements Owner, HeldOwner {
   readonly ids = new ObjectIds();
   readonly #options: PoolOptions;
-  readonly #binary: string;
+  readonly #starter: Starter;
   readonly #turns = new Turns<Run, WorkerProcess>();
   /** Until they are gone, so while others take their places there are more than `maxProcesses`. */
   readonly #processes = new Set<WorkerProcess>();
@@ -51,9 +52,9 @@ export class Pool implements Owner, HeldOwner {
   #timer: NodeJS.Timeout | undefined;
   #closing: PromiseWithResolvers<void> | undefined;
 
-  constructor(options: PoolOptions, binary: string) {
+  constructor(options: PoolOptions, starter: Starter) {
     this.#options = options;
-    this.#binary = binary;
+    this.#starter = starter;
   }
 
   run(request: RunRequest): Promise<RunResult> {
@@ -84,7 +85,7 @@ export class Pool implements Owner, HeldOwner {
 
   async prepare(request: Prepare): Promise<PreparedEnvironment> {
     this.#mustBeOpen();
-    const setup = new Setup(this.#binary, request, () => {
+    const setup = new Setup(this.#starter, request, () => {
       this.#setups.delete(setup);
       this.update();
     });
@@ -226,7 +227,7 @@ export class Pool implements Owner, HeldOwner {
 
   /**
    * Does it now, or after the step the pool is in the middle of. Node calls listeners of the service from many
-   * places, such as `spawn` and each new timer or promise, and these may call any method of `Isotape`, release
+   * places, such as the start of a process and each new timer or promise, and these may call any method of `Isotape`, release
    * an environment or shared bytes, or cancel a run.
    */
   #ask(change: () => void): void {
@@ -269,7 +270,7 @@ export class Pool implements Owner, HeldOwner {
     }
     if (this.#closing !== undefined) this.#spare?.retire();
     if (this.#runs.size + this.#processes.size + this.#setups.size === 0 && this.#spare === undefined) {
-      this.#closing?.resolve();
+      this.#closing?.resolve(this.#starter.close());
     }
     // Not now: what a run has just given should reach the service first.
     if (this.#spareSoon === undefined && this.#wantsSpare()) {
@@ -278,7 +279,7 @@ export class Pool implements Owner, HeldOwner {
   }
 
   /**
-   * Whether it is time to start a spare process. That stops the event loop for as long as the system takes, so it
+   * Whether it is time to start a spare process. That takes a processor from those that work, so it
    * waits until the first runs in each tenant's process are over or have gone on for a while: whoever has just been
    * given the spare one does not pay for the next. Runs that wait do not put it off, or one tenant that always has some
    * would keep it from all.
@@ -298,10 +299,10 @@ export class Pool implements Owner, HeldOwner {
 
   #makeSpare(): void {
     this.#spareSoon = undefined;
-    // `spawn` calls hooks of the service.
+    // Node calls hooks of the service on the way.
     if (this.#wantsSpare()) {
       this.step(() => {
-        const spare = new Spare(this.#binary, (broke) => {
+        const spare = new Spare(this.#starter, (broke) => {
           this.#spare = undefined;
           if (broke) this.#spareBrokeAt = performance.now();
           this.update();
@@ -387,7 +388,7 @@ export class Pool implements Owner, HeldOwner {
     const isNew = process === undefined;
     if (process === undefined) {
       const spare = this.#spare?.isFree ? this.#spare : undefined;
-      process = new WorkerProcess(this.#binary, this.#options.shared, domain, this, spare);
+      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare);
       if (spare !== undefined) this.#spare = undefined;
       this.#turns.open.set(domain, process);
       this.#processes.add(process);
@@ -401,8 +402,8 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#turns.started(run);
     } catch (error) {
-      // Such as a message that is too large. The process has been sent nothing of the run but texts,
-      // its state and shared bytes, which stay for the next one. It costs the tenant no turn.
+      // Such as a message that is too large. The process has been sent nothing of the run but its
+      // state and shared bytes, which stay for the next one. It costs the tenant no turn.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#drop(run);
       this.#endIfNeverUsed(process);
@@ -443,6 +444,7 @@ export class Pool implements Owner, HeldOwner {
     for (const setup of this.#setups) setup.check(now);
     if (now - this.#lastStart >= this.#options.idleProcessMs) this.#spare?.retire();
     this.#spare?.check(now);
+    this.#starter.check(now);
     this.#makeSpare();
     if (this.#processes.size + this.#setups.size > 0 || this.#spare !== undefined) return;
     clearInterval(this.#timer);
