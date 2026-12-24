@@ -44,8 +44,7 @@ Nothing to do if they are green. If one is red, begin here.
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
-- [ ] **Licences that are only a link.** Packing takes a notice in V8's files if its copyright and its
-      terms stand in one comment, but not a text it only links to. Run
+- [ ] **Licences that are only a link.** Packing takes each notice in V8's files, but not a text it only links to. Run
       `grep -rnIE -A8 "Copyright.*(Authors|authors)" v8/src v8/include | grep -E "LICENSE file.*\[|https?://.*LICENSE"` in the
       folder of the new crate, under `~/.cargo/registry/src`. Today that is Go and Dart. Another one needs a text
       `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`.

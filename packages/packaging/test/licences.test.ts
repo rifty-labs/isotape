@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { faults, noticeFile, noticesInFiles, readV8Notices } from "../src/licences.ts";
+import { faults, noticeFile, noticesInFiles, readV8Notices, thirdPartyNotices } from "../src/licences.ts";
 import { newer, versionInLock } from "../src/new-v8.ts";
 import { REPOSITORY } from "../src/version.ts";
 
@@ -34,6 +34,7 @@ test("the notices in the middle of source files are found: each once, with the y
     "// Copyright 2009 The Go Authors.\n// license that can be found in the LICENSE file [1].\n",
     "// Copyright 2013 Google\n// Licensed under the Apache License, Version 2.0\n",
     "// Copyright 2024 Arm\n// Under the Apache License or:\n// Redistributions of source code must retain it.\n",
+    "// Copyright 2026 Python\r\n// All Rights Reserved\r\n\r\n// This file sorts.\r\n",
     "// This copyright is only mentioned.\n",
   ]);
   assert.deepEqual(found, [
@@ -42,6 +43,7 @@ test("the notices in the middle of source files are found: each once, with the y
     `From PyTorch.\nCopyright (c) 2016 Facebook\n\n${bsd}`,
     "Copyright 2009 The Go Authors.\nlicense that can be found in the LICENSE file [1].",
     "Copyright 2024 Arm\nUnder the Apache License or:\nRedistributions of source code must retain it.",
+    "Copyright 2026 Python\nAll Rights Reserved",
   ]);
 });
 
@@ -50,4 +52,22 @@ test("a new v8 crate: by number and not by date, no withdrawn one, no preview", 
   assert.equal(newer("158.1.0", [release("152.3.0"), release("158.1.0")]), undefined);
   assert.equal(newer("158.1.0", [release("158.9.0"), release("158.10.0"), release("9.0.0")])?.num, "158.10.0");
   assert.equal(newer("158.1.0", [release("159.0.0", true), release("160.0.0-rc.1")]), undefined);
+});
+
+// With the real sources: each of these was missing once. release-files.ts cannot see that, it makes the same text again.
+test("the notices of a worker have those that stand in single files", () => {
+  const text = thirdPartyNotices("linux-x64");
+  for (const [place, line] of [
+    ["the bindings", "Copyright 2019-2026 the Deno authors."],
+    ["a file of V8 with terms of its own", "Copyright 2016 the V8 project authors. All rights reserved.\nRedistribution"],
+    ["the assembler for arm64", "Copyright 2013 the V8 project authors. All rights reserved.\n\nRedistribution"],
+    ["the inspector", "Copyright (C) 2012 Google Inc."],
+    ["Math.sumPrecise", "Copyright 2015, 2018, 2021 Radford M. Neal"],
+    ["BigInt", "Copyright (c) 2014 the Dart project authors."],
+    ["the sort, with its terms elsewhere", "2024, 2025, 2026 Python Software Foundation"],
+    ["simdutf", "Deepmind Technologies"],
+    ["libm, a crate", "Copyright (c) 2005 David Schultz <das@FreeBSD.ORG>"],
+  ] as const) {
+    assert.ok(text.includes(line), place);
+  }
 });

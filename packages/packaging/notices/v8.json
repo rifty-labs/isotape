@@ -5,7 +5,7 @@
     {
       "name": "V8",
       "folders": ["v8", "v8/third_party/v8"],
-      "licence": "BSD-3-Clause; parts of it: SunPro (fdlibm), BSD-3-Clause (Strongtalk), PSF-2.0 (the sort of Python), MIT (tables of Facebook and Georgia Tech), Apache-2.0 (SHA-256 of Google; the text is with Abseil)",
+      "licence": "BSD-3-Clause; parts of it: SunPro (fdlibm), BSD-3-Clause (Strongtalk), PSF-2.0 (the sort of Python, which V8 wrote anew in its language Torque), MIT (tables of Facebook and Georgia Tech), Apache-2.0 (SHA-256 of Google; the text is with Abseil)",
       "texts": [
         "v8/LICENSE",
         "v8/LICENSE.v8",
@@ -20,7 +20,7 @@
     {
       "name": "PartitionAlloc, of Chromium",
       "folders": ["third_party/partition_alloc"],
-      "licence": "BSD-3-Clause; one header, on macOS only: APSL-2.0",
+      "licence": "BSD-3-Clause; one header, on macOS only: APSL-2.0, its source code is available under that licence at https://chromium.googlesource.com/chromium/src/base/allocator/partition_allocator",
       "texts": ["build/LICENSE", "third_party/partition_alloc/src/partition_alloc/third_party/apple_apsl/LICENSE"]
     },
     {
@@ -70,11 +70,11 @@
       "licence": "BSD-3-Clause",
       "texts": ["v8/third_party/inspector_protocol/LICENSE"]
     },
-    { "name": "Valgrind's header for its clients", "folders": ["v8/third_party/valgrind"], "licence": "BSD-style, of Valgrind", "texts": ["v8/third_party/valgrind/LICENSE"] },
     { "name": "Parts of Go, in V8's BigInt", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/go"] },
     { "name": "Parts of Dart, in V8's BigInt", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/dart"] }
   ],
   "outside": {
+    "v8/third_party/valgrind": "a header whose macros are empty in a release build (NVALGRIND)",
     "v8/third_party/jsoncpp": "V8's own tests",
     "v8/third_party/re2": "nothing we build uses it, and the crate has only its build files",
     "v8/third_party/vtune": "only in builds with v8_enable_vtunejit or v8_enable_vtunetracemark, both off",

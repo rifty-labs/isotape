@@ -91,12 +91,14 @@ export function librariesOfV8(crate: string): string[] {
   );
 }
 
-/** The comments with a copyright and its terms, each once and without the signs of a comment. */
+/** The comments with a copyright or the terms of one, each once and without the signs of a comment. */
 export function noticesInFiles(files: Iterable<string>): string[] {
   const found = new Map<string, string>();
   for (const file of files) {
-    for (const [comment] of file.matchAll(/\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*\n?)+/gm)) {
-      if (!/copyright/i.test(comment) || !/redistribut|permission|licen[sc]e/i.test(comment)) continue;
+    for (const [comment] of file.matchAll(/\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*\r?\n?)+/gm)) {
+      // The two may stand in different comments, and the terms in another file.
+      const terms = /copyright/i.test(comment) && /redistribut|permission|licen[sc]e/i.test(comment);
+      if (!terms && !/copyright\s*(\(c\)|©|\d{4})/i.test(comment)) continue;
       // Apache's licence wants its text, which is there, and no line of each file.
       if (/Apache License/.test(comment) && !/Redistributions? |Permission is hereby/.test(comment)) continue;
       const lines = comment.split("\n").map((line) => line.replace(/^\s*(\/\/+|\/\*+|\*+(?!\/))? ?/, "").replace(/\s*\*+\/\s*$/, ""));
@@ -108,9 +110,9 @@ export function noticesInFiles(files: Iterable<string>): string[] {
   return [...found.values()];
 }
 
-/** The sources in the crate: of the bindings, of V8 and of its libraries, without what only their tests use. */
-function* sources(crate: string, notices: V8Notices): Generator<string> {
-  for (const folder of ["src", "v8/src", "v8/include", ...notices.inside.flatMap(({ folders }) => folders).filter((one) => one !== "v8")]) {
+/** The sources in these folders of a crate, without what only their tests use. */
+function* sources(crate: string, folders: readonly string[]): Generator<string> {
+  for (const folder of folders) {
     for (const file of readdirSync(join(crate, folder), { recursive: true, encoding: "utf8" }).sort()) {
       if (!/\.(c|cc|cpp|h|hh|hpp|inc|rs|S|tq)$/.test(file) || /(^|\/)tests?\/|_(unit)?test\./.test(file)) continue;
       yield readFileSync(join(crate, folder, file), "utf8");
@@ -147,13 +149,15 @@ export function thirdPartyNotices(system: string): string {
   for (const { name, licence, texts } of notices.inside) {
     part(name, licence, texts.map((text) => readFileSync(join(NOTICES, noticeFile(text)), "utf8").trimEnd()));
   }
-  const inFiles = noticesInFiles(sources(dirname(v8.manifest_path), notices));
+  const libraries = notices.inside.flatMap(({ folders }) => folders).filter((folder) => folder !== "v8");
+  const inFiles = noticesInFiles(sources(dirname(v8.manifest_path), ["src", "v8/src", "v8/include", ...libraries]));
   part("Notices in single files of V8 and of its libraries", "as each says", inFiles);
   for (const { name, version, license, repository, manifest_path } of crates) {
     if (name === "v8") continue; // Above.
     const folder = dirname(manifest_path);
     const files = readdirSync(folder).filter((file) => /^(licen[cs]e|copying|copyright|notice|unlicense)/i.test(file));
     const texts = files.sort().map((file) => readFileSync(join(folder, file), "utf8").trimEnd());
+    if (texts.length > 0) texts.push(...noticesInFiles(sources(folder, ["src"])));
     part(`${name} ${version}${repository === null ? "" : `, ${repository}`}`, license ?? "see below", texts);
   }
   return parts.join("\n");

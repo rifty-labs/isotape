@@ -15,10 +15,10 @@ on:
 permissions:
   contents: read
 
-# A release is not cancelled halfway.
+# A release is not cancelled halfway. On a pull request a new push does cancel the older run.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
