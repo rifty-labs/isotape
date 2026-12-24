@@ -99,7 +99,10 @@ export function heapOf({ request }: Work): number {
   return request.limits.heapMiB + HEAP_MARGIN_MIB;
 }
 
-/** When it is idle, but for a few seconds: each of its runs has reached its wall limit then, was cancelled or has ended. */
+/**
+ * When it is idle, but for a few seconds: each of its runs has reached its wall limit then, was cancelled or has ended.
+ * Later if a run had to wait in the worker for others: this only compares processes.
+ */
 export function busyUntil({ runs }: Place): number {
   let until = 0;
   for (const { startedAt, stoppedAt, request } of runs) {

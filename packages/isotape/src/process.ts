@@ -4,8 +4,9 @@ import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
+import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
+import { HEADER_BYTES } from "./protocol/wire.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
@@ -17,6 +18,12 @@ import { numberOf } from "./tenant-number.ts";
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_BYTES = 64 * 1024 * 1024;
 const TEXT_OVERHEAD = 4096;
+
+/**
+ * What the host functions of one run return goes by the pipe once it has had this much of the file: the places come free
+ * only at the end of the run, and one program must not take them all.
+ */
+const ANSWERS_IN_FILE = 64 * 1024 * 1024;
 
 /** For the input of a run, on top of its wall limit. */
 export const SEND_MS = 30_000;
@@ -141,7 +148,10 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #child: Child;
   /** Whether it was the spare one, which was started for nobody. */
   readonly #wasSpare: boolean;
-  /** Runs that have a place here: also ended ones whose answers are still being written. */
+  /**
+   * Runs that have a place here: also ended ones whose answers are still being written. Those whose `start` the pipe was
+   * given whole are in the order of that, and the worker gives out the heap in the same.
+   */
   readonly #runs = new Map<number, Run>();
   /** Programs that have ended and whose threads go on, by the ids of their runs. */
   readonly #staying = new Map<number, Staying>();
@@ -186,6 +196,7 @@ export class WorkerProcess implements ChildOwner, Place {
   get state() {
     return {
       child: this.#child,
+      file: this.#child.file,
       runs: this.#runs,
       staying: this.#staying,
       tenants: this.#tenants,
@@ -274,16 +285,20 @@ export class WorkerProcess implements ChildOwner, Place {
     for (let i = texts.length; i < after.length; i++) hasAll &&= after[i]!.sent;
     let started: ReturnType<Session["start"]>;
     try {
+      const places = input.long.length === 0 ? undefined : this.#child.openFile()?.put(input.long);
+      const message = places === undefined ? input.whole() : input.named(places.map(({ at }) => at));
+      if (places !== undefined) run.places = places;
       started = this.#child.session.start({
         tenant: tenant.number,
         code: texts[0]!.id,
         modules: modules.map(([name], i) => [name, texts[i + 1]!.id] as const),
         environment: environment?.id,
         host: hostNames,
-        input,
+        input: message.subarray(HEADER_BYTES),
         limits,
       });
     } catch (error) {
+      this.#freePlaces(run);
       // It has no place here, so nothing would bound the texts of many such runs once the pipe has a part of them.
       for (const text of new Set(texts)) if (text.unsent === 0 && !text.message.sent) this.#dropText(text);
       throw error;
@@ -307,12 +322,16 @@ export class WorkerProcess implements ChildOwner, Place {
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
       this.#releaseTexts(run);
-      if (hasAll) return this.#setDeadline(run);
+      this.#runs.delete(id);
+      this.#runs.set(id, run);
+      // Others may have overtaken it, and its time did not count them.
+      if (this.#runs.size > 1 && !run.cancelled) run.deadline = Infinity;
+      if (hasAll) return this.#setDeadlines();
       // These can be large, and that they had to go first was a part of the wait.
       run.startedAt = performance.now();
-      this.#moved([run]);
+      this.#moved();
     });
-    this.#setDeadline(run);
+    this.#setDeadlines();
     if (!this.#awake) this.#child.keepsService(true);
     this.#awake = true;
   }
@@ -344,7 +363,7 @@ export class WorkerProcess implements ChildOwner, Place {
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
     this.#child.outbox.send(frames, [run.start]);
-    this.#moved([run]);
+    this.#moved();
   }
 
   /** It is to be forgotten here. No message that names it is on its way. */
@@ -378,17 +397,31 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   /** After each change of `startedAt` or `stoppedAt` in a run that stays: the process is idle at another time. */
-  #moved(runs: Iterable<Run>): void {
-    for (const run of runs) this.#setDeadline(run);
+  #moved(): void {
+    this.#setDeadlines();
     this.#owner.moved();
   }
 
-  /** Again after each step of the run. A worker that reads slowly must not put it off. */
-  #setDeadline(run: Run): void {
-    if (!this.#child.isReady) return;
-    const { cancelled, settled, start, request } = run;
-    const time = cancelled || settled ? 0 : request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
-    run.deadline = Math.min(run.deadline, performance.now() + time + LATE_MS);
+  /**
+   * Again after each step of a run. A worker that reads slowly must not put it off.
+   *
+   * The worker does not say when a run begins. It can wait there for those whose `start` it has read before, until the last
+   * of them is gone: docs/protocol.md, "Heap". If the thread of one goes on, the next begins up to 4 seconds later still
+   * (`LOST_AFTER` less `STOP_GRACE` in the worker). `LATE_MS` has room for that and for the second a stop takes.
+   */
+  #setDeadlines(): void {
+    if (!this.#child.isReady || this.#child.isEnding) return;
+    const now = performance.now();
+    // The latest that those before it are gone.
+    let begins = now;
+    for (const run of this.#runs.values()) {
+      const { cancelled, settled, start, request } = run;
+      const isStopped = cancelled || settled;
+      const time = request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
+      run.deadline = Math.min(run.deadline, (isStopped ? now : begins + time) + LATE_MS);
+      // One that is still on its way comes after all that are there.
+      if (start?.sent === true) begins = Math.max(begins, run.deadline);
+    }
   }
 
   #tenant(name: string): Tenant {
@@ -502,7 +535,7 @@ export class WorkerProcess implements ChildOwner, Place {
     const now = performance.now();
     this.since = now;
     for (const run of this.#runs.values()) run.startedAt = now;
-    this.#moved(this.#runs.values());
+    this.#moved();
   }
 
   message(message: WorkMessage): void {
@@ -554,7 +587,7 @@ export class WorkerProcess implements ChildOwner, Place {
     }
     if (message.stays) this.#staying.set(run.id, { tenant: run.request.tenant, since: performance.now() });
     if (run.unsent === 0) return this.#free(run);
-    this.#moved([run]);
+    this.#moved();
   }
 
   /** The thread of this run has ended after all, or will with the process. */
@@ -641,7 +674,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   #encode(run: Run, call: number, fn: number, answer: Answer): ReturnType<Session["answer"]> {
     try {
-      return this.#child.session.answer(run.id, call, answer);
+      return this.#child.session.answer(run.id, call, answer, this.#putAnswer);
     } catch (error) {
       this.#dropNamed(run);
       run.answerCannotCross(fn, error);
@@ -649,10 +682,35 @@ export class WorkerProcess implements ChildOwner, Place {
     }
   }
 
+  /** For the answer to `#answering`. */
+  readonly #putAnswer = (long: readonly Long[]): number[] | undefined => {
+    const run = this.#answering!;
+    const all = long.reduce((sum, { length }) => sum + length, run.answersInFile);
+    const places = all > ANSWERS_IN_FILE ? undefined : this.#child.openFile()?.put(long);
+    if (places === undefined) return undefined;
+    run.answersInFile = all;
+    run.places.push(...places);
+    return places.map(({ at }) => at);
+  };
+
+  /** Its worker uses them no more: it has said that the run is over, or has never been sent it, or is gone. */
+  #freePlaces(run: Run): void {
+    if (run.places.length === 0) return;
+    const file = this.#child.file!;
+    // Another process may get the run, and has another file.
+    if (!run.settled) run.request.input.long.forEach((long, i) => (long.bytes = file.read(run.places[i]!)));
+    file.free(run.places);
+    run.places = [];
+    run.answersInFile = 0;
+  }
+
   /** Gives up the run's place. One that is not settled goes back to the queue. */
   #free(run: Run): void {
+    this.#freePlaces(run);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
+    // Those after it wait for one less.
+    this.#setDeadlines();
     const tenant = this.#tenants.get(run.request.tenant)!;
     tenant.runs--;
     this.#forgetUnused(tenant);

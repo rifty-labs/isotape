@@ -101,7 +101,8 @@ export interface IsotapeOptions {
   [15 seconds at most](#limits). An example: every run gets one handle of 64 MiB.
   Your service holds 64 MiB, each of 64 processes a copy, together 4 GiB; and if 32 programs at once write
   all over it, that is 2 GiB more, on top of the 8 GiB. isotape does not bound this: you choose what you share.
-  For prepared states see [there](#prepared-environment).
+  For prepared states see [there](#prepared-environment). And on Linux up to 256 MiB in `/dev/shm`, for large bytes on
+  their way to programs: see [large bytes](#large-bytes).
   **A small `maxProcesses` does not bound what hostile programs can take.** A process that takes no more programs stays
   until its last run has ended, and a new one starts beside it, see [Processes](#isotape). Each such process needs a run
   that is still going on, so one tenant can keep up to `maxRunsPerTenant` of them, and all tenants together `maxRuns`.
@@ -127,7 +128,8 @@ export interface IsotapeOptions {
   work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and for a moment as
   much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
-  only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. An answer is
+  only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
+  [large bytes](#large-bytes) for each run lie in a file instead, and count for neither. An answer is
   copied as soon as your function has returned it, or its promise is fulfilled, so it takes this memory beside what you keep yourself.
   [The bound for one run, and an example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -421,7 +423,7 @@ export interface HostError {
 }
 
 export interface Usage {
-  /** From the call of `run` to the start of the program: queue and process start. */
+  /** From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. */
   readonly waitedMs: number;
   /** From the start of the program to its end. Compiling its code is part of it. */
   readonly wallMs: number;
@@ -456,8 +458,9 @@ call open and wait for the time to run out. Do not bill anybody on them.
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
   a program that uses it and has hardly any left. Or they hold all of the 512 MiB that a process has for machine code, and
-  a regular expression finds no room for its own. Or they fill the [4 GiB](#placement) that all heaps of a process share: V8 lets
-  each program make one string of up to 1 GiB, whatever its `heapMiB`. A program that needs more heap then ends with
+  a regular expression finds no room for its own. Or its large strings and arrays took more than its part of the heaps, and
+  the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
+  small pieces, and none is large enough for one array or string. The program that needs it then ends with
   `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
@@ -557,12 +560,12 @@ Whole numbers:
   broken out of V8 and owns the process can make that about 17, there also for a tenant that has done nothing.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
-  taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
+  taken that down. All this is in `waitedMs`, and never in `wallMs`. With
   `'shared-process'` nobody waits for such a thread, see [Placement](#placement).
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
-  the prepared state.
+  the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
 - **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
   `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
   reports `'memory'`, and its process ends as above. The same goes for
@@ -573,6 +576,18 @@ Whole numbers:
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
   WebAssembly memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until
   the program lets go of it.
+- **One large value needs its whole size at once.** A single string or array that does not fit beside what
+  the program already holds ends the run with `'memory'`, also if the program would drop it at once. With the
+  default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
+  of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
+  at the same time: a `Map` of numbers has room for 4 million entries. If your programs need more, raise
+  `heapMiB`.
+- **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
+  [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
+  itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
+  number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
+  which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
+  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -722,7 +737,9 @@ const result = await isotape.run({
   a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. A known gap: a program that broke V8 and
   stops its process from reading can make small answers keep about 270 MiB for each process, and none of these options lowers
   that ([#198](https://github.com/rifty-labs/isotape/issues/198)). `maxProcesses` bounds how many processes there are.
-- **Answers of 4 MiB and more go to the program one at a time,** also those of calls it made together: the next is sent
+- **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends.
+  They do not count toward the 4 MiB, and their calls are not in flight any more. What finds no room there is an answer like any other.
+- **Answers of 4 MiB and more that go through the pipe go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
@@ -1075,6 +1092,13 @@ next `input`.
 - A [prepared environment](#prepared-environment) and [shared bytes](#shared-bytes) go to a process once for all tenants.
   Whoever gets the same handle as another may notice that it was used there before. If that must not be, give each
   tenant a handle of its own.
+- **[Large bytes](#large-bytes) go through a file in memory that belongs to one process and never to another.** So in
+  `'shared-process'` the tenants share that file as they share the process: a program that breaks V8 can read there what
+  others were given, also in runs that are over. By default it finds only the bytes of its own tenant.
+- **One tenant can hold all the room for such files, up to 256 MiB, until its processes end.** All processes of a service share
+  that room, and a process keeps what it once had. Large inputs take it, and so do large answers of your host functions, which a
+  program can ask for again and again. A process stays as long as a run comes now and then. The others lose
+  only speed: their large bytes go through the pipe, and arrive the same.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue. A tenant
@@ -1084,19 +1108,32 @@ next `input`.
   at them once a millisecond and waits for no program, so a tenant cannot keep back the calls of another. What it finds
   for a run is at most 64 KiB, and at most `hostCalls` calls.
 - [Answers of host functions](#host-functions) that a program does not take lie in its process up to 4 MiB and one answer
-  for each run, and the rest in your service, at most those of `hostCalls` calls for each run. A tenant can bring
+  for each run, [large bytes](#large-bytes) up to 64 MiB for each run in the file, and the rest in your service, at most those of `hostCalls` calls for each run. A tenant can bring
   this about with every run it has, so it has at most `maxRunsPerTenant` times that. No limit counts them, `'process-memory'` neither. Each run has its own 4 MiB: one
   that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
-  linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
-  than 32 runs at once with the default 128.
+  linux-x64 and macOS). 3.5 of them are for programs, and each counts with 48 MiB more than its `heapMiB`: 20 runs
+  at once with the default 128. Runs that no longer fit wait.
+- **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
+  `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
+  `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
+  those that wait may begin one after another. Once a run waits, those that are there get no more, and no later run gets
+  its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
+  The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
+  one tenant must not delay another, use `'process-per-tenant'`.
+- isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
+  in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
+  process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
+  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. A run
+  whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
+  its process ends in the same way.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
-  made, and with it those of the modules it imports. None is made while more than half is taken, so others wait only for
-  what the rest has no room for: many runs that begin meanwhile, or one with a very large `heapMiB`. They wait until all
-  forms of that run are made. The bounds named there keep that work small, usually far below a second, but it is a bound
-  of the work and not of the time. A tenant can cause it again with each new source it sends twice, for one program at a
-  time. And while more than half is taken, no tenant gets a new form; with the default `heapMiB` that is from 11 runs at
-  once on. Forms that are there stay in use.
+  made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
+  half, so others wait only if the rest has no room for them: many runs that begin meanwhile, or one with a very large
+  `heapMiB`. They wait for the one form that is being made. The bounds named there keep that work small, usually far below
+  a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
+  twice, for one program at a time. And while more than half is taken, no tenant gets a new form; with the default
+  `heapMiB` that is from 11 runs at once on. Forms that are there stay in use.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
   [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:
   - *In the default placement* isotape ends a process only if the runs of its own tenant hold more than half of all memory. Other
@@ -1165,7 +1202,8 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   in one container nothing changes. To keep one from costing another its runs, give each a service in a container of its own.
 - **What the starter does not see:** memory that a worker process shares or could share. Shared bytes that programs only read are
   such, and Linux would count them once for each run. What a program writes there is its own, and the starter does count that. A program
-  that has broken out of V8 can hide memory in shared places, and then only the first point helps. Also what a process takes within a
+  that has broken out of V8 can hide memory in shared places, and then only the first point helps. The files in memory for
+  [large bytes](#large-bytes) do not count for a worker process either; isotape bounds them on its own. Also what a process takes within a
   quarter of a second.
 - **If your service ends as a whole when the system ends one of its processes,** the first point does not help it, only
   the second. systemd does that by default: write `OOMPolicy=continue` into the unit of your service. Kubernetes
@@ -1173,7 +1211,7 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   See [Before you go live](../README.md#before-you-go-live).
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** (`process.on('warning')`, by default on your service's error output)
   says that one of the two cannot be on this system or is weaker, and why. For example `/proc` may be read-only, or hide
-  processes (`hidepid`, or `ProtectProc=` in a systemd unit), your service may have an `oom_score_adj` above 500, or its container a limit of cgroups v1. It comes once for
+  processes (`hidepid`, or `ProtectProc=` in a systemd unit), your service may have an `oom_score_adj` above 500, or it or its container a limit of cgroups v1. It comes once for
   each kind, and if you use isotape in several threads of Node, once in each. Programs run all the same.
 
 ### macOS
@@ -1432,29 +1470,64 @@ short script of isotape's.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
-| a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects |
+| a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects. [Large bytes](#large-bytes) in the `input`: once into a file in memory, once out of it |
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#host-functions). For each 2 MiB of answers at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
+| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#host-functions) that go through the pipe. For each 2 MiB of these at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
-twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
-In the worker process a `Uint8Array` of 64 KiB or more costs no copy beyond the one out of the pipe, if the rest of the
-whole message it comes in is at most a sixteenth of its size. With an input, the names of modules and host functions are
-in that message too. So give large bytes alone, or with little beside them.
+twice its length in all; large bytes in it are not. When it arrives, one over 64 KiB, or one the pipe delivers in
+pieces, costs one more copy.
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
 
-A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
+A worker process costs your service one order of 12 bytes to the starter when it starts, and one when it is ended. On
 macOS it also opens `/dev/null` 11 times before a start and closes it again, the last three when the pipes come, see
 [macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
 three times and writes a short answer to each. A run in a process that is there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
+
+### Large bytes
+
+A `Uint8Array` of 64 KiB or more, in an `input` or in what a host function returns, does not go through the pipe on Linux. Your service
+copies it into a file in memory, and the worker process copies it from there to the program. You need not do anything
+for that, and a program cannot tell.
+
+- **The files are in `/dev/shm`**, one for each worker process. They have no names. Of the worker
+  processes only its own can read a file, and none can write to it. Nothing goes to a disk, unless the system swaps memory out.
+- **Other programs that run as the same user can read and change these files** through `/proc`, as long as they are not in a sandbox
+  themselves. That holds also where the system keeps them from the memory of your service. So start nothing you do not trust as the
+  user of your service, or give it a container of its own.
+- **The files of all worker processes together take at most 256 MiB,** at most half of `/dev/shm`, and at most an eighth of the
+  memory there is: that of the machine, or the smallest memory limit your service had when it started its first worker process.
+  Each process of Node counts for itself, and so does each of its threads. With `node:cluster` and eight processes in one container
+  that can be all of its memory, so set `--shm-size` to what you can spare.
+- **This memory counts for the container of your service,** because your service writes it. With a memory limit of 512 MiB that is up to 64 MiB of it.
+  It goes back to the system when the worker process has ended, not when a run has: an idle process keeps it.
+- **Docker gives a container 64 MiB of `/dev/shm`,** so there are 32 MiB for isotape. Give it more if your inputs
+  are large: `docker run --shm-size=512m`, or `shm_size` in a Compose file. In Kubernetes mount an `emptyDir` with
+  `medium: Memory` there.
+- **What finds no room goes through the pipe:** slower, and with the same result. So do all large bytes on macOS, where
+  there is no `/dev/shm`, or if the [starter](#life-cycle) may not look at your service, for example because that has
+  made itself non-dumpable, or if isotape cannot tell what memory limit holds for your service: then there is a
+  [warning](#when-memory-runs-out) too. If your service makes itself non-dumpable later, the next worker process may not get its file. If a run
+  with large bytes was meant for it, all runs that wait for that process reject with `ISOTAPE_WORKER_START_FAILED`, once: so do it before your first run. The same can
+  happen if the system has no more descriptors at that moment. The first input of a service that comes before any worker process is up goes through the pipe too, and
+  so do the answers of a run after the first 64 MiB.
+- **The bytes stay in the file after the run,** until those of another run in the same process are written over them, or the process ends.
+  isotape does not overwrite them. No program can read them, unless it breaks V8 and takes over the process: then it can read
+  what is in the file of that process, and still not write to it. See [placement](#placement) for whose bytes those are.
+- **Through the pipe** a `Uint8Array` of 64 KiB or more costs no copy in the worker process beyond the one out of the pipe, if
+  the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of modules and
+  host functions are in that message too. So give large bytes alone, or with little beside them.
+- **The copy of an answer from the file to the program counts toward `cpuMs`,** as the copy of any other answer does. Through the pipe large bytes that come
+  alone cost none. The copy of an `input` never counts: it comes before the time of the run begins.
+- A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## Not in the API
 

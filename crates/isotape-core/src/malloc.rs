@@ -217,6 +217,13 @@ impl Account {
         before.is_ok()
     }
 
+    /// Its program has to stop. Called under V8's locks.
+    pub(crate) fn stop(&self) {
+        if self.set_over(OVER_ITS_OWN) {
+            watchdog::wake();
+        }
+    }
+
     /// Its program was told to stop. Nobody else has to go for what it still holds.
     pub(crate) fn mark(&self) {
         self.set_over(OVER_ITS_OWN);

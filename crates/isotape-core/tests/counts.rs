@@ -5,10 +5,12 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::os::fd::AsFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use common::{Ended, model::Model, program, state, string};
-use isotape_core::{Counts, Input, KeptText, Limits, Program, counts};
+use isotape_core::{BytesFile, Counts, Input, KeptText, Limits, Program, counts};
 
 /// Counts the pieces of memory with room for [`LARGE`] bytes.
 struct Counting;
@@ -167,6 +169,20 @@ fn a_run_costs_what_is_written_here() {
         assert_eq!(copies(common::input_in_place(&not_all), &lengths), expected);
         // And whoever cannot promise that nobody else uses the message gets a copy.
         assert_eq!(copies(common::input(&bytes(len)), &len.to_string()), 1);
+    }
+    // From a file it is one copy, straight into the memory that V8 has made for the array.
+    let path = std::env::temp_dir().join(format!("isotape-counts-{}", std::process::id()));
+    std::fs::write(&path, vec![7; 4 * LARGE]).unwrap();
+    let file = BytesFile::map(std::fs::File::open(&path).unwrap().as_fd()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    for len in [LARGE, 4 * LARGE] {
+        let mut message = Vec::new();
+        common::put_places(&mut message, &[(0, len as u32)]);
+        // SAFETY: the place is inside the file, which nobody changes.
+        let input = unsafe { Input::in_message(&Arc::new(message), 0).file(&file) };
+        let code = "export default ([x]) => x.length";
+        let (counts, pieces) = cost(program(code).input(input), &len.to_string());
+        assert_eq!((counts.long_copies, pieces), (1, 0));
     }
     // The rest of the message may be a sixteenth, and not a byte more. Here it is a list of two, the bytes with
     // 4 of head and up to 7 of padding, and a string that takes what is left.

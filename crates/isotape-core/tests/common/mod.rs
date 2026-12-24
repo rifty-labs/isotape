@@ -46,6 +46,7 @@ pub struct Ended {
     pub truncated: bool,
     /// Its thread is not back.
     pub stays: bool,
+    pub waited_ms: f64,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -96,6 +97,7 @@ impl Ended {
             stderr,
             truncated: flags & 1 != 0,
             stays: flags & 2 != 0,
+            waited_ms: reader.f64(),
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
         };
@@ -250,6 +252,19 @@ pub fn show(value: &Model) -> String {
 
 pub fn string(text: &str) -> Model {
     Model::String(model::units(text))
+}
+
+/// An array of long bytes that are in the file, each as where it begins and how long it is.
+pub fn put_places(body: &mut Vec<u8>, places: &[(u32, u32)]) {
+    body.extend([10, places.len() as u8]);
+    for &(at, len) in places {
+        body.push(13);
+        body.extend(at.to_le_bytes());
+        body.extend(len.to_le_bytes());
+        while body.len() % 8 != len as usize % 8 {
+            body.push(0);
+        }
+    }
 }
 
 pub fn input(value: &Model) -> Input {

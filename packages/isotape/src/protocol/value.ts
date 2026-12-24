@@ -3,7 +3,7 @@ import { types } from "node:util";
 import { deserialize } from "node:v8";
 import { ProtocolError, ValueError } from "./errors.ts";
 import { HIGHEST_INDEX, isIndex, nameCharge } from "./names.ts";
-import { byteLength, MAX_BODY, type Reader, TOO_LARGE, type Writer } from "./wire.ts";
+import { ALIGNED_FROM, byteLength, MAX_BODY, plainView, type Reader, TOO_LARGE, type Writer } from "./wire.ts";
 
 const MAX_DEPTH = 100;
 /** V8's own limit for a bigint: 2^30 bits. */
@@ -12,7 +12,7 @@ const MAX_BIGINT_WORDS = 2 ** 24;
 const SHORT_BIGINT_WORDS = 8;
 const MAX_DATE = 8.64e15;
 
-const Tag = {
+export const Tag = {
   undefined: 0,
   null: 1,
   false: 2,
@@ -26,6 +26,7 @@ const Tag = {
   array: 10,
   object: 11,
   sharedBytes: 12,
+  bytesInFile: 13,
 } as const;
 
 /**
@@ -99,10 +100,17 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     if (prototype !== Uint8Array.prototype && prototype !== Buffer.prototype && !isForeign(prototype!, "BYTES_PER_ELEMENT")) {
       throw refused(path, `is ${describe(value)}`);
     }
-    if (byteLength(value) === 0 && isGone(value)) {
+    const length = byteLength(value);
+    if (length === 0 && isGone(value)) {
       throw new ValueError(show(path), "has no bytes any more: its buffer was transferred or made smaller.");
     }
-    if (byteLength(value) > MAX_BODY) throw new ValueError(show(path), TOO_LARGE);
+    if (length > MAX_BODY) throw new ValueError(show(path), TOO_LARGE);
+    if (writer.apart !== undefined && length >= ALIGNED_FROM) {
+      const start = writer.length;
+      writer.u8(Tag.bytesInFile);
+      writer.place(length);
+      return writer.apart({ start, end: writer.length, length, path: show(path), bytes: plainView(value) });
+    }
     writer.u8(Tag.bytes);
     return writer.content(value);
   }
@@ -355,6 +363,12 @@ function read(reader: Reader, depth: number): unknown {
     case Tag.sharedBytes:
       reader.varint();
       throw new ProtocolError("bad-shared-bytes");
+    case Tag.bytesInFile: {
+      const { at, length } = reader.place();
+      if (reader.file === undefined) throw new ProtocolError("bad-shared-bytes");
+      reader.charge(Charge.bytes + length);
+      return reader.file(at, length);
+    }
     default:
       throw new ProtocolError("unknown-tag");
   }
