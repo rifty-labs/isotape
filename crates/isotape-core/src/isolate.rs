@@ -14,7 +14,7 @@ use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::engine;
-use crate::heap::{self, Share, Then};
+use crate::heap::{self, Share};
 use crate::malloc;
 use crate::modules;
 use crate::ops;
@@ -149,10 +149,8 @@ unsafe extern "C" fn collected(
     // SAFETY: V8 passes the isolate that calls, and lets it be asked for its figures here.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     let all = kind == v8::GCType::kGCTypeMarkSweepCompact;
-    match watched.share.collected(&mut isolate, all) {
-        Then::GoOn => {}
-        Then::Stop => watched.stop(),
-        Then::Lose => lose_this_thread("a program goes on growing after it was stopped"),
+    if watched.share.collected(&mut isolate, all) {
+        watched.stop();
     }
 }
 

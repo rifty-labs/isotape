@@ -18,8 +18,8 @@
 //!   then empties this store and asks again. A new isolate cannot be refused anything, so the store is
 //!   emptied before.
 //! - **What a program takes after it is stopped.** V8 could need more to get to where it stops, so its own limit
-//!   is lifted then. Pages are counted here instead. Some functions of V8 go on all the same; whoever grows on in
-//!   one loses its thread.
+//!   is lifted then. Pages are counted here instead. Some functions of V8 go on all the same; a program that
+//!   is refused a page in one loses its thread.
 //!
 //! What goes on while V8 collects garbage is never refused, and [`SPARE`] is there for it.
 //!
@@ -204,23 +204,12 @@ pub(crate) struct Share {
     /// What may survive a collection of all garbage.
     most_survivors: usize,
     pages_after_stop: Cell<usize>,
-    /// The addresses it took when V8 first collected garbage after the stop.
-    at_stop: Cell<Option<usize>>,
     /// Everything the program starts from is there.
     has_begun: Cell<bool>,
     /// V8 is collecting garbage.
     is_collecting: Cell<bool>,
     refusal: Refusal,
     account: Arc<Account>,
-}
-
-/// What becomes of a program after V8 has collected garbage.
-pub(crate) enum Then {
-    GoOn,
-    /// It is over its limit.
-    Stop,
-    /// It was stopped and still grows.
-    Lose,
 }
 
 impl Share {
@@ -262,7 +251,6 @@ impl Share {
             since: Cell::new(0),
             most_survivors: limits.old_heap_bytes(),
             pages_after_stop: Cell::new(0),
-            at_stop: Cell::new(None),
             has_begun: Cell::new(false),
             is_collecting: Cell::new(false),
             refusal: Refusal::default(),
@@ -295,28 +283,13 @@ impl Share {
         self.refusal.collecting();
     }
 
-    /// V8 has collected garbage, `all` of it or some.
-    pub(crate) fn collected(&self, isolate: &mut v8::Isolate, all: bool) -> Then {
+    /// V8 has collected garbage, `all` of it or some. Returns whether the program is to be stopped for what
+    /// survived.
+    pub(crate) fn collected(&self, isolate: &mut v8::Isolate, all: bool) -> bool {
         let survived = self.count(isolate);
         self.is_collecting.set(false);
-        if self.account.is_over() {
-            if self.has_grown_since_the_stop() {
-                return Then::Lose;
-            }
-        } else if all && survived > self.most_survivors {
-            // V8's own limit is a little higher, see `limit_for_v8`.
-            return Then::Stop;
-        }
-        Then::GoOn
-    }
-
-    /// Some functions of V8 do not stop when told, and what they make gets its pages while garbage is
-    /// collected, when nothing can be refused.
-    fn has_grown_since_the_stop(&self) -> bool {
-        let now = self.known_addresses.get();
-        let at_stop = self.at_stop.get().unwrap_or(now);
-        self.at_stop.set(Some(at_stop));
-        now > at_stop.max(self.addresses + self.more.get()) + AFTER_STOP
+        // V8's own limit is a little higher, see `limit_for_v8`.
+        all && survived > self.most_survivors && !self.account.is_over()
     }
 
     /// See [`Refusal::is_last_try`].
@@ -433,8 +406,7 @@ impl Share {
         self.known_bytes.set(held.bytes);
         self.known_addresses.set(held.addresses);
         self.since.set(0);
-        // A program that is stopped takes no more, except for the object it is at.
-        if !self.account.is_over() && !self.hold(held.addresses) {
+        if !self.hold(held.addresses) {
             self.account.stop();
         }
         held.survived
@@ -801,24 +773,6 @@ mod tests {
         program.stopped();
         assert!(opens(AFTER_STOP / PIECE));
         assert!(!opens(1));
-    }
-
-    /// It can be over its share at the stop, which is why it is stopped.
-    #[test]
-    fn a_stopped_program_is_lost_for_what_it_takes_after_the_stop() {
-        if !is_alone("heap::tests::a_stopped_program_is_lost_for_what_it_takes_after_the_stop") {
-            return;
-        }
-        let program = program();
-        let grown_to = |addresses| {
-            program.known_addresses.set(addresses);
-            program.has_grown_since_the_stop()
-        };
-        program.stopped();
-        let at_stop = 2 * program.addresses;
-        assert!(!grown_to(at_stop));
-        assert!(!grown_to(at_stop + AFTER_STOP));
-        assert!(grown_to(at_stop + AFTER_STOP + PIECE));
     }
 
     /// V8 can be refused more room in place, and then find by itself that a new piece does not fit either.
