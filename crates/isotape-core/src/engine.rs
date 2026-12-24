@@ -6,9 +6,10 @@ use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use crate::lost::Lost;
 use crate::sys;
-use crate::{counts, isolate, malloc};
+use crate::{counts, isolate, malloc, platform};
 
-/// The flags isotape starts V8 with. They hold for the whole process.
+/// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
+/// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
 ///
 /// ```
 /// println!("V8 runs with {}", isotape_core::V8_FLAGS.join(" "));
@@ -52,9 +53,29 @@ pub const V8_FLAGS: &[&str] = &[
     // elsewhere. The state of almost any `DataView` would have to be refused; `views.rs` finds what is left. All
     // processes need the flag, not only those of setups: V8 trusts that a buffer without the link has no view.
     // Cost: once a program, or the setup it starts from, has transferred a buffer, V8 checks in all its code whether
-    // views still have theirs.
+    // views still have theirs. The same once a WebAssembly memory with a `buffer` has grown.
     "--no-track-array-buffer-views",
+    // The same for WebAssembly: V8 compiles hot functions on the program's thread. On threads of V8's
+    // own nobody would count the memory, which can be gigabytes, nor the time.
+    // https://github.com/rifty-labs/isotape/issues/15
+    "--wasm-sync-tier-up",
+    "--wasm-num-compilation-tasks=0",
+    // V8 would give two programs that bring the same module one copy of it, with the machine code. Then
+    // the first pays for what the second uses, and either can tell whether the other is there.
+    "--no-wasm-native-module-cache",
+    // When one program needs memory, V8 would throw away the simple code of the modules of all programs. The others
+    // would compile theirs again, and pay for it again.
+    "--no-flush-liftoff-code",
+    // V8 would give back the pages of functions it has optimized, one by one. Each gap is a memory mapping, and
+    // five programs could make more than the 65,530 that Linux often allows, which ends the process. The code
+    // stays on the program's account either way. For what is left of it afterwards see `pages`.
+    "--no-wasm-code-gc",
+    // For `set_late_flag`, which makes up for it.
+    KEEP_FLAGS_OPEN,
 ];
+
+/// V8 then takes [`set_late_flag`], which closes them.
+const KEEP_FLAGS_OPEN: &str = "--no-freeze-flags-after-init";
 
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
@@ -78,16 +99,23 @@ pub fn allow_uncounted_malloc() {
 /// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
 #[doc(hidden)]
 pub fn set_up(flags: &[&str]) {
+    // 0 threads means V8 picks a number that suits the machine.
+    configure(flags, v8::new_default_platform(0, false).make_shared());
+}
+
+/// The platform is apart because ours counts pages: that is isotape's own work.
+fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
     v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
     v8::icu::set_default_locale("en-US");
     for flag in flags {
         v8::V8::set_flags_from_string(flag);
     }
-    // 0 threads means V8 picks a number that suits the machine.
-    let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
+    if flags.contains(&KEEP_FLAGS_OPEN) {
+        set_late_flag();
+    }
 }
 
 /// Starts V8 if this process has not done so yet. The first run does it by itself; call this if
@@ -114,7 +142,7 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
-        set_up(V8_FLAGS);
+        configure(V8_FLAGS, platform::new());
         v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(
@@ -124,6 +152,29 @@ pub fn start(die: fn(&str) -> !) {
         // SAFETY: V8's threads have only just started and print nothing.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
     });
+}
+
+/// Sets `--single-threaded`, which means something else before V8 starts.
+///
+/// V8 checks the bodies of the functions in a WebAssembly module on all its threads at once. The memory
+/// for that can be a hundred times the size of a function, and nobody would count it there, nor the time.
+/// Only the flag `--single-threaded` keeps the check on the thread that compiles. Given before V8
+/// starts, it brings others with it that also keep the collector of garbage there. Given after, it means
+/// itself alone. The only place that still looks at it then is `ValidateFunctions` in V8's
+/// `src/wasm/module-decoder.cc`. Nothing runs in V8 yet, and V8's flags become read-only afterwards, as
+/// they do by default.
+fn set_late_flag() {
+    // A test in `isotape-worker`, `checking_functions_counts_however_many_there_are`, fails if this
+    // does nothing any more.
+    v8::V8::set_flags_from_string("--single-threaded");
+    // Not in V8's API, but `src/flags/flags.h` has it. If a new V8 has it no more, we do not link.
+    unsafe extern "C" {
+        #[link_name = "_ZN2v88internal8FlagList11FreezeFlagsEv"]
+        fn freeze_flags();
+    }
+    // SAFETY: takes and returns nothing, and only makes the pages with the flags read-only. Later changes of
+    // a flag are an error V8 reports by itself.
+    unsafe { freeze_flags() };
 }
 
 /// The process cannot go on.

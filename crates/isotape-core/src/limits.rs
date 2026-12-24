@@ -42,9 +42,10 @@ pub struct Limits {
     /// string or array that is larger than the whole limit through once, up to 1 GiB.
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
-    /// the parser's and compiler's working memory (30 times the source and more), `Intl` and
-    /// `Temporal` objects, what `String.prototype.normalize` and `JSON.stringify` work with, waiters of
-    /// `Atomics.waitAsync`, what is kept for each promise that was rejected and not handled, and
+    /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
+    /// and their machine code (also of modules that are gone), `Intl` and `Temporal` objects, what
+    /// `String.prototype.normalize` and `JSON.stringify` work with, waiters of `Atomics.waitAsync`, what is
+    /// kept for each promise that was rejected and not handled, and
     /// about 150 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
     /// 256 MiB of it is stopped, as if it had reached this limit. If V8 does not stop it before it
     /// asks for more than 512 MiB, or 576 in blocks of less than 8 KiB, the program is lost: see
@@ -65,16 +66,19 @@ pub struct Limits {
     /// ends; names of time zones for some minutes or longer. Replace a process that has grown too
     /// large.
     pub heap_bytes: usize,
-    /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
-    /// `RangeError`, which the program may catch. So does a single buffer of more than 2032 MiB,
-    /// whatever the limit. Default: 128 MiB.
+    /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s, and of WebAssembly memories. One more byte
+    /// throws a `RangeError`, which the program may catch, and `memory.grow` gives -1. So does a single
+    /// buffer of more than 2032 MiB, whatever the limit, unless it is resizable or a memory.
+    /// Default: 128 MiB.
+    ///
+    /// A resizable buffer counts in whole pages of memory, 4 KiB on most machines, however few bytes it has.
+    /// One that shrinks counts for the most it has held, until the program lets go of it. A program can
+    /// have 128 memories and resizable buffers at a time, and they can take 1 TiB of addresses together:
+    /// 4 GiB for a memory without a maximum.
     ///
     /// Counted is what is in use. A program that frees most of its buffers but keeps a few of each size
     /// keeps the memory between them too, until it ends: one with the default limits brought its process
     /// to 1.4 GB, and there may be worse. Watch the memory of the process.
-    ///
-    /// What we cannot count yet is not available: `WebAssembly` and resizable buffers throw
-    /// an error that says so.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
     /// its isolate comes before and does not count. A program that is not done is stopped and

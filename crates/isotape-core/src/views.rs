@@ -97,7 +97,7 @@ unsafe extern "C" fn look_at(look: *const Look, object: v8::Local<'static, v8::O
     let Ok(view) = object.try_cast::<v8::ArrayBufferView>() else {
         return false;
     };
-    // Nothing to read: also if the buffer was transferred. No setup has buffers that grow.
+    // Nothing to read: also if the buffer was transferred. A state has no buffers that grow.
     if view.byte_length() == 0 {
         return false;
     }

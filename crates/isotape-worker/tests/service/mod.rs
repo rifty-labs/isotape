@@ -9,6 +9,8 @@
 #[path = "../../../isotape-core/tests/common/mod.rs"]
 pub mod run_end;
 
+pub mod hostile;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -45,6 +47,7 @@ pub enum Message {
     Call(Call),
     Ended(u32, Ended),
     Leaving,
+    WornOut,
 }
 
 #[derive(Debug)]
@@ -611,6 +614,10 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
         20 => {
             assert_eq!((id, body.len()), (0, 0));
             Message::Leaving
+        }
+        21 => {
+            assert_eq!((id, body.len()), (0, 0));
+            Message::WornOut
         }
         other => panic!("no message to the service has the kind {other}"),
     }

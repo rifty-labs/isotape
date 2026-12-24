@@ -1,4 +1,5 @@
-import { hash } from "node:crypto";
+// Not `{ hash }`: Node before 20.12 has none, and would fail here instead of in `checkNode`, which says what to do.
+import * as crypto from "node:crypto";
 import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
@@ -131,6 +132,8 @@ export class WorkerProcess implements ChildOwner, Place {
   #given = 0;
   /** Also those that were taken back before they were sent. */
   #taken = 0;
+  #isLeaving = false;
+  #isWornOut = false;
   /** Since when it takes no more runs. */
   #leavingSince = Infinity;
   #awake = true;
@@ -208,10 +211,19 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** Whether it will take no more runs, ever. */
   get isLeaving(): boolean {
-    return this.#leavingSince < Infinity;
+    return this.#isLeaving;
   }
 
-  /** Whether it is about to be gone. One that is leaving may first go on for seconds with the runs it has. */
+  get isWornOut(): boolean {
+    return this.#isWornOut;
+  }
+
+  /** It is worn out, and others need its place: from now on its runs have some seconds, whatever happens. */
+  makeRoom(): void {
+    this.#leavingSince = Math.min(this.#leavingSince, performance.now());
+  }
+
+  /** Whether it is about to be gone. One that is leaving may first go on with the runs it has. */
   get isEnding(): boolean {
     return this.#child.isEnding || (this.isLeaving && this.idle);
   }
@@ -322,7 +334,11 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   #lateness(now: number): string | undefined {
-    if (now - this.#leavingSince > LATE_MS) return "It had lost a program, and its other runs did not end in time.";
+    if (now - this.#leavingSince > LATE_MS) {
+      return this.#isWornOut
+        ? "Programs had left too much in it, and a run of another tenant waited for its place."
+        : "It had lost a program, and its other runs did not end in time.";
+    }
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     return undefined;
@@ -450,8 +466,9 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   message(message: WorkMessage): void {
-    if (message.type === "leaving") {
-      this.ending();
+    if (message.type === "leaving" || message.type === "worn-out") {
+      this.#isWornOut = message.type === "worn-out";
+      this.#leaves(this.#isWornOut ? Infinity : performance.now());
       if (this.idle) this.end();
       return;
     }
@@ -572,10 +589,17 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   ending(): void {
-    // One that was leaving already could go on with its runs. From now on its place can go to the next run. If it had
-    // no run, that was so before, and the pool looks once for nothing.
+    this.#isWornOut = false;
+    this.#leaves(performance.now());
+  }
+
+  /** Takes no more runs, and those it has may go on for some seconds after `since`. */
+  #leaves(since: number): void {
+    this.#leavingSince = Math.min(this.#leavingSince, since);
+    // One that was leaving already could go on with its runs. If it is ending, its place can go to the next run from now
+    // on. If it had no run, that was so before, and the pool looks once for nothing.
     if (this.isLeaving) return this.#owner.moved();
-    this.#leavingSince = performance.now();
+    this.#isLeaving = true;
     this.#owner.leaving(this);
   }
 
@@ -600,7 +624,7 @@ export class WorkerProcess implements ChildOwner, Place {
  */
 function keyOf(source: string): TextKey {
   if (source.length <= MAX_KEY_UNITS) return source;
-  return BigInt(`0x${hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
+  return BigInt(`0x${crypto.hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */

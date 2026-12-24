@@ -154,15 +154,18 @@ impl Outbox {
         }
     }
 
-    /// Sends a message without a body before everything that has not begun to go out.
+    /// Sends a message without a body before everything that has not begun to go out, but after those that were sent
+    /// this way before.
     pub fn send_first(&self, kind: Kind, id: u32) {
         let mut lanes = self.lock();
-        let begun = lanes.front().is_some_and(|lane| lane.messages[0].sent > 0);
+        let begun = usize::from(lanes.front().is_some_and(|lane| lane.messages[0].sent > 0));
+        let before = lanes.iter().skip(begun).take_while(|lane| lane.id == id);
+        let place = begun + before.count();
         let lane = Lane {
             id,
             messages: [Message::new(kind, id, Vec::new())].into(),
         };
-        lanes.insert(usize::from(begun), lane);
+        lanes.insert(place, lane);
         self.filled.notify_one();
     }
 
@@ -270,6 +273,31 @@ mod tests {
         assert!(place((1, 1, whole)).unwrap() < place((1, 3, 1)).unwrap());
         assert!(place((2, 2, whole)).unwrap() < place((2, 5, 1)).unwrap());
         assert!(place((2, 5, 1)).unwrap() < place((2, 6, 1)).unwrap());
+    }
+
+    /// A program wears the process out, and before that has gone out another one does not stop.
+    #[test]
+    fn what_goes_first_keeps_its_order_too() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
+        let outbox: &'static Outbox = Box::leak(Box::new(outbox));
+        outbox.send(Kind::Call, 1, &mut vec![1; 3 << 20]);
+        outbox.send(Kind::Call, 2, &mut vec![2]);
+        outbox.send_first(Kind::WornOut, 0);
+        outbox.send_first(Kind::Leaving, 0);
+        outbox.send(Kind::Ended, 3, &mut vec![3]);
+        std::thread::spawn(|| outbox.write_out());
+
+        let mut reader = FrameReader::new(theirs.take(1 << 40));
+        let mut kinds = Vec::new();
+        while kinds.len() < 5 {
+            let header = reader.next_frame().unwrap().unwrap();
+            if reader.body(header, u32::MAX).unwrap().is_some() {
+                kinds.push(header.kind);
+            }
+        }
+        assert_eq!(kinds[..2], [Kind::WornOut as u16, Kind::Leaving as u16]);
     }
 
     /// Adds up the bytes that the threads with [`COUNTED`] take, in pieces of any size. The other tests run

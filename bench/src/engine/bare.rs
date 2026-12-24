@@ -1,5 +1,5 @@
 //! The baseline: the least code around the `v8` crate that gives the same results. V8 is set
-//! up by `isotape-core`, because V8's own settings are part of the work: the flags, the platform,
+//! up by `isotape-core`, because V8's own settings are part of the work: the flags, its threads,
 //! the sizes of the heap. Everything else isotape does is what we measure.
 
 use std::ffi::c_void;

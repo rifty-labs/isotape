@@ -258,6 +258,10 @@ impl Outlet for Quiet {
         eprintln!("a program did not stop; such tests need a process of their own");
         std::process::abort();
     }
+    fn worn_out(&self) {
+        eprintln!("programs left too much behind; such tests need a process of their own");
+        std::process::abort();
+    }
     fn ended(&self, body: Vec<u8>) {
         self.0.send(body).unwrap();
     }
