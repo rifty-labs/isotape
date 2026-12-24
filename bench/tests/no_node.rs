@@ -4,6 +4,7 @@ use std::fs::Permissions;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{env, fs, process};
 
 #[test]
@@ -77,14 +78,17 @@ fn refusal(programs: &Programs) -> String {
     said
 }
 
-/// A directory for `PATH`, gone after the test.
-struct Programs(PathBuf);
+/// A directory for `PATH`, gone after the test. Only one test at a time has one: while another starts a process,
+/// a script written here could not be started.
+struct Programs(PathBuf, #[expect(dead_code)] MutexGuard<'static, ()>);
 
 impl Programs {
     fn new(name: &str) -> Self {
+        static ONE: Mutex<()> = Mutex::new(());
+        let alone = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let directory = env::temp_dir().join(format!("isotape-bench-{name}-{}", process::id()));
         fs::create_dir(&directory).unwrap();
-        Self(directory)
+        Self(directory, alone)
     }
 
     fn add(&self, name: &str, script: &str) -> PathBuf {

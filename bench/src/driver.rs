@@ -41,8 +41,8 @@ pub const SIDES: &[Side] = &[
 /// The engine in `engine/client.ts`.
 const CLIENT: &str = "client";
 
-/// The version of Node. Fails if it is not built for the processor that the harness is
-/// built for: a Mac translates the Intel build, which takes time, and the result would not show it.
+/// The version of Node. Fails if it is not built for the processor that the harness is built for: a Mac translates
+/// the Intel build, which takes time, and the result would not show it.
 pub fn node() -> Result<String, String> {
     let needed = match std::env::consts::ARCH {
         "aarch64" => "arm64",
