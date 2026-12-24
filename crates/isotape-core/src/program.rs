@@ -71,6 +71,16 @@ pub enum Answer {
     Failed,
 }
 
+/// An answer on its way to the program.
+pub struct Answered {
+    /// The id that [`Outlet::call`](crate::Outlet::call) gave.
+    pub call: u32,
+    /// How the call ended.
+    pub answer: Answer,
+    /// What it takes here until the program is given it. [`Outlet::taken`](crate::Outlet::taken) says it then.
+    pub bytes: u32,
+}
+
 impl Program {
     /// `code` is the source of an ES module. Give a clone of the same [`KeptText`] each time a program runs
     /// again, and V8 need not compile it each time.

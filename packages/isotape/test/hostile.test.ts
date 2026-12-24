@@ -88,6 +88,12 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.ok(calls <= 5, `${calls} calls`);
 });
 
+test("a program that has taken more than it was sent", time, async (t) => {
+  const result = await open(t, "takes too much")({ host: { ask: () => new Uint8Array(1 << 20) } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(out-of-order\)/);
+});
+
 test("a process that closes its input is ended at the next answer to it, if not at once", time, async (t) => {
   const result = await open(t, "closes its input")({ host: { ask: () => 1 } });
   assert.ok(result.status === "lost" && result.alone);

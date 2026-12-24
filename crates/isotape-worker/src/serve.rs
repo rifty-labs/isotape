@@ -11,8 +11,8 @@ use std::thread::{self, Thread};
 use std::time::Duration;
 
 use isotape_core::{
-    Answer, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup, SharedBytes,
-    SharedBytesById, SharedBytesInParts, Snapshot, Text,
+    Answer, Answered, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup,
+    SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
     self as protocol, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session,
@@ -77,6 +77,10 @@ impl Outlet for Line {
 
     fn waits(&self) {
         self.0.let_go();
+    }
+
+    fn taken(&self, bytes: u32) {
+        self.0.taken(bytes);
     }
 
     fn leaving(&self, why: Lost) {
@@ -329,7 +333,13 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             }
             ToWorker::Answer { call, answer } => {
                 let answer = in_message(&body, answer, &objects.shared_bytes);
-                answers.push((id, call, answer));
+                let bytes = body.len() as u32;
+                let answer = Answered {
+                    call,
+                    answer,
+                    bytes,
+                };
+                answers.push((id, answer));
             }
             ToWorker::Cancel => {
                 if let Some(run) = worker.lock().runs.get(&id) {
@@ -351,20 +361,20 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
     }
 }
 
-/// Gives runs their answers: the run, the call in it and what the function answered. An id does not go to
+/// Gives runs their answers. An id does not go to
 /// another run meanwhile: the service uses it again only after it has read the end of the first one, so
 /// that start comes with a later read of the pipe than these answers.
-fn give(worker: &Worker, answers: &mut Vec<(u32, u32, Answer)>) {
+fn give(worker: &Worker, answers: &mut Vec<(u32, Answered)>) {
     if answers.is_empty() {
         return;
     }
     // Those for one run stay in their order.
-    answers.sort_by_key(|&(run, ..)| run);
+    answers.sort_by_key(|&(run, _)| run);
     let open = worker.lock();
     let mut answers = answers.drain(..).peekable();
-    while let Some(&(id, ..)) = answers.peek() {
-        let of_run = iter::from_fn(|| answers.next_if(|&(run, ..)| run == id));
-        let mut of_run = of_run.map(|(_, call, answer)| (call, answer));
+    while let Some(&(id, _)) = answers.peek() {
+        let of_run = iter::from_fn(|| answers.next_if(|&(run, _)| run == id));
+        let mut of_run = of_run.map(|(_, answer)| answer);
         if let Some(run) = open.runs.get(&id) {
             run.answer_all(&mut of_run);
         }
@@ -582,7 +592,12 @@ mod tests {
         for _ in 0..6 {
             assert_eq!(said.recv().unwrap(), [], "a call");
         }
-        let of_both = |call| [1, 2].map(|run| (run, call, Answer::Failed));
+        let failed = |call| Answered {
+            call,
+            answer: Answer::Failed,
+            bytes: 2,
+        };
+        let of_both = |call| [1, 2].map(|run| (run, failed(call)));
         let mut answers = [1, 2, 3].into_iter().flat_map(of_both).collect();
         let before = isotape_core::counts().answers_handed;
         give(&worker, &mut answers);

@@ -5,7 +5,7 @@
 import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
-import { Kind, writeHello } from "../src/protocol/messages.ts";
+import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
 
 const input = new Socket({ fd: 0, readable: true, writable: false });
@@ -161,6 +161,12 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(8));
       if (run === 3) setTimeout(ended, 50, 2, ok);
     });
+  },
+  /** Says that its program has taken more than it was sent. */
+  "takes too much": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => call(run, 1));
+    on(Kind.answer, (run) => send(Kind.taken, run, (writer) => writer.varint(TAKEN_STEP)));
   },
   /** Leaves though it was given nothing. */
   "leaves at once": () => {

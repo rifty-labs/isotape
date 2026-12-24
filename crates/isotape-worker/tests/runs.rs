@@ -307,6 +307,53 @@ fn an_answer_is_given_once_all_that_came_with_it_was_read() {
 }
 
 /// The arguments in flight share `valueBytes`, so that no more waits in the service.
+/// The service sends no more until it hears of it. So each answer counts, and only once the program has it.
+#[test]
+fn what_a_program_has_taken_of_its_answers_is_said_once_it_is_much() {
+    let mut service = Service::new();
+    let answer = Model::Bytes(vec![1; 1 << 20]);
+    let busy = service.start(&Job {
+        host: &["ask"],
+        ..Job::new(
+            "export default (_, { ask }) => { for (let i = 0; i < 4; i++) ask(); for (;;); }",
+        )
+    });
+    for call in [(); 4].map(|()| service.call_of(busy)) {
+        service.answer(&call, &answer);
+    }
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new(
+            "export default async (_, { ask }) => { for (let i = 0; i < 4; i++) await ask(); }",
+        )
+    });
+    for i in 0..4 {
+        let Message::Call(call) = service.next() else {
+            panic!("no call");
+        };
+        assert_eq!(call.run, run);
+        service.answer(&call, &answer);
+        if i % 2 == 1 {
+            let Message::Taken(id, bytes) = service.next() else {
+                panic!("nothing is said after {} answers", i + 1);
+            };
+            // Before the bytes stand the call, how it ended, a tag and the length.
+            assert_eq!((id, bytes), (run, 2 * ((1 << 20) + 1 + 1 + 1 + 3)));
+        }
+    }
+    let Message::Ended(id, _) = service.next() else {
+        panic!("the busy program has taken nothing, and nothing is said of it");
+    };
+    assert_eq!(id, run);
+    service.cancel(busy);
+    let Message::Ended(id, ended) = service.next() else {
+        panic!("a program that was stopped takes nothing");
+    };
+    assert!(matches!(ended.outcome, Outcome::Cancelled), "{ended:?}");
+    assert_eq!(id, busy);
+    service.close().assert_quiet();
+}
+
 #[test]
 fn calls_whose_arguments_together_pass_the_limit_wait() {
     let mut service = Service::new();

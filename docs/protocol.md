@@ -67,6 +67,7 @@ twice that.
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | |
+| 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -179,6 +180,14 @@ are no protection.
 - A message that names an object goes after the one that brought it.
 - `release` goes after every message that names the object.
 
+**Answers wait in the service.** The worker reads on whatever its programs do, and a program that computes takes no
+answers. No limit of the run counts those that wait beside it, and in a shared process they would take the memory of all
+tenants. So the service sends a run no more answers while 4 MiB of them were sent and not `taken`; the last one may go
+beyond. The rest wait in the order the host functions finished, and a call whose answer waits is still in flight. The
+worker says `taken` once a program was given 2 MiB, so runs with small answers never cause this message. What it has not
+said is always less than the window: the next answer never waits for a word that does not come. The window is each run's
+own, and nobody else waits for it. When the run is cancelled or has ended, what waits is dropped.
+
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
 Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
 What waits before that can still be overtaken.
@@ -189,9 +198,9 @@ What each side holds the other to, before it acts on a message:
 |---|---|
 | `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole |
 | `unknown-call` | the run was not given that function |
-| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
+| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than was sent; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -450,7 +459,7 @@ writing a value, a `call` or an `ended` into a buffer with room allocates nothin
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
-A run without host calls is one message each way, a host call one each way. A call whose run has ended gets no answer.
+A run without host calls is one message each way, a host call one each way. For each 2 MiB of answers comes one `taken`. A call whose run has ended gets no answer.
 A tenant's first run of a text in a process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program

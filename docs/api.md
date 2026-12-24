@@ -81,7 +81,8 @@ export interface IsotapeOptions {
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
   worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
   with their compiled forms up to five times the space the texts count for, and those of the runs at work; for each tenant one
-  run that has ended, whose heap and buffers stay until its compiled forms are made; the output a run has collected, up to
+  run that has ended, whose heap and buffers stay until its compiled forms are made; answers of host functions that a
+  program has not taken yet, because it computes, up to 4 MiB and one answer for each run; the output a run has collected, up to
   `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
@@ -97,8 +98,10 @@ export interface IsotapeOptions {
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
   work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and for a moment as
   much again, of texts that had to leave while the process was still reading them; and the answers of
-  at most `hostCalls` calls for each run. An answer counts as a call in flight until the pipe has taken it, so
-  a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
+  at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
+  only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. An answer is
+  copied when your function returns it, so it takes this memory beside what you keep yourself.
+  [An example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When the next run needs a new process and `maxProcesses` exist, an idle one is ended: the longest idle of those
@@ -642,6 +645,10 @@ const result = await isotape.run({
 - **At most `hostCalls` in flight.** Further calls wait in the program's own memory and are sent as
   earlier ones finish. The number of calls in a whole run is not limited: count them in your function
   if they cost you something.
+- **If your functions return large values, choose `hostCalls` by their size.** A program can make that many calls and
+  then compute until its time is over, and the answers wait in your service meanwhile. With the default of 64 calls and
+  files of 16 MiB that is up to 1 GiB for one run, and 32 GiB for the default `maxRuns` of 32. With `hostCalls: 4` it is 64 MiB
+  and 2 GiB. When the run ends, in whatever way, they are gone.
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
@@ -649,7 +656,8 @@ const result = await isotape.run({
   not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
   `hostErrors` either. A program gets at most `hostCalls`
   functions started this way, one after the other on your event loop, as at any time before.
-- Calls start in the order the program made them. They may finish in any order.
+- Calls start in the order the program made them. They may finish in any order, and the program gets the answers in the order
+  in which your functions finished.
 - **Small calls made together are sent together.** The first is sent at once, the others when the program next
   waits or ends. If it goes on computing instead, they are sent about a millisecond later. An argument of more than
   about 4 000 bytes is sent alone.

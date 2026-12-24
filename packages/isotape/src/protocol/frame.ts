@@ -37,6 +37,11 @@ export function cutMessage(kind: number, id: number, message: Buffer, tail?: Uin
   return frames;
 }
 
+/** Of the message that was cut into these. */
+export function bodyLength(frames: readonly Frame[]): number {
+  return (frames[0]![0] as Buffer).readUInt32LE(8);
+}
+
 /** Cuts a body without such room, such as shared bytes. Copies nothing. */
 export function cutBody(kind: number, id: number, body: Uint8Array): Frame[] {
   return cut(kind, id, body, byteLength(body));
