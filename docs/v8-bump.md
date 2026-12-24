@@ -38,6 +38,8 @@ Nothing to do if they are green. If one is red, begin here.
 | How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `isotape-core/tests/snapshots.rs` |
 | The names V8 adds only when a program starts | `WATCHER` in `uncounted.rs` | `isotape-core/tests/snapshots.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
+| What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
+| No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 
