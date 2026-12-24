@@ -132,7 +132,10 @@ test("`close({ cancelRuns: true })` during runs, calls and answers leaves no pro
   ];
   await answering.promise;
   await sleep(50);
+  const before = workers();
   await isotape.close({ cancelRuns: true });
+  // At once, and by a question that takes no time.
+  assert.deepEqual(before.map(isKnown), [false, false]);
   const results = statuses(await Promise.all(runs));
   assert.deepEqual(results.slice(0, 2), ["cancelled", "cancelled"]);
   assert.deepEqual(workers(), []);

@@ -941,7 +941,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in | the message has the reason and what helps, such as a setting of the container or a newer macOS |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in | the message has the reason and, if something helps, what: such as a setting of the container or a newer macOS |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system | the message lists the supported ones |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
 
