@@ -560,7 +560,13 @@ fn all_workers_end_with_the_service() {
     drop(starter.orders.take());
     drop(starter.socket.take());
     workers.iter().for_each(Worker::wait_for_end);
-    assert_eq!(starter.end().0, Some(0));
+    // 0, or 1 if it saw the end of the socket first: a program that another test starts at this moment has copies of both,
+    // until it runs, and closes them in an order of its own.
+    let (code, said) = starter.end();
+    assert!(
+        code == Some(0) || said.contains("the service closed"),
+        "{code:?} {said}"
+    );
 }
 
 #[cfg(target_os = "linux")]

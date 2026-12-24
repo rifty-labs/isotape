@@ -288,6 +288,13 @@ impl Starter {
     fn hear(&mut self) -> Result<(), String> {
         let mut buffer = [0; 1024];
         let read = match self.service.read(&mut buffer) {
+            // With too many files open Node cannot take a pipe. On Linux it says so and goes on, on macOS it closes this.
+            Ok(0) if cfg!(target_os = "macos") => {
+                return Err(
+                    "the service closed its socket. It may have too many files open (`ulimit -n`)"
+                        .into(),
+                );
+            }
             Ok(0) => return Err("the service closed the socket and not the orders".into()),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,

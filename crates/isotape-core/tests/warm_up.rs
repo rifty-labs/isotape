@@ -8,15 +8,16 @@ use isotape_core::{Counts, counts, warm_up};
 #[test]
 fn it_makes_one_isolate_and_runs_nothing_in_it() {
     warm_up().unwrap();
+    // It returns before that is done, and the context is the last of it.
+    while counts().contexts == 0 {
+        std::thread::yield_now();
+    }
     let warm = Counts {
         isolates: 1,
         contexts: 1,
         ..Counts::default()
     };
-    // It returns before that is done.
-    while counts() != warm {
-        std::thread::yield_now();
-    }
+    assert_eq!(counts(), warm);
 
     // The next run has an isolate of its own.
     common::start(program("export default 1"))

@@ -246,7 +246,11 @@ test("a service with too many files open is told so, and goes on when it has clo
   assert.equal(stderr, "");
   assert.deepEqual(JSON.parse(stdout), [
     "ISOTAPE_WORKER_START_FAILED",
-    "A worker process could not start. The service could not open its pipes. It may have too many files open (`ulimit -n`).",
+    // On macOS Node closes the socket to the starter then, and that ends it.
+    process.platform === "darwin"
+      ? "A worker process could not start. The process that starts the workers ended with exit code 1. Its last line: " +
+        "isotape: the worker process ends: the service closed its socket. It may have too many files open (`ulimit -n`)"
+      : "A worker process could not start. The service could not open its pipes. It may have too many files open (`ulimit -n`).",
     "ok",
   ]);
 });

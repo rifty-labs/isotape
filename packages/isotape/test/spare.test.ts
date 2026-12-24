@@ -160,6 +160,21 @@ test("a long first run puts it off for a second, not for ever", time, async (t) 
   await b.result;
 });
 
+test("a process that takes long to start does not pay for the next one as its first run begins", time, async (t) => {
+  const { pass } = clock(t);
+  const { held, started, hasSpare } = open(t);
+  const first = held("a");
+  // Before the pool has read that it is up.
+  pass(5000);
+  const { end, result } = await first;
+  await quiet();
+  assert.equal(started.length, 1);
+  pass(1000);
+  assert.ok(hasSpare());
+  end();
+  await result;
+});
+
 test("a tenant with more runs than it may have at once does not keep it from the others", time, async (t) => {
   const { run, held, started, spare } = open(t, { maxRunsPerTenant: 1 });
   // One is at work and at least one waits, at every moment.
@@ -252,52 +267,47 @@ test("one that ends is given to nobody", time, async (t) => {
   assert.equal((await b).status, "ok");
 });
 
-test("one that dies is replaced a few times, and no run hears of it", time, async (t) => {
-  const { run, started, spare, hasSpare, lose } = open(t);
+test("one that breaks is replaced after a while, however often, and no run hears of it", time, async (t) => {
+  const { pass } = clock(t);
+  const { run, started, hasSpare, spare, lose } = open(t);
   await run("a");
-  for (let i = 0; i < 3; i++) await lose();
-  assert.equal((await run("a")).status, "ok");
-  await quiet();
-  assert.ok(!hasSpare() && started.length === 4, "it is given up");
-  // A process that was started for a tenant, and works: so one more is tried, and one that is used is a good sign.
-  assert.equal((await run("b")).status, "ok");
-  await spare();
-  assert.equal(started.length, 6);
-  assert.equal((await run("c")).status, "ok");
-  await spare();
-  assert.equal(started.length, 7);
-  for (let i = 0; i < 2; i++) await lose();
-  await spare();
-  assert.equal(started.length, 9);
+  for (let i = 0; i < 4; i++) {
+    await lose();
+    pass(9000);
+    // A new tenant with a process that works does not bring it back sooner.
+    assert.equal((await run(`b${i}`)).status, "ok");
+    await quiet();
+    assert.ok(!hasSpare());
+    pass(1000);
+    await spare();
+    assert.equal(started.length, 2 * i + 4, "a, the first spare one, and in each round a tenant and another spare one");
+  }
 });
 
-test("one that was given up is tried once for each process that is started, not three times", time, async (t) => {
-  const { run, started, hasSpare, lose } = open(t);
+test("while processes break, runs do not have more of them started ahead", time, async (t) => {
+  const { pass } = clock(t);
+  const flag = join(folder, "broken-now");
+  const refuses = `[ -e '${flag}' ] && exec ${attacker("no sandbox")}\nexec '${workerBinary()}' "$@"`;
+  const { run, started, hasSpare, lose } = open(t, {}, program("breaks later", refuses));
   await run("a");
-  for (let i = 0; i < 3; i++) await lose();
-  await run("b");
   await lose();
-  await run("a");
+  writeFileSync(flag, "");
+  for (const tenant of ["b", "c", "d"]) await assert.rejects(run(tenant), { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
   await quiet();
-  assert.ok(!hasSpare() && started.length === 6);
-});
-
-test("one that was given up is not tried again for a process that did not start", time, async (t) => {
-  const broken = join(folder, "breaks-later.broken");
-  const { run, started, hasSpare, lose } = open(t, {}, program("breaks later", `[ -e '${broken}' ] && exit 1\nexec '${workerBinary()}' "$@"`));
-  await run("a");
-  for (let i = 0; i < 3; i++) await lose();
-  writeFileSync(broken, "");
-  for (const tenant of ["b", "c"]) await assert.rejects(run(tenant), { code: "ISOTAPE_WORKER_START_FAILED" });
+  assert.ok(!hasSpare() && started.length === 5, "one start for each of the three runs");
+  // One try, and then the same time again.
+  pass(10_000);
+  await until(() => started.length === 6 && !hasSpare());
+  pass(9000);
   await quiet();
-  assert.ok(!hasSpare() && started.length === 6, "one start for each of the two runs");
+  assert.equal(started.length, 6);
 });
 
 test("one that says it leaves, or says what it cannot know, is not used", time, async (t) => {
   for (const does of ["leaves at once", "ends a run at once"]) {
     const { run, started, hasSpare } = open(t, {}, ahead(does));
     assert.equal((await run("a")).status, "ok");
-    await until(() => started.length === 4 && !hasSpare());
+    await until(() => started.length === 2 && !hasSpare());
     assert.equal((await run("b")).status, "ok");
     assert.equal((await run("a")).status, "ok");
   }

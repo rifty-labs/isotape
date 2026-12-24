@@ -109,10 +109,11 @@ export interface IsotapeOptions {
   to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
 - **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
-  wait for a start. No program has run in it. The tenant that gets it keeps it like any other, and it never becomes the
-  spare one again. isotape starts it after your first run, and a new one once the first runs of the tenant that took it
-  have ended or have gone on for one to two seconds. If several new tenants come at once, one gets
-  the spare process and the others wait for a start.
+  wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
+  it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
+  process and the others wait for a start.
+  There is none before your first run. isotape starts one when the first runs in the process of each tenant have ended or
+  have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later.
   Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time, and so does a
   customer who comes under ever new names. Other new tenants then wait for a start, as if there were no spare process. It
   costs them that time, never a place. A spare process that ends has its place until it is gone, a moment later.
@@ -801,6 +802,9 @@ network, new programs, reading or signalling other processes. It is weaker in th
   [`limits`](#limits) for that, and let them stay well below half of the machine. A process can have more for a
   moment, and many processes together can have more than the machine has. On Linux nobody looks yet:
   there only a limit of the container holds, if you set one.
+- **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), Node closes
+  its connection to the starter. All worker processes of that `Isotape` end then, and their runs resolve `'lost'`; the
+  reason names the limit. On Linux only the new one fails.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
