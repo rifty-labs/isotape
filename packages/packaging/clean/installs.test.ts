@@ -33,7 +33,8 @@ for (const manager of MANAGERS.filter(({ name }) => only === undefined || name =
     assert.equal(await project.does(...node, "first-program.js"), "Hello, Ada!\n");
     assert.equal(await project.does(...node, "hostile.js"), "hostile programs: held\n");
     const workers = globSync("**/isotape-worker", { cwd: project.folder }).concat(
-      globSync(".{pnpm,yarn}/**/isotape-worker", { cwd: project.folder }),
+      // Folders whose names begin with a dot have to be named.
+      globSync("{node_modules/.pnpm,.yarn}/**/isotape-worker", { cwd: project.folder }),
     );
     assert.ok(workers.length > 0, "no worker in the project");
     for (const worker of workers) assert.equal(statSync(join(project.folder, worker)).mode & 0o111, 0o111, worker);

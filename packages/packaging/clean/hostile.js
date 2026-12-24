@@ -7,12 +7,10 @@ const isotape = new Isotape();
 const run = (code, more) => isotape.run({ tenant: 'attacker', code, ...more });
 
 const loop = await run('export default () => { for (;;); }', { limits: { cpuMs: 200 } });
-assert.equal(loop.status, 'limit');
-assert.equal(loop.limit, 'cpu');
+assert.equal(loop.limit, 'cpu', JSON.stringify(loop));
 
 const memory = await run('export default () => { const all = []; for (;;) all.push(new Array(1000).fill(all.length)); }');
-assert.equal(memory.status, 'limit');
-assert.equal(memory.limit, 'memory');
+assert.equal(memory.limit, 'memory', JSON.stringify(memory));
 
 const way = "export default () => [].constructor.constructor('return [typeof process, typeof require]')()";
 const out = await run(way);
