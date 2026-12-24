@@ -418,6 +418,33 @@ test("one that hangs in its start costs a tenant some seconds, and no run", time
   }
 });
 
+test("one that hangs in its start does not cost a worn-out process beside it its time", time, async (t) => {
+  const { pass } = clock(t);
+  // The first process is worn out by its run, which goes on. The later ones are real.
+  const mark = join(folder, "first is there");
+  const first = `[ -e '${mark}' ] || exec ${attacker("worn out")}`;
+  const binary = program("worn out first", `[ "$2" = --ahead ] && exec ${attacker("silent")}\n${first}\nexec '${workerBinary()}' "$@"`);
+  const { pool, run, started, spare } = open(t, { maxProcesses: 2 }, binary);
+  const long = run("a", { limits: { wallMs: 100_000 } });
+  const [worn] = pool.state.processes;
+  await until(() => worn!.isWornOut);
+  writeFileSync(mark, "");
+  pass(1000);
+  const hangs = await spare();
+  const result = run("b");
+  assert.equal(started.length, 2, "it is in that one");
+  pass(6000);
+  pass(1000);
+  assert.equal(hangs.kills, 1);
+  // It comes from the place of that one, so nobody else has to make room.
+  assert.equal((await result).status, "ok");
+  assert.equal(started.length, 3);
+  assert.ok(worn!.leavingSince === Infinity && started[0]!.kills === 0);
+  // It would never end its run, and time stands still.
+  await started[0]!.kill();
+  assert.equal((await long).status, "lost");
+});
+
 test("`close` waits for the runs in one that hangs in its start", time, async (t) => {
   const { pass } = clock(t);
   const { pool, run, spare } = open(t, { maxProcesses: 2 }, ahead("silent"));
