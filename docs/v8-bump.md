@@ -6,8 +6,10 @@ bump goes before other work.
 **Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day and opens an issue for the newest
 version, one for each. In a public repository GitHub switches such a schedule off after 60 days without activity. It does
 not see a hole that Chrome has fixed and the crate has not: for that, read the
-[releases of Chrome](https://chromereleases.googleblog.com) when they speak of a hole in V8 that is being used, compare its
-version with `isotape-worker --version`, and ask at [rusty_v8](https://github.com/denoland/rusty_v8).
+[releases of Chrome](https://chromereleases.googleblog.com) when they speak of a hole in V8 that is being used. They name
+the version of Chrome, which is another number: `https://chromiumdash.appspot.com/fetch_version?version=<Chrome's>` has
+V8's as `v8_version`. Compare that with `isotape-worker --version`. If the first two parts differ, the numbers do not say
+whether the fix is in ours. Ask at [rusty_v8](https://github.com/denoland/rusty_v8).
 
 ## Steps
 
@@ -18,7 +20,8 @@ version with `isotape-worker --version`, and ask at [rusty_v8](https://github.co
    tests do not have the same V8.
 3. `node packages/packaging/src/take-notices.ts <version>`, then read what git shows. A library that is new or gone goes
    into `packages/packaging/notices/v8.json`. Packing fails until each one is named.
-4. Push. CI runs all tests on Linux and macOS, in debug and release builds, and tries the packages on clean machines.
+4. Push. CI runs all tests on Linux and macOS, those of `isotape-core` and `isotape-worker` in a release build too, and
+   tries the packages on clean machines.
 5. Look at the list below.
 6. Measure on a quiet machine, before and after: [bench/README.md](../bench/README.md).
 

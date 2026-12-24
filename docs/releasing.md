@@ -104,7 +104,7 @@ has other notices than these.
    deletes them after 90 days, and without the symbols nobody can read a crash report of this release.
 
 If `hand-in` stops halfway, npm refuses to take the same version again from a second run. Reject on npm what it has handed
-in (`npm stage reject`), then start again.
+in, then start again: `npm stage list` shows the ids, and `npm stage reject <id>` takes one each.
 
 ### Switching on the last step
 
@@ -117,8 +117,8 @@ order matters.
 2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`.
 3. In the settings of the repository:
    - `main` is protected: changes only by a pull request that somebody else has approved. **Today it is not.** GitHub lets
-     nobody approve their own. A single maintainer asks for the pull request and green checks only, and then nothing but
-     the next two barriers stands behind a stolen account.
+     nobody approve their own. A single maintainer asks for the pull request and green checks only. Switch on "Do not allow
+     bypassing the above settings", or none of it holds for administrators.
    - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
      bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
      self-review; a single one approves their own start.
@@ -134,7 +134,8 @@ order matters.
 6. On npm, for each of the three packages, a trusted publisher: this repository, the workflow `release.yml`, the
    environment `npm`, and the right to stage only. Go on at once: one that has published nothing within 2 days expires. npm
    does not say whether handing in counts as that.
-7. Reject the three versions from step 5 (`npm stage reject`). The same version can then be handed in again.
+7. Reject the three versions from step 5, as above: `npm stage list`, then `npm stage reject <id>` for each. The same
+   version can then be handed in again.
 8. On npm, for each of the three packages, under "Publishing access": "Require two-factor authentication and disallow
    tokens". At first npm also takes a token that needs no second factor. The trusted publisher goes on working.
 9. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
@@ -146,7 +147,8 @@ order matters.
 |---|---|
 | A pull request from a fork, also one that changes the workflows | GitHub lets its jobs only read; the environment `npm` takes `main` only and waits for a person; npm knows no workflow without that environment |
 | Whoever can push a branch here | a workflow on it can ask for the right to write, so the protection of `main` has to hold it; then the same as above |
-| Whoever can push to `main`, or is an administrator | the person who approves, and the second factor on npm |
+| Whoever can push to `main` | the person who approves, and the second factor on npm |
+| An administrator of the repository, or their stolen account | **only the second factor on npm**: they can change each setting above, the reviewer too |
 | Whoever has the npm account or a token of a maintainer | the second factor, and that npm takes no tokens: step 8 |
 | A foreign action | each is named by its commit; the job that may talk to npm uses two of GitHub's own and checks out no code |
 | Something planted in a cache | `packaging.yml` and `release.yml` use none |
