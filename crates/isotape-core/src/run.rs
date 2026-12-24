@@ -417,7 +417,7 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     isolate::guarded(&running, || {
         let room = Room::make(&share);
         let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
-        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, room);
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, room);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -446,7 +446,6 @@ fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
     running: &Arc<Running>,
-    share: &Share,
     room: Room,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
@@ -459,7 +458,7 @@ fn in_isolate(
         None => counts::context(scope),
     };
     drop(room);
-    share.run(scope);
+    isolate::begin(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
     match program.snapshot {
@@ -757,12 +756,15 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         // Under a lock that others wait for.
         malloc::uncounted(|| state.borrow().running.outlet.waits());
     }
-    match control.wait(due) {
-        News::Stopped => Err(End::Stopped),
-        News::Due => Ok(()),
-        News::Answers(answers) => {
-            host::arrive(scope, answers);
-            Ok(())
+    loop {
+        match control.wait(due) {
+            News::Stopped => return Err(End::Stopped),
+            News::Due => return Ok(()),
+            News::Collect => isolate::collect_if_asked(scope),
+            News::Answers(answers) => {
+                host::arrive(scope, answers);
+                return Ok(());
+            }
         }
     }
 }
@@ -873,7 +875,7 @@ pub(crate) mod tests {
         black_box(());
     }
 
-    fn running() -> (Arc<Running>, mpsc::Receiver<&'static str>) {
+    pub(crate) fn running() -> (Arc<Running>, mpsc::Receiver<&'static str>) {
         let (said, hears) = mpsc::channel();
         let limits = Limits::default();
         let running = Arc::new(Running {

@@ -43,7 +43,8 @@ pub const V8_FLAGS: &[&str] = &[
     // https://github.com/rifty-labs/isotape/issues/45
     // Cost: memory. V8 no longer begins a full collection because what survives the young ones, or
     // the `ArrayBuffer`s, have grown. What died among them often stays until a limit is near, so a
-    // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
+    // program that holds little can fill its heap. When the programs of the process hold much, isotape asks for one: see
+    // `garbage.rs`.
     // Some programs also take more processor time: `bench/README.md` has a hint of how much.
     "--no-incremental-marking",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the

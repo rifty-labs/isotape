@@ -29,6 +29,8 @@ pub struct Counts {
     /// [`BytesFile`](crate::BytesFile). One that is nearly all of its message is not: see
     /// [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
+    /// Full collections of garbage that isotape asked programs for, because those of the process held much together.
+    pub collected_when_asked: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -41,6 +43,7 @@ static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
+static COLLECTED_WHEN_ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -55,7 +58,12 @@ pub fn counts() -> Counts {
         forms_made: FORMS_MADE.load(Relaxed),
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
+        collected_when_asked: COLLECTED_WHEN_ASKED.load(Relaxed),
     }
+}
+
+pub(crate) fn collected_when_asked() {
+    COLLECTED_WHEN_ASKED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn long_copy() {

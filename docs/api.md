@@ -640,6 +640,12 @@ Whole numbers:
   `'lost'`. What is said above about a limit around your service and its workers goes for this too.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
+- **What a program has dropped does not go at once.** V8 looks through the whole heap only when it is nearly full. So isotape
+  asks for that when the programs of a process hold more than 64 MiB together, heaps and buffers: first the program that can have the most
+  garbage. The program stands still meanwhile, and that counts for its `cpuMs` and `wallMs`. It is asked only if it holds at
+  least 16 MiB more than was left the last time, and at least twice what was left then. So a program that drops nothing is asked each time it has
+  doubled, and one that no longer grows is not asked again. It is reached between two steps, also in a loop without `await`, and
+  while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each
@@ -1114,6 +1120,9 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). 3.5 of them are for programs, and each counts with 48 MiB more than its `heapMiB`: 20 runs
   at once with the default 128. Runs that no longer fit wait.
+- **In `'shared-process'` a run can have to collect its garbage because others hold much.** That costs it some of its own `cpuMs`
+  and `wallMs`, see [what a program has dropped](#limits). Another tenant can bring it about, but not again and again: a program is
+  asked again only after it has itself taken as much as was left the last time, and at least 16 MiB.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because

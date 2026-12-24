@@ -101,6 +101,7 @@ mod encoding;
 mod engine;
 mod error;
 mod file;
+mod garbage;
 mod guest_error;
 mod heap;
 mod host;

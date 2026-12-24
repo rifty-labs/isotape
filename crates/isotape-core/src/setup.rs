@@ -110,7 +110,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone(), share.clone());
         let ended = evaluate(&mut isolate.isolate, setup, running, |isolate| {
             drop(room);
-            share.run(isolate);
+            isolate::begin(isolate);
         });
         (isolate, ended)
     });

@@ -6,6 +6,7 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use crate::control::Look;
+use crate::garbage::{self, Asked};
 use crate::malloc::{self, Account};
 use crate::run::Running;
 
@@ -76,7 +77,13 @@ pub(crate) fn wake() {
 
 fn watch() {
     loop {
-        let (stuck, overdue, next) = look_at_all(&mut lock());
+        let (stuck, overdue, mut next, runs) = {
+            let mut watched = lock();
+            let (stuck, overdue, next) = look_at_all(&mut watched);
+            let is_too_much = garbage::is_too_much(&watched.runs);
+            let runs = is_too_much.then(|| watched.runs.clone());
+            (stuck, overdue, next, runs)
+        };
         // Reporting takes locks of others, who may be waiting for ours.
         // First: this may keep the process from one more run that would be handed back.
         for run in stuck {
@@ -84,6 +91,12 @@ fn watch() {
         }
         for run in overdue {
             run.say_overdue();
+        }
+        // Without our lock: V8 allocates for an interrupt.
+        if let Some(runs) = runs
+            && let Asked::One(until) = garbage::ask_one(&runs, Instant::now())
+        {
+            next = Some(next.map_or(until, |next| until.min(next)));
         }
         // Whoever has woken this thread meanwhile keeps it from sleeping.
         match next {

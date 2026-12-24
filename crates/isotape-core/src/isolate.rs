@@ -28,6 +28,7 @@ use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
 use crate::snapshot::Snapshot;
 use crate::sys::{self, Semaphore};
+use crate::watchdog;
 
 /// What the callbacks below need. They get a raw pointer to it.
 pub(crate) struct Watched {
@@ -55,6 +56,14 @@ impl Watched {
 pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
     let watched = isolate.get_slot::<Rc<Watched>>();
     watched.expect("every isolate of ours has it").clone()
+}
+
+/// Everything the program starts from is there. None of it is garbage of its own.
+pub(crate) fn begin(isolate: &v8::Isolate) {
+    let watched = watched(isolate);
+    watched.share.run(isolate);
+    let garbage = &watched.running.control.garbage;
+    garbage.begin(watched.share.known(), &watched.array_buffers);
 }
 
 /// Fields drop in this order: the isolate goes first, while everything it points into is
@@ -260,9 +269,38 @@ unsafe extern "C" fn collected(
             handle.request_interrupt(collect_all, ptr::null_mut());
         }
     }
+    let control = &watched.running.control;
+    control.garbage.collected(watched.share.known(), is_full);
     if is_full {
-        watched.running.control.collection_ends();
+        control.collection_ends();
     }
+}
+
+/// Collects the garbage of the program if it was asked to, see `garbage`. For its own thread, between two steps.
+pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
+    let watched = watched(isolate);
+    let control = &watched.running.control;
+    if control.asked_at().is_none() {
+        return;
+    }
+    // Else V8 has done so of its own accord meanwhile.
+    if control.garbage.worth() > 0 {
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        counts::collected_when_asked();
+    }
+    control.has_collected();
+    watchdog::wake();
+}
+
+/// V8 calls this between two steps of a program that was asked to: see
+/// [`Control::ask_to_collect`](crate::control::Control::ask_to_collect).
+pub(crate) unsafe extern "C" fn collect_between_steps(
+    isolate: v8::UnsafeRawIsolatePtr,
+    _: *mut c_void,
+) {
+    // SAFETY: as in `collect_all`.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    collect_if_asked(&mut isolate);
 }
 
 /// V8 calls this between two steps of the program.

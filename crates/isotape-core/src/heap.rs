@@ -464,6 +464,11 @@ impl Share {
         Inside(self.clone())
     }
 
+    /// What V8 held on the heap after its last collection of garbage, machine code included.
+    pub(crate) fn known(&self) -> usize {
+        self.known_bytes.get() + self.known_code.get()
+    }
+
     /// Everything the program starts from is on the heap.
     pub(crate) fn run(&self, isolate: &v8::Isolate) {
         self.has_begun.set(true);
