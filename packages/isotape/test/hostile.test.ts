@@ -100,9 +100,10 @@ test("bytes that are not the protocol", time, async (t) => {
 test("no sandbox, no run", time, async (t) => {
   await assert.rejects(open(t, "no sandbox")(), {
     code: "ISOTAPE_SANDBOX_UNAVAILABLE",
+    // All of it: what to do comes last, and it is not the same on every system.
     message:
-      "The operating system refused the sandbox: seccomp? is missing. " +
-      "Allow this for your service. isotape runs no program without the sandbox.",
+      "isotape runs no program without its sandbox. The worker process said: " +
+      `seccomp? is missing${", allow it".repeat(50)}.`,
   });
 });
 
@@ -167,7 +168,7 @@ test("a process that is never ready is ended after 30 seconds", time, async (t) 
 test("a process that does not end its run is ended 10 seconds after the wall limit, or the cancel", time, async (t) => {
   for (const [cancel, ms] of [[false, 15_000], [true, 10_000]] as const) {
     const { worker, run, early, gone } = lone(t, "endless");
-    while (run.deadline === Infinity) await sleep(5);
+    await until(() => run.deadline !== Infinity);
     if (cancel) {
       worker.cancel(run);
       await sleep(10);
@@ -200,7 +201,7 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   ];
   for (const [name, ms, code, message] of cases) {
     const { setup, gone } = start(name);
-    if (name === "endless") while (setup.deadline === Infinity) await sleep(5);
+    if (name === "endless") await until(() => setup.deadline !== Infinity);
     const rejects = assert.rejects(setup.result, { code, message });
     const kills = t.mock.method(ChildProcess.prototype, "kill");
     for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
@@ -244,7 +245,7 @@ test("a process that takes its time to read a run cannot put off the end of it",
   for (const [cancel, ms] of [[false, 45_000], [true, 10_000]] as const) {
     const begun = performance.now();
     const { worker, run, late, gone } = lone(t, "deaf", { input });
-    while (run.deadline === Infinity) await sleep(5);
+    await until(() => run.deadline !== Infinity);
     if (cancel) worker.cancel(run);
     assert.equal(run.start!.sent, false);
     assert.ok(run.deadline >= begun + ms && run.deadline <= performance.now() + ms);
@@ -256,7 +257,7 @@ test("a process that takes its time to read a run cannot put off the end of it",
 
 test("a run cancelled behind a text that nobody reads keeps its place, and the process has 10 seconds", time, async (t) => {
   const { worker, run, early, late, gone } = lone(t, "deaf", { limits: { wallMs: 100_000 } });
-  while (run.deadline === Infinity) await sleep(5);
+  await until(() => run.deadline !== Infinity);
   // Larger than a pipe holds.
   const second = new Run(request({ code: "x".repeat(10 << 20), limits: { wallMs: 100_000, heapMiB: 2048 } }), 1);
   worker.start(second);
@@ -284,7 +285,7 @@ test("a run that has ended does not keep its place by answers nobody reads", tim
 
 test("a process that reads nothing for 30 seconds is ended", time, async (t) => {
   const { run, early, late, gone } = lone(t, "deaf", { input: new Uint8Array(10 << 20), limits: { wallMs: 100_000 } });
-  while (run.deadline === Infinity) await sleep(5);
+  await until(() => run.deadline !== Infinity);
   early(28_000);
   late(30_100);
   const result = await run.result;
@@ -295,7 +296,7 @@ test("a process that reads nothing for 30 seconds is ended", time, async (t) => 
 
 test("a process that says it is leaving has 10 seconds", time, async (t) => {
   const { worker, run, late, gone } = lone(t, "stays", { limits: { wallMs: 100_000 } });
-  while (!worker.isLeaving) await sleep(5);
+  await until(() => worker.isLeaving);
   late(10_100);
   const result = await run.result;
   assert.ok(result.status === "lost");
@@ -390,24 +391,24 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
   },
   "it is being sent the input": async (t) => {
     const { worker, run } = lone(t, "deaf", { input: new Uint8Array(10 << 20) });
-    while (run.deadline === Infinity) await sleep(5);
+    await until(() => run.deadline !== Infinity);
     assert.equal(run.start!.sent, false);
     return { worker, run, until: "limit" };
   },
   "it is being sent the input, and the run is cancelled": async (t) => {
     const { worker, run } = lone(t, "deaf", { input: new Uint8Array(10 << 20) });
-    while (run.deadline === Infinity) await sleep(5);
+    await until(() => run.deadline !== Infinity);
     worker.cancel(run);
     return { worker, run, until: "stop" };
   },
   "the run is at work": async (t) => {
     const { worker, run } = lone(t, "endless");
-    while (run.deadline === Infinity) await sleep(5);
+    await until(() => run.deadline !== Infinity);
     return { worker, run, until: "limit" };
   },
   "the run was at work, and is cancelled": async (t) => {
     const { worker, run } = lone(t, "endless");
-    while (run.deadline === Infinity) await sleep(5);
+    await until(() => run.deadline !== Infinity);
     worker.cancel(run);
     return { worker, run, until: "stop" };
   },
@@ -560,12 +561,12 @@ test("a run whose signal cannot be listened to is rejected, and does not run lat
 
 test("a second cancel changes nothing about when a process is idle", time, async (t) => {
   const { worker, run } = lone(t, "endless");
-  while (run.deadline === Infinity) await sleep(5);
+  await until(() => run.deadline !== Infinity);
   worker.cancel(run);
-  const until = worker.busyUntil;
+  const before = worker.busyUntil;
   await sleep(5);
   worker.cancel(run);
-  assert.equal(worker.busyUntil, until);
+  assert.equal(worker.busyUntil, before);
 });
 
 test("when a process is idle at the latest: with several runs, when the last one is, and soon if it is leaving", time, async (t) => {
@@ -576,6 +577,6 @@ test("when a process is idle at the latest: with several runs, when the last one
   worker.cancel(other);
   assert.equal(worker.busyUntil, run.startedAt + 50_000);
   const before = performance.now();
-  while (!worker.isLeaving) await sleep(5);
+  await until(() => worker.isLeaving);
   assert.ok(worker.busyUntil >= before + 10_000 && worker.busyUntil <= performance.now() + 10_000);
 });
