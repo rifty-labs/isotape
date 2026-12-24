@@ -10,7 +10,7 @@ use crate::limits::Limits;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, Lost, counts, uncounted};
+use crate::{Error, Lost, counts, uncounted, views};
 
 const MIB: usize = 1024 * 1024;
 
@@ -187,11 +187,21 @@ impl Snapshot {
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let caught, scope);
         uncounted::close_rest(caught).ok_or("V8 cannot finish what it loaded.")?;
-        Ok(Needs {
+        let needs = Needs {
             // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
             heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
             array_buffer_bytes: array_buffers.used(),
-        })
+        };
+        // After the measuring, since it changes the heap.
+        if !views::all_point_into_their_buffers(caught, context) {
+            return Err(
+                "An `ArrayBuffer` that the setup left leads to a `DataView` of itself, for instance by a property: \
+                 `buffer.view = new DataView(buffer)`. V8 cannot load that. Keep the two side by side, as in \
+                 `{ buffer, view }`, or create the `DataView` on first use."
+                    .into(),
+            );
+        }
+        Ok(needs)
     }
 
     /// # Safety
