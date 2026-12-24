@@ -13,10 +13,6 @@ ptrcomp = ["isotape-core/ptrcomp"]
 # what V8 takes from malloc, and does not start V8. With this it does, and that memory has no bound.
 uncounted-for-bench = []
 
-[[bin]]
-name = "isotape-worker"
-path = "src/main.rs"
-
 [dependencies]
 # The sandbox has to give back every connection to the system that a framework makes before `main`.
 isotape-core = { workspace = true, features = ["without-apple-frameworks"] }
