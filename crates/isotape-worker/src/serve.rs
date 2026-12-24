@@ -314,8 +314,10 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             }
             ToWorker::Start(start) => {
                 // SAFETY: `bytes` is of this body, which has not changed since. The program is made and started
-                // here, and nothing here looks at `body` or `start` after that.
+                // here, and `body` goes before that.
                 let mut program = unsafe { program(&body, bytes, &start, &objects) };
+                drop(start);
+                drop(body);
                 if shared {
                     program = program.among_strangers();
                 }
@@ -427,9 +429,12 @@ unsafe fn in_message(
 ) -> Answer {
     match answer {
         protocol::Answer::Value(value) => {
-            let value = Input::in_message(body, value.offset()).shared_bytes(shared_bytes);
-            // SAFETY: the caller promises it.
-            Answer::Value(unsafe { value.in_place(bytes) })
+            let mut value = Input::in_message(body, value.offset()).shared_bytes(shared_bytes);
+            if body.len() >= ALIGNED_FROM {
+                // SAFETY: the caller promises it.
+                value = unsafe { value.in_place(bytes) };
+            }
+            Answer::Value(value)
         }
         protocol::Answer::Error { message, code } => Answer::Error {
             message: Text::in_message(body, message),

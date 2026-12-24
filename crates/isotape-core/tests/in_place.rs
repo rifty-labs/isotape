@@ -5,7 +5,9 @@ mod common;
 
 use std::sync::mpsc;
 
-use common::{Ended, Outcome, input_in_place, model::Model, program, small, try_run};
+use common::{
+    Ended, Outcome, input_in_its_message, input_in_place, model::Model, program, small, try_run,
+};
 use isotape_core::{Answer, Limits, Lost, Outlet, Program};
 use isotape_protocol::Violation;
 
@@ -97,18 +99,31 @@ impl Outlet for Service {
 }
 
 fn answered_with_1_mib(program: Program) -> Ended {
+    answered_with_1_mib_each(program).0
+}
+
+/// How it ended, and the most messages that were in memory at once.
+fn answered_with_1_mib_each(program: Program) -> (Ended, usize) {
+    let value = bytes(MIB);
+    let (mut messages, mut most) = (Vec::new(), 0);
     let (says, hears) = mpsc::channel();
     let run = isotape_core::start(program, Service(says)).unwrap();
     let ended = loop {
         match hears.recv().unwrap() {
-            Said::Call(call) => run.answer(call, Answer::Value(input_in_place(&bytes(MIB)))),
+            Said::Call(call) => {
+                let (input, message) = input_in_its_message(&value);
+                messages.push(message);
+                messages.retain(|message| message.strong_count() > 0);
+                most = most.max(messages.len());
+                run.answer(call, Answer::Value(input));
+            }
             Said::Ended(ended) => break ended,
         }
     };
     drop(run);
     // Until the isolate is gone.
     assert!(hears.recv().is_err());
-    ended
+    (ended, most)
 }
 
 #[test]
@@ -132,4 +147,19 @@ fn a_program_that_lets_go_of_them_gets_room_for_more() {
             catch (error) { return [all.length, error.name, all.every((x) => x[255] === 255)]; }
         }";
     run(kept).assert_value("[3,\"RangeError\",true]");
+}
+
+#[test]
+fn a_program_that_keeps_none_of_them_does_not_fill_its_limit() {
+    let code = "
+        export default async (_, host) => {
+            let sum = 0;
+            for (let i = 0; i < 300; i++) sum += (await host.get()).length;
+            return sum;
+        }";
+    let program = program(code).host_function("get").limits(limits(1 << 30));
+    let (ended, most) = answered_with_1_mib_each(program);
+    ended.assert_value("314572800");
+    // V8 collects them when they come to about 64 MiB, as it does with a program's own.
+    assert!(most < 150, "{most} at once");
 }

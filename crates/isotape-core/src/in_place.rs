@@ -10,6 +10,11 @@ use isotape_protocol::{ALIGNED_FROM, ALIGNMENT};
 use crate::allocator::Held;
 use crate::isolate;
 
+/// After so many bytes in place, one array is copied. Only when V8 itself makes a buffer does it look whether the
+/// young ones hold 64 MiB, and then it collects them, which is cheap. Else a program that keeps none of its answers
+/// would fill its limit with them, and each collection would be a full one.
+const COPY_AFTER: usize = 64 << 20;
+
 /// A message whose bytes a program may have.
 #[derive(Clone)]
 pub(crate) struct Message {
@@ -34,7 +39,8 @@ impl Message {
     }
 
     /// The array over `value`, a part of this message. `None` if it has to be copied: it is short, there is no
-    /// room for it in the program's limit, or it would keep much more than itself in memory.
+    /// room for it in the program's limit, it would keep much more than itself in memory, or it is the one after
+    /// [`COPY_AFTER`].
     pub(crate) fn array<'s>(
         &self,
         scope: &v8::PinScope<'s, '_>,
@@ -57,10 +63,16 @@ impl Message {
         if !data.addr().is_multiple_of(ALIGNMENT) {
             return None;
         }
+        let watched = isolate::watched(scope);
+        if watched.in_place.get() >= COPY_AFTER {
+            watched.in_place.set(0);
+            return None;
+        }
         let kept = Box::new(Kept {
-            _held: isolate::watched(scope).hold(len)?,
+            _held: watched.hold(len)?,
             _bytes: self.bytes.clone(),
         });
+        watched.in_place.set(watched.in_place.get() + len);
         // SAFETY: the `len` bytes at `data` stay until `let_go` is called, which V8 does once, when nothing of
         // it uses them any more. They may be written to, and nobody else looks at them: the caller of `new`
         // promised it.

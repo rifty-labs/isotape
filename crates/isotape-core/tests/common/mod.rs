@@ -5,8 +5,8 @@
 #[path = "../../../isotape-protocol/tests/common/mod.rs"]
 pub mod model;
 
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 
 use isotape_core::{Error, Input, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
@@ -252,14 +252,21 @@ pub fn input(value: &Model) -> Input {
 
 /// The same as the worker gives it: a program may have long bytes where they lie.
 pub fn input_in_place(value: &Model) -> Input {
+    input_in_its_message(value).0
+}
+
+/// The same, and what tells whether its message is still in memory.
+pub fn input_in_its_message(value: &Model) -> (Input, Weak<Vec<u8>>) {
     let mut message = model::encode(value, u32::MAX).unwrap();
     // As the pipe is read: with room for the message and no more.
     message.shrink_to_fit();
     let start = message.as_mut_ptr();
-    let input = Input::in_message(&Arc::new(message), 0);
+    let message = Arc::new(message);
+    let input = Input::in_message(&message, 0);
     // SAFETY: `start` is of this message, which nobody else has. Whoever calls this clones neither the input nor
     // the program it goes to.
-    unsafe { input.in_place(start) }
+    let input = unsafe { input.in_place(start) };
+    (input, Arc::downgrade(&message))
 }
 
 /// For programs that call no host functions.
