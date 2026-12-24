@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -219,6 +221,25 @@ fn fill_with_pages_of_ended_programs() {
     assert!(isotape_core::heap_range().1 > 2000 * MIB);
 }
 
+/// V8 looks for pages to close every second, and starts its task again after 5. Before the first program.
+fn with_v8s_timer() {
+    v8::V8::set_flags_from_string("--memory-pool-timeout=1");
+    isotape_core::look_after_kept_pages_every(Duration::MAX);
+}
+
+/// `between`: what others do meanwhile. Waits for V8, however long that takes, but not for ever.
+fn look_until_they_are_gone(mut between: impl FnMut()) {
+    for _ in 0..600 {
+        between();
+        isotape_core::look_after_kept_pages();
+        if isotape_core::heap_range().1 < 32 * MIB {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("still open: {} MiB", isotape_core::heap_range().1 / MIB);
+}
+
 struct Random(u64);
 
 impl Random {
@@ -264,7 +285,7 @@ const WILD: &str = "let all = [];
     }";
 
 scenes! {
-    /// V8 keeps the pages of programs that have ended for up to 16 s. They are nobody's.
+    /// V8 keeps the pages of programs that have ended for a while. They are nobody's.
     fn pages_of_ended_programs_are_no_neighbours_loss() {
         fill_with_pages_of_ended_programs();
         let next: Vec<_> = (0..3)
@@ -698,33 +719,39 @@ scenes! {
     /// anybody can tell it what to do then. That costs the run and not the process.
     fn a_state_that_finds_no_place_costs_one_run() {
         let state = state_of("globalThis.text = 'ab'.repeat(240 << 20); text.indexOf('c')");
-        // At first 3240 MiB, then 540 of the 856 left. So 480 in one piece are nowhere.
         let holes = "const pins = []; let all = [];
-            const fill = (count, size) => {
-                for (let i = 0; i < count; i++) {
-                    all.push(new Array(size).fill(1.5));
-                    pins.push(new Array(16_800).fill(1.5));
-                }
+            const add = size => {
+                all.push(new Array(size).fill(1.5));
+                pins.push(new Array(16_800).fill(1.5));
             };
-            fill(720, 1 << 17); await host.go();
-            all = []; fill(40, 1 << 19); await host.go();
-            return pins.length";
+            for (let i = 0; i < 720; i++) add(1 << 17);
+            await host.go();
+            all = [];
+            for (;;) { add(1 << 19); await host.go(); }";
         let neighbour = Actor::start(16 * MIB, "await host.go(); return 'still here'");
         let call = neighbour.waits().unwrap();
-        let programs: Vec<_> = (0..3).map(|_| Actor::start(920 * MIB, holes)).collect();
-        let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
-        for (program, call) in programs.iter().zip(calls) {
-            program.go(call);
+        // One after another. Together they fill 3240 MiB.
+        let mut programs = [(); 3].map(|()| {
+            let program = Actor::start(920 * MIB, holes);
+            let call = program.waits().unwrap();
+            (program, call)
+        });
+        let mut all_go_on = || {
+            for (program, call) in &mut programs {
+                program.go(*call);
+                *call = program.waits().unwrap();
+            }
+        };
+        // Where V8 puts the next arrays is its own affair, and so is when it collects the first ones. So until those are
+        // gone, and no hole is left for the 480 MiB of the text. V8 may still be closing pieces, so with some to spare.
+        while isotape_core::heap_range().1 > 2000 * MIB || largest_hole() > 440 * MIB {
+            all_go_on();
         }
-        let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
         let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state)).end();
         // Nothing of the program ran.
         let lost = Some(Lost::OutOfMemory);
         assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), lost });
-        for (program, call) in programs.iter().zip(calls) {
-            program.go(call);
-            assert_eq!(program.end(), ended("760"));
-        }
+        all_go_on();
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("\"still here\""));
     }
@@ -833,6 +860,7 @@ scenes! {
             let _ = program.waits();
         }
         assert!(isotape_core::heap_range().1 < 3 << 30);
+        assert!(largest_hole() < 96 * MIB);
         large.go(go_large);
         assert_eq!(large.end().outcome, "memory");
         small.go(go_small);
@@ -918,6 +946,113 @@ scenes! {
         }
     }
 
+    /// V8 closes them on a thread of its own, but not always by itself. The test looks in place of our thread.
+    fn pages_of_ended_programs_go_while_a_program_goes_on() {
+        with_v8s_timer();
+        // It keeps what it has.
+        let beside = Actor::start(100 * MIB, "const all = Array.from({ length: 1000 }, (_, i) => ({ i }));
+            await host.go(); return all.reduce((sum, { i }) => sum + i, 0)");
+        let call = beside.waits().unwrap();
+        fill_with_pages_of_ended_programs();
+        look_until_they_are_gone(|| ());
+        check_the_count(0);
+        beside.go(call);
+        assert_eq!(beside.end(), ended("499500"));
+        assert_eq!(Actor::start(THIRD, &format!("{IN_PAGES} return all.length")).end(), ended("118"));
+    }
+
+    fn a_tenant_with_a_run_now_and_then_does_not_keep_the_pages_of_another() {
+        with_v8s_timer();
+        fill_with_pages_of_ended_programs();
+        look_until_they_are_gone(|| {
+            let small = Actor::of(program(16 * MIB, "return 1").tenant(2));
+            assert_eq!(small.end(), ended("1"));
+            small.gone();
+        });
+    }
+
+    /// Nor one that collects garbage all the time.
+    fn a_tenant_that_collects_garbage_does_not_keep_the_pages_of_another() {
+        with_v8s_timer();
+        let busy = "for (;;) { for (let i = 0; i < 5000; i++) new Array(1000).fill(1.5); await host.go(); }";
+        let busy = Actor::of(program(64 * MIB, busy).tenant(2));
+        let mut call = busy.waits().unwrap();
+        fill_with_pages_of_ended_programs();
+        look_until_they_are_gone(|| {
+            busy.go(call);
+            call = busy.waits().unwrap();
+        });
+    }
+
+    /// Each of those that wait is charged for more than it has opened, so the sum of what is nobody's is too small.
+    fn programs_that_wait_do_not_hide_the_pages_of_another() {
+        isotape_core::look_after_kept_pages_every(Duration::MAX);
+        let waiting: Vec<_> = (0..7).map(|_| Actor::of(program(16 * MIB, "await host.go()").tenant(2))).collect();
+        for program in &waiting {
+            program.waits().unwrap();
+        }
+        let large = Actor::start(128 * MIB, "const all = []; for (let i = 0; i < 6000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
+        assert_eq!(large.end(), ended("6000"));
+        large.gone();
+        assert!(isotape_core::heap_sums().1 < 16 * MIB && isotape_core::heap_range().1 > 48 * MIB);
+        assert!(isotape_core::is_looking_after_kept_pages());
+    }
+
+    /// As in a service, but all times are shorter. The thread's is the longer one, as there: see [`with_v8s_timer`].
+    fn a_thread_looks_after_the_pages_and_sleeps_and_does_so_again() {
+        with_v8s_timer();
+        isotape_core::look_after_kept_pages_every(Duration::from_millis(5500));
+        for _ in 0..2 {
+            let large = Actor::start(THIRD, &format!("{IN_PAGES} return all.length"));
+            assert_eq!(large.end(), ended("118"));
+            large.gone();
+            while isotape_core::heap_range().1 > 16 * MIB || isotape_core::is_looking_after_kept_pages() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn small_programs_wake_no_thread() {
+        for _ in 0..3 {
+            let programs: Vec<_> = (0..8).map(|_| Actor::start(128 * MIB, "return 1")).collect();
+            for program in programs {
+                assert_eq!(program.end(), ended("1"));
+                program.gone();
+            }
+        }
+        assert!(!isotape_core::is_looking_after_kept_pages());
+    }
+
+    /// V8 ends the process if an isolate finds no room. Here programs have almost all that is there for them, and V8 keeps
+    /// pages in most of the rest. That a look is left out when there is no room, a test in `heap.rs` shows.
+    fn a_look_at_a_full_range_harms_nobody() {
+        isotape_core::look_after_kept_pages_every(Duration::MAX);
+        let before = Actor::start(400 * MIB, "const all = []; for (let i = 0; i < 44_000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
+        assert_eq!(before.end(), ended("44000"));
+        before.gone();
+        // Large objects, for which V8 has no use for these pages. Almost all of the share.
+        let grows = "const all = [];
+            while (all.length < 4600) { for (let i = 0; i < 20; i++) all.push(new Array(16_800).fill(1.5)); await host.go(); }
+            return all.length";
+        let mut programs: Vec<_> = (0..3).map(|_| Actor::start(THIRD, grows)).collect();
+        let mut most = 0;
+        while !programs.is_empty() {
+            programs.retain(|program| match program.waits() {
+                Ok(call) => {
+                    program.go(call);
+                    true
+                }
+                Err(end) => {
+                    assert_eq!(end, ended("4600"));
+                    false
+                }
+            });
+            most = most.max(isotape_core::heap_range().1);
+            isotape_core::look_after_kept_pages();
+        }
+        assert!(most > 3700 * MIB, "{} MiB", most / MIB);
+    }
+
     /// What we count is what the system has open.
     fn the_count_is_right() {
         // V8 makes the piece of an array longer in place if it can.
@@ -939,24 +1074,8 @@ scenes! {
 }
 
 /// `least`: that much has to be open.
-#[cfg(target_os = "linux")]
 fn check_the_count(least: usize) {
-    let look = || {
-        let (start, counted) = isotape_core::heap_range();
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        let mut steps = std::collections::HashSet::new();
-        for line in maps.lines() {
-            let (addresses, rest) = line.split_once(' ').unwrap();
-            let (from, to) = addresses.split_once('-').unwrap();
-            let address = |hex| usize::from_str_radix(hex, 16).unwrap();
-            let (from, to) = (address(from), address(to));
-            if rest.starts_with("r") && from >= start && from < start + (1 << 32) {
-                // A piece starts with a step. V8 can leave the end of one readable that it has given back.
-                steps.extend(from.div_ceil(1 << 18)..to.div_ceil(1 << 18));
-            }
-        }
-        (steps.len() << 18, counted)
-    };
+    let look = || (open_steps().len() * STEP, isotape_core::heap_range().1);
     let is_right = |(open, counted): (usize, usize)| open >= least && counted.abs_diff(open) <= MIB;
     // V8 closes pieces on other threads too, and they are counted a moment before.
     let seen = std::iter::repeat_with(look).take(100);
@@ -964,7 +1083,76 @@ fn check_the_count(least: usize) {
     assert!(wrong.len() < 100, "open, counted: {:?}", wrong.pop());
 }
 
-#[cfg(not(target_os = "linux"))]
-fn check_the_count(least: usize) {
-    assert!(isotape_core::heap_range().1 >= least);
+const STEP: usize = 256 << 10;
+
+/// The steps of the range that the system has open.
+fn open_steps() -> BTreeSet<usize> {
+    let (start, _) = isotape_core::heap_range();
+    let mut steps = BTreeSet::new();
+    for open in readable() {
+        if open.start >= start && open.start < start + (4 << 30) {
+            // A piece starts with a step. V8 can leave the end of one readable that it has given back.
+            steps.extend((open.start - start).div_ceil(STEP)..(open.end - start).div_ceil(STEP));
+        }
+    }
+    steps
+}
+
+/// The largest piece that is free in one, in bytes.
+fn largest_hole() -> usize {
+    let mut free_from = 0;
+    let mut largest = 0;
+    for step in open_steps().into_iter().chain([(4 << 30) / STEP]) {
+        largest = largest.max(step.saturating_sub(free_from));
+        free_from = step + 1;
+    }
+    largest * STEP
+}
+
+/// The addresses of this process that may be read.
+#[cfg(target_os = "linux")]
+fn readable() -> Vec<Range<usize>> {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let address = |hex| usize::from_str_radix(hex, 16).unwrap();
+    maps.lines()
+        .filter_map(|line| {
+            let (addresses, rest) = line.split_once(' ').unwrap();
+            let (from, to) = addresses.split_once('-').unwrap();
+            rest.starts_with('r').then(|| address(from)..address(to))
+        })
+        .collect()
+}
+
+/// The addresses of this process that may be read.
+#[cfg(target_os = "macos")]
+fn readable() -> Vec<Range<usize>> {
+    use mach2::vm_region::{VM_REGION_BASIC_INFO_64, vm_region_basic_info_64};
+    let mut all = Vec::new();
+    let (mut from, mut len) = (0, 0);
+    loop {
+        let mut info = vm_region_basic_info_64::default();
+        let mut count = vm_region_basic_info_64::count();
+        let mut object = 0;
+        // SAFETY: all of these are ours, and `count` is the size of `info`, as this kind of question asks for.
+        let code = unsafe {
+            mach2::vm::mach_vm_region(
+                mach2::traps::mach_task_self(),
+                &raw mut from,
+                &raw mut len,
+                VM_REGION_BASIC_INFO_64,
+                (&raw mut info).cast(),
+                &raw mut count,
+                &raw mut object,
+            )
+        };
+        if code != mach2::kern_return::KERN_SUCCESS {
+            // There is none behind the last one.
+            assert_eq!(code, mach2::kern_return::KERN_INVALID_ADDRESS);
+            return all;
+        }
+        if info.protection & mach2::vm_prot::VM_PROT_READ != 0 {
+            all.push(from as usize..(from + len) as usize);
+        }
+        from += len;
+    }
 }

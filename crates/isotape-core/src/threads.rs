@@ -8,7 +8,7 @@ use std::thread;
 use crate::{engine, sys};
 
 /// V8 lets JavaScript use just under 1 MiB of it; the rest is for V8's own and our calls.
-const STACK_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const STACK_BYTES: usize = 4 * 1024 * 1024;
 
 type Job = Box<dyn FnOnce() + Send>;
 
