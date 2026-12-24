@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,10 +38,18 @@ function note() {
   const failed = Promise.withResolvers<[reason: string, unavailable: string | undefined]>();
   const ended = Promise.withResolvers<[code: number | null, signal: string | null]>();
   const stdin = Promise.withResolvers<Socket>();
+  const pipes: Socket[] = [];
   const asker: Asker = {
-    piped: (name, pipe) => void (name === "stdin" && stdin.resolve(pipe)),
+    piped: (name, pipe) => {
+      pipes.push(pipe);
+      if (name === "stdin") stdin.resolve(pipe);
+    },
     ended: (code, signal) => ended.resolve([code, signal]),
-    failed: (...why) => failed.resolve(why),
+    failed: (...why) => {
+      // On macOS nothing else ends the worker.
+      for (const pipe of pipes) pipe.destroy();
+      failed.resolve(why);
+    },
   };
   return { asker, failed: failed.promise, ended: ended.promise, stdin: stdin.promise };
 }
@@ -166,9 +175,12 @@ test("a worker that was told to end for a reason keeps it when the starter dies 
 
 const onMac = { ...time, skip: process.platform !== "darwin" && "nobody looks at the memory of workers here yet" };
 
-test("a worker with more memory than any may have is ended, with a reason that is no limit of a program", onMac, async (t) => {
+test("a worker with more memory than any may have is ended with the runs of all its tenants, and the reason is no limit of a program", onMac, async (t) => {
   // What the starter is told in no service: less than half of the memory of the machine.
-  const { pool } = open(t, script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400`));
+  const starter = new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400`), workerBinary());
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
+  t.after(() => pool.close(true));
+  const begun = Promise.withResolvers<void>();
   const code = `
     export default (_, host) => {
       const kept = [];
@@ -176,13 +188,17 @@ test("a worker with more memory than any may have is ended, with a reason that i
       return host.wait(kept.length);
     };
   `;
-  const wait = () => new Promise<never>(() => {});
-  const result = await pool.run(readRunOptions({ tenant: "a", code, host: { wait }, limits: { buffersMiB: 1000 } }));
-  assert.ok(result.status === "lost", JSON.stringify(result));
-  assert.match(
-    result.reason,
-    /^isotape ended the worker process\. It was out of control: it took \d+ MiB of memory, more than any worker process may have on this machine\.$/,
-  );
+  const wait = () => (begun.resolve(), new Promise<never>(() => {}));
+  const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
+  await begun.promise;
+  const takes = pool.run(readRunOptions({ tenant: "a", code, host: { wait }, limits: { buffersMiB: 1000 } }));
+  for (const result of await Promise.all([takes, beside])) {
+    assert.ok(result.status === "lost", JSON.stringify(result));
+    assert.match(
+      result.reason,
+      /^isotape ended the worker process\. It was out of control: it took \d+ MiB of memory, more than any worker process may have on this machine\.$/,
+    );
+  }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
 });
 
@@ -268,6 +284,54 @@ test("a service with too many files open is told so, and goes on when it has clo
     "ok",
     "ok",
   ]);
+});
+
+test("a service whose first start has no room for the pipes can end by itself", time, async () => {
+  const script = `
+    import { closeSync, openSync } from "node:fs";
+    import { workerBinary } from "../src/binary.ts";
+    import { Starter } from "../src/starter.ts";
+    const starter = new Starter(workerBinary());
+    const open = [];
+    try {
+      for (;;) open.push(openSync("/dev/null"));
+    } catch {}
+    // Enough for the starter itself.
+    for (let i = 0; i < 11; i++) closeSync(open.pop());
+    let said = "started";
+    try {
+      starter.start("one", { piped() {}, ended() {}, failed() {} }).keepsService(false);
+    } catch (error) {
+      said = error.message;
+    }
+    open.forEach((file) => closeSync(file));
+    console.log(said);
+  `;
+  const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
+  const { status, stdout } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
+  // Linux does not look ahead.
+  const no = "The service could not open its pipes. It may have too many files open (`ulimit -n`).";
+  assert.deepEqual([status, stdout], [0, `${process.platform === "darwin" ? no : "started"}\n`]);
+});
+
+const onlyMacLooks = { ...time, skip: process.platform !== "darwin" && "only macOS needs a look ahead" };
+
+test("many starts at once look for room a few times, not each for all", onlyMacLooks, async (t) => {
+  const starter = new Starter(workerBinary(), script("ends-at-once", "exit 0"));
+  const { mock } = t.mock.method(fs, "openSync");
+  syncBuiltinESMExports();
+  const notes = Array.from({ length: 32 }, () => {
+    const { asker, ended } = note();
+    starter.start("one", asker);
+    return ended;
+  });
+  const opened = mock.calls.length;
+  mock.restore();
+  syncBuiltinESMExports();
+  // For 11, 28, 58 and 118 files.
+  assert.equal(opened, 215);
+  await Promise.all(notes);
+  await starter.close();
 });
 
 test("what comes from it is not in the context of the caller that started it", time, async (t) => {

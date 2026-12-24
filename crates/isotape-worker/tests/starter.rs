@@ -598,25 +598,44 @@ fn a_worker_gets_nothing_of_the_environment_of_the_service() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_worker_with_too_much_memory_is_ended_and_no_other() {
-    // It takes 200 MiB and no more, and ends by itself if nobody ends it.
-    let script = script(
-        "takes-memory",
-        "read line\nexec /bin/dd if=/dev/zero of=/dev/null bs=200m count=1000",
-    );
-    let mut starter = Starter::with(&script, &["100"]);
-    let stays = starter.start(1);
-    let mut takes = starter.start(2);
-    takes.waiting("stdin").write_all(b"now\n").unwrap();
-    let line = starter.line();
-    let bytes = line
-        .strip_prefix(r#"{"ended":2,"code":null,"signal":9,"memory":"#)
-        .and_then(|rest| rest.strip_suffix('}'));
-    let bytes: u64 = bytes.unwrap_or_else(|| panic!("{line}")).parse().unwrap();
-    assert!((100 << 20..400 << 20).contains(&bytes), "{bytes}");
-    // It goes on looking, and this one has little.
-    thread::sleep(Duration::from_secs(1));
-    assert!(!matches!(stays.state(), None | Some('Z')));
-    fs::remove_file(script).unwrap();
+    // They end by themselves if nobody ends them. The second never shows more than 100 MiB at once to who only looks at
+    // `phys_footprint`: it says of each piece that it needs it no more, and goes on using it.
+    let plain = "exec /bin/dd if=/dev/zero of=/dev/null bs=200m count=1000";
+    let hides = r#"exec /usr/bin/python3 -I -c '
+import ctypes, time
+c = ctypes.CDLL(None)
+c.mmap.restype = ctypes.c_void_p
+size = 100 << 20
+for _ in range(3):
+    at = c.mmap(None, ctypes.c_size_t(size), 3, 0x1002, -1, ctypes.c_longlong(0))
+    ctypes.memset(at, 1, size)
+    assert c.madvise(ctypes.c_void_p(at), ctypes.c_size_t(size), 7) == 0
+    ctypes.memset(at, 2, size)
+time.sleep(10)
+'"#;
+    for (name, takes) in [("takes-memory", plain), ("hides-memory", hides)] {
+        let script = script(name, &format!("read line\n{takes}"));
+        let mut starter = Starter::with(&script, &["180"]);
+        let stays = starter.start(1);
+        // The second time shows that it goes on looking, and still leaves the first one alone: that has little.
+        for number in [2, 3] {
+            let mut worker = starter.start(number);
+            worker.waiting("stdin").write_all(b"now\n").unwrap();
+            let line = starter.line();
+            let bytes = line
+                .strip_prefix(&format!(
+                    r#"{{"ended":{number},"code":null,"signal":9,"memory":"#
+                ))
+                .and_then(|rest| rest.strip_suffix('}'));
+            let bytes: u64 = bytes
+                .unwrap_or_else(|| panic!("{name}: {line}"))
+                .parse()
+                .unwrap();
+            assert!(bytes > 180 << 20, "{name}: {bytes}");
+        }
+        assert!(!matches!(stays.state(), None | Some('Z')));
+        fs::remove_file(script).unwrap();
+    }
 }
 
 #[test]

@@ -261,7 +261,8 @@ test("the workers end with the service, not later with programs it has started a
     import { spawn } from "node:child_process";
     import { Isotape } from "isotape";
     import { starters, workers } from "./processes.ts";
-    const other = () => spawn("/bin/sleep", ["40"], { stdio: "ignore", detached: true });
+    const others = [];
+    const other = () => others.push(spawn("/bin/sleep", ["60"], { stdio: "ignore", detached: true }).pid);
     const isotape = new Isotape();
     other();
     const runs = ["a", "b", "c"].map((tenant) => (other(), isotape.run({ tenant, code: "export default 1" })));
@@ -269,21 +270,20 @@ test("the workers end with the service, not later with programs it has started a
     await Promise.all(runs);
     void isotape.run({ tenant: "a", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
     other();
-    setTimeout(() => console.log([...starters(), ...workers()].join()), 200);
+    setTimeout(() => console.log(JSON.stringify([[...starters(), ...workers()], others])), 200);
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
     stdio: ["ignore", "pipe", "inherit"],
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
-  const ids = line.toString().trim().split(",").map(Number);
+  const [ours, others] = JSON.parse(line.toString()) as [number[], number[]];
   // One may have been started ahead.
-  assert.ok(ids.length >= 4);
-  const at = performance.now();
+  assert.ok(ours.length >= 4);
   service.kill("SIGKILL");
-  await until(() => !ids.some(isKnown));
-  // The others still run.
-  assert.ok(performance.now() - at < 20_000);
+  await until(() => !ours.some(isKnown));
+  assert.deepEqual(others.map(isKnown), others.map(() => true));
+  for (const other of others) process.kill(other);
 });
 
 const lost = "The process that starts the workers ended with signal SIGKILL.";

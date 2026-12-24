@@ -32,8 +32,9 @@ export interface Asker {
   /** Its pipes may still hold something. `why` if the starter has ended it by itself. */
   ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void;
   /**
-   * It could not be started, or lacks a pipe and was killed, or the starter has ended, and the system ends all its
-   * workers then. `unavailable` is what the system lacks for the sandbox, if it is that.
+   * It could not be started, or lacks a pipe and was killed, or the starter has ended. Linux ends all its workers then.
+   * On macOS one ends when its pipes close, unless a program has taken it over.
+   * `unavailable` is what the system lacks for the sandbox, if it is that.
    */
   failed(reason: string, unavailable: string | undefined): void;
 }
@@ -59,7 +60,7 @@ type Message =
 /**
  * Starts workers by way of a small process, because the event loop would stand still while the system copies the tables
  * of the service's memory: the longer, the larger the service is. That process comes with the first worker, stays until
- * `close`, and is replaced if it ends. All its workers end with it.
+ * `close`, and is replaced if it ends. What becomes of its workers then: see `failed` of {@link Asker}.
  */
 export class Starter {
   readonly #binary: string;
@@ -113,6 +114,8 @@ class StarterProcess {
   readonly #keepers = new Set<number>();
   readonly #note = new Note();
   #unavailable: string | undefined;
+  /** For so many files there was room in this turn of the event loop. */
+  #room = 0;
   /** Why it was ended. */
   #why: string | undefined;
   readonly #gone = Promise.withResolvers<void>();
@@ -133,6 +136,8 @@ class StarterProcess {
     child.stderr!.on("error", () => {});
     child.stderr!.on("data", (chunk: Buffer) => void (this.#note.add(chunk) || this.#kill("It wrote too much to its error output.")));
     (child.stdin as Socket).unref();
+    // Before there is a worker that says so: the first start may fail for want of room.
+    this.#keepService(false);
   }
 
   get pid(): number | undefined {
@@ -150,7 +155,7 @@ class StarterProcess {
     // ends the starter and all its workers. So there nothing is asked for that would not fit.
     if (process.platform === "darwin") {
       const missing = [...this.#askers.values()].reduce((sum, { pipes }) => sum + PIPES - pipes, PIPES);
-      assertRoom(missing + ROOM_FOR_OTHERS);
+      this.#findRoom(missing + ROOM_FOR_OTHERS);
     }
     const number = ++this.#last;
     const entry: Entry = { asker, pid: undefined, pipes: 0 };
@@ -169,6 +174,16 @@ class StarterProcess {
         this.#keepService(this.#keepers.size > 0);
       },
     };
+  }
+
+  /**
+   * Throws if there is none. Each of many starts in one turn would try for all before it again, so from the second on it
+   * tries for twice as much as it needs.
+   */
+  #findRoom(files: number): void {
+    if (files <= this.#room) return;
+    if (this.#room === 0) process.nextTick(() => (this.#room = 0));
+    this.#room = roomFor(files, this.#room === 0 ? files : 2 * files);
   }
 
   /** Until the end of the process is told: that is when its last pipe has closed. */
@@ -252,12 +267,14 @@ class StarterProcess {
   }
 }
 
-/** Throws if this process cannot have so many files more. Nothing but trying says so. */
-function assertRoom(files: number): void {
+/** How many files more this process can have, up to `most`. Throws if not even `least`. Nothing but trying says so. */
+function roomFor(least: number, most: number): number {
   const open: number[] = [];
   try {
-    while (open.length < files) open.push(openSync("/dev/null", "r"));
+    while (open.length < most) open.push(openSync("/dev/null", "r"));
+    return most;
   } catch (error) {
+    if (open.length >= least) return open.length;
     const { code } = error as NodeJS.ErrnoException;
     throw code === "EMFILE" || code === "ENFILE" ? new Error(NO_ROOM) : error;
   } finally {

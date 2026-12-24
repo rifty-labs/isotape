@@ -2,8 +2,8 @@
 
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `WebAssembly`,
-resizable `ArrayBuffer`s and `Atomics.waitAsync` do not work yet; an error says so. Also not there yet: isotape does
-not watch how much memory a worker process keeps or how far it grows; and it keeps the
+resizable `ArrayBuffer`s and `Atomics.waitAsync` do not work yet; an error says so. Also not there yet: isotape has
+no limit for the memory of a whole worker process, only a last resort [on macOS](#macos); and it keeps the
 source texts of programs, but not their compiled form, so each run compiles its own. For a first look, read the
 [README](../README.md).
 
@@ -790,9 +790,14 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
+- **On a Mac with little memory** the runs of one process can together reach half of the machine's memory. isotape then
+  [ends the process](#macos). In `'shared-process'` every tenant's runs in it resolve `'lost'` then, and nothing keeps the
+  same tenants from bringing it about again. With the default limits a run may take 256 MiB and a tenant may have 8 at
+  once, so two tenants are enough on a Mac with 8 GB. There, set `maxRuns`, `heapMiB` and `buffersMiB` so
+  that `maxRuns` times the sum of the two stays well below half of the memory.
 - One small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
-  Should it be killed, all of them end with it. No program runs in it and no worker can reach it. Two `Isotape`s have
-  one each.
+  Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
+  and no worker can reach it. Two `Isotape`s have one each.
 
 ### macOS
 
@@ -813,10 +818,14 @@ network, new programs, reading or signalling other processes. It is weaker in th
   It runs no program and reads nothing a program has written. On Linux it is locked as far as its work allows.
 - **Memory of a process that is out of control.** The starter looks at the memory of each worker four times a second
   and ends one that has more than half of what the machine has. Its runs resolve `'lost'`, and the reason says "It was
-  out of control". This is a last resort against a program that has broken out of V8, not a limit to plan with: use
-  [`limits`](#limits) for that, and let them stay well below half of the machine. A process can have more for a
-  moment, and many processes together can have more than the machine has. On Linux nobody looks yet:
-  there only a limit of the container holds, if you set one.
+  out of control". This is a last resort, not a limit to plan with: use [`limits`](#limits) for that, and let those of
+  all runs that one process has at the same time stay well below half of the machine, [together](#placement). A
+  process can have more for a moment, and many processes together can have more than the machine has. On Linux nobody
+  looks yet: there only a limit of the container holds, if you set one.
+- **Code that has broken out of V8 can hide memory from this.** No program inside V8 can. But code that runs natively in
+  the worker process can put memory where no number of the system's shows it, and so fill the memory of the machine
+  until the system or you step in ([#101](https://github.com/rifty-labs/isotape/issues/101)). If your service has to
+  exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.
 - **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
   process fails to start, as on Linux. isotape has to try that ahead here, because Node would close its connection to the
   starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it, and all worker
@@ -995,10 +1004,9 @@ In the worker process, small calls made together are copied once more, all but t
 together, and so is a small end of the run right after them.
 
 A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
-macOS it also opens and closes `/dev/null` 11 times or a little more before each start, see [macOS](#macos). Only
-the starter itself is a process your service starts. For the three pipes of a worker, Node reads three times and
-writes a short answer to each. A run in a process that is
-there costs none of this.
+macOS it also opens and closes `/dev/null` 11 times before a start, and at most 20 times for each of many at once, see
+[macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
+three times and writes a short answer to each. A run in a process that is there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 

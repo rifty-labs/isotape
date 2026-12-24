@@ -110,7 +110,7 @@ struct Starter {
     service: UnixStream,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
     workers: HashMap<u32, Child>,
-    /// The bytes no worker of ours comes near: one that has more was taken over. None if nobody looks.
+    /// The most bytes a worker may have. None if nobody looks.
     most_memory: Option<u64>,
     /// When it last looked how much they have.
     looked: Instant,
@@ -172,8 +172,9 @@ impl Starter {
         looks.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
     }
 
-    /// Kills those that have too much. The limits of programs hold in the worker itself, and end them long before: this is
-    /// for one that a program has taken over, so that it cannot take the machine down.
+    /// Kills those that have too much. This is for one that a program has taken over, so that it cannot take the machine
+    /// down. The limits of programs hold in the worker itself. But nobody adds them up yet, so on a small machine many
+    /// honest programs in one process can come here too.
     fn look_at_memory(&mut self) {
         self.looked = Instant::now();
         for (&number, worker) in &mut self.workers {

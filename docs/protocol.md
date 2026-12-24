@@ -212,13 +212,19 @@ the service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket",
 way one Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are
 Node's own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could
 not take one, for want of descriptors, the worker is killed. On macOS Node closes the whole socket then, and the starter
-ends, with all workers. So the service tries there before each start whether it can open as many files, and 8 more.
+ends, with all workers. So the service tries there before a start whether it can open
+as many files as pipes are on their way, and 8 more. For many starts in one turn of its event loop it does so a few
+times, not for each.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
 `"memory":bytes` too if the starter killed the worker for having that much.
 
 **Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
-(`ri_phys_footprint` of `proc_pid_rusage`, one call for each), and kills one with more than half of the machine's memory.
+(`proc_pid_rusage`, one call for each), and kills one with more than half of the machine's memory. Of `ri_phys_footprint` and
+`ri_resident_size` the larger one counts: a process can take pages out of the first and go on using them
+(`MADV_FREE_REUSABLE`), and the second has no compressed ones. Neither has memory that a process has sent to itself in a Mach
+message and not received (#101). While the service stands still and has not read what the starter said about many
+starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
 On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
 
