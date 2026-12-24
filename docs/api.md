@@ -411,7 +411,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
   the default placement.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
-  system ended it. In
+  system ended it. Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
   `alone: true` says that it was this program or the operating system.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
@@ -869,8 +869,9 @@ next `input`.
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
   needs no root and no user namespaces. On Linux it is a filter on system calls (seccomp) that a process
-  puts on itself, which ordinary containers allow. On macOS it is the one browsers use there, and
-  [weaker](#macos) than on Linux. Where it cannot be set up, `run` rejects
+  puts on itself, which ordinary containers allow, and the [starter](#life-cycle) locks itself too, as far as
+  its work allows. On macOS it is the one browsers use there, and
+  [weaker](#macos) than on Linux. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
@@ -927,6 +928,14 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
+- On Linux one small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
+  Should it be killed, all of them end with it. No program runs in it and no worker can reach it. Two `Isotape`s have
+  one each.
+- The starter starts one worker after another. So the first process of a tenant may wait until those of others have
+  started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
+  the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
+  process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
+  it the workers of all tenants.
 
 ### macOS
 
@@ -987,6 +996,16 @@ export interface CloseOptions {
 ```
 
 - **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive.
+- **The starter.** On Linux the first worker process brings another small one with it, which starts all workers of this
+  `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one the system copies
+  the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this
+  once and not for each worker. The starter never sees a program, an input or a result, stays until
+  `close()`, and does not keep your service alive. If it ends, all its workers end: their runs
+  resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
+  run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
+  you no longer need keeps its starter until you `close` it. If the starter is killed while your service is process 1 of a
+  container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`. On macOS
+  there is no starter yet: your service starts each worker itself, and stands still for that.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
@@ -1001,7 +1020,7 @@ export interface CloseOptions {
 - **In a worker thread of Node** an `Isotape` works too. Its worker processes belong to that thread: when the thread
   ends, they are ended with everything in them, also while the rest of your service goes on; [on macOS](#macos) with
   the same exception. So always `await` its `close` before the thread ends: that lets its runs finish, and without it
-  the system keeps an entry of each ended process until your service ends.
+  the system keeps an entry of the ended starter, or on macOS of each ended process, until your service ends.
 - **Ctrl+C in a terminal** goes to your service only, so that it can still `close` in peace.
 
 ```ts
@@ -1119,8 +1138,8 @@ export type IsotapeErrorCode =
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
-| `ISOTAPE_WORKER_START_FAILED` | a worker process could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
+| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
 | `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
@@ -1158,6 +1177,11 @@ In your service, a message over 64 KiB is copied again while it is written, beca
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
+
+A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. Only
+the starter itself is a process your service starts. For the three pipes of a worker, Node reads three times and
+writes a short answer to each. On macOS your service starts each worker process itself. A run in a process that is
+there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 

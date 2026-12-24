@@ -1,8 +1,8 @@
 /**
  * Not a worker but an attacker in its place: what a program can do that broke V8 and owns the process. Started
- * by hostile.test.ts with the name of what it does, and the id of the process that tests it. Runs no program.
+ * by hostile.test.ts with the name of what it does. Runs no program.
  */
-import { writeSync } from "node:fs";
+import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
 import { Kind, writeHello } from "../src/protocol/messages.ts";
@@ -49,6 +49,18 @@ const attacks: Record<string, () => void> = {
   "silent": () => {},
   /** Takes runs and never ends them. */
   "endless": () => (send(Kind.hello, 0, writeHello), onStart(() => {})),
+  /** Takes a run, closes the pipe that more would come from, and calls. */
+  "closes its input": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      input.destroy();
+      setImmediate(() => {
+        // Node keeps descriptor 0 open.
+        closeSync(0);
+        call(run, 1);
+      });
+    });
+  },
   /** Reads nothing, or no more than it has to. */
   "deaf": () => send(Kind.hello, 0, writeHello),
   /** Calls, and ends its run once the answer begins to come. Reads no more of that. */
@@ -170,6 +182,7 @@ const attacks: Record<string, () => void> = {
   },
 };
 
-// A real one would live on. This one ends with its test, also when that is killed.
-setInterval(() => process.ppid === Number(process.argv[3]) || process.exit(), 200);
+// A real one would live on. This one ends with whoever started it.
+const { ppid } = process;
+setInterval(() => process.ppid === ppid || process.exit(), 200);
 attacks[process.argv[2]!]!();
