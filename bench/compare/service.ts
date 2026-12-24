@@ -238,6 +238,7 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY, warmUpMs: nu
   for (let i = 0; i < 20; i++) await run();
   const alone: number[] = [];
   for (let i = 0; i < neighbour; i++) alone.push(await run());
+  refused = 0;
 
   let left = programs;
   let loopsRefused = 0;

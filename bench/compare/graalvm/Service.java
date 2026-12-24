@@ -101,6 +101,11 @@ public final class Service {
     }
   }
 
+  static void close(Context context) {
+    context.leave();
+    context.close(true);
+  }
+
   static Result run(Job job) {
     // What happens to a program after its first turn: answers of the service, in the thread that runs it.
     var turns = new LinkedBlockingQueue<Runnable>();
@@ -120,6 +125,8 @@ public final class Service {
         .option("sandbox.MaxErrorStreamSize", "64KB")
         .build();
     boolean ended = false;
+    // Its documentation: entering once spares doing it for every call into the context.
+    context.enter();
     try {
       Value program = context.eval(sourceOf(job.program));
       boolean isBytes = Work.isBytes(job.input);
@@ -142,9 +149,9 @@ public final class Service {
         if (turn == null) throw new Failed("no result in time");
         turn.run();
       }
-      var result = new Result(JsonParser.parseString(outcome.join()), () -> context.close(true));
+      var value = JsonParser.parseString(outcome.join());
       ended = true;
-      return result;
+      return new Result(value, () -> close(context));
     } catch (PolyglotException error) {
       throw new Failed(error.getMessage());
     } catch (java.util.concurrent.CompletionException error) {
@@ -152,7 +159,7 @@ public final class Service {
     } catch (InterruptedException error) {
       throw new Failed("interrupted");
     } finally {
-      if (!ended) context.close(true);
+      if (!ended) close(context);
     }
   }
 
@@ -238,6 +245,17 @@ public final class Service {
     return all;
   }
 
+  static void loop(Job job) {
+    String how = "it came to its end";
+    try {
+      run(job);
+    } catch (Failed error) {
+      how = error.getMessage();
+      if (how.startsWith("Maximum CPU time limit of ")) return;
+    }
+    throw new IllegalStateException("an endless loop did not end by its time limit, but: " + how);
+  }
+
   static JsonObject greedy(JsonObject command) throws Exception {
     JsonObject greedy = command.getAsJsonObject("greedy");
     Job job = Work.job(Work.SMALL, "neighbour");
@@ -249,25 +267,16 @@ public final class Service {
 
     int programs = greedy.get("programs").getAsInt();
     JsonObject work = greedy.getAsJsonObject("work");
-    // The neighbour is at work when the others begin.
-    var first = CALLERS.submit(() -> time(job, expected));
-    var loops = new ArrayList<Future<?>>();
-    for (int i = 0; i < programs; i++) {
-      loops.add(CALLERS.submit(() -> {
-        String how = "it came to its end";
-        try {
-          run(Work.job(work, "greedy"));
-        } catch (Failed error) {
-          how = error.getMessage();
-          if (how.startsWith("Maximum CPU time limit of ")) return;
-        }
-        throw new IllegalStateException("an endless loop did not end by its time limit, but: " + how);
-      }));
-    }
+    // From another thread, so that the neighbour always has a program at work.
+    var started = CALLERS.submit(() -> {
+      var loops = new ArrayList<Future<?>>();
+      for (int i = 0; i < programs; i++) loops.add(CALLERS.submit(() -> loop(Work.job(work, "greedy"))));
+      for (var loop : loops) loop.get();
+      return null;
+    });
     var beside = new ArrayList<Double>();
-    beside.add(first.get());
-    while (!loops.stream().allMatch(Future::isDone)) beside.add(time(job, expected));
-    for (var loop : loops) loop.get();
+    do beside.add(time(job, expected)); while (!started.isDone());
+    started.get();
     var answer = new JsonObject();
     answer.add("alone", GSON.toJsonTree(alone));
     answer.add("beside", GSON.toJsonTree(beside));

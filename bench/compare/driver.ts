@@ -265,7 +265,8 @@ export interface Damage {
 
 /** Longer than all that the service waits for itself. */
 const STANDS_STILL_MS = 150_000;
-const TOO_MUCH_MIB = 1.5 * 1024;
+/** More than the 2 GiB that a WebAssembly engine may stop at by itself. */
+const TOO_MUCH_MIB = 3 * 1024;
 /** How V8 ends a process itself. Not SIGKILL, which would come from somebody else. */
 const V8_ENDS = /^ended: SIG(TRAP|ILL|ABRT)$/;
 
@@ -321,6 +322,8 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
   };
   const fills = alone === "takes more than 512 MiB";
   const endsEngine = fills || alone === "ends the process";
+  // One that has only just begun ends for another reason.
+  const filled = () => !fills || peak.grown > HEAP_MIB / 2;
   let begun = false;
   try {
     await service.ask({ attack: { ...work, input } }, STANDS_STILL_MS);
@@ -337,7 +340,7 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
         ? // It says nothing. That the program ran shows in the memory it took, or in the process it ended.
           peak.grown > 512 || (endsEngine && /\bexited with signal SIG(TRAP|ILL|ABRT)\b/.test(next))
         : "failed" in program
-          ? stopped.test(program.failed) && (!fills || peak.grown > HEAP_MIB / 2)
+          ? stopped.test(program.failed) && filled()
           : alone in inputs && /^no way out: /.test(String(value))
     );
     const how =
@@ -358,7 +361,7 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
     const how = peak.tooMuch === "the service" ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
     // A service that stands still has an endless loop in its thread.
-    const known = peak.tooMuch || (alone === "never ends" ? service.gaveUp : endsEngine && V8_ENDS.test(error.message));
+    const known = peak.tooMuch || (alone === "never ends" ? service.gaveUp : endsEngine && V8_ENDS.test(error.message) && filled());
     return { program: lost, unclear: !known, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
   } finally {
     leave();

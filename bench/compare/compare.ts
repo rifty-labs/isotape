@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cpus, release } from "node:os";
 import { join } from "node:path";
-import { attack, type Cell, type Damage, measures, place, type Place, Places, reached, speedMeasure } from "./driver.ts";
+import { attack, type Cell, type Damage, type Measure, measures, place, type Place, Places, reached, speedMeasure } from "./driver.ts";
 import { show } from "./report.ts";
 import { buildIsotape, emptyTemporary, HERE, ROOT, setUp } from "./setup.ts";
 import { NOTHING, type Side, sides as sidesOf } from "./sides.ts";
@@ -119,7 +119,11 @@ async function own(): Promise<void> {
   emptyTemporary();
   const sides = sidesOf("").filter(({ candidate }) => candidate === undefined || candidate.startsWith("isotape"));
   const lines = SPEEDS.filter(({ pauseMs }) => pauseMs === 1).map(speedMeasure);
-  const tasks = lines.flatMap((line) => sides.map((side) => () => named(line.title, side, line.take(tools, side, true))));
+  const take = async (line: Measure, side: Side) => {
+    const cell = await line.take(tools, side, true);
+    if (side.candidate !== undefined && "none" in cell) throw new Error(`it gave no figure: ${cell.none}`);
+  };
+  const tasks = lines.flatMap((line) => sides.map((side) => () => named(line.title, side, take(line, side))));
   await inTurn(tasks, CHECKED_AT_ONCE);
   console.log(`${sides.map(({ name }) => name).join(", ")}: every result was right.`);
 }
@@ -183,7 +187,7 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
   await inTurn(takes, atOnce);
 
   const everybody = [NOTHING, ...candidates];
-  const busy = new Places(short ? CHECKED_AT_ONCE : ATTACKED_AT_ONCE);
+  const busy = new Places(ATTACKED_AT_ONCE);
   const damages = ATTACKS.map(() => everybody.map((): Damage[] => []));
   const hostile = Array.from({ length: short ? 1 : TIMES }, (_, time) =>
     ATTACKS.flatMap((each, a) =>

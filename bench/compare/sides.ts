@@ -123,7 +123,7 @@ export const sides = (commit: string): readonly Side[] => {
       version: GRAALVM,
       process: "the service's process",
       call: `\`sandbox.MaxHeapMemory=${HEAP_MIB}MB\`, \`sandbox.MaxCPUTime\`, for a tenant \`engine.MaxIsolateMemory=1024MB\``,
-      docs: "[guide to sandboxing](https://www.graalvm.org/latest/security-guide/sandboxing/)",
+      docs: "[guide to sandboxing](https://www.graalvm.org/jdk25/security-guide/sandboxing/)",
       warmUpMs: 20_000,
     },
     {

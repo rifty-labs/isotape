@@ -1,22 +1,18 @@
 // The harness's part inside a Deno process: takes one program from stdin, a line of JSON and maybe bytes after it, and
 // answers in lines of JSON. The program could write such lines itself; it can only spoil its own result.
-const reader = Deno.stdin.readable.getReader();
 let rest = new Uint8Array();
 
-async function more() {
-  const { done, value } = await reader.read();
-  if (done) Deno.exit(1);
-  return value;
+/** Reads into `room`, and says how much came. */
+async function read(room) {
+  return (await Deno.stdin.read(room)) ?? Deno.exit(1);
 }
 
 async function line() {
   let end;
   while ((end = rest.indexOf(10)) < 0) {
-    const chunk = await more();
-    const joined = new Uint8Array(rest.length + chunk.length);
+    const joined = new Uint8Array(rest.length + 65_536);
     joined.set(rest);
-    joined.set(chunk, rest.length);
-    rest = joined;
+    rest = joined.subarray(0, rest.length + (await read(joined.subarray(rest.length))));
   }
   const text = new TextDecoder().decode(rest.subarray(0, end));
   rest = rest.subarray(end + 1);
@@ -34,11 +30,7 @@ let given = input;
 if (bytes !== undefined) {
   given = new Uint8Array(bytes);
   given.set(rest);
-  for (let at = rest.length; at < bytes; ) {
-    const chunk = await more();
-    given.set(chunk, at);
-    at += chunk.length;
-  }
+  for (let at = rest.length; at < bytes; ) at += await read(given.subarray(at));
   rest = new Uint8Array();
 }
 

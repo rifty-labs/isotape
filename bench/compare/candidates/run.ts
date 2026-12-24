@@ -15,7 +15,8 @@ export function open(): Candidate {
     async run({ program, input, host, timeMs }) {
       const bytes = input instanceof Uint8Array;
       const given = !bytes
-        ? JSON.stringify(input)
+        ? // Quicker for it to read than the same as a part of the program.
+          `JSON.parse(${JSON.stringify(JSON.stringify(input))})`
         : input.length <= PART
           ? "await service.part(0)"
           : `new Uint8Array(${input.length}); for (let at = 0; at < input.length; at += ${PART}) input.set(await service.part(at), at)`;

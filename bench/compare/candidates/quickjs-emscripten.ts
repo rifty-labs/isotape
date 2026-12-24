@@ -22,15 +22,20 @@ export async function open(): Promise<Candidate> {
       // The number of its README. Without a limit, endless recursion leaves a runtime that cannot be disposed.
       runtime.setMaxStackSize(1024 * 320);
       const vm = runtime.newContext();
+      const handles: QuickJSHandle[] = [];
+      const keep = (handle: QuickJSHandle) => (handles.push(handle), handle);
       const after = () => {
+        for (const handle of handles) handle.dispose();
         vm.dispose();
         runtime.dispose();
       };
       // Numbers as in its README. There is no call that takes any value of the service, so all but bytes cross as JSON.
+      // `parse` is taken before the program runs, which could put another in its place.
+      const parse = keep(vm.getProp(vm.global, "JSON").consume((json) => vm.getProp(json, "parse")));
       const into = (value: unknown) =>
-        typeof value === "number" ? vm.newNumber(value) : vm.unwrapResult(vm.evalCode(`(${JSON.stringify(value)})`));
-      const handles: QuickJSHandle[] = [];
-      const keep = (handle: QuickJSHandle) => (handles.push(handle), handle);
+        typeof value === "number"
+          ? vm.newNumber(value)
+          : vm.newString(JSON.stringify(value)).consume((text) => vm.unwrapResult(vm.callFunction(parse, vm.undefined, text)));
       try {
         const functions = keep(vm.newObject());
         for (const [name, call] of Object.entries(host)) {
@@ -60,11 +65,8 @@ export async function open(): Promise<Candidate> {
         const settling = vm.resolvePromise(returned);
         runtime.executePendingJobs();
         const value = keep(vm.unwrapResult(await settling));
-        const result = vm.dump(value);
-        for (const handle of handles) handle.dispose();
-        return { value: result, after };
+        return { value: vm.dump(value), after };
       } catch (error) {
-        for (const handle of handles) if (handle.alive) handle.dispose();
         after();
         throw error;
       }
