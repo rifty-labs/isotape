@@ -15,10 +15,12 @@ use mach2::exception_types::{
     EXC_MASK_ALL, EXC_MASK_CORPSE_NOTIFY, EXC_MASK_CRASH, EXCEPTION_DEFAULT,
 };
 use mach2::kern_return::{KERN_INVALID_NAME, KERN_SUCCESS, kern_return_t};
-use mach2::mach_port::{mach_port_insert_right, mach_port_mod_refs};
+use mach2::mach_init::mach_thread_self;
+use mach2::mach_port::{mach_port_deallocate, mach_port_insert_right, mach_port_mod_refs};
 use mach2::message::MACH_MSG_TYPE_MAKE_SEND;
 use mach2::port::{
-    MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, mach_port_name_t,
+    MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, MACH_PORT_RIGHT_SEND_ONCE,
+    mach_port_name_t,
 };
 use mach2::task::{task_set_exception_ports, task_set_special_port};
 use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
@@ -59,11 +61,19 @@ const SEND: u32 = 1 << 16;
 const RECEIVE: u32 = 1 << 17;
 const SEND_ONCE: u32 = 1 << 18;
 
-/// What the kernel itself answers for, by the numbers in `osfmk/mach_debug/ipc_info.h`: a thread, the
+/// What the kernel itself answers for, by the numbers in `osfmk/mach_debug/ipc_info.h`: the
 /// machine, a semaphore, a clock, a voucher. All are about this process or can only be asked for
-/// public facts. [`TASK`] is a process, and has to be this one.
-const KERNEL: [u32; 5] = [1, 3, 23, 25, 37];
+/// public facts. [`THREAD`] and [`TASK`] are a thread and a process, and have to be of this one.
+const KERNEL: [u32; 4] = [3, 23, 25, 37];
+const THREAD: u32 = 1;
 const TASK: u32 = 2;
+
+/// A right to send to another process.
+struct ToOther {
+    name: mach_port_name_t,
+    /// To send once. Such a one has a name of its own, and the name nothing else.
+    is_once: bool,
+}
 
 /// Gives up every right to send to another process. Whatever wants a service of the system later gets
 /// an error. There must be no other thread.
@@ -84,26 +94,29 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
         )
     };
     check("to keep faults from other processes", code)?;
-    for name in to_others()? {
+    // SAFETY: takes no pointers, and gives a right more to the thread, which goes back at once.
+    let thread = unsafe {
+        let thread = mach_thread_self();
+        mach_port_deallocate(mach_task_self(), thread);
+        thread
+    };
+    for ToOther { name, is_once } in to_others(Some(thread))? {
+        let right = if is_once {
+            MACH_PORT_RIGHT_SEND_ONCE
+        } else {
+            MACH_PORT_RIGHT_SEND
+        };
         let mut refs = 0;
         // SAFETY: `refs` is alive.
-        let code =
-            unsafe { mach_port_get_refs(mach_task_self(), name, MACH_PORT_RIGHT_SEND, &mut refs) };
+        let code = unsafe { mach_port_get_refs(mach_task_self(), name, right, &mut refs) };
         check("to count a right to another process", code)?;
         // SAFETY: takes no pointers. Libraries that know the name get an error when they use it.
-        let code = unsafe {
-            mach_port_mod_refs(
-                mach_task_self(),
-                name,
-                MACH_PORT_RIGHT_SEND,
-                -(refs as c_int),
-            )
-        };
+        let code = unsafe { mach_port_mod_refs(mach_task_self(), name, right, -(refs as c_int)) };
         check("to give up a right to another process", code)?;
         // SAFETY: the name is free, and there is no other thread to take it.
         unsafe { keep_taken(name, refs) }?;
     }
-    none_left()
+    fails_if_any(to_others(Some(thread))?)
 }
 
 /// Leaves a name that has no right any more taken by nothing, `refs` times. A library that knows it may
@@ -133,15 +146,36 @@ unsafe fn keep_taken(name: mach_port_name_t, refs: u32) -> Result<(), Unavailabl
     Ok(())
 }
 
-/// Fails if this process can send a message to another one.
+/// Fails if this process can send a message to another one. The threads are not looked at any more: they come and go by
+/// now. [`give_back`] left none of another process, and since then there was nobody to get one from.
 pub(super) fn none_left() -> Result<(), Unavailable> {
-    match to_others()?.len() {
+    fails_if_any(to_others(None)?)
+}
+
+fn fails_if_any(others: Vec<ToOther>) -> Result<(), Unavailable> {
+    match others.len() {
         0 => Ok(()),
         left => Err(Unavailable::Reaches(left)),
     }
 }
 
-fn to_others() -> Result<Vec<mach_port_name_t>, Unavailable> {
+/// Whether what the kernel answers for by this name is about this process, or about public facts. `thread` is the only
+/// one there is, if that is so.
+fn is_harmless(
+    kind: u32,
+    name: mach_port_name_t,
+    this: mach_port_name_t,
+    thread: Option<mach_port_name_t>,
+) -> bool {
+    match kind {
+        TASK => name == this,
+        THREAD => thread.is_none_or(|thread| name == thread),
+        _ => KERNEL.contains(&kind),
+    }
+}
+
+/// See [`is_harmless`] for `thread`.
+fn to_others(thread: Option<mach_port_name_t>) -> Result<Vec<ToOther>, Unavailable> {
     // SAFETY: only a number.
     let this = unsafe { mach_task_self() };
     let (mut names, mut types) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -163,10 +197,13 @@ fn to_others() -> Result<Vec<mach_port_name_t>, Unavailable> {
         match unsafe { mach_port_kobject(this, name, &mut kind, &mut address) } {
             // A thread of V8 ended since the list was made.
             KERN_INVALID_NAME => continue,
-            KERN_SUCCESS if KERNEL.contains(&kind) || (kind == TASK && name == this) => continue,
+            KERN_SUCCESS if is_harmless(kind, name, this, thread) => continue,
             // For a port of another process it is an error in some versions and a kind of its own in
             // others.
-            _ => others.push(name),
+            _ => others.push(ToOther {
+                name,
+                is_once: rights & SEND_ONCE != 0,
+            }),
         }
     }
     // SAFETY: the lists are ours to give back, and nothing uses them any more.
@@ -184,5 +221,23 @@ fn check(what: &'static str, code: kern_return_t) -> Result<(), Unavailable> {
             what,
             error: std::io::Error::other(format!("Mach error {code}")),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_or_a_process_is_harmless_only_if_it_is_ours() {
+        let (this, own, other) = (10, 20, 30);
+        assert!(is_harmless(TASK, this, this, Some(own)));
+        assert!(!is_harmless(TASK, other, this, Some(own)));
+        assert!(is_harmless(THREAD, own, this, Some(own)));
+        assert!(!is_harmless(THREAD, other, this, Some(own)));
+        assert!(is_harmless(THREAD, other, this, None));
+        assert!(is_harmless(KERNEL[0], other, this, Some(own)));
+        // What later versions of macOS may bring.
+        assert!(!is_harmless(99, other, this, None));
     }
 }

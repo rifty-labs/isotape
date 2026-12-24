@@ -8,27 +8,40 @@
 
 use std::arch::asm;
 use std::ffi::{c_int, c_void};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::report::is_refused;
+use super::report::{expect_one, has_come};
 use crate::Unavailable;
 
+/// So many milliseconds the signal may take. It was there at once each time we looked.
+const TOLD_WITHIN: u32 = 200;
+
 pub(super) fn run() -> Result<(), Unavailable> {
-    // SAFETY: the path ends in zero. A descriptor would only stay open until the process ends, and it
-    // ends if there is one.
-    if !is_refused(|| unsafe {
-        libc::open(c"/".as_ptr(), libc::O_RDONLY);
-    }) {
-        return Err(Unavailable::Check("a file could be opened"));
+    expect_one();
+    // SAFETY: the path ends in zero.
+    let file = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY) };
+    is_refused(
+        file,
+        "a file could be opened",
+        "opening a file fails, but not because it is forbidden",
+    )?;
+    // Without it an honest worker would go on after a call that is not in the profile, with an error that may change what
+    // it does, and nobody would hear of it.
+    if !has_come(TOLD_WITHIN) {
+        return Err(Unavailable::Check(
+            "no file can be opened, as it should be, but the signal SIGSYS that has to come with that did not come",
+        ));
     }
     // This one gets an error and no signal, see the profile.
-    // SAFETY: takes no pointers. If there is a socket, the process ends.
+    // SAFETY: takes no pointers.
     let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    let error = std::io::Error::last_os_error();
-    if socket != -1 || error.raw_os_error() != Some(libc::EPERM) {
-        return Err(Unavailable::Check("a socket could be made"));
-    }
+    is_refused(
+        socket,
+        "a socket could be made",
+        "making a socket fails, but not because it is forbidden",
+    )?;
     let works = std::thread::Builder::new()
         .spawn(|| {
             std::thread::sleep(Duration::from_millis(1));
@@ -41,6 +54,26 @@ pub(super) fn run() -> Result<(), Unavailable> {
         Err(Unavailable::Check(
             "a new thread could not sleep and handle a fault",
         ))
+    }
+}
+
+/// By what the call returned. Whether SIGSYS came says nothing about that.
+/// `descriptor` is what a call that makes one has just returned.
+fn is_refused(
+    descriptor: c_int,
+    done: &'static str,
+    other: &'static str,
+) -> Result<(), Unavailable> {
+    let error = io::Error::last_os_error();
+    if descriptor != -1 {
+        // SAFETY: it is new, so nobody else has it.
+        unsafe { libc::close(descriptor) };
+        return Err(Unavailable::Check(done));
+    }
+    match error.raw_os_error() {
+        Some(libc::EPERM) => Ok(()),
+        // Then the system went on to do it, and only this time it could not.
+        _ => Err(Unavailable::Check(other)),
     }
 }
 
@@ -73,4 +106,30 @@ fn comes_back_from_a_fault() -> bool {
         libc::sigaction(libc::SIGTRAP, &before, std::ptr::null_mut());
     }
     CAME.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(descriptor: c_int, error: c_int) -> &'static str {
+        // SAFETY: the place is this thread's.
+        unsafe { *libc::__error() = error };
+        match is_refused(descriptor, "done", "other") {
+            Ok(()) => "refused",
+            Err(Unavailable::Check(what)) => what,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn what_the_call_returned_decides() {
+        assert_eq!(said(-1, libc::EPERM), "refused");
+        assert_eq!(said(-1, libc::ENOENT), "other");
+        assert_eq!(said(-1, libc::EMFILE), "other");
+        // SAFETY: the path ends in zero.
+        let open = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY) };
+        // An old error does not count.
+        assert_eq!(said(open, libc::EPERM), "done");
+    }
 }
