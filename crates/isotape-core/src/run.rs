@@ -22,7 +22,7 @@ use crate::program::{Answer, Program};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 use crate::timers::{Callback, Timers};
-use crate::{Error, counts, engine, guest_error, heap, host, threads, uncounted, watchdog};
+use crate::{Error, counts, engine, guest_error, heap, host, pages, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -82,7 +82,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// [`LOST_AFTER`](crate::LOST_AFTER), or [`STOP_GRACE`](crate::STOP_GRACE) if it runs
     /// [`among_strangers`](Program::among_strangers): a long one, such as
     /// `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
-    /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop.
+    /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop. In
+    /// WebAssembly it is `memory.fill` of many megabytes, or `memory.grow` that is refused each time.
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
@@ -91,6 +92,18 @@ pub trait Outlet: Send + Sync + 'static {
     /// build that does not count what V8 takes from `malloc`, it may hold the lock of that too: do not
     /// allocate before that, and have the thread ready.
     fn leaving(&self, why: Lost);
+
+    /// Programs that are gone have left too much in V8 that it never gives back, so the process
+    /// has to be replaced: start nothing more in it. No program is lost: those that run go on for as long as they
+    /// need, also the one this comes for. One that was started just before or is started all the same runs too, or
+    /// ends as "not begun". Without a deadline, unlike [`leaving`](Self::leaving), which can still come after it.
+    /// What there is of this kind: the types that WebAssembly modules define, the code V8 makes for calls from
+    /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
+    /// that modules import.
+    ///
+    /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
+    /// is too much of more than one kind.
+    fn worn_out(&self);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
     /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
@@ -266,6 +279,12 @@ impl Running {
         heap::leave(|| self.outlet.leaving(why));
     }
 
+    /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
+    /// for no more.
+    pub(crate) fn wear_out(&self) {
+        heap::leave(|| self.outlet.worn_out());
+    }
+
     fn end(&self, finish: &Finish) {
         let mut body = Vec::with_capacity(SMALL);
         let ended = Ended::other(&mut body, self.no_result(finish));
@@ -331,6 +350,12 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
             running.say_end(body);
         }
     });
+    // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
+    // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
+    // tenant could have the run of another handed back by one process after the other.
+    if malloc::too_much_left() || pages::too_much_code_left() {
+        running.outlet.worn_out();
+    }
     drop(share);
 }
 
@@ -350,9 +375,10 @@ fn in_isolate(
         None => counts::context(scope),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
+    wasm::guard(scope, running.clone());
     match program.snapshot {
-        Some(_) => uncounted::close_rest(scope),
-        None => uncounted::close_all(scope).and_then(|()| ops::install(scope)),
+        Some(_) => wasm::open_in_snapshot(scope),
+        None => wasm::open(scope).and_then(|()| ops::install(scope)),
     }
     .expect("no program has run in this context yet that could make this fail");
 
@@ -700,12 +726,13 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::hint::black_box;
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
+    use crate::allocator::Budget;
     use crate::codec::Maker;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
@@ -721,6 +748,9 @@ mod tests {
             // The stack can be full once more after the report. Then this comes again, and the test
             // has gone on.
             _ = self.0.send("leaving");
+        }
+        fn worn_out(&self) {
+            self.0.send("worn out").unwrap();
         }
         fn ended(&self, _: Vec<u8>) {
             self.0.send("ended").unwrap();
@@ -756,7 +786,7 @@ mod tests {
     /// stack must not decide whether the other programs live.
     #[test]
     fn a_thread_can_be_lost_with_hardly_any_stack_left() {
-        if !is_alone("a_thread_can_be_lost_with_hardly_any_stack_left") {
+        if !is_alone("run::tests::a_thread_can_be_lost_with_hardly_any_stack_left") {
             return;
         }
         for stack_left in (0..2000).step_by(16).chain((2000..8000).step_by(200)) {
@@ -771,7 +801,7 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn small_blocks_have_a_ceiling_too() {
-        if !is_alone("small_blocks_have_a_ceiling_too") {
+        if !is_alone("run::tests::small_blocks_have_a_ceiling_too") {
             return;
         }
         for size in [100, 4000] {
@@ -813,7 +843,7 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_run_over_its_mark_neither_begins_nor_succeeds() {
-        if !is_alone("a_run_over_its_mark_neither_begins_nor_succeeds") {
+        if !is_alone("run::tests::a_run_over_its_mark_neither_begins_nor_succeeds") {
             return;
         }
         let (began, finish) = with_6_mib_left(|scope, control| {
@@ -837,13 +867,16 @@ mod tests {
     /// A setup has no input, and the service takes no such answer for one.
     #[test]
     fn what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup() {
-        if !is_alone("what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup") {
+        if !is_alone(
+            "run::tests::what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup",
+        ) {
             return;
         }
         struct End(mpsc::Sender<Vec<u8>>);
         impl Outlet for End {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
             fn leaving(&self, _: Lost) {}
+            fn worn_out(&self) {}
             fn ended(&self, body: Vec<u8>) {
                 self.0.send(body).unwrap();
             }
@@ -872,7 +905,7 @@ mod tests {
     /// but one go while it is read. Names of modules are ours, 20 MB here.
     #[test]
     fn what_the_service_sends_leaves_the_program_its_working_memory() {
-        if !is_alone("what_the_service_sends_leaves_the_program_its_working_memory") {
+        if !is_alone("run::tests::what_the_service_sends_leaves_the_program_its_working_memory") {
             return;
         }
         // Lists of 10,000 numbers, and objects with one key as often, so that the heap stays small.
@@ -898,11 +931,35 @@ mod tests {
         }));
     }
 
+    /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
+    /// one has left: maybe no other comes.
+    #[test]
+    fn code_that_stays_wears_the_process_out() {
+        if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
+            return;
+        }
+        let filled = on_a_thread(|_| {
+            let _pages = pages::Owner::enter(Budget::new(0));
+            pages::reserved_for_code(0x50 << 36, pages::MOST_CODE_LEFT);
+        });
+        // Until its thread has let go of everything.
+        assert_eq!(filled.iter().count(), 0);
+        let all_said = |code: &str| {
+            let (said, hears) = mpsc::channel();
+            start(Program::new(code), Line(said)).unwrap();
+            hears.iter().collect::<Vec<_>>()
+        };
+        // As much as may be left, and this one leaves nothing.
+        assert_eq!(all_said("export default 1"), ["ended"]);
+        let leaves_some = pages::tests::calls(1500);
+        assert_eq!(all_said(&leaves_some), ["ended", "worn out"]);
+    }
+
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
     /// them. A copy it makes stands in one account, that of its `ArrayBuffer`s.
     #[test]
     fn shared_bytes_and_copies_of_them_are_no_working_memory() {
-        if !is_alone("shared_bytes_and_copies_of_them_are_no_working_memory") {
+        if !is_alone("run::tests::shared_bytes_and_copies_of_them_are_no_working_memory") {
             return;
         }
         let bytes = SharedBytes::new(&vec![1; 64 << 20]).unwrap();
@@ -925,7 +982,7 @@ mod tests {
     /// Pages cost the program nothing, but each array that shows them does, like any other array.
     #[test]
     fn what_v8_keeps_for_each_view_of_shared_bytes_counts() {
-        if !is_alone("what_v8_keeps_for_each_view_of_shared_bytes_counts") {
+        if !is_alone("run::tests::what_v8_keeps_for_each_view_of_shared_bytes_counts") {
             return;
         }
         // Empty ones, because the system gives no process that many descriptors and mappings.
@@ -946,7 +1003,7 @@ mod tests {
     /// What `valueBytes` lets through fits: every element costs 40 bytes there and one handle here.
     #[test]
     fn a_long_result_takes_one_handle_for_each_element() {
-        if !is_alone("a_long_result_takes_one_handle_for_each_element") {
+        if !is_alone("run::tests::a_long_result_takes_one_handle_for_each_element") {
             return;
         }
         const LENGTH: i32 = 600_000;
@@ -967,16 +1024,17 @@ mod tests {
         }));
     }
 
-    /// Whether this is a process for the test `name` alone. If not, runs it in one: nothing begins any
-    /// more in a process that has lost a thread, and other tests of this one want to run programs.
-    fn is_alone(name: &str) -> bool {
+    /// Whether this is a process for the test `name` alone, a path from the root of the crate. If not, runs it
+    /// in one: nothing begins any more in a process that has lost a thread or used up V8's types, and other
+    /// tests of this one want to run programs.
+    pub(crate) fn is_alone(name: &str) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             engine::start(engine::abort);
             return true;
         }
         let ended = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("run::tests::{name}")])
+            .args(["--exact", name])
             .env(ALONE, "1")
             .output()
             .unwrap();
@@ -1010,8 +1068,9 @@ mod tests {
     /// known that makes it, so the test does it in its place.
     #[test]
     fn a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end() {
-        if !is_alone("a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end")
-        {
+        if !is_alone(
+            "run::tests::a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end",
+        ) {
             return;
         }
         let (running, hears) = running();
@@ -1057,6 +1116,9 @@ mod tests {
         fn leaving(&self, why: Lost) {
             assert_eq!(why, Lost::DidNotStop);
             self.said.send(Said::Leaving(self.name)).unwrap();
+        }
+        fn worn_out(&self) {
+            panic!("nothing was left behind");
         }
         fn ended(&self, body: Vec<u8>) {
             let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
@@ -1140,6 +1202,7 @@ mod tests {
             fn leaving(&self, _: Lost) {
                 self.0.send(Said::Leaving("takes")).unwrap();
             }
+            fn worn_out(&self) {}
             fn ended(&self, body: Vec<u8>) {
                 take(600 << 20);
                 self.0.send(Said::Ended("takes", body[0])).unwrap();
@@ -1148,7 +1211,7 @@ mod tests {
                 panic!("{violation}")
             }
         }
-        if !is_alone("memory_of_the_outlet_is_not_the_programs") {
+        if !is_alone("run::tests::memory_of_the_outlet_is_not_the_programs") {
             return;
         }
         let process = Process::new();
@@ -1162,7 +1225,7 @@ mod tests {
     /// must not pay for a thread that is not back yet: not with its time, and not with its life.
     #[test]
     fn a_run_waits_for_a_thread_that_is_overdue() {
-        if !is_alone("a_run_waits_for_a_thread_that_is_overdue") {
+        if !is_alone("run::tests::a_run_waits_for_a_thread_that_is_overdue") {
             return;
         }
         let process = Process::new();
@@ -1203,7 +1266,7 @@ mod tests {
     /// Then the service does not start one more here.
     #[test]
     fn a_program_that_is_known_to_be_lost_says_so_before_its_end() {
-        if !is_alone("a_program_that_is_known_to_be_lost_says_so_before_its_end") {
+        if !is_alone("run::tests::a_program_that_is_known_to_be_lost_says_so_before_its_end") {
             return;
         }
         let process = Process::new();
@@ -1227,7 +1290,7 @@ mod tests {
 
     #[test]
     fn a_run_that_waited_for_a_thread_that_is_lost_does_not_begin() {
-        if !is_alone("a_run_that_waited_for_a_thread_that_is_lost_does_not_begin") {
+        if !is_alone("run::tests::a_run_that_waited_for_a_thread_that_is_lost_does_not_begin") {
             return;
         }
         let process = Process::new();
@@ -1258,7 +1321,7 @@ mod tests {
     /// The thread can come back between the decision that it is lost and the word that the process leaves.
     #[test]
     fn a_thread_that_comes_back_too_late_lets_no_run_begin() {
-        if !is_alone("a_thread_that_comes_back_too_late_lets_no_run_begin") {
+        if !is_alone("run::tests::a_thread_that_comes_back_too_late_lets_no_run_begin") {
             return;
         }
         let process = Process::new();
@@ -1279,7 +1342,7 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_thread_that_takes_too_much_after_its_end_is_lost() {
-        if !is_alone("a_thread_that_takes_too_much_after_its_end_is_lost") {
+        if !is_alone("run::tests::a_thread_that_takes_too_much_after_its_end_is_lost") {
             return;
         }
         let process = Process::new();
@@ -1310,7 +1373,7 @@ mod tests {
     /// again, and each time all others would wait.
     #[test]
     fn nobody_waits_for_the_thread_of_a_stranger() {
-        if !is_alone("nobody_waits_for_the_thread_of_a_stranger") {
+        if !is_alone("run::tests::nobody_waits_for_the_thread_of_a_stranger") {
             return;
         }
         let process = Process::new();
@@ -1339,7 +1402,7 @@ mod tests {
     /// neither a small heap nor a slow machine changes what happens.
     #[test]
     fn a_program_whose_heap_is_full_is_overdue_and_not_lost() {
-        if !is_alone("a_program_whose_heap_is_full_is_overdue_and_not_lost") {
+        if !is_alone("run::tests::a_program_whose_heap_is_full_is_overdue_and_not_lost") {
             return;
         }
         let process = Process::new();

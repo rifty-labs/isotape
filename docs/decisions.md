@@ -28,6 +28,20 @@ thread passes through isotape; a program far past the bound takes its process wi
 be refused memory; and with a V8 that has no hook no program runs, so linux-arm64 and Alpine need another
 way to count first.
 
+## 2026-12-23 WebAssembly is compiled on the program's thread, and a program has a number of modules
+
+Manager. V8 would check, compile and optimize modules on threads of its own, where nobody is charged for
+gigabytes of memory, so it does not; and it keeps the types of all modules for the whole process and ends it
+when there are two million. So one gate in front of `WebAssembly.Module` looks at each module first, a program can
+make 256 modules, 16,384 instances and about 26,000 types, and a process in which many types were defined is
+replaced. The number of instances is there because V8 looks after each of them in every garbage collection:
+with 140,000 in a full heap a program did not stop in time, and its process was lost. V8 also does not collect
+machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
+Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it replace a process too, as do 256 MiB of
+working memory that programs left when they ended. Cost: a program waits
+while its WebAssembly is compiled; a named error for the rare program that needs more; and with each new V8 the
+ways to its compiler have to be looked through again.
+
 ## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
 
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not

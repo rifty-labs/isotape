@@ -7,7 +7,7 @@ import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
-import { domainOf, nextStep, type Step, Turns } from "./schedule.ts";
+import { domainOf, nextStep, type Step, toMakeRoom, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
@@ -175,7 +175,7 @@ export class Pool implements Owner, HeldOwner {
       new IsotapeError(
         "ISOTAPE_WORKER_START_FAILED",
         `No worker process took the run: ${run.handed}, one after another, were about to end when it came. ` +
-          "Nothing of the program ran. Programs of the same process that do not stop at their limit cause this.",
+          "Nothing of the program ran. Programs of the same process that do not stop at their limit, or that leave much behind in it, cause this.",
       ),
     );
   }
@@ -261,7 +261,7 @@ export class Pool implements Owner, HeldOwner {
         this.#changed = false;
         while (this.#asked.length > 0) this.#asked.shift()!();
         // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
-        if (this.#startSetup() || this.#advance()) this.#changed = true;
+        if (this.#startSetup() || this.#advance() || this.#makeRoom()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
       }
     } finally {
@@ -371,6 +371,13 @@ export class Pool implements Owner, HeldOwner {
       this.#drop(run);
     }
     return true;
+  }
+
+  /** Whether there was one that has to. Then it is idle at another time, and another run may start. */
+  #makeRoom(): boolean {
+    const needed = toMakeRoom(this.#options, this.#turns, this.#processes);
+    for (const process of needed) process.makeRoom();
+    return needed.length > 0;
   }
 
   #start(run: Run, instead: WorkerProcess | undefined): void {
