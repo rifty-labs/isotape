@@ -473,12 +473,16 @@ fn it_cannot_learn_whether_a_file_exists() {
         env!("CARGO_TARGET_TMPDIR"),
         std::process::id()
     );
-    let here = env!("CARGO_MANIFEST_DIR");
-    for name in ["Cargo.toml", "src", "nothing", "Cargo.toml/nothing"] {
+    // Files of its own: one of the calls could change them.
+    let here = format!("{new}-here");
+    std::fs::create_dir_all(format!("{here}/folder")).unwrap();
+    std::fs::write(format!("{here}/file"), "").unwrap();
+    for name in ["file", "folder", "nothing", "file/nothing"] {
         run("exists", &[&format!("{here}/{name}"), &new])
             .assert_ok(&format!("{:?}\n", [libc::EPERM; 8]));
     }
     assert!(!std::fs::exists(&new).unwrap());
+    std::fs::remove_dir_all(here).unwrap();
 }
 
 fn it_cannot_use_the_network() {
@@ -1089,11 +1093,14 @@ fn went_through(number: u64, args: [u64; 6]) -> Option<io::Result<u64>> {
     None
 }
 
+/// For every argument: no address, descriptor or process there is, no signal, and as a flag it creates nothing.
+/// So a call that a broken sandbox lets through does no harm.
+const NONSENSE: u64 = !0x224;
+
+/// Stops at the first call that goes through, instead of making hundreds more that nobody refuses.
 fn every_call(_: &[String]) {
-    const NONSENSE: u64 = !0x24;
     lock(&[]);
     go_on_after_refusals();
-    let mut open = Vec::new();
     // Far past the last one there is.
     for number in 1..1024 {
         if OPEN.contains(&number) || [ABORT, REBOOT].contains(&number) {
@@ -1101,19 +1108,17 @@ fn every_call(_: &[String]) {
         }
         let mut indirect = [NONSENSE; 6];
         indirect[0] = number;
-        for answer in [
-            went_through(number, [NONSENSE; 6]),
-            went_through(0, indirect),
-        ] {
-            open.extend(answer.map(|answer| (number, answer)));
+        for (number_made, args) in [(number, [NONSENSE; 6]), (0, indirect)] {
+            let Some(answer) = went_through(number_made, args) else {
+                continue;
+            };
+            let error = answer.as_ref().err().and_then(io::Error::raw_os_error);
+            assert!(
+                NOT_ASKED.contains(&number) || number == SENDTO && error == Some(libc::EPERM),
+                "call {number} went through: {answer:?}"
+            );
         }
     }
-    let error = |answer: &io::Result<u64>| answer.as_ref().err()?.raw_os_error();
-    open.retain(|(number, answer)| {
-        !NOT_ASKED.contains(number) && (*number != SENDTO || error(answer) != Some(libc::EPERM))
-    });
-    assert!(open.is_empty(), "{open:?}");
-
     say("all refused");
 }
 
@@ -1194,22 +1199,21 @@ fn forbidden_routines() -> [(&'static str, c_int); 6] {
     }
 }
 
+/// Stops at the first one, too.
 fn every_mach_call(args: &[String]) {
-    const NONSENSE: u64 = !0x24;
     let locked = args[0] == "locked";
     if locked {
         lock(&[]);
     }
     go_on_after_refusals();
     if locked {
-        let open: Vec<_> = (1..128)
-            .filter(|number| !OPEN_MACH.contains(number) && !MACH_NOT_ASKED.contains(number))
-            .filter_map(|number: u64| {
-                let answer = went_through(number.wrapping_neg(), [NONSENSE; 6])?;
-                Some((number, answer))
-            })
-            .collect();
-        assert!(open.is_empty(), "{open:?}");
+        for number in 1..128_u64 {
+            if OPEN_MACH.contains(&number) || MACH_NOT_ASKED.contains(&number) {
+                continue;
+            }
+            let answer = went_through(number.wrapping_neg(), [NONSENSE; 6]);
+            assert!(answer.is_none(), "call -{number} went through: {answer:?}");
+        }
     }
     let before = REFUSED.load(Ordering::Relaxed);
     let answers = forbidden_routines();
