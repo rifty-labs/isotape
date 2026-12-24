@@ -117,7 +117,7 @@ export class Child implements Asker {
     } else pipe.unref();
     if (name === "stderr") pipe.on("data", this.#readNote);
     this.#hold();
-    if (name === "stdin") this.outbox.open(pipe);
+    if (name === "stdin" && !this.#isAhead) this.outbox.open(pipe);
   }
 
   ended(code: number | null, signal: NodeJS.Signals | null, why?: string, isUnasked = false): void {
@@ -145,6 +145,14 @@ export class Child implements Asker {
     // still meanwhile, what had come is read first.
     const close = () => Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
     setTimeout(() => setImmediate(close), LEFT_MS).unref();
+  }
+
+  /**
+   * It is sent nothing before it is up. Whoever is given to it goes to another process if it never is, and a program that
+   * has begun would then begin twice: its word that it is up may be lost, with its pipe or with the starter.
+   */
+  get #isAhead(): boolean {
+    return this.#whom === "later";
   }
 
   get #hasRun(): boolean {
@@ -219,7 +227,7 @@ export class Child implements Asker {
     const { fullSince = Infinity } = this.outbox;
     // Until then the starter is late, and not this one.
     const { startedAt = Infinity } = this.#worker ?? {};
-    const startMs = this.#whom === "later" ? SPARE_START_MS : START_MS;
+    const startMs = this.#isAhead ? SPARE_START_MS : START_MS;
     if (!this.#ready && now - startedAt > startMs) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     return undefined;
@@ -238,6 +246,13 @@ export class Child implements Asker {
   readonly #accept = (message: FromWorker): void => {
     switch (message.type) {
       case "ready":
+        if (this.#isAhead) {
+          // It can be sent nothing any more, or the service had no room for that pipe and the starter ends it: so it
+          // counts as one that never was up.
+          const { stdin } = this.#pipes;
+          if (this.#ending || stdin === undefined) return;
+          this.outbox.open(stdin);
+        }
         this.#ready = true;
         return this.#owner.ready();
       case "unavailable":

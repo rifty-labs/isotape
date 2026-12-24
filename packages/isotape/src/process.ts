@@ -88,8 +88,8 @@ export interface Owner extends HeldOwner {
   step(change: () => void): void;
   /** The run has left the process: it is settled, or `handBack` was called before. */
   freed(process: WorkerProcess, run: Run): void;
-  /** Nothing of the run has begun. It is for another process. */
-  handBack(run: Run): void;
+  /** Nothing of the run has begun. It is for another process. `wasUp` is false if this was a spare one that never was up. */
+  handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs. Those in it may still end. */
   leaving(process: WorkerProcess): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
@@ -586,7 +586,12 @@ export class WorkerProcess implements ChildOwner, Place {
       this.idleSince = performance.now();
       this.isNew = false;
     }
-    if (!run.settled) this.#owner.handBack(run);
+    if (!run.settled) {
+      // It may wait for long, and would keep all that waited here with it.
+      run.start = undefined;
+      run.texts = [];
+      this.#owner.handBack(run, this.#child.began);
+    }
     this.#owner.freed(this, run);
     if (this.idle && this.isLeaving) this.end();
   }

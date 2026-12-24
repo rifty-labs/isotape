@@ -36,8 +36,13 @@ export class Pool implements Owner, HeldOwner {
   readonly #setups = new Set<Setup>();
   /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
   #spare: Spare | undefined;
-  /** When the last one broke that nobody had yet. */
+  /** When the last one broke that nobody had yet, or that was not up yet. */
   #spareBrokeAt = -Infinity;
+  /**
+   * Runs whose spare process never was up, until they are in another one. There is no spare one meanwhile, so that is
+   * one started for their tenant.
+   */
+  readonly #owed = new Set<Run>();
   #spareSoon: NodeJS.Immediate | undefined;
   /** When a run was last given to a process. */
   #lastStart = -Infinity;
@@ -169,7 +174,14 @@ export class Pool implements Owner, HeldOwner {
     this.update();
   }
 
-  handBack(run: Run): void {
+  handBack(run: Run, wasUp: boolean): void {
+    if (!wasUp) {
+      this.#spareBrokeAt = performance.now();
+      this.#owed.add(run);
+      // That was not a process about to end, and only those count.
+      run.handed--;
+      return;
+    }
     if (run.handed < MOST_HANDED) return;
     run.reject(
       new IsotapeError(
@@ -221,6 +233,7 @@ export class Pool implements Owner, HeldOwner {
 
   #forget(run: Run): void {
     this.#runs.delete(run);
+    this.#owed.delete(run);
     run.request.environment?.unuse();
     if (run.sharedBytes !== undefined) for (const shared of run.sharedBytes) shared.unuse();
   }
@@ -288,7 +301,7 @@ export class Pool implements Owner, HeldOwner {
     const { maxProcesses, idleProcessMs, shared } = this.#options;
     // All tenants of a shared process have it already. And with 0 nothing is to be idle.
     if (shared || this.#closing !== undefined || this.#spare !== undefined) return false;
-    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses) return false;
+    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses || this.#owed.size > 0) return false;
     const now = performance.now();
     if (now - this.#spareBrokeAt < SPARE_BROKE_MS || now - this.#lastStart >= idleProcessMs) return false;
     for (const { isReady, isNew, since } of this.#processes) {
@@ -400,6 +413,7 @@ export class Pool implements Owner, HeldOwner {
     try {
       process.start(run);
       run.process = process;
+      this.#owed.delete(run);
       this.#turns.started(run);
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its

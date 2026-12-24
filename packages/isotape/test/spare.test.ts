@@ -12,6 +12,8 @@ import type { IsotapeOptions, RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import { Session } from "../src/protocol/index.ts";
+import type { Run } from "../src/run.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { isKnown, until, workers } from "./processes.ts";
@@ -27,6 +29,9 @@ function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinar
   const started = watchStarts(t);
   // Before `watchSteps`, which looks until its own hook, so that it sees the close too.
   t.after(async () => {
+    // One that a failed test has left hanging would keep `close` waiting, and nobody would read why it failed.
+    const { passed } = t as TestContext & { passed: boolean };
+    if (!passed) for (const start of started) if (!start.hasEnded) await start.kill();
     await pool.close(true);
     assert.deepEqual(seen.wrong, []);
   });
@@ -370,6 +375,10 @@ test("a tenant may come before it is up, and waits for the rest of its start onl
   assert.ok(!child.isReady);
   const own = [...pool.state.processes].find(({ domain }) => domain === "b")!;
   assert.equal(own.state.child, child);
+  // Whether it is up is all that tells whether a program may have begun in it. So it gets none before.
+  await until(() => slow.pipes === 3);
+  await quiet();
+  assert.ok([...own.runs].every((run) => (run as Run).start?.sent === false));
   // As late as it may be.
   pass(1000);
   pass(1000);
@@ -393,7 +402,13 @@ test("one that hangs in its start costs a tenant some seconds, and no run", time
       const cancel = new AbortController();
       const cancelled = run("b", { signal: cancel.signal });
       cancel.abort();
+      const cancelLater = new AbortController();
+      const cancelledLater = run("b", { signal: cancelLater.signal });
       assert.equal(started.length, 2, "they are in that one");
+      await until(() => hangs.pipes === 3);
+      await quiet();
+      cancelLater.abort();
+      assert.equal((await cancelledLater).status, "cancelled", "at once");
       pass(6000);
       pass(1000);
       assert.equal(hangs.kills, 1);
@@ -416,6 +431,70 @@ test("one that hangs in its start costs a tenant some seconds, and no run", time
       assert.equal(started.length, 3);
     });
   }
+});
+
+test("a run gets no second one after one that hung, however long it has to wait", time, async (t) => {
+  const { pass } = clock(t);
+  const { pool, run, held, started, spare, hasSpare } = open(t, { maxRuns: 1 }, ahead("silent"));
+  await run("a");
+  await spare();
+  const result = run("b");
+  // It is behind this one then.
+  const a = held("a");
+  pass(6000);
+  pass(1000);
+  const { end, result: other } = await a;
+  const [waiting] = [...pool.state.runs].filter(({ request }) => request.tenant === "b");
+  assert.ok(waiting!.process === undefined && waiting!.handed === 0);
+  assert.ok(waiting!.start === undefined && waiting!.texts.length === 0, "it keeps nothing of that process");
+  pass(11_000);
+  await quiet();
+  assert.ok(!hasSpare());
+  end();
+  await other;
+  assert.equal((await result).status, "ok");
+  assert.equal(started.length, 3);
+  await spare();
+});
+
+test("a run that waits after one that hung keeps the next one from all until it is cancelled", time, async (t) => {
+  const { pass } = clock(t);
+  const { run, held, spare, hasSpare } = open(t, { maxRuns: 1 }, ahead("silent"));
+  await run("a");
+  await spare();
+  const cancel = new AbortController();
+  const result = run("b", { signal: cancel.signal });
+  const a = held("a");
+  pass(6000);
+  pass(1000);
+  const { end, result: other } = await a;
+  pass(11_000);
+  await quiet();
+  assert.ok(!hasSpare());
+  cancel.abort();
+  assert.equal((await result).status, "cancelled");
+  await spare();
+  end();
+  await other;
+});
+
+test("one that hung when a tenant had it is replaced after a while, as if nobody had", time, async (t) => {
+  const { pass } = clock(t);
+  const { run, held, started, spare, hasSpare } = open(t, {}, ahead("silent"));
+  await run("a");
+  await spare();
+  const b = held("b");
+  pass(6000);
+  pass(1000);
+  // It has a process now and goes on, which keeps the next one from nobody.
+  const { end, result } = await b;
+  pass(9000);
+  await quiet();
+  assert.ok(!hasSpare() && started.length === 3);
+  pass(1000);
+  await spare();
+  end();
+  assert.equal((await result).status, "ok");
 });
 
 test("one that hangs in its start does not cost a worn-out process beside it its time", time, async (t) => {
@@ -468,6 +547,23 @@ test("one that fails in its start costs no run either", time, async (t) => {
   assert.equal(started.length, 2);
   await goOn();
   assert.equal((await result).status, "ok");
+});
+
+test("one that says it is up when its end is decided costs no run", time, async (t) => {
+  // What it leaves behind speaks for it, after its end.
+  const [pipe, hello] = [join(folder, "may speak"), join(folder, "hello")];
+  execFileSync("mkfifo", [pipe]);
+  writeFileSync(hello, Buffer.concat(new Session(() => undefined).hello().flat()));
+  const { binary, goOn } = heldBack("speaks late", `(read -r _ < '${pipe}'; cat '${hello}') & exit 3`);
+  const { run, started, spare } = open(t, {}, binary);
+  await run("a");
+  const late = await spare();
+  const result = run("b");
+  await goOn();
+  await until(() => late.hasEnded);
+  await writeFile(pipe, "now\n");
+  assert.equal((await result).status, "ok");
+  assert.equal(started.length, 3);
 });
 
 test("with a shared process, or if nothing may be idle, there is none", time, async (t) => {

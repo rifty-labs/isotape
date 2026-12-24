@@ -123,7 +123,8 @@ export interface IsotapeOptions {
   have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later at the
   earliest. One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended. If a
   tenant had it by then, or if it breaks before it is up, the runs of that tenant get a process started for them, and only
-  if that one does not start either do they reject.
+  if that one does not start either do they reject. If all places are taken by then, they wait for the next turn of their
+  tenant, and there is no new spare process before they have one of their own.
   Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
   being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
   there were no spare process. It costs them that time, never a place.

@@ -85,12 +85,13 @@ string, or `2` and a double. The outcomes:
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
-sends more. Greeting and version keep their place in every future version, so that two releases that
+sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
+and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
 If `hello` does not come within about 30 seconds of its start, the
 service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
-does so after about 5 seconds, and gives the runs to a process started for them. Both times count from when the starter
+does so after about 5 seconds, and the runs go to a process started for them. Both times count from when the starter
 says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
