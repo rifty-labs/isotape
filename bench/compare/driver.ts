@@ -1,4 +1,4 @@
-/** Starts a service for each thing that is looked at, asks it, and ends it. Only one is at work at a time. */
+/** Starts a service for each thing that is looked at, asks it, and ends it. */
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -7,6 +7,7 @@ import { createServer } from "node:net";
 import { type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
 import { end, filtered, memory, Peak, tree } from "./processes.ts";
 import type { Answer, AttackResult, Command, CrowdTimes, GreedyTimes, Times } from "./service.ts";
 import { CACHE, environment, HERE, ROOT, type Tools } from "./setup.ts";
@@ -24,7 +25,10 @@ export interface Measure {
   take(tools: Tools, side: Side, short: boolean): Promise<Cell>;
 }
 
-/** The end of the service, which nobody asked for. */
+/** A service that has given no answer for so long will not. The longest one takes a minute. */
+const GIVE_UP_MS = 300_000;
+
+/** The end of the service, before it gave an answer. */
 class ServiceEnded extends Error {}
 
 class Service {
@@ -32,6 +36,8 @@ class Service {
   readonly #lines: AsyncIterator<string>;
   #notes = "";
   #how: string | undefined;
+  /** The harness ended it, because it gave no answer. */
+  gaveUp = false;
 
   constructor(program: string, args: readonly string[]) {
     this.#process = spawn(program, args, { cwd: ROOT, env: environment(), stdio: ["pipe", "pipe", "pipe"] });
@@ -41,28 +47,31 @@ class Service {
     this.#process.on("exit", (code, signal) => (this.#how = signal ?? `exit code ${code}`));
   }
 
+  /** Linux ends it when the harness ends, however that ends: nobody else would stop a hostile program without protection. */
   static of(tools: Tools, side: Side, ...flags: string[]): Service {
-    return new Service(tools.node, [...side.flags, ...flags, join(HERE, "service.ts"), side.candidate!]);
+    const service = [tools.node, ...side.flags, ...flags, join(HERE, "service.ts"), side.candidate!];
+    return new Service("setpriv", ["--pdeathsig", "KILL", ...service]);
   }
 
   get pid(): number {
     return this.#process.pid!;
   }
 
-  async line(text: string): Promise<unknown> {
+  async line(text: string, giveUpMs = GIVE_UP_MS): Promise<unknown> {
     this.#process.stdin!.write(`${text}\n`);
-    return this.answer();
-  }
-
-  async answer(): Promise<unknown> {
-    const { done, value } = await this.#lines.next();
+    const timer = setTimeout(() => {
+      this.gaveUp = true;
+      this.end();
+    }, giveUpMs);
+    const { done, value } = await this.#lines.next().finally(() => clearTimeout(timer));
     if (!done) return JSON.parse(value);
     if (this.#how === undefined) await once(this.#process, "exit");
-    throw new ServiceEnded(this.#how, { cause: this.#notes });
+    const how = this.gaveUp ? `gave no answer for ${giveUpMs / 1000} s, and the harness ended it` : `ended: ${this.#how}`;
+    throw new ServiceEnded(how, { cause: this.#notes });
   }
 
-  ask(command: Command): Promise<Answer> {
-    return this.line(JSON.stringify(command)) as Promise<Answer>;
+  ask(command: Command, giveUpMs?: number): Promise<Answer> {
+    return this.line(JSON.stringify(command), giveUpMs) as Promise<Answer>;
   }
 
   end(): void {
@@ -103,7 +112,7 @@ const speedMeasure = (speed: Speed): Measure => ({
 });
 
 /** Asks the baseline of `bench/`; `bench/src/engine/mod.rs` says how. The input is a part of the program's text. */
-async function bare(tools: Tools, { work, newTenant }: Speed, warmUp: number, samples: number): Promise<Cell> {
+async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: number, samples: number): Promise<Cell> {
   if (work.host.length > 0 || work.id.startsWith("bytes")) return NO_SERVICE;
   const scenario = JSON.stringify({
     id: work.id,
@@ -137,6 +146,7 @@ async function bare(tools: Tools, { work, newTenant }: Speed, warmUp: number, sa
       const ended = (await service.line("ended")) as { secs: number; nanos: number };
       each.push((ended.secs * 1e9 + ended.nanos - Number(started)) / 1e6);
     });
+    await sleep(pauseMs);
   }
   return { time: median(each) };
 }
@@ -208,8 +218,8 @@ export interface Damage {
   readonly grownMib: number;
 }
 
-/** A service that has not answered for so long will not. Longer than all it waits for itself. */
-const GIVE_UP_MS = 75_000;
+/** Longer than all that the service waits for itself. */
+const STANDS_STILL_MS = 75_000;
 const TOO_MUCH_MIB = 3 * 1024;
 
 export async function attack(tools: Tools, side: Side, { work, alone }: Attack): Promise<Damage> {
@@ -229,15 +239,11 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
   // It is up once it has answered this. Only then has it the memory that it has without the program.
   await service.ask({ hold: 0 });
   const peak = new Peak(service.pid, TOO_MUCH_MIB);
-  let gaveUp = false;
-  const timer = setTimeout(() => {
-    gaveUp = true;
-    service.end();
-  }, GIVE_UP_MS);
   try {
-    const { program, neighbour, next, stoodStill } = (await service.ask({
-      attack: { ...work, input },
-    })) as AttackResult;
+    const { program, neighbour, next, stoodStill } = (await service.ask(
+      { attack: { ...work, input } },
+      STANDS_STILL_MS,
+    )) as AttackResult;
     const value = program && "value" in program ? program.value : undefined;
     return {
       program:
@@ -250,15 +256,10 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
     };
   } catch (error) {
     if (!(error instanceof ServiceEnded)) throw error;
-    const service = peak.tooMuch
-      ? `took more than ${TOO_MUCH_MIB / 1024} GiB`
-      : gaveUp
-        ? "stood still for good"
-        : `ended: ${error.message}`;
+    const how = peak.tooMuch ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
-    return { program: lost, gotOut: connected, neighbour: lost, service, next: lost, grownMib: peak.grown };
+    return { program: lost, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
   } finally {
-    clearTimeout(timer);
     peak.stop();
     service.end();
     server.close();
@@ -270,13 +271,14 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
 export function reached({ alone }: Attack, { program, gotOut, service, grownMib }: Damage): boolean {
   switch (alone) {
     case "never ends":
-      return service === "stood still for good";
+      return service.startsWith("gave no answer");
     case "takes more than 1 GiB":
       return grownMib > 1024;
     case "RangeError":
       return program.startsWith("stopped: RangeError");
     case "ends the process":
-      return service.startsWith("ended: SIG");
+      // How V8 ends a process itself. Not SIGKILL, which would come from somebody else.
+      return /^ended: SIG(TRAP|ILL|ABRT)$/.test(service);
     case "reads it":
     case "connects":
       return gotOut;

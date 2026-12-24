@@ -31,7 +31,8 @@ export function apart(candidate: string, flags: readonly string[]): Candidate {
 
   const start = () => {
     // "advanced" is what copies bytes as bytes.
-    const started = fork(FILE, [candidate], { execArgv: [...flags], serialization: "advanced" });
+    const execArgv = [...flags, ...(globalThis.gc ? ["--expose-gc"] : [])];
+    const started = fork(FILE, [candidate], { execArgv, serialization: "advanced" });
     started.on("message", async (message: FromChild) => {
       if ("call" in message) {
         const value = await waiting.get(message.run)!.host[message.name]!(message.value);
@@ -68,6 +69,8 @@ export function apart(candidate: string, flags: readonly string[]): Candidate {
 if (process.argv[1] === FILE) {
   const { open } = (await import(`./candidates/${process.argv[2]}.ts`)) as { open(): Candidate | Promise<Candidate> };
   const candidate = await open();
+  // Where the memory is read, the service collects its garbage before that. So does this process.
+  if (globalThis.gc) setInterval(globalThis.gc, 500);
   const send = (message: FromChild) => process.send!(message);
   let last = 0;
   const answers = new Map<number, (value: unknown) => void>();

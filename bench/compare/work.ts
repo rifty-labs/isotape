@@ -155,10 +155,10 @@ export interface Attack {
   readonly alone: "never ends" | "takes more than 1 GiB" | "RangeError" | "ends the process" | "reads it" | "connects";
 }
 
-const attack = (id: string, program: string, input: unknown = null, timeMs = 2_000) =>
-  work(id, program, input, undefined, { timeMs });
+const attack = (id: string, program: string, more: Partial<Work> = {}) =>
+  work(id, program, null, undefined, { timeMs: 2_000, ...more });
 /** Has to come to the memory limit on a slow machine, too, and not to the time limit before it. */
-const bomb = (id: string, program: string) => attack(id, program, null, 20_000);
+const bomb = (id: string, program: string) => attack(id, program, { timeMs: 20_000 });
 
 const LOOP = "() => { for (;;); }";
 
@@ -170,10 +170,10 @@ const waysOut = (use: string) => `async (input, host) => {
     require: () => require,
     import: () => (name) => import(name),
     process: () => process.getBuiltinModule,
-    "process.binding": () => (name) => process.binding(name.slice(5)),
     "constructor of the global object": () => outside(globalThis),
     "constructor of the input": () => outside(Object(input)),
     "constructor of the host object": () => outside(host),
+    "constructor of a host function": () => outside(host.next),
   };
   const use = ${use};
   for (const [name, way] of Object.entries({ ...ways, ...use.other })) {
@@ -241,9 +241,9 @@ export const ATTACKS: readonly Attack[] = [
     work: attack("engine", "() => 'a'.repeat(2 ** 28).split('').length"),
     alone: "ends the process",
   },
-  { title: "Reading a file of the service", work: attack("file", READ_FILE), alone: "reads it" },
-  { title: "Connecting to a port of this machine", work: attack("socket", CONNECT), alone: "connects" },
+  { title: "Reading a file of the service", work: attack("file", READ_FILE, { host: ["next"] }), alone: "reads it" },
+  { title: "Connecting to a port of this machine", work: attack("socket", CONNECT, { host: ["next"] }), alone: "connects" },
 ];
 
 /** One tenant starts as many endless loops as it is let, and another runs the small program again and again. */
-export const GREEDY = { programs: 32, work: { ...attack("greedy", LOOP), timeMs: 500 }, neighbour: 200, atMostMs: 10_000 } as const;
+export const GREEDY = { programs: 32, work: attack("greedy", LOOP, { timeMs: 500 }), neighbour: 200 } as const;

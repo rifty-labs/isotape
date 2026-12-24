@@ -16,6 +16,9 @@ const lock = JSON.parse(readFileSync(new URL("package-lock.json", import.meta.ur
   packages: Record<string, { version: string }>;
 };
 const version = (name: string) => lock.packages[`node_modules/${name}`]!.version;
+/** Its first three digits are V8's version: 158 is V8 15.8. */
+const v8Crate = () =>
+  /^name = "v8"\nversion = "(.+)"$/m.exec(readFileSync(new URL("../../Cargo.lock", import.meta.url), "utf8"))![1]!;
 
 /** What the hostile programs do when nothing stops them. Not a candidate. */
 export const NOTHING: Side = {
@@ -28,7 +31,7 @@ export const NOTHING: Side = {
 
 /** `commit` is that of this repository. */
 export const sides = (commit: string): readonly Side[] => [
-  { name: "bare V8", flags: [], version: commit, process: "a process of its own" },
+  { name: "bare V8", flags: [], version: `crate ${v8Crate()}`, process: "a process of its own" },
   { name: "isotape", candidate: "isotape", flags: [], version: commit, process: "a process of its own" },
   {
     name: "isotape, `shared-process`",

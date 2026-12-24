@@ -45,7 +45,7 @@ export function open(): Candidate {
           `"use strict"; return $0($1, { ${functions.join(", ")} });`,
           [
             call.derefInto(),
-            new ivm.ExternalCopy(input).copyInto({ release: true }),
+            new ivm.ExternalCopy(input).copyInto({ release: true, transferIn: true }),
             ...names.map((name) => new ivm.Reference(host[name])),
           ],
           { timeout: timeMs, result: { promise: true, copy: true } },

@@ -1,6 +1,6 @@
 /**
- * Gets what the harness needs. Everything comes with a pinned checksum, lands under `bench/compare`, and no install
- * script runs.
+ * Gets what the harness needs. Everything comes with a pinned checksum. Node and the packages land under
+ * `bench/compare`, and no install script runs. What Cargo needs for isotape lands where it does for every build.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

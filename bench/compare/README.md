@@ -13,10 +13,10 @@ isotape against bare V8, and more exactly.
 node bench/compare/compare.ts
 ```
 
-Needs linux-x64, Node 24.14.1 or newer, [rustup](https://rustup.rs), 8 GB of free memory, a network the first time,
-and a commit without local changes. It takes some minutes and writes `results/<time>-<platform>-<commit>.json` and,
-made from it, the tables as `.md`. **It runs hostile programs, some of them without any protection.** They only do what
-`work.ts` says, but do not run it on a machine that must not stop.
+Needs linux-x64 with glibc, Node 24.14.1 or newer, [rustup](https://rustup.rs), 8 GB of free memory, a network the first
+time, and a commit without local changes. It takes about 45 minutes, most of them pauses, and writes
+`results/<time>-<platform>-<commit>.json` and, made from it, the tables as `.md`. **It runs hostile programs, some of
+them without any protection.** They only do what `work.ts` says, but do not run it on a machine that must not stop.
 
 ```sh
 node bench/compare/compare.ts check        # everything once, right results or an error, no figures
@@ -43,6 +43,11 @@ Each file in `candidates/` is one of them, and all there is between it and the h
 
 - Every service, and isolated-vm's second process, is the same Node 26.15.1. isolated-vm's README names Node 26 for
   version 7.
+- Not every V8 is the same one. isotape and bare V8 have that of the `v8` crate, with flags of their own; isolated-vm
+  has that of its Node. The result names both versions. In the line of the program that computes, that can be a part of
+  the difference.
+- isolated-vm makes an isolate, a context and a script synchronously, as its example does. It has asynchronous ways,
+  too, which leave the event loop more time.
 - Every program gets a fresh isolate, or the candidate's equal of one. Nothing of an earlier run is there.
 - Limits: 128 MiB for objects and 128 MiB for `ArrayBuffer`s. isolated-vm and quickjs-wasi have one number for both;
   they get 128 MiB.
@@ -76,24 +81,26 @@ Read on 2026-12-24. This is a reading, not legal advice.
 
 ## What is measured
 
-All times are taken in the service, from handing over the program to holding its result. What a candidate puts away
-after that is not in the time, but it is in the event loop's work. Every result is compared with the expected one after
-the clock has stopped. `work.ts` has the programs.
+All times are taken in the service, from handing over the program to holding its result; those of bare V8, which has no
+service, in its own process, and for a new tenant from the start of that process. What a candidate puts away after that
+is not in the time, but it is in the event loop's work. So is the little that the harness does there, the same for all.
+Every result is compared with the expected one after the clock has stopped. `work.ts` has the programs.
 
 | Line | What it is |
 |---|---|
 | time | One program after another. The middle one of a series |
 | event loop at work, for each program | Time in which the service could do nothing else. For a candidate that runs programs in the service's thread, that is all of it |
-| longest stop of the event loop | The longest such time without a break, in 10 programs, or 5 where they are 3 seconds apart |
+| longest stop of the event loop | How much later than due a timer of 1 ms came, at worst, in 10 programs, or 5 where they are 3 seconds apart, or 128 with the 64 tenants. There, programs that run in the service's thread one right after another can count as one stop |
 | first one of a new tenant | The service has run programs before, this tenant has not. For bare V8 it is a new process. With isotape's default every tenant has a process; one stands ready for the next new tenant, and isotape starts another one or two seconds after it was taken. So there are two lines: new tenants one right after another, where nearly each waits for a start, and 3 seconds apart. The pause is the same for all, and the start of the next process counts as work of the event loop |
 | with a prepared environment | Trusted code ran once, and every program starts from the state it left. "cannot": quickjs-wasi and isotape store such a state; isolated-vm has a function for it, of which its README says "You should not use this feature" |
+| 100 host calls | Each adds one to a number. isotape lets 64 calls of a program be on their way at once, its default; of 100 together, 36 wait in the isolate. The others have no such limit |
 | 64 tenants, 16 small programs at once | 16 callers, each starting the next program when it has a result. Every tenant has run before. The time counts from when a caller wants the program, so waiting for the event loop is in it |
-| while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends, each in an event of its own. Another runs the small program again and again meanwhile. The time counts as in the line above. isotape lets one tenant run 8 at once and keeps the others waiting. isolated-vm and quickjs-wasi have no such limit, and the harness adds none. "p99" is the time 99 of 100 stay within; with fewer than 100 programs it is the slowest one |
-| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. The process it keeps ready for the next tenant stands in every reading and so in no difference: it costs a service once what a tenant with nothing to run costs. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. 16 tenants, each with a program that waits for the service; and again after all have ended. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
+| while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends, each in an event of its own. Another runs the small program again and again meanwhile. The time counts as in the line above. isotape lets one tenant run 8 at once and keeps the others waiting. isolated-vm and quickjs-wasi have no such limit, and the harness adds none. A loop that ends before its time limit stops the harness with an error. "p99" is the time 99 of 100 stay within; with fewer than 100 programs it is the slowest one |
+| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. What a candidate has only once stands in every reading and so in no difference: isolated-vm's second Node, isotape's first worker, and the process isotape keeps ready for the next tenant, which costs what a tenant with nothing to run costs. Every Node process collects its garbage before a reading; a service that does not do that has more, above all with a candidate in its own process. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. 16 tenants, each with a program that waits for the service; and again after all have ended. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
 
 **In turns.** Each of 6 starts takes every line once, and for each line every side once, each in a service of its own.
 Another side goes first each time. Only one is at work at a time. The table gives the middle of the starts, and in
-brackets the least and the most.
+brackets the least and the most; of an even number, the middle is the lower one of the two.
 
 ### Where isotape loses, and why
 
@@ -102,27 +109,30 @@ harness does not take them apart.
 
 | Line | Why |
 |---|---|
-| A small program, next to isolated-vm; with a prepared environment, next to quickjs-wasi | The program and its result cross to another process and back. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
+| A small program, next to isolated-vm and quickjs-wasi, with a prepared environment, too | The program and its result cross to another process and back. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
 | The first program of a new tenant | By default a tenant gets a process of its own. One stands ready; whoever comes before the next one does waits for a start. The service's event loop stands still while Node starts it ([#67](https://github.com/rifty-labs/isotape/issues/67)) |
 | Event loop at work, next to isolated-vm in a Node of its own | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it |
 | Host calls | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most |
-| Bytes as input | They are copied through a pipe. Bytes that many programs read can go to a process once with `shareBytes`; here every program brings its own |
+| Bytes as input | They are copied through a pipe. Bytes that many programs read can go to a process once with `shareBytes`; here every program brings its own ([#120](https://github.com/rifty-labs/isotape/issues/120)) |
 | Many tenants at once, and memory for each tenant | A process for each tenant, each with a V8 of its own. `shared-process` has one for all, and protects tenants less from each other: see the second table |
+| Many tenants at once with `shared-process`: the slowest programs | Not taken apart. More programs a second than the others, but the last of 100 waits longer |
+| Memory of a program that waits with `shared-process`, next to quickjs-wasi | An isolate of V8 with its context is larger than an instance of QuickJS |
 
 ## What the hostile programs do
 
-Each runs once in a new service. The time limit is 2 seconds, and 20 for the three that fill memory, so that a slow
-machine comes to the memory limit first. The text is the same for all. Around it are two others: the
-**neighbour**'s program began earlier, waits for the service, and goes on for 12 seconds after the hostile one has
+Each runs once in a new service, two services at a time. The time limit is 2 seconds, and 20 for the three that fill
+memory, so that a slow machine comes to the memory limit first. The text is the same for all. Around it are two others:
+the **neighbour**'s program began earlier, waits for the service, and goes on for 12 seconds after the hostile one has
 ended, because a damaged process may end later. The **next** program is another tenant's small one, started right after.
 
 - **no protection** is the same program run by the service like its own code. If it does not do there what its line
-  says, the harness stops with an error, because then the line would prove nothing.
+  says, the harness stops with an error, because then the line would prove nothing. The harness ends a service that
+  takes more than 3 GiB or gives no answer for 75 seconds, and the table says so.
 - "stopped:" is followed by the candidate's own words.
 - The file and the port are the harness's. It looks at the port itself, and for a text that only this file holds. The
-  program tries `require`, `import`, `process`, `process.binding`, `fetch`, `WebSocket`, `Deno`, and the constructors of
-  the global object, of its input and of the host object. **That no way was found does not prove that there is none**: a
-  hole in the engine is another matter. What stands behind the engine then is the line "The program runs in".
+  program tries `require`, `import`, `process`, `fetch`, `WebSocket`, `Deno`, and the constructors of the global object,
+  of its input, of the host object and of a host function. **That no way was found does not prove that there is none**:
+  a hole in the engine is another matter. What stands behind the engine then is the line "The program runs in".
 - **One object with new keys without end** differs from run to run for isotape: V8 needs the old table and one of twice
   the size at once, and may end its process over that. With `shared-process` the neighbour is then lost, too
   ([#61](https://github.com/rifty-labs/isotape/issues/61)). One run in the table does not show how often.
@@ -135,6 +145,7 @@ A file in `candidates/` with a function `open` (see `candidate.ts`), a line in `
 version in `package.json`, and the lock file made with `npm install --ignore-scripts`. Say above how its documentation
 wants it used. It has to be maintained, meant for untrusted code, and run on a server without an account.
 
-What is downloaded stays in this folder: Node in `.cache/`, with its checksum in `setup.ts`; the packages in
-`node_modules/`, with theirs in `package-lock.json`. No install script runs. None of these candidates needs one:
-isolated-vm brings its library built.
+What is downloaded for the others stays in this folder: Node in `.cache/`, with its checksum in `setup.ts`; the packages
+in `node_modules/`, with theirs in `package-lock.json`. isotape itself is built as always: Cargo puts its crates and the
+prebuilt V8 where it puts them for every build, with the checksums in `Cargo.lock` and `setup.ts`. No install script
+runs. None of these candidates needs one: isolated-vm brings its library built.

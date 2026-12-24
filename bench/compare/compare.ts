@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { attack, type Cell, type Damage, measures, place, type Place, reached } from "./driver.ts";
 import { show } from "./report.ts";
 import { HERE, ROOT, setUp } from "./setup.ts";
-import { NOTHING, sides as sidesOf } from "./sides.ts";
+import { NOTHING, type Side, sides as sidesOf } from "./sides.ts";
 import { ATTACKS, SPEEDS } from "./work.ts";
 
 const USAGE = `What isotape and others cost, and what each protects from. See bench/compare/README.md.
@@ -48,7 +48,9 @@ const STARTS = 6;
 const git = (...args: string[]) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
 
 async function measure(): Promise<void> {
-  if (git("status", "--porcelain") !== "") throw new Error("There are local changes. A result has to name its commit.");
+  if (git("status", "--porcelain", "--", ".", ":!bench/compare/results") !== "") {
+    throw new Error("There are local changes, and a result has to name its commit. Commit them and start again.");
+  }
   const report = await run(STARTS, (line) => console.error(line));
   const name = `${report.at.replace(/[-:]/g, "").slice(0, 15)}Z-linux-x64-${report.commit}`;
   mkdirSync(join(HERE, "results"), { recursive: true });
@@ -90,6 +92,12 @@ async function inTurn<T>(tasks: readonly (() => Promise<T>)[], atOnce: number): 
   return results;
 }
 
+/** An error says who it was and what was asked. */
+const named = <T>(title: string, side: Side, work: Promise<T>): Promise<T> =>
+  work.catch((error: unknown) => {
+    throw new Error(`${side.name}, "${title}": ${error}`, { cause: error });
+  });
+
 async function run(starts: number, say: (line: string) => void): Promise<Report> {
   const short = starts === 1;
   const tools = await setUp();
@@ -107,10 +115,7 @@ async function run(starts: number, say: (line: string) => void): Promise<Report>
         const s = (start + turn) % sides.length;
         takes.push(async () => {
           say(`start ${start + 1} of ${starts}, ${sides[s]!.name}: ${measure.title}`);
-          const cell = await measure.take(tools, sides[s]!, short).catch((error: unknown) => {
-            throw new Error(`${sides[s]!.name}, "${measure.title}": ${error}`, { cause: error });
-          });
-          cells[m]![s]!.push(cell);
+          cells[m]![s]!.push(await named(measure.title, sides[s]!, measure.take(tools, sides[s]!, short)));
         });
       }
     }
@@ -118,20 +123,21 @@ async function run(starts: number, say: (line: string) => void): Promise<Report>
   await inTurn(takes, atOnce);
 
   const candidates = sides.filter((side) => side.candidate !== undefined);
-  const places = await inTurn(candidates.map((side) => () => place(tools, side)), atOnce);
+  const places = await inTurn(candidates.map((side) => () => named("where programs run", side, place(tools, side))), atOnce);
   const everybody = [NOTHING, ...candidates];
   const hostile = ATTACKS.flatMap((each) =>
-    everybody.map((side) => () => {
+    everybody.map((side) => async () => {
       say(`${each.title}: ${side.name}`);
-      return attack(tools, side, each);
+      const damage = await named(each.title, side, attack(tools, side, each));
+      if (side === NOTHING && !reached(each, damage)) {
+        throw new Error(`"${each.title}" does not do it without protection either: ${JSON.stringify(damage)}`);
+      }
+      return damage;
     }),
   );
   const damages = await inTurn(hostile, short ? CHECKED_AT_ONCE : ATTACKED_AT_ONCE);
   const attacks = ATTACKS.map((each, a) => {
     const [alone, ...damage] = damages.slice(a * everybody.length, (a + 1) * everybody.length) as [Damage, ...Damage[]];
-    if (!reached(each, alone)) {
-      throw new Error(`"${each.title}" does not do it without protection either: ${JSON.stringify(alone)}`);
-    }
     return { title: each.title, alone, damage };
   });
 
@@ -141,7 +147,7 @@ async function run(starts: number, say: (line: string) => void): Promise<Report>
     at: new Date().toISOString(),
     commit,
     machine: `${cpus()[0]?.model}, ${cpus().length} processors, Linux ${release()}`,
-    node: execFileSync(tools.node, ["--version"], { encoding: "utf8" }).trim(),
+    node: execFileSync(tools.node, ["-p", "`Node ${process.version} with V8 ${process.versions.v8}`"], { encoding: "utf8" }).trim(),
     starts,
     sides: sides.map(({ name, version }) => ({ name, version })),
     speed: all.map(({ title, figures }, m) => ({ title, figures, cells: cells[m]! })),

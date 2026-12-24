@@ -183,7 +183,7 @@ async function crowd({ tenants, atOnce, rounds }: typeof CROWD): Promise<CrowdTi
   return { each, elapsed, busy, stop };
 }
 
-async function greedy({ programs, work, neighbour, atMostMs }: typeof GREEDY): Promise<GreedyTimes> {
+async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<GreedyTimes> {
   const job = jobOf(SMALL, "neighbour");
   const run = () => timeAmongOthers(job, SMALL.expected);
   for (let i = 0; i < 20; i++) await run();
@@ -191,32 +191,32 @@ async function greedy({ programs, work, neighbour, atMostMs }: typeof GREEDY): P
   for (let i = 0; i < neighbour; i++) alone.push(await run());
 
   let left = programs;
-  const loops: Promise<void>[] = [];
+  // One that fails for another reason than its time limit would not be in anybody's way. It ends the service, loudly.
+  const loop = async () => {
+    const started = performance.now();
+    const how = await candidate.run(jobOf(work, "greedy")).then(() => "came to its end", (error) => `failed: ${said(error)}`);
+    const took = performance.now() - started;
+    if (how === "came to its end" || took < work.timeMs * 0.9) throw new Error(`after ${took} ms an endless loop ${how}`);
+    left--;
+  };
   const start = async () => {
     for (let i = 0; i < programs; i++) {
       await nextEvent();
-      loops.push(candidate.run(jobOf(work, "greedy")).then(assertEnded, () => void left--));
+      void loop();
     }
-    await Promise.all(loops);
   };
-  const ended = start();
   const beside: number[] = [];
-  const until = performance.now() + atMostMs;
   const stop = await longestStop(async () => {
+    void start();
     do beside.push(await run());
-    while (left > 0 && performance.now() < until);
+    while (left > 0);
   });
   // The neighbour always has a program that waits, so one of them waited through the longest stop.
   const slowest = Math.max(...beside);
   if (stop > work.timeMs / 2 && slowest < stop / 2) {
     throw new Error(`the event loop stood still for ${stop} ms, and the neighbour's slowest program took ${slowest} ms`);
   }
-  if (left > 0) await Promise.race([ended, sleep(PATIENCE_MS)]);
   return { alone, beside };
-}
-
-function assertEnded(): never {
-  throw new Error("an endless loop came to its end");
 }
 
 /** isotape's spare process starts up to two seconds later. After this it stands in every reading of the memory. */
