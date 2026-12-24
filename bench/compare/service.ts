@@ -89,8 +89,7 @@ const jobOf = (work: Work, tenant: string, prepared?: unknown): Job => ({
 });
 
 /** Milliseconds up to the result. It is checked, and what the run left is put away, once the clock has stopped. */
-async function time(job: Job, expected: unknown): Promise<number> {
-  const started = performance.now();
+async function time(job: Job, expected: unknown, started = performance.now()): Promise<number> {
   const { value, after } = await candidate.run(job);
   const elapsed = performance.now() - started;
   after?.();
@@ -123,6 +122,13 @@ async function longestStop(work: () => Promise<unknown>): Promise<number> {
  * service's thread would run a whole series as one long stop.
  */
 const nextEvent = () => new Promise((resolve) => setImmediate(resolve));
+
+/** Where others run, too: the time counts from when the program is wanted, with the wait for its event. */
+async function timeAmongOthers(job: Job, expected: unknown): Promise<number> {
+  const wanted = performance.now();
+  await nextEvent();
+  return time(job, expected, wanted);
+}
 
 let tenants = 0;
 
@@ -158,10 +164,7 @@ async function crowd({ tenants, atOnce, rounds }: typeof CROWD): Promise<CrowdTi
     const each: number[] = [];
     let started = 0;
     const caller = async () => {
-      while (started < programs) {
-        each.push(await time(jobs[started++ % tenants]!, SMALL.expected));
-        await nextEvent();
-      }
+      while (started < programs) each.push(await timeAmongOthers(jobs[started++ % tenants]!, SMALL.expected));
     };
     await Promise.all(Array.from({ length: atOnce }, caller));
     return each;
@@ -178,26 +181,33 @@ async function crowd({ tenants, atOnce, rounds }: typeof CROWD): Promise<CrowdTi
 
 async function greedy({ programs, work, neighbour, atMostMs }: typeof GREEDY): Promise<GreedyTimes> {
   const job = jobOf(SMALL, "neighbour");
-  const run = async () => {
-    await nextEvent();
-    return time(job, SMALL.expected);
-  };
+  const run = () => timeAmongOthers(job, SMALL.expected);
   for (let i = 0; i < 20; i++) await run();
   const alone: number[] = [];
   for (let i = 0; i < neighbour; i++) alone.push(await run());
 
   let left = programs;
-  const loops = Array.from({ length: programs }, () =>
-    candidate.run(jobOf(work, "greedy")).then(
-      () => assertEnded(),
-      () => void left--,
-    ),
-  );
+  const loops: Promise<void>[] = [];
+  const start = async () => {
+    for (let i = 0; i < programs; i++) {
+      await nextEvent();
+      loops.push(candidate.run(jobOf(work, "greedy")).then(assertEnded, () => void left--));
+    }
+    await Promise.all(loops);
+  };
+  const ended = start();
   const beside: number[] = [];
   const until = performance.now() + atMostMs;
-  do beside.push(await run());
-  while (left > 0 && performance.now() < until);
-  if (left > 0) await Promise.race([Promise.all(loops), sleep(PATIENCE_MS)]);
+  const stop = await longestStop(async () => {
+    do beside.push(await run());
+    while (left > 0 && performance.now() < until);
+  });
+  // The neighbour always has a program that waits, so one of them waited through the longest stop.
+  const slowest = Math.max(...beside);
+  if (stop > work.timeMs / 2 && slowest < stop / 2) {
+    throw new Error(`the event loop stood still for ${stop} ms, and the neighbour's slowest program took ${slowest} ms`);
+  }
+  if (left > 0) await Promise.race([ended, sleep(PATIENCE_MS)]);
   return { alone, beside };
 }
 

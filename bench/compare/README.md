@@ -85,8 +85,8 @@ the clock has stopped. `work.ts` has the programs.
 | longest stop of the event loop | The longest such time without a break, in 10 programs |
 | first one of a new tenant | The service has run programs before, this tenant has not. With isotape's default a process starts. For bare V8 it is a new process, too |
 | with a prepared environment | Trusted code ran once, and every program starts from the state it left. "cannot": quickjs-wasi and isotape store such a state; isolated-vm has a function for it, of which its README says "You should not use this feature" |
-| 64 tenants, 16 small programs at once | 16 callers, each starting the next program when it has a result. Every tenant has run before |
-| while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends. Another runs the small program again and again meanwhile. isotape lets one tenant run 8 at once and keeps the others waiting. isolated-vm and quickjs-wasi have no such limit, and the harness adds none |
+| 64 tenants, 16 small programs at once | 16 callers, each starting the next program when it has a result. Every tenant has run before. The time counts from when a caller wants the program, so waiting for the event loop is in it |
+| while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends, each in an event of its own. Another runs the small program again and again meanwhile. The time counts as in the line above. isotape lets one tenant run 8 at once and keeps the others waiting. isolated-vm and quickjs-wasi have no such limit, and the harness adds none. "p99" is the time 99 of 100 stay within; with fewer than 100 programs it is the slowest one |
 | memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. 16 tenants, each with a program that waits for the service; and again after all have ended. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
 
 **In turns.** Each of 6 starts takes every line once, and for each line every side once, each in a service of its own.
@@ -100,8 +100,9 @@ harness does not take them apart.
 
 | Line | Why |
 |---|---|
-| A small program, next to isolated-vm | The program and its result cross to another process and back. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
+| A small program, next to isolated-vm; with a prepared environment, next to quickjs-wasi | The program and its result cross to another process and back. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
 | The first program of a new tenant | By default a tenant gets a process of its own, and it has to start ([#66](https://github.com/rifty-labs/isotape/issues/66)). The service's event loop stands still while Node starts it ([#67](https://github.com/rifty-labs/isotape/issues/67)) |
+| Event loop at work, next to isolated-vm in a Node of its own | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it |
 | Host calls | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most |
 | Bytes as input | They are copied through a pipe. Bytes that many programs read can go to a process once with `shareBytes`; here every program brings its own |
 | Many tenants at once, and memory for each tenant | A process for each tenant, each with a V8 of its own. `shared-process` has one for all, and protects tenants less from each other: see the second table |
