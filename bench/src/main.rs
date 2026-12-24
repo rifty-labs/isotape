@@ -159,6 +159,8 @@ fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
 /// A strict run writes a valid result or none. The other kind always says why it is not valid.
 fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), String> {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    // Before anybody is told to install something for it.
+    BUILDS[0].archive(&platform)?;
     let started = ask("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"])?;
     let commit = ask("git", &["rev-parse", "HEAD"])?;
     let mut complaints = Vec::new();
@@ -293,7 +295,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         commit: commit.clone(),
         platform: platform.clone(),
         rustc: ask("rustc", &["--version"])?,
-        node,
+        node: Some(node),
         machine: sys::facts()?,
         plan,
         limits: Limits::now(),
