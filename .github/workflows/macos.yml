@@ -48,8 +48,7 @@ jobs:
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install && rustup target add aarch64-apple-darwin
       - run: >
-          cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin
-          --features isotape-worker/unlocked-for-tests --
+          cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin --
           -D warnings -D clippy::undocumented_unsafe_blocks
       # The worker turns on a feature of the core that leaves out Apple's frameworks.
       - run: >
@@ -87,12 +86,9 @@ jobs:
       # try nothing. It says so.
       - name: Let the kernel write core dumps
         run: sudo chmod 1777 /cores
-      # The tests run in the worker as it is shipped, with its sandbox. The feature adds a program for tests
-      # where isotape has none; here it has to take the lock like the other.
+      # The tests run in the worker as it is shipped, with its sandbox.
       - name: The sandbox, and the worker in it
-        run: >
-          cargo test --locked -p isotape-sandbox -p isotape-worker
-          --features isotape-worker/unlocked-for-tests
+        run: cargo test --locked -p isotape-sandbox -p isotape-worker
       # The rest differs little between versions of macOS: a PR runs it on the oldest, main on all.
       # The bench harness measures isotape from Node, too.
       - if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
