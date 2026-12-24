@@ -1213,7 +1213,7 @@ next `input`.
   `'shared-process'` a run can wait for another tenant's" below. With fewer it waits when there may be no more, and later runs that have room go ahead of it. Two
   rules see to it that nobody waits for ever or for one tenant alone:
   - *One tenant's runs take at most half of the heap of all processes together,* which is `maxProcesses` × 1792 MiB. One run is always
-    allowed. Its next runs wait for its own. So what one tenant holds never keeps a run waiting whose `heapMiB` is at most
+    allowed. Its next runs wait for its own, but not for those in processes that take no more runs. So what one tenant holds never keeps a run waiting whose `heapMiB` is at most
     1440, less what its environment wastes. With `maxProcesses: 1` that is less by what the environment of the other tenant's run
     wastes too, if that one is large: 632 at most, and next to nothing for most. The rule holds for a tenant that is alone too. With `maxProcesses: 1`
     and without such waste, so many of its 8 runs are at work at a time:
@@ -1225,8 +1225,11 @@ next `input`.
   - *A run that finds no room gets its turn.* It comes when `maxRuns` others have started while none of its tenant's was at work, and
     those ahead of it in line that have room still go first. Then one process takes no new runs until this one has room there, and that is when enough runs in it are over, each ended in
     time as above. Meanwhile runs that have no room elsewhere wait too. That goes for one run at a time, and `maxRuns` others start before it is the
-    turn of the next. If the process ends or takes no more runs before that, the same run gets another one kept. So with several tenants whose runs are large, the last one waits for all before it.
-    These are starts and not time. Where runs take milliseconds, `maxRuns` of them are soon over, and the process may then be kept until the
+    turn of the next. If the process ends or takes no more runs before that, the same run gets another one kept. A run
+    that is cancelled when one is kept for it had its turn, and the next run of its tenant goes behind all that wait. So with several tenants whose runs are large, the last one waits for all before it.
+    These are starts and not time. If two tenants fill a process with runs that take all of their `wallMs`, `maxRuns` starts take about
+    `maxRuns / 2` times that: with `maxProcesses: 1` and the other options as they are by default, 170 seconds for a run with
+    `heapMiB: 2048`, and as much again for each such run whose turn is before. More processes make it less. Where runs take milliseconds, `maxRuns` of them are soon over, and the process may then be kept until the
     longest run in it ends. So with `maxProcesses: 1`, a tenant that always has one large run waiting can keep the short runs of all others
     waiting for most of the time. Where that matters, let `maxProcesses` be as high as `maxRuns`, or keep `heapMiB` of all runs small
     ([#234](https://github.com/rifty-labs/isotape/issues/234)).

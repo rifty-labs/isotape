@@ -217,7 +217,9 @@ class Round {
   /** Whether the runs of a tenant hold so much that another one is not its due: only where not each can have a process. */
   hasItsPart(name: string, run: Run): boolean {
     const { maxRuns, maxProcesses } = this.rules;
-    const own = this.processes.flatMap(({ runs }) => runs).filter(({ request }) => request.tenant === name);
+    // What is in a process that takes no more keeps no room from anybody.
+    const open = this.processes.filter(({ isLeaving }) => !isLeaving);
+    const own = open.flatMap(({ runs }) => runs).filter(({ request }) => request.tenant === name);
     const heap = own.reduce((sum, one) => sum + shareOf(one), shareOf(run));
     return maxProcesses < maxRuns && own.length > 0 && heap > (maxProcesses * HEAP) / 2;
   }
@@ -504,18 +506,24 @@ class Round {
     if (!this.waiting.some(({ request }) => request.tenant === name)) this.waits.delete(name);
   }
 
-  /** Its next run has started or waits no more. If a process was kept for it, others start before the next one is. */
+  /**
+   * Its next run has started or waits no more. If a process was kept for it, others start before the next one is, and those
+   * that wait already come before it.
+   */
   hadTurn(name: string): void {
     if (this.turnOf !== name) return;
     this.turnOf = undefined;
     this.startsKept = this.started;
+    this.waits.delete(name);
+    this.begins(name);
   }
 
   /** While it waits. */
   cancel(run: Run): void {
     const { tenant } = run.request;
-    if (this.waiting.find(({ request }) => request.tenant === tenant) === run) this.hadTurn(tenant);
+    const isNext = this.waiting.find(({ request }) => request.tenant === tenant) === run;
     this.waiting.splice(this.waiting.indexOf(run), 1);
+    if (isNext) this.hadTurn(tenant);
     this.turns.withdraw(run);
     this.gone(run.request.tenant);
   }
@@ -946,6 +954,16 @@ test("a tenant whose turn it is keeps it when its process is gone, and `maxRuns`
   }
 });
 
+test("if the kept process is gone, the next one is kept for the same tenant, whoever is ahead of it", () => {
+  const { round, comes } = ofAll({ maxProcesses: 1 });
+  comes("a", 1700);
+  for (const tenant of ["y", "x"]) comes(tenant, 2048);
+  round.turns.kept = { tenant: round.turns.tenants.get("x")!, process: undefined };
+  const step = nextStep(round.rules, round.turns, new Set(round.processes));
+  assert.ok(step !== undefined && "keep" in step);
+  assert.deepEqual([step.keep.tenant.name, step.keep.process], ["x", round.processes[0]]);
+});
+
 test("a process stays kept if the run after the one it is kept for is cancelled", () => {
   const { round, comes, ends } = ofAll({ maxProcesses: 1, maxRuns: 6 });
   comes("a", 1700);
@@ -998,6 +1016,32 @@ test("a run that is cancelled when a process is kept for it does not make the ne
   round.cancel(round.waiting.find(({ request }) => request.tenant === "x")!);
   pass(6);
   assert.equal(round.turns.kept?.tenant.name, "y");
+});
+
+test("a tenant that cancels each run that a process is kept for does not keep the next tenant waiting", () => {
+  const { round, comes, ends } = ofAll({ maxProcesses: 1, maxRuns: 6 });
+  comes("a", 1700);
+  for (let i = 0; i < 3; i++) assert.equal(comes("x", 2048), undefined);
+  assert.equal(comes("n", 2048), undefined);
+  const order: string[] = [];
+  for (let i = 0; i < 3 * 6; i++) {
+    assert.ok(comes("small", 8) !== undefined);
+    ends("small");
+    const { kept } = round.turns;
+    if (kept === undefined) continue;
+    order.push(kept.tenant.name);
+    round.cancel(kept.tenant.next!);
+  }
+  assert.deepEqual(order, ["x", "n", "x"]);
+});
+
+test("where one tenant may have half, its runs in processes that take no more do not count", () => {
+  for (const is of ["leaving", "worn out"] as const) {
+    const rules = { maxRuns: 32, maxRunsPerTenant: 8, maxProcesses: 1, shared: true };
+    const { round, comes } = scene(rules, [{ runs: ["n", "n", "n", "n", "n"], is }]);
+    for (let i = 0; i < 6; i++) comes("n", 0, 0, 600);
+    assert.equal(round.running("n"), 5 + 2, is);
+  }
 });
 
 test("a run that gets a process of its own waits for no heap", () => {

@@ -95,15 +95,13 @@ export function broken(pool: Pool): string[] {
     must(tenant.running === 0, "a process is kept for a tenant that has a run at work");
   }
   let inLine = 0;
-  for (const [name, { waiting: own, next, running, turn, heapMiB }] of turns.tenants) {
+  for (const [name, { waiting: own, next, running, turn }] of turns.tenants) {
     for (const run of own) {
       waiting.add(run);
       must(run.request.tenant === name && run.process === undefined, "a run waits in the wrong place");
       must(next === run || next!.order < run.order, "a later run of a tenant is its next");
     }
-    const ownPlaced = [...placed.keys()].filter(({ request }) => request.tenant === name);
-    const placedOwn = ownPlaced.length;
-    must(heapMiB === ownPlaced.reduce((sum, run) => sum + shareOf(run), 0), "the runs of a tenant take another part of the heaps than is counted");
+    const placedOwn = [...placed.keys()].filter(({ request }) => request.tenant === name).length;
     // One whose thread goes on, and that still has its place, counts once.
     const goOn = processes.flatMap(({ state: { runs, staying } }) => [...staying].filter(([id]) => !runs.has(id)));
     const left = goOn.filter(([, { tenant }]) => tenant === name).length;
@@ -311,11 +309,7 @@ export function broken(pool: Pool): string[] {
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
-  // One whose runs have half of what all processes may have waits for its own, also for those in processes that take no more.
-  const mostOfOne = state.options.shared && maxProcesses < maxRuns ? (maxProcesses * HEAP_MIB) / 2 : Infinity;
-  const isAsked = [...turns.tenants.values()].some(({ next, running, heapMiB }) => {
-    return next !== undefined && running < maxRunsPerTenant && (heapMiB === 0 || heapMiB + shareOf(next) <= mostOfOne);
-  });
+  const isAsked = [...turns.tenants.values()].some(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
   must(taking + spares > 0 || placed.size >= maxRuns || !isAsked, "all processes take no more runs, and one waits for them");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
