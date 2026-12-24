@@ -82,7 +82,7 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Those of the last run, by their place in it: the next one often has the same. */
   #recent: Text[] = [];
   readonly #tenants = new Map<string, number>();
-  #lastTenant = 0;
+  readonly #tenantIds = new ObjectIds();
   #heapMiB = 0;
   /** Runs it was ever given. */
   #given = 0;
@@ -279,7 +279,7 @@ export class WorkerProcess implements ChildOwner, Place {
     let number = this.#tenants.get(name);
     if (number === undefined) {
       if (this.#tenants.size >= TENANTS) this.#forgetTenant();
-      number = this.#lastTenant = (this.#lastTenant % 0xffff_ffff) + 1;
+      number = this.#tenantIds.take();
       this.#tenants.set(name, number);
     }
     return number;
@@ -292,9 +292,10 @@ export class WorkerProcess implements ChildOwner, Place {
   #forgetTenant(): void {
     const here = new Set<string>();
     for (const run of this.#runs.values()) here.add(run.request.tenant);
-    for (const name of this.#tenants.keys()) {
+    for (const [name, number] of this.#tenants) {
       if (here.has(name)) continue;
       this.#tenants.delete(name);
+      this.#tenantIds.free(number);
       return;
     }
   }

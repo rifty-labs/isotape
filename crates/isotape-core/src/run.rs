@@ -112,7 +112,7 @@ impl Run {
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
     let account = Account::of(program.tenant);
-    let running = Running::accept(&program.limits, account, outlet)?;
+    let running = Running::accept(&program.limits, account, false, outlet)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(running, program)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -125,12 +125,14 @@ pub(crate) struct Running {
     pub(crate) output: SharedOutput,
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
+    is_setup: bool,
 }
 
 impl Running {
     pub(crate) fn accept(
         limits: &Limits,
         memory: Account,
+        is_setup: bool,
         outlet: impl Outlet,
     ) -> Result<Arc<Self>, Error> {
         limits.check()?;
@@ -141,6 +143,7 @@ impl Running {
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes)?,
             outlet: Box::new(outlet),
+            is_setup,
         }))
     }
 
@@ -159,7 +162,7 @@ impl Running {
         if let Some(finish) = self.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
             let outcome = match finish.stopped {
-                Some(_) => no_result(&finish),
+                Some(_) => self.no_result(&finish),
                 None => outcome,
             };
             self.complete(Ended::other(&mut body, outcome), &finish);
@@ -191,7 +194,7 @@ impl Running {
 
     fn end(&self, finish: &Finish) {
         let mut body = Vec::with_capacity(SMALL);
-        let ended = Ended::other(&mut body, no_result(finish));
+        let ended = Ended::other(&mut body, self.no_result(finish));
         self.complete(ended, finish);
         self.say_end(body);
     }
@@ -213,19 +216,19 @@ impl Running {
         // Under a lock that all runs share.
         malloc::uncounted(|| self.outlet.ended(body));
     }
-}
 
-/// The outcome of a run that did not come to its end, or never got as far as its program.
-pub(crate) fn no_result(finish: &Finish) -> Outcome<'_> {
-    if let Some(thrown) = &finish.thrown {
-        return Outcome::Error(thrown.as_text());
-    }
-    match (finish.stopped, finish.usage) {
-        (Some(Stop::Cancelled), _) => Outcome::Cancelled,
-        // Only the input was there to fill the memory.
-        (_, None) => Outcome::InputTooLarge,
-        (Some(Stop::Limit(limit)), Some(_)) => Outcome::Limit(limit.on_the_wire()),
-        (None, Some(_)) => unreachable!("a program that ran to its end has a result"),
+    /// The outcome of a run that did not come to its end, or never got as far as its code.
+    pub(crate) fn no_result<'f>(&self, finish: &'f Finish) -> Outcome<'f> {
+        if let Some(thrown) = &finish.thrown {
+            return Outcome::Error(thrown.as_text());
+        }
+        match (finish.stopped, finish.usage) {
+            (Some(Stop::Cancelled), _) => Outcome::Cancelled,
+            // Only the input was there to fill the memory. A setup has none.
+            (_, None) if !self.is_setup => Outcome::InputTooLarge,
+            (Some(Stop::Limit(limit)), _) => Outcome::Limit(limit.on_the_wire()),
+            (None, _) => unreachable!("code that ran to its end has a result"),
+        }
     }
 }
 
@@ -303,7 +306,7 @@ fn in_isolate(
     let started = arguments.and_then(|arguments| Some((arguments, control.attach(handle)?)));
     let Some(((input, host), started)) = started else {
         let finish = control.finish()?;
-        running.complete(Ended::other(&mut body, no_result(&finish)), &finish);
+        running.complete(Ended::other(&mut body, running.no_result(&finish)), &finish);
         return Some(body);
     };
 
@@ -332,7 +335,7 @@ fn in_isolate(
     watchdog::forget(running);
     let finish = finish?;
     let ended = match written {
-        _ if finish.is_early() => Ended::other(&mut body, no_result(&finish)),
+        _ if finish.is_early() => Ended::other(&mut body, running.no_result(&finish)),
         Ok(ended) => ended,
         Err(End::Error(error)) => Ended::other(&mut body, Outcome::Error(error.as_text())),
         Err(End::TooLarge) => {
@@ -642,6 +645,7 @@ mod tests {
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes).unwrap(),
             outlet: Box::new(Line(said)),
+            is_setup: false,
         });
         (running, hears)
     }
@@ -717,19 +721,43 @@ mod tests {
         });
         // A setup looks only at whether its end was early: it must not store what has not run.
         assert!(!began && finish.is_early());
-        assert!(matches!(no_result(&finish), Outcome::InputTooLarge));
-        let of_a_setup = crate::setup::early(&finish);
-        assert!(matches!(
-            of_a_setup,
-            Outcome::Limit(isotape_protocol::Limit::Memory)
-        ));
+        let (run, _) = running();
+        assert!(matches!(run.no_result(&finish), Outcome::InputTooLarge));
         let (began, finish) = with_6_mib_left(|scope, control| {
             let began = control.attach(scope.thread_safe_handle()).is_some();
             take(10 << 20);
             (began, control.finish().unwrap())
         });
-        let outcome = no_result(&finish);
+        let outcome = run.no_result(&finish);
         assert!(began && matches!(outcome, Outcome::Limit(isotape_protocol::Limit::Memory)));
+    }
+
+    /// A setup has no input, and the service takes no such answer for one.
+    #[test]
+    fn what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup() {
+        if !is_alone("what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup") {
+            return;
+        }
+        struct End(mpsc::Sender<Vec<u8>>);
+        impl Outlet for End {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self) {}
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body).unwrap();
+            }
+            fn broken(&self, _: Violation) -> ! {
+                unreachable!()
+            }
+        }
+        // As on the wire: the limit `memory`, and an input that is too large.
+        for (is_setup, outcome) in [(true, &[2, 0][..]), (false, &[4])] {
+            let (says_end, end) = mpsc::channel();
+            let limits = Limits::default();
+            Running::accept(&limits, Account::default(), is_setup, End(says_end))
+                .unwrap()
+                .lose();
+            assert!(end.recv().unwrap().starts_with(outcome), "{is_setup}");
+        }
     }
 
     /// The handles of an input count for the program: 8 MB for the first of these, 16 for the second. All

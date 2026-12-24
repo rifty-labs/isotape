@@ -124,13 +124,15 @@ test("a tenant with a run in the process keeps its number, however many others c
   for (const other of await Promise.all(others)) assert.equal(other.status, "cancelled");
   // The worker adds up what the programs of one tenant hold by this number.
   await run("a");
+  // The oldest of the others was forgotten in its place.
+  await run("other 0");
   end();
   await result;
-  assert.deepEqual(take().tenants, [1, 1]);
-  // Nothing runs, so all can be forgotten: the oldest goes for each new one.
+  assert.deepEqual(take().tenants, [1, 1, 10_003]);
+  // Nothing runs, so it can go too.
   await run("one more");
   await run("a");
-  assert.deepEqual(take().tenants, [10_003, 10_004]);
+  assert.deepEqual(take().tenants, [10_004, 10_005]);
 });
 
 test("a process keeps 8 MiB of texts; the one not used for longest leaves first and comes back", time, async (t) => {

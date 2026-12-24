@@ -130,8 +130,8 @@ export class Setup implements ChildOwner {
           case "memory":
             return [
               `The setup reached a memory limit: \`limits.heapMiB\` is ${heapMiB}, \`limits.buffersMiB\` is ${buffersMiB}. ` +
-                "Raise the one it needs. If neither helps, it reached the 256 MiB that V8 may use to work, which are " +
-                "fixed: let the setup do less.",
+                "Raise the one it needs. If that does not help, it reached a bound that is fixed, such as the 256 MiB " +
+                "V8 may use to work: let the setup do less at once.",
             ];
           case "cpu":
             return [`The setup reached \`limits.cpuMs\`, which is ${cpuMs}. Raise it, or let the setup do less.`];

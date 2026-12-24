@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 
-use crate::control::{Control, Finish, Stop};
+use crate::control::{Control, Finish};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
 use crate::malloc::{self, Account};
@@ -67,7 +67,7 @@ impl Setup {
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
-    let running = Running::accept(&setup.limits, Account::default(), outlet)?;
+    let running = Running::accept(&setup.limits, Account::default(), true, outlet)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(&setup, &running)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -115,7 +115,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     };
     let mut body = Vec::new();
     let outcome = match &left {
-        _ if finish.is_early() => early(&finish),
+        _ if finish.is_early() => running.no_result(&finish),
         Left::State => {
             let stored = engine::while_doing(CANNOT_KEEP, || {
                 let blob = isolate.into_blob();
@@ -154,14 +154,6 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     running.say_end(body);
     isolate.abandon();
     std::mem::forget(share);
-}
-
-/// As [`run::no_result`], but a setup has no input that could be too large.
-pub(crate) fn early(finish: &Finish) -> Outcome<'_> {
-    match finish.stopped {
-        Some(Stop::Limit(limit)) => Outcome::Limit(limit.on_the_wire()),
-        _ => run::no_result(finish),
-    }
 }
 
 /// V8 writes a state into a buffer that doubles when it is full, and its allocator ends the process

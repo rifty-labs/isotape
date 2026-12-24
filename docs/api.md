@@ -670,9 +670,9 @@ const result = await isotape.run({
   `ISOTAPE_BAD_OPTION` with the least that works. Loading the copy happens before the program starts: it
   counts toward no time limit, and `usage` does not show it. V8 needs working memory for it, on top of those limits
   and for each run that starts. For a few large strings, arrays of whole numbers and `ArrayBuffer`s that is less
-  than 1 MiB. For many small things it goes by their number: for millions of small objects, arrays or numbers we
-  measured up to 4 times the size of the state while it loads, and up to twice the size, for small
-  `ArrayBuffer`s, that stay until the run ends or the program lets go of them.
+  than 1 MiB. For many small things it goes by their number. The most we measured while a state loads was 4.3 times
+  its size, for 4 million empty arrays. The most that stayed afterwards was 2.1 times its size, for 260,000
+  `ArrayBuffer`s of one byte.
 - What setup computes from the clock or from randomness is the same in every run: a key from
   `crypto.getRandomValues` too, and every tenant can read it. The functions themselves (`Date.now`, `Math.random`,
   `performance.now`, `crypto.getRandomValues`) work afresh in each run, also where setup kept a reference. So
@@ -889,7 +889,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; split an array or object of 16 million entries and more |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
