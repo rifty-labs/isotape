@@ -10,6 +10,8 @@ FROM ${BASE}
 COPY --from=node /usr/local/bin /usr/local/bin
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=node /opt /opt
+# On Alpine, what people add there for programs that need glibc. It puts a file where glibc has its loader.
+RUN ! command -v apk || apk add --no-cache gcompat
 USER 1000:1000
 ENV HOME=/tmp
 WORKDIR /tmp

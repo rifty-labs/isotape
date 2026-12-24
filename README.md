@@ -20,7 +20,7 @@ npm install isotape
 (Not yet: nothing is published.) It needs one of
 
 - **Linux on x64** with glibc 2.28 and kernel 4.18 or newer: Debian 10, Ubuntu 20.04, RHEL 8 and what came after them.
-  Alpine has another C library and does not work. Docker's default settings are enough;
+  Alpine has another C library and does not work, with `gcompat` neither. Docker's default settings are enough;
 - **macOS 15.8** or newer on Apple silicon;
 
 and Node 24 from 24.14.1 on, or 25.8.2 or newer. With an older Node a program can choose strings that make your

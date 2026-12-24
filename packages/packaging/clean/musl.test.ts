@@ -11,11 +11,11 @@ after(() => registry.close());
 
 // Some leave the package for glibc out here and some install it. The error is the same.
 for (const manager of MANAGERS) {
-  test(`${manager.name} on Alpine: the error names glibc and what to take instead`, async () => {
+  test(`${manager.name} on Alpine with gcompat: the error names glibc and what to take instead`, async () => {
     const project = newProject(manager, registry.url);
     await project.does(...manager.add);
     project.write("try.js", TRY);
     const { output } = await project.run([...(manager.node ?? ["node"]), "try.js"]);
-    assert.match(output, /^ISOTAPE_UNSUPPORTED_PLATFORM: The isotape worker needs glibc.*node:24-slim/);
+    assert.match(output, /^ISOTAPE_UNSUPPORTED_PLATFORM: The isotape worker needs glibc, and this Node is built for musl.*node:24-slim/);
   });
 }

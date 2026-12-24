@@ -1,4 +1,5 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { Buffer } from "node:buffer";
+import { accessSync, closeSync, constants, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { cpus } from "node:os";
 import { dirname, join } from "node:path";
@@ -59,11 +60,14 @@ function builtHere(): string {
 /** The worker of the platform package that belongs to the isotape package in which `from`, a module, lies. */
 export function installed(worker: WorkerPackage, from: string): string {
   const { name, loader } = worker;
-  if (loader !== undefined && !existsSync(loader)) {
-    throw unsupported(
-      `The isotape worker needs glibc, and this system has no ${loader}.`,
-      "Alpine has musl instead: take an image with Debian, such as node:24-slim.",
-    );
+  if (loader !== undefined) {
+    const missing = isForMusl(process.execPath) ? "this Node is built for musl" : !existsSync(loader) && `this system has no ${loader}`;
+    if (missing) {
+      throw unsupported(
+        `The isotape worker needs glibc, and ${missing}.`,
+        "Alpine has musl, and adding gcompat there is not enough: take an image with Debian, such as node:24-slim.",
+      );
+    }
   }
   const { version } = manifest(fileURLToPath(new URL("../package.json", from)));
   const wanted = `isotape ${version} needs the package ${name} ${version}`;
@@ -92,10 +96,30 @@ export function installed(worker: WorkerPackage, from: string): string {
   return file;
 }
 
+/**
+ * Whether the loader of musl starts a program: the path of its loader stands near its beginning. The loader of glibc may
+ * be there all the same, from `gcompat`. `process.report` knows it too, but waits for every busy thread of the service.
+ */
+function isForMusl(program: string): boolean {
+  const start = Buffer.alloc(4096);
+  try {
+    const file = openSync(program, "r");
+    try {
+      readSync(file, start);
+    } finally {
+      closeSync(file);
+    }
+  } catch {
+    return false; // It may be executed and not read. That is no reason to refuse.
+  }
+  return start.includes("/ld-musl-");
+}
+
 const INSTALL =
   "Optional packages were left out, or node_modules or the lockfile comes from another system or version. " +
-  "Run: npm install --include=optional. If this error stays, delete node_modules and the lockfile first. " +
-  "With pnpm or yarn, install without --no-optional or --ignore-optional.";
+  "Run: npm install --include=optional. With pnpm: pnpm install. With yarn 1: yarn install --force. " +
+  "With yarn 4: yarn install. If supportedArchitectures is set for pnpm or yarn, this system has to be in it. " +
+  "If this error stays, delete node_modules and the lockfile first.";
 
 function manifest(file: string): { readonly version: string } {
   return JSON.parse(readFileSync(file, "utf8"));

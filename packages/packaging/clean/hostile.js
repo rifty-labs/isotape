@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { Isotape } from 'isotape';
 
-const isotape = new Isotape();
+const ALL = 16; // The heaps of 20 fit into one process.
+const isotape = new Isotape({ maxRunsPerTenant: ALL });
 const run = (code, more) => isotape.run({ tenant: 'attacker', code, ...more });
 
 const loop = await run('export default () => { for (;;); }', { limits: { cpuMs: 200 } });
@@ -12,10 +13,18 @@ assert.equal(loop.limit, 'cpu', JSON.stringify(loop));
 const memory = await run('export default () => { const all = []; for (;;) all.push(new Array(1000).fill(all.length)); }');
 assert.equal(memory.limit, 'memory', JSON.stringify(memory));
 
-// Many at once. With more threads the C library asks the system other questions, and the sandbox has to know them all.
-const many = await Promise.all(
-  Array.from({ length: 24 }, (_, i) => run(`export default () => { const end = Date.now() + 300; while (Date.now() < end) 'x'.repeat(${i}); return ${i}; }`)),
-);
+// Many at once: none goes on before all are there, and then all make garbage. Threads that get in each other's way ask the
+// system for things a single one does not, and the sandbox has to know them all.
+const busy = `export default async (i, host) => {
+  await host.meet();
+  const kept = [];
+  for (let n = 0; n < 200_000; n++) kept[n % 1000] = new Array(100).fill(n);
+  return i;
+}`;
+const met = Promise.withResolvers();
+let here = 0;
+const host = { meet: () => (++here === ALL && met.resolve(), met.promise) };
+const many = await Promise.all(Array.from({ length: ALL }, (_, i) => run(busy, { input: i, host, limits: { cpuMs: 10_000 } })));
 assert.deepEqual(many.map((result) => result.value), [...many.keys()], JSON.stringify(many.find(({ status }) => status !== 'ok')));
 
 const way = "export default () => [].constructor.constructor('return [typeof process, typeof require]')()";

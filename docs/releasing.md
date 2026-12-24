@@ -51,8 +51,8 @@ first example of the packed README and a few hostile programs.
 | Row | Machine | Expected |
 |---|---|---|
 | `installs` | Debian 12: npm, npm with `--ignore-scripts`, pnpm, yarn 1, yarn 4 with node_modules and with Plug'n'Play | runs |
-| `refuses` | the same, optional packages left out, or node_modules made for a Mac | the error names the package, and its command mends it |
-| `musl` | Alpine | the error names glibc |
+| `refuses` | the same, optional packages left out, or node_modules or yarn's settings made for a Mac | the error names the package, and its command mends it |
+| `musl` | Alpine with `gcompat` | the error names glibc |
 | `old-glibc`, `new-glibc` | see above | runs |
 | `old-kernel` | see above. Needs `/dev/kvm` | runs |
 | `hardened` | no capabilities, no new privileges, read-only files | runs |

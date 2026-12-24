@@ -26,9 +26,9 @@ for (const [name, install, mend] of without) {
     project.write("try.js", TRY);
     const said = await project.does("node", "try.js");
     assert.match(said, /^ISOTAPE_BROKEN_INSTALL: isotape \S+ needs the package @isotape\/linux-x64-gnu \S+, and it is not/);
-    assert.match(said, /npm install --include=optional/);
+    assert.ok(said.includes(mend.join(" ")), said);
     await project.does(...mend);
-    assert.equal(await project.does("node", "try.js"), "no error\n");
+    assert.equal(await project.does("node", "try.js", "run"), "no error\n");
   });
 }
 
@@ -38,5 +38,19 @@ test("npm, node_modules of a Mac: the error names the missing package, and what 
   project.write("try.js", TRY);
   assert.match(await project.does("node", "try.js"), /^ISOTAPE_BROKEN_INSTALL: .*@isotape\/linux-x64-gnu/);
   await project.does("npm", "install", "--include=optional");
-  assert.equal(await project.does("node", "try.js"), "no error\n");
+  assert.equal(await project.does("node", "try.js", "run"), "no error\n");
+});
+
+test("yarn 4, set to install for a Mac only: the error says so, and what it says helps", async () => {
+  const yarn = manager("yarn 4, node_modules");
+  const project = newProject(yarn, registry.url);
+  const settings = yarn.files!(registry.url)[".yarnrc.yml"]!;
+  project.write(".yarnrc.yml", `${settings}\nsupportedArchitectures: { os: [darwin], cpu: [arm64] }\n`);
+  await project.does(...yarn.add);
+  project.write("try.js", TRY);
+  const said = await project.does("node", "try.js");
+  assert.match(said, /^ISOTAPE_BROKEN_INSTALL: .*With yarn 4: yarn install\. If supportedArchitectures is set/);
+  project.write(".yarnrc.yml", settings);
+  await project.does("yarn", "install");
+  assert.equal(await project.does("node", "try.js", "run"), "no error\n");
 });
