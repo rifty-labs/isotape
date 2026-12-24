@@ -156,6 +156,11 @@ What the baseline does:
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in
   `src/main.rs`; the hash is in the result.
+- **The sources it says.** Cargo goes by the times of files: a source dated before the last build, as `cp -a` or
+  `rsync -a` can bring it, is not built again. So a measurement removes what was built of isotape and of the
+  harness, builds both, and the new harness takes over from the one that `cargo run` started. Only what comes
+  before that, the look at the machine and the build itself, can still be old, and so can all that `check`
+  runs. `touch` the files if you have copied them that way.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
   version, pointer compression and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
   about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. The
@@ -170,6 +175,11 @@ What the baseline does:
 the V8 version, its features and flags, the processor, the operating system, how much was measured and what
 counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
 of their own. `src/report.rs` describes the fields; `src/format-3.json` is an example with invented numbers.
+
+Up to #102 a debug build of the harness started the engines; now it is a release build. Its own work counts in one
+place: in `first-run`, on every line but `isotape from Node`, the clock starts just before the harness starts the
+process. Do not compare those lines with figures from before. All other times are taken inside the engines, which
+have always been release builds.
 
 ## Add to it
 
