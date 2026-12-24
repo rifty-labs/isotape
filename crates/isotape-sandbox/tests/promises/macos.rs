@@ -133,6 +133,7 @@ unsafe extern "C" {
     fn notify_post(name: *const c_char) -> u32;
     fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
     fn notify_check(token: c_int, came: *mut c_int) -> u32;
+    fn notify_get_state(token: c_int, state: *mut u64) -> u32;
     fn sandbox_check(process: c_int, act: *const c_char, about: c_int, ...) -> c_int;
     fn bootstrap_look_up(launchd: u32, name: *const c_char, port: *mut u32) -> c_int;
     static bootstrap_port: u32;
@@ -522,8 +523,14 @@ fn victim(args: &[String]) {
     }
     say("ready");
     wait_for_test();
-    // SAFETY: as above.
-    assert_eq!(unsafe { notify_check(token, &mut came) }, 0);
+    // Who posts does not wait for the service, which takes one message after the other. Its answer to this
+    // question comes after all that was posted before, so none can still be on its way.
+    let mut state = 0;
+    // SAFETY: as above, and `state` is alive.
+    unsafe {
+        assert_eq!(notify_get_state(token, &mut state), 0);
+        assert_eq!(notify_check(token, &mut came), 0);
+    }
     say(if came == 0 {
         "heard nothing"
     } else {
