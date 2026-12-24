@@ -3,15 +3,15 @@
 **There is no release of isotape yet.** Nothing is published on npm. The newest code is on the branch `main`, and holes are
 mended there.
 
-## Report a hole in private
+## Report a hole
 
-Please do not open an issue for a new hole: everybody can read issues. On the page of this repository, open the tab with the
-shield, **Security and quality**, and choose **Report a vulnerability**. Say what a program can do and how to see it; a
-small program that shows it helps most. The report is not public: GitHub shows it to you, to those who run
-this repository and to people they ask for help.
+Everybody can read the issues here, and there is no private form. So please do it in two steps:
 
-If you do not see that button, private reports are not switched on yet. Then open an issue that asks us to do that, and
-write nothing about the hole. Send the report when the button is there.
+1. [Open an issue](https://github.com/rifty-labs/isotape/issues/new) that says only that you have found a hole, and in which
+   part of isotape: for example the sandbox, a limit, or what goes between the service and a worker. Write nothing about how
+   it works, and add no program that shows it.
+2. We answer there how to send us the rest. The rest is what a program can do and how to see it; a small program that shows
+   it helps most. It does not go into the issue.
 
 ## What counts as a hole
 
