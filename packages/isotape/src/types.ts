@@ -6,9 +6,16 @@ export interface IsotapeOptions {
   readonly placement?: 'process-per-tenant' | 'shared-process';
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
-  /** Programs of one tenant running at once. Others wait. At least 1. Default 8. */
+  /**
+   * Programs of one tenant running at once, with those that have ended for you but do not stop. Others wait. At least 1.
+   * Default 8.
+   */
   readonly maxRunsPerTenant?: number;
-  /** Worker processes for programs, busy and idle together; and as many more for setups. At least 1. Default 64. */
+  /**
+   * Worker processes that take programs, busy and idle together. At least 1. Default 64. Not a bound for all: old ones
+   * may still be finishing. All together are at most the larger of `maxProcesses` and `maxRuns + 1`, and `maxProcesses`
+   * more while setups run.
+   */
   readonly maxProcesses?: number;
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;

@@ -131,7 +131,9 @@ fn a_thread_that_goes_on_after_its_limit_has_an_end() {
         cpu_ms: SHORT,
         ..Job::script("while (true) [].indexOf.call({ length: 2 ** 33 }, 1, 2 ** 33 - 2 ** 30)")
     });
-    service.end_of(endless).assert_limit("cpu");
+    let ended = service.end_of(endless);
+    ended.assert_limit("cpu");
+    assert!(ended.stays);
     service.leaving();
     service.answer(&call, &string("go on"));
     service.end_of(beside).assert_value("\"finished\"");
@@ -158,7 +160,9 @@ fn of_two_lost_programs_the_first_is_the_reason() {
     service.end_of(first).assert_limit("memory");
     service.leaving();
     service.answer(&call, &string("go on"));
-    service.end_of(second).assert_limit("wall");
+    let ended = service.end_of(second);
+    ended.assert_limit("wall");
+    assert!(ended.stays, "the process says only once that it is leaving");
     assert_lost(&service.close(), 0, ARRAY_TOO_LONG);
 }
 

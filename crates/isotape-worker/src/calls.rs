@@ -31,6 +31,8 @@ struct Held {
     /// The end was sent. A thread that did not stop in time may still call, and by then the id may be
     /// another run's.
     has_ended: bool,
+    /// The thread of the run is back, and its end was not sent yet.
+    is_back: bool,
     calls: Vec<u32>,
     /// Their messages, each a frame.
     frames: Vec<u8>,
@@ -169,8 +171,27 @@ impl Calls {
                 self.worker.outbox.send(Kind::Ended, self.run, &mut body);
             }
         }
+        if held.is_back {
+            self.send_back();
+        }
         drop(open);
         drop(run);
+    }
+
+    /// The thread is back. Its end is said by another thread, which may be slower.
+    pub fn back(&self) {
+        let mut held = self.held();
+        held.is_back = true;
+        if held.has_ended {
+            self.send_back();
+        }
+    }
+
+    /// After the end. The service gives the id to no other run before this.
+    fn send_back(&self) {
+        self.worker
+            .outbox
+            .send(Kind::Back, self.run, &mut Vec::new());
     }
 }
 
@@ -286,7 +307,7 @@ mod tests {
             while let Some(header) = reader.next_frame().unwrap() {
                 assert_eq!(header.id, RUN);
                 let body = reader.body(header, u32::MAX).unwrap().unwrap();
-                messages.push((header.kind, body[0]));
+                messages.push((header.kind, body.first().copied().unwrap_or(0)));
             }
             writes.push(messages);
         }
@@ -365,6 +386,31 @@ mod tests {
             line.call(3, &mut vec![3; length]);
             line.taken(TAKEN_STEP);
             assert_eq!(writes(&mut pipe), [[]; 0], "{length} bytes, waits: {waits}");
+        }
+    }
+
+    /// The end of a program whose thread is late is said by another thread, and that may be slower than the late one.
+    #[test]
+    fn a_thread_is_back_after_the_end_in_any_case() {
+        const BACK: u16 = Kind::Back as u16;
+        for is_first in [true, false] {
+            let (worker, mut pipe) = worker();
+            let line = Line(Arc::new(Calls::new(worker, RUN)));
+            if is_first {
+                line.back();
+                assert!(
+                    writes(&mut pipe).is_empty(),
+                    "nobody knows yet that it was late"
+                );
+            }
+            line.ended(vec![9]);
+            if !is_first {
+                assert_eq!(writes(&mut pipe), [[(Kind::Ended as u16, 9)]]);
+                line.back();
+            }
+            let ended = is_first.then_some(vec![(Kind::Ended as u16, 9)]);
+            let expected: Vec<_> = ended.into_iter().chain([vec![(BACK, 0)]]).collect();
+            assert_eq!(writes(&mut pipe), expected);
         }
     }
 
