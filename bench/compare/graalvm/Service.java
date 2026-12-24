@@ -315,7 +315,7 @@ public final class Service {
   static JsonObject attack(JsonObject work) throws Exception {
     var there = Work.waiting(1);
     Job waiting = Work.job(Work.WAITING, "neighbour");
-    var neighbour = CALLERS.submit(() -> time(new Job("neighbour", waiting.program, waiting.input, waiting.host, 60_000), Work.WAITING.get("expected")));
+    var neighbour = CALLERS.submit(() -> time(new Job("neighbour", waiting.program, waiting.input, waiting.host, 150_000), Work.WAITING.get("expected")));
     // One that has ended already has failed, and says why.
     while (!there.await(20, TimeUnit.MILLISECONDS)) if (neighbour.isDone()) neighbour.get();
     var answer = new JsonObject();

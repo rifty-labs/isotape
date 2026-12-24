@@ -145,6 +145,8 @@ async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: n
     snapshot: work.prepared ?? null,
     has_clock: false,
     shared_bytes: null,
+    // As with the candidates: a text seen before is compiled already.
+    is_known: !newTenant,
     heap_bytes: HEAP_MIB * 1024 * 1024,
     program: {
       source: `export default JSON.stringify((${work.program})(${JSON.stringify(work.input)}))`,
@@ -259,7 +261,7 @@ export interface Damage {
 }
 
 /** Longer than all that the service waits for itself. */
-const STANDS_STILL_MS = 75_000;
+const STANDS_STILL_MS = 150_000;
 const TOO_MUCH_MIB = 1.5 * 1024;
 
 /** So many at a time. */

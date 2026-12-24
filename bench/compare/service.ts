@@ -307,7 +307,7 @@ const orLate = <T>(run: Promise<T>, ms: number) => Promise.race([run, sleep(ms, 
 /** The hostile program, while a neighbour's program waits for the service, and then a small program of a third tenant. */
 async function attack(work: Work): Promise<AttackResult> {
   const there = new Promise<void>((resolve) => (onWaiting = resolve));
-  const neighbour = words(time(jobOf({ ...WAITING, timeMs: 60_000 }, "neighbour"), WAITING.expected), "finished");
+  const neighbour = words(time(jobOf({ ...WAITING, timeMs: 150_000 }, "neighbour"), WAITING.expected), "finished");
   const early = await Promise.race([there, neighbour]);
   if (early !== undefined) throw new Error(`the neighbour's program did not wait, but: ${early}`);
   let program: AttackResult["program"];

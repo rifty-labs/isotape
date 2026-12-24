@@ -18,6 +18,9 @@ pub struct Scenario {
     /// The program calls `performance.now()`: milliseconds on a clock that never goes back.
     pub has_clock: bool,
     pub shared_bytes: Option<SharedBytes>,
+    /// Every run is one of the same text, and the engine may start from what V8 compiled in the runs before. If
+    /// not, V8 compiles the text in each run, as in the first of a program.
+    pub is_known: bool,
     /// The JavaScript heap a program may use.
     pub heap_bytes: usize,
     pub program: Program,
@@ -86,6 +89,7 @@ pub fn all() -> Vec<Scenario> {
         snapshot: None,
         has_clock: false,
         shared_bytes: None,
+        is_known: false,
         heap_bytes: 128 * 1024 * 1024,
         program: program(source, result),
     };
@@ -133,6 +137,15 @@ pub fn all() -> Vec<Scenario> {
             &function,
             include_str!("../scenarios/price-order.result.json"),
         ),
+        Scenario {
+            is_known: true,
+            ..run(
+                "function-again",
+                "the same function, called many times before",
+                &function,
+                include_str!("../scenarios/price-order.result.json"),
+            )
+        },
         run(
             "hot-functions",
             "program that runs until V8 compiles its hot functions",

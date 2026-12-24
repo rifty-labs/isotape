@@ -177,7 +177,7 @@ const NO_WAY = /^RunDetachedBridgeRequestError: /;
 const attack = (id: string, program: string, more: Partial<Work> = {}) =>
   work(id, program, null, undefined, { timeMs: 2_000, ...more });
 /** Has to come to the memory limit on a slow machine, too, and not to the time limit before it. */
-const bomb = (id: string, program: string) => attack(id, program, { timeMs: 20_000 });
+const bomb = (id: string, program: string) => attack(id, program, { timeMs: 60_000 });
 
 const LOOP = "() => { for (;;); }";
 

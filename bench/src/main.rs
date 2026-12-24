@@ -498,6 +498,8 @@ fn check() -> Result<(), String> {
             let mut engine = Engine::start(&programs, side.engine, &scenario)?;
             match scenario.measure {
                 Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
+                // A known program starts from what V8 compiled in the third run at the latest.
+                _ if scenario.is_known => engine.samples(4).map(drop)?,
                 _ => engine.samples(1).map(drop)?,
             }
             let identity = engine.identity()?;
