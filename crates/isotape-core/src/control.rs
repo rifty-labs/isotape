@@ -72,7 +72,7 @@ impl Grace {
 const OFTEN: Duration = Duration::from_millis(5);
 
 /// 584 years fit.
-fn nanos(time: Duration) -> u64 {
+pub(crate) fn nanos(time: Duration) -> u64 {
     time.as_nanos() as u64
 }
 

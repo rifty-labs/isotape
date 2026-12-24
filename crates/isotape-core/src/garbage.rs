@@ -20,11 +20,12 @@
 //! **Each tenant by itself:** with one [`MARK`] for the process, a tenant that holds much and only waits would make every
 //! neighbour collect for as long as that works.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::allocator::Budget;
+use crate::control::nanos;
 use crate::run::Running;
 use crate::watchdog;
 
@@ -65,8 +66,8 @@ pub(crate) struct Garbage {
     /// What was left after the last full collection, or the least that was seen since. V8 frees buffers on a thread of its
     /// own after a collection.
     left: AtomicUsize,
-    /// It has had a full collection that was [`SLOW`].
-    is_slow: AtomicBool,
+    /// How many nanoseconds its longest full collection took, see [`SLOW`].
+    longest: AtomicU64,
     /// What it held when it last had news for the watchdog, or less if it has held less since.
     told: AtomicUsize,
 }
@@ -93,7 +94,7 @@ impl Garbage {
     /// collection. On the thread of the program.
     pub(crate) fn collected(&self, heap: usize, full: Option<Duration>) {
         if let Some(took) = full {
-            self.is_slow.fetch_or(took > SLOW, Ordering::Relaxed);
+            self.longest.fetch_max(nanos(took), Ordering::Relaxed);
             self.is_left(heap);
             // Others may have some too.
             watchdog::news();
@@ -127,6 +128,12 @@ impl Garbage {
         has
     }
 
+    /// And forgets it.
+    #[cfg(test)]
+    pub(crate) fn take_longest(&self) -> Duration {
+        Duration::from_nanos(self.longest.swap(0, Ordering::Relaxed))
+    }
+
     fn holds(&self) -> usize {
         self.heap.load(Ordering::Relaxed) + self.in_buffers()
     }
@@ -136,8 +143,8 @@ impl Garbage {
         let holds = self.holds();
         let left = self.left.fetch_min(holds, Ordering::Relaxed).min(holds);
         let garbage = holds - left;
-        let is_long =
-            self.heap.load(Ordering::Relaxed) > LARGEST || self.is_slow.load(Ordering::Relaxed);
+        let is_long = self.heap.load(Ordering::Relaxed) > LARGEST
+            || self.longest.load(Ordering::Relaxed) > nanos(SLOW);
         if garbage >= WORTH.max(left) && !is_long {
             garbage
         } else {

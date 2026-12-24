@@ -90,8 +90,9 @@ pub(crate) fn wake() {
 /// Somebody holds much more than before, or has collected its garbage.
 static NEWS: AtomicBool = AtomicBool::new(false);
 
-/// Looks for garbage soon. Like [`wake`], but however often it is called, the thread does not look more often than [`OFTEN`]: a
-/// program can take and give back memory without end, and nobody pays for the looks.
+/// Looks for garbage soon. Like [`wake`], but however often it is called, it wakes the thread at most twice in each
+/// [`OFTEN`], to take the news and to hear that there is more: a program can take and give back memory without end, and nobody
+/// pays for the looks.
 pub(crate) fn news() {
     if !NEWS.swap(true, Ordering::Release) {
         wake();
@@ -200,6 +201,7 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
 mod tests {
     use super::*;
 
+    /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.
     #[test]
     fn news_without_end_is_heard_now_and_then_and_none_is_lost() {
         let (news, mut heard, now) = (AtomicBool::new(true), Heard::default(), Instant::now());

@@ -238,15 +238,17 @@ fn a_program_that_takes_and_gives_back_does_not_wake_the_watchdog_each_time() {
 
 /// It hears that only after the collections, and has a second for it among strangers. Else its thread is lost, and with it
 /// the process: `Line::leaving`. The arrays, one inside the other, come in one step, so nobody asks for less of them. V8 cannot
-/// share the work of such a chain between its threads.
+/// share the work of such a chain between its threads. There are only as many as take a tenth of that second or less: most of what the
+/// program holds is in the buffers.
 #[test]
 fn a_program_that_is_stopped_while_it_collects_keeps_its_thread() {
     let _alone = alone();
     let beside = Actor::start(2, "await host.go(); return 1");
     let call = beside.waits();
     let before = collected();
-    let program = "const N = 3e6, chain = JSON.parse('['.repeat(N) + ']'.repeat(N));
-        for (;;) if (chain.length === 0) return 1";
+    let program = "const buffers = Array.from({ length: 60 }, () => new ArrayBuffer(1e6));
+        const N = 1e6, chain = JSON.parse('['.repeat(N) + ']'.repeat(N));
+        for (;;) if (chain.length + buffers.length === 0) return 1";
     let stopped = Actor::of(1024 * MIB, 1, program, Program::among_strangers);
     while collected() == before {
         assert!(!stopped.has_ended());

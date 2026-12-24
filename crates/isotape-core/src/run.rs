@@ -1960,6 +1960,14 @@ pub(crate) mod tests {
             let script = counts::script(scope, code, &origin).unwrap();
             script.run(scope).unwrap();
         }
+        // How long one takes, and no more: a program with a long one is not asked again.
+        let garbage = &running.control.garbage;
+        garbage.take_longest();
+        let began = Instant::now();
+        isolate.low_memory_notification();
+        let (took, all) = (garbage.take_longest(), began.elapsed());
+        assert!(took > Duration::ZERO && took <= all, "{took:?} of {all:?}");
+
         let clock = ThreadClock::of_this_thread();
         let (began, worked) = (clock.now(), running.control.worked(clock));
         while clock.now() - began < Duration::from_millis(100) {
