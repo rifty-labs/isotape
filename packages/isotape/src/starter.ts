@@ -204,7 +204,7 @@ class StarterProcess {
     } else if ("ended" in message) {
       const { ended, code, signal, memory } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : outOfControl(memory));
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory));
       asker.failed(NO_ROOM, undefined);
     } else if ("unavailable" in message) {
       // Its end follows.
@@ -282,13 +282,12 @@ function closeAll(files: readonly number[]): void {
   for (const file of files) closeSync(file);
 }
 
-/** No limit of a program: each has kept its own, unless one has broken out. */
-function outOfControl(bytes: number): string {
-  const mib = Math.round(bytes / 2 ** 20);
+/** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
+function shortOfMemory(bytes: number): string {
   return (
-    `It was out of control: macOS counts ${mib} MiB of memory for it, more than a worker process may have while the machine is short of it. ` +
-    "If no program has broken out, its runs had too much together: their limits, and shared bytes once for each run. " +
-    "Lower `maxRuns` or the limits: docs/api.md, \"Placement\"."
+    `The machine is short of memory, and macOS counts ${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
+    "That need not be the fault of its programs: something else may have filled the machine, and shared bytes count once for each run. " +
+    "A repeat may succeed. If this comes again, lower `maxRuns` or the limits: docs/api.md, \"Placement\"."
   );
 }
 

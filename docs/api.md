@@ -408,10 +408,11 @@ call open and wait for the time to run out. Do not bill anybody on them.
   the default placement.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
-  system or, [on macOS](#macos), isotape ended it for its memory. Or the [starter](#life-cycle) ended: then `reason` says so,
-  and no program is to blame. In
+  system ended it. Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
+  ended it because a [Mac was short of memory](#macos): then `reason` says that too, something else may have filled the
+  machine, and a repeat may succeed. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
-  `alone: true` says that it was no other program.
+  `alone: true` says that it was no other program in that process.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
   Repeat it only if they can bear a second call, and only once: a program that crashes its process does so
   every time.
@@ -851,7 +852,8 @@ next `input`.
   needs no root and no user namespaces. On Linux it is a filter on system calls (seccomp) that a process
   puts on itself, which ordinary containers allow, and the [starter](#life-cycle) locks itself too, as far as
   its work allows. On macOS it is the one browsers use there, and
-  [weaker](#macos) than on Linux. Where a lock cannot be set up, `run` rejects
+  [weaker](#macos) than on Linux. Also, code that has broken out of V8 can use up the memory of a Mac: it can hide it from
+  the [last resort](#macos) there. On Linux a memory limit of your container stops that. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
@@ -908,15 +910,16 @@ network, new programs, reading or signalling other processes. It is weaker in th
   kernel ends every worker with the starter.
 - **The starter has no lock of its own**, because a process that starts from inside a sandbox cannot set up its own.
   It runs no program and reads nothing a program has written. On Linux it is locked as far as its work allows.
-- **Memory of a process that is out of control.** The starter looks at the memory of each worker four times a second,
+- **A last resort against a process that takes too much memory.** The starter looks at the memory of each worker four times a second,
   but not while your service stands still with many starts under way. It ends one that has more than half of what the
   machine has, if macOS also reports that the machine is short of memory. The runs in it resolve `'lost'`, a
-  `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says "It was out of control". This is a last resort, not a
+  `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says "The machine is short of memory". It is no
   limit to plan with: use [`limits`](#limits) for that, and see [Placement](#placement) for honest runs that have much
   together. Until macOS reports it, a process can have more, and
   many processes together can have more than the machine has. On Linux nobody looks yet: there only a limit of the
   container holds, if you set one.
-- **Code that has broken out of V8 can hide memory from this.** No program inside V8 can. But code that runs natively in
+- **Code that has broken out of V8 can hide memory from this,** with one call. So this helps against code that takes much
+  without care, not against code that knows of it. No program inside V8 can. But code that runs natively in
   the worker process can put memory where no number of the system's shows it, and so fill the memory of the machine
   until the system or you step in ([#101](https://github.com/rifty-labs/isotape/issues/101)). If your service has to
   exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.

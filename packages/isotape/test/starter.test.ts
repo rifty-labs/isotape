@@ -295,7 +295,7 @@ const onMac = { ...time, skip: process.platform !== "darwin" && "nobody looks at
 /** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
 const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400 '${level}'`), workerBinary());
 
-test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason is no limit of a program", onMac, async (t) => {
+test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", onMac, async (t) => {
   const level = join(folder, "short");
   writeFileSync(level, "2");
   const starter = withLevel(level);
@@ -317,7 +317,7 @@ test("a worker with too much for a machine short of memory is ended with the run
     assert.ok(result.status === "lost", JSON.stringify(result));
     assert.match(
       result.reason,
-      /^isotape ended the worker process\. It was out of control: macOS counts \d+ MiB of memory for it, more than a worker process may have while the machine is short of it\. If no program has broken out, /,
+      /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
     );
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
