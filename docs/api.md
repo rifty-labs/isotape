@@ -152,6 +152,7 @@ export interface IsotapeOptions {
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
+  The heaps of programs that have ended go back to the system about half a minute later, see [Placement](#placement).
 - **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
   wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
   it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
@@ -1138,6 +1139,17 @@ next `input`.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
+- **The heaps of programs that have ended stay in their process for about half a minute.** The next programs there begin
+  sooner with that memory, whoever's they are. It is at most 4 GiB for a process, together with the heaps of programs
+  that still run. In `'shared-process'` one tenant can leave that much beside the runs of all others.
+  What no program has taken by then goes back to the system, except for 16 MiB at most. isotape does not take it away
+  itself: every 15 seconds it asks V8 to, and V8 does it beside the runs. So no run waits while it goes back, no tenant can
+  put it off by starting runs or making garbage, and half a minute is no guarantee. In 30 processes that did nothing more after
+  a burst of runs, all of it was gone after 3 to 18 seconds; measured on linux-x64.
+  Asking takes 8 MiB of the 4 GiB for a moment. If just these are missing for a run that begins, whoever's it is, that run waits for
+  this moment, at most once in 15 seconds. If the programs at work may still take all but these 8 MiB, isotape does not ask, and tries again
+  15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
+  room, it goes back at once.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
