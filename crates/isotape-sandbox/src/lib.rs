@@ -270,19 +270,19 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 }
 
 /// Locks the process that starts workers, until it ends, and every process it starts. It runs no guest
-/// code, so this is a second wall behind careful reading of its orders. It can no longer
+/// code, so this is a second wall behind careful reading of its orders. An error is now the answer to
 ///
-/// - use the network: it has the sockets it was given, and makes pairs that are connected to each other, but none for
-///   datagrams;
-/// - open a file for writing, or make, change, move or remove one by its name;
-/// - trace another process of the same user, read or write its memory by the calls for that, or send it a signal
-///   other than SIGKILL and SIGABRT;
-/// - mount anything, enter another namespace, or become another user.
+/// - the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+/// - opening a file for writing, and the calls that make, change, move or remove one by its name;
+/// - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and
+///   those that send it a signal, but for SIGKILL and SIGABRT;
+/// - the calls for mounting, other namespaces and other users.
 ///
-/// Such a call fails with an error. `src/linux/filter.rs` has the list. It names what is refused, so a call nobody
-/// thought of is allowed. Known to stay open: it can start programs and read files, because the start of a worker is
-/// just that. Files show other processes of the same user too, with their environment, which may hold secrets of the
-/// service. And it can change how much processor time those get.
+/// `src/linux/filter.rs` has the list. It names what is refused, so this is a promise about these calls and not about
+/// what else leads to the same. Known to stay open: it can start programs and read files, because the start of a
+/// worker is just that. Files show other processes of the same user too, with their environment and, where the system
+/// allows it, their memory: also those of the service. Through `ioctl` it can have the system send others a signal
+/// about a descriptor. And it can change how much processor time they get.
 ///
 /// A worker inherits this and locks itself further with [`lock_down`]. From then on the kernel goes through both
 /// filters before each system call of the worker. The environment and the memory of this process are treated as there.

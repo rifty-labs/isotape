@@ -238,23 +238,26 @@ After the start only the service and the worker have them.
 - The starter ends in any way: on Linux the system kills each worker (`PR_SET_PDEATHSIG`, set before the worker is a program,
   and again by itself). The service lets what they had said arrive and gives up their runs. The next start brings a new starter.
 
-**What it may not do**, and neither can what it starts. On Linux a filter on system calls refuses, with an error, the calls for:
+**What is refused to it**, and to what it starts. On Linux a filter on system calls answers these with an error:
 
-- the network: any new socket but pairs connected to each other, and of those none for datagrams;
-- opening a file for writing, and making, changing, moving or removing one by its name;
-- tracing another process, reading or writing its memory, taking its descriptors, changing its limits, and any signal but
-  SIGKILL and SIGABRT;
-- mounting, other namespaces, other users, and what root could do to the machine.
+- the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+- opening a file for writing, and the calls that make, change, move or remove one by its name;
+- the calls that trace another process, read or write its memory, take its descriptors or change its limits, and those that
+  send it a signal, but for SIGKILL and SIGABRT;
+- the calls for mounting, other namespaces, other users, and what root could do to the machine.
 
-The list names what is refused, so a call nobody thought of is allowed. Known to stay open: it can start programs and read
-files, because the start of a worker is just that. Files show other processes of the same user too, with their environment:
-also that of the service, and the secrets in it. And it can change how much processor time those get.
+This is a promise about these calls and not about what else leads to the same: a list of what is refused cannot give that.
+Known to stay open: it can start programs and read files, because the start of a worker is just that. Files show other
+processes of the same user too, with their environment and, where the system allows it, their memory: also those of the
+service, and the secrets in them. Through `ioctl` it can have the system send others a signal about a descriptor. And it
+can change how much processor time they get.
 
 It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end
 of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. `isotape-sandbox` has both lists.
 
 So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
-byte from the service, and says `hello` only after that. If the lock fails, it ends with everything unread.
+byte from the service, and says `hello` only after that. If the lock fails, it says `hello` and `unavailable`, and ends
+with everything unread.
 
 **On macOS** there is no starter yet, and the service starts each worker itself, with `spawn` of Node. The system
 chooses between the two, not what fails: on Linux a starter that cannot run is an error. A sandbox cannot be put on

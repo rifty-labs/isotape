@@ -116,6 +116,8 @@ class StarterProcess {
   /** Why it was ended. */
   #why: string | undefined;
   readonly #gone = Promise.withResolvers<void>();
+  /** For one that does not end when it should. */
+  #deadline: NodeJS.Timeout | undefined;
   isGone = false;
 
   constructor(binary: string, program: string) {
@@ -232,7 +234,7 @@ class StarterProcess {
       this.#keepService(true);
       this.#process.stdin!.end();
       // It does nothing else then, so this is for one that somebody has stopped.
-      setTimeout(() => this.#kill(), STALL_MS).unref();
+      this.#deadline = setTimeout(() => this.#kill(), STALL_MS).unref();
     }
     return this.#gone.promise;
   }
@@ -240,6 +242,8 @@ class StarterProcess {
   #end(reason: string): void {
     if (this.isGone) return;
     this.isGone = true;
+    // It holds what the caller of `close` has in its `AsyncLocalStorage`.
+    clearTimeout(this.#deadline);
     const askers = [...this.#askers.values()];
     this.#askers.clear();
     this.#keepers.clear();

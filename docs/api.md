@@ -809,8 +809,9 @@ next `input`.
   one each.
 - The starter starts one worker after another. So the first process of a tenant may wait until those of others have
   started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
-  the system needs to start so many programs. What runs in them, and how long, is no part of it. If the starter itself
-  does not answer for 30 seconds, isotape ends it, and with it the workers of all tenants.
+  the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
+  process waits in the same line. If the starter itself does not answer for 30 seconds, isotape ends it, and with it the
+  workers of all tenants.
 
 ### macOS
 
@@ -851,7 +852,7 @@ export interface CloseOptions {
   once and not for each worker. The starter never sees a program, an input or a result, stays until
   `close()`, and does not keep your service alive. If it ends, all its workers end: their runs
   resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
-  run brings a new one. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
+  run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
   you no longer need keeps its starter until you `close` it. If the starter is killed while your service is process 1 of a
   container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`. On macOS
   there is no starter yet: your service starts each worker itself, and stands still for that.

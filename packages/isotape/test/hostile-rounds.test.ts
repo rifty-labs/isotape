@@ -215,8 +215,11 @@ test("a worker taken over reaches no other run, and none stays open", limit(120_
   const counts: Counts = { calls: 0, values: 0, ends: {} };
   // What the workers found wrong.
   const { add } = Note.prototype;
+  const unfinished = new WeakMap<Note, string>();
   t.mock.method(Note.prototype, "add", function (this: Note, chunk: Buffer) {
-    for (const line of chunk.toString().split("\n")) if (line.includes("WRONG: ")) seen.wrong.push(line);
+    const lines = ((unfinished.get(this) ?? "") + chunk).split("\n");
+    unfinished.set(this, lines.pop()!);
+    for (const line of lines) if (line.includes("WRONG: ")) seen.wrong.push(line);
     return add.call(this, chunk);
   });
   for (let i = 0, seed = Number(ISOTAPE_SEED ?? 1); i < count; i++, seed++) {

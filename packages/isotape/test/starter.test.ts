@@ -33,6 +33,15 @@ function script(name: string, text: string): string {
   return file;
 }
 
+/** For a script: waits until there is a file with this name, or the tests are over. */
+const waitFor = (file: string) => `while [ -d '${folder}' ] && [ ! -e '${file}' ]; do sleep 0.05; done`;
+
+/** The starter follows no order from here on. It does not stay behind like this if the test fails. */
+function stop(t: TestContext, starter: number): void {
+  process.kill(starter, "SIGSTOP");
+  t.after(() => starters().includes(starter) && process.kill(starter, "SIGKILL"));
+}
+
 /** Notes what becomes of a worker. */
 function note() {
   const failed = Promise.withResolvers<[reason: string, unavailable: string | undefined]>();
@@ -71,7 +80,7 @@ test("where the system refuses its lock, the error is that of the sandbox", { ..
   });
 });
 
-test("one that does not answer for 30 seconds is ended, and not before", { ...time, ...needsStarter }, async () => {
+test("one that does not answer for 30 seconds is ended, and not before", { ...time, ...needsStarter }, async (t) => {
   const starter = new Starter(workerBinary());
   const first = note();
   starter.start("one", first.asker);
@@ -82,7 +91,7 @@ test("one that does not answer for 30 seconds is ended, and not before", { ...ti
   for (const now of [later, later + 1000]) starter.check(now);
   assert.equal(starter.pid, pid);
 
-  process.kill(pid!, "SIGSTOP");
+  stop(t, pid!);
   const second = note();
   const at = performance.now();
   starter.start("one", second.asker);
@@ -135,16 +144,21 @@ test("the service looks for that while it waits for a worker", { ...time, ...nee
 
 test("a worker is over when all it had said has come, not when it has ended", time, async (t) => {
   // What it leaves behind has its pipe too, and speaks later.
-  const { run } = open(t, workerBinary(), script("leaves-one", "(sleep 0.3; echo the last words >&2) & exit 3"));
-  await assert.rejects(run(), {
+  const now = join(folder, "speak");
+  const { run } = open(t, workerBinary(), script("leaves-one", `(${waitFor(now)}; echo the last words >&2) & exit 3`));
+  const starts = watchStarts(t);
+  const rejected = assert.rejects(run(), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: "A worker process could not start. The worker process ended with exit code 3. Its last line: the last words",
   });
+  await until(() => starts[0]?.hasEnded === true);
+  writeFileSync(now, "");
+  await rejected;
 });
 
 test("the end of a worker is heard even if nothing else keeps the service", time, async () => {
   // What the worker leaves behind has its input open for longer than the worker lives, and nothing else.
-  const worker = script("leaves-input", "exec 3<&0; sleep 3 <&3 >&- 2>&- & exit 3");
+  const worker = script("leaves-input", `exec 3<&0; (${waitFor(join(folder, "never"))}) <&3 >&- 2>&- & exit 3`);
   const service = `
     import { workerBinary } from "../src/binary.ts";
     import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -165,9 +179,11 @@ test("the end of a worker is heard even if nothing else keeps the service", time
 });
 
 test("`close` keeps the service until an idle worker is over that has ended with the starter", { ...time, ...needsStarter }, async () => {
-  // What it leaves behind has its output open for a moment, and nothing else keeps the service.
-  const worker = script("leaves-output", `sleep 1 & exec '${workerBinary()}' "$@"`);
+  // What it leaves behind has its output open until `close` was called, and nothing else keeps the service.
+  const now = join(folder, "close-output");
+  const worker = script("leaves-output", `(${waitFor(now)}) & exec '${workerBinary()}' "$@"`);
   const service = `
+    import { writeFileSync } from "node:fs";
     import { workerBinary } from "../src/binary.ts";
     import { readPoolOptions, readRunOptions } from "../src/options.ts";
     import { Pool } from "../src/pool.ts";
@@ -181,7 +197,9 @@ test("`close` keeps the service until an idle worker is over that has ended with
     await pool.run(readRunOptions({ tenant: "a", code: "" }));
     process.kill(starter.pid, "SIGKILL");
     await until(() => starts.every(({ hasEnded }) => hasEnded));
-    await pool.close(false);
+    const closed = pool.close(false);
+    writeFileSync(${JSON.stringify(now)}, "");
+    await closed;
     console.log("closed");
   `;
   const { status, stdout } = spawnSync(process.execPath, ["--input-type=module", "-e", service], {
@@ -199,8 +217,7 @@ test("before a tenant's first process, at most as many of others start as there 
   const greedy = [run("a")];
   // From here on it follows no order, so that all stand in line.
   const [starter] = starters();
-  process.kill(starter!, "SIGSTOP");
-  t.after(() => starters().includes(starter!) && process.kill(starter!, "SIGCONT"));
+  stop(t, starter!);
   for (let i = 0; i < 10; i++) greedy.push(run("a"));
   const setups = Array.from({ length: 10 }, () => isotape.prepare({ trustedCode: "" }));
   const other = run("b");
@@ -222,7 +239,7 @@ test("a worker that was told to end for a reason keeps it when the starter dies 
   await until(() => starts[0]?.pid !== undefined);
   const [starter] = starters();
   // It will not follow the order.
-  process.kill(starter!, "SIGSTOP");
+  stop(t, starter!);
   writeFileSync(now, "");
   await until(() => starts[0]!.kills === 1);
   process.kill(starter!, "SIGKILL");
@@ -244,7 +261,7 @@ test("what had not begun when it died is rejected, and says why", { ...time, ...
   await all;
 });
 
-test("an order for a worker that has ended is not even given", { ...time, ...needsStarter }, async () => {
+test("an order for a worker that has ended is not even given", { ...time, ...needsStarter }, async (t) => {
   const starter = new Starter(workerBinary());
   const { asker, stdin, ended } = note();
   const worker = starter.start("one", asker);
@@ -252,11 +269,39 @@ test("an order for a worker that has ended is not even given", { ...time, ...nee
   assert.deepEqual(await ended, [0, null]);
   worker.kill();
   // It would stand among those without an answer.
-  process.kill(starter.pid!, "SIGSTOP");
+  stop(t, starter.pid!);
   for (const ms of [60_000, 61_000]) starter.check(performance.now() + ms);
   assert.notEqual(starter.pid, undefined);
   process.kill(starter.pid!, "SIGCONT");
   await starter.close();
+});
+
+test("`close` ends one that somebody has stopped, and leaves no timer, which would hold what its caller has", { ...time, ...needsStarter }, async (t) => {
+  const timers = new Map<unknown, () => void>();
+  const { setTimeout, clearTimeout } = globalThis;
+  t.mock.method(globalThis, "setTimeout", (then: () => void, ms: number) => {
+    const timer = setTimeout(then, ms);
+    if (ms === 30_000) timers.set(timer, then);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", (timer: NodeJS.Timeout) => {
+    timers.delete(timer);
+    clearTimeout(timer);
+  });
+  for (const isStopped of [false, true]) {
+    const starter = new Starter(workerBinary());
+    const { asker, ended } = note();
+    starter.start("one", asker).kill();
+    await ended;
+    if (isStopped) stop(t, starter.pid!);
+    const closed = starter.close();
+    assert.equal(timers.size, 1);
+    // Now, and not in 30 seconds.
+    if (isStopped) for (const then of timers.values()) then();
+    await closed;
+    assert.equal(timers.size, 0);
+    assert.deepEqual(starters(), []);
+  }
 });
 
 test("a worker told to end before it has started ends", time, async () => {
