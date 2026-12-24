@@ -357,8 +357,16 @@ mod tests {
     fn large() -> Snapshot {
         let (says, said) = mpsc::channel();
         let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
-        crate::prepare(crate::Setup::new(source), Proof(says)).unwrap();
-        let ended = end_of(&said).unwrap();
+        let limits = Limits {
+            wall_time: Duration::MAX,
+            cpu_time: Duration::MAX,
+            ..Limits::default()
+        };
+        crate::prepare(crate::Setup::new(source).limits(limits), Proof(says)).unwrap();
+        // Not `end_of`: the isolate of a setup that failed stays, and its outlet with it.
+        let Ok(Said::Ended(ended)) = said.recv() else {
+            panic!("a setup says how it ended");
+        };
         // The outcome, the length of the state as a varint, and the state.
         assert_eq!(ended[0], 6);
         // Room was made for all of it at once: growth would copy the state once more.
