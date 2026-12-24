@@ -14,7 +14,12 @@ export function versionOfV8(header: string): string {
   return parts.join(".");
 }
 
-export function sbom(system: string, version: string): object {
+interface Sbom {
+  readonly components: readonly { readonly name: string; readonly version?: string }[];
+  readonly [field: string]: unknown;
+}
+
+export function sbom(system: string, version: string): Sbom {
   const crates = cratesInside(system);
   const v8 = crates.find(({ name }) => name === "v8")!;
   const number = versionOfV8(readFileSync(join(dirname(v8.manifest_path), "v8/include/v8-version.h"), "utf8"));

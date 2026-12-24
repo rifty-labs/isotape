@@ -22,6 +22,15 @@ fn case(random: &mut Random, index: u64) -> Vec<u8> {
             Model::String(units(random.pick(&["é", "Ω"])).repeat(70_000)),
             random.model(3),
         ]),
+        // Long enough to be padded, at any offset: one stays as it is, the other is damaged below.
+        248 | 250 => {
+            let length = 64 * 1024 + random.below(9);
+            Model::Array(vec![
+                random.model(3),
+                Model::Bytes(vec![random.below(256) as u8; length]),
+                random.model(3),
+            ])
+        }
         _ => random.model(4),
     };
     let mut bytes = encode(&value, u32::MAX).unwrap();

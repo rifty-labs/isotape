@@ -5,7 +5,8 @@ mod common;
 mod vectors;
 
 use common::{
-    Model, cases, check_value, decode, encode, encode_into, error_name, object, size, units,
+    Model, cases, check_value, decode, decode_value, encode, encode_into, error_name, object, size,
+    units,
 };
 use isotape_protocol::{
     DecodeError, Elements, EncodeError, EncodedValue, MAX_DEPTH, Members, Problem, Shape, Sink,
@@ -79,6 +80,31 @@ fn two_byte_text_is_at_an_even_offset_wherever_the_value_starts() {
         let text = message.len() - 2;
         assert_eq!(&message[text..], [0xa9, 0x03]);
         assert_eq!(text % 2, 0);
+    }
+}
+
+/// An `ArrayBuffer` can lie there. Shorter ones take no byte more than they did.
+#[test]
+fn long_bytes_are_at_a_multiple_of_8_wherever_the_value_starts() {
+    for (length, is_long) in [(64 * 1024 - 1, false), (64 * 1024, true)] {
+        for before in 0..8 {
+            let mut message = vec![0xee; before];
+            let bytes = Model::Bytes(vec![0xdd; length]);
+            encode_into(&mut message, &bytes, u32::MAX).unwrap();
+            // A tag, and a length of three bytes.
+            let head = before + 1 + 3;
+            let content = if is_long {
+                head.next_multiple_of(8)
+            } else {
+                head
+            };
+            assert_eq!(message.len(), content + length, "{before} before");
+            assert_eq!(
+                decode_value(&EncodedValue::at(&message, before)),
+                Ok(bytes),
+                "{before} before"
+            );
+        }
     }
 }
 
