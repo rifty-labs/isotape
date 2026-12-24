@@ -449,6 +449,28 @@ fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
     }
 }
 
+/// From a certain size on every block is counted, and of smaller ones some. Neither side of it is free.
+#[test]
+fn blocks_around_the_size_from_which_all_are_counted_count_alike() {
+    // Two bytes for each character, and a few more. Every block from about 4 KiB on is counted.
+    for characters in [1000, 2036, 2039, 2040, 2041, 2044, 2047, 2048, 2050] {
+        let hold = |mib: &str| {
+            format!(
+                "const text = 'a '.repeat(1100).slice(0, {characters});
+                 const kept = [], words = new Intl.Segmenter('en');
+                 while (kept.length * {characters} * 2 < {mib} * 2 ** 20) kept.push(words.segment(text));
+                 'fits'"
+            )
+        };
+        hostile_job(&outside_the_heap(&hold("256"))).assert_limit("memory");
+        let mut service = Service::new();
+        // With what V8 keeps for each of them, up to twice as much.
+        let some = service.run(&outside_the_heap(&hold("80")));
+        some.assert_value("\"fits\"");
+        service.close().assert_quiet();
+    }
+}
+
 /// V8 does not look whether it should stop inside these calls, and cannot be refused memory. Without
 /// the ceiling the parser takes 1 GiB here, and small functions can be made that take many more.
 #[test]

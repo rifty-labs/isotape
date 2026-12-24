@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use super::{Account, MIB, Owner, admit, allocated, freed};
+use super::{Account, MIB, Owner, SIZES, ZEROED_SIZES, admit, allocated, freed};
 
 // What PartitionAlloc calls on macOS.
 #[cfg(all(target_os = "macos", feature = "without-apple-frameworks"))]
@@ -115,27 +115,28 @@ macro_rules! forward {
 /// Ours for one that hands out a block. Those called "unchecked" may return null; `new (nothrow)`
 /// goes there, and with it much of V8.
 macro_rules! allocates {
-    ($($name:ident($($argument:ident),*) asks $asked:expr;)*) => {$(
+    ($($name:ident($($argument:ident),*) asks $asked:expr, known $known:expr;)*) => {$(
         unsafe extern "C" fn $name(
             $($argument: usize,)*
             token: Token,
             context: Context,
         ) -> *mut c_void {
-            admit($asked);
+            let owner = admit($asked);
             let block = forward!($name($($argument,)* token, context));
-            allocated(block);
+            allocated(owner, block, || $known);
             block
         }
     )*};
 }
 
 allocates! {
-    alloc(size) asks size;
-    alloc_unchecked(size) asks size;
-    alloc_zeroed(count, size) asks count.saturating_mul(size);
-    alloc_zeroed_unchecked(count, size) asks count.saturating_mul(size);
-    alloc_aligned(alignment, size) asks size;
-    alloc_aligned_unchecked(alignment, size) asks size;
+    alloc(size) asks size, known SIZES.of(size);
+    alloc_unchecked(size) asks size, known SIZES.of(size);
+    alloc_zeroed(count, size) asks count.saturating_mul(size), known ZEROED_SIZES.of(count.checked_mul(size)?);
+    alloc_zeroed_unchecked(count, size) asks count.saturating_mul(size), known ZEROED_SIZES.of(count.checked_mul(size)?);
+    // A block may be larger to begin where it should.
+    alloc_aligned(alignment, size) asks size, known None;
+    alloc_aligned_unchecked(alignment, size) asks size, known None;
 }
 
 macro_rules! reallocates {
@@ -147,15 +148,15 @@ macro_rules! reallocates {
             context: Context,
         ) -> *mut c_void {
             // The old block and the new one may be there at the same time.
-            admit(len);
+            let owner = admit(len);
             // Out of the table before another thread can get the address.
             freed(block);
             let moved = forward!($name(block, len, token, context));
             if !moved.is_null() {
-                allocated(moved);
+                allocated(owner, moved, || None);
             } else if len > 0 {
                 // Nothing has changed. If it was another program's it is ours now, on our account.
-                allocated(block);
+                allocated(owner, block, || None);
             }
             moved
         }
@@ -203,11 +204,11 @@ unsafe extern "C" fn batch_malloc(
     count: c_uint,
     context: Context,
 ) -> c_uint {
-    admit(size.saturating_mul(count as usize));
+    let owner = admit(size.saturating_mul(count as usize));
     let got = forward!(batch_malloc(size, blocks, count, context));
     for at in 0..got as usize {
         // SAFETY: the first `got` places of the caller's list hold blocks now.
-        allocated(unsafe { *blocks.add(at) });
+        allocated(owner, unsafe { *blocks.add(at) }, || None);
     }
     got
 }
