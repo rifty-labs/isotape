@@ -49,6 +49,8 @@ export interface Asker {
 export interface Asked {
   /** For the tests. None before it has started. */
   readonly pid: number | undefined;
+  /** When it had started, as far as is known here. Undefined until then. */
+  readonly startedAt: number | undefined;
   kill(): void;
   /** Whether the service may not end before the next thing is heard of it. Has to be said once it is asked for. */
   keepsService(keeps: boolean): void;
@@ -116,6 +118,7 @@ export class Starter {
 interface Entry {
   readonly asker: Asker;
   pid: number | undefined;
+  startedAt?: number;
   /** How many have arrived. */
   pipes: number;
   /** Files that keep the place of those that have not. */
@@ -182,6 +185,9 @@ class StarterProcess {
       get pid() {
         return entry.pid;
       },
+      get startedAt() {
+        return entry.startedAt;
+      },
       kill: () => {
         if (this.#askers.has(number)) this.#order(KILL, number);
       },
@@ -239,6 +245,7 @@ class StarterProcess {
       this.#unanswered.delete(message.started);
       const entry = this.#askers.get(message.started)!;
       entry.pid = message.pid;
+      entry.startedAt = performance.now();
       if (entry.wantsFile) this.givesFiles = message.file;
       entry.asker.started(message.file);
     } else {

@@ -308,6 +308,17 @@ test("one tenant may take all the room until its process ends, and the others ge
   assert.deepEqual(places, [1]);
 });
 
+test("whoever waited for the place of a process finds the room of its file free", { ...time, ...needsFile }, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  t.after(() => goByMemory(MUCH));
+  // So there is 1 MiB for all files.
+  goByMemory(8 * MIB);
+  const places = watchPlaces(t);
+  for (const tenant of ["a", "b", "c"]) valueOf(await run(tenant, { code: CHECK, input: pattern(MIB) }));
+  assert.deepEqual(places, [1, 1, 1]);
+});
+
 test("a run that its process hands back gets the same bytes in the next one", { ...time, ...needsFile }, async (t) => {
   const seen = watchSteps(t);
   const { run } = open(t, { placement: "shared-process" });
@@ -315,9 +326,9 @@ test("a run that its process hands back gets the same bytes in the next one", { 
   const places = watchPlaces(t);
   const { handBack } = Pool.prototype;
   let handed = 0;
-  t.mock.method(Pool.prototype, "handBack", function (this: Pool, run: Run) {
+  t.mock.method(Pool.prototype, "handBack", function (this: Pool, ...given: Parameters<typeof handBack>) {
     handed++;
-    handBack.call(this, run);
+    handBack.apply(this, given);
   });
   const results: Promise<RunResult>[] = [];
   const next = () => {

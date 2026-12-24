@@ -727,4 +727,22 @@ mod tests {
         starter.kill_all();
         starter.workers.remove(&1).unwrap().wait().unwrap();
     }
+
+    /// The service would take a part of it for its files, and it may be far more than the limit that nobody sees.
+    #[test]
+    fn how_much_memory_there_is_is_not_said_if_a_limit_may_be_hidden() {
+        let says = |sees_limits: io::Result<()>| {
+            let (service, mut hears) = UnixStream::pair().unwrap();
+            let mut starter = Starter::new("/bin/cat".into(), service, None);
+            let first_to_end = Err(io::Error::other("not now"));
+            starter.bound(first_to_end, Ok(400), sees_limits).unwrap();
+            assert_eq!(starter.most_memory, Some(400));
+            drop(starter);
+            let mut said = String::new();
+            hears.read_to_string(&mut said).unwrap();
+            said.contains("total")
+        };
+        assert!(says(Ok(())));
+        assert!(!says(Err(io::Error::other("hidden"))));
+    }
 }

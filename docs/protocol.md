@@ -76,7 +76,7 @@ string, or `2` and a double. The outcomes:
 |---|---|---|---|
 | 0 | finished | the result, a value | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
-| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value | both |
+| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
 | 3 | cancelled | | both, after `cancel` |
 | 4 | input too large | nothing of the program ran | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
@@ -85,11 +85,15 @@ string, or `2` and a double. The outcomes:
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
-sends more. Greeting and version keep their place in every future version, so that two releases that
+sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
+and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
 If `hello` does not come within about 30 seconds of its start, the
-service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
+does so after about 5 seconds, and the runs go to a process started for them. They do that only if it never said `hello`:
+what comes after that, also `unavailable`, may come from a program that owns the process. Both times count from when the starter
+says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
@@ -397,7 +401,7 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 **Places.** Each array has a place of its own, from the start of a page of 4096 bytes. The service
 
 - writes the bytes first and sends the message after that;
-- keeps the place until the `ended` of the run has arrived, or the worker is gone. Only then it writes others there;
+- keeps the place until the `ended` of the run has arrived, or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
 - never makes the file shorter while the worker lives: the system ends a process that reads behind the end of a file;
 - writes all long bytes of a message there or none, and makes the file longer only if there is room for all;
 - overwrites nothing for secrecy. The bytes of a run stay until those of a later run of the worker are written over them, or the worker ends;

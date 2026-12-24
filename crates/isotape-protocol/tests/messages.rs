@@ -193,6 +193,7 @@ fn write(message: &Json) -> Vec<u8> {
                         "memory" => Limit::Memory,
                         "cpu" => Limit::Cpu,
                         "wall" => Limit::Wall,
+                        "process-memory" => Limit::ProcessMemory,
                         _ => Limit::Value,
                     }),
                 ),
