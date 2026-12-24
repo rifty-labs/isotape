@@ -25,7 +25,7 @@
 //!         // end the process itself: the documentation of `Outlet::leaving` says how.
 //!         eprintln!("this process has to end soon: {}", why.reason());
 //!     }
-//!     fn worn_out(&self) {
+//!     fn worn_out(&self, _: u32) {
 //!         eprintln!("the next programs need a new process");
 //!     }
 //!     fn ended(&self, body: Vec<u8>) {
@@ -74,7 +74,7 @@
 //! # impl Outlet for End {
 //! #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 //! #     fn leaving(&self, _: Lost) {}
-//! #     fn worn_out(&self) {}
+//! #     fn worn_out(&self, _: u32) {}
 //! #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
 //! #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
 //! # }
@@ -152,7 +152,7 @@ pub use lost::Lost;
 pub use outcome::GuestError;
 #[doc(hidden)]
 pub use pages::{javascript_code, javascript_code_reserved};
-pub use program::{Answer, Input, Program};
+pub use program::{Answer, Answered, Input, Program};
 pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};

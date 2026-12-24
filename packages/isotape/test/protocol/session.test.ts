@@ -9,7 +9,7 @@ import {
   Session,
   type Start,
 } from "../../src/protocol/index.ts";
-import { Kind, writeHello } from "../../src/protocol/messages.ts";
+import { Kind, TAKEN_STEP, writeHello } from "../../src/protocol/messages.ts";
 import { writeValue } from "../../src/protocol/value.ts";
 import { HEADER_BYTES, Writer } from "../../src/protocol/wire.ts";
 import { cases } from "./random.ts";
@@ -51,14 +51,14 @@ const failedSetup = hex("01 00 00 00 00");
 const stored = hex("06 01 aa");
 const notBegun = hex("08");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
-const wornOut = wire(cutBody(Kind.wornOut, 0, new Uint8Array(0)));
+const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
 
-function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0): Buffer {
+function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false): Buffer {
   const bytes = body((writer) => {
     writer.raw(outcome);
     writer.bytes(Buffer.alloc(stdout));
     writer.bytes(Buffer.alloc(stderr));
-    writer.u8(0);
+    writer.u8(stays ? 2 : 0);
     for (let i = 0; i < 3; i++) writer.f64(1);
   });
   return wire(cutBody(Kind.ended, run, bytes));
@@ -165,7 +165,7 @@ test("`leaving` is about no run, is empty, and comes after the greeting", () => 
 test("a worker that is worn out takes nothing more, and may still have to leave", () => {
   const { session, start } = open();
   const [first, second, third] = [start(), start(), start()];
-  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out" }]);
+  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out", tenant: 7 }]);
   assert.throws(() => start(), /is leaving/);
   assert.equal(receive(session, ended(first, notBegun), ended(second, ok)).length, 2);
   assert.deepEqual(receive(session, leaving), [{ type: "leaving" }]);
@@ -176,8 +176,53 @@ test("a worker that is worn out takes nothing more, and may still have to leave"
     receive(session, first);
     refuses(session, "out-of-order", wornOut);
   }
-  refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, new Uint8Array(0))));
-  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, new Uint8Array(1))));
+  refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, hex("07"))));
+  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, hex("07 00"))));
+});
+
+const back = (run: number) => wire(cutBody(Kind.back, run, new Uint8Array(0)));
+
+test("a thread that goes on after the end of its run comes back once, and nobody has its id until then", () => {
+  const { session, start } = open();
+  const [first, second] = [start(), start()];
+  refuses(open().session, "unknown-run", back(1));
+  // Of a run that goes on, and of one that has ended as it should.
+  const [going, over] = [open(), open()];
+  refuses(going.session, "unknown-run", back(going.start()));
+  const run = over.start();
+  refuses(over.session, "unknown-run", ended(run, ok), back(run));
+  assert.ok(session.cancel(first));
+  const [end] = receive(session, ended(first, cancelled, 0, 0, true));
+  assert.ok(end!.type === "ended" && end.stays && !end.truncated);
+  // As after 2^32 runs.
+  session.lastRun = first - 1;
+  assert.equal(start(), second + 1);
+  assert.deepEqual(receive(session, leaving, back(first)), [{ type: "leaving" }, { type: "back", run: first }]);
+  assert.deepEqual(session.state.staying, []);
+  refuses(session, "unknown-run", back(first));
+
+  const next = open();
+  next.session.lastRun = 6;
+  const late = next.start();
+  receive(next.session, ended(late, hex("02 01"), 0, 0, true), back(late));
+  next.session.lastRun = 6;
+  assert.equal(next.start(), late);
+  refuses(next.session, "unknown-run", back(late));
+});
+
+test("only a program that was told to stop goes on after its end, and `back` is empty", () => {
+  for (const outcome of [ok, hex("01 00 00 00 00"), hex("05 01 01"), notBegun]) {
+    const { session, start } = open();
+    const run = start();
+    if (outcome === notBegun) receive(session, leaving);
+    refuses(session, "out-of-order", ended(run, outcome, 0, 0, true));
+  }
+  for (const outcome of [hex("02 00"), hex("04")]) {
+    const { session, start } = open();
+    const run = start();
+    assert.equal(receive(session, ended(run, outcome, 0, 0, true)).length, 1);
+    refuses(session, "too-large", wire(cutBody(Kind.back, run, new Uint8Array(1))));
+  }
 });
 
 test("a run that has called did run", () => {
@@ -193,7 +238,7 @@ test("a run that has called did run", () => {
 });
 
 test("kinds that do not go to the service", () => {
-  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 22, 0xffff]) {
+  for (const kind of [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 24, 0xffff]) {
     const { session, start } = open();
     refuses(session, "unknown-kind", wire(cutBody(kind, start(), ok)));
   }
@@ -347,8 +392,23 @@ test("a run does not end in the middle of its call", () => {
   refuses(session, "out-of-order", ended(run, ok));
 });
 
+test("a run does not end in the middle of what it says it has taken, or the piece would stay for good", () => {
+  const { session, start } = open();
+  const run = start();
+  // The first byte of four, as a frame of its own.
+  const piece = hex("80");
+  const header = Buffer.alloc(HEADER_BYTES);
+  header.writeUInt16LE(Kind.taken, 0);
+  header.writeUInt16LE(piece.length, 2);
+  header.writeUInt32LE(run, 4);
+  header.writeUInt32LE(4, 8);
+  receive(session, Buffer.concat([header, piece]));
+  refuses(session, "out-of-order", ended(run, ok));
+});
+
 test("nothing of a run comes in the middle of its end, and no end stays behind half arrived", () => {
-  for (const next of [(run: number) => ended(run, ok), (run: number) => call(run, 1, 0)]) {
+  const taken = (run: number) => wire(cutBody(Kind.taken, run, hex("80 80 80 01")));
+  for (const next of [(run: number) => ended(run, ok), (run: number) => call(run, 1, 0), taken]) {
     const { session, start } = open();
     const large = { outputBytes: 1 << 20 };
     const [run, other] = [start({}, large), start({}, large)];
@@ -508,9 +568,25 @@ test("large bytes and inputs are cut without a copy", () => {
   }
 });
 
+test("a program has taken answers: only of a run that goes on, and never a little", () => {
+  const { session, start } = open();
+  const run = start();
+  const taken = (id: number, bytes: number) => wire(cutBody(Kind.taken, id, body((writer) => writer.varint(bytes))));
+  assert.deepEqual(receive(session, taken(run, TAKEN_STEP)), [{ type: "taken", run, bytes: TAKEN_STEP }]);
+  receive(session, ended(run, ok));
+  refuses(session, "unknown-run", taken(run, TAKEN_STEP));
+  const little = open();
+  refuses(little.session, "bad-field", taken(little.start(), TAKEN_STEP - 1));
+  const long = open();
+  refuses(long.session, "too-large", wire(cutBody(Kind.taken, long.start(), new Uint8Array(6))));
+  const setup = open();
+  const { run: id } = setup.session.prepare({ trustedCode: "", modules: [], limits });
+  refuses(setup.session, "out-of-order", taken(id, TAKEN_STEP));
+});
+
 test("any messages give an event or a ProtocolError", () => {
   const { count, random } = cases(20_000);
-  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving, Kind.wornOut];
+  const kinds = [Kind.hello, Kind.unavailable, Kind.call, Kind.call, Kind.ended, Kind.leaving, Kind.wornOut, Kind.taken, Kind.back];
   for (let i = 0; i < count; i++) {
     const { session, start } = open();
     const run = start();
@@ -518,7 +594,7 @@ test("any messages give an event or a ProtocolError", () => {
       for (let step = 0; step < 6; step++) {
         const kind = random.pick(kinds);
         const { body: bytes } = random.pick(vectors.toService.filter((vector) => vector.kind === kind));
-        const id = kind === Kind.call || kind === Kind.ended ? run : 0;
+        const id = kind === Kind.call || kind === Kind.ended || kind === Kind.taken || kind === Kind.back ? run : 0;
         const message = wire(cutBody(kind, id, hex(bytes)));
         receive(session, random.below(3) === 0 ? random.mutate(message) : message);
       }

@@ -138,8 +138,8 @@ impl Outbox {
     fn send_message(&self, id: u32, mut message: Message, memory: &mut Vec<u8>) {
         let mut lanes = self.lock();
         if lanes.is_empty() {
-            self.write(&mut message);
-            if message.is_out() {
+            // A message without a body also looks as if it were out before anything of it has gone.
+            if self.write(&mut message) && message.is_out() {
                 *memory = message.body;
                 return;
             }
@@ -154,16 +154,16 @@ impl Outbox {
         }
     }
 
-    /// Sends a message without a body before everything that has not begun to go out, but after those that were sent
+    /// Sends a message, a small one, before everything that has not begun to go out, but after those that were sent
     /// this way before.
-    pub fn send_first(&self, kind: Kind, id: u32) {
+    pub fn send_first(&self, kind: Kind, id: u32, body: Vec<u8>) {
         let mut lanes = self.lock();
         let begun = usize::from(lanes.front().is_some_and(|lane| lane.messages[0].sent > 0));
         let before = lanes.iter().skip(begun).take_while(|lane| lane.id == id);
         let place = begun + before.count();
         let lane = Lane {
             id,
-            messages: [Message::new(kind, id, Vec::new())].into(),
+            messages: [Message::new(kind, id, body)].into(),
         };
         lanes.insert(place, lane);
         self.filled.notify_one();
@@ -254,7 +254,7 @@ mod tests {
             }
         }
         outbox.send_frames(2, &mut together);
-        outbox.send_first(Kind::Leaving, 0);
+        outbox.send_first(Kind::Leaving, 0, Vec::new());
         std::thread::spawn(|| outbox.write_out());
 
         let mut reader = FrameReader::new(theirs.take(1 << 40));
@@ -275,6 +275,29 @@ mod tests {
         assert!(place((2, 5, 1)).unwrap() < place((2, 6, 1)).unwrap());
     }
 
+    /// Nothing of it has gone out then, and nothing is left of its body either.
+    #[test]
+    fn a_message_without_a_body_waits_too_if_the_pipe_is_full() {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut full = 0;
+        for size in [4096, 1] {
+            while let Ok(written) = ours.write(&vec![0; size]) {
+                full += written;
+            }
+        }
+        let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
+        let outbox: &'static Outbox = Box::leak(Box::new(outbox));
+        outbox.send(Kind::Back, 7, &mut Vec::new());
+        // Else the reader below would wait for ever.
+        assert_eq!(outbox.lock().len(), 1);
+        std::thread::spawn(|| outbox.write_out());
+
+        theirs.read_exact(&mut vec![0; full]).unwrap();
+        let header = FrameReader::new(theirs).next_frame().unwrap().unwrap();
+        assert_eq!((header.kind, header.id), (Kind::Back as u16, 7));
+    }
+
     /// A program wears the process out, and before that has gone out another one does not stop.
     #[test]
     fn what_goes_first_keeps_its_order_too() {
@@ -284,8 +307,8 @@ mod tests {
         let outbox: &'static Outbox = Box::leak(Box::new(outbox));
         outbox.send(Kind::Call, 1, &mut vec![1; 3 << 20]);
         outbox.send(Kind::Call, 2, &mut vec![2]);
-        outbox.send_first(Kind::WornOut, 0);
-        outbox.send_first(Kind::Leaving, 0);
+        outbox.send_first(Kind::WornOut, 0, vec![7]);
+        outbox.send_first(Kind::Leaving, 0, Vec::new());
         outbox.send(Kind::Ended, 3, &mut vec![3]);
         std::thread::spawn(|| outbox.write_out());
 

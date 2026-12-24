@@ -6,7 +6,7 @@
 import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
-import { Kind, writeHello } from "../src/protocol/messages.ts";
+import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 import { pattern, Random } from "./protocol/random.ts";
@@ -27,13 +27,19 @@ interface Run {
   /** Calls without an answer. */
   readonly open: Map<number, { readonly size: number; readonly seed: number }>;
   cancelled: boolean;
+  /** Bytes of answers that it has not said it took. */
+  taken: number;
 }
 
 const runs = new Map<number, Run>();
 /** Those it has ended. */
 const over: Run[] = [];
+/** Those of them whose threads go on. */
+const staying: number[] = [];
 const texts = new Map<number, string>();
 let tenant: string | undefined;
+/** What the service calls it. */
+let number = 0;
 let nextCall = 1;
 let leaving = false;
 let wornOut = false;
@@ -134,14 +140,15 @@ function call(run: Run, over: Call = {}): void {
 }
 
 /** `outcome` writes the outcome; then come output with the run's token, and times. */
-function end(run: Run, outcome: (writer: Writer) => void, more = ""): void {
+function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false): void {
   runs.delete(run.id);
   over.push(run);
+  if (stays) staying.push(run.id);
   send(Kind.ended, run.id, (writer) => {
     outcome(writer);
     writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
-    writer.u8(random.below(2));
+    writer.u8(random.below(2) + (stays ? 2 : 0));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
@@ -161,9 +168,10 @@ function begin(run: Run, kind: number, length: number): void {
 const nothing = (outcome: number, ...rest: number[]) => (writer: Writer) => writer.raw(Uint8Array.of(outcome, ...rest));
 
 function finish(run: Run): void {
-  if (run.cancelled && random.below(4) > 0) return end(run, nothing(3));
+  const stays = random.below(4) === 0;
+  if (run.cancelled && random.below(4) > 0) return end(run, nothing(3), "", stays);
   const { value, size } = valueOf(run);
-  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)));
+  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)), "", stays);
   if (random.below(4) === 0 || size > run.valueBytes) {
     return end(run, (writer) => {
       writer.u8(1);
@@ -176,6 +184,11 @@ function finish(run: Run): void {
     writer.u8(0);
     write(writer, value);
   });
+}
+
+function take(run: Run, bytes = run.taken): void {
+  run.taken = 0;
+  send(Kind.taken, run.id, (writer) => writer.varint(bytes));
 }
 
 /** Each is against the protocol, or the end of this process, or its silence. */
@@ -209,6 +222,10 @@ const attacks: ((run: Run) => void)[] = [
     for (const frame of queues.get(run.id)!) output.write(frame);
     queues.delete(run.id);
   },
+  // It says that it took what it did not, or too little to say, or for a run that is over.
+  (run) => take(run, random.pick([run.taken + 1, run.taken + TAKEN_STEP, 2 ** 32 - 1])),
+  (run) => take(run, random.pick([0, 1, TAKEN_STEP - 1])),
+  () => over.length > 0 && take(random.pick(over), TAKEN_STEP),
   // The end in the middle of a call.
   (run) => (call(run, { length: 200_000, keep: 1 }), finish(run)),
   // Endings that are not so, or have too much output.
@@ -232,6 +249,10 @@ const attacks: ((run: Run) => void)[] = [
   // It leaves, goes on with the runs it has, and hands back what comes.
   () => leave(),
   () => wearOut(),
+  // A thread comes back twice, or was never late, or goes on after an end that no program has that was stopped.
+  () => staying.length > 0 && (staying.push(staying[0]!), comeBack(), comeBack()),
+  (run) => send(Kind.back, random.pick([0, run.id, run.id + 1000])),
+  (run) => end(run, nothing(random.pick([5, 8]), 1, 1), "", true),
   // It stops reading for good, or for a moment.
   () => input.pause(),
   () => (input.pause(), (deaf = true)),
@@ -256,11 +277,18 @@ function leave(): void {
 }
 
 function wearOut(): void {
-  if (!leaving && !wornOut) send(Kind.wornOut, 0);
+  // It may name anybody.
+  const tenant = random.pick([number, random.below(2 ** 32)]);
+  if (!leaving && !wornOut) send(Kind.wornOut, 0, (writer) => writer.varint(tenant));
   wornOut = true;
 }
 
+function comeBack(): void {
+  send(Kind.back, staying.splice(random.below(staying.length), 1)[0]!);
+}
+
 function act(run: Run): void {
+  if (staying.length > 0 && random.below(100) === 0) comeBack();
   const luck = random.below(1000);
   if (luck < 90) attack(run);
   else if (luck < 500) {
@@ -282,7 +310,7 @@ input.on("data", (chunk: Buffer) =>
       case Kind.start:
         return onStart(id, message);
       case Kind.answer:
-        return onAnswer(id, message);
+        return onAnswer(id, message, body.length);
       case Kind.cancel: {
         const run = runs.get(id);
         if (run === undefined) {
@@ -300,8 +328,9 @@ input.on("data", (chunk: Buffer) =>
 );
 
 function onStart(id: number, message: Reader): void {
-  // Tenant, environment, four limits, `outputBytes`.
-  for (let i = 0; i < 7; i++) message.varint();
+  const calledSo = message.varint();
+  // Environment, four limits, `outputBytes`.
+  for (let i = 0; i < 6; i++) message.varint();
   const [valueBytes, hostCalls, code] = [message.varint(), message.varint(), message.varint()];
   for (let left = message.varint(); left > 0; left--) (message.string(0), message.varint());
   const functions = message.varint();
@@ -311,17 +340,20 @@ function onStart(id: number, message: Reader): void {
   if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
   const of = token.split(",")[0]!;
-  tenant ??= of;
+  if (tenant === undefined) [tenant, number] = [of, calledSo];
+  if (number !== calledSo) wrong(`${tenant} has two numbers`);
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
-  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false };
+  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false, taken: 0 };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
   runs.set(id, run);
   if (greeted) act(run);
 }
 
-function onAnswer(id: number, message: Reader): void {
+function onAnswer(id: number, message: Reader, bytes: number): void {
   const run = runs.get(id) ?? over.find((run) => run.id === id);
+  // Now and then it is late with that, or never says it. Then only its own run gets no more answers.
+  if (run !== undefined && (run.taken += bytes) >= TAKEN_STEP && runs.has(id) && random.below(4) > 0) take(run);
   const call = message.varint();
   if (loose.has(call)) return void run?.open.delete(call);
   const seed = run?.open.get(call)?.seed;

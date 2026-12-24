@@ -5,13 +5,14 @@ mod common;
 use std::sync::mpsc;
 
 use common::Ended;
-use isotape_core::{Answer, Lost, Outlet, Program};
+use isotape_core::{Answer, Answered, Lost, Outlet, Program};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
 enum Said {
     Call(u32),
     Waits,
+    Taken(u32),
     Ended,
 }
 
@@ -24,10 +25,13 @@ impl Outlet for Line {
     fn waits(&self) {
         self.0.send(Said::Waits).unwrap();
     }
+    fn taken(&self, bytes: u32) {
+        self.0.send(Said::Taken(bytes)).unwrap();
+    }
     fn leaving(&self, _: Lost) {
         panic!("a program did not stop");
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
@@ -42,7 +46,7 @@ impl Outlet for Line {
 /// Whoever holds calls back sends them then. If the core did not say it, they would still arrive, but
 /// later: so this is the only place where that shows.
 #[test]
-fn a_program_says_that_it_waits_once_after_calls_it_makes_together() {
+fn a_program_says_that_it_waits_once_after_calls_it_makes_together_and_which_answers_it_took() {
     let (says, hears) = mpsc::channel();
     let program = Program::new(
         "export default async (_, { f }) => {
@@ -58,9 +62,19 @@ fn a_program_says_that_it_waits_once_after_calls_it_makes_together() {
         calls,
         [Said::Call(1), Said::Call(2), Said::Call(3), Said::Waits]
     );
-    run.answer_all([1, 2, 3].map(|call| (call, Answer::Failed)));
+    run.answer_all([1, 2, 3].map(|call| Answered {
+        call,
+        answer: Answer::Failed,
+        bytes: call * 100,
+    }));
     // It has the outlet, and nothing more comes once that is gone.
     drop(run);
     let rest: Vec<_> = hears.iter().collect();
-    assert_eq!(rest, [Said::Call(4), Said::Ended], "one wake for them all");
+    let taken = [100, 200, 300].map(Said::Taken);
+    let end = [Said::Call(4), Said::Ended];
+    assert_eq!(
+        rest,
+        taken.into_iter().chain(end).collect::<Vec<_>>(),
+        "one wake for them all"
+    );
 }

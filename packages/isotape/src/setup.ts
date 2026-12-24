@@ -3,10 +3,9 @@ import { NOTE_KEPT } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { cannotCross } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { SEND_MS } from "./process.ts";
+import { LATE_MS, SEND_MS } from "./process.ts";
 import type { Ended, Prepare, ProgramError } from "./protocol/index.ts";
 import { outputOf } from "./run.ts";
-import { LATE_MS } from "./schedule.ts";
 import type { Starter } from "./starter.ts";
 import type { Output } from "./types.ts";
 

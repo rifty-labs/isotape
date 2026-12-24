@@ -58,6 +58,9 @@ Starter.prototype.start = function (whom, asker) {
     get pid() {
       return asked.pid;
     },
+    get startedAt() {
+      return asked.startedAt;
+    },
     kill: () => {
       seen.kills++;
       asked.kill();

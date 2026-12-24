@@ -10,7 +10,7 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
-use crate::control::{Control, Finish, GivenUp, Grace, News, Stop};
+use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
 use crate::heap::{self, Held, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::kept_text::{Base, KeptText};
@@ -21,7 +21,7 @@ use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
-use crate::program::{Answer, Program};
+use crate::program::{Answer, Answered, Program};
 use crate::snapshot::Snapshot;
 use crate::timers::{Callback, Timers};
 use crate::{Error, counts, engine, guest_error, host, pages, threads, wasm, watchdog};
@@ -69,6 +69,13 @@ pub trait Outlet: Send + Sync + 'static {
     /// held back has to go out now: the program may wait for its answer.
     fn waits(&self) {}
 
+    /// The program was given an answer that [took](Answered::bytes) `bytes` until now. An answer waits here for as
+    /// long as the program computes, and no [limit](crate::Limits) counts it. So whoever answers should
+    /// not send much more before this is said.
+    fn taken(&self, bytes: u32) {
+        let _ = bytes;
+    }
+
     /// The program does not stop, or V8 cannot go on with it. Its thread and its memory are lost
     /// until the process ends, so **the process has to end soon**. Until then the other runs go
     /// on, and those that start end as "not begun". Comes before the `ended` of such a program or
@@ -105,13 +112,21 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
-    fn worn_out(&self);
+    ///
+    /// `by`: the [`tenant`](Program::tenant) whose programs have left the most of that kind, all together. Not always
+    /// that of the last program: a tenant can see to it that somebody else brings the last bit.
+    fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
     /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
-    /// and [`call`](Self::call) and [`waits`](Self::waits) from its thread: ignore these two. Its share
-    /// of the heap may be given to the next run.
+    /// and [`call`](Self::call), [`waits`](Self::waits) and [`taken`](Self::taken) from its thread: ignore
+    /// these three. Its share of the heap may be given to the next run.
     fn ended(&self, body: Vec<u8>);
+
+    /// The program had not stopped when its end was said, and has now: its thread is back, and holds nothing more. Never
+    /// for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
+    /// [`ended`](Self::ended) has not returned yet.
+    fn back(&self) {}
 
     /// The input or an answer is not what the protocol says. That is a bug in the service, not of
     /// the program, so there is no outcome for it.
@@ -122,9 +137,14 @@ pub trait Outlet: Send + Sync + 'static {
 pub struct Run(pub(crate) Arc<Running>);
 
 impl Run {
-    /// Answers the host call `call`, once. Goes nowhere if the run is over.
+    /// Answers the host call `call`, once. Goes nowhere if the run is over. Its memory is counted by nobody.
     pub fn answer(&self, call: u32, answer: Answer) {
-        self.answer_all([(call, answer)]);
+        let bytes = 0;
+        self.answer_all([Answered {
+            call,
+            answer,
+            bytes,
+        }]);
     }
 
     /// Answers several host calls, and wakes the program once for all of them.
@@ -132,7 +152,7 @@ impl Run {
     /// Reads `answers` under a lock of the run. So its iterator must not wait for anything, and must not
     /// use this [`Run`], or neither ever goes on. The one thread that watches the limits of all programs in
     /// the process may need that lock too.
-    pub fn answer_all(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
+    pub fn answer_all(&self, answers: impl IntoIterator<Item = Answered>) {
         self.0.control.answer(answers);
     }
 
@@ -260,7 +280,7 @@ impl Running {
 
     /// Nothing of it has run, for the reason `outcome`, unless it was stopped before.
     fn end_unstarted(&self, outcome: Outcome<'_>) {
-        if let Some(finish) = self.control.finish() {
+        if let Ok(finish) = self.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
             let outcome = match finish.stopped {
                 Some(_) => self.no_result(&finish),
@@ -283,7 +303,10 @@ impl Running {
     pub(crate) fn finish(self: &Arc<Self>) -> Option<Finish> {
         let finish = self.control.finish();
         watchdog::forget(self);
-        finish
+        if matches!(finish, Err(Late::Back)) {
+            malloc::uncounted(|| self.outlet.back());
+        }
+        finish.ok()
     }
 
     /// The program did not stop, and its thread is not waited for any more.
@@ -296,6 +319,10 @@ impl Running {
                 self.end(&finish);
             }
         }
+    }
+
+    pub(crate) fn tenant(&self) -> u32 {
+        self.control.memory.tenant()
     }
 
     /// Its thread cannot go on.
@@ -315,13 +342,18 @@ impl Running {
 
     /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
     /// for no more.
-    pub(crate) fn wear_out(&self) {
-        heap::leave(|| self.outlet.worn_out());
+    pub(crate) fn wear_out(&self, by: u32) {
+        heap::leave(|| self.outlet.worn_out(by));
     }
 
+    /// The end of a program whose thread is not back.
     fn end(&self, finish: &Finish) {
         let mut body = Vec::with_capacity(SMALL);
-        self.complete_without_value(&mut body, self.no_result(finish), finish);
+        // Uncounted like `complete`.
+        malloc::uncounted(|| {
+            let ended = Ended::other(&mut body, self.no_result(finish)).staying();
+            self.write_end(ended, finish);
+        });
         self.say_end(body);
     }
 
@@ -399,8 +431,16 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other.
-    if malloc::too_much_left() || pages::too_much_code_left() {
-        running.outlet.worn_out();
+    let by = if malloc::too_much_left() {
+        Some(malloc::who_left_the_most())
+    } else if pages::too_much_code_left() {
+        Some(pages::who_left_the_most_code())
+    } else {
+        None
+    };
+    if let Some(by) = by {
+        // If nobody is found, it has been given back meanwhile.
+        running.outlet.worn_out(by.unwrap_or(running.tenant()));
     }
     drop(share);
 }
@@ -457,7 +497,7 @@ fn in_isolate(
         }
         Err(DecodeError::Sink(NoRoom::Heap | NoRoom::Buffers)) => None,
         Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
-            let finish = control.finish()?;
+            let finish = control.finish().ok()?;
             // Uncounted: see `complete`.
             let why =
                 malloc::uncounted(|| GuestError::ours("Error", unmappable("the input", &error)));
@@ -472,7 +512,7 @@ fn in_isolate(
     let arguments = input.and_then(|input| Some((input, host::install(scope, program, running)?)));
     let started = arguments.and_then(|arguments| Some((arguments, control.attach(handle)?)));
     let Some(((input, host), started)) = started else {
-        let finish = control.finish()?;
+        let finish = control.finish().ok()?;
         running.complete_without_value(&mut body, running.no_result(&finish), &finish);
         return Some(body);
     };
@@ -817,8 +857,9 @@ pub(crate) mod tests {
             // has gone on.
             _ = self.0.send("leaving");
         }
-        fn worn_out(&self) {
-            self.0.send("worn out").unwrap();
+        fn worn_out(&self, by: u32) {
+            let said = if by == 7 { "worn out by 7" } else { "worn out" };
+            self.0.send(said).unwrap();
         }
         fn ended(&self, _: Vec<u8>) {
             self.0.send("ended").unwrap();
@@ -890,7 +931,7 @@ pub(crate) mod tests {
             static OURS: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
         }
         fn say_so(_: &str) -> ! {
-            OURS.with_borrow(|running| running.as_ref().unwrap().outlet.worn_out());
+            OURS.with_borrow(|running| running.as_ref().unwrap().outlet.worn_out(0));
             loop {
                 std::thread::park();
             }
@@ -938,7 +979,7 @@ pub(crate) mod tests {
                     RunIsolate::new(&Program::new(""), running.clone(), share)
                 });
             drop(isolate);
-            running.outlet.worn_out();
+            running.outlet.worn_out(0);
         });
         assert_eq!(hears.recv(), Ok("worn out"));
     }
@@ -1050,7 +1091,7 @@ pub(crate) mod tests {
         impl Outlet for End {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
             fn leaving(&self, _: Lost) {}
-            fn worn_out(&self) {}
+            fn worn_out(&self, _: u32) {}
             fn ended(&self, body: Vec<u8>) {
                 self.0.send(body).unwrap();
             }
@@ -1108,13 +1149,14 @@ pub(crate) mod tests {
     }
 
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
-    /// one has left: maybe no other comes.
+    /// one has left: maybe no other comes. The one who left the most is named, and not who brought the last bit.
     #[test]
     fn code_that_stays_wears_the_process_out() {
         if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
             return;
         }
         let filled = on_a_thread(|_| {
+            let _account = malloc::Owner::enter(Arc::new(malloc::Account::of(7)));
             let _pages = pages::Owner::enter(Budget::new(0));
             pages::reserved_for_code(0x50 << 36, pages::MOST_CODE_LEFT);
         });
@@ -1128,7 +1170,7 @@ pub(crate) mod tests {
         // As much as may be left, and this one leaves nothing.
         assert_eq!(all_said("export default 1"), ["ended"]);
         let leaves_some = pages::tests::calls(1500);
-        assert_eq!(all_said(&leaves_some), ["ended", "worn out"]);
+        assert_eq!(all_said(&leaves_some), ["ended", "worn out by 7"]);
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
@@ -1317,6 +1359,9 @@ pub(crate) mod tests {
         Leaving(&'static str),
         /// The number of its outcome in docs/protocol.md.
         Ended(&'static str, u8),
+        /// The same, and its thread is not back.
+        Stays(&'static str, u8),
+        Back(&'static str),
     }
 
     /// Does `when_called` on the thread of the program: V8 cannot stop it there.
@@ -1336,13 +1381,21 @@ pub(crate) mod tests {
             assert_eq!(why, Lost::DidNotStop);
             self.said.send(Said::Leaving(self.name)).unwrap();
         }
-        fn worn_out(&self) {
+        fn worn_out(&self, _: u32) {
             panic!("nothing was left behind");
         }
         fn ended(&self, body: Vec<u8>) {
             let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
             _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
-            self.said.send(Said::Ended(self.name, body[0])).unwrap();
+            // Before the three times.
+            let said = match body[body.len() - 25] >> 1 {
+                0 => Said::Ended,
+                _ => Said::Stays,
+            };
+            self.said.send(said(self.name, body[0])).unwrap();
+        }
+        fn back(&self) {
+            self.said.send(Said::Back(self.name)).unwrap();
         }
         fn broken(&self, violation: Violation) -> ! {
             panic!("{violation}")
@@ -1391,6 +1444,16 @@ pub(crate) mod tests {
             assert_eq!(self.1.recv().unwrap(), expected);
         }
 
+        /// These, in any order.
+        #[track_caller]
+        fn says_all(&self, mut expected: Vec<Said>) {
+            while !expected.is_empty() {
+                let said = self.1.recv().unwrap();
+                let at = expected.iter().position(|it| *it == said);
+                expected.remove(at.unwrap_or_else(|| panic!("{said:?}, not one of {expected:?}")));
+            }
+        }
+
         /// For as long as a small program would need.
         #[track_caller]
         fn says_nothing(&self) {
@@ -1421,7 +1484,7 @@ pub(crate) mod tests {
             fn leaving(&self, _: Lost) {
                 self.0.send(Said::Leaving("takes")).unwrap();
             }
-            fn worn_out(&self) {}
+            fn worn_out(&self, _: u32) {}
             fn ended(&self, body: Vec<u8>) {
                 take(600 << 20);
                 self.0.send(Said::Ended("takes", body[0])).unwrap();
@@ -1460,7 +1523,7 @@ pub(crate) mod tests {
         });
         process.says(Said::Called("late", 1));
         late.cancel();
-        process.says(Said::Ended("late", CANCELLED));
+        process.says(Said::Stays("late", CANCELLED));
 
         let began = Instant::now();
         let (_, wall_ms) = process.start_small("next");
@@ -1474,7 +1537,7 @@ pub(crate) mod tests {
         let waited = started.elapsed();
         come_back.send(()).unwrap();
 
-        process.says(Said::Ended("next", OK));
+        process.says_all(vec![Said::Back("late"), Said::Ended("next", OK)]);
         let ran = began.elapsed() - waited;
         let wall_ms = wall_ms.recv().unwrap();
         assert!(wall_ms <= ran.as_secs_f64() * 1000.0, "{wall_ms} {ran:?}");
@@ -1502,7 +1565,7 @@ pub(crate) mod tests {
         process.says(Said::Called("lost", 1));
         lost.cancel();
         process.says(Said::Leaving("lost"));
-        process.says(Said::Ended("lost", CANCELLED));
+        process.says(Said::Stays("lost", CANCELLED));
         process.start_small("next");
         process.says(Said::Ended("next", NOT_BEGUN));
     }
@@ -1528,7 +1591,7 @@ pub(crate) mod tests {
         });
         process.says(Said::Called("lost", 1));
         lost.cancel();
-        process.says(Said::Ended("lost", CANCELLED));
+        process.says(Said::Stays("lost", CANCELLED));
         process.start_small("next");
         process.says_nothing();
         work.send(()).unwrap();
@@ -1611,7 +1674,7 @@ pub(crate) mod tests {
         hostile.cancel();
         // In this order the service hears that it needs a new process before it could send one more here.
         process.says(Said::Leaving("hostile"));
-        process.says(Said::Ended("hostile", CANCELLED));
+        process.says(Said::Stays("hostile", CANCELLED));
         process.start_small("neighbour");
         process.says(Said::Ended("neighbour", NOT_BEGUN));
     }
@@ -1643,9 +1706,17 @@ pub(crate) mod tests {
         // then the program is lost.
         let fills = Program::new("let all; while (true) all = [all]");
         process.start("fills", fills.limits(limits(256 << 20)), grace, || {});
-        process.says(Said::Ended("fills", LIMIT));
+        // Whoever is first says its end: the watchdog, or the program's own thread, on a machine that is very busy.
+        let mut then = vec![Said::Ended("next", OK)];
+        match process.1.recv().unwrap() {
+            Said::Ended("fills", LIMIT) => {}
+            Said::Stays("fills", LIMIT) => then.push(Said::Back("fills")),
+            // It came back while the watchdog was about to say so.
+            Said::Back("fills") => process.says(Said::Stays("fills", LIMIT)),
+            other => panic!("{other:?}"),
+        }
         process.start_small("next");
-        process.says(Said::Ended("next", OK));
+        process.says_all(then);
         beside.answer(1, Answer::Failed);
         process.says(Said::Ended("beside", OK));
     }
