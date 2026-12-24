@@ -95,8 +95,8 @@ export interface IsotapeOptions {
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
-  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, where each text
-  counts 4 KiB more than its size, and twice the length of the tenant's name; and the answers of
+  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and for a moment as
+  much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run. An answer counts as a call in flight until the pipe has taken it, so
   a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -760,8 +760,8 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 Call `run` with the same `code` and `modules` each time. isotape recognizes each text of a tenant: a worker process
 gets it once and keeps the compiled form for that tenant. There is no separate "compile" step and
 nothing to free: the store has a fixed size, 8 MiB of source texts for each tenant in each process, and texts not used
-for the longest time leave it first. One that comes back is sent and compiled again. For `'shared-process'` see also
-[there](#placement).
+for the longest time leave it first. One that comes back is sent and compiled again. A text counts more than its
+size: by 4 KiB, or by twice the length of the tenant's name if that is more. For `'shared-process'` see also [there](#placement).
 
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
@@ -801,11 +801,11 @@ next `input`.
   not used for the longest time leave, whoever they belong to, and a run whose text has left sends it again. A tenant
   with ever new texts takes at most 8 MiB of that room from the others, and then pushes out its own. Texts leave
   whole, so the last one that makes room may be larger than what was missing.
-- Texts do not count there while a run that names them is on its way to the process. They come on top, and push out
-  nobody's: at most those of `maxRuns` runs. isotape does not limit how large `code` and `modules` are, so check that
-  before you call `run`.
+- Texts do not count there while a run that names them is on its way to the process. They come on top, at most those of
+  `maxRuns` runs, and push out no other tenant's; in the 8 MiB of their own tenant they do count. isotape does not limit
+  how large `code` and `modules` are, so check that before you call `run`.
 - What a tenant can still notice: that its own texts have left, and from that about how much the others have brought,
-  but not what.
+  but not what. To somebody who knows how large a program is, the size can be a hint.
 - A [prepared environment](#prepared-environment) and [shared bytes](#shared-bytes) go to a process once for all tenants.
   Whoever gets the same handle as another may notice that it was used there before. If that must not be, give each
   tenant a handle of its own.

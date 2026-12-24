@@ -801,6 +801,24 @@ test("a run that waits for a process keeps the service alive until it is done", 
   assert.deepEqual({ stdout, status }, { stdout: "8\nclosed\n", status: 0 });
 });
 
+test("texts of cancelled runs that others push out while they are being read are no more than the store", time, async (t) => {
+  const seen = watchSteps(t);
+  const { run } = open(t, { placement: "shared-process" });
+  await run("a");
+  const tenants = Array.from({ length: 8 }, (_, i) => `tenant ${i}`);
+  const large = tenants.map((tenant) => {
+    const controller = new AbortController();
+    const result = run(tenant, { code: `export default 1; //${"x".repeat(7.9 * 2 ** 20)}`, signal: controller.signal });
+    controller.abort();
+    return result;
+  });
+  for (const { status } of await Promise.all(large)) assert.equal(status, "cancelled");
+  // These overtake the large ones, and leave no room for them.
+  const small = tenants.map((tenant) => run(tenant, { code: `export default 2; //${"x".repeat(0.4 * 2 ** 20)}` }));
+  for (const { status } of await Promise.all(small)) assert.equal(status, "ok");
+  assert.deepEqual(seen.wrong, []);
+});
+
 test("a worker that cannot start rejects the runs, each once, and `close` still ends", time, async () => {
   const pool = new Pool(readPoolOptions({ maxRuns: 2 }), "/nowhere/isotape-worker");
   const run = (signal?: AbortSignal) =>

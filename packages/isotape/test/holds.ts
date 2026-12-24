@@ -186,7 +186,7 @@ export function broken(pool: Pool): string[] {
       must(tenant.runs === running, "a tenant has other runs than are counted");
       must(tenant.texts.size + running > 0, "a tenant is known and has no text and no run");
       let bytesOf = 0;
-      let waits = false;
+      let keptOf = 0;
       for (const [key, text] of tenant.texts) {
         ids.add(text.id);
         bytesOf += text.size;
@@ -194,11 +194,11 @@ export function broken(pool: Pool): string[] {
         must(text.unsent === (named.get(text) ?? 0), "a text is kept for a run that is not there, or not for one that is");
         must(texts.has(text) === (text.unsent === 0), "a text is in the store and on its way, or neither");
         named.delete(text);
-        if (text.unsent > 0) waits = true;
-        else [bytes, kept] = [bytes + text.size, kept + 1];
+        if (text.unsent === 0) [keptOf, kept] = [keptOf + text.size, kept + 1];
       }
+      bytes += keptOf;
       must(bytesOf === tenant.textBytes, "the texts of a tenant have another size than is counted");
-      must(bytesOf <= TENANT_TEXT_BYTES || waits, "a tenant has more than its part of the store");
+      must(keptOf <= TENANT_TEXT_BYTES, "a tenant has more than its part of the store");
     }
     must(named.size === 0, "a run waits to be sent, and its text is not there");
     must(kept === texts.size, "a text is in the store, and its tenant does not have it");
@@ -228,7 +228,8 @@ export function broken(pool: Pool): string[] {
     // The store let go of them when the pipe had a part. Few runs do that: a cancelled one, whose text began to go
     // out later, and one that is refused. Those keep no place, so many refused in a row could leave more than this for
     // a moment; it takes messages of 2 GiB, and the rounds do not refuse so many.
-    must(left <= 2 * TENANT_TEXT_BYTES, "texts that nothing names wait for the pipe, and more and more of them");
+    const store = state.options.shared ? TEXT_BYTES : TENANT_TEXT_BYTES;
+    must(left <= 2 * store, "texts that nothing names wait for the pipe, and more and more of them");
   }
 
   // The pool as a whole.

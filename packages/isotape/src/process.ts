@@ -10,7 +10,7 @@ import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
 import type { Spare } from "./spare.ts";
 
-/** Source texts a process keeps: this much for each tenant and in all, each counted with so much on top. */
+/** Source texts a process keeps: this much for each tenant and in all, each counted with at least so much on top. */
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_BYTES = 64 * 1024 * 1024;
 const TEXT_OVERHEAD = 4096;
@@ -352,8 +352,8 @@ export class WorkerProcess implements ChildOwner, Place {
     if (text === undefined) {
       const id = this.#owner.ids.take();
       const frames = this.#child.session.loadText(id, source);
-      // With the name: the tenant is kept as long as the text.
-      let size = TEXT_OVERHEAD + 2 * tenant.name.length;
+      // The tenant is kept as long as the text, and its name can be long.
+      let size = Math.max(TEXT_OVERHEAD, 2 * tenant.name.length);
       for (const frame of frames) for (const piece of frame) size += piece.length;
       const message = this.#child.outbox.send(frames, []);
       const own = copyOf(source);
@@ -384,14 +384,18 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** `tenant` may have more than its part now. It goes first: so it takes no more than its part of the others' room. */
   #dropTexts(tenant: Tenant): void {
-    for (const text of tenant.texts.values()) {
-      if (tenant.textBytes <= TENANT_TEXT_BYTES) break;
-      // A run on its way still names it. Runs that have begun keep what they need.
-      if (text.unsent === 0) this.#dropText(text);
+    if (tenant.textBytes > TENANT_TEXT_BYTES) {
+      for (const text of tenant.texts.values()) {
+        // A run on its way may still name it. Runs that have begun keep what they need.
+        if (text.unsent === 0) this.#dropText(text);
+        if (tenant.textBytes <= TENANT_TEXT_BYTES) break;
+      }
     }
-    for (const text of this.#texts) {
-      if (this.#textBytes <= TEXT_BYTES) break;
-      this.#dropText(text);
+    if (this.#textBytes > TEXT_BYTES) {
+      for (const text of this.#texts) {
+        this.#dropText(text);
+        if (this.#textBytes <= TEXT_BYTES) break;
+      }
     }
   }
 
