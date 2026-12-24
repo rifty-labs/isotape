@@ -1,0 +1,35 @@
+name: Measure issue 15
+on:
+  push:
+    branches: [measure-background-compilers]
+permissions:
+  contents: read
+env:
+  RUSTY_V8_ARCHIVE_SHA256: 9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        part: ["1", "4", guests]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+      - run: rustup toolchain install
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          cargo build --locked --release -p isotape-worker
+          mkdir "$RUNNER_TEMP/off" "$RUNNER_TEMP/on"
+          cp target/release/isotape-worker "$RUNNER_TEMP/off/"
+          sed -i '/^    "--no-concurrent-/d' crates/isotape-core/src/engine.rs
+          git diff --stat
+          cargo build --locked --release -p isotape-worker
+          cp target/release/isotape-worker "$RUNNER_TEMP/on/"
+          "$RUNNER_TEMP/off/isotape-worker" --v8; "$RUNNER_TEMP/on/isotape-worker" --v8
+      - run: node packages/isotape/measure/compilers.ts "$RUNNER_TEMP/off/isotape-worker" "$RUNNER_TEMP/on/isotape-worker" ${{ matrix.part }} | tee "$GITHUB_STEP_SUMMARY"
