@@ -172,6 +172,12 @@ impl Actor {
         drop(self.run);
         while self.says.recv().is_ok() {}
     }
+
+    /// The same for one that waits for the test.
+    fn stop(self) {
+        self.run.cancel();
+        self.gone();
+    }
 }
 
 fn bytes_of(code: &str) -> Vec<u8> {
@@ -344,7 +350,12 @@ fn takes(actor: &Actor, most: usize) -> u32 {
 /// Runs eight programs of tenant 1 that fill the range together. Returns how many were stopped for that; the others
 /// have come to their own end.
 fn fill_the_range_for_code() -> usize {
-    let fillers: Vec<_> = (0..8).map(|_| with_code(1, FILL)).collect();
+    let fillers = (0..8).map(|_| with_code(1, FILL)).collect();
+    end_filling(fillers)
+}
+
+/// The same for programs that have begun.
+fn end_filling(fillers: Vec<Actor>) -> usize {
     let ends: Vec<_> = fillers.into_iter().map(Actor::end_for_good).collect();
     for end in &ends {
         assert!(
@@ -355,6 +366,29 @@ fn fill_the_range_for_code() -> usize {
     ends.iter()
         .filter(|end| end.outcome == "process-memory")
         .count()
+}
+
+/// A program that has more than each of the others, but has dropped it, does `then` while they fill the range.
+#[track_caller]
+fn assert_dropped_code_is_collected(then: &str) {
+    let fill = FILL.replace("return 'whole'", "all = []");
+    let dropped = with_code(
+        1,
+        &format!("{fill}; await host.go(); {then}; return 'whole'"),
+    );
+    let call = dropped.waits().unwrap();
+    let before = isotape_core::javascript_code();
+    assert!(before > 3 * GUARANTEED, "{before}");
+    dropped.go(call);
+    assert!(fill_the_range_for_code() > 0);
+    let end = match dropped.waits() {
+        Ok(call) => {
+            dropped.go(call);
+            dropped.end_for_good()
+        }
+        Err(end) => end,
+    };
+    assert_eq!(end, ended("\"whole\""));
 }
 
 scenes! {
@@ -369,7 +403,7 @@ scenes! {
         // The neighbour is as it was.
         neighbour.go(call);
         neighbour.waits().unwrap();
-        neighbour.gone();
+        neighbour.stop();
         assert_eq!(isotape_core::javascript_code(), 0);
     }
 
@@ -402,29 +436,17 @@ scenes! {
         assert!(fill_the_range_for_code() > 0);
         small.go(call);
         small.waits().unwrap();
-        small.gone();
+        small.stop();
     }
 
-    /// V8 does not collect code because the range is short. Without being asked, these would fill it with garbage.
+    /// V8 does not collect the code that a program has dropped because the range is short. It does when asked.
     fn whoever_has_dropped_its_code_is_asked_to_collect_it_and_goes_on() {
-        let fillers: Vec<_> = (0..8)
-            .map(|_| with_code(1, "for (let i = 0; i < 600; i++) make(i); return 'whole'"))
-            .collect();
-        for filler in fillers {
-            assert_eq!(filler.end_for_good(), ended("\"whole\""));
-        }
+        assert_dropped_code_is_collected("let sum = 0; for (let i = 0; i < 3e9; i++) sum += i % 7");
     }
 
     /// The same for one that waits for the host meanwhile.
     fn whoever_waits_is_asked_too() {
-        let waits = with_code(1, "for (let i = 0; i < 400; i++) make(i); await host.go(); return 'whole'");
-        let call = waits.waits().unwrap();
-        let before = isotape_core::javascript_code();
-        // More than any of the others gets.
-        assert!(before > 90 * MIB, "{before}");
-        fill_the_range_for_code();
-        waits.go(call);
-        assert_eq!(waits.end_for_good(), ended("\"whole\""));
+        assert_dropped_code_is_collected("await host.go()");
     }
 
     /// The tenant that fills the range pays for it, and not a neighbour whose program has more than each of its own.
@@ -435,19 +457,27 @@ scenes! {
         assert!(fill_the_range_for_code() > 0);
         honest.go(call);
         honest.waits().unwrap();
-        honest.gone();
+        honest.stop();
     }
 
-    /// V8 cannot stop this one before its call is over. Its code is there until then, so others have to go instead.
-    fn a_program_in_a_long_call_is_not_taken_for_gone() {
-        let busy = with_code(1, "for (let i = 0; i < 400; i++) all.push(make(i));
-            const text = '[' + '[1,2,3],'.repeat(3_000_000) + '0]';
+    /// V8 cannot stop this one. Its code stays until the process ends, so others have to go instead.
+    fn a_program_that_does_not_stop_is_not_taken_for_gone() {
+        // Nothing begins any more in a process that has lost a thread.
+        let fill = format!("await host.go(); {FILL}");
+        let later: Vec<_> = (0..8).map(|_| with_code(1, &fill)).collect();
+        let calls: Vec<_> = later.iter().map(|filler| filler.waits().unwrap()).collect();
+        let stuck = with_code(1, "for (let i = 0; i < 400; i++) { all.push(make(i)); if (i % 20 === 0) all.forEach(use) }
             await host.go();
-            for (;;) JSON.parse(text).length");
-        let call = busy.waits().unwrap();
-        busy.go(call);
+            [].indexOf.call({ length: 2 ** 53 - 1 }, 1)");
+        let call = stuck.waits().unwrap();
+        stuck.go(call);
         assert!(fill_the_range_for_code() > 0);
-        assert_eq!(busy.end_for_good(), ended("process-memory"));
+        assert_eq!(stuck.end_for_good(), End { outcome: "process-memory".to_owned(), lost: Some(Lost::DidNotStop) });
+        // The same when nobody watches it any more.
+        for (filler, call) in later.iter().zip(calls) {
+            filler.go(call);
+        }
+        assert!(end_filling(later) > 0);
     }
 
     /// V8 keeps the pages of programs that have ended for up to 16 s. They are nobody's.

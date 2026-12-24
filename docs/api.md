@@ -1008,10 +1008,12 @@ next `input`.
   its `heapMiB` and 48 on x64, a sixteenth on arm64. With the default `heapMiB` of 128 that is 22 MiB, or 11 on arm64. It gets
   more while there is room. When the room gets short, those with more than their part make way, one after the other: first
   the tenant whose programs have the most beyond their parts together, and of those the program with the most. So a program within
-  its part goes on whatever the others do. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
+  its part is never ended for the others, with the two gaps below. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
   programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost, and
-  a tenant can bring that about again and again. A program that does not stop when told keeps its code meanwhile, and after 50
-  milliseconds others with more than their part have to go in its place.
+  a tenant can bring that about again and again. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
+  milliseconds others with more than their part have to go in its place. The gaps: if what such a program keeps and the parts
+  of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
+  `'memory'` within its part, and its process ends as after any program that cannot be stopped.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer: once a run waits, those that are

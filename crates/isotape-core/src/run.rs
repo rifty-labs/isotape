@@ -309,6 +309,7 @@ impl Running {
     }
 
     fn leave(&self, why: Lost) {
+        self.control.memory.javascript.lose();
         heap::leave(|| self.outlet.leaving(why));
     }
 

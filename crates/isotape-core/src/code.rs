@@ -13,7 +13,7 @@
 //! | V8 opens a piece for a program | [`opened`] counts it, before V8 can use it. |
 //! | V8 closes one | It does not say so. The count is right again after a collection of that program's garbage ([`Code::count`]), and when its isolate is gone. Until then it is too high, never too low. |
 //! | The range is filled past [`MARK`] | [`look`], on the thread of the watchdog: the tenant with the most beyond what is guaranteed, and of its programs the one with the most, is asked to collect its garbage. If that does not help it is stopped, and then the next. |
-//! | A program that was stopped does not come back | After [`PATIENCE`] it counts among those that stay, and the next has to go instead. |
+//! | A program that was stopped does not come back | After [`PATIENCE`] it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
 //!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
 //! own functions, which it copies there once.
@@ -22,7 +22,8 @@
 //! of one, and leaves the rest of the last step empty. V8 tells us the bytes of all such functions of a program
 //! together, not how many there are. So that part of the count is the most it can be.
 //!
-//! **Not closed:** as in the range of the heaps, holes. A function of several steps needs them in one piece.
+//! **Not closed:** as in the range of the heaps, holes. A function of several steps needs them in one piece. And a program
+//! that never stops keeps all it has, which can be far more than its part: next to that, the parts of the others may not fit.
 
 use std::ptr;
 use std::sync::Arc;
@@ -88,6 +89,8 @@ pub(crate) struct Code {
     open: AtomicUsize,
     guaranteed: AtomicUsize,
     asked: AtomicU8,
+    /// Its part of [`LOST`].
+    lost: AtomicUsize,
 }
 
 /// Not since there was room.
@@ -99,6 +102,10 @@ const HAS_COLLECTED: u8 = 2;
 
 /// What all programs have, in bytes of addresses.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// What programs have of that whose threads are lost. The watchdog no longer knows them, and nothing can be done about it
+/// before the process ends.
+static LOST: AtomicUsize = AtomicUsize::new(0);
 
 /// Where the range starts. 0 until V8 has reserved it.
 static START: AtomicUsize = AtomicUsize::new(0);
@@ -225,9 +232,23 @@ impl Code {
         watchdog::wake();
     }
 
+    /// Its thread is lost, and most likely never gives back what it has. Can be called more than once.
+    pub(crate) fn lose(&self) {
+        let open = self.open.load(Ordering::Relaxed);
+        // In this order: `end` takes off only what is there.
+        LOST.fetch_add(open, Ordering::Relaxed);
+        let is_first = self
+            .lost
+            .compare_exchange(0, open, Ordering::Relaxed, Ordering::Relaxed);
+        if is_first.is_err() {
+            LOST.fetch_sub(open, Ordering::Relaxed);
+        }
+    }
+
     /// Its isolate is gone, and its pages with it.
     pub(crate) fn end(&self, slot: usize) {
         self.set(0);
+        LOST.fetch_sub(self.lost.swap(0, Ordering::Relaxed), Ordering::Relaxed);
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -294,10 +315,11 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> bool {
     }
     let codes = || runs.iter().map(|run| (run, &run.control.memory.javascript));
     loop {
-        let stays: usize = codes()
+        let run_on: usize = codes()
             .filter(|(run, _)| !run.control.leaves_soon(now, PATIENCE))
             .map(|(_, code)| code.open.load(Ordering::Relaxed))
             .sum();
+        let stays = run_on + LOST.load(Ordering::Relaxed);
         if stays <= MARK {
             return true;
         }
