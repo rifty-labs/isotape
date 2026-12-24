@@ -11,8 +11,7 @@ const WORKER: &str = "isotape-worker";
 /// be of any age, and nothing in a result would show it.
 ///
 /// Cargo goes by the times of files. It does not see a source that is dated before the last build, nor a
-/// program that was overwritten in place. A measurement does not depend on that: it has V8 removed first,
-/// and then cargo builds everything that uses it again.
+/// program that was overwritten in place. A measurement does not depend on that: see [`forget`].
 pub struct Programs {
     harness: PathBuf,
     worker: PathBuf,
@@ -56,9 +55,26 @@ impl Programs {
     }
 }
 
+/// Removes what cargo has built in release mode of every crate of the workspace and of `package`, so that
+/// the next build cannot take any of it for new.
+pub fn forget(mut cargo: Command, package: &str) -> Result<(), String> {
+    let cleaned = cargo
+        .args(["clean", "--locked", "--release", "--workspace"])
+        .args(["-p", package])
+        .stderr(Stdio::inherit())
+        .status();
+    if !cleaned.is_ok_and(|status| status.success()) {
+        return Err(format!(
+            "cargo cannot remove what it built before of isotape and {package}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::SystemTime;
 
     use super::*;
     use crate::machine::{ask, command};
@@ -87,13 +103,17 @@ mod tests {
         write("Cargo.toml", &members);
         write("Cargo.lock", &lock);
         write(&format!("{HARNESS}/src/main.rs"), "fn main() {}");
-        let build = |worker: &str| {
-            write(&format!("{WORKER}/src/main.rs"), worker);
+        let cargo = || {
             let mut cargo = command(crate::cargo());
             cargo.current_dir(&workspace.0);
             // Not where the caller's own programs of these names are.
             cargo.env("CARGO_TARGET_DIR", workspace.0.join("target"));
-            Programs::build(cargo, &[])
+            cargo
+        };
+        let source = format!("{WORKER}/src/main.rs");
+        let build = |worker: &str| {
+            write(&source, worker);
+            Programs::build(cargo(), &["--release"])
         };
         let says = |programs: &Programs| ask(programs.worker().to_str().unwrap(), &[]).unwrap();
 
@@ -102,9 +122,21 @@ mod tests {
         assert!(first.harness().ends_with(HARNESS));
         let second = build("fn main() { println!(\"new\") }").unwrap();
         assert_eq!(says(&second), "new");
+
+        // A source from long ago, as a copy that keeps the times of files brings it.
+        write(&source, "fn main() { println!(\"dated back\") }");
+        let file = fs::File::options()
+            .write(true)
+            .open(workspace.0.join(&source));
+        file.unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        // The worker is not named here: it has to go because it is in the workspace.
+        forget(cargo(), HARNESS).unwrap();
+        let third = Programs::build(cargo(), &["--release"]).unwrap();
+        assert_eq!(says(&third), "dated back");
+
         // The one from before still lies there.
         let error = build("not a program").err().unwrap();
         assert!(error.contains("could not build"), "{error}");
-        assert_eq!(says(&second), "new");
+        assert_eq!(says(&third), "dated back");
     }
 }

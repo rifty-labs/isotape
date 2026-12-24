@@ -215,9 +215,10 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use isotape_protocol::FrameReader;
 
@@ -265,18 +266,20 @@ mod tests {
         assert!(place((2, 5, 1)).unwrap() < place((2, 6, 1)).unwrap());
     }
 
-    /// Counts the pieces of memory with room for half of [`HUGE`] bytes, more than any other test here takes
-    /// at once. Half, because a copy of what is left after the first frame is a little smaller than the whole.
+    /// Adds up the bytes that the threads with [`COUNTED`] take, in pieces of any size. The other tests run
+    /// beside them.
     struct Counting;
 
-    const HUGE: usize = 16 << 20;
-    static HUGE_PIECES: AtomicU32 = AtomicU32::new(0);
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static COUNTED: Cell<bool> = const { Cell::new(false) };
+    }
 
     // SAFETY: every call goes to `System` unchanged, those with default methods by way of these two.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if layout.size() >= HUGE / 2 {
-                HUGE_PIECES.fetch_add(1, Relaxed);
+            if COUNTED.get() {
+                TAKEN.fetch_add(layout.size(), Relaxed);
             }
             // SAFETY: the caller keeps the contract of `alloc`, which is the same here.
             unsafe { System.alloc(layout) }
@@ -297,16 +300,24 @@ mod tests {
         ours.set_nonblocking(true).unwrap();
         let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
         let outbox: &'static Outbox = Box::leak(Box::new(outbox));
-        std::thread::spawn(|| outbox.write_out());
-        let mut body = vec![7; HUGE];
-        let frames = HUGE.div_ceil(MAX_PAYLOAD);
+        std::thread::spawn(|| {
+            COUNTED.set(true);
+            outbox.write_out()
+        });
+        let huge = 16 << 20;
+        let mut body = vec![7; huge];
+        let whole = (huge + huge.div_ceil(MAX_PAYLOAD) * HEADER_BYTES) as u64;
 
-        let before = HUGE_PIECES.load(Relaxed);
+        COUNTED.set(true);
         outbox.send(Kind::Ended, 1, &mut body);
-        let whole = (HUGE + frames * HEADER_BYTES) as u64;
+        COUNTED.set(false);
         let arrived = io::copy(&mut theirs.take(whole), &mut io::sink()).unwrap();
         assert_eq!(arrived, whole);
-        assert_eq!(HUGE_PIECES.load(Relaxed) - before, 0, "copies");
+        let taken = TAKEN.load(Relaxed);
+        assert!(
+            taken < MAX_PAYLOAD,
+            "{taken} bytes: a copy of a frame or more"
+        );
     }
 
     #[test]

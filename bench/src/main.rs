@@ -408,12 +408,7 @@ fn build(v8: &V8, archive: &Archive) -> Result<Programs, String> {
     };
     // The `v8` crate checks the library it has downloaded, but cargo runs that check only when
     // it thinks it must. After this it always must. The download itself stays.
-    let cleaned = cargo()
-        .args(["clean", "--locked", "--release", "-p", "v8"])
-        .status();
-    if !cleaned.is_ok_and(|status| status.success()) {
-        return Err("cargo cannot remove the V8 it built before".into());
-    }
+    programs::forget(cargo(), "v8")?;
     let mut features = v8.features.to_vec();
     if !v8.features.contains(&"ptrcomp") {
         features.push(UNCOUNTED);
