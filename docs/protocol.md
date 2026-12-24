@@ -267,19 +267,24 @@ killed (SIGKILL) and not by the starter. The system does that when no memory is 
 order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
 whether the worker is ending already (`PF_EXITING` in `/proc/<pid>/stat`), and does not take that for its own doing.
 
-`{"gap":"end-first","why":"…"}` and `{"gap":"look","why":"…"}` say that one of the two bounds for memory below cannot be, with
-the error of the system. They can come at any time, and each at most once from one starter. Workers run on, and the service emits a warning.
+`{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
+same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
+group, and goes by the machine. They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
 Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
 
 **Memory on Linux.** Two things, because each has gaps that the other covers:
 
-- *The kernel ends workers first.* It ends some process when no memory is left, and adds `oom_score_adj` to what each has:
-  with 1000 a worker comes before all that have less, and the largest worker before the others. A worker cannot write that
+- *The kernel ends workers first.* It ends some process when no memory is left, and adds `oom_score_adj` to what each has, in
+  thousandths of all memory there is: with 1000 a worker comes before every process that has 0 or less, whatever that holds, and the largest
+  worker before the others. A service with a number above 0 comes first if it has more than the worker by `1000 - number` thousandths, so the
+  starter tells the service of one above 500 (`service`). A worker cannot write that
   itself, because the filter of the starter, which it inherits, refuses to open a file for writing. So the starter opens its own
   `/proc/self/oom_score_adj` before it locks itself, writes 1000 there before each start, and what it had before when the worker
-  is a program. The worker inherits the number. To change it takes a file opened for writing, which its lock refuses. The
-  kernel counts here also what no number of a process shows in full: in a container with 256 MiB a child filled a file in
-  memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
+  is a program. The worker inherits the number. To change it takes a file opened for writing, which its lock refuses. While a
+  start lasts the starter has 1000 too. All workers end with it if the kernel picks it then, but it does only if no worker is larger. Starts
+  come one after the other. If the second write fails the starter keeps 1000 until a next start, and says `end-first`. The
+  number helps also against memory that no number of a process shows, and that the kernel counts for nobody when it chooses: in a container
+  with 256 MiB a child filled a file in memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
 - *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. It adds `RssAnon`,
   `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
   is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files

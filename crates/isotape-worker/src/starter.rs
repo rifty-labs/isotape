@@ -46,6 +46,10 @@ pub fn start(program: OsString, for_tests: &[&str]) -> ! {
             Err(_) => end(&format!("{} is no number of MiB", plain(text))),
         },
     };
+    let sees_limits = match for_tests.first() {
+        None => system::sees_limits(),
+        Some(_) => Ok(()),
+    };
     // SAFETY: the service gives descriptors 0 and 3 to this process for this, and nothing else here uses them.
     let (orders, service) = unsafe { (File::from_raw_fd(0), UnixStream::from_raw_fd(3)) };
     // No worker gets it: only the ends of its own pipes stay open where it starts.
@@ -92,12 +96,13 @@ pub fn start(program: OsString, for_tests: &[&str]) -> ! {
         looked: Instant::now(),
         out_of_control: HashMap::new(),
         killed_here: HashSet::new(),
+        told: HashSet::new(),
         under_way: VecDeque::new(),
         killed: Vec::new(),
         answers: Vec::new(),
     };
     let worked = starter
-        .bound(first_to_end, most_memory)
+        .bound(first_to_end, most_memory, sees_limits)
         .and_then(|()| starter.work(orders, ended));
     match worked {
         Ok(()) => {
@@ -132,6 +137,8 @@ struct Starter {
     /// Those that this process killed for any reason, and that were not ending already. If another one ends like that,
     /// somebody else did it.
     killed_here: HashSet<u32>,
+    /// The gaps that the service has heard of.
+    told: HashSet<&'static str>,
     /// Ends of pipes, and whose, until the service says that it has them. macOS has lost some that were closed on
     /// their way (<https://crbug.com/298276>).
     under_way: VecDeque<(u32, OwnedFd)>,
@@ -148,10 +155,19 @@ impl Starter {
         &mut self,
         first_to_end: io::Result<system::FirstToEnd>,
         most_memory: io::Result<u64>,
+        sees_limits: io::Result<()>,
     ) -> Result<(), String> {
         match first_to_end {
-            Ok(first_to_end) => self.first_to_end = Some(first_to_end),
-            Err(error) => self.cannot_end_first(&error)?,
+            Ok(first_to_end) => {
+                if let Err(why) = first_to_end.is_before_service() {
+                    self.tell_gap("service", &why)?;
+                }
+                self.first_to_end = Some(first_to_end);
+            }
+            Err(error) => self.tell_gap("end-first", &error)?,
+        }
+        if let Err(why) = sees_limits {
+            self.tell_gap("limit", &why)?;
         }
         match most_memory {
             Ok(bytes) => self.most_memory = Some(bytes),
@@ -160,14 +176,8 @@ impl Starter {
         Ok(())
     }
 
-    /// Workers go on, and the service says so where an operator sees it.
-    fn cannot_end_first(&mut self, error: &io::Error) -> Result<(), String> {
-        self.first_to_end = None;
-        self.tell_gap("end-first", error)
-    }
-
+    /// The next look may succeed.
     fn cannot_look(&mut self, error: &io::Error) -> Result<(), String> {
-        self.most_memory = None;
         if system::HAS_ANOTHER_BOUND {
             return self.tell_gap("look", error);
         }
@@ -175,7 +185,11 @@ impl Starter {
         Err(format!("the system does not say {error}"))
     }
 
-    fn tell_gap(&self, gap: &str, error: &io::Error) -> Result<(), String> {
+    /// Workers go on, and the service says so where an operator sees it. Once: it can happen at every look and every start.
+    fn tell_gap(&mut self, gap: &'static str, error: &io::Error) -> Result<(), String> {
+        if !self.told.insert(gap) {
+            return Ok(());
+        }
         let why = error.to_string();
         self.tell(&format!(r#"{{"gap":"{gap}","why":"{}"}}"#, plain(&why)))
     }
@@ -289,8 +303,9 @@ impl Starter {
         let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
         let spawned = self.spawn(options);
         let ended = first.map_or(Ok(()), system::FirstToEnd::end);
+        // If the second failed, the starter stands among the first until a next start: it is smaller than any worker.
         if let Err(error) = begun.and(ended) {
-            self.cannot_end_first(&error)?;
+            self.tell_gap("end-first", &error)?;
         }
         match spawned {
             Ok((worker, ends)) => {

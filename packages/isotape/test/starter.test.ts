@@ -364,7 +364,26 @@ test("workers run on if the kernel cannot be told to end them first, and a warni
     await pool.close(true);
   }
   assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_MEMORY_NOT_WATCHED"]);
-  assert.match(warnings[0]!.message, /^isotape: Linux cannot be told to end worker processes first .* may end your service instead\. The system said: Permission denied /);
+  assert.match(warnings[0]!.message, /^isotape could not tell Linux to end worker processes first .* Let the service write to its own files in \/proc.* The system says: Permission denied /);
+});
+
+test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
+  // A service of its own, which may raise its number, and has two starters. A warning comes once for each process.
+  const text = (name: string) => JSON.stringify(new URL(`../src/${name}.ts`, import.meta.url).href);
+  const service = `
+    import { writeFileSync } from "node:fs";
+    writeFileSync("/proc/self/oom_score_adj", "900");
+    const { Isotape } = await import(${text("index")});
+    for (let i = 0; i < 2; i++) {
+      const isotape = new Isotape();
+      console.log((await isotape.run({ tenant: "a", code: "export default 1" })).status);
+      await isotape.close();
+    }
+  `;
+  const { stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", service], { encoding: "utf8" });
+  assert.equal(stdout, "ok\nok\n", stderr);
+  assert.equal(stderr.split("ISOTAPE_MEMORY_NOT_WATCHED").length, 2, stderr);
+  assert.match(stderr, /Linux may end your service before the worker processes of isotape.* make the pod `Guaranteed`: .* its oom_score_adj is 900\./);
 });
 
 test("many runs that read the same shared bytes do not end their worker, though the system counts them for each", onMac, async (t) => {

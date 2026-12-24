@@ -55,7 +55,7 @@ type Message =
   | { readonly of: number; readonly pipe: PipeName }
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
-  | { readonly gap: "end-first" | "look"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly unasked?: true }
   | { readonly unavailable: string };
 
@@ -287,8 +287,19 @@ function closeAll(files: readonly number[]): void {
 }
 
 const gaps = {
-  "end-first": "Linux cannot be told to end worker processes first when no memory is left, so it may end your service instead",
-  look: "isotape cannot see how much memory its worker processes take, so it ends none that takes too much, and leaves that to Linux",
+  service:
+    "When no memory is left, Linux may end your service before the worker processes of isotape, because the service was started as one to end early. " +
+    "In Kubernetes make the pod `Guaranteed`: the same request and limit for memory, and for the processor, in each container. " +
+    "If that cannot be, give it a memory limit with room to spare, so that memory does not run out",
+  "end-first":
+    "isotape could not tell Linux to end worker processes first when no memory is left, so it may end your service, or all worker processes at once. " +
+    "Let the service write to its own files in /proc, and give it a memory limit with room to spare",
+  look:
+    "isotape cannot see how much memory its worker processes take or how much is left, so it may end none that takes too much. " +
+    "Let the service read /proc and /sys/fs/cgroup, and give it a memory limit of its own",
+  limit:
+    "isotape cannot see whether your container has a memory limit. It goes by the memory of the whole machine, so a worker process may fill the container. " +
+    "Use cgroups v2, and let the container see /sys/fs/cgroup",
 };
 const warned = new Set<string>();
 
@@ -296,7 +307,7 @@ const warned = new Set<string>();
 function warn(gap: keyof typeof gaps, why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
-  const what = `isotape: ${gaps[gap]}. The system said: ${why}. Give the service a memory limit of its own: docs/api.md, "When memory runs out".`;
+  const what = `${gaps[gap]}. The system says: ${why}. More: docs/api.md, "When memory runs out".`;
   process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
 }
 

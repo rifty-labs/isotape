@@ -23,6 +23,11 @@ pub fn most_memory() -> io::Result<u64> {
     Ok(bytes / 2)
 }
 
+/// The machine is all there is here.
+pub fn sees_limits() -> io::Result<()> {
+    Ok(())
+}
+
 /// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.
 /// `stand_in` is a file with the level, for tests.
 pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
@@ -94,6 +99,10 @@ pub struct FirstToEnd;
 impl FirstToEnd {
     pub fn new() -> io::Result<Self> {
         Ok(Self)
+    }
+
+    pub fn is_before_service(&self) -> io::Result<()> {
+        Ok(())
     }
 
     pub fn begin(&self) -> io::Result<()> {

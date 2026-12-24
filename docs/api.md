@@ -977,16 +977,20 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
 
 - **Linux ends worker processes before every other program,** the largest first. When no memory is left, of the machine
   or of a container with a limit, the system ends some program. isotape marks its worker processes to be the first
-  (`oom_score_adj` 1000), so your service and other programs of the machine stay. The runs in the process resolve
+  (`oom_score_adj` 1000), so other programs stay, and so does your service, if its own `oom_score_adj` is 0 or less, as is usual.
+  With a higher one the system may end your service first: it compares memory and adds as many thousandths of all there is. Kubernetes
+  gives 1000 to a pod without requests and limits (`BestEffort`), and up to 999 to one that asks for less than its limits (`Burstable`).
+  Only a `Guaranteed` one is safe: the same request and limit for memory, and for the processor, in each container of the pod. The runs in the process resolve
   `'lost'`, a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker process
   cannot take the mark back, also not with a program in it that has broken out of V8.
 - **isotape ends a worker process that has too much before that.** Four times a second the [starter](#life-cycle) looks how much
   memory each worker process has. It ends one that has more than half of all there is, if less than an eighth is left, and the
   reason says "short of memory". "All there is" means the machine, or the smallest memory limit of the groups (cgroups v2)
-  your service was in when the starter began, such as that of its container. Of the older cgroups v1 it does not see the limit.
+  your service was in when the starter began, such as that of its container. Of the older cgroups v1 it does not see the limit and
+  warns you, and one above what your container can see, such as that of a whole pod, it does not notice.
 - **Which runs are lost may not be fair.** If another program of the machine takes more and more memory, your worker
   processes end before it, one after the other, maybe all. A program that has broken out of V8 can also hold memory
-  where no process shows it, and then those of other tenants may end before its own. If you want neither, give
+  where no process shows it, and then those of other tenants may end before its own, again and again. If you want neither, give
   the service a container of its own with a memory limit: then only what is in the container counts, and the rest of the
   machine is safe from it.
 - **What the starter does not see:** memory that a worker process shares or could share. Shared bytes are such, and Linux
@@ -996,8 +1000,9 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   the second. systemd does that by default: write `OOMPolicy=continue` into the unit of your service. Kubernetes
   does it too with cgroups v2, by `memory.oom.group`. See [Before you go live](../README.md#before-you-go-live).
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** (`process.on('warning')`, by default on your service's error output)
-  says that one of the two cannot be on this system, which one, and why. For example `/proc` may be read-only, or hide
-  processes (`hidepid`). It comes once for each of the two. Programs run all the same.
+  says that one of the two cannot be on this system or is weaker, and why. For example `/proc` may be read-only, or hide
+  processes (`hidepid`), your service may have an `oom_score_adj` above 500, or its container a limit of cgroups v1. It comes once for
+  each kind. Programs run all the same.
 
 ### macOS
 

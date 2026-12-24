@@ -59,6 +59,16 @@ impl Starter {
     }
 
     fn of(binary: &str, program: &str, options: &[&str]) -> Self {
+        Self::under(|| Ok(()), binary, program, options)
+    }
+
+    /// `before` runs in the new process, before it is the starter, and does only what is allowed after `fork`.
+    fn under(
+        before: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+        binary: &str,
+        program: &str,
+        options: &[&str],
+    ) -> Self {
         let (socket, theirs) = UnixStream::pair().unwrap();
         let theirs = OwnedFd::from(theirs);
         let mut command = Command::new(binary);
@@ -85,10 +95,9 @@ impl Starter {
                     libc::dup2(number, 3)
                 };
                 if done < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
+                    return Err(io::Error::last_os_error());
                 }
+                before()
             });
         }
         let mut process = command.spawn().unwrap();
@@ -481,6 +490,12 @@ fn a_worker_reads_nothing_before_its_own_lock_is_on() {
 #[cfg(target_os = "linux")]
 /// From now on this process, and what it becomes, cannot set a handler for SIGSYS. The lock of a worker needs one.
 fn refuse_the_lock_of_a_worker() -> io::Result<()> {
+    refuse(libc::SYS_rt_sigaction, 0, libc::SIGSYS as u32)
+}
+
+#[cfg(target_os = "linux")]
+/// This call is an error from now on if the argument at this place is this number.
+fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
     let step = |code: u32, jump_else: u8, value: u32| libc::sock_filter {
         code: code as u16,
         jt: 0,
@@ -491,11 +506,11 @@ fn refuse_the_lock_of_a_worker() -> io::Result<()> {
     let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
     let answer = libc::BPF_RET | libc::BPF_K;
     let mut steps = [
-        // The number of the call, and the low half of its first argument.
+        // The number of the call, and the low half of the argument.
         step(load, 0, 0),
-        step(equal, 3, libc::SYS_rt_sigaction as u32),
-        step(load, 0, 16),
-        step(equal, 1, libc::SIGSYS as u32),
+        step(equal, 3, call as u32),
+        step(load, 0, 16 + 8 * place),
+        step(equal, 1, number),
         step(answer, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
         step(answer, 0, libc::SECCOMP_RET_ALLOW),
     ];
@@ -861,22 +876,31 @@ fn a_worker_that_had_ended_by_itself_did_not_end_for_its_memory() {
     fs::remove_file(script).unwrap();
 }
 
-/// On Linux the kernel ends the workers first when no memory is left, whether anybody looks or not. So they go on, and
-/// the service hears of it once.
+/// On Linux the kernel ends the workers first when no memory is left, whether anybody looks or not. So they go on, the
+/// service hears of it once, and the starter looks again.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_level_that_nobody_says_is_told_and_ends_nothing() {
-    let mut starter = Starter::with(YES, &["0", "/nowhere/level"]);
-    let first = starter.start(1);
+fn a_look_that_fails_is_told_once_ends_nothing_and_is_not_the_last() {
+    let level = Level::new("no-answer");
+    let mut starter = Starter::with(YES, &["0", level.file()]);
+    let worker = starter.start(1);
+    // No text, so there is an error each time.
+    for _ in 0..2 {
+        level.asked().write_all(b"\xff").unwrap();
+    }
     assert_eq!(
         starter.line(),
-        r#"{"gap":"look","why":"whether it is short of memory: No such file or directory (os error 2)"}"#
+        r#"{"gap":"look","why":"whether it is short of memory: stream did not contain valid UTF-8"}"#
     );
+    let asked = level.asked();
+    assert!(!matches!(worker.state(), None | Some('Z')));
+    { asked }.write_all(b"2").unwrap();
     // Nothing comes between.
-    let second = starter.start(2);
-    for worker in [first, second] {
-        assert!(!matches!(worker.state(), None | Some('Z')));
-    }
+    let ended = starter.line();
+    assert!(
+        ended.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
+        "{ended}"
+    );
 }
 
 /// The service says what may have happened only to the second.
@@ -930,6 +954,51 @@ fn the_kernel_ends_workers_first_and_neither_the_starter_nor_the_service() {
         assert_eq!(end_first(starter.process.id()), own);
     }
     assert_eq!(end_first(std::process::id()), own);
+}
+
+/// It gets the number of the service, which gave the kernel this order long before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_that_the_kernel_may_end_before_a_worker_hears_of_it_and_workers_come_first_as_far_as_they_can()
+ {
+    for (number, is_told) in [("500", false), ("501", true), ("1000", true)] {
+        // Everybody may raise the number of a process of their own, and this one ends with the test.
+        let raise = move || fs::write("/proc/self/oom_score_adj", number);
+        let mut starter = Starter::under(raise, WORKER, YES, &[]);
+        if is_told {
+            assert_eq!(
+                starter.line(),
+                format!(r#"{{"gap":"service","why":"its oom_score_adj is {number}"}}"#)
+            );
+        }
+        let worker = starter.start(1);
+        assert_eq!(end_first(worker.id), "1000");
+        assert_eq!(end_first(starter.process.id()), number);
+    }
+}
+
+/// Then the starter keeps the number of a worker. It tries again with the next start, and says it once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
+    let own = end_first(std::process::id());
+    assert_ne!(
+        own.len(),
+        4,
+        "this test tells the two writes by their length"
+    );
+    let length = own.len() as u32;
+    let refuse = move || refuse(libc::SYS_pwrite64, 2, length);
+    let mut starter = Starter::under(refuse, WORKER, YES, &[]);
+    starter.order(START, 1);
+    assert_eq!(
+        starter.line(),
+        r#"{"gap":"end-first","why":"Operation not permitted (os error 1)"}"#
+    );
+    let workers = [starter.started(1), starter.start(2)];
+    for worker in workers {
+        assert_eq!(end_first(worker.id), "1000");
+    }
 }
 
 /// Of a program that nobody may read, such as this copy, the system gives the files in `/proc` to root.

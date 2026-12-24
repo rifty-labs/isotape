@@ -17,6 +17,7 @@ pub const HAS_ANOTHER_BOUND: bool = true;
 const SHORT_PART: u64 = 8;
 
 const GROUPS: &str = "/sys/fs/cgroup";
+const OWN_GROUPS: &str = "/proc/self/cgroup";
 
 /// The bytes a worker may have while memory is short: half of what there is for this process.
 pub fn most_memory() -> io::Result<u64> {
@@ -25,14 +26,40 @@ pub fn most_memory() -> io::Result<u64> {
         .map_err(|error| io::Error::other(format!("how much memory a process has: {error}")))?;
     let all =
         memory().map_err(|error| io::Error::other(format!("how much memory there is: {error}")))?;
-    Ok(all.iter().map(|one| one.size).min().unwrap_or(u64::MAX) / 2)
+    Ok(half_of(&all))
+}
+
+/// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
+/// may be full long before. A limit above what a container can see at all is not noticed.
+pub fn sees_limits() -> io::Result<()> {
+    sees_limits_of(&fs::read_to_string(OWN_GROUPS)?, Path::new(GROUPS))
+}
+
+fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
+    // `number:kinds:path`. A kind is of the old sort or of the new one, never both.
+    let is_old = |line: &str| {
+        line.split(':')
+            .nth(1)
+            .is_some_and(|kinds| kinds.split(',').any(|kind| kind == "memory"))
+    };
+    if own.lines().any(is_old) {
+        return Err(io::Error::other("its memory is in a group of cgroups v1"));
+    }
+    match groups(own, root).last() {
+        // Every group has this file, also one without a limit.
+        Some(group) if group.join("cgroup.controllers").exists() => Ok(()),
+        _ => Err(io::Error::other(format!(
+            "its group of cgroups v2 is not in {}",
+            root.display()
+        ))),
+    }
 }
 
 /// Whether little is left, of the machine or of a group this process is in, such as its container. `stand_in` is a file
 /// with a level, for tests: 1 as long as all is well.
 pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
     match stand_in {
-        None => Ok(memory()?.iter().any(Memory::is_short)),
+        None => Ok(is_any_short(&memory()?)),
         Some(file) => Ok(fs::read_to_string(file)?.trim() != "1"),
     }
 }
@@ -42,7 +69,7 @@ pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
 /// Of what it has written, those in memory and those in swap, and the tables for its addresses: one byte read in each
 /// 2 MiB fills them, and counts nowhere else. Not what it shares, because the kernel counts that once for each place it
 /// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
-/// here, as it can in a file in memory that it does not map. For the kernel both count when it has none left.
+/// here, as it can in a file in memory that it does not map. Then only [`FirstToEnd`] helps.
 pub fn memory_of(process: u32) -> io::Result<u64> {
     // The kernel gives as much as there is room for, and what is behind that is not asked for.
     let mut room = [0; 4096];
@@ -82,8 +109,22 @@ impl Memory {
     }
 }
 
+/// Of all there is, the smallest: this process may have no more than that.
+fn half_of(all: &[Memory]) -> u64 {
+    all.iter().map(|one| one.size).min().unwrap_or(u64::MAX) / 2
+}
+
+/// One is enough: a container can be full while its machine is not.
+fn is_any_short(all: &[Memory]) -> bool {
+    all.iter().any(Memory::is_short)
+}
+
 /// Of the machine, and of each group with a limit.
 fn memory() -> io::Result<Vec<Memory>> {
+    memory_in(&fs::read_to_string(OWN_GROUPS)?, Path::new(GROUPS))
+}
+
+fn memory_in(own: &str, root: &Path) -> io::Result<Vec<Memory>> {
     let about = fs::read("/proc/meminfo")?;
     let of_machine = |name| {
         number(&about, name)
@@ -93,8 +134,7 @@ fn memory() -> io::Result<Vec<Memory>> {
         size: of_machine("MemTotal")?,
         left: of_machine("MemAvailable")?,
     }];
-    let own = fs::read_to_string("/proc/self/cgroup")?;
-    for group in groups(&own, Path::new(GROUPS)) {
+    for group in groups(own, root) {
         all.extend(of_group(&group)?);
     }
     Ok(all)
@@ -157,7 +197,8 @@ fn number(about: &[u8], name: &str) -> Option<u64> {
 }
 
 /// Makes workers the first processes that the kernel ends when there is no memory left, the largest of them before the
-/// others. Else it takes whichever is largest, such as the service. It counts also what [`memory_of`] cannot see.
+/// others. Else it takes whichever is largest, such as the service. The kernel adds this number, as thousandths of all
+/// memory, to what a process has. So it helps also against memory that no number of a process shows.
 ///
 /// A worker cannot say that about itself: the lock of the starter, which it inherits, lets nobody open a file for
 /// writing. But it also inherits the number itself. So the starter, which opened its own file before the lock, takes the
@@ -170,13 +211,25 @@ pub struct FirstToEnd {
 
 impl FirstToEnd {
     const MOST: &[u8] = b"1000";
+    /// The kernel takes the service before a worker if it has more memory than that by `1000 - number` thousandths of all
+    /// there is. Up to here that is half or more.
+    const MOST_OF_SERVICE: i32 = 500;
 
     /// Before the lock.
     pub fn new() -> io::Result<Self> {
         let path = "/proc/self/oom_score_adj";
         let file = File::options().read(true).write(true).open(path)?;
-        let own = fs::read(path)?;
+        let own = fs::read(path)?.trim_ascii_end().to_vec();
         Ok(Self { file, own })
+    }
+
+    /// The starter has the number of the service. Nobody but root can lower it, so the starter only says so.
+    pub fn is_before_service(&self) -> io::Result<()> {
+        let own = String::from_utf8_lossy(&self.own);
+        match own.parse::<i32>() {
+            Ok(number) if number <= Self::MOST_OF_SERVICE => Ok(()),
+            _ => Err(io::Error::other(format!("its oom_score_adj is {own}"))),
+        }
     }
 
     /// Before a start. A worker that is started from now on ends first.
@@ -266,6 +319,52 @@ mod tests {
             assert_eq!(memory.is_short(), files == 0, "{name}");
             fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    /// A container on a machine that has much more.
+    #[test]
+    fn the_smallest_limit_counts_and_one_that_is_short_is_enough() {
+        let root = group("container", &[]);
+        let inner = root.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        for (left, is_short) in [(127, true), (128, false)] {
+            fs::write(root.join("memory.max"), (1024 * MIB).to_string()).unwrap();
+            fs::write(
+                root.join("memory.current"),
+                ((1024 - left) * MIB).to_string(),
+            )
+            .unwrap();
+            fs::write(root.join("memory.stat"), "").unwrap();
+            let all = memory_in("0::/inner\n", &root).unwrap();
+            assert_eq!(all.len(), 2, "the machine and the container: {all:?}");
+            assert_eq!(half_of(&all), 512 * MIB);
+            // Whatever the machine that runs this test has.
+            let machine = Memory {
+                size: 64 << 30,
+                left: 60 << 30,
+            };
+            let all = [machine, of_group(&root).unwrap().unwrap()];
+            assert_eq!(is_any_short(&all), is_short, "{left} MiB are left");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_seen_is_said() {
+        let root = group("seen", &[("cgroup.controllers", "memory\n")]);
+        let why = |own| sees_limits_of(own, &root).map_err(|error| error.to_string());
+        assert_eq!(why("0::/\n"), Ok(()));
+        for own in ["4:memory:/x\n0::/\n", "2:cpu,memory:/x\n"] {
+            assert_eq!(
+                why(own),
+                Err("its memory is in a group of cgroups v1".into())
+            );
+        }
+        for own in ["0::/elsewhere\n", "1:cpu:/x\n"] {
+            assert!(why(own).unwrap_err().contains("is not in"), "{own}");
+        }
+        assert_eq!(why("1:cpu:/memory\n0::/\n"), Ok(()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
