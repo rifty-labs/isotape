@@ -161,7 +161,8 @@
 //!
 //! What an owned process can do there and not on Linux:
 //!
-//! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
+//! - **It can outlive the process that started it.** Nothing on macOS ties the two. So whoever starts it has to
+//!   end it: isotape's starter does, as long as nobody kills that one too.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
 //! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
 //!   processes are in each. The kernel does not ask the rules about this.
@@ -297,6 +298,9 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// filters before each system call of the worker. The environment and the memory of this process are treated as there.
 /// The end of its parent does not end it: its orders say when it has to.
 ///
+/// **On macOS none of this list is refused.** What a process starts there inherits its sandbox and cannot put on
+/// another one, so a worker could not lock itself any more. Only the environment is erased, and there is no core dump.
+///
 /// ```standalone_crate,ignore-darwin,ignore-aarch64-unknown-linux
 /// use std::io::{stderr, stdin, stdout};
 /// use std::os::fd::AsFd;
@@ -329,11 +333,8 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// As [`lock_down`].
 pub unsafe fn lock_starter(closed: Closed) -> Result<(), Unavailable> {
     drop(closed);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     // SAFETY: the contract is the same.
-    return unsafe { system::lock_starter() };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    Err(Unavailable::Platform)
+    unsafe { system::lock_starter() }
 }
 
 /// Why the process could not be locked down. The text says what the system lacks and what to

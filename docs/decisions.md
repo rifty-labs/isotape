@@ -28,6 +28,20 @@ thread passes through isotape; a program far past the bound takes its process wi
 be refused memory; and with a V8 that has no hook no program runs, so linux-arm64 and Alpine need another
 way to count first.
 
+## 2026-12-23 WebAssembly is compiled on the program's thread, and a program has a number of modules
+
+Manager. V8 would check, compile and optimize modules on threads of its own, where nobody is charged for
+gigabytes of memory, so it does not; and it keeps the types of all modules for the whole process and ends it
+when there are two million. So one gate in front of `WebAssembly.Module` looks at each module first, a program can
+make 256 modules, 16,384 instances and about 26,000 types, and a process in which many types were defined is
+replaced. The number of instances is there because V8 looks after each of them in every garbage collection:
+with 140,000 in a full heap a program did not stop in time, and its process was lost. V8 also does not collect
+machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
+Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it replace a process too, as do 256 MiB of
+working memory that programs left when they ended. Cost: a program waits
+while its WebAssembly is compiled; a named error for the rare program that needs more; and with each new V8 the
+ways to its compiler have to be looked through again.
+
 ## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
 
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
@@ -58,4 +72,18 @@ kernel adds is allowed until somebody adds it here, and each system call of a wo
 both lists. No guest and no byte of one is ever under this list alone: a worker reads nothing before
 its own is on.
 
-On macOS `spawn` stays until the part for it is built.
+## 2026-12-24 On macOS the starter has no lock, and looks at the memory of its workers
+
+A sandbox there is inherited and cannot be put on twice, so a locked starter could start no worker that
+locks itself. It runs without one: it reads orders of the service, and nothing of a guest. Neither does the kernel
+end its children with it, so a worker that was taken over outlives a starter that is killed. `ptrace` would tie the
+two, but a traced worker stops at every signal until the starter lets it go on, crash reports and debuggers change,
+and the starter would hold a right over the guests' memory. Whether that is worth it is open until it is tried on a
+real Mac. Memory: no limit set ahead works, so the starter looks, and kills above half of the machine's memory, but only
+while the system reports that it is short of it. Both numbers macOS gives for a process count shared bytes again for each
+run that reads them, so without the second condition honest runs would end their worker. The price: they still can
+while the machine is full, and one tenant whose runs may take half of it can bring that about for all in its process.
+This is a backstop against a worker that was taken over, and not against one that hides memory, which takes one call:
+neither number has pages that a process holds and has made inaccessible (#101). A lack of memory alone ends nobody: that
+would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
+keeps itself (#57), and has to stay below this one.

@@ -290,6 +290,7 @@ fn when_v8_ends_the_process_its_last_line_says_what_the_cause_may_be() {
         "globalThis.kept = new Intl.DurationFormat('en')",
         "globalThis.kept = new Intl.Segmenter('en')",
         "globalThis.kept = new FinalizationRegistry(() => {}); kept.register({}, 1)",
+        "globalThis.kept = new ArrayBuffer(0, { maxByteLength: 2 ** 32 })",
     ] {
         let mut service = Service::new();
         let run = service.prepare(&Job::new(source));
@@ -298,6 +299,142 @@ fn when_v8_ends_the_process_its_last_line_says_what_the_cause_may_be() {
             1,
             "V8 cannot keep what the setup left. The usual cause is an `Intl` object",
         );
+    }
+}
+
+const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. ";
+
+/// V8 forgets where the memory of a view is that is out of bounds when it stores it. Once a program made the buffer
+/// larger again, the view was at address 0, and the program chose where it wrote.
+#[test]
+fn a_resizable_buffer_that_the_setup_left_is_refused_by_name() {
+    for source in [
+        "globalThis.b = new ArrayBuffer(8192, { maxByteLength: 1 << 20 }); globalThis.t = new Uint8Array(b, 4096); b.resize(1024)",
+        "globalThis.b = new ArrayBuffer(8192, { maxByteLength: 1 << 30 }); globalThis.f = new Uint8Array(b, 4096, 100); b.resize(1024)",
+        "globalThis.b = new ArrayBuffer(65536, { maxByteLength: 2 ** 32 - 1 }); globalThis.t = new Uint8Array(b, 4); b.resize(0)",
+        "const b = new ArrayBuffer(4, { maxByteLength: 8 }), t = new Uint8Array(b, 2); b.resize(0);
+         globalThis.put = () => { b.resize(8); t[0] = 1 }",
+        // Also where V8 does it right: nobody could tell the one from the other for sure.
+        "globalThis.d = new DataView(new ArrayBuffer(8, { maxByteLength: 16 }), 4)",
+        "globalThis.b = new ArrayBuffer(8, { maxByteLength: 16 })",
+        "globalThis.b = new ArrayBuffer(0, { maxByteLength: 0 })",
+        "globalThis.b = new (class extends ArrayBuffer {})(0, { maxByteLength: 1 })",
+        "globalThis.b = new ArrayBuffer(8, { maxByteLength: 16 }).transfer(4)",
+        "globalThis.w = new WeakMap(); globalThis.o = {}; w.set(o, new ArrayBuffer(8, { maxByteLength: 16 }))",
+    ] {
+        assert_cannot_be_kept(source, RESIZABLE);
+    }
+}
+
+/// Only what is left counts: a setup may use them.
+#[test]
+fn a_setup_may_use_resizable_buffers() {
+    for (setup, program, expected) in [
+        (
+            "for (let i = 0; i < 300; i++) new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }), 4).buffer.resize(1)",
+            "1",
+            "1",
+        ),
+        (
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); new Uint8Array(b).fill(7); b.resize(6);
+             globalThis.b = b.transferToFixedLength()",
+            "[b.resizable, ...new Uint8Array(b)]",
+            "[false,7,7,7,7,0,0]",
+        ),
+        // This one is empty for good.
+        (
+            "globalThis.b = new ArrayBuffer(8, { maxByteLength: 16 }); globalThis.t = new Uint8Array(b, 4); b.transfer()",
+            "[b.detached, t.length, t.byteOffset, t[0] ?? 'none', (() => { try { b.resize(8) } catch (e) { return e.name } })()]",
+            r#"[true,0,0,"none","TypeError"]"#,
+        ),
+    ] {
+        let from = state(setup);
+        assert_eq!(
+            value_from(&from, &format!("export default {program}")),
+            expected,
+            "{setup}"
+        );
+    }
+}
+
+/// Buffers and views of all kinds, and steps with them that chance picks. `left` says what they are now.
+const BUFFERS: &str = r#"
+const KINDS = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Float16Array, Int32Array, Uint32Array,
+  Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView];
+let seed = SEED;
+const below = (most) => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) % most;
+};
+const pick = (all) => all[below(all.length)];
+let buffers = [new ArrayBuffer(64)], views = [new Uint8Array(buffers[0])];
+const errors = [];
+const steps = [
+  () => buffers.push(new ArrayBuffer(below(20) * 8)),
+  () => buffers.push(new ArrayBuffer(below(100), { maxByteLength: 100 + below(9000) })),
+  () => pick(buffers).resize(below(9000)),
+  () => pick(buffers).resize(below(60)),
+  () => buffers.push(below(2) ? pick(buffers).transfer() : pick(buffers).transfer(below(200))),
+  () => buffers.push(pick(buffers).transferToFixedLength()),
+  () => buffers.push(pick(buffers).slice(below(20))),
+  () => views.push(pick(views).subarray(below(4), below(30))),
+  () => pick(views).fill(below(256)),
+  () => pick(views).set(pick(views)),
+  ...Array(5).fill(() => {
+    const kind = pick(KINDS), at = below(9) * 8;
+    views.push(below(2) ? new kind(pick(buffers), at) : new kind(pick(buffers), at, below(9)));
+  }),
+  ...Array(5).fill(() => {
+    const view = pick(views), value = below(1 << 30), at = below(40);
+    if (view instanceof DataView) view.setUint8(at, value);
+    else view[at] = typeof (view[0] ?? 0) === "bigint" ? BigInt(value) : value;
+  }),
+];
+const go = (count) => {
+  for (let i = 0; i < count; i++) try { pick(steps)() } catch (error) { errors.push(`${i} ${error.name}`) }
+};
+const look = (get) => { try { return String(get()) } catch (error) { return error.name } };
+const left = () => [errors.join(), ...buffers.map((buffer) => look(() =>
+  [buffer.byteLength, buffer.maxByteLength, buffer.resizable, buffer.detached, buffer.detached || new Uint8Array(buffer)],
+)), ...views.map((view) => [view.constructor.name, buffers.indexOf(view.buffer), look(() => view.byteOffset),
+  look(() => view.byteLength), look(() => view.length), look(() => view.getUint8?.(3) ?? view.join())].join())].join("\n");
+const canStay = (buffer) => !buffer.resizable || buffer.detached;
+const forget = () => {
+  buffers = buffers.filter(canStay);
+  views = views.filter((view) => canStay(view.buffer));
+};
+"#;
+
+/// What a program finds of buffers and views, and can do with them, is what it would have found without a state.
+#[test]
+fn buffers_and_views_in_a_state_are_as_in_a_program_that_made_them_itself() {
+    for seed in 1..=12 {
+        let common = BUFFERS.replace("SEED", &seed.to_string());
+        let setup = format!("{common} go(600); forget();");
+        let program = "go(600); export default left()";
+        let from = state(&format!(
+            "{setup} globalThis.go = go; globalThis.left = left;"
+        ));
+        let mut service = Service::new();
+        let alone = service.run(&Job::new(&format!("{setup} {program}")));
+        service.close().assert_quiet();
+        let Outcome::Ok(alone) = alone.outcome else {
+            panic!("{seed}: {alone:?}");
+        };
+        let alone = show(&alone);
+        // It is about something: there are views of all kinds, some of them with bytes.
+        assert!(
+            alone.contains("BigUint64Array,") && alone.len() > 10_000,
+            "{seed}: {alone}"
+        );
+        assert_eq!(value_from(&from, program), alone, "seed {seed}");
+
+        // Whatever the views, one buffer that can still change its size is too much.
+        let one = "do { go(1); forget(); buffers.push(new ArrayBuffer(100, { maxByteLength: 9000 })); go(40) }
+                   while (buffers.every(canStay)); globalThis.kept = [buffers, views]";
+        assert_cannot_be_kept(&format!("{setup} {one}"), RESIZABLE);
     }
 }
 

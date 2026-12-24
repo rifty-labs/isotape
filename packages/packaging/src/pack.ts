@@ -9,7 +9,8 @@ import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, write
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
-import { releaseVersion, REPOSITORY } from "./version.ts";
+import { rustNotices, thirdPartyNotices } from "./licences.ts";
+import { releaseVersion, REPOSITORY, workerVersion } from "./version.ts";
 
 const HERE = join(REPOSITORY, "packages/packaging");
 const DIST = join(HERE, "dist");
@@ -53,19 +54,24 @@ function mainPackage(): void {
 function platformPackage(system: string, file: string): void {
   const worker = WORKER_PACKAGES[system];
   if (worker === undefined) throw new Error(`There is no platform package for ${system}.`);
+  // The worker of another system cannot be asked here. check-worker.ts did, where it was built.
   const said = system === `${process.platform}-${process.arch}` ? workerVersion(file) : version;
   if (said !== version) throw new Error(`${file} is version ${said}, and this release is ${version}.`);
   const [os, cpu] = system.split("-") as [string, string];
   const folder = join(DIST, worker.name.replace("@isotape/", ""));
   mkdirSync(folder, { recursive: true });
   copy(folder, "LICENSE");
+  writeFileSync(join(folder, "THIRD-PARTY-NOTICES.txt"), thirdPartyNotices(system));
+  copyFileSync(rustNotices(), join(folder, "rust-standard-library.html"));
   const program = join(folder, "isotape-worker");
   copyFileSync(file, program);
   chmodSync(program, 0o755);
   writeFileSync(
     join(folder, "README.md"),
     `# ${worker.name}\n\nThe worker process of [isotape](https://www.npmjs.com/package/isotape) for ${worker.system}.\n` +
-      "Install `isotape`, which brings this package where it fits.\n",
+      "Install `isotape`, which brings this package where it fits.\n\n" +
+      "isotape has the MIT license. The worker also contains V8 and other code of others: THIRD-PARTY-NOTICES.txt and\n" +
+      "rust-standard-library.html have their licences.\n",
   );
   pack(folder, {
     name: worker.name,
@@ -77,11 +83,6 @@ function platformPackage(system: string, file: string): void {
     // Yarn keeps packages in archives, and a program has to be a file.
     preferUnplugged: true,
   });
-}
-
-/** What the worker itself says. */
-function workerVersion(file: string): string | undefined {
-  return execFileSync(file, ["--version"], { encoding: "utf8" }).match(/^isotape-worker (\S+)/)?.[1];
 }
 
 function copy(folder: string, ...files: string[]): void {

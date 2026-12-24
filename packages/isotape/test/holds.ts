@@ -10,6 +10,7 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
+import { type Place, type Rules, toMakeRoom, type Turns, type Work } from "../src/schedule.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -236,8 +237,34 @@ export function broken(pool: Pool): string[] {
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
+  must(toMakeRoom(state.options, turns, state.processes).length === 0, "a worn-out process has to make room, and nothing tells it");
+  must(hasRoomToCome(state.options, turns, processes), "a run waits for a place, and a worn-out process of another tenant need not make room");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
+}
+
+/**
+ * Whether there are places for all that need one, or will be within seconds, as far as worn-out processes hold them. For a
+ * pool in which nothing can start.
+ */
+export function hasRoomToCome<R extends Work, P extends Place>(
+  { maxRuns, maxProcesses, maxRunsPerTenant, shared }: Rules,
+  { tenants, open }: Turns<R, P>,
+  processes: readonly P[],
+): boolean {
+  const busy = processes.filter(({ idle, isEnding }) => !idle && !isEnding);
+  const staying = busy.filter(({ leavingSince }) => leavingSince === Infinity);
+  const worn = staying.filter(({ isWornOut }) => isWornOut);
+  const waiting = [...tenants.values()].filter(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
+  // With more processes than runs, one that waits has a place, and waits for a run to end.
+  if (maxProcesses > maxRuns) return true;
+  if (shared) {
+    const isHeld = waiting.some(({ name }) => worn.some(({ runs }) => [...runs].every(({ request }) => request.tenant !== name)));
+    return staying.length < maxProcesses || open.has("") || !isHeld;
+  }
+  // The others wait for their own.
+  const needy = waiting.filter(({ name }) => !busy.some(({ domain }) => domain === name));
+  return worn.length === 0 || maxProcesses - staying.length >= needy.length;
 }
 
 function neededBy({ request: { environment }, sharedBytes = new Set() }: Run): Held[] {
@@ -272,6 +299,7 @@ export function watchSteps(t: TestContext): Seen {
   const owners = new WeakMap<Child, WorkerProcess>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
+  const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
   const seen: Seen = {
@@ -320,6 +348,9 @@ export function watchSteps(t: TestContext): Seen {
     }
     for (const process of pool.state.processes) {
       const { fullSince, runs, wasEnded } = process.state;
+      const since = leavingSince.get(process) ?? Infinity;
+      if (since < Infinity && process.leavingSince !== since) tell("the 10 seconds of a process have begun, and their end moves");
+      leavingSince.set(process, process.leavingSince);
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {

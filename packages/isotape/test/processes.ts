@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { HAS_STARTER } from "../src/starter.ts";
 
 interface Process {
   id: number;
@@ -37,6 +36,25 @@ function look(id: string): Process[] {
   return state === "Z" ? [] : [{ id: Number(id), program: program!, parent: Number(parent), group: Number(group) }];
 }
 
+/** Those of isotape's program that were started by one of `parents`. */
+function startedBy(parents: readonly number[], all: readonly Process[]): number[] {
+  return all.filter(({ program, parent }) => program === "isotape-worker" && parents.includes(parent)).map(({ id }) => id);
+}
+
+/** The ids of the processes that start workers for this one. */
+export function starters(all = processes()): number[] {
+  return startedBy([process.pid], all);
+}
+
+/**
+ * The ids of the worker processes started for this one that have not ended. One of them may be the spare one, which
+ * starts by itself while a tenant has a process and there is a place for another. To be rid of all, see `endAll`.
+ */
+export function workers(): number[] {
+  const all = processes();
+  return startedBy(starters(all), all);
+}
+
 /** The group a process is in. */
 export function groupOf(id: number): number | undefined {
   return processes().find((one) => one.id === id)?.group;
@@ -49,25 +67,6 @@ export function isKnown(id: number): boolean {
   } catch {
     return false;
   }
-}
-
-/** For a test about the starter, where there is none. */
-export const needsStarter = { skip: !HAS_STARTER && "here the service starts its workers itself" };
-
-/** The ids of the processes that start workers for this one. */
-export function starters(all = processes()): number[] {
-  if (!HAS_STARTER) return [];
-  return all.filter(({ program, parent }) => program === "isotape-worker" && parent === process.pid).map(({ id }) => id);
-}
-
-/**
- * The ids of the worker processes started for this one that have not ended. One of them may be the spare one, which
- * starts by itself while a tenant has a process and there is a place for another. To be rid of all, see `endAll`.
- */
-export function workers(): number[] {
-  const all = processes();
-  const parents = HAS_STARTER ? starters(all) : [process.pid];
-  return all.filter(({ program, parent }) => program === "isotape-worker" && parents.includes(parent)).map(({ id }) => id);
 }
 
 /**

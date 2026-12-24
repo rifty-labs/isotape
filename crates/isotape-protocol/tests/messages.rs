@@ -225,7 +225,7 @@ fn write(message: &Json) -> Vec<u8> {
             );
             body
         }
-        "leaving" => Vec::new(),
+        "leaving" | "worn-out" => Vec::new(),
         other => panic!("{other} does not go to the service"),
     }
 }
@@ -430,6 +430,19 @@ fn a_process_says_once_that_it_is_leaving_and_still_ends_what_was_under_way() {
     let under_way = session.receive(&header(2, 100), &start).unwrap();
     assert!(matches!(under_way, Some(ToWorker::Start(_))));
     assert!(session.ended(100));
+}
+
+#[test]
+fn a_process_says_once_that_it_is_worn_out_and_not_after_it_is_leaving() {
+    let mut session = opened();
+    assert!(session.wear_out());
+    assert!(!session.wear_out());
+    // A program is lost after all.
+    assert!(session.leave());
+    assert!(!session.leave());
+    let mut session = opened();
+    assert!(session.leave());
+    assert!(!session.wear_out());
 }
 
 #[test]

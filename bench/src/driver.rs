@@ -41,21 +41,43 @@ pub const SIDES: &[Side] = &[
 /// The engine in `engine/client.ts`.
 const CLIENT: &str = "client";
 
-/// The version of Node. Fails if it is not built for the processor that the harness is built for: a Mac translates
-/// the Intel build, which takes time, and the result would not show it.
+/// The oldest Node of the 24 line that isotape runs on, and the oldest one after that line, as in `node.ts` of the npm
+/// package. A test of `packages/packaging` compares them.
+const OLDEST_NODE: [&str; 2] = ["24.14.1", "25.8.2"];
+
+fn is_too_old(node: &str) -> bool {
+    let numbers = |version: &str| {
+        let mut parts = version.split(['.', '-']).map(|part| part.parse().ok());
+        Some([parts.next()??, parts.next()??, parts.next()??])
+    };
+    let [line, next] = OLDEST_NODE.map(numbers);
+    let node: Option<[u32; 3]> = numbers(node.trim_start_matches('v'));
+    let is_24 = matches!(node, Some([24, ..]));
+    // Nothing is less than something: a version that nobody can read is too old.
+    node < if is_24 { line } else { next }
+}
+
+/// The version of Node. Fails if isotape does not run on it, or if it is not built for the processor that the
+/// harness is built for: a Mac translates the Intel build, which takes time, and the result would not show it.
 pub fn node() -> Result<String, String> {
     let needed = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "x64",
         other => other,
     };
-    let install = format!("install Node 24.14.1 or newer for {needed}");
+    let [line, next] = OLDEST_NODE;
+    let install = format!("install Node 24 from {line} on, or {next} or newer, for {needed}");
     let ask = |args: &[&str]| {
         ask("node", args).map_err(|error| {
             format!("{error}. The harness measures isotape from Node, too: {install}")
         })
     };
     let version = ask(&["--version"])?;
+    if is_too_old(&version) {
+        return Err(format!(
+            "the Node in PATH is {version}, and isotape does not run on it: {install}, and put it first in PATH"
+        ));
+    }
     let processor = ask(&["-p", "process.arch"])?;
     if processor != needed {
         return Err(format!(

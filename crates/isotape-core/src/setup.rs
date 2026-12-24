@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
+use isotape_protocol::{Outcome, PREPARE_OUTPUT_BYTES};
 
 use crate::control::{Control, Finish, Grace};
 use crate::isolate::{self, RunIsolate};
@@ -14,7 +14,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, counts, engine, ops, threads, uncounted, watchdog};
+use crate::{Error, counts, engine, late_names, ops, threads, wasm, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -78,8 +78,8 @@ pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
 /// Begins the reason if V8 ends the process over what the setup left. V8's own words that follow name
 /// parts of V8, so this says what usually is behind them.
 const CANNOT_KEEP: &str = "V8 cannot keep what the setup left. The usual cause is an `Intl` object, such as an \
-     `Intl.NumberFormat`, or a `FinalizationRegistry` with an object that is gone. Create it on first use \
-     instead. V8 says";
+     `Intl.NumberFormat`, a `FinalizationRegistry` with an object that is gone, or a resizable `ArrayBuffer`. \
+     Create it on first use instead. V8 says";
 
 /// Programs count the ids of their timers from 1. What the setup left may still know an id of its own, and
 /// must not clear a timer of the program with it. A program would first have to start as many as this.
@@ -139,11 +139,12 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
                 Ok(state) => {
                     // Room for all that follows it too. Growth would copy the state once more.
                     body.reserve_exact(state.len() + PREPARE_OUTPUT_BYTES as usize + run::SMALL);
-                    let ended = Ended::other(&mut body, Outcome::Environment(state));
-                    running.complete(ended, &finish);
+                    let outcome = Outcome::Environment(state);
+                    running.complete_without_value(&mut body, outcome, &finish);
                 }
                 Err(why) => {
-                    running.complete(Ended::other(&mut body, Outcome::CannotBeKept(why)), &finish)
+                    let outcome = Outcome::CannotBeKept(why);
+                    running.complete_without_value(&mut body, outcome, &finish);
                 }
             }
             return running.say_end(body);
@@ -151,7 +152,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         Left::Failed(error) => Outcome::Error(error.as_text()),
         Left::CannotBeKept(why) => Outcome::CannotBeKept(why),
     };
-    running.complete(Ended::other(&mut body, outcome), &finish);
+    running.complete_without_value(&mut body, outcome, &finish);
     running.say_end(body);
     isolate.abandon();
     std::mem::forget(share);
@@ -194,9 +195,9 @@ fn evaluate(
     // Programs find it at index 0.
     scope.add_context(context);
     let scope = &mut v8::ContextScope::new(scope, context);
-    let added_late = uncounted::close_for_snapshot(scope)
+    let added_late = wasm::prepare_snapshot(scope)
         .and_then(|()| ops::install(scope))
-        .and_then(|()| uncounted::watch_late_names(scope))
+        .and_then(|()| late_names::watch(scope))
         .expect("no code has run in this context yet that could make this fail");
     scope.set_slot(Modules::new(&setup.modules));
 
@@ -240,7 +241,7 @@ fn what_it_left(scope: &mut v8::PinScope<'_, '_>, added_late: v8::Local<v8::Func
              `await`."
         ));
     }
-    match uncounted::late_names_taken(scope, added_late) {
+    match late_names::taken(scope, added_late) {
         Some(why) => Left::CannotBeKept(why),
         None => Left::State,
     }

@@ -13,98 +13,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::{End, Ended, Job, LONG, Message, Model, Outcome, Service, show, string};
-
-/// Fails if anything of the program before it is still there.
-const NEXT: &str = "
-    const kept = [];
-    for (let i = 0; i < 1000; i++) kept.push({ text: 'x'.repeat(100) });
-    [6 * 7, [3, 1, 2].sort(), Object.keys(globalThis), {}.poison, new Uint8Array(1 << 20).length,
-     new ArrayBuffer(8) instanceof ArrayBuffer, String(new Error('e')), kept.length]";
-const NEXT_RESULT: &str = r#"[42,[1,2,3],[],undefined,1048576,true,"Error: e",1000]"#;
+use service::hostile::{
+    ARRAY_TOO_LONG, DID_NOT_STOP, FULL_OR_LATE, OUT_OF_MEMORY, STACK_FULL, announce, assert_lost,
+    hostile, hostile_job, lost, lost_job,
+};
+use service::{Job, LONG, Message, Model, Outcome, Service, string};
 
 const SHORT: u32 = 300;
-
-/// Shown if the test fails. Many tests go through a list of programs: it failed at the last one shown.
-fn announce(job: &Job) {
-    eprintln!("the program: {:?} with {}", job.code, show(&job.input));
-}
-
-/// Runs the script `source`, then [`NEXT`], in one process. Checks the second and returns the end of
-/// the first.
-fn hostile(wall_ms: u32, source: &str) -> Ended {
-    hostile_job(&Job {
-        wall_ms,
-        ..Job::script(source)
-    })
-}
-
-fn hostile_job(job: &Job) -> Ended {
-    announce(job);
-    let mut service = Service::new();
-    let first = service.run(job);
-    let next = service.run(&Job::script(NEXT));
-    let end = service.close();
-    let value = match &next.outcome {
-        Outcome::Ok(value) => show(value),
-        _ => String::new(),
-    };
-    assert_eq!(
-        value,
-        NEXT_RESULT,
-        "after {:?} with {}, which ended as {:?}: {next:?} {end:?}",
-        job.code,
-        show(&job.input),
-        first.outcome
-    );
-    end.assert_quiet();
-    first
-}
-
-/// Why the process ends, from the list in docs/protocol.md.
-const OUT_OF_MEMORY: &[&str] = &["out-of-memory: "];
-const ARRAY_TOO_LONG: &[&str] = &["array-too-long: "];
-const STACK_FULL: &[&str] = &["stack-full: "];
-const DID_NOT_STOP: &[&str] = &["did-not-stop: "];
-/// For a program that is told to stop at its heap limit and goes on filling the heap, in a function of
-/// V8's own. It depends on the machine what is over first: the memory, or its time to stop.
-const FULL_OR_LATE: &[&str] = &["out-of-memory: ", "did-not-stop: "];
-
-#[track_caller]
-fn assert_lost(end: &End, code: i32, whys: &[&str]) {
-    let said = whys.iter().find(|why| end.said.contains(**why));
-    end.assert_said(code, said.unwrap_or(&whys[0]));
-}
-
-/// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
-/// finishes, and the next one is handed back. The process says one of `whys`.
-fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
-    let job = Job {
-        wall_ms,
-        ..Job::script(source)
-    };
-    lost_job(&job, whys)
-}
-
-/// The same for `job`.
-fn lost_job(job: &Job, whys: &[&str]) -> Ended {
-    announce(job);
-    let mut service = Service::new();
-    let beside = service.start(&Job {
-        host: &["wait"],
-        ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
-    });
-    let call = service.call_of(beside);
-    let first = service.start(job);
-    let first = service.end_of(first);
-    service.leaving();
-    service.answer(&call, &string("waited"));
-    service
-        .end_of(beside)
-        .assert_value(r#"["waited","undefined"]"#);
-    assert_lost(&service.close(), 0, whys);
-    first
-}
 
 // Heap.
 
@@ -288,16 +203,13 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
         "new Array(2 ** 28).fill(0)",
         "Array.from({ length: 2 ** 30 })",
         "JSON.parse('[' + '[],'.repeat(1e7) + '0]').length",
+        "Array(2 ** 26).join('abcd').split('b').length",
     ] {
         lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
     }
     // A single piece that does not fit.
-    for source in [
-        "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
-        "Array(2 ** 26).join('abcd').split('b').length",
-    ] {
-        lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
-    }
+    let source = "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length";
+    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
 }
 
 #[test]
@@ -335,7 +247,7 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
     lost(LONG, "'a'.repeat(2 ** 28).split('')", ARRAY_TOO_LONG).assert_limit("memory");
     // This one does not get that far: V8 keeps the list outside the heap first, and may not take so much.
     let source = "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')";
-    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
+    lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
 }
 
 /// V8 follows exported names from module to module, and to other names of the same module, without
@@ -527,8 +439,6 @@ fn outside_the_heap(source: &str) -> Job<'static> {
 #[test]
 fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
     for source in [
-        // Lists of waiters.
-        "const a = new Int32Array(new SharedArrayBuffer(4)); while (true) Atomics.waitAsync(a, 0, 0)",
         // Copies of a text that ICU keeps.
         "const kept = [], text = 'a b '.repeat(1 << 20), words = new Intl.Segmenter('en');
          while (true) kept.push(words.segment(text))",
@@ -543,17 +453,38 @@ fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
 /// the ceiling the parser takes 1 GiB here, and small functions can be made that take many more.
 #[test]
 fn a_call_that_takes_far_too_much_outside_the_heap_loses_the_program_and_not_its_neighbours() {
+    // In steps, past both marks.
     for source in [
-        // In small steps, past both marks.
         "new Function('return [' + '{ a: 1 },'.repeat(6e6) + ']')",
         "const n = 1e7; JSON.parse('['.repeat(n) + ']'.repeat(n))",
-        // Done before the second is over in which a program has to stop: only the ceiling sees it.
+        // On most machines it is done before the second is over in which a program has to stop.
         "'\\u1e9b\\u0323'.repeat(1 << 25).normalize('NFKD').length",
-        // In one step, from almost nothing past the ceiling.
-        "'\\u1e9b\\u0323'.repeat(1 << 27).normalize('NFKD').length",
     ] {
-        lost_job(&outside_the_heap(source), OUT_OF_MEMORY).assert_limit("memory");
+        lost_job(&outside_the_heap(source), FULL_OR_LATE).assert_limit("memory");
     }
+    // In one step, from almost nothing past the ceiling. Nothing has told it to stop before, so only the
+    // ceiling sees it.
+    let source = "'\\u1e9b\\u0323'.repeat(1 << 27).normalize('NFKD').length";
+    lost_job(&outside_the_heap(source), OUT_OF_MEMORY).assert_limit("memory");
+}
+
+/// V8 takes memory for a waiter under a lock of the whole process, and it needs that lock to stop any program.
+/// A program that was lost there took the limits of time from its neighbours. So this is closed.
+#[test]
+fn no_program_can_be_lost_with_the_lock_that_stops_the_others() {
+    let mut service = Service::new();
+    let beside = service.start(&Job {
+        wall_ms: 5000,
+        ..Job::script("while (true);")
+    });
+    // V8 does not look whether it should stop before the end of the list.
+    let hostile = service.run(&outside_the_heap(
+        "const a = new Int32Array(new SharedArrayBuffer(4));
+         Array.from({ length: 1e7 }, Atomics.waitAsync.bind(null, a, 0, 0))",
+    ));
+    hostile.assert_error("Error: Atomics.waitAsync is not available");
+    service.end_of(beside).assert_limit("wall");
+    service.close().assert_quiet();
 }
 
 /// Ten programs of one tenant hold 190 MiB each, and one of another holds 240. All are within their
@@ -839,96 +770,6 @@ fn refused_array_buffers_do_not_hide_the_heap_limit() {
         );
         report.assert_limit("memory");
     }
-}
-
-/// V8 takes this memory past our allocator, so it is closed until it can be counted.
-#[test]
-fn no_way_leads_to_a_resizable_buffer() {
-    for expression in [
-        "new ArrayBuffer(8, options)",
-        "new SharedArrayBuffer(8, options)",
-        "new (new Uint8Array(8).buffer.constructor)(8, options)",
-        "new (Object.getPrototypeOf(new SharedArrayBuffer(8)).constructor)(8, options)",
-        "new ArrayBuffer[Symbol.species](8, options)",
-        "new (class extends ArrayBuffer {})(8, options)",
-        "Reflect.construct(ArrayBuffer, [8, options], Object)",
-    ] {
-        let source = format!("const options = {{ maxByteLength: 16 }}; {expression}");
-        hostile(LONG, &source).assert_error("RangeError: resizable ");
-    }
-}
-
-#[test]
-fn a_stack_trace_does_not_open_resizable_buffers() {
-    // `this` in the frames of our own functions would be the handler that hides the constructor.
-    for kind in ["ArrayBuffer", "SharedArrayBuffer"] {
-        let report = hostile(
-            LONG,
-            &format!(
-                "let seen = [];
-                 Error.prepareStackTrace = (_, frames) => {{
-                   for (const f of frames) seen.push(f.getThis(), f.getFunction());
-                 }};
-                 try {{ new {kind}(8, {{ maxByteLength: 16 }}) }} catch (e) {{ e.stack }}
-                 try {{ WebAssembly.Memory }} catch (e) {{ e.stack }}
-                 [seen.length > 4, seen.filter((x) => x !== undefined && x !== globalThis).length]"
-            ),
-        );
-        report.assert_value("[true,0]");
-    }
-}
-
-#[test]
-fn tricks_do_not_open_resizable_buffers() {
-    // The option is there only on the second look.
-    let report = hostile(
-        LONG,
-        "let n = 0;
-         const options = { get maxByteLength() { return n++ ? 1 << 20 : undefined } };
-         new ArrayBuffer(8, options).resizable",
-    );
-    report.assert_value("false");
-    // Traps on `Object.prototype` see what our Proxy hides, if it looks for them there.
-    let report = hostile(
-        LONG,
-        "let seen = [];
-         for (const trap of Object.getOwnPropertyNames(Reflect)) {
-           Object.prototype[trap] = function (target) { seen.push(target); return Reflect[trap](...arguments) };
-         }
-         ArrayBuffer.name; ArrayBuffer.poison = 1; Object.getPrototypeOf(ArrayBuffer);
-         Object.keys(ArrayBuffer); new ArrayBuffer(8);
-         seen.length",
-    );
-    report.assert_value("0");
-    // An option that comes out of `Array.prototype`.
-    let report = hostile(
-        LONG,
-        "Object.defineProperty(Array.prototype, 1, { get: () => ({ maxByteLength: 1 << 20 }) });
-         new ArrayBuffer(8).resizable",
-    );
-    report.assert_value("false");
-}
-
-/// Closed for the same reason. A program must not take it for a V8 without WebAssembly and
-/// quietly do something else, so it is there and says what is wrong.
-#[test]
-fn web_assembly_is_closed_with_an_error_that_says_so() {
-    for source in [
-        "typeof WebAssembly === 'object' && new WebAssembly.Memory({ initial: 1 })",
-        "WebAssembly.instantiate(new Uint8Array(8))",
-        "const { Module } = WebAssembly",
-    ] {
-        let report = hostile(LONG, source);
-        report.assert_error("Error: WebAssembly.");
-        let message = &report.assert_error("Error: ").message;
-        assert!(message.ends_with("is not available: isotape cannot limit its memory yet"));
-    }
-    // Nothing leads from the object to the real one.
-    let report = hostile(
-        LONG,
-        "[Reflect.ownKeys(WebAssembly).length, Object.getPrototypeOf(WebAssembly)]",
-    );
-    report.assert_value("[0,null]");
 }
 
 // Time.
