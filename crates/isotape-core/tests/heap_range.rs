@@ -639,6 +639,39 @@ scenes! {
         beside_large_programs_that_do_not_stop(Program::among_strangers);
     }
 
+    /// V8 comes to its limit for a table that is still granted, so the programs go on, and V8 takes no limit then below
+    /// what is on the heap and a quarter more. One call of V8's own code goes on to there, and no interrupt comes in it.
+    /// The neighbour needs nearly all of its share.
+    fn large_programs_in_a_long_call_that_nobody_has_stopped_leave_a_neighbour_its_room() {
+        let neighbour = Actor::start(122 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 620; i++) all.push(new Array(16_800).fill(1.5));
+            return all.length");
+        let call = neighbour.waits().unwrap();
+        let programs = [(); 3].map(|()| Actor::start(1090 * MIB, "const table = {};
+            let i = 0;
+            for (; i < 1_300_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+            const text = 'a'.repeat(4000); text.indexOf('b');
+            const all = new Array(1_000_000).fill(text);
+            const kept = [];
+            for (let k = 0; k < 29_140; k++) {
+                const some = new Array(1000);
+                for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                kept.push(some);
+            }
+            for (; i < 1_600_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+            await host.go();
+            return all.map(Function.prototype.call, String.prototype.toUpperCase).length + kept.length + table[0]"));
+        let calls = programs.each_ref().map(|it| it.waits().unwrap());
+        for (program, call) in programs.iter().zip(calls) {
+            program.go(call);
+        }
+        for program in programs {
+            assert_eq!(program.end_for_good().outcome, "memory");
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("620"));
+    }
+
     /// Alone there is room enough for that.
     fn a_program_alone_may_waste_addresses() {
         let program = Actor::start(256 * MIB, "const all = [];

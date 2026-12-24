@@ -438,7 +438,7 @@ pub(crate) struct Share {
     /// See [`is_full`](Self::is_full).
     is_past_limit: Cell<bool>,
     pages_after_stop: Cell<usize>,
-    /// The addresses it had when V8 first collected garbage after the stop.
+    /// The addresses it had when it was stopped, or when V8 first collected garbage after that.
     had_after_stop: Cell<Option<usize>>,
     /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
     lifted: Cell<usize>,
@@ -540,7 +540,14 @@ impl Share {
                 After::Enough
             }
             (false, true) => After::Stop,
-            (false, false) if self.is_asked.replace(true) => After::Enough,
+            (false, false) if self.is_asked.replace(true) => {
+                // V8 was asked to collect all, and does not come to that: the program is inside one long call.
+                if !self.takes_from_others() {
+                    return After::Enough;
+                }
+                self.had_after_stop.set(Some(self.known_addresses.get()));
+                After::Stop
+            }
             (false, false) => After::CollectAll,
         }
     }
@@ -759,16 +766,26 @@ impl Share {
         held
     }
 
-    /// Whether the program is stopped, has more than its share and has taken more since, while the others have too little
-    /// left of theirs. Asked once after each collection of garbage.
+    /// Whether the program has more than its share, and that leaves the others too little of theirs.
     ///
-    /// V8 opens pages while it collects garbage, and nobody can refuse them. A program that is stopped may go on inside a
-    /// call of V8's own code, and V8 takes no limit below what is on the heap and a quarter more. With a large heap that is
-    /// more than [`SPARE`]. [`HEAP_CUSHION`] is for what the others that are stopped at the same time open until their
-    /// next count.
+    /// V8 opens pages while it collects garbage, and nobody can refuse them. After [`lift`](Self::lift) it takes no limit
+    /// below what is on the heap and a quarter more, also for a program that is stopped. With a large heap that is more than
+    /// [`SPARE`]. [`HEAP_CUSHION`] is for what the others that do the same open until their next count.
+    fn takes_from_others(&self) -> bool {
+        let is_short = || lock().is_short(HEAP_CUSHION);
+        if self.known_addresses.get() <= self.addresses + self.more.get() || !is_short() {
+            return false;
+        }
+        // That can be pages of programs that have ended, and nobody pays for those.
+        empty_the_store();
+        is_short()
+    }
+
+    /// Whether the program is stopped, has taken more since, and [takes from others](Self::takes_from_others). Asked once
+    /// after each collection of garbage.
     ///
-    /// A program that has more than its share and has taken no more since its stop is about to end, and then all it has is
-    /// free again. Without its thread nothing of it would be.
+    /// A program that has taken no more since its stop is about to end, and then all it has is free again. Without its
+    /// thread nothing of it would be.
     fn goes_on_taking(&self) -> bool {
         if !self.account.is_over() {
             return false;
@@ -778,13 +795,7 @@ impl Share {
             self.had_after_stop.set(Some(has));
             return false;
         };
-        let is_short = || lock().is_short(HEAP_CUSHION);
-        if has <= had || has <= self.addresses + self.more.get() || !is_short() {
-            return false;
-        }
-        // That can be pages of programs that have ended, and nobody loses a thread for those.
-        empty_the_store();
-        is_short()
+        has > had && self.takes_from_others()
     }
 
     /// After a collection of garbage. Whether the program has what it may.
