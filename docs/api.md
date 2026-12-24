@@ -1453,8 +1453,9 @@ for that, and a program cannot tell.
 - **What finds no room goes through the pipe:** slower, and with the same result. So do all large bytes on macOS, where
   there is no `/dev/shm`, or if the [starter](#life-cycle) may not look at your service, for example because that has
   made itself non-dumpable, or if isotape cannot tell what memory limit holds for your service: then there is a
-  [warning](#when-memory-runs-out) too. If your service makes itself non-dumpable later, the first run with large bytes in the next worker
-  process can reject with `ISOTAPE_WORKER_START_FAILED`: do it before your first run. The first input of a service that comes before any worker process is up goes through the pipe too, and
+  [warning](#when-memory-runs-out) too. If your service makes itself non-dumpable later, the next worker process may not get its file. If a run
+  with large bytes was meant for it, all runs that wait for that process reject with `ISOTAPE_WORKER_START_FAILED`, once: so do it before your first run. The same can
+  happen if the system has no more descriptors at that moment. The first input of a service that comes before any worker process is up goes through the pipe too, and
   so do the answers of a run after the first 64 MiB.
 - **The bytes stay in the file after the run,** until those of another run in the same process are written over them, or the process ends.
   isotape does not overwrite them. No program can read them, unless it breaks V8 and takes over the process: then it can read
@@ -1462,7 +1463,8 @@ for that, and a program cannot tell.
 - **Through the pipe** a `Uint8Array` of 64 KiB or more costs no copy in the worker process beyond the one out of the pipe, if
   the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of modules and
   host functions are in that message too. So give large bytes alone, or with little beside them.
-- **The copy from the file to the program counts toward `cpuMs`,** as copying any other value does. Through the pipe large bytes that come alone cost none.
+- **The copy of an answer from the file to the program counts toward `cpuMs`,** as the copy of any other answer does. Through the pipe large bytes that come
+  alone cost none. The copy of an `input` never counts: it comes before the time of the run begins.
 - A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## Not in the API
