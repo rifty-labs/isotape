@@ -201,7 +201,7 @@ await isotape.close();
 - **Every run evaluates the module again.** Nothing at its top level survives from an earlier run.
 - **The run ends when the result is there.** Timers and promises still pending are dropped, but not the
   [host calls](#host-functions) nobody awaited: your service starts them in their order before the promise of `run`
-  settles. It does not wait for them, and what they return or throw goes nowhere.
+  settles. It does not wait for them, and what they return or throw after that goes nowhere.
   - Only calls that were in flight. At most `hostCalls` are at once, with arguments of at most `valueBytes`
     together. Those that still waited for room end with the program, and nothing says so. A program that makes more
     calls and needs all of them awaits them.

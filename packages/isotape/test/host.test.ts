@@ -6,6 +6,7 @@ import { inspect } from "node:util";
 import { ErrorForGuest, type HostContext, type RunResult } from "isotape";
 import { priceOrder } from "../examples/customer-functions.ts";
 import { FrameReader } from "../src/protocol/frame.ts";
+import { Pool } from "../src/pool.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { watchSteps } from "./holds.ts";
@@ -202,8 +203,11 @@ test("what a function does after the end of the run goes nowhere", time, async (
   assert.equal(value(await run("a", { input: 2 })), 2);
 });
 
-/** As a busy service does, it reads what a run has sent only when the end of the run is there: all in one piece. */
-function readLate(t: TestContext): void {
+/**
+ * As a busy service does, it reads what a run has sent only when the end of the run is there: all in one piece. `before`
+ * happens while that waits to be read.
+ */
+function readLate(t: TestContext, before = () => {}): void {
   const { receive } = Session.prototype;
   const kept = new WeakMap<Session, { reader: FrameReader; chunks: Buffer[] }>();
   t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
@@ -212,7 +216,9 @@ function readLate(t: TestContext): void {
     chunks.push(chunk);
     let hasEnded = false;
     reader.receive(chunk, () => Infinity, (kind) => void (hasEnded ||= kind === Kind.ended));
-    if (hasEnded) receive.call(this, Buffer.concat(chunks.splice(0)), ...rest);
+    if (!hasEnded) return;
+    before();
+    receive.call(this, Buffer.concat(chunks.splice(0)), ...rest);
   });
 }
 
@@ -239,6 +245,24 @@ test("calls nobody awaits start in order before the run settles, also if they co
     }
   }
   assert.deepEqual(seen.wrong, []);
+});
+
+test("calls nobody awaits start also if their process was ended before the service read of them", time, async (t) => {
+  const { update } = Pool.prototype;
+  let pool: Pool | undefined;
+  t.mock.method(Pool.prototype, "update", function (this: Pool) {
+    pool = this;
+    update.call(this);
+  });
+  const { run } = open(t, { placement: "shared-process" });
+  // As for a program of another tenant that did not stop.
+  readLate(t, () => {
+    for (const process of pool!.state.processes) process.end("A program in it did not stop.");
+  });
+  const started: unknown[] = [];
+  const result = await run("a", { code: LOGS, input: 3, host: { log: (i) => void started.push(i) } });
+  assert.equal(value(result), "done");
+  assert.deepEqual(started, [1, 2, 3]);
 });
 
 test("of the calls nobody awaits, those over `hostCalls` or `valueBytes` end with the program", time, async (t) => {

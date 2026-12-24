@@ -403,10 +403,13 @@ export class WorkerProcess implements ChildOwner, Place {
     });
   }
 
-  /** Calls the host functions for what has come and was not started yet, in its order. */
+  /**
+   * Calls the host functions for what has come and was not started yet, in its order. Also if the process is ending: the
+   * end of the run may have come from it all the same.
+   */
   #startCalls(run: Run): void {
     for (const call of run.unstarted) {
-      if (!run.settled && !this.#child.isEnding) answerLater(run.link, call.call, call.fn, run.invoke(call));
+      if (!run.settled) answerLater(run.link, call.call, call.fn, run.invoke(call));
     }
     run.unstarted.length = 0;
   }

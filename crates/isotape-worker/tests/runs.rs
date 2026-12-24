@@ -183,8 +183,8 @@ fn calls_made_together_keep_their_order_whatever_their_size() {
     service.close().assert_quiet();
 }
 
-/// A program may compute for long after its calls. Nothing it called may wait for that, nor what the
-/// program of another tenant called.
+/// A program may compute for long after its calls. Nothing it called may wait for that, nor what
+/// another program called. The worker makes no difference here between programs of one tenant and of two.
 #[test]
 fn calls_go_out_while_programs_go_on() {
     for goes_on in ["while (true) {}", "while (true) await 0"] {

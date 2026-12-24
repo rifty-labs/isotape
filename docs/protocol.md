@@ -305,9 +305,10 @@ process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
 waits, so that calls made together are two writes if they may all be in flight at once, are together below
-64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on without waiting, a thread sends them after a millisecond, or two if
-it has just looked. A `call` of more than 4096 bytes is not held, since that costs a copy; it goes after what
-was held before it. Answers that the worker reads together wake their program once.
+64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on
+without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
+4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
+reads together wake their program once.
 
 ## The seam to V8
 
