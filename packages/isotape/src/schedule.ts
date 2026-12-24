@@ -86,10 +86,11 @@ export interface Rules {
   readonly mostWithoutRoom?: number;
 }
 
-/** A process that takes no new runs until the next one of this tenant has room there. */
+/** Whose turn it is to have a process kept: until its next run starts or is withdrawn, whatever becomes of the process. */
 export interface Kept<R, P> {
   readonly tenant: Tenant<R>;
-  readonly process: P;
+  /** It takes no new runs until that one has room there. None if it takes no more at all, and no other one is chosen yet. */
+  readonly process: P | undefined;
 }
 
 /** A tenant whose next run starts. */
@@ -206,8 +207,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     if (at < 0) return;
     if (open!.length === 1) this.open.delete(domain);
     else open!.splice(at, 1);
-    // The run it was kept for gets another one. It has waited long enough.
-    if (this.kept?.process === process) this.kept = undefined;
+    if (this.kept?.process === process) this.kept = { tenant: this.kept.tenant, process: undefined };
   }
 
   /** It is new, or its process has handed it back. Its place among those of its tenant is that of its `order`. */
@@ -225,11 +225,8 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   /** It waits no more, and has not started. */
   withdraw(run: R): void {
     const tenant = this.tenants.get(run.request.tenant)!;
-    if (this.kept?.tenant === tenant && tenant.next === run) {
-      // The next one may need less. This one had its turn, or tenants that cancel could have a process kept all the time.
-      this.kept = undefined;
-      this.keptUntil = this.starts;
-    }
+    // The next one may need less. This one had its turn, or tenants that cancel could have a process kept all the time.
+    if (tenant.next === run) this.#hadTurn(tenant);
     tenant.waiting.delete(run);
     if (tenant.next === undefined) this.line.delete(tenant);
     this.#forget(tenant);
@@ -243,10 +240,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     tenant.heapMiB += heapOf(run);
     this.running++;
     this.starts++;
-    if (this.kept?.tenant === tenant) {
-      this.kept = undefined;
-      this.keptUntil = this.starts;
-    }
+    this.#hadTurn(tenant);
     if (tenant.next === undefined) this.line.delete(tenant);
     else this.#toTheBack(tenant);
   }
@@ -268,6 +262,13 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     tenant.running--;
     if (tenant.running === 0) tenant.since = this.starts;
     this.#forget(tenant);
+  }
+
+  /** If a process was kept for it. */
+  #hadTurn(tenant: Member<R>): void {
+    if (this.kept?.tenant !== tenant) return;
+    this.kept = undefined;
+    this.keptUntil = this.starts;
   }
 
   #toTheBack(tenant: Member<R>): void {
@@ -315,10 +316,12 @@ function needsOwn(run: Work): boolean {
  * Whether a process is to be kept for the next run of this tenant, which has room in none. Runs that have go past it, or
  * one tenant could hold back all others with a large one. For the same reason it does not wait for ever: if none of its
  * tenant is at work, and since then `maxRuns` others have started, one process takes no new runs until it has room there.
- * That goes for one tenant at a time, and `maxRuns` others start before it is the turn of the next.
+ * That goes for one tenant at a time, and `maxRuns` others start before it is the turn of the next. If the process takes no
+ * more runs before that, the tenant gets another one kept.
  */
-function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R, P>, { running, since }: Tenant<R>): boolean {
-  return kept === undefined && running === 0 && starts - Math.max(since, keptUntil) >= maxRuns;
+function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R, P>, tenant: Tenant<R>): boolean {
+  if (kept !== undefined) return kept.tenant === tenant && kept.process === undefined;
+  return tenant.running === 0 && starts - Math.max(tenant.since, keptUntil) >= maxRuns;
 }
 
 /**

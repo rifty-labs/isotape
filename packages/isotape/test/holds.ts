@@ -90,7 +90,7 @@ export function broken(pool: Pool): string[] {
   }
   if (turns.kept !== undefined) {
     const { tenant, process } = turns.kept;
-    must(state.options.shared && !process.isLeaving, "a process is kept for a run and takes none");
+    must(state.options.shared && process?.isLeaving !== true, "a process is kept for a run and takes none");
     must(turns.tenants.get(tenant.name) === tenant && tenant.next !== undefined, "a process is kept for a run that is not there");
     must(tenant.running === 0, "a process is kept for a tenant that has a run at work");
   }

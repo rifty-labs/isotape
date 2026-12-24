@@ -1222,17 +1222,17 @@ next `input`.
     |---|---|---|---|---|
     | Runs at a time | 8 | 5 | 3 | 1 |
 
-  - *A run that finds no room gets its turn.* While none of its tenant's is at work, `maxRuns` others may start before it.
-    Then one process takes no new runs until this one has room there, and that is when enough runs in it are over, each ended in
+  - *A run that finds no room gets its turn.* It comes when `maxRuns` others have started while none of its tenant's was at work, and
+    those ahead of it in line that have room still go first. Then one process takes no new runs until this one has room there, and that is when enough runs in it are over, each ended in
     time as above. Meanwhile runs that have no room elsewhere wait too. That goes for one run at a time, and `maxRuns` others start before it is the
-    turn of the next. So with several tenants whose runs are large, the last one waits for all before it.
+    turn of the next. If the process ends or takes no more runs before that, the same run gets another one kept. So with several tenants whose runs are large, the last one waits for all before it.
     These are starts and not time. Where runs take milliseconds, `maxRuns` of them are soon over, and the process may then be kept until the
     longest run in it ends. So with `maxProcesses: 1`, a tenant that always has one large run waiting can keep the short runs of all others
     waiting for most of the time. Where that matters, let `maxProcesses` be as high as `maxRuns`, or keep `heapMiB` of all runs small
     ([#234](https://github.com/rifty-labs/isotape/issues/234)).
 
-  A run that has room goes past 100 tenants whose next runs have none, and not past more: isotape looks at no more of them at a time. Behind
-  more it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one
+  A run that has room goes past up to 99 tenants whose next runs have none: at the 100th isotape looks no further. Behind
+  so many it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one
   customer come under many names.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
