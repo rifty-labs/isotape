@@ -528,10 +528,11 @@ scenes! {
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
 
-    /// All programs share 512 MiB for it. V8 looks at it only when it comes to its limit or collects garbage, so it has
-    /// to have a limit again.
+    /// All programs share 512 MiB for it, or 256 on arm64. V8 looks at it only when it comes to its limit or collects
+    /// garbage, so it has to have a limit again. With one, each of these has 112 MiB at most, and all of them fit.
     fn machine_code_of_several_programs_costs_no_thread() {
-        let programs: Vec<_> = (0..4).map(|_| Actor::start(64 * MIB, CODE)).collect();
+        let count = if cfg!(target_arch = "aarch64") { 2 } else { 4 };
+        let programs: Vec<_> = (0..count).map(|_| Actor::start(64 * MIB, CODE)).collect();
         for program in programs {
             assert_eq!(program.end_for_good(), ended("memory"));
         }
