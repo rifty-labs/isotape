@@ -1508,7 +1508,7 @@ fn the_log_names_the_call_of_another_thread() {
     // 39 is getppid.
     let refusal = format!("({process}) deny(1) syscall-unix 39");
     let mut said = String::new();
-    // It takes a moment until it is in the log.
+    // It takes a moment until it is in the log. To ask takes about a second, so there is no pause.
     for _ in 0..50 {
         let log = Command::new("/bin/sh").args(["-c", ask]).output().unwrap();
         assert!(log.status.success(), "{log:?}");
@@ -1516,7 +1516,6 @@ fn the_log_names_the_call_of_another_thread() {
         if said.contains(&refusal) {
             return;
         }
-        thread::sleep(std::time::Duration::from_millis(200));
     }
     panic!("no {refusal:?} in {said:?}");
 }
