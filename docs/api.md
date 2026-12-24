@@ -709,8 +709,8 @@ Whole numbers:
   still has its memory, no other one ends. If eight have ended for this and it is still too much, or if nobody has freed much, all runs
   of the process end so, and the next ones get a new process.
   - While a program that was told to stop does not hear it, the others go on, for the seconds that
-    [the process has left](#placement). Only if the process gets 256 MiB more meanwhile, the next one ends. So a process can be
-    above its bound by as much for each program that does not hear.
+    [the process has left](#placement). Only if the process gets 256 MiB more meanwhile, or 64 once two had to end, the next one
+    ends. How long a tenant can make use of that, and what the process holds then, is under [Placement](#placement).
   - An honest tenant can lose a run by this in `'shared-process'` if another one brings the process to the bound, and
     the honest one is above its own part too, by more than the other. In our tries hostile programs were hundreds of MiB above it, and
     honest ones 67 at most.
@@ -1121,6 +1121,10 @@ next `input`.
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
   or goes back to the queue. A process whose runs had to end [all together](#limits) for its memory counts as worn out too.
+- **A tenant can keep a process above [its bound](#limits), by less than 1 GiB:** while one of its programs is on its way out,
+  no other one ends for the memory of the process. By ending programs again and again it can have that for as long as you let it run,
+  but with no more than 256 MiB above the bound. For more its programs are stopped, and after eight of them all runs of the process. If its programs do not hear
+  that, it lasts until the process ends, about 10 seconds.
 - **In `'shared-process'` one tenant can wear out one process in which the runs of others go on, and one more for each
   other tenant that has left more there.** A worn-out process says whose programs have left the most in it, whoever's was the
   last. If all runs had to end for its memory, it names the first tenant that had to give a run and is known to have

@@ -15,7 +15,7 @@
 //!
 //! One program goes, and we look again when it is gone. Nobody has to while another one is on its way out, for
 //! whatever reason: what it has comes back. If it does not hear that it has to stop, the process ends a little
-//! later, and until then the others go on: they have done nothing. Only if [`NOT_FAR`] bytes come on top meanwhile,
+//! later, and until then the others go on: they have done nothing. Only if [much](more_meanwhile) comes on top meanwhile,
 //! the next one goes.
 //!
 //! After [`STEPS`] of them, or if nobody has let go of much, all go, and the process takes no more runs.
@@ -56,6 +56,13 @@ const STEPS: usize = 8;
 /// If only the memory of a tenant that has let go more than this would fit, one of its programs has to go. Compiling
 /// and the like let go of less.
 const MUCH: usize = 16 * MIB;
+
+/// What may come on top while a program is on its way out, before the next one goes. A tenant whose programs end again and
+/// again, or do not hear, can keep the process past the mark by all of these together, and by no more: 960 MiB. Less
+/// once two had to go, which is no accident any more.
+const fn more_meanwhile(steps: usize) -> isize {
+    if steps < 2 { NOT_FAR } else { NOT_FAR / 4 }
+}
 
 type Ask = Box<dyn FnMut() -> io::Result<u64> + Send>;
 
@@ -296,7 +303,7 @@ impl Bound {
             return (Step::Nothing, now + next);
         }
         self.least = self.least.min(excess);
-        if is_leaving && excess <= self.least + NOT_FAR {
+        if is_leaving && excess <= self.least + more_meanwhile(self.steps) {
             // What it gives back shows at the next look.
             self.is_past = false;
             return (Step::Nothing, now + AGAIN);
@@ -574,6 +581,22 @@ mod tests {
         assert_eq!(step(501 + 3 * NOT_FAR), Step::Nothing);
         assert_eq!(step(502 + 3 * NOT_FAR), Step::Nothing);
         assert_eq!(step(502 + 3 * NOT_FAR), Step::One);
+    }
+
+    /// The figure of docs/api.md under "Placement".
+    #[test]
+    fn whoever_leaves_again_and_again_keeps_the_process_past_the_mark_by_less_than_1_gib() {
+        let mut bound = bound();
+        let now = Instant::now();
+        let mut excess = 1;
+        while bound.step(excess, true, now).0 != Step::All {
+            // As much as goes without a step.
+            if bound.is_past {
+                continue;
+            }
+            excess = bound.least + more_meanwhile(bound.steps) + 1;
+        }
+        assert!(excess < 1024 * MIB.cast_signed(), "{excess}");
     }
 
     /// It is gone when all have to go, and nobody else is named for it.
