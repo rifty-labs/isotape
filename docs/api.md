@@ -961,8 +961,8 @@ const result = await isotape.run({
 
   The message names the directory and what to do. Often it is `chmod go-w`: some systems, such as Ubuntu, let the group write to
   every directory a user makes. A volume in Kubernetes often belongs to root and is open to all: mount it with an owner and mode
-  that fit, or change them in an init container. If others could write to the directory itself until now, also delete the `.state`
-  files in it before you use it: isotape cannot tell whether they are its own.
+  that fit, or change them in an init container. If others could write there until now, first delete the `.state` files in the
+  directory: isotape cannot tell whether they are its own.
 - **What isotape does not see:** access lists of macOS (`ls -le`) and of network file systems, and who else can write to the disk
   by another way, such as another machine that has mounted it, or another container with the same user number.
 - **Programs cannot get there.** The file is written by your service, with what the process of the setup gave, and no program
@@ -975,7 +975,7 @@ const result = await isotape.run({
 - **No secret and no customer's data may be anywhere in the setup,** since it is on the disk now: what the setup left, what it
   printed, and the text of its code, also of parts that left nothing, such as a local variable or a comment. The files are for
   this user only (mode 600), so root and your backups can read them too. A file stays when you change the setup. If a secret got
-  into one, delete the files.
+  into one, delete all files with `.state` in their names.
 - **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the setup
   runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets any of it.
 - **What it takes.** `prepare` resolves when the file is written. The first start is a little slower for that. Later ones
@@ -983,9 +983,11 @@ const result = await isotape.run({
   container or after a new installation, isotape also hashes that, 50 MB, once for each `Isotape`. It does so at every start until
   the state is made again: delete the files if you want to be rid of it. The hashing runs on the thread of your service, 1 MiB at
   a time.
-- **How large it gets.** The files take up to 4 GiB together. When there are more, those go first that were not used for the
-  longest time. The one just written always stays, and it is no larger than its state, at most about 2 GiB. You may delete files
-  at any time. Several services of the same user can share a directory.
+- **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, or if the disk is
+  full, it deletes those that were not used for the longest time, also what a service has left that was killed while it wrote. A
+  file is a little larger than its state, at most about 2 GiB. You may delete files at any time. Several services of the same user
+  can share a directory. While they write at the same time, the files can be over the 4 GiB by one file for each service, until
+  one of them writes again.
 - **If the file cannot be written,** for example because the disk is full, `prepare` still gives the environment. A warning with
   the code `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output) has the reason. It
   comes once for each `Isotape`. A path that cannot be a directory rejects `ISOTAPE_BAD_OPTION`.

@@ -3,6 +3,7 @@ import { type BigIntStats, constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, rename, stat, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { badOption, IsotapeError } from "./errors.ts";
+import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { MAX_BODY } from "./protocol/wire.ts";
 import type { Prepared } from "./setup.ts";
@@ -48,6 +49,8 @@ export class Keeper {
   readonly #worker: string;
   readonly #mostBytes: number;
   #hashed: { readonly worker: string; readonly build: Promise<string> } | undefined;
+  /** When the last one is over that was asked for, whether it was written or not. */
+  #lastWrite: Promise<void> = Promise.resolve();
   #hasWarned = false;
 
   /** `directory` is absolute, `worker` the program file that makes and loads the states. */
@@ -80,8 +83,7 @@ export class Keeper {
       const build = await hashing;
       // Asked last. If somebody has installed another one, nobody knows which of the two made the state or was hashed.
       if ((await this.#lookAtWorker()) === worker) {
-        await write(file, { key, build, worker, output: prepared.output }, prepared.bytes);
-        await this.#makeRoom(directory, file);
+        await this.#write(directory, file, { key, build, worker, output: prepared.output }, prepared.bytes);
       }
     } catch (error) {
       this.#warn(error);
@@ -117,7 +119,8 @@ export class Keeper {
    */
   #build(worker: string): Promise<string> {
     if (this.#hashed?.worker !== worker) {
-      const hashed = (this.#hashed = { worker, build: hashOf(this.#worker) });
+      // It stays, and the caller's context must not.
+      const hashed = (this.#hashed = { worker, build: inNoContext(() => hashOf(this.#worker)) });
       hashed.build.catch(() => {
         if (this.#hashed === hashed) this.#hashed = undefined;
       });
@@ -125,8 +128,34 @@ export class Keeper {
     return this.#hashed.build;
   }
 
-  /** Takes away those that were not used for the longest time, but not `written`. */
-  async #makeRoom(directory: string, written: string): Promise<void> {
+  /** One at a time, so that each sees what those before it take on the disk, and none takes away what another is writing. */
+  #write(directory: string, file: string, head: Head, state: Uint8Array): Promise<void> {
+    // The state, and enough for a usual head and what the system rounds up to.
+    const more = state.length + PIECE;
+    // `#lastWrite` stays, and the caller's context must not.
+    return inNoContext(() => {
+      const written = this.#lastWrite.then(async () => {
+        // Before, so that services which are killed while they write do not fill the disk with what they leave.
+        await this.#makeRoom(directory, more, this.#mostBytes);
+        try {
+          await write(file, head, state);
+        } catch (error) {
+          if (!isFull(error)) throw error;
+          await this.#makeRoom(directory, more);
+          await write(file, head, state);
+        }
+      });
+      this.#lastWrite = written.catch(() => {});
+      return written;
+    });
+  }
+
+  /**
+   * Takes away those that were not used for the longest time, until there are at most `most` bytes with `more` that will
+   * come. Without `most` the disk is full: then as many go as will come. If all together are fewer, that may not be
+   * enough, and they stay.
+   */
+  async #makeRoom(directory: string, more: number, most?: number): Promise<void> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
@@ -135,12 +164,13 @@ export class Keeper {
       const info = await lstat(path).catch(unlessGone);
       if (info?.isFile()) files.push({ path, size: info.size, used: info.mtimeMs });
     }
-    // The times of others prove nothing: the clock may have been set back.
-    files.sort((one, other) => Number(other.path === written) - Number(one.path === written) || other.used - one.used);
-    let bytes = 0;
+    const all = files.reduce((sum, { size }) => sum + size, 0);
+    if (most === undefined && more > all) return;
+    files.sort((one, other) => other.used - one.used);
+    let bytes = more;
     for (const { path, size } of files) {
       bytes += size;
-      if (path !== written && bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
+      if (bytes > (most ?? all)) await unlink(path).catch(unlessGone);
     }
   }
 
@@ -294,16 +324,19 @@ function ofAnother(path: string, at: string, uid: number): IsotapeError {
 function openToOthers(path: string, at: string, mode: number): IsotapeError {
   const whom = (mode & 0o002) !== 0 ? "every user" : "its group";
   const bits = (mode & 0o7777).toString(8);
-  return unsafe(path, at, `can be written to by ${whom}, with the mode ${bits}`, `Run: chmod go-w ${quoted(at)}. Or give`);
+  return unsafe(path, at, `can be written to by ${whom}, with the mode ${bits}`, `Run: chmod go-w ${quoted(at)}. Or give`, OLD);
 }
 
-function unsafe(path: string, at: string, what: string, hint: string): IsotapeError {
+/** They may be of others, and once the directory is mended nobody sees that. */
+const OLD = " If others could write there until now, first delete the `.state` files in `cacheDirectory`.";
+
+function unsafe(path: string, at: string, what: string, hint: string, last = ""): IsotapeError {
   const where = at === path ? "which" : `and leads to or through ${JSON.stringify(at)}, which`;
   return new IsotapeError(
     "ISOTAPE_CACHE_DIRECTORY_UNSAFE",
     `\`cacheDirectory\` is ${JSON.stringify(path)}, ${where} ${what}. Whoever can change what is kept there can run code of ` +
       `their own in the worker processes. ${hint === "" ? "Give" : hint} the service a directory of its own that only this user, ` +
-      `${process.geteuid!()}, can write to, in one where no other user can put something else in its place.`,
+      `${process.geteuid!()}, can write to, in one where no other user can put something else in its place.${last}`,
   );
 }
 

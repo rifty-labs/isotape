@@ -1,6 +1,6 @@
 /** What `prepare` keeps in `cacheDirectory`, and what it refuses to read there. */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -385,6 +385,7 @@ test("a directory that others can write to, or put another in its place, is refu
   const [group, all, sticky] = [made("group", 0o770), made("all", 0o707), made("sticky", 0o1777)];
   await refuses(group, /which can be written to by its group, with the mode 770\. .* Run: chmod go-w '.*\/group'\. Or give the service/);
   await refuses(all, /which can be written to by every user, with the mode 707\. /);
+  await refuses(all, /.* If others could write there until now, first delete the `\.state` files in `cacheDirectory`\./);
   // The sticky bit keeps others from changing what is there, not from adding files.
   await refuses(sticky, /which can be written to by every user, with the mode 1777\. /);
   // On the way there.
@@ -524,12 +525,124 @@ test("those not used for the longest time go when there are too many bytes", asy
   assert.ok(existsSync(odd));
   assert.equal(readdirSync(directory).length, 3);
   assert.equal(await small.get({ trustedCode: "two" }), "kept");
-  // Also if others seem to be newer, because the clock was set back. It counts first, so only one of them has room.
+  // Also if others seem to be newer, because the clock was set back. Only one of them has room beside it.
   const ahead = [two, await file("three")];
   for (const path of ahead) utimesSync(path, 2 ** 32, 2 ** 32);
   const four = await file("four");
   assert.ok(existsSync(four));
   assert.equal(ahead.filter(existsSync).length, 1);
+});
+
+test("on a disk that is full of older files those not used for the longest time make room", async (t) => {
+  const { directory, get } = keeper(t);
+  const { open } = files;
+  // Room for two.
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    const writeFile = handle.writeFile.bind(handle);
+    const taken = () => readdirSync(directory).reduce((sum, name) => sum + statSync(join(directory, name)).size, 0);
+    const bounded: typeof writeFile = async (data) => {
+      if (taken() + (data as Uint8Array).length > bytes.length * 2.5) throw Object.assign(new Error("ENOSPC: no room, write"), { code: "ENOSPC" });
+      return writeFile(data);
+    };
+    return Object.assign(handle, { writeFile: bounded });
+  });
+  const warnings = await warningsOf(async () => {
+    for (const [i, trustedCode] of ["one", "two", "three", "four"].entries()) {
+      const before = existsSync(directory) ? readdirSync(directory) : [];
+      assert.equal(await get({ trustedCode }), "set up");
+      const written = readdirSync(directory).filter((name) => !before.includes(name));
+      assert.equal(written.length, 1);
+      utimesSync(join(directory, written[0]!), i + 1, i + 1);
+    }
+  });
+  assert.deepEqual(warnings, []);
+  for (const trustedCode of ["three", "four"]) assert.equal(await get({ trustedCode }), "kept");
+  assert.equal(readdirSync(directory).length, 2);
+});
+
+test("a state that a full disk has no room for takes the place of nothing", async (t) => {
+  const { directory, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  truncateSync(fileIn(directory), 1000);
+  const { open } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    const full = () => Promise.reject(Object.assign(new Error("ENOSPC: no room, write"), { code: "ENOSPC" }));
+    return Object.assign(handle, { writeFile: full });
+  });
+  const warnings = await warningsOf(async () => assert.equal(await get({ trustedCode: "two" }), "set up"));
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+  fileIn(directory);
+});
+
+test("what killed services have left goes also if nothing can be written", async (t) => {
+  const { directory, get } = keeper(t, { mostBytes: bytes.length * 2 });
+  assert.equal(await get(), "set up");
+  // In the way of the next one.
+  const file = fileIn(directory);
+  rmSync(file);
+  mkdirSync(file);
+  for (let i = 1; i <= 4; i++) {
+    const left = join(directory, `${"a".repeat(64)}.state.${crypto.randomUUID()}.new`);
+    writeFileSync(left, bytes);
+    utimesSync(left, i, i);
+  }
+  const warnings = await warningsOf(async () => assert.equal(await get(), "set up"));
+  assert.equal(warnings.length, 1);
+  assert.ok(readdirSync(directory).length <= 2);
+});
+
+test("what the caller of a prepare has in its context is not kept, in both ways Node has for that", time, (t) => {
+  const { directory, program } = keeper(t);
+  const script = `
+    import { AsyncLocalStorage } from "node:async_hooks";
+    import { Keeper } from "../src/kept.ts";
+    import { readPrepareOptions } from "../src/options.ts";
+    import { left } from "./garbage.ts";
+    const storage = new AsyncLocalStorage();
+    const keeper = new Keeper(...process.argv.slice(1));
+    const get = async () => {
+      const store = {};
+      const setUp = async () => ({ bytes: new Uint8Array(1), output: { stdout: "", stderr: "", truncated: false } });
+      await storage.run(store, () => keeper.get(readPrepareOptions({ trustedCode: "" }), setUp));
+      return new WeakRef(store);
+    };
+    console.log(await left([await get()]));
+    // It is still there.
+    await get();
+  `;
+  for (const way of ["--async-context-frame", "--no-async-context-frame"]) {
+    rmSync(directory, { recursive: true, force: true });
+    const { stdout, stderr } = spawnSync(process.execPath, [way, "--input-type=module", "-e", script, directory, program], {
+      cwd: import.meta.dirname,
+      timeout: 20_000,
+      encoding: "utf8",
+    });
+    assert.deepEqual([stdout, stderr], ["0\n", ""], way);
+  }
+});
+
+test("a file that cannot be written does not keep the service from writing the next one", async (t) => {
+  const { directory, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  rmSync(file);
+  mkdirSync(file);
+  const service = start();
+  const warnings = await warningsOf(async () => assert.equal(await get({}, () => {}, service), "set up"));
+  assert.equal(warnings.length, 1);
+  assert.equal(await get({ trustedCode: "two" }, () => {}, service), "set up");
+  assert.equal(await get({ trustedCode: "two" }), "kept");
+});
+
+test("several that one service writes at once are not too many bytes either, and none loses its file while it is written", async (t) => {
+  const { directory, start, get } = keeper(t, { mostBytes: bytes.length * 2.5 });
+  const service = start();
+  const all = ["one", "two", "three", "four"];
+  const warnings = await warningsOf(() => Promise.all(all.map((trustedCode) => get({ trustedCode }, () => {}, service))));
+  assert.deepEqual(warnings, []);
+  assert.equal(readdirSync(directory).length, 2);
 });
 
 test("many at once, of one service and another, keep one whole file", async (t) => {
