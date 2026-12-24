@@ -92,3 +92,18 @@ test("npm, the worker of another version forced on it: the error names both vers
   assert.match(said, /^ISOTAPE_BROKEN_INSTALL: isotape (\S+) needs the package @isotape\/linux-x64-gnu \1, and found 99\.0\.0 in /);
   assert.match(said, /overrides the version/);
 });
+
+test("a client and a worker that speak another protocol: a run is refused, and the error says what to install", async () => {
+  const project = newProject(manager("npm"), registry.url);
+  await project.does("npm", "install", "isotape");
+  // Somebody has copied one of the two from another release, and the versions in the packages do not show it.
+  const file = join(project.folder, "node_modules/isotape/dist/protocol/messages.js");
+  const text = readFileSync(file, "utf8");
+  const other = text.replace("const PROTOCOL_VERSION = 1;", "const PROTOCOL_VERSION = 2;");
+  assert.notEqual(other, text);
+  writeFileSync(file, other);
+  project.write("try.js", TRY);
+  const said = await project.does("node", "try.js", "run");
+  assert.match(said, /^ISOTAPE_WORKER_START_FAILED: /);
+  assert.match(said, /different releases of isotape; install both from the same one/);
+});
