@@ -266,8 +266,9 @@ test("the worker processes end with the service, also one with a program in a lo
     import { starters, workers } from "./processes.ts";
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
-    void isotape.run({ tenant: "b", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
-    setTimeout(() => console.log([...starters(), ...workers()].join()), 200);
+    const code = "export default (_, host) => { host.begins(); for (;;); }";
+    const host = { begins: () => console.log([...starters(), ...workers()].join()) };
+    void isotape.run({ tenant: "b", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
@@ -275,7 +276,8 @@ test("the worker processes end with the service, also one with a program in a lo
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const ids = line.toString().trim().split(",").map(Number);
-  assert.equal(ids.length, HAS_STARTER ? 3 : 2);
+  // There may be one more, that stands ready.
+  assert.ok(ids.length >= (HAS_STARTER ? 3 : 2));
   service.kill("SIGKILL");
   await until(() => !ids.some(isKnown));
 });
@@ -300,6 +302,20 @@ test("if the process that starts the workers dies, they all end with it, and the
   assert.equal((await run("a")).status, "ok");
   assert.equal(starters().length, 1);
   assert.notEqual(starters()[0], starter);
+});
+
+test("if the starter dies with many workers, Node does not warn the service of a leak", { ...time, ...needsStarter }, async (t) => {
+  const warnings: Error[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const { held, run } = open(t);
+  // One more than Node allows to listen for the same.
+  const runs = await Promise.all(Array.from({ length: 11 }, (_, i) => held(`${i}`)));
+  process.kill(starters()[0]!, "SIGKILL");
+  for (const { result } of runs) assert.equal((await result).status, "lost");
+  assert.equal((await run("a")).status, "ok");
+  assert.deepEqual(warnings, []);
 });
 
 test("the starter dies while nothing runs: no run hears of it", { ...time, ...needsStarter }, async (t) => {
