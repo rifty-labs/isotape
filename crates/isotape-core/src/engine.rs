@@ -116,6 +116,9 @@ fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
     for flag in flags {
         v8::V8::set_flags_from_string(flag);
     }
+    if std::env::var("HINT_POOL").is_ok_and(|it| it == "1") {
+        v8::V8::set_flags_from_string("--large-page-pool");
+    }
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
     if flags.contains(&KEEP_FLAGS_OPEN) {

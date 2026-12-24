@@ -1,0 +1,26 @@
+name: hint-large-pool
+on:
+  push:
+    branches: [hint-large-pool]
+permissions:
+  contents: read
+env:
+  RUSTY_V8_ARCHIVE_SHA256: 9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+      - run: rustup toolchain install
+      - run: cargo build --locked --release -p isotape-bench --example hint
+      - run: node hint/hint.mjs 30 | tee -a "$GITHUB_STEP_SUMMARY"
