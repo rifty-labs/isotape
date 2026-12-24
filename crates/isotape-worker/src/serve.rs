@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
+use std::iter;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
@@ -20,6 +21,7 @@ use isotape_protocol::{
 
 use isotape_sandbox::{Closed, close_inherited};
 
+use crate::calls::{Calls, Late};
 use crate::end::{end, exit, say};
 use crate::outbox::Outbox;
 
@@ -34,40 +36,47 @@ static LEAVES: AtomicBool = AtomicBool::new(false);
 static READY: Barrier = Barrier::new(2);
 
 /// What the thread that reads the pipe and the threads of the runs share.
-struct Worker {
+pub struct Worker {
     /// Is there from the start, and touches nothing that others can hold.
     leave: Thread,
     open: Mutex<Open>,
-    outbox: Outbox,
+    pub outbox: Outbox,
+    pub late: Late,
 }
 
 /// Messages about runs are sent under this lock, so that nothing about a run comes after its end.
 /// Sending does not wait for the service.
 #[derive(Default)]
-struct Open {
-    session: Session,
-    runs: HashMap<u32, Run>,
+pub struct Open {
+    pub session: Session,
+    pub runs: HashMap<u32, Run>,
 }
 
 impl Worker {
-    fn lock(&self) -> MutexGuard<'_, Open> {
+    pub fn new(leave: Thread, outbox: Outbox) -> Self {
+        Self {
+            leave,
+            open: Mutex::default(),
+            outbox,
+            late: Late::default(),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// The way of one run to the service.
-struct Line {
-    worker: &'static Worker,
-    run: u32,
-}
+pub struct Line(pub Arc<Calls>);
 
 impl Outlet for Line {
     fn call(&self, call: u32, body: &mut Vec<u8>) {
-        let mut open = self.worker.lock();
-        // False if the run was given up a moment ago.
-        if open.session.called(self.run, call) {
-            self.worker.outbox.send(Kind::Call, self.run, body);
-        }
+        self.0.call(call, body);
+    }
+
+    fn waits(&self) {
+        self.0.let_go();
     }
 
     fn leaving(&self) {
@@ -75,22 +84,16 @@ impl Outlet for Line {
         // wait for it with one of ours. It may also hold the one of `malloc`, so nothing up to here
         // may allocate. Starting a thread would.
         LEAVES.store(true, Ordering::Release);
-        self.worker.leave.unpark();
-        let mut open = self.worker.lock();
+        self.0.worker.leave.unpark();
+        let mut open = self.0.worker.lock();
         if open.session.leave() {
-            self.worker.outbox.send_first(Kind::Leaving, 0);
+            self.0.worker.outbox.send_first(Kind::Leaving, 0);
             say("a program did not stop when told, or V8 could not go on with it");
         }
     }
 
-    fn ended(&self, mut body: Vec<u8>) {
-        let mut open = self.worker.lock();
-        let run = open.runs.remove(&self.run);
-        if open.session.ended(self.run) {
-            self.worker.outbox.send(Kind::Ended, self.run, &mut body);
-        }
-        drop(open);
-        drop(run);
+    fn ended(&self, body: Vec<u8>) {
+        self.0.ended(body);
     }
 
     fn broken(&self, violation: Violation) -> ! {
@@ -101,8 +104,30 @@ impl Outlet for Line {
 /// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
 pub type Lock = unsafe fn(Closed) -> Result<(), isotape_sandbox::Unavailable>;
 
-/// `shared` if tenants that do not trust each other share this process.
-pub fn serve(lock_down: Lock, shared: bool) -> ! {
+/// What the service wants the process for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum For {
+    /// Programs of one tenant that waits for it, or a setup.
+    Tenant,
+    /// Programs of one tenant that is not there yet.
+    Later,
+    /// Programs of tenants that do not trust each other.
+    All,
+}
+
+impl For {
+    /// By the options after `serve`.
+    pub fn read(options: &[&str]) -> Option<Self> {
+        match options {
+            [] => Some(Self::Tenant),
+            ["--ahead"] => Some(Self::Later),
+            ["--shared-process"] => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+pub fn serve(lock_down: Lock, whom: For) -> ! {
     allow_reports();
     std::panic::set_hook(Box::new(|panic| {
         end(&format!(
@@ -139,11 +164,10 @@ pub fn serve(lock_down: Lock, shared: bool) -> ! {
         })
         .unwrap_or_else(|error| end(&format!("the system refused a thread: {error}")));
     READY.wait();
-    let worker: &'static Worker = Box::leak(Box::new(Worker {
-        leave: leave.thread().clone(),
-        open: Mutex::default(),
-        outbox: Outbox::new(output),
-    }));
+    let worker: &'static Worker = Box::leak(Box::new(Worker::new(
+        leave.thread().clone(),
+        Outbox::new(output),
+    )));
     if let Err(unavailable) = locked {
         let why = unavailable.to_string();
         let mut body = write_unavailable(Unavailable::Sandbox, &why);
@@ -152,15 +176,27 @@ pub fn serve(lock_down: Lock, shared: bool) -> ! {
         worker.outbox.send(Kind::Unavailable, 0, &mut body);
         end(&why);
     }
-    let writer = thread::Builder::new()
-        .name("isotape-write".into())
+    begin("isotape-write", || worker.outbox.write_out());
+    begin("isotape-late", || worker.late.look());
+    worker.outbox.send(Kind::Hello, 0, &mut write_hello());
+    // After the greeting: a tenant may come meanwhile, and its run goes on beside this.
+    if whom == For::Later
+        && let Err(error) = isotape_core::warm_up()
+    {
+        end(&format!("V8 could not be warmed up: {error}"));
+    }
+    read(worker, input, whom == For::All)
+}
+
+/// A thread for as long as the process lives.
+fn begin(name: &str, life: impl FnOnce() + Send + 'static) {
+    let thread = thread::Builder::new()
+        .name(name.into())
         .stack_size(256 * 1024)
-        .spawn(|| worker.outbox.write_out());
-    if let Err(error) = writer {
+        .spawn(life);
+    if let Err(error) = thread {
         end(&format!("the system refused a thread: {error}"));
     }
-    worker.outbox.send(Kind::Hello, 0, &mut write_hello());
-    read(worker, input, shared)
 }
 
 /// The lock reports a forbidden call by SIGSYS. Whoever started this process may have blocked it, and
@@ -200,7 +236,12 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
     let mut has_work = false;
     let mut has_setup = false;
     let mut reader = FrameReader::new(input);
+    let mut answers = Vec::new();
     loop {
+        // What came together is given together, so that a program wakes once for it.
+        if !reader.has_next() {
+            give(worker, &mut answers);
+        }
         let header = match reader.next_frame() {
             Ok(Some(header)) => header,
             Ok(None) => exit(0),
@@ -270,20 +311,18 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             ToWorker::Start(start) => {
                 let mut program = program(&body, &start, &objects);
                 if shared {
-                    program = program.coarse_clock();
+                    program = program.among_strangers();
                 }
                 // The run may end before it is in the map: its end waits for the lock.
                 let mut open = worker.lock();
-                match isotape_core::start(program, Line { worker, run: id }) {
+                match isotape_core::start(program, Line(Arc::new(Calls::new(worker, id)))) {
                     Ok(run) => open.runs.insert(id, run),
                     Err(error) => end(&format!("a run could not start: {error}")),
                 };
             }
             ToWorker::Answer { call, answer } => {
                 let answer = in_message(&body, answer, &objects.shared_bytes);
-                if let Some(run) = worker.lock().runs.get(&id) {
-                    run.answer(call, answer);
-                }
+                answers.push((id, call, answer));
             }
             ToWorker::Cancel => {
                 if let Some(run) = worker.lock().runs.get(&id) {
@@ -292,13 +331,38 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             }
             ToWorker::Prepare(prepare) => {
                 let mut open = worker.lock();
-                match isotape_core::prepare(setup(&body, &prepare), Line { worker, run: id }) {
+                match isotape_core::prepare(
+                    setup(&body, &prepare),
+                    Line(Arc::new(Calls::new(worker, id))),
+                ) {
                     Ok(run) => open.runs.insert(id, run),
                     Err(error) => end(&format!("a setup could not start: {error}")),
                 };
             }
             ToWorker::Bytes => unreachable!("taken a frame at a time"),
         }
+    }
+}
+
+/// Gives runs their answers: the run, the call in it and what the function answered. An id does not go to
+/// another run meanwhile: the service uses it again only after it has read the end of the first one, so
+/// that start comes with a later read of the pipe than these answers.
+fn give(worker: &Worker, answers: &mut Vec<(u32, u32, Answer)>) {
+    if answers.is_empty() {
+        return;
+    }
+    // Those for one run stay in their order.
+    answers.sort_by_key(|&(run, ..)| run);
+    let open = worker.lock();
+    let mut answers = answers.drain(..).peekable();
+    while let Some(&(id, ..)) = answers.peek() {
+        let of_run = iter::from_fn(|| answers.next_if(|&(run, ..)| run == id));
+        let mut of_run = of_run.map(|(_, call, answer)| (call, answer));
+        if let Some(run) = open.runs.get(&id) {
+            run.answer_all(&mut of_run);
+        }
+        // A run that is over or was stopped takes none.
+        of_run.for_each(drop);
     }
 }
 

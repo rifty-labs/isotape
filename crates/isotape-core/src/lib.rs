@@ -115,7 +115,7 @@ mod timers;
 mod uncounted;
 mod watchdog;
 
-pub use control::STOP_GRACE;
+pub use control::{LOST_AFTER, STOP_GRACE};
 #[doc(hidden)]
 pub use counts::{Counts, counts};
 #[doc(hidden)]
@@ -125,7 +125,7 @@ pub use error::Error;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use outcome::GuestError;
 pub use program::{Answer, Input, Program};
-pub use run::{Outlet, Run, start};
+pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;

@@ -133,6 +133,8 @@ pub struct Service {
     /// It has to say so.
     is_unlocked: bool,
     input: Option<ChildStdin>,
+    /// What [`Self::at_once`] collects.
+    together: Option<Vec<u8>>,
     messages: Receiver<Message>,
     /// Came while a test waited for another one.
     kept: VecDeque<Message>,
@@ -273,6 +275,7 @@ impl Service {
         });
         Self {
             input: child.stdin.take(),
+            together: None,
             child,
             is_unlocked,
             messages,
@@ -290,7 +293,18 @@ impl Service {
 
     /// The worker may have ended already: whoever cares looks at its end.
     pub fn write(&mut self, bytes: &[u8]) {
+        if let Some(together) = &mut self.together {
+            return together.extend_from_slice(bytes);
+        }
         let _ = self.input.as_mut().unwrap().write_all(bytes);
+    }
+
+    /// What `send` sends goes to the pipe in one write, and the worker reads up to 4096 bytes of it in one.
+    pub fn at_once(&mut self, send: impl FnOnce(&mut Self)) {
+        self.together = Some(Vec::new());
+        send(self);
+        let bytes = self.together.take().unwrap();
+        self.write(&bytes);
     }
 
     pub fn send(&mut self, kind: u16, id: u32, body: &[u8]) {
@@ -451,13 +465,14 @@ impl Service {
             .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
     }
 
-    /// The first message that `wanted` takes. The others are kept.
+    /// The first message that `wanted` takes. The others are kept, in their order.
     #[track_caller]
     fn wait<T>(&mut self, wanted: impl Fn(Message) -> Result<T, Message>) -> T {
-        for _ in 0..self.kept.len() {
+        for passed in 0..self.kept.len() {
             match wanted(self.kept.pop_front().unwrap()) {
                 Ok(found) => {
-                    // What is left of this round keeps its order only within the round.
+                    // Those before it are at the back now, and go to the front again.
+                    self.kept.rotate_right(passed);
                     return found;
                 }
                 Err(other) => self.kept.push_back(other),

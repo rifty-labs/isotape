@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 
-use crate::control::{Control, Finish};
+use crate::control::{Control, Finish, Grace};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
 use crate::malloc::{self, Account};
@@ -67,7 +67,8 @@ impl Setup {
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
-    let running = Running::accept(&setup.limits, Account::default(), true, outlet)?;
+    let account = Account::default();
+    let running = Running::accept(&setup.limits, account, true, outlet, Grace::USUAL)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(&setup, &running)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -92,7 +93,7 @@ enum Left {
 }
 
 fn on_thread(setup: &Setup, running: &Arc<Running>) {
-    let Some(share) = running.share(&setup.limits) else {
+    let Some(share) = running.share() else {
         return;
     };
     let ended = isolate::guarded(running, || {
@@ -214,9 +215,7 @@ fn evaluate(
         // `finish` says why.
         Err(End::Stopped | End::TooLarge) => nothing,
     };
-    let finish = control.finish();
-    watchdog::forget(running);
-    Some((finish?, left))
+    Some((running.finish()?, left))
 }
 
 fn run_code(scope: &mut v8::PinScope<'_, '_>, setup: &Setup, control: &Control) -> Result<(), End> {
