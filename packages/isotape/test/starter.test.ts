@@ -181,6 +181,17 @@ test("a worker is over when all it had said has come, not when it has ended", ti
   await rejected;
 });
 
+test("a reason has all isotape says about the end of a worker, and behind it 300 characters of its last line", time, async (t) => {
+  // It ends itself with the signal that Linux takes when no memory is left.
+  const { run } = open(t, workerBinary(), script("ends-loudly", "printf '\\033%0900d' 0 >&2; kill -KILL $$"));
+  await assert.rejects(run(), (error: Error) => {
+    const memory = isMac ? "" : " Often the system does that because no memory is left, .*, \"When memory runs out\"\\.";
+    const reason = `The worker process ended with signal SIGKILL\\.${memory} Its last line: \\?0{299}`;
+    assert.match(error.message, new RegExp(`^A worker process could not start\\. ${reason}$`));
+    return true;
+  });
+});
+
 test("the end of a worker is heard even if nothing else keeps the service", time, async () => {
   // What the worker leaves behind has its input open for longer than the worker lives, and nothing else.
   const worker = script("leaves-input", `exec 3<&0; (${waitFor(join(folder, "never"))}) <&3 >&- 2>&- & exit 3`);
