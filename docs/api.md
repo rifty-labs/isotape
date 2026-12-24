@@ -1158,8 +1158,8 @@ next `input`.
   put it off by starting runs or making garbage, and half a minute is no guarantee. In 30 processes that did nothing more after
   a burst of runs, all of it was gone after 3 to 18 seconds; measured on linux-x64.
   Asking takes 8 MiB of the 4 GiB for a moment. If just these are missing for a run that begins, whoever's it is, that run waits for
-  this moment, at most once in 15 seconds. If the programs at work may still take all but these 8 MiB, isotape does not ask, and tries again
-  15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
+  this moment, at most once in 15 seconds. If the programs at work may still take all that is left of the 4 GiB but these 8 MiB, isotape does
+  not ask, and tries again 15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
   room, it goes back at once.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
@@ -1255,6 +1255,18 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
+- In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, whoever's
+  it is. So a tenant can keep that gain from the others, for as long as it likes: if it always comes first, if its runs have other limits or
+  have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are processors is enough. One that
+  sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
+  themselves, as without it, and wait for nothing more.
+- **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
+  depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
+  stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
+  trying which `heapMiB` and `buffersMiB` theirs had. It cannot learn that way whose runs they were, nor their code, `input` or results.
+  With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
+  one tenant. But all processes share the processors of the machine. While others keep these busy everything takes longer, the
+  start of a run too, and a tenant can measure that, with this isolate or without it.
 - All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
   not used for the longest time leave, whoever they belong to, and a run whose text has left sends it again. A tenant
   with ever new texts takes at most 8 MiB of that room from the others, and then pushes out its own. Texts leave
@@ -1292,15 +1304,16 @@ next `input`.
   that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - **Small blocks that a program has freed are kept for a while,** so that programs that need many do not wait for each
   other: up to 224 KiB on the thread of each run. No limit counts them. By default they stay there for the next run of
-  the same tenant, and go after a second without one. In `'shared-process'` they go right after each run, before another
-  can use the thread. A hostile program can have each of them keep the memory around it as well. Calculated, that is at
+  the same tenant. They go after a second without one, or before the thread makes an
+  [isolate ahead](#what-a-run-costs). In `'shared-process'` they go right after each run, before another can use the
+  thread. A hostile program can have each of them keep the memory around it as well. Calculated, that is at
   most 31 MiB for each run, and on a Mac 104 MiB, because its memory pages are larger. For the 8 runs that a tenant has at
   once by default, that is 250 MiB, on a Mac 830. It can be more, because it counts for each thread: you have the result of
   a run before it is cleaned up, and the next one can begin on another thread then. A tenant who starts one run after the
   other can keep both threads in use for as long as it goes on. What a program that [does not stop](#limits) keeps goes
   with its process.
-- To give these blocks back takes a moment, at most 1664 of them with the memory around each. Else less than 0.1 ms, it
-  took up to 8 ms when a program had arranged it so. That was measured on a rented Linux machine, so take it as a hint
+- To give these blocks back takes a moment, at most 1664 of them with the memory around each: less than
+  0.1 ms, but up to 8 ms when a program had arranged it so. That was measured on a rented Linux machine, so take it as a hint
   and not as a bound. No run of another tenant begins with it, and it is not on the `cpuMs` of the run. But a run that
   needs memory from `malloc` meanwhile can wait almost as long, partly on its own `cpuMs`. **In `'shared-process'` a
   hostile tenant can make the others wait so after each of its runs.** There the smallest runs also take some 5% more
@@ -1663,7 +1676,7 @@ Errors a program sees when a host call fails:
 Counts, not times. Tests hold the steps in V8, the messages and most of the copies as exact numbers, so a change that
 raises one has to say why.
 
-In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
+In V8, each run takes one isolate and one context in it, made from V8's own startup snapshot or from the prepared state, and
 nothing of them is used again. It compiles the program and each module it imports, unless their
 [compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
 short script of isotape's.
@@ -1693,7 +1706,25 @@ macOS it also opens `/dev/null` 11 times before a start and closes it again, the
 [macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
 three times and writes a short answer to each. A run in a process that is there costs none of this.
 
-A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
+A new isolate loads the prepared state once.
+
+**An isolate made ahead.** A worker process keeps one isolate ready, with its context and isotape's script, for the next run
+without a prepared environment. That run then makes none of these, and its program begins sooner. No program has run in
+that isolate. `wallMs` and `cpuMs` begin with the program, as always.
+
+- It is made when a run has ended and its result is on its way, if the last two such runs that came to the process had the same `heapMiB` and
+  `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
+- It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
+- It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
+  wait for a host function or a timer need none. If no other program is at work there, one is made even with a single processor.
+  Programs in other processes do not count there. So with a process per tenant one is made on a full machine too: in a test most runs
+  were still sooner then, but the slowest ones could take longer.
+- While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
+- A run that finds none, or one that is still being made, makes its own and does not wait for it.
+- **It helps a service with gaps between its runs, not a burst.** There is one in a process, and none is made while the programs of
+  that process keep the processors busy. So when many runs come to one process at once, nearly all make their own: 99 to 100 of 100 in a
+  test with as many at a time as there are processors, or four times as many. When one comes right after the other, about half do.
+- It makes the work earlier, not less. One that is made and then not used is work for nothing: at most one for each run.
 
 ### Large bytes
 

@@ -214,11 +214,14 @@ unsafe extern "C" fn batch_malloc(
 }
 
 unsafe extern "C" fn batch_free(blocks: *mut *mut c_void, count: c_uint, context: Context) {
+    // One after the other: `freed` may empty the cache of this thread, and then all of them would come after that.
     for at in 0..count as usize {
         // SAFETY: the caller's list has `count` places.
-        freed(unsafe { *blocks.add(at) });
+        let block = unsafe { blocks.add(at) };
+        // SAFETY: as above.
+        freed(unsafe { *block });
+        forward!(batch_free(block, 1, context));
     }
-    forward!(batch_free(blocks, count, context));
 }
 
 unsafe extern "C" {
@@ -239,7 +242,7 @@ unsafe extern "C" {
 ///
 /// A block that is kept also keeps the pages around it: PartitionAlloc gives back 4 to 16 of them at once, when no block
 /// is left there. Who arranges it that each of the 1664 blocks lies among others has 31 MiB kept, 104 with pages of 16 KiB.
-/// So a thread for runs empties its cache [when it is time](crate::threads::run), and any other does it often: see
+/// So a thread for runs empties its cache when it is time, see `run::on_threads`, and any other does it often: see
 /// [`super::EMPTY_AFTER`].
 mod thread_cache {
     use std::ffi::c_void;
@@ -363,7 +366,7 @@ mod thread_cache {
         std::hint::black_box(&below);
     }
 
-    /// Once per process. Other threads may allocate meanwhile.
+    /// Once per process. Other threads may allocate meanwhile: until all is ready PartitionAlloc lets them do without a cache.
     #[cfg_attr(test, inline(never))]
     pub(super) fn switch_on() {
         // `EnableThreadCacheIfSupported` alone ends the process: the partition that is there from the start has no place for

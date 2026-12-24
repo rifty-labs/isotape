@@ -19,7 +19,7 @@ pub struct IsotapeCore {
 }
 
 /// Gone when nothing of the run is left, its isolate included.
-struct End(mpsc::Sender<Vec<u8>>);
+pub struct End(pub mpsc::Sender<Vec<u8>>);
 
 impl Outlet for End {
     fn call(&self, _: u32, _: &mut Vec<u8>) {

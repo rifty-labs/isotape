@@ -895,7 +895,6 @@ pub(crate) fn cache_per_thread() -> bool {
 /// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads and 104
 /// with pages of 16 KiB, and nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it
 /// took and did not need: at most 7 MiB, or 17. The price is one lock for each size that it keeps then.
-/// This does not hold for many blocks freed in one call, which macOS has and V8 does not use.
 const EMPTY_AFTER: usize = 64;
 const NEVER: usize = usize::MAX;
 

@@ -35,6 +35,19 @@ made and takes a good part of the machine. The harness refuses such a machine, a
 Use `try` while you work on the harness. Every line with a time ends in `[NOT VALID]`, and it writes to
 `target/bench/`, not to `results/`. Do not quote its figures.
 
+### Isolates made ahead
+
+```sh
+cargo run --release -p isotape-bench -- spare
+```
+
+A worker process makes an isolate before there is a run for it: see "What a run costs" in `docs/api.md`. This runs
+isotape's core with and without that, from one caller with pauses to four callers for each processor. For each it says
+how long a run takes to its result, how many runs a second there are, how many had to make their isolate themselves, and
+how many isolates were made for nothing. It works on any machine, so the times are never valid; the counts are.
+`isotape-core` in the table of scenarios is without it, so that both sides do the same work. `isotape from Node` has it, as
+a service does: some of its runs find one.
+
 ## Read a line
 
 The numbers here are invented:
