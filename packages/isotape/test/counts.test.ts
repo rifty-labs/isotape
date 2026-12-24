@@ -86,10 +86,10 @@ test("a worker costs the service one order, and only the first one a process tha
   const take = () => orders.splice(0).map((order) => [order.length, order.readUInt32LE(0), order.readUInt32LE(4)]);
   await isotape.prepare({ trustedCode: "globalThis.x = 1" });
   // Its end is one more. The numbers go up, so no order means another worker than the one it was given for.
-  assert.deepEqual(take(), [[8, 1, 1], [8, 0, 1]]);
+  assert.deepEqual(take(), [[12, 1, 1], [12, 0, 1]]);
   await run("a");
   await until(() => orders.length === 2);
-  assert.deepEqual(take(), [[8, 1, 2], [8, 2, 3]], "the second stands ready for the next tenant");
+  assert.deepEqual(take(), [[12, 1, 2], [12, 2, 3]], "the second stands ready for the next tenant");
   await run("a");
   assert.deepEqual(take(), [], "a run in a process that is there costs none");
   assert.equal(spawned.length, before + 1);
@@ -204,7 +204,7 @@ test("shared bytes go to each process once, and a run that has them costs no mes
   }
 });
 
-test("large bytes have one place in the service on their way in, and three on their way out", time, async (t) => {
+test("large bytes have at most one place in the service on their way in, and three on their way out", time, async (t) => {
   const { isotape, run } = open(t);
   const large = 1 << 20;
   /**
@@ -229,8 +229,8 @@ test("large bytes have one place in the service on their way in, and three on th
   };
   await value([]);
   const input = new Uint8Array(large);
-  // The message.
-  assert.equal(await places(async () => assert.equal(await value(input), large)), 1);
+  // The message, where they do not go to the worker by a file.
+  assert.equal(await places(async () => assert.equal(await value(input), large)), process.platform === "linux" ? 0 : 1);
   // The pieces that the pipe gives, the message they make, and an array of the caller's own.
   assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 3);
   assert.equal(await places(() => isotape.shareBytes(input)), 1);

@@ -16,6 +16,7 @@ import { cases } from "./random.ts";
 import { hex, vectors } from "./vectors.ts";
 
 const noSharedBytes = () => undefined;
+const inputOf = (value: unknown) => encodeInput(value, noSharedBytes).whole().subarray(HEADER_BYTES);
 const limits: RunLimits = {
   heapMiB: 8,
   buffersMiB: 0,
@@ -77,7 +78,7 @@ function open(): { session: Session; start: (over?: Partial<Start>, limit?: Part
       code: 1,
       modules: [],
       host: ["f", "g"],
-      input: encodeInput(undefined, noSharedBytes),
+      input: inputOf(undefined),
       ...over,
       limits: { ...limits, ...limit },
     }).run;
@@ -413,7 +414,7 @@ test("what is too large to send changes nothing", (t) => {
   const copyNothing = t.mock.method(Buffer.prototype, "set", () => {});
   assert.throws(() => session.answer(run, 1, { type: "value", value: large.subarray(1) }), tooLarge);
   // Six bytes say what follows and how much, and two of padding bring it to a multiple of 8. They count too.
-  assert.equal(encodeInput(large.subarray(9), noSharedBytes).length, 2032 * 2 ** 20);
+  assert.equal(inputOf(large.subarray(9)).length, 2032 * 2 ** 20);
   assert.throws(() => encodeInput(large.subarray(8), noSharedBytes), tooLarge);
   copyNothing.mock.restore();
   assert.ok(session.answer(run, 1, { type: "failed" }));
@@ -428,9 +429,9 @@ test("a message begun while another is written spoils neither", () => {
   let during: () => void;
   Object.defineProperty(value, 0, { get: () => (during(), 42) });
   let inner: Uint8Array | undefined;
-  during = () => (inner = encodeInput("inner", noSharedBytes));
+  during = () => (inner = inputOf("inner"));
   const plain = (what: unknown) => hex(body((writer) => writeValue(writer, what, noSharedBytes)).toString("hex"));
-  assert.deepEqual(Buffer.from(encodeInput(value, noSharedBytes)), plain([42]));
+  assert.deepEqual(Buffer.from(inputOf(value)), plain([42]));
   assert.deepEqual(Buffer.from(inner!), plain("inner"));
 
   let cancel: Frame[] | undefined;
@@ -443,7 +444,7 @@ test("a message begun while another is written spoils neither", () => {
 test("small messages share a buffer, also after one was refused", () => {
   const buffers = new Set<ArrayBufferLike>();
   for (let i = 0; i < 1000; i++) {
-    buffers.add(encodeInput(i, noSharedBytes).buffer);
+    buffers.add(inputOf(i).buffer);
     assert.throws(() => encodeInput(new Map(), noSharedBytes), { name: "ValueError" });
   }
   // 1000 times 16 bytes: in one slab, or over the end of one.
@@ -491,7 +492,7 @@ test("large bytes and inputs are cut without a copy", () => {
   assert.ok(shared.length === 3 && shared.every((frame) => frame.at(-1)!.buffer === bytes.buffer));
 
   for (const size of [1, MAX_PAYLOAD, 2 * MAX_PAYLOAD]) {
-    const input = encodeInput(bytes.subarray(0, size), noSharedBytes);
+    const input = inputOf(bytes.subarray(0, size));
     const { frames } = session.start({ tenant: 1, code: 1, modules: [], host: [], input, limits });
     // What goes before the input is a frame of its own, unless both fit into one.
     assert.equal(frames.length, size === 1 ? 1 : 1 + Math.ceil(input.length / MAX_PAYLOAD));

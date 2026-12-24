@@ -23,7 +23,7 @@ export const TOO_LARGE = `is larger than ${MAX_BODY_MIB} MiB.`;
  * `ArrayBuffer` can lie without a copy. One that fits into a frame is quickly copied, and is not padded.
  */
 export const ALIGNED_FROM = 64 * 1024;
-const ALIGNMENT = 8;
+export const ALIGNMENT = 8;
 
 const SLAB_BYTES = 64 * 1024;
 const NOTHING = Buffer.alloc(0);
@@ -39,6 +39,26 @@ export function byteLength(bytes: Uint8Array): number {
   return lengthOf.call(bytes);
 }
 
+const { get: bufferOf } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer")!;
+const { get: offsetOf } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteOffset")!;
+
+/** The same bytes, in an array that has nothing of the caller's on it. It has none any more if the buffer loses them. */
+export function plainView(bytes: Uint8Array): Uint8Array {
+  return new Uint8Array(bufferOf!.call(bytes), offsetOf!.call(bytes), byteLength(bytes));
+}
+
+/** The content of a long `Uint8Array` that does not stand in the message, or not yet. */
+export interface Long {
+  /** What the message has in its stead: from here to there it says where the content is. */
+  readonly start: number;
+  readonly end: number;
+  readonly length: number;
+  /** Where in the value the array is, for people. */
+  readonly path: string;
+  /** Undefined while only the worker's file has it. */
+  bytes: Uint8Array | undefined;
+}
+
 /**
  * Writes messages one after another into shared slabs, so that a small message costs one view and
  * no allocation of its own. A large one gets a buffer that the writer does not keep. Bytes given out are
@@ -48,10 +68,13 @@ export class Writer {
   #buffer = Buffer.allocUnsafeSlow(SLAB_BYTES);
   #start = 0;
   #position = 0;
+  /** Takes the long bytes of the message, which are not written into it then. */
+  apart: ((long: Long) => void) | undefined;
 
   /** Starts a message. One that was started and not finished is dropped. */
   begin(): void {
     this.drop();
+    this.apart = undefined;
     this.#reserve(HEADER_BYTES);
     this.#position += HEADER_BYTES;
   }
@@ -129,6 +152,20 @@ export class Writer {
     this.raw(value);
   }
 
+  /**
+   * Room for a place in the worker's file, and the length of what is there. What follows is as if the content stood here,
+   * so that it can still be put here without moving the rest off its even offsets.
+   */
+  place(length: number): void {
+    for (const number of [0, length]) for (let shift = 0; shift < 32; shift += 8) this.u8((number >>> shift) & 0xff);
+    while (this.length % ALIGNMENT !== length % ALIGNMENT) this.u8(0);
+  }
+
+  /** Before a message of a known length, so that it is not copied to grow. */
+  makeRoom(bytes: number): void {
+    this.#reserve(bytes);
+  }
+
   /** Length and content. */
   bytes(value: Uint8Array): void {
     this.varint(byteLength(value));
@@ -198,6 +235,8 @@ const keys: string[] = new Array<string>(KEYS).fill("");
 export class Reader {
   readonly buffer: Buffer;
   position = 0;
+  /** Gives the bytes at a place in the worker's file. Only for the tests, where one plays the worker. */
+  file: ((at: number, length: number) => Uint8Array) | undefined;
   /** What the value being read has taken, by the charges of docs/protocol.md, and may take. */
   size = 0;
   most = Infinity;
@@ -286,6 +325,15 @@ export class Reader {
     }
     const start = this.take(length);
     return this.buffer.subarray(start, start + length);
+  }
+
+  /** Where the content of a `Uint8Array` lies in the worker's file. */
+  place(): { readonly at: number; readonly length: number } {
+    const at = this.buffer.readUInt32LE(this.take(4));
+    const length = this.buffer.readUInt32LE(this.take(4));
+    if (length < ALIGNED_FROM || at % ALIGNMENT !== 0) throw new ProtocolError("bad-field");
+    while (this.position % ALIGNMENT !== length % ALIGNMENT) if (this.u8() !== 0) throw new ProtocolError("bad-field");
+    return { at, length };
   }
 
   /** `overhead` is charged on top of the text. */

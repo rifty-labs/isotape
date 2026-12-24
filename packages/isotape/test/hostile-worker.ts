@@ -3,7 +3,7 @@
  * puts into every message what came in with the run that message is about. So the service can tell when it takes one
  * for another run's. Then, at random, it breaks the protocol, stops or dies. It runs no program.
  */
-import { closeSync, writeSync } from "node:fs";
+import { closeSync, readSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
 import { Kind, writeHello } from "../src/protocol/messages.ts";
@@ -268,9 +268,18 @@ function act(run: Run): void {
 }
 
 const reader = new FrameReader();
+
+/** Long bytes, as a worker finds them. */
+function inFile(at: number, length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  if (readSync(3, bytes, 0, length, at) !== length) wrong("a place lies behind the end of the file");
+  return bytes;
+}
+
 input.on("data", (chunk: Buffer) =>
   reader.receive(chunk, () => Infinity, (kind, id, body) => {
     const message = new Reader(body);
+    message.file = inFile;
     switch (kind) {
       case Kind.text:
         texts.set(id, message.string(0));

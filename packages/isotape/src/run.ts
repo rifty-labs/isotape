@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { badOption, ErrorForGuest, IsotapeError } from "./errors.ts";
 import { cannotCross, type RunRequest } from "./options.ts";
+import type { Place } from "./bytes-file.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
 import type { Answer, Call, Ended } from "./protocol/index.ts";
@@ -78,6 +79,10 @@ export class Run {
   texts: readonly Text[] = [];
   /** Those the input names, and those its host functions have returned. Its process may name them until it leaves. */
   sharedBytes: Set<Shared> | undefined;
+  /** Of the file of its process. Those of its input come first. */
+  places: Place[] = [];
+  /** What its host functions have returned takes so much of them. */
+  answersInFile = 0;
   /** Messages after `start` that the pipe has not been given whole. */
   unsent = 0;
   lastAnswer: Outgoing | undefined;

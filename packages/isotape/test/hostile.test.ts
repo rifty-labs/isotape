@@ -42,6 +42,8 @@ function lonely(t: TestContext, name: string): Starter {
   return starter;
 }
 
+/** An answer that has to go through the pipe, whatever the system: long bytes may go by a file, and leave the pipe free. */
+const byPipe = (length: number) => "x".repeat(length);
 /** Whether the heap that all programs of a process share has room for it. */
 const fits = (worker: WorkerProcess, run: Run) => worker.heapMiB + heapOf(run) <= 3584;
 const request = (over: Partial<RunOptions> = {}) => readRunOptions({ tenant: "a", code: "", ...over });
@@ -80,7 +82,7 @@ test("an end of a run that was taken back before it was sent", time, async (t) =
 test("calls whose answers nobody reads do not pile up", time, async (t) => {
   const run = open(t, "calls");
   let calls = 0;
-  const host = { ask: () => (calls++, new Uint8Array(1 << 20)) };
+  const host = { ask: () => (calls++, byPipe(1 << 20)) };
   const result = await run({ host, limits: { hostCalls: 4 } });
   assert.ok(result.status === "lost");
   assert.match(result.reason, /\(too-many-calls\)/);
@@ -300,7 +302,7 @@ test("a run cancelled behind a text that nobody reads keeps its place, and the p
 });
 
 test("a run that has ended does not keep its place by answers nobody reads", time, async (t) => {
-  const host = { ask: () => new Uint8Array(10 << 20) };
+  const host = { ask: () => byPipe(10 << 20) };
   const { worker, run, early, late, gone } = lone(t, "holds", { host, limits: { wallMs: 100_000 } });
   assert.equal((await run.result).status, "ok");
   assert.equal(worker.idle, false);
@@ -575,7 +577,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
     return { worker, run, until: "stop" };
   },
   "the run has ended, and an answer to it is still on its way": async (t) => {
-    const { worker, run } = lone(t, "holds", { host: { ask: () => new Uint8Array(10 << 20) } });
+    const { worker, run } = lone(t, "holds", { host: { ask: () => byPipe(10 << 20) } });
     await run.result;
     return { worker, run, until: "stop" };
   },
@@ -694,7 +696,7 @@ test("a process with an ended run and an answer on its way is the one to be idle
   };
   const never = () => new Promise(() => {});
   void run("a", 50_000, never);
-  const answer = Promise.withResolvers<Uint8Array>();
+  const answer = Promise.withResolvers<string>();
   const b = run("b", 100_000, () => answer.promise);
   await until(() => [...pool.state.processes].every(({ isReady }) => isReady));
   // It waits for the process of `a`, which gets no new run meanwhile.
@@ -703,7 +705,7 @@ test("a process with an ended run and an answer on its way is the one to be idle
   const tenants = () => starts.mock.calls.map(({ arguments: [{ request }] }) => request.tenant);
   await sleep(50);
   assert.deepEqual(tenants(), ["a", "b"]);
-  answer.resolve(new Uint8Array(10 << 20));
+  answer.resolve(byPipe(10 << 20));
   assert.equal((await b).status, "ok");
   assert.deepEqual(tenants(), ["a", "b", "a"]);
 });

@@ -98,3 +98,13 @@ This is a backstop against a worker that was taken over, and not against one tha
 neither number has pages that a process holds and has made inaccessible (#101). A lack of memory alone ends nobody: that
 would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
 keeps itself (#57), and has to stay below this one.
+
+## 2026-12-24 Long bytes go to a worker by a file in memory, and are copied out of it
+
+Manager, on measurements of issue 120. Through the pipe the system copies them twice, 64 KiB at a time, with
+the service's event loop in between. A file in `/dev/shm` takes them in one write, and the worker copies them out on
+the thread of the run. It has no name, belongs to one worker for the whole life of that, and only the service can write to it. Cost: up
+to 256 MiB of memory that stays with the workers; a worker that was taken over can read the inputs of earlier runs in it; and
+without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has no such files and keeps the pipe.
+The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
+it. To give programs the file itself and copy nothing is a step of its own.

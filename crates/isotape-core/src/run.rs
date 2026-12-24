@@ -954,6 +954,7 @@ pub(crate) mod tests {
                     control,
                     shared_bytes,
                     in_place: None,
+                    file: None,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));

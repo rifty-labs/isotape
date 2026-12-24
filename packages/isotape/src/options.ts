@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { types } from "node:util";
 import { type State, stateOf } from "./environment.ts";
 import { badOption, IsotapeError } from "./errors.ts";
-import { encodeInput, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
+import { encodeInput, type Loose, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
 import { MAX_VALUE_BYTES } from "./protocol/names.ts";
 import { isGone, isPlain } from "./protocol/value.ts";
 import { byteLength, MAX_BODY, MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
@@ -53,7 +53,8 @@ export interface RunRequest {
   readonly hostNames: readonly string[];
   readonly hostFunctions: readonly HostFunction[];
   readonly limits: RunLimits;
-  readonly input: Uint8Array;
+  /** Its long bytes are still the caller's until the pool has it. */
+  readonly input: Loose;
   /** Those the input names. */
   readonly sharedBytes: Set<Shared> | undefined;
   readonly signal: AbortSignal | undefined;

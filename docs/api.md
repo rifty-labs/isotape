@@ -92,7 +92,8 @@ export interface IsotapeOptions {
   [15 seconds at most](#limits). An example: every run gets one handle of 64 MiB.
   Your service holds 64 MiB, each of 64 processes a copy, together 4 GiB; and if 32 programs at once write
   all over it, that is 2 GiB more, on top of the 8 GiB. isotape does not bound this: you choose what you share.
-  For prepared states see [there](#prepared-environment).
+  For prepared states see [there](#prepared-environment). And on Linux up to 256 MiB in `/dev/shm`, for large bytes on
+  their way to programs: see [large bytes](#large-bytes).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
@@ -947,6 +948,12 @@ next `input`.
 - A [prepared environment](#prepared-environment) and [shared bytes](#shared-bytes) go to a process once for all tenants.
   Whoever gets the same handle as another may notice that it was used there before. If that must not be, give each
   tenant a handle of its own.
+- **[Large bytes](#large-bytes) go through a file in memory that belongs to one process and never to another.** So in
+  `'shared-process'` the tenants share that file as they share the process: a program that breaks V8 can read there what
+  others were given, also in runs that are over. By default it finds only the bytes of its own tenant.
+- All processes of a service share the 256 MiB for such files, and a process keeps its part until it ends. So a tenant with
+  many large inputs can take it all, for as long as its processes are there. Then the large bytes of the others go
+  through the pipe: slower, and otherwise the same.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue, and wait
@@ -1244,7 +1251,7 @@ short script of isotape's.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
-| a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects |
+| a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects. [Large bytes](#large-bytes) in the `input`: once into a file in memory, once out of it |
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
@@ -1254,18 +1261,42 @@ short script of isotape's.
 | `console`, clock, randomness, timers | none | output goes back with the result |
 
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
-twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
-In the worker process a `Uint8Array` of 64 KiB or more costs no copy beyond the one out of the pipe, if the rest of the
-input or the answer is at most a sixteenth of it. So give large bytes alone, or with little beside them.
+twice its length in all; large bytes in it are not. When it arrives, one over 64 KiB, or one the pipe delivers in
+pieces, costs one more copy.
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
 
-A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
+A worker process costs your service one order of 12 bytes to the starter when it starts, and one when it is ended. On
 macOS it also opens `/dev/null` 11 times before a start and closes it again, the last three when the pipes come, see
 [macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
 three times and writes a short answer to each. A run in a process that is there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
+
+### Large bytes
+
+A `Uint8Array` of 64 KiB or more, in an `input` or in what a host function returns, does not go through the pipe on Linux. Your service
+copies it into a file in memory, and the worker process copies it from there to the program. You need not do anything
+for that, and a program cannot tell.
+
+- **The files are in `/dev/shm`**, one for each worker process. They have no names. Of the worker
+  processes only its own can read a file, and only your service can write to it. Nothing goes to a disk, unless the system swaps memory out.
+- **They take at most 256 MiB for all processes of your service together,** and at most half of `/dev/shm`. If you use isotape in
+  several threads of Node, each thread counts for itself. The memory goes back to the system when the worker process ends.
+- **Docker gives a container 64 MiB of `/dev/shm`,** so there are 32 MiB for isotape. Give it more if your inputs
+  are large: `docker run --shm-size=512m`, or `shm_size` in a Compose file. In Kubernetes mount an `emptyDir` with
+  `medium: Memory` there.
+- **What finds no room goes through the pipe:** slower, and with the same result. So do all large bytes on macOS, where
+  there is no `/dev/shm`, or if the [starter](#life-cycle) may not look at your service, for example because that has
+  made itself non-dumpable. The first input of a service that comes before any worker process is up goes through the pipe too, and
+  so do the answers of a run after the first 64 MiB.
+- **The bytes stay in the file after the run,** until another run in the same process gets the same place, or the process ends.
+  isotape does not overwrite them. No program can read them, unless it breaks V8 and takes over the process: then it can read
+  what is in the file of that process, and still not write to it. See [placement](#placement) for whose bytes those are.
+- **Through the pipe** a `Uint8Array` of 64 KiB or more costs no copy in the worker process beyond the one out of the pipe, if
+  the rest of the input or the answer is at most a sixteenth of it. So give large bytes alone, or with little beside
+  them.
+- A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## Not in the API
 

@@ -3,6 +3,7 @@
  * break without any run showing it at once: more processes than allowed, a place given out twice, a run that is lost.
  */
 import type { TestContext } from "node:test";
+import { bytesTaken } from "../src/bytes-file.ts";
 import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
@@ -16,6 +17,8 @@ const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_BYTES = 64 * 1024 * 1024;
+const FILE_BYTES = 256 * 1024 * 1024;
+const ANSWERS_IN_FILE = 64 * 1024 * 1024;
 const LATE_MS = 10_000;
 const SEND_MS = 30_000;
 
@@ -118,6 +121,33 @@ export function broken(pool: Pool): string[] {
       must(state.processes.has(holder), "a state or shared bytes are counted for a process that is gone");
       must(holder.state.held.has(held), "a state or shared bytes are counted for a process that does not have them");
     }
+  }
+
+  // The files. A place is of one run, in the file of the process that has the run, and no process has the file of another.
+  const files = new Set<number>();
+  let inFiles = 0;
+  for (const { runs, file } of [...processes.map(({ state }) => state), ...(spare === undefined ? [] : [{ runs: new Map<number, Run>(), file: spare.state.child.file }])]) {
+    const owned = [...runs.values()].flatMap(({ places }) => places);
+    if (file === undefined) {
+      must(owned.length === 0, "a run has places in a file that is not there");
+      continue;
+    }
+    must(!files.has(file.descriptor), "two processes have one file");
+    files.add(file.descriptor);
+    const { places, length, isClosed } = file.state;
+    must(!isClosed, "a process has a file that is closed");
+    must(places.length === owned.length && owned.every((place) => places.includes(place)), "the places of a file are not those of the runs");
+    must(places.every(({ at }, i) => at % 4096 === 0 && at >= (i === 0 ? 0 : places[i - 1]!.at + places[i - 1]!.length)), "two places share bytes");
+    must(places.every((place) => place.at + place.length <= length), "a place is behind the end of its file");
+    inFiles += length;
+  }
+  // Also those of other pools and setups.
+  must(inFiles <= bytesTaken() && bytesTaken() <= FILE_BYTES, "the files take more than is counted, or than they may");
+  for (const run of state.runs) {
+    const { places, answersInFile, process } = run;
+    must(process !== undefined || places.length === 0, "a run without a process has places in a file");
+    const answers = places.reduce((sum, { length }) => sum + length, 0) - (run.request.input.long.some(({ bytes }) => bytes === undefined) ? run.request.input.long.reduce((sum, { length }) => sum + length, 0) : 0);
+    must(answers === answersInFile && answers <= ANSWERS_IN_FILE, "the answers for a run have more of the file than is counted, or than they may");
   }
 
   // What each process holds.

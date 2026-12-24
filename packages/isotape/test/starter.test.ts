@@ -56,6 +56,7 @@ function note() {
   const stdin = Promise.withResolvers<Socket>();
   const pipes: Socket[] = [];
   const asker: Asker = {
+    started: () => {},
     piped: (name, pipe) => {
       pipes.push(pipe);
       if (name === "stdin") stdin.resolve(pipe);
@@ -210,7 +211,7 @@ test("why the starter has ended a worker is said, also if the worker's output en
   const says = {
     start: (whom, asker) => {
       heard = asker;
-      return starter.start(whom, { piped: (name, pipe) => asker.piped(name, pipe), ended() {}, failed() {} });
+      return starter.start(whom, { started: (hasFile) => asker.started(hasFile), piped: (name, pipe) => asker.piped(name, pipe), ended() {}, failed() {} });
     },
   } as Starter;
   const ready = Promise.withResolvers<void>();
@@ -590,6 +591,7 @@ test("what comes from it is not in the context of the caller that started it", t
   const ended = Promise.withResolvers<void>();
   storage.run("the first caller", () => {
     const worker = starter.start("one", {
+      started: () => {},
       piped: (name) => {
         if (name !== "stdin") return;
         seen.push(storage.getStore());
@@ -618,7 +620,7 @@ test("what the caller that started it has in its context is not kept, in both wa
       const store = {};
       await storage.run(store, () => {
         const { promise, resolve } = Promise.withResolvers();
-        const asked = starter.start("one", { piped() {}, ended: resolve, failed: resolve });
+        const asked = starter.start("one", { started() {}, piped() {}, ended: resolve, failed: resolve });
         asked.keepsService(true);
         asked.kill();
         return promise;

@@ -69,6 +69,8 @@ pub struct Job<'a> {
     pub input: Model,
     /// The input is an array of these shared bytes instead, if there are any.
     pub shared_bytes: &'a [u32],
+    /// Or of long bytes in the file: where each begins, and how long it is.
+    pub places: &'a [(u32, u32)],
     pub heap_mib: u32,
     pub buffers_mib: u32,
     pub cpu_ms: u32,
@@ -88,6 +90,7 @@ impl Default for Job<'_> {
             host: &[],
             input: Model::Undefined,
             shared_bytes: &[],
+            places: &[],
             heap_mib: 64,
             buffers_mib: 64,
             cpu_ms: LONG,
@@ -385,9 +388,10 @@ impl Service {
             put_string(&mut body, name);
         }
         body.resize(body.len().next_multiple_of(8), 0);
-        match job.shared_bytes {
-            [] => body.extend(model::encode(&job.input, u32::MAX).unwrap()),
-            ids => put_shared_bytes(&mut body, ids),
+        match (job.shared_bytes, job.places) {
+            ([], []) => body.extend(model::encode(&job.input, u32::MAX).unwrap()),
+            ([], places) => run_end::put_places(&mut body, places),
+            (ids, _) => put_shared_bytes(&mut body, ids),
         }
         body
     }
@@ -398,6 +402,15 @@ impl Service {
         put_varint(&mut body, call.call);
         body.push(0);
         put_shared_bytes(&mut body, ids);
+        self.send(ANSWER, call.run, &body);
+    }
+
+    /// Answers with an array of long bytes in the file.
+    pub fn answer_places(&mut self, call: &Call, places: &[(u32, u32)]) {
+        let mut body = Vec::new();
+        put_varint(&mut body, call.call);
+        body.push(0);
+        run_end::put_places(&mut body, places);
         self.send(ANSWER, call.run, &body);
     }
 
