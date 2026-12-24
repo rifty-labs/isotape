@@ -829,6 +829,93 @@ pub(crate) mod tests {
         }
     }
 
+    /// V8 can fail one of its own checks as deep. Whoever says so allocates and takes locks for it. Without a look
+    /// ahead the stack ended in the middle of that, the locks stayed, and nobody could say anything any more.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn the_last_words_need_no_more_stack_than_there_is() {
+        thread_local! {
+            static OURS: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
+        }
+        fn say_so(_: &str) -> ! {
+            OURS.with_borrow(|running| running.as_ref().unwrap().outlet.worn_out());
+            loop {
+                std::thread::park();
+            }
+        }
+        fn die_with(stack_left: usize) {
+            if sys::stack_left() < stack_left {
+                engine::die("a check failed");
+            }
+            die_with(black_box(stack_left));
+            black_box(());
+        }
+        if !is_alone_and_dies_by(
+            "run::tests::the_last_words_need_no_more_stack_than_there_is",
+            say_so,
+        ) {
+            return;
+        }
+        let mut lost = 0;
+        // The first that is heard keeps its locks: a process says this once.
+        for stack_left in (0..100_000).step_by(400) {
+            let hears = on_a_thread(move |running| {
+                OURS.set(Some(running.clone()));
+                die_with(stack_left);
+            });
+            match hears.recv().unwrap() {
+                "leaving" => assert_eq!(hears.recv(), Ok("ended"), "{stack_left}"),
+                said => {
+                    assert_eq!(said, "worn out", "{stack_left}");
+                    assert!(lost > 0);
+                    return;
+                }
+            }
+            lost += 1;
+        }
+        panic!("nobody heard why");
+    }
+
+    /// Making an isolate is no act of the program. A large state takes more for it than a program may hold.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_does_not_pay_for_its_isolate() {
+        if !is_alone("run::tests::a_program_does_not_pay_for_its_isolate") {
+            return;
+        }
+        let hears = on_a_thread(|running| {
+            malloc::holding(&running.control.memory, (512 << 20) - (128 << 10), || {
+                drop(RunIsolate::new(&Program::new(""), running.clone()));
+            });
+            running.outlet.worn_out();
+        });
+        assert_eq!(hears.recv(), Ok("worn out"));
+    }
+
+    /// Nothing takes such an isolate down before the process ends.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn an_isolate_that_is_left_as_it_is_counts_for_nobody() {
+        if !is_alone("run::tests::an_isolate_that_is_left_as_it_is_counts_for_nobody") {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        on_a_thread(move |running| {
+            let before = malloc::held_by_all();
+            let held = || malloc::held_by_all().saturating_sub(before) >> 20;
+            let isolate = RunIsolate::for_setup(&Limits::default(), running.clone());
+            take(10 << 20);
+            let with_it = held();
+            isolate.abandon();
+            let without_it = held();
+            take(10 << 20);
+            sender.send([with_it, without_it, held()]).unwrap();
+        });
+        let [with_it, without_it, and_later] = receiver.recv().unwrap();
+        assert!(with_it >= 10, "{with_it}");
+        assert_eq!([without_it, and_later], [0, 0]);
+    }
+
     /// `Intl.ListFormat` copies a list so, one small block for each text, and never looks whether it
     /// should stop. With a ceiling for large blocks only, a heap of 64 MiB was enough to take 4 GB.
     #[test]
@@ -1061,9 +1148,14 @@ pub(crate) mod tests {
     /// in one: nothing begins any more in a process that has lost a thread or used up V8's types, and other
     /// tests of this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
+        is_alone_and_dies_by(name, engine::abort)
+    }
+
+    /// The same with another end of the process than to abort.
+    fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
-            engine::start(engine::abort);
+            engine::start(die);
             return true;
         }
         let ended = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1078,7 +1170,7 @@ pub(crate) mod tests {
     }
 
     /// Runs `body` where a program would run. What is said of the run can be heard.
-    fn on_a_thread(
+    pub(crate) fn on_a_thread(
         body: impl FnOnce(&Arc<Running>) + Send + 'static,
     ) -> mpsc::Receiver<&'static str> {
         let (running, hears) = running();

@@ -179,6 +179,9 @@ fn set_late_flag() {
 
 /// The process cannot go on.
 pub(crate) fn die(why: &str) -> ! {
+    // V8 can fail anywhere on the stack. If there is too little left to say why, the thread is lost, and the process
+    // ends for that.
+    malloc::reach_ahead();
     // A program without room must not be lost here: others would wait for the locks, and nobody would hear why.
     malloc::uncounted(|| {
         let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);

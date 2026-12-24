@@ -75,7 +75,7 @@ string, or `2` and a double. The outcomes:
 |---|---|---|---|
 | 0 | finished | the result, a value | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
-| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value | both |
+| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: its process held too much, and the program had passed no limit of its own | both |
 | 3 | cancelled | | both, after `cancel` |
 | 4 | input too large | nothing of the program ran | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
