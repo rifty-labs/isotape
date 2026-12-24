@@ -579,10 +579,11 @@ pub(crate) mod tests {
         if !is_alone("spare::tests::a_thread_lost_with_one_says_that_the_process_must_go") {
             return;
         }
+        const CALL: u8 = 255;
         struct Says(mpsc::Sender<u8>);
         impl Outlet for Says {
             fn call(&self, _: u32, _: &mut Vec<u8>) {
-                unreachable!("no host functions");
+                self.0.send(CALL).unwrap();
             }
             fn leaving(&self, _: Lost) {
                 unreachable!("no program is lost");
@@ -599,11 +600,15 @@ pub(crate) mod tests {
         }
         let start = |code: &str| {
             let (says, said) = mpsc::channel();
-            (crate::start(Program::new(code), Says(says)).unwrap(), said)
+            (
+                crate::start(Program::new(code).host_function("go"), Says(says)).unwrap(),
+                said,
+            )
         };
         let (leaves, left) = mpsc::channel();
         keep_a_spare(move |why| leaves.send(why).unwrap());
-        let (neighbour, ends) = start("for (;;);");
+        let (neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
+        assert_eq!(ends.recv(), Ok(CALL), "it has begun");
         // V8 loses a thread in one of these two ways.
         let _lost = std::thread::spawn(|| {
             isolate::ahead(|| isolate::lose_this_thread(Lost::OutOfMemory));
