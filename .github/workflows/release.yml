@@ -72,12 +72,22 @@ jobs:
       actions: read # To look at the environment.
       id-token: write # npm knows this workflow by it. There is no token to steal.
     steps:
-      # GitHub makes an environment that is missing, without any protection, and goes on.
+      - name: Unless the repository is public, stop
+        if: github.event.repository.visibility != 'public'
+        run: |
+          echo "::error::This repository is not public, and npm takes the proof of where a package comes from only from a public one. Make it public first: docs/releasing.md, \"Switching on the last step\"."
+          exit 1
+      # GitHub makes an environment that is missing, without any protection, and goes on. By GitHub's documentation the
+      # token may read this with `actions: read`; nobody has seen it yet. If it may not, the job stops here too.
       - name: Without somebody who has to approve, stop
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/environments/npm" --jq '.protection_rules[].type' | grep -qx required_reviewers
+          rules=$(gh api "repos/$GITHUB_REPOSITORY/environments/npm" --jq '.protection_rules[].type') || rules="unknown"
+          if ! grep -qx required_reviewers <<< "$rules"; then
+            echo "::error::No required reviewer found for the environment npm, or this job may not read it. Its rules: $rules"
+            exit 1
+          fi
       # Its npm knows `npm stage`. Nothing else is installed or checked out in this job.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

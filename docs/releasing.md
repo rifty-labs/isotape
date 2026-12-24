@@ -95,19 +95,27 @@ another version, or if V8 has a library that is not named. The main package has 
 
 ### Switching on the last step
 
-Only the user decides this. Nothing below has been done, and no name is reserved.
+**Each step here is for the owner of the project to do, by hand.** Nothing below has been done, and no name is reserved. The
+order matters.
 
-1. The repository becomes public: npm writes no provenance (the proof of which commit a package was built from) for a
-   private one, and `hand-in` asks for it.
+1. The repository becomes public, before the first release. For a private one npm writes
+   [no provenance](https://docs.npmjs.com/trusted-publishers), the proof of which commit a package was built from.
+   `hand-in` asks for it and stops if the repository is not public.
 2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`.
 3. In the settings of the repository an environment `npm`, with a required reviewer, and only the branch `main` allowed.
-4. On npm, for each of the three packages, a trusted publisher: this repository, the workflow `release.yml`, the
-   environment `npm`, and the right to stage only. That needs the package to exist, so a maintainer hands in the first
-   version from their own machine with `npm stage publish`, from the files of the artifact `release`. npm then shows a
-   public, empty version `0.0.0-stage`: from there on the name is taken. A new trusted publisher that is not used within 2
-   days expires.
-5. The variable `NPM_PUBLISH` of the repository, with the value `on`.
-6. The note "Not yet: nothing is published" goes out of the README.
+4. The note "Not yet: nothing is published" goes out of the README, which is in the package, and the version in `Cargo.toml`
+   becomes the first one.
+5. The three names on npm. The workflow cannot do this: it needs a trusted publisher, and
+   [the package has to exist](https://docs.npmjs.com/cli/v11/commands/npm-trust) before it can have one. So start `Release`
+   on `main`, take the artifact `release`, and on your own machine, with npm 11.15 or newer, run
+   `npm stage publish --access public ./<file>` for each file in `ORDER`. npm shows a public, empty version `0.0.0-stage` of
+   each: **from here on the names are taken.** Do not approve what you handed in. It has no provenance.
+6. On npm, for each of the three packages, a trusted publisher: this repository, the workflow `release.yml`, the
+   environment `npm`, and the right to stage only. Go on at once: one that has published nothing within 2 days expires. npm
+   does not say whether handing in counts as that.
+7. Reject the three versions from step 5 (`npm stage reject`). The same version can then be handed in again.
+8. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
+   first version to npm, with provenance, and you approve it.
 
 ### Who could publish without that
 
