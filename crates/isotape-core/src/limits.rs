@@ -58,7 +58,9 @@ pub struct Limits {
     /// asks for more than 512 MiB, or 576 in blocks of less than 8 KiB, the program is lost: see
     /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
     /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
-    /// the largest first, until the others fit. One of those that asks for more past 3 GiB in all is lost.
+    /// the largest first, until the others fit. What a stopped program still holds does not count for that.
+    /// It does count toward 3 GiB in all: past that, any program that was told to stop, also for its time
+    /// or by a cancel, is lost when it asks for more.
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
     /// program. It goes by the number of objects. The most we measured was 5.3 times the size of the state

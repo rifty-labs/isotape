@@ -125,12 +125,25 @@ it and ends it as "not begun", and the service gives it to another process, whic
 ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 
+Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
+text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
+moment, for either.
+
+| Name | What the program did |
+|---|---|
+| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it took more working memory there than a program may hold, see `docs/api.md` |
+| `array-too-long` | it asked for an array longer than V8 can make |
+| `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
+| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
+
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
 that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
-Then the worker says `worn-out`, maybe when no program runs any more. All is as after `leaving`, but no program is
-lost and the worker has no deadline: the runs that have begun have all the time of their limits. If others need its
-place, the service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost later, `leaving` still comes, and the 10
-seconds begin then, if they have not begun already.
+Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost,
+and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
+begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
+for no more. The service ends the process as soon as nothing is left in it. If others need its place, the
+service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost
+later, `leaving` still comes, and the 10 seconds begin then, if they have not begun already.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that

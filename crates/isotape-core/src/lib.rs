@@ -11,7 +11,7 @@
 //! ```
 //! use std::sync::mpsc;
 //!
-//! use isotape_core::{Outlet, Program};
+//! use isotape_core::{Lost, Outlet, Program};
 //! use isotape_protocol::Violation;
 //!
 //! struct End(mpsc::Sender<Vec<u8>>);
@@ -20,8 +20,11 @@
 //!     fn call(&self, _: u32, _: &mut Vec<u8>) {
 //!         unreachable!("the program has no host functions");
 //!     }
-//!     fn leaving(&self) {
-//!         eprintln!("a program does not stop: this process has to end soon");
+//!     fn leaving(&self, why: Lost) {
+//!         eprintln!("this process has to end soon: {}", why.reason());
+//!     }
+//!     fn worn_out(&self) {
+//!         eprintln!("the next programs need a new process");
 //!     }
 //!     fn ended(&self, body: Vec<u8>) {
 //!         self.0.send(body).expect("somebody waits");
@@ -64,11 +67,12 @@
 //!
 //! ```
 //! # use std::sync::mpsc;
-//! # use isotape_core::{Outlet, Program};
+//! # use isotape_core::{Lost, Outlet, Program};
 //! # struct End(mpsc::Sender<Vec<u8>>);
 //! # impl Outlet for End {
 //! #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
-//! #     fn leaving(&self) {}
+//! #     fn leaving(&self, _: Lost) {}
+//! #     fn worn_out(&self) {}
 //! #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
 //! #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
 //! # }
@@ -101,6 +105,7 @@ mod inspect;
 mod isolate;
 mod late_names;
 mod limits;
+mod lost;
 // Without a way to count, most of it has no use: see `malloc/none.rs`.
 #[cfg_attr(not(feature = "ptrcomp"), allow(dead_code))]
 mod malloc;
@@ -133,6 +138,7 @@ pub use error::Error;
 #[doc(hidden)]
 pub use heap::{heap_range, heap_sums};
 pub use limits::{HEAP_CUSHION, Limits};
+pub use lost::Lost;
 pub use outcome::GuestError;
 pub use program::{Answer, Input, Program};
 pub use run::{Outlet, Run, start, warm_up};

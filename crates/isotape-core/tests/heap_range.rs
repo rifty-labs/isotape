@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use common::{Ended, Outcome, show, string};
-use isotape_core::{Answer, Error, Limits, Outlet, Program, Run, Setup, Snapshot};
+use isotape_core::{Answer, Error, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
 
 const MIB: usize = 1 << 20;
@@ -50,7 +50,7 @@ macro_rules! scenes {
 
 enum Said {
     Call(u32),
-    Leaving,
+    Leaving(Lost),
     Ended(Ended),
 }
 
@@ -60,8 +60,11 @@ impl Outlet for Line {
     fn call(&self, call: u32, _: &mut Vec<u8>) {
         let _ = self.0.send(Said::Call(call));
     }
-    fn leaving(&self) {
-        let _ = self.0.send(Said::Leaving);
+    fn leaving(&self, why: Lost) {
+        let _ = self.0.send(Said::Leaving(why));
+    }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
         let _ = self.0.send(Said::Ended(Ended::read(&body)));
@@ -88,11 +91,11 @@ fn program(heap_bytes: usize, body: &str) -> Program {
     })
 }
 
-/// How a program ended, and whether its thread was lost with it.
+/// How a program ended, and why its thread was lost with it, if it was.
 #[derive(Debug, PartialEq)]
 struct End {
     outcome: String,
-    was_lost: bool,
+    lost: Option<Lost>,
 }
 
 impl Actor {
@@ -108,10 +111,10 @@ impl Actor {
 
     /// Waits until the program waits for the test, or ends.
     fn waits(&self) -> Result<u32, End> {
-        let mut was_lost = false;
+        let mut lost = None;
         loop {
             match self.says.recv().unwrap() {
-                Said::Leaving => was_lost = true,
+                Said::Leaving(why) => lost = Some(why),
                 Said::Call(call) => return Ok(call),
                 Said::Ended(ended) => {
                     let outcome = match &ended.outcome {
@@ -119,7 +122,7 @@ impl Actor {
                         Outcome::Limit(limit) => (*limit).to_owned(),
                         other => format!("{other:?}"),
                     };
-                    return Err(End { outcome, was_lost });
+                    return Err(End { outcome, lost });
                 }
             }
         }
@@ -185,7 +188,7 @@ fn with_held(state: &[u8], bytes: usize, addresses: usize) -> Result<Snapshot, E
 fn ended(outcome: &str) -> End {
     End {
         outcome: outcome.to_owned(),
-        was_lost: false,
+        lost: None,
     }
 }
 
@@ -573,7 +576,8 @@ scenes! {
         let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
         let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state)).end();
         // Nothing of the program ran.
-        assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), was_lost: true });
+        let lost = Some(Lost::OutOfMemory);
+        assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), lost });
         for (program, call) in programs.iter().zip(calls) {
             program.go(call);
             assert_eq!(program.end(), ended("750"));
@@ -740,7 +744,7 @@ scenes! {
                     Err(end) => {
                         assert!(at >= MODEST.len(), "step {step}: {end:?}");
                         assert_eq!(end.outcome, "memory", "step {step}");
-                        if end.was_lost {
+                        if end.lost.is_some() {
                             // <https://github.com/rifty-labs/isotape/issues/6>. Now nothing begins any more.
                             break 'steps;
                         }

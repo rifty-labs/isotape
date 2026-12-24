@@ -87,7 +87,8 @@ pub(crate) struct Control {
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
-    /// The same as in `state`, for loops that ask often.
+    /// The program has to stop: `state` says so too, or an exception has left a job. For loops that ask
+    /// often.
     is_stopped: AtomicBool,
 }
 
@@ -265,6 +266,7 @@ impl Control {
         let worked = worked.unwrap_or_default();
         let told = Told { at, worked };
         state.phase = Phase::Stopped { why, told };
+        self.memory.mark();
         self.is_stopped.store(true, Ordering::Relaxed);
         if let Some(isolate) = &state.isolate {
             isolate.terminate_execution();
@@ -524,6 +526,24 @@ mod tests {
         assert_eq!(ends(NO_LIMIT, Duration::ZERO, None), Some(cpu));
         assert_eq!(ends(NO_LIMIT, NO_LIMIT, Some(memory)), Some(memory));
         assert_eq!(ends(NO_LIMIT, NO_LIMIT, None), None);
+    }
+
+    /// V8's own functions may still run as jobs then, for as long as the limits allow.
+    #[test]
+    fn an_exception_that_left_a_job_leaves_the_program_its_time() {
+        crate::engine::start(crate::engine::abort);
+        let wall_time = 100 * STOP_GRACE;
+        let control = Control::new(wall_time, Duration::MAX, Account::default());
+        let isolate = &mut crate::counts::isolate(Default::default());
+        let start = control.attach(isolate.thread_safe_handle()).unwrap();
+        control.fail(GuestError::ours("Error", "left a job".into()));
+        let over = start + wall_time;
+        assert!(matches!(control.look(start + 2 * STOP_GRACE), Look::Later(at) if at == over));
+        assert!(matches!(control.look(over), Look::Later(at) if at == over + STOP_GRACE));
+        assert_eq!(
+            control.finish().unwrap().stopped,
+            Some(Stop::Limit(Limit::Wall))
+        );
     }
 
     #[test]

@@ -309,7 +309,7 @@ export class WorkerProcess implements ChildOwner, Place {
     if (now - this.#leavingSince > LATE_MS) {
       return this.#isWornOut
         ? "Programs had left too much in it, and a run of another tenant waited for its place."
-        : "A program in it did not stop.";
+        : "It had lost a program, and its other runs did not end in time.";
     }
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";

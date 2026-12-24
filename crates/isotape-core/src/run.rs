@@ -14,6 +14,7 @@ use crate::control::{Control, Finish, GivenUp, Grace, News, Stop};
 use crate::heap::{self, Held, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
+use crate::lost::Lost;
 use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
@@ -75,7 +76,8 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// Four kinds of program do this. One fills the heap or the stack inside a single call of V8's
     /// own code, such as `JSON.parse` of a very long text. One takes more than 512 MiB
-    /// [outside the heap](crate::Limits::heap_bytes) in such a call. One asks for an array that is too
+    /// [outside the heap](crate::Limits::heap_bytes) in such a call, or any more once it was told to stop
+    /// and all programs together hold 3 GiB. One asks for an array that is too
     /// long for V8. And one is busy in such calls after it was told to stop, for 0.9 seconds of
     /// processor time without full collections of garbage, or for
     /// [`LOST_AFTER`](crate::LOST_AFTER), or [`STOP_GRACE`](crate::STOP_GRACE) if it runs
@@ -87,23 +89,21 @@ pub trait Outlet: Send + Sync + 'static {
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
-    /// anything else here, and on a thread that neither uses V8 nor waits for one that does. It may
-    /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
-    fn leaving(&self);
+    /// anything else here, and on a thread that neither uses V8 nor waits for one that does. In a
+    /// build that does not count what V8 takes from `malloc`, it may hold the lock of that too: do not
+    /// allocate before that, and have the thread ready.
+    fn leaving(&self, why: Lost);
 
     /// Programs that are gone have left too much in V8 that it never gives back, so the process
-    /// has to be replaced. No program is lost: those that run go on for as long as they need, also the one
-    /// this comes for, and those that start end as "not begun". Without a deadline, unlike
-    /// [`leaving`](Self::leaving), which can still come after it. What there is of this kind: the types that
-    /// WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and tables
-    /// in its working memory, such as those of `Intl` and of the functions that modules import.
+    /// has to be replaced: start nothing more in it. No program is lost: those that run go on for as long as they
+    /// need, also the one this comes for. One that was started just before or is started all the same runs too, or
+    /// ends as "not begun". Without a deadline, unlike [`leaving`](Self::leaving), which can still come after it.
+    /// What there is of this kind: the types that WebAssembly modules define, the code V8 makes for calls from
+    /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
+    /// that modules import.
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone.
-    ///
-    /// By default this is the same as `leaving`.
-    fn worn_out(&self) {
-        self.leaving();
-    }
+    fn worn_out(&self);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
     /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
@@ -278,29 +278,30 @@ impl Running {
     pub(crate) fn give_up(&self) {
         match self.control.give_up() {
             GivenUp::Finished => {}
-            GivenUp::Overdue(_hold) => self.leave(),
+            GivenUp::Overdue(_hold) => self.leave(Lost::DidNotStop),
             GivenUp::Now(finish) => {
-                self.leave();
+                self.leave(Lost::DidNotStop);
                 self.end(&finish);
             }
         }
     }
 
     /// Its thread cannot go on.
-    pub(crate) fn lose(&self) {
+    pub(crate) fn lose(&self, why: Lost) {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
-        self.leave();
+        self.leave(why);
         if let GivenUp::Now(finish) = self.control.give_up() {
             self.end(&finish);
         }
     }
 
-    fn leave(&self) {
-        heap::leave(|| self.outlet.leaving());
+    fn leave(&self, why: Lost) {
+        heap::leave(|| self.outlet.leaving(why));
     }
 
-    /// The program goes on, and nothing begins any more in this process.
+    /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
+    /// for no more.
     pub(crate) fn wear_out(&self) {
         heap::leave(|| self.outlet.worn_out());
     }
@@ -371,9 +372,11 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
             running.say_end(body);
         }
     });
-    // Not when the next one starts: maybe none does, and the process would keep it all.
+    // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
+    // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
+    // tenant could have the run of another handed back by one process after the other.
     if malloc::too_much_left() || pages::too_much_code_left() {
-        running.wear_out();
+        running.outlet.worn_out();
     }
     drop(share);
 }
@@ -707,6 +710,7 @@ fn call_due_timer(scope: &mut v8::PinScope<'_, '_>) -> Result<bool, End> {
     let mut arguments = Vec::new();
     if let Some(list) = callback.arguments {
         let list = v8::Local::new(caught, list);
+        arguments.reserve_exact(list.length() as usize);
         for index in 0..list.length() {
             let argument = list.get_index(caught, index);
             arguments.push(argument.expect("a list V8 made has all its elements"));
@@ -766,7 +770,7 @@ pub(crate) mod tests {
         fn call(&self, _: u32, _: &mut Vec<u8>) {
             unreachable!("nothing runs");
         }
-        fn leaving(&self) {
+        fn leaving(&self, _: Lost) {
             // The stack can be full once more after the report. Then this comes again, and the test
             // has gone on.
             _ = self.0.send("leaving");
@@ -784,7 +788,7 @@ pub(crate) mod tests {
 
     fn lose_with(stack_left: usize) {
         if sys::stack_left() < stack_left {
-            isolate::lose_this_thread("this is a test");
+            isolate::lose_this_thread(Lost::OutOfMemory);
         }
         lose_with(black_box(stack_left));
         // So that the call is not the last thing here and needs a frame of its own.
@@ -899,7 +903,8 @@ pub(crate) mod tests {
         struct End(mpsc::Sender<Vec<u8>>);
         impl Outlet for End {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
-            fn leaving(&self) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self) {}
             fn ended(&self, body: Vec<u8>) {
                 self.0.send(body).unwrap();
             }
@@ -920,7 +925,7 @@ pub(crate) mod tests {
                 Grace::USUAL,
             )
             .unwrap()
-            .lose();
+            .lose(Lost::OutOfMemory);
             assert!(end.recv().unwrap().starts_with(outcome), "{is_setup}");
         }
     }
@@ -955,7 +960,8 @@ pub(crate) mod tests {
         }));
     }
 
-    /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone.
+    /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
+    /// one has left: maybe no other comes.
     #[test]
     fn code_that_stays_wears_the_process_out() {
         if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
@@ -963,13 +969,19 @@ pub(crate) mod tests {
         }
         let filled = on_a_thread(|_| {
             let _pages = pages::Owner::enter(Budget::new(0));
-            pages::reserved_for_code(0x50 << 36, 65 << 20);
+            pages::reserved_for_code(0x50 << 36, pages::MOST_CODE_LEFT);
         });
         // Until its thread has let go of everything.
         assert_eq!(filled.iter().count(), 0);
-        let (said, hears) = mpsc::channel();
-        start(Program::new("export default 1"), Line(said)).unwrap();
-        assert_eq!(hears.iter().collect::<Vec<_>>(), ["ended", "worn out"]);
+        let all_said = |code: &str| {
+            let (said, hears) = mpsc::channel();
+            start(Program::new(code), Line(said)).unwrap();
+            hears.iter().collect::<Vec<_>>()
+        };
+        // As much as may be left, and this one leaves nothing.
+        assert_eq!(all_said("export default 1"), ["ended"]);
+        let leaves_some = pages::tests::calls(1500);
+        assert_eq!(all_said(&leaves_some), ["ended", "worn out"]);
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
@@ -1103,6 +1115,14 @@ pub(crate) mod tests {
         hears
     }
 
+    /// The thread that reports lets go of the run when it has said everything. The lost one keeps two for
+    /// ever: its own and that for V8's handlers.
+    fn wait_for_the_report(ours: &Arc<Running>) {
+        while Arc::strong_count(ours) > 3 {
+            std::thread::yield_now();
+        }
+    }
+
     /// The isolate is taken down after the end was reported, and V8 may fail there too. No program is
     /// known that makes it, so the test does it in its place.
     #[test]
@@ -1118,17 +1138,13 @@ pub(crate) mod tests {
             isolate::guarded(&running, || {
                 running.control.finish().unwrap();
                 running.say_end(Vec::new());
-                isolate::lose_this_thread("this is a test");
+                isolate::lose_this_thread(Lost::OutOfMemory);
             });
         }))
         .unwrap();
         assert_eq!(hears.recv(), Ok("ended"));
         assert_eq!(hears.recv(), Ok("leaving"));
-        // The thread that reports lets go of the run when it has said everything. The lost one keeps two
-        // for ever: its own and that for V8's handlers.
-        while Arc::strong_count(&ours) > 3 {
-            std::thread::yield_now();
-        }
+        wait_for_the_report(&ours);
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
@@ -1156,8 +1172,12 @@ pub(crate) mod tests {
             self.said.send(Said::Called(self.name, call)).unwrap();
             (self.when_called)();
         }
-        fn leaving(&self) {
+        fn leaving(&self, why: Lost) {
+            assert_eq!(why, Lost::DidNotStop);
             self.said.send(Said::Leaving(self.name)).unwrap();
+        }
+        fn worn_out(&self) {
+            panic!("nothing was left behind");
         }
         fn ended(&self, body: Vec<u8>) {
             let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
@@ -1238,9 +1258,10 @@ pub(crate) mod tests {
             fn waits(&self) {
                 take(600 << 20);
             }
-            fn leaving(&self) {
+            fn leaving(&self, _: Lost) {
                 self.0.send(Said::Leaving("takes")).unwrap();
             }
+            fn worn_out(&self) {}
             fn ended(&self, body: Vec<u8>) {
                 take(600 << 20);
                 self.0.send(Said::Ended("takes", body[0])).unwrap();
@@ -1371,7 +1392,7 @@ pub(crate) mod tests {
         let given_up = late.control.give_up();
         assert!(late.finish().is_none());
         process.says_nothing();
-        late.leave();
+        late.leave(Lost::DidNotStop);
         drop(given_up);
         process.says(Said::Ended("next", NOT_BEGUN));
     }
@@ -1385,7 +1406,9 @@ pub(crate) mod tests {
         }
         let process = Process::new();
         let (go_on, waits) = mpsc::channel();
+        let (hand_over, ours) = mpsc::channel();
         let hears = on_a_thread(move |running| {
+            hand_over.send(running.clone()).unwrap();
             let _owner = malloc::Owner::enter(running.control.memory.clone());
             take(400 << 20);
             running.control.stop(Stop::Cancelled);
@@ -1394,11 +1417,13 @@ pub(crate) mod tests {
             take(200 << 20);
         });
         assert_eq!(hears.recv(), Ok("ended"));
+        assert!(malloc::held_by_all() >= 400 << 20);
         process.start_small("next");
         process.says_nothing();
         go_on.send(()).unwrap();
         assert_eq!(hears.recv(), Ok("leaving"));
         process.says(Said::Ended("next", NOT_BEGUN));
+        wait_for_the_report(&ours.recv().unwrap());
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 

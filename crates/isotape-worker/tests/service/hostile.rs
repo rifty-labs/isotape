@@ -1,6 +1,6 @@
 //! One hostile program and what is beside it or comes after it.
 
-use super::{Ended, Job, Message, Outcome, Service, show, string};
+use super::{End, Ended, Job, Message, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 pub const NEXT: &str = "
@@ -40,16 +40,33 @@ pub fn hostile_job(job: &Job) -> Ended {
     first
 }
 
-/// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
-/// finishes, and the next one is handed back.
-pub fn lost(wall_ms: u32, source: &str) -> Ended {
-    lost_job(&Job {
-        wall_ms,
-        ..Job::script(source)
-    })
+/// Why the process ends, from the list in docs/protocol.md.
+pub const OUT_OF_MEMORY: &[&str] = &["out-of-memory: "];
+pub const ARRAY_TOO_LONG: &[&str] = &["array-too-long: "];
+pub const STACK_FULL: &[&str] = &["stack-full: "];
+pub const DID_NOT_STOP: &[&str] = &["did-not-stop: "];
+/// For a program that is told to stop at its heap limit and goes on filling the heap, in a function of
+/// V8's own. It depends on the machine what is over first: the memory, or its time to stop.
+pub const FULL_OR_LATE: &[&str] = &["out-of-memory: ", "did-not-stop: "];
+
+#[track_caller]
+pub fn assert_lost(end: &End, code: i32, whys: &[&str]) {
+    let said = whys.iter().find(|why| end.said.contains(**why));
+    end.assert_said(code, said.unwrap_or(&whys[0]));
 }
 
-pub fn lost_job(job: &Job) -> Ended {
+/// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
+/// finishes, and the next one is handed back. The process says one of `whys`.
+pub fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
+    let job = Job {
+        wall_ms,
+        ..Job::script(source)
+    };
+    lost_job(&job, whys)
+}
+
+/// The same for `job`.
+pub fn lost_job(job: &Job, whys: &[&str]) -> Ended {
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -68,8 +85,6 @@ pub fn lost_job(job: &Job) -> Ended {
     service
         .end_of(beside)
         .assert_value(r#"["waited","undefined"]"#);
-    service
-        .close()
-        .assert_said(0, "a program did not stop when told, or V8 could not go on");
+    assert_lost(&service.close(), 0, whys);
     first
 }

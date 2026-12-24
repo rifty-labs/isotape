@@ -227,7 +227,7 @@ In both placements a program cannot:
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
   release) and the shared bytes you give it;
 - open files or network connections, or start other programs: the worker process is in an operating system
-  sandbox;
+  sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
 - call anything of yours but the functions in `host`;
 - change what another run sees: globals, prepared environments and shared bytes are private to each run.
@@ -265,8 +265,7 @@ pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler bui
 hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
 Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside
 another one, such as that of a coding agent. On a Mac, one test needs core dumps, and writes one of several GB
-for a moment: run `sudo chmod 1777 /cores` first. The npm package does not run on macOS yet, so neither do
-`pnpm test` and the examples above.
+for a moment: run `sudo chmod 1777 /cores` first. Another reads the log of the system, which only an administrator can.
 
 ```sh
 cargo test                    # the Rust crates, against real V8

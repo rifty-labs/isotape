@@ -23,21 +23,22 @@ thread_local! {
 }
 
 struct Overflow {
-    hand_over: fn(),
+    at_the_end: fn(),
+    at_zero: fn(),
     /// What the process did about each of [`FAULTS`] before.
     before: [libc::sigaction; FAULTS.len()],
 }
 
 static OVERFLOW: OnceLock<Overflow> = OnceLock::new();
 
-/// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `hand_over`
+/// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `at_the_end`
 /// and then sleeps for ever, whatever it had begun. Without this the process ends.
 ///
-/// So does a thread that reads near address 0 inside [`lost_at_zero`].
+/// So does a thread that touches memory near address 0 inside [`lost_at_zero`], with `at_zero`.
 ///
-/// `hand_over` runs in a signal handler. The thread may have been inside `malloc` or hold any lock,
-/// so `hand_over` must not allocate and must not take one.
-pub(crate) fn catch_overflows(hand_over: fn()) -> io::Result<()> {
+/// Both run in a signal handler. The thread may have been inside `malloc` or hold any lock,
+/// so they must not allocate and must not take one.
+pub(crate) fn catch_overflows(at_the_end: fn(), at_zero: fn()) -> io::Result<()> {
     // SAFETY: all zeros is a valid `sigaction`, and both calls get valid ones.
     unsafe {
         let mut before: [libc::sigaction; FAULTS.len()] = std::mem::zeroed();
@@ -46,7 +47,12 @@ pub(crate) fn catch_overflows(hand_over: fn()) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
         }
-        if OVERFLOW.set(Overflow { hand_over, before }).is_err() {
+        let overflow = Overflow {
+            at_the_end,
+            at_zero,
+            before,
+        };
+        if OVERFLOW.set(overflow).is_err() {
             return Ok(());
         }
         let mut action: libc::sigaction = std::mem::zeroed();
@@ -82,7 +88,11 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
         }
         return;
     }
-    (overflow.hand_over)();
+    if is_full {
+        (overflow.at_the_end)();
+    } else {
+        (overflow.at_zero)();
+    }
     loop {
         let long = libc::timespec {
             tv_sec: 1 << 30,

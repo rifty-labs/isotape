@@ -2,12 +2,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { RunResult } from "isotape";
+import type { RunOptions, RunResult } from "isotape";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { isKnown, until, workers } from "./processes.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
@@ -49,7 +48,7 @@ test("a process killed while idle is not noticed", time, async (t) => {
   await run("a");
   const worker = kill();
   // Until this process, its parent, has looked.
-  await until(() => !existsSync(`/proc/${worker}`));
+  await until(() => !isKnown(worker));
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -131,7 +130,10 @@ test("`close({ cancelRuns: true })` during runs, calls and answers leaves no pro
   ];
   await answering.promise;
   await sleep(50);
+  const before = workers();
   await isotape.close({ cancelRuns: true });
+  // At once, and by a question that takes no time.
+  assert.ok(before.length >= 2 && !before.some(isKnown));
   const results = statuses(await Promise.all(runs));
   assert.deepEqual(results.slice(0, 2), ["cancelled", "cancelled"]);
   assert.deepEqual(workers(), []);
@@ -255,6 +257,27 @@ test("in a shared process, a tenant whose programs do not stop, again and again,
   }
 });
 
+test("a run that is lost with its process says what the process was lost to", time, async (t) => {
+  const { held, run } = open(t);
+  const names = Array.from({ length: 26_000 }, (_, i) => `export { x${i + 1} as x${i} } from 'names';`);
+  const ways: Record<string, Partial<RunOptions>> = {
+    "out-of-memory": { code: "export default () => 'a'.repeat(2 ** 28).replace(/a/g, 'bb')" },
+    "array-too-long": { code: "export default () => 'a'.repeat(2 ** 28).split('')" },
+    "stack-full": { code: "import { x0 } from 'names'", modules: { names: `${names.join("")}export let x26000` } },
+    // Processor time, or on a busy machine it could be stopped before it gets there.
+    "did-not-stop": { code: DEAF, limits: { cpuMs: 100 } },
+  };
+  await Promise.all(
+    Object.entries(ways).map(async ([name, way]) => {
+      const beside = await held(name, { wallMs: 50_000 });
+      await run(name, way);
+      const result = await beside.result;
+      assert.ok(result.status === "lost", `${name}: ${result.status}`);
+      assert.match(result.reason, new RegExp(`Its last line: isotape: the worker process ends: ${name}: [ -~]+$`));
+    }),
+  );
+});
+
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
   const script = `
     import { Isotape } from "isotape";
@@ -272,12 +295,5 @@ test("the worker processes end with the service, also one with a program in a lo
   const ids = line.toString().trim().split(",").map(Number);
   assert.equal(ids.length, 2);
   service.kill("SIGKILL");
-  const lives = (id: number) => {
-    try {
-      return process.kill(id, 0);
-    } catch {
-      return false;
-    }
-  };
-  await until(() => !ids.some(lives));
+  await until(() => !ids.some(isKnown));
 });

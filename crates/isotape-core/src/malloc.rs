@@ -80,7 +80,7 @@ const GRAIN: usize = 4096;
 /// eight programs reach it that stay below their own mark.
 const PROCESS_STOP_AT: usize = 2048 * MIB;
 
-/// Past this, a program that is over its mark is lost at its next block. Those that are not may pass it
+/// Past this, a program that has to stop is lost at its next block. Those that are not may pass it
 /// too, each up to its own bounds, until the watchdog has marked enough of them.
 const PROCESS_LOSE_AT: usize = 3072 * MIB;
 
@@ -109,8 +109,8 @@ pub(crate) struct Account {
     held: AtomicUsize,
     /// The part of `held` that is machine code. Only the thread of the program uses it.
     code: AtomicUsize,
-    /// It has passed `STOP_AT`, maybe only for a moment, or was among those that hold the most when
-    /// all together had too much.
+    /// Its program has to stop, or was told to for another reason. It has passed `STOP_AT`, maybe only
+    /// for a moment, or was among those that hold the most when all together had too much.
     over: AtomicBool,
 }
 
@@ -133,6 +133,11 @@ impl Account {
         if !self.over.swap(true, Ordering::Relaxed) {
             watchdog::wake();
         }
+    }
+
+    /// Its program was told to stop. Nobody else has to go for what it still holds.
+    pub(crate) fn mark(&self) {
+        self.over.store(true, Ordering::Relaxed);
     }
 
     fn held(&self) -> usize {
@@ -178,6 +183,12 @@ impl Account {
     }
 }
 
+/// For tests.
+#[cfg(test)]
+pub(crate) fn held_by_all() -> usize {
+    TOTAL.load(Ordering::Relaxed)
+}
+
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
 /// others are within bounds. Returns whether they do.
 ///
@@ -209,7 +220,7 @@ fn stop_until_the_rest_fits(running: &[&Account]) {
         })
     {
         let (held, largest) = rest.swap_remove(at);
-        largest.over.store(true, Ordering::Relaxed);
+        largest.mark();
         *tenants.entry(largest.tenant).or_default() -= held;
     }
 }
@@ -664,6 +675,29 @@ mod tests {
         stop_until_the_rest_fits(&running);
         assert!(!neighbour.is_over());
         assert_eq!(hostile.iter().filter(|it| it.is_over()).count(), 2);
+    }
+
+    #[test]
+    fn nobody_has_to_go_for_what_a_stopped_program_holds() {
+        use std::time::Duration;
+
+        use crate::control::{Control, Stop};
+
+        let cancelled = Control::new(Duration::MAX, Duration::MAX, Account::of(7));
+        // As above, without `TOTAL`.
+        cancelled
+            .memory
+            .held
+            .store(240 * MIB * 2, Ordering::Relaxed);
+        let others: Vec<Account> = (0..8).map(|_| Account::of(8)).collect();
+        for account in &others {
+            account.held.store(230 * MIB * 2, Ordering::Relaxed);
+        }
+        cancelled.stop(Stop::Cancelled);
+        let running: Vec<&Account> = others.iter().chain([&*cancelled.memory]).collect();
+        stop_until_the_rest_fits(&running);
+        assert!(!others.iter().any(Account::is_over));
+        assert_eq!(cancelled.finish().unwrap().stopped, Some(Stop::Cancelled));
     }
 
     /// The count of small blocks is right on average, and never by luck of their size.

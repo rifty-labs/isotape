@@ -73,7 +73,7 @@ fn a_run_costs_what_is_written_here() {
     let plain = Counts {
         isolates: 1,
         contexts: 1,
-        // The script that closes what no limit counts, and the program.
+        // The script that prepares `WebAssembly`, and the program.
         compiles: 2,
         ..Counts::default()
     };

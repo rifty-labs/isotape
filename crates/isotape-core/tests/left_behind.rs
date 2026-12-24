@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{Ended, Outcome, program, small};
-use isotape_core::{Limits, Outlet, Program};
+use isotape_core::{Limits, Lost, Outlet, Program};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -22,7 +22,7 @@ impl Outlet for Line {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         eprintln!("a program was lost");
         std::process::abort();
     }
@@ -92,8 +92,6 @@ fn what_programs_leave_behind_wears_the_process_out() {
         assert_eq!(said, [done()]);
     }
     assert!(rounds > 1, "one program alone does not do it");
-    assert_eq!(
-        run(program("export default 1")),
-        [Said::Ended(Outcome::NotBegun)]
-    );
+    // One may have been on its way, or have waited for the heap of the last one. It begins, and nothing is said twice.
+    assert_eq!(run(program("export default 1")), [done()]);
 }
