@@ -82,7 +82,7 @@ test("a process killed in the middle of a call, and of an answer", time, async (
 });
 
 test("cancel during a loop, during a call, and as the run ends", time, async (t) => {
-  const { run, busy } = open(t);
+  const { run, busy } = open(t, { maxProcesses: 1 });
   const cancelled = async (start: (signal: AbortSignal) => Promise<RunResult>, ms: number) => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), ms);
@@ -133,7 +133,7 @@ test("`close({ cancelRuns: true })` during runs, calls and answers leaves no pro
   const before = workers();
   await isotape.close({ cancelRuns: true });
   // At once, and by a question that takes no time.
-  assert.deepEqual(before.map(isKnown), [false, false]);
+  assert.ok(before.length >= 2 && !before.some(isKnown));
   const results = statuses(await Promise.all(runs));
   assert.deepEqual(results.slice(0, 2), ["cancelled", "cancelled"]);
   assert.deepEqual(workers(), []);
@@ -171,7 +171,7 @@ test("a cancel is not held up by a large answer", time, async (t) => {
 });
 
 test("a run after a large answer that nobody read has a clean pipe", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   const result = await run("a", {
     code: "export default async (_, host) => { host.large(); await host.small(); return 1; }",
     host: { large: () => new Uint8Array(50 << 20), small: () => 1 },
@@ -209,8 +209,9 @@ test("a stopped process with large answers: they wait here, and the socket holds
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 
 test("a program that ignores its stop costs its process, but not the runs beside it or after it", time, async (t) => {
-  const { run, held } = open(t);
+  const { run, held } = open(t, { maxProcesses: 2 });
   const beside = await held("a");
+  const [left] = workers();
   const limits = { wallMs: 200 };
   const deaf = run("a", { code: DEAF, limits });
   // They come at every moment, also while the worker says that it is leaving.
@@ -229,7 +230,31 @@ test("a program that ignores its stop costs its process, but not the runs beside
   assert.ok(others.length > 0 && others.every((status) => status === "ok"));
   beside.end();
   assert.equal((await beside.result).status, "ok");
-  await until(() => workers().length === 1);
+  await until(() => !workers().includes(left!));
+});
+
+// That no run waits for a thread that is not back is a matter of time here. It is tested where no clock is needed, in
+// isotape-core: `nobody_waits_for_the_thread_of_a_stranger`.
+test("in a shared process, a tenant whose programs do not stop, again and again, does not stop the others", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 2 });
+  for (let round = 0; round < 4; round++) {
+    const beside = await held("neighbour");
+    await until(() => workers().length === 1);
+    const [lost] = workers();
+    // One is busy where V8 looks for no stop. Its limit is processor time, or on a busy machine it could be stopped before it
+    // gets there. The other fills its heap, and V8 collects garbage before it stops.
+    const deaf = run("hostile", { code: DEAF, limits: { cpuMs: 100 } });
+    const full = run("hostile", { code: "let all; while (true) all = [all]", limits: { heapMiB: 256 } });
+    assert.equal((await deaf).status, "limit");
+    // The next run goes on in another process, while the old one is still there for the run in it.
+    const next = await run("neighbour", { input: round });
+    assert.ok(next.status === "ok" && next.value === round, next.status);
+    assert.ok(workers().includes(lost!) && workers().length === 2);
+    beside.end();
+    assert.equal((await beside.result).status, "ok");
+    assert.equal((await full).status, "limit");
+    await until(() => !workers().includes(lost!));
+  }
 });
 
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
