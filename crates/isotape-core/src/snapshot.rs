@@ -292,7 +292,7 @@ impl Outlet for Proof {
 
     fn leaving(&self, _: Lost) {}
 
-    fn worn_out(&self) {}
+    fn worn_out(&self, _: u32) {}
 
     fn ended(&self, body: Vec<u8>) {
         // If nobody waits any more there is nobody to tell.

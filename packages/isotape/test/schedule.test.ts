@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { heapOf, nextStep, type Place, type Rules, type Step, type Tenant, Turns, type Work } from "../src/schedule.ts";
+import { numberOf } from "../src/tenant-number.ts";
 import { cases, Random } from "./protocol/random.ts";
 
 /** In ms, as if it were real. */
@@ -36,6 +37,10 @@ class Process implements Place {
   readyAt: number;
   leavingSince = Infinity;
   isWornOut = false;
+  /** Whose programs have left the most in it, if it is worn out and was for all. */
+  wornBy: string | undefined;
+  /** All that ever had a run in it. */
+  readonly had = new Set<string>();
   /** Whether it was started for one run alone. */
   readonly isForOne: boolean;
   goneAt = Infinity;
@@ -106,6 +111,8 @@ class Round {
   events = 0;
   came = 0;
   started = 0;
+  /** How many runs got a process of their own because of what their tenant has left in one that is still there. */
+  kept = 0;
   /** Whether there are more than `maxProcesses`. */
   hasMore = false;
   /** How many runs came back for the first time, and how many again. */
@@ -144,7 +151,7 @@ class Round {
     const all: Asks[] = [];
     for (const [name, waits] of this.waits) {
       const run = this.waiting.find(({ request }) => request.tenant === name)!;
-      const isAlone = run.handed >= HANDED_BACK;
+      const isAlone = run.handed >= HANDED_BACK || this.isMarked(name);
       const process = isAlone ? undefined : this.processes.find((one) => one.domain === (shared ? "" : name) && !one.isLeaving);
       const isAtMost = this.running(name) >= maxRunsPerTenant;
       const isFull = places >= this.most || (!isAlone && taking + ending >= maxProcesses);
@@ -160,6 +167,11 @@ class Round {
     const last = all.findIndex((asks) => asks.needsProcess && !asks.isAlone && this.candidates(asks, owners).length === 0);
     if (last >= 0) for (const asks of all.slice(last + 1)) asks.isBehind ||= asks.isAlone;
     return all;
+  }
+
+  /** Whether a process of all is worn out by it and still there. */
+  isMarked(name: string): boolean {
+    return this.rules.shared && this.processes.some(({ wornBy }) => wornBy === name);
   }
 
   /** The bound for all processes, also those that take no more runs. */
@@ -355,7 +367,9 @@ class Round {
     this.waits.delete(name);
     this.begins(name);
     process.runs.push(run);
+    process.had.add(name);
     process.taken++;
+    if (step.isAlone && run.handed < HANDED_BACK) this.kept++;
     run.handed++;
     run.startedAt = this.now;
     // Many go on up to their limit: only then does it matter which process was to be idle first.
@@ -383,6 +397,21 @@ class Round {
     process.wasBusy ||= !process.idle;
     process.leavingSince = Math.min(process.leavingSince, this.now);
     if (this.turns.open.get(process.domain) === process) this.turns.open.delete(process.domain);
+  }
+
+  /** It takes no more, and those it has go on. */
+  wearOut(process: Process, by: string): void {
+    const same = this.processes.filter(({ wornBy }) => wornBy === by);
+    assert.ok(!this.rules.shared || same.length === 0, "one tenant has worn out two processes of all that are still there");
+    process.isWornOut = process.wasBusy = true;
+    process.wornBy = by;
+    this.turns.open.delete(process.domain);
+    this.mark();
+  }
+
+  mark(): void {
+    const all = this.rules.shared ? this.processes.flatMap(({ wornBy }) => wornBy ?? []) : [];
+    this.turns.marked = new Set(all.map(numberOf));
   }
 
   /** It is gone a moment later. */
@@ -447,6 +476,7 @@ class Round {
     for (const run of process.runs) this.turns.left(run);
     for (const { tenant } of process.staying) this.turns.back(tenant);
     this.processes.splice(this.processes.indexOf(process), 1);
+    this.mark();
   }
 
   /** Whether the thread of a program that did not stop is back, or lost: then it goes with its process. */
@@ -507,8 +537,7 @@ class Round {
       case 6:
         // Those it has go on.
         if (run === undefined || !process.isReady || process.isLeaving) break;
-        process.isWornOut = process.wasBusy = true;
-        this.turns.open.delete(process.domain);
+        this.wearOut(process, random.pick([...process.had]));
         break;
       case 0:
         if (process.successor === undefined) this.lose(process);
@@ -598,6 +627,7 @@ function scene(rules: Rules, processes: readonly { readonly runs: readonly strin
       round.turns.wait(run);
       round.turns.started(run);
       process.runs.push(run);
+      process.had.add(tenant);
       process.taken++;
     }
     round.processes.push(process);
@@ -683,6 +713,67 @@ test("a run that is to have a process of its own never goes beside others, and h
   assert.equal(two.comes("c"), two.all[1]);
 });
 
+test("one that has worn out a process of all is alone from then on, until that process is gone", () => {
+  const rules = { maxRuns: 8, maxRunsPerTenant: 3, maxProcesses: 1, shared: true };
+  const { all: [worn], comes, round } = scene(rules, [{ runs: ["a", "b"] }]);
+  round.wearOut(worn!, "a");
+  const shared = comes("c")!;
+  assert.ok(shared !== worn && !shared.isForOne);
+  const own = [comes("a")!, comes("a")!];
+  for (const process of own) assert.ok(process.isForOne && process.runs.length === 1);
+  assert.equal(comes("a"), undefined, "it is at its maximum");
+  for (const tenant of ["b", "c", "d"]) assert.equal(comes(tenant), shared, "and nobody waits because of that");
+  // Its own run in the worn-out one ends, and that of its neighbour goes on.
+  round.leavePlace(worn!.runs[0]!, worn!);
+  round.settle();
+  const last = round.processes.at(-1)!;
+  assert.ok(last.isForOne && last.runs[0]!.request.tenant === "a");
+  // However the process is gone.
+  round.lose(worn!);
+  round.lose(own[0]!);
+  assert.equal(comes("a"), shared);
+});
+
+test("where all processes are at work, one that has worn one out waits for its own runs, and its neighbours do not", () => {
+  // As many as there may be: the worn-out one, the one of all, and those of `a` alone.
+  const rules = { maxRuns: 4, maxRunsPerTenant: 2, maxProcesses: 1, shared: true };
+  const { all: [worn], comes, round } = scene(rules, [{ runs: ["b"] }]);
+  round.wearOut(worn!, "a");
+  const own = [comes("a")!, comes("a")!];
+  assert.equal(comes("a"), undefined);
+  const shared = comes("c")!;
+  assert.ok(!shared.isForOne);
+  assert.equal(comes("d"), undefined, "there are `maxRuns`");
+  round.leavePlace(own[0]!.runs[0]!, own[0]!);
+  round.settle();
+  assert.deepEqual(shared.runs.map(({ request }) => request.tenant), ["c"], "`a` has waited for longer, and is below its maximum now");
+  round.leavePlace(own[1]!.runs[0]!, own[1]!);
+  round.settle();
+  assert.deepEqual(shared.runs.map(({ request }) => request.tenant), ["c", "d"]);
+  assert.ok(round.processes.filter(({ successor }) => successor === undefined).length <= 5);
+});
+
+test("each of several can wear out one process of all, and no more while that is there", () => {
+  const { comes, round } = scene({ maxRuns: 8, maxRunsPerTenant: 2, maxProcesses: 1, shared: true }, []);
+  const all = ["a", "b", "c"];
+  for (const by of all) {
+    // The run of a neighbour holds the process when that of `by` has ended.
+    const process = comes(`beside ${by}`)!;
+    assert.equal(comes(by), process);
+    round.wearOut(process, by);
+    round.leavePlace(process.runs[1]!, process);
+    round.settle();
+  }
+  const open = comes("x")!;
+  for (const by of all) {
+    const own = comes(by)!;
+    assert.ok(own.isForOne);
+    round.lose(own);
+  }
+  assert.equal(open.runs.length, 1);
+  assert.equal(round.processes.length, 4);
+});
+
 test("a tenant at its maximum with runs elsewhere does not keep its idle process from others", () => {
   const rules = { maxRuns: 4, maxRunsPerTenant: 1, maxProcesses: 1, shared: false };
   const { all, comes, round } = scene(rules, [{ runs: ["a"], is: "for one" }, { runs: ["a"] }]);
@@ -697,6 +788,7 @@ test("whatever comes and ends: each tenant gets ahead of another one that waits 
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(100_000);
   let started = 0;
+  let kept = 0;
   const handedBack = [0, 0, 0];
   for (let seed = Number(ISOTAPE_SEED ?? 1); started < count; seed++) {
     const round = new Round(seed);
@@ -707,9 +799,11 @@ test("whatever comes and ends: each tenant gets ahead of another one that waits 
       throw new Error(`To see it again: ISOTAPE_SEED=${seed}. ${where}`, { cause: error });
     }
     started += round.started;
+    kept += round.kept;
     round.handedBack.forEach((times, i) => (handedBack[i]! += times));
   }
   assert.ok(handedBack[HANDED_BACK]! > count / 2000, `only ${handedBack[HANDED_BACK]} runs came back twice`);
+  assert.ok(kept > count / 1000, `only ${kept} runs were kept from others for what their tenant had left`);
 });
 
 /** What `nextStep` looks at, for tenants with some runs each. */
@@ -732,8 +826,8 @@ function looks(rules: Rules, tenants: number, runsEach: number, prepare: (turns:
       }
     },
   });
-  const { open, running } = turns;
-  const waiting = { line: note(turns.line, "tenants"), tenants: turns.tenants, open, running };
+  const { open, marked, running } = turns;
+  const waiting = { line: note(turns.line, "tenants"), tenants: turns.tenants, open, marked, running };
   const step = nextStep(rules, waiting, note(new Set(processes), "processes"));
   return { step, ...seen };
 }

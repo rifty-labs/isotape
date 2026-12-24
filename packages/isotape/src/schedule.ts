@@ -1,4 +1,5 @@
 import { Line } from "./line.ts";
+import { numberOf } from "./tenant-number.ts";
 
 /** What all heaps of one process may take together; docs/protocol.md, "Heap". */
 const HEAP_MIB = 3584;
@@ -58,6 +59,8 @@ export interface Tenant<R> {
   readonly running: number;
   /** The first of its runs that wait. */
   readonly next: R | undefined;
+  /** As `numberOf` has it. */
+  readonly number: number;
 }
 
 export interface Rules {
@@ -106,9 +109,15 @@ class Member<R extends Work> implements Tenant<R> {
   readonly waiting = new Line<R>();
   turn = 0;
   running = 0;
+  #number: number | undefined;
 
   constructor(name: string) {
     this.name = name;
+  }
+
+  /** Rarely asked for: only while a tenant is marked. */
+  get number(): number {
+    return (this.#number ??= numberOf(this.name));
   }
 
   get next(): R | undefined {
@@ -128,6 +137,13 @@ export class Turns<R extends Work, P> {
   readonly tenants = new Map<string, Member<R>>();
   /** The processes that take runs, by whose. */
   readonly open = new Map<string, P>();
+  /**
+   * The numbers of those whose programs have worn out a process of all tenants that is still there. Meanwhile each of their
+   * runs gets a process that takes no other. So a tenant has one such process at a time in which runs of others go on, and
+   * however often it leaves too much after that, it is alone with it. That goes by what they have left and not by who
+   * meant to, so it must cost no more than time: the start of a process for each run.
+   */
+  marked: ReadonlySet<number> = new Set();
   /** Runs that have a place in a process. */
   running = 0;
   #last = 0;
@@ -191,6 +207,7 @@ export interface Waiting<R, P> {
   readonly line: Iterable<Tenant<R>> & { readonly size: number };
   readonly tenants: { get(name: string): Tenant<R> | undefined };
   readonly open: { get(domain: string): P | undefined };
+  readonly marked: { readonly size: number; has(tenant: number): boolean };
   readonly running: number;
 }
 
@@ -226,7 +243,7 @@ export function nextStep<R extends Work, P extends Place>(
   let room: Room<P> | undefined;
   for (const tenant of waiting.line) {
     if (tenant.running >= rules.maxRunsPerTenant) continue;
-    const isAlone = needsOwn(tenant.next!);
+    const isAlone = needsOwn(tenant.next!) || (waiting.marked.size > 0 && waiting.marked.has(tenant.number));
     const process = isAlone ? undefined : waiting.open.get(domainOf(tenant.name, rules));
     if (process !== undefined) {
       if (!promised.has(process) && fits(tenant, process)) return { tenant, isAlone, instead: undefined };

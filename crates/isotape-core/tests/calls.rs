@@ -27,7 +27,7 @@ impl Outlet for Line {
     fn leaving(&self, _: Lost) {
         panic!("a program did not stop");
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {

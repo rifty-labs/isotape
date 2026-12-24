@@ -36,6 +36,8 @@ const over: Run[] = [];
 const staying: number[] = [];
 const texts = new Map<number, string>();
 let tenant: string | undefined;
+/** What the service calls it. */
+let number = 0;
 let nextCall = 1;
 let leaving = false;
 let wornOut = false;
@@ -263,7 +265,9 @@ function leave(): void {
 }
 
 function wearOut(): void {
-  if (!leaving && !wornOut) send(Kind.wornOut, 0);
+  // It may name anybody.
+  const tenant = random.pick([number, random.below(2 ** 32)]);
+  if (!leaving && !wornOut) send(Kind.wornOut, 0, (writer) => writer.varint(tenant));
   wornOut = true;
 }
 
@@ -312,8 +316,9 @@ input.on("data", (chunk: Buffer) =>
 );
 
 function onStart(id: number, message: Reader): void {
-  // Tenant, environment, four limits, `outputBytes`.
-  for (let i = 0; i < 7; i++) message.varint();
+  const calledSo = message.varint();
+  // Environment, four limits, `outputBytes`.
+  for (let i = 0; i < 6; i++) message.varint();
   const [valueBytes, hostCalls, code] = [message.varint(), message.varint(), message.varint()];
   for (let left = message.varint(); left > 0; left--) (message.string(0), message.varint());
   const functions = message.varint();
@@ -323,7 +328,8 @@ function onStart(id: number, message: Reader): void {
   if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
   const of = token.split(",")[0]!;
-  tenant ??= of;
+  if (tenant === undefined) [tenant, number] = [of, calledSo];
+  if (number !== calledSo) wrong(`${tenant} has two numbers`);
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
   const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false };

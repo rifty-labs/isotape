@@ -47,7 +47,8 @@ pub enum Message {
     Call(Call),
     Ended(u32, Ended),
     Leaving,
-    WornOut,
+    /// The tenant that left the most.
+    WornOut(u32),
     Back(u32),
 }
 
@@ -567,8 +568,10 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
             Message::Leaving
         }
         21 => {
-            assert_eq!((id, body.len()), (0, 0));
-            Message::WornOut
+            let mut reader = Reader(body, 0);
+            let tenant = reader.varint();
+            assert_eq!((id, reader.1), (0, body.len()));
+            Message::WornOut(tenant)
         }
         22 => {
             assert_eq!(body.len(), 0);

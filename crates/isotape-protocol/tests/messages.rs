@@ -10,7 +10,7 @@ use common::{
 use isotape_protocol::{
     Answer, Code, EncodeError, Ended, ErrorText, Header, Kind, Limit, Outcome, Session,
     SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames, write_call, write_hello,
-    write_unavailable,
+    write_unavailable, write_worn_out,
 };
 use serde_json::{Value as Json, json};
 use vectors::{hex, list, model, vectors};
@@ -229,7 +229,8 @@ fn write(message: &Json) -> Vec<u8> {
             );
             body
         }
-        "leaving" | "worn-out" | "back" => Vec::new(),
+        "worn-out" => write_worn_out(message["tenant"].as_u64().unwrap() as u32),
+        "leaving" | "back" => Vec::new(),
         other => panic!("{other} does not go to the service"),
     }
 }

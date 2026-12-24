@@ -10,6 +10,7 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
+import { numberOf } from "../src/tenant-number.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -64,6 +65,11 @@ export function broken(pool: Pool): string[] {
     const isOpen = turns.open.get(process.domain) === process;
     must(isLeaving !== isOpen, "a process takes runs and is not found for them, or the reverse");
   }
+
+  // docs/api.md, "Placement": who has worn out a process of all has no part in the next one until that is gone.
+  const marked = state.options.shared ? processes.flatMap(({ wornBy }) => wornBy ?? []) : [];
+  must([...turns.marked].sort().join() === [...new Set(marked)].sort().join(), "others are marked than those that have worn out a process");
+  for (const process of processes) must(process.wornBy === undefined || process.isLeaving, "a process is worn out and takes runs");
 
   // Runs. Each is in one place, and all counts agree with that.
   const placed = new Map<Run, WorkerProcess>();
@@ -188,7 +194,9 @@ export function broken(pool: Pool): string[] {
     let bytes = 0;
     let kept = 0;
     const ids = new Set<number>();
+    must(process.state.numbers.size === tenants.size, "a process has other numbers than tenants");
     for (const [name, tenant] of tenants) {
+      must(process.state.numbers.get(tenant.number) === name, "a tenant is called what another one is");
       must(tenant.name === name, "a tenant is known by another name");
       const running = own.filter(({ request }) => request.tenant === name).length;
       must(tenant.runs === running, "a tenant has other runs than are counted");
@@ -285,6 +293,8 @@ export function watchSteps(t: TestContext): Seen {
   const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Those that had runs when they took no more. */
   const wereBusy = new WeakSet<WorkerProcess>();
+  /** Those that took runs of anybody. */
+  const wereOpen = new WeakSet<WorkerProcess>();
   /** Those with more processes than `maxProcesses`. */
   const haveMore = new WeakSet<Pool>();
   /** Of each run, in the process it is in. */
@@ -339,6 +349,8 @@ export function watchSteps(t: TestContext): Seen {
       if (since < Infinity && now !== since) tell("the 10 seconds of a process have begun, and their end moves");
       leavingSince.set(process, now);
       if (process.isLeaving && !process.idle) wereBusy.add(process);
+      if (!process.isLeaving) wereOpen.add(process);
+      if (process.wornBy !== undefined && !wereOpen.has(process)) tell("a tenant is marked for a process it had alone");
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {

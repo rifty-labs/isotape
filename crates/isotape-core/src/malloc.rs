@@ -117,6 +117,50 @@ pub(crate) fn too_much_left() -> bool {
     LEFT.load(Ordering::Relaxed) > MOST_LEFT && !SAID.swap(true, Ordering::Relaxed)
 }
 
+/// The tenant whose programs have left the most, those that are gone all together. `None` if nothing is left.
+///
+/// Looks at the whole table, so it is for the one time when the process is worn out. In return, neither the end of
+/// a program nor a `free` has to add anything up by tenant.
+pub(crate) fn who_left_the_most() -> Option<u32> {
+    // The locks of the table may be waited for by others, and a program must not be lost with one.
+    uncounted(|| {
+        let mut tenants = HashMap::new();
+        // Has room for a whole shard: nothing may be allocated under its lock.
+        let mut found = Vec::with_capacity(SLOTS);
+        for shard in &TABLE {
+            lock(shard, |entries| {
+                for entry in entries.slots.iter().filter(|entry| entry.address != 0) {
+                    // SAFETY: the entry holds a count of its account, and goes only under this lock.
+                    let account = unsafe { &*entry.owner };
+                    if account.is_closed() {
+                        // Not freed yet: `freed` takes the entry out before that.
+                        let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
+                        found.push((account.tenant, weight(scatter(entry.address), size)));
+                    }
+                }
+            });
+            for (tenant, bytes) in found.drain(..) {
+                *tenants.entry(tenant).or_default() += bytes;
+            }
+        }
+        most(tenants)
+    })
+}
+
+/// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
+pub(crate) fn most(tenants: impl IntoIterator<Item = (u32, usize)>) -> Option<u32> {
+    let most = tenants
+        .into_iter()
+        .max_by_key(|&(tenant, amount)| (amount, tenant));
+    most.map(|(tenant, _)| tenant)
+}
+
+/// Whose program runs on this thread. 0 if none does.
+pub(crate) fn tenant() -> u32 {
+    // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
+    unsafe { owner::get().as_ref() }.map_or(0, Account::tenant)
+}
+
 /// What one program holds.
 #[derive(Default)]
 pub(crate) struct Account {
@@ -148,6 +192,15 @@ impl Account {
     /// Its program was told to stop. Nobody else has to go for what it still holds.
     pub(crate) fn mark(&self) {
         self.over.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tenant(&self) -> u32 {
+        self.tenant
+    }
+
+    /// Whether its program is gone.
+    fn is_closed(&self) -> bool {
+        !self.held.load(Ordering::Relaxed).is_multiple_of(2)
     }
 
     fn held(&self) -> usize {
@@ -405,7 +458,7 @@ struct Entries {
     slots: [Entry; SLOTS],
 }
 
-// SAFETY: `inner` is reached only through `with`, by one thread at a time. The pointers in it are
+// SAFETY: `inner` is reached only through `lock`, by one thread at a time. The pointers in it are
 // counted references to `Account`s, which are `Sync`.
 unsafe impl Sync for Shard {}
 
@@ -422,6 +475,11 @@ static TABLE: [Shard; SHARDS] = [const {
 
 fn with<R>(scattered: u64, body: impl FnOnce(&mut Entries, usize) -> R) -> R {
     let shard = &TABLE[(scattered >> 40) as usize % SHARDS];
+    lock(shard, |entries| body(entries, home(scattered)))
+}
+
+/// `body` must not allocate, free or panic.
+fn lock<R>(shard: &Shard, body: impl FnOnce(&mut Entries) -> R) -> R {
     let mut tries = 0u32;
     while shard
         .locked
@@ -437,7 +495,7 @@ fn with<R>(scattered: u64, body: impl FnOnce(&mut Entries, usize) -> R) -> R {
     }
     // SAFETY: `locked` was false and is now true, set by us. `body` does not allocate, free or
     // panic, so it neither comes back here nor leaves the lock behind.
-    let result = body(unsafe { &mut *shard.inner.get() }, home(scattered));
+    let result = body(unsafe { &mut *shard.inner.get() });
     shard.locked.store(false, Ordering::Release);
     result
 }

@@ -17,6 +17,7 @@ use isotape_core::{
 use isotape_protocol::{
     self as protocol, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session,
     SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
+    write_worn_out,
 };
 
 use isotape_sandbox::{close_inherited, lock_down};
@@ -89,14 +90,18 @@ impl Outlet for Line {
         say_lost(why);
         let mut open = self.0.worker.lock();
         if open.session.leave() {
-            self.0.worker.outbox.send_first(Kind::Leaving, 0);
+            self.0
+                .worker
+                .outbox
+                .send_first(Kind::Leaving, 0, Vec::new());
         }
     }
 
-    fn worn_out(&self) {
+    fn worn_out(&self, by: u32) {
         let mut open = self.0.worker.lock();
         if open.session.wear_out() {
-            self.0.worker.outbox.send_first(Kind::WornOut, 0);
+            let body = write_worn_out(by);
+            self.0.worker.outbox.send_first(Kind::WornOut, 0, body);
         }
     }
 
@@ -542,7 +547,7 @@ mod tests {
             self.0.send(Vec::new()).unwrap();
         }
         fn leaving(&self, _: Lost) {}
-        fn worn_out(&self) {}
+        fn worn_out(&self, _: u32) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
         }

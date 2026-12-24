@@ -15,6 +15,7 @@ import {
   readHello,
   readLeaving,
   readUnavailable,
+  readWornOut,
   type Start,
   type Unavailable,
   writeAnswer,
@@ -35,8 +36,11 @@ export type FromWorker =
   | ({ readonly type: "unavailable" } & Unavailable)
   /** The worker takes nothing more. End it when nothing is left in it; it ends itself after 10 seconds. */
   | { readonly type: "leaving" }
-  /** The same without a deadline: programs that are gone have left too much in it. `leaving` may still follow. */
-  | { readonly type: "worn-out" }
+  /**
+   * The same without a deadline: programs that are gone have left too much in it, and those of `tenant` the most. That is any
+   * number if the worker lies. `leaving` may still follow.
+   */
+  | { readonly type: "worn-out"; readonly tenant: number }
   | ({ readonly type: "call"; readonly run: number } & Call)
   /** What its calls still get as an answer goes nowhere. The last message about this run, unless its thread `stays`. */
   | ({ readonly type: "ended"; readonly run: number } & Ended)
@@ -281,11 +285,12 @@ export class Session {
         this.#stage = "of runs";
         this.#leaving = true;
         return { type: "leaving" };
-      case Kind.wornOut:
-        readLeaving(body);
+      case Kind.wornOut: {
+        const tenant = readWornOut(body);
         this.#stage = "of runs";
         this.#wornOut = true;
-        return { type: "worn-out" };
+        return { type: "worn-out", tenant };
+      }
       case Kind.back:
         this.#staying.delete(id);
         return { type: "back", run: id };

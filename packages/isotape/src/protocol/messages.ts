@@ -50,7 +50,7 @@ export interface RunLimits extends SetupLimits {
 
 /** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 export interface Start {
-  /** Any number that is the same for two runs of one tenant that go on at a time, and different for two tenants. */
+  /** The same for all runs of one tenant, and different for two tenants with runs at a time. */
   readonly tenant: number;
   /** The id of the program's text. */
   readonly code: number;
@@ -207,9 +207,16 @@ export function readUnavailable(body: Buffer): Unavailable {
   return { what: what === 0 ? "sandbox" : "other", message };
 }
 
-/** `leaving` or `worn-out`. */
 export function readLeaving(body: Buffer): void {
   new Reader(body).end();
+}
+
+/** The number of the tenant whose programs have left the most. */
+export function readWornOut(body: Buffer): number {
+  const reader = new Reader(body);
+  const tenant = reader.varint();
+  reader.end();
+  return tenant;
 }
 
 export function readCall(body: Buffer, valueBytes: number): Call {
