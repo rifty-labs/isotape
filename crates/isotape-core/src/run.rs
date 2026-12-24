@@ -1034,7 +1034,7 @@ pub(crate) mod tests {
     }
 
     /// Runs `body` in an isolate whose account has 6 MiB left.
-    fn with_6_mib_left<R: Send + 'static>(
+    pub(crate) fn with_6_mib_left<R: Send + 'static>(
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
         in_a_run(|| take(250 << 20), body)

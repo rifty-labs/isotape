@@ -31,7 +31,7 @@ const LEAST_NAMES: usize = 2;
 const LONGEST_NAMES: usize = 1024;
 
 /// Objects are looked at only inside a list at least this long, whatever is between the two. So shorter ones do not pay for
-/// this, not even for a look at the names. Here it began to pay for objects with four properties.
+/// this, not even for a look at the names. About here both ways take as long for objects with four properties.
 pub(crate) const LONG_LIST: u32 = 64;
 
 /// This many objects with the same names are made the usual way first. A template costs as much as a few objects save, and
@@ -89,7 +89,8 @@ impl Shapes {
     /// An object with these properties, or `None` if it has to be made the usual way: the names have not come
     /// often enough, or V8 has no template for such names. There are as many `values` as `names`, all of them `Some`.
     ///
-    /// Takes time for the names and values and no more, whoever chose them.
+    /// Takes time for the names and values and no more, whoever chose them. V8 takes a few times longer than the usual way if
+    /// the program has first made more kinds of objects than V8 keeps track of. That is time of the program too.
     pub(crate) fn object<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -190,13 +191,15 @@ fn hash(names: &[Str<'_>]) -> Option<u64> {
     let mut add = |word: u64| hash = (hash.rotate_left(5) ^ word).wrapping_mul(FACTOR);
     let mut length = 0;
     for name in names {
-        // V8 takes Latin-1 only.
         let Str::OneByte(name) = name else {
             return None;
         };
         length += name.len();
-        // V8 ends the process for a name that is an index of an array.
-        if length > LONGEST_NAMES || name.first().is_some_and(u8::is_ascii_digit) {
+        // V8 takes for granted that names are ASCII, and ends the process for one that is an index of an array.
+        if length > LONGEST_NAMES
+            || !name.is_ascii()
+            || name.first().is_some_and(u8::is_ascii_digit)
+        {
             return None;
         }
         add(name.len() as u64);
@@ -227,7 +230,7 @@ struct View {
     length: usize,
 }
 
-/// `None` if a name comes twice: V8 does not look, and would make an object that has both. `names` have passed [`hash`].
+/// `None` if a name comes twice: V8 ends the process when it makes an object from such a template. `names` have passed [`hash`].
 fn template(scope: &mut v8::PinScope<'_, '_>, names: &[Str<'_>]) -> Option<v8::Global<v8::Data>> {
     let mut sorted: Vec<&[u8]> = names.iter().map(one_byte).collect();
     sorted.sort_unstable();
@@ -243,7 +246,8 @@ fn template(scope: &mut v8::PinScope<'_, '_>, names: &[Str<'_>]) -> Option<v8::G
         .collect();
     v8::scope!(let scope, scope);
     // SAFETY: the isolate is entered on this thread, with a scope for the handle. `views` are as many as we say, each over
-    // bytes that live until the call is over; V8 copies them. None is an index of an array, which `hash` has seen to.
+    // bytes that live until the call is over; V8 copies them. All are ASCII and none is an index of an array, which `hash`
+    // has seen to.
     let template = unsafe { v8_template(v8_isolate(), views.as_ptr(), views.len()) };
     // SAFETY: a `v8::Local` is a pointer to a handle, and this one is of `scope`. V8's templates are `v8::Data`.
     let template: v8::Local<v8::Data> = unsafe { std::mem::transmute(template) };
@@ -290,8 +294,12 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
+    use isotape_protocol::EncodedValue;
+
     use super::*;
-    use crate::run::tests::{in_a_run, is_alone};
+    use crate::codec::Maker;
+    use crate::run::tests::{in_a_run, is_alone, with_6_mib_left};
+    use crate::shared_bytes::SharedBytesById;
 
     /// Whoever writes a message knows how we hash, and can find two lists of names with one hash.
     #[test]
@@ -307,9 +315,13 @@ mod tests {
                 .wrapping_mul(factor)
                 .rotate_left(5)
         };
-        let [one, two] = [*b"someones", *b"another1"].map(u64::from_le_bytes);
-        let end = u64::from_le_bytes(*b"property");
-        let undone = end ^ state(one) ^ state(two);
+        let [one, end] = [*b"someones", *b"property"].map(u64::from_le_bytes);
+        // One in 256 gives a name that is ASCII.
+        let mut others = (0..).map(|at| {
+            let two = u64::from_le_bytes(*format!("n{at:07}").as_bytes().as_array().unwrap());
+            (two, end ^ state(one) ^ state(two))
+        });
+        let (two, undone) = others.find(|(_, it)| it.to_le_bytes().is_ascii()).unwrap();
         let one = [one.to_le_bytes(), end.to_le_bytes()].concat();
         let two = [two.to_le_bytes(), undone.to_le_bytes()].concat();
         assert_eq!(hash(&[Str::OneByte(&one)]), hash(&[Str::OneByte(&two)]));
@@ -343,5 +355,39 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// Whoever sends a wrong message ends the process, so a run that is stopped must not read on to the wrong part.
+    #[test]
+    fn nothing_more_is_read_once_the_run_is_stopped() {
+        if !is_alone("shapes::tests::nothing_more_is_read_once_the_run_is_stopped") {
+            return;
+        }
+        // The first object has a text of UTF-16, and then a value of no kind there is. The text lies at an odd address, so we
+        // copy it once more, and the program has too much memory.
+        const UNITS: u32 = 8 << 20;
+        let [one, two, three, four] = [0, 7, 14, 21].map(|shift| ((UNITS * 2 + 1) >> shift) as u8);
+        let length = [one | 0x80, two | 0x80, three | 0x80, four];
+        for count in [LONG_LIST as u8 - 1, LONG_LIST as u8] {
+            let start = [&[0, 10, count, 11, 2, 2, b'a', 7][..], &length, &[0]].concat();
+            let text = vec![b'x'; UNITS as usize * 2];
+            let message = [&start[..], &text, &[2, b'b', 255]].concat();
+            let result = with_6_mib_left(move |scope, control| {
+                let context = scope.get_current_context();
+                let shapes = Shapes::default();
+                let mut maker = Maker {
+                    scope,
+                    control,
+                    shared_bytes: &SharedBytesById::default(),
+                    in_place: None,
+                    file: None,
+                    shapes: Some((&shapes, context)),
+                    in_long_list: false,
+                };
+                let value = EncodedValue::at(&message[1..], 0).read(&mut maker);
+                format!("{:?}", value.map(|_| ()))
+            });
+            assert_eq!(result, "Err(Sink(Heap))", "{count} objects");
+        }
     }
 }

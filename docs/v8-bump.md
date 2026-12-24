@@ -114,9 +114,9 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **The build stops with "another V8" in `shapes.rs`** when the first two numbers of V8's version change. isotape calls
       `v8::DictionaryTemplate`, which the crate does not have, by the names of its functions in V8's archive. In the new
       crate look at `DictionaryTemplateInfo` in `v8/src/objects/templates.cc`: for which names it ends the process (today an
-      index of an array), what it does with one that comes twice (nothing, so we refuse those), and from how many on its
-      objects are of another kind (128). `Local` is still a pointer, and `std::span` and `std::string_view` a pointer and a
-      number. Then change the number.
+      index of an array), what it takes for granted (that they are ASCII), what it does with one that comes twice (it ends
+      the process when it makes an object), and from how many on its objects are of another kind (128). `Local` is still a
+      pointer, and `std::span` and `std::string_view` a pointer and a number. Then change the number.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced

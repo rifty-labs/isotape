@@ -294,18 +294,20 @@ fn objects_with_names_that_come_often_are_made_in_one_call() {
     for index in ["0", "7", "4294967294", "4294967295", "01", "1e3"] {
         assert_eq!(often(&["id", index]), 0, "{index}");
     }
-    // It would make an object with two properties of one name.
+    // Neither does it take a name that comes twice.
     assert_eq!(often(&["id", "name", "id"]), 0);
     assert_eq!(often(&["", ""]), 0);
-    // It takes Latin-1 only.
-    assert_eq!(often(&["id", "я"]), 0);
+    // It takes for granted that they are ASCII.
+    for name in ["é", "я"] {
+        assert_eq!(often(&["id", name]), 0, "{name}");
+    }
     let alone = Model::Object(vec![
         (vec![0xd800], Model::Null),
         (vec![0xdc00], Model::Null),
     ]);
     assert_eq!(made(vec![alone; 1000]), 0);
     // And these are names like any other. `shapes.rs` looks at what comes out.
-    for name in ["-0", "-1", " 7", "", "__proto__", "constructor", "é"] {
+    for name in ["-0", "-1", " 7", "", "__proto__", "constructor"] {
         assert_eq!(often(&["id", name]), 1000 - FIRST, "{name}");
     }
     // We keep the names, so there is an end to them.
@@ -331,9 +333,15 @@ fn objects_with_names_that_come_often_are_made_in_one_call() {
     assert_eq!(kinds(10_000, 1, 0), 0);
     assert_eq!(kinds(200, 1, 1000), 1000 - FIRST);
     assert_eq!(kinds(300, 1, 1000), 0);
-    // There is room for 128 kinds, however many a message has.
-    let many = kinds(1000, 40, 0);
-    assert!(many <= 128 * 40, "{many}");
+    // But one made at once makes up for one in vain: here 400 were, and never 256 more than at once.
+    let new = |at: usize| object(&[&format!("a{at}"), "b"]);
+    let known = object(&["id", "name"]);
+    let by_turns = (0..400).flat_map(|at| [known.clone(), new(at)]);
+    assert_eq!(made(by_turns.collect()), 400 - FIRST);
+    // There is room for 128 kinds, however many a message has. Each comes 40 times in a row, so none is given up early.
+    let in_a_row = (0..1000 * 40).map(|at| new(at / 40));
+    let many = made(in_a_row.collect());
+    assert!((1..=128 * (40 - FIRST)).contains(&many), "{many}");
 
     // What is known stays so for the answers of host functions, and what was looked at in vain counts for its own message.
     let asks = program(

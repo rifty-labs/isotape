@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use common::model::{Model, Random, decode, encode, units};
 use common::{Outcome, answered, input, program, state, try_run};
 use isotape_core::counts;
@@ -34,6 +36,12 @@ const NAMES: &[&str] = &[
     "\0",
     "a\0",
 ];
+
+/// The counts are those of the process, so the tests in this file take turns.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `check` throws for an object that is not as `{}` with properties that were assigned to it.
 const CHECK: &str = "
@@ -111,6 +119,7 @@ fn on_arrival(value: &Model) -> Model {
 
 #[test]
 fn a_program_gets_the_same_objects_however_they_are_made() {
+    let _alone = alone();
     // A prepared environment that has changed what all objects inherit from. It sees nothing.
     let names = NAMES
         .iter()
@@ -149,6 +158,7 @@ fn a_program_gets_the_same_objects_however_they_are_made() {
 /// V8 keeps the form of the objects a template has made, and the program has them in its hands.
 #[test]
 fn what_a_program_does_to_the_objects_does_not_change_the_next() {
+    let _alone = alone();
     let code = format!(
         "{CHECK}
          const ways = [
@@ -161,7 +171,15 @@ fn what_a_program_does_to_the_objects_does_not_change_the_next() {
              (it) => {{ for (const key of ownKeys(it)) it[key] = 0.5; }},
              (it) => {{ it.more = 1; }},
          ];
-         export default async (_, {{ get }}) => {{
+         export default async (full, {{ get }}) => {{
+             // For each number of names more kinds than V8 keeps track of: it then goes another way.
+             globalThis.kinds = [];
+             for (const count of full ? [2, 3, 8, 9, 20] : []) {{
+                 for (let kind = 0; kind < 1600; kind++) {{
+                     const members = Array.from({{ length: count }}, (_, at) => ['kind' + kind + ' ' + at, 0]);
+                     kinds.push(JSON.parse(JSON.stringify(Object.fromEntries(members))));
+                 }}
+             }}
              for (let round = 0; ; round++) {{
                  const all = await get();
                  check(all);
@@ -173,7 +191,8 @@ fn what_a_program_does_to_the_objects_does_not_change_the_next() {
     let mut random = Random(121);
     for round in 0..40 {
         let value = objects(&mut random);
-        let program = program(&code).host_function("get");
+        let full = input(&Model::Bool(round % 2 == 0));
+        let program = program(&code).input(full).host_function("get");
         match answered(program, &value, false).0.outcome {
             Outcome::Ok(back) => assert_eq!(back, on_arrival(&value), "round {round}"),
             other => panic!("round {round}: {other:?}"),
@@ -183,6 +202,7 @@ fn what_a_program_does_to_the_objects_does_not_change_the_next() {
 
 #[test]
 fn objects_made_at_once_fill_the_heap_like_others() {
+    let _alone = alone();
     let record = |id| (units("id"), Model::Number(f64::from(id) + 0.5));
     let all = (0..700_000)
         .map(|id| Model::Object(vec![record(id), (units("name"), Model::Null)]))

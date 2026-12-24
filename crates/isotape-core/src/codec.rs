@@ -520,8 +520,8 @@ impl<'s> Maker<'_, 's, '_> {
             for (name, value) in names.iter_mut().zip(values.iter_mut()) {
                 let (its_name, its_value) = members.next(&mut inner)?.expect("we counted them");
                 (*name, *value) = (its_name, Some(its_value));
+                inner.go_on().map_err(DecodeError::Sink)?;
             }
-            inner.go_on().map_err(DecodeError::Sink)?;
             match shapes.object(inner.scope, context, names, values) {
                 Some(object) => object,
                 None => {
