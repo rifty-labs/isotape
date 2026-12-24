@@ -13,11 +13,12 @@ runs, and that a virtual Mac is refused.
 cargo run -p isotape-bench
 ```
 
-Needs linux-x64 or macOS-arm64, Node 24.14.1 or newer, a commit without local changes, no `config.toml` for cargo
-(`~/.cargo/config.toml`, or `.cargo/config.toml` in the repository or above it), and a quiet machine: close
-everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once
-with pointer compression in V8 and once without, measures all scenarios for some minutes, prints the table and
-writes it to `results/`.
+Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24.14.1 or newer built for the same processor, a
+commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or `.cargo/config.toml` in the
+repository or above it), and a quiet machine: close everything else first, plug a laptop in, and turn Low Power
+Mode off. On macOS it cannot run inside another sandbox, such as that of a coding agent. It builds isotape as it
+is released, once with pointer compression in V8 and once without, measures all scenarios for some minutes,
+prints the table and writes it to `results/`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid

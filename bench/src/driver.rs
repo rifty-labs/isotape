@@ -41,15 +41,32 @@ pub const SIDES: &[Side] = &[
 /// The engine in `engine/client.ts`.
 const CLIENT: &str = "client";
 
-/// The version of Node, if a side runs in it.
+/// The version of Node, if a side runs in it. Fails if it is not built for the processor that the harness is
+/// built for: a Mac translates the Intel build, which takes time, and the result would not show it.
 pub fn node() -> Result<Option<String>, String> {
-    let used = SIDES.iter().any(|side| side.engine == CLIENT);
-    let version = used.then(|| ask("node", &["--version"])).transpose();
-    version.map_err(|error| {
-        format!(
-            "{error}. The harness measures isotape from Node, too: install Node 24.14.1 or newer"
-        )
-    })
+    if !SIDES.iter().any(|side| side.engine == CLIENT) {
+        return Ok(None);
+    }
+    let needed = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let install = format!("install Node 24.14.1 or newer for {needed}");
+    let ask = |args: &[&str]| {
+        ask("node", args).map_err(|error| {
+            format!("{error}. The harness measures isotape from Node, too: {install}")
+        })
+    };
+    let version = ask(&["--version"])?;
+    let processor = ask(&["-p", "process.arch"])?;
+    if processor != needed {
+        return Err(format!(
+            "the Node in PATH is for {processor}, and isotape is measured on {needed}: {install}, and put it \
+             first in PATH"
+        ));
+    }
+    Ok(Some(version))
 }
 
 /// How much is measured. The same for every side.
