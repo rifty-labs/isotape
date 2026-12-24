@@ -986,24 +986,24 @@ scenes! {
         assert_eq!(large.end(), ended("6000"));
         large.gone();
         assert!(isotape_core::heap_sums().1 < 16 * MIB && isotape_core::heap_range().1 > 48 * MIB);
-        assert!(has_thread_for_pages());
+        assert!(isotape_core::is_looking_after_kept_pages());
     }
 
     /// As in a service, but all times are shorter. The thread's is the longer one, as there: see [`with_v8s_timer`].
-    fn a_thread_looks_after_the_pages_and_ends_and_does_so_again() {
+    fn a_thread_looks_after_the_pages_and_sleeps_and_does_so_again() {
         with_v8s_timer();
         isotape_core::look_after_kept_pages_every(Duration::from_millis(5500));
         for _ in 0..2 {
             let large = Actor::start(THIRD, &format!("{IN_PAGES} return all.length"));
             assert_eq!(large.end(), ended("118"));
             large.gone();
-            while isotape_core::heap_range().1 > 16 * MIB || cfg!(target_os = "linux") && has_thread_for_pages() {
+            while isotape_core::heap_range().1 > 16 * MIB || isotape_core::is_looking_after_kept_pages() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
 
-    fn small_programs_need_no_thread() {
+    fn small_programs_wake_no_thread() {
         for _ in 0..3 {
             let programs: Vec<_> = (0..8).map(|_| Actor::start(128 * MIB, "return 1")).collect();
             for program in programs {
@@ -1011,11 +1011,11 @@ scenes! {
                 program.gone();
             }
         }
-        assert!(!cfg!(target_os = "linux") || !has_thread_for_pages());
+        assert!(!isotape_core::is_looking_after_kept_pages());
     }
 
     /// V8 ends the process if an isolate finds no room. Here programs have almost all that is there for them, and V8 keeps
-    /// pages in most of the rest.
+    /// pages in most of the rest. That a look is left out when there is no room, a test in `heap.rs` shows.
     fn a_look_at_a_full_range_harms_nobody() {
         isotape_core::look_after_kept_pages_every(Duration::MAX);
         let before = Actor::start(400 * MIB, "const all = []; for (let i = 0; i < 44_000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
@@ -1062,18 +1062,6 @@ scenes! {
         }
         check_the_count(0);
     }
-}
-
-#[cfg(target_os = "linux")]
-fn has_thread_for_pages() -> bool {
-    let threads = std::fs::read_dir("/proc/self/task").unwrap();
-    let names = threads.map(|thread| std::fs::read_to_string(thread.unwrap().path().join("comm")));
-    names.flatten().any(|name| name.trim() == "isotape-pages")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn has_thread_for_pages() -> bool {
-    true
 }
 
 /// `least`: that much has to be open.
