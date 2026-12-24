@@ -415,7 +415,9 @@ call open and wait for the time to run out. Do not bill anybody on them.
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
   a program that uses it and has hardly any left. Or they hold all of the 512 MiB that a process has for machine code, and
-  a regular expression finds no room for its own.
+  a regular expression finds no room for its own. Or they fill the [4 GiB](#placement) that all heaps of a process share: V8 lets
+  each program make one string of up to 1 GiB, whatever its `heapMiB`. A program that needs more heap then ends with
+  `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
