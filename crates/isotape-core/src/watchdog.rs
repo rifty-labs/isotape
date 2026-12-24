@@ -1,6 +1,7 @@
 //! One thread for all runs of the process. It stops programs whose time is over or that hold too much
 //! memory outside the heap, and reports for those that do not stop.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -75,8 +76,16 @@ pub(crate) fn wake() {
     }
 }
 
+static LOOKS: AtomicU32 = AtomicU32::new(0);
+
+/// How often it has looked at all runs. For tests.
+pub fn looks() -> u32 {
+    LOOKS.load(Ordering::Relaxed)
+}
+
 fn watch() {
     loop {
+        LOOKS.fetch_add(1, Ordering::Relaxed);
         let (stuck, overdue, mut next, runs) = {
             let mut watched = lock();
             let (stuck, overdue, next) = look_at_all(&mut watched);

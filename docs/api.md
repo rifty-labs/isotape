@@ -697,9 +697,14 @@ Whole numbers:
   doubled, and one that no longer grows is not asked again. isotape looks each time
   a program has grown by 8 MiB. It is reached between two steps, also in a loop without `await`, and
   while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a
-  second the tenant's next program is asked. A program with more than 128 MiB on its heap is not asked, since V8 could take so long that it
-  would not hear in time that it has to stop; what it has dropped stays until its heap is nearly full. What other tenants hold does not matter, also in `'shared-process'`: many tenants
+  second the tenant's next program is asked. A program with more than 128 MiB on its heap is not asked, since that would take V8 longer. What it
+  has dropped stays until its heap or its `buffersMiB` is nearly full.
+  What other tenants hold does not matter, also in `'shared-process'`: many tenants
   there with less than 64 MiB each are not asked, however much that is together, and only their own limits bound it.
+- **While V8 looks through the whole heap, a program does not hear that it has to stop.** Mostly that is a matter of milliseconds, but it goes by
+  what is on the heap, and not only by how much: in rare cases it takes a second and more, also with less than 128 MiB. isotape does not
+  ask a program again if the last time took longer than 200 ms. So for what isotape asks, a stop can come late like that once in a run, and else only when
+  V8 looks of its own accord because a limit is near. In `'shared-process'` a program that has not stopped after a second [costs all tenants in the process their process](#placement).
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each

@@ -159,3 +159,5 @@ pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
 pub use text::Text;
+#[doc(hidden)]
+pub use watchdog::looks;

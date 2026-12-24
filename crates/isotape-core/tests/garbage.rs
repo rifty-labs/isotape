@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 use common::{Ended, Outcome, show, string};
-use isotape_core::{Answer, Limits, Lost, Outlet, Program, Run, counts};
+use isotape_core::{Answer, Limits, Lost, Outlet, Program, Run, counts, looks};
 use isotape_protocol::Violation;
 
 const MIB: usize = 1 << 20;
@@ -206,6 +206,34 @@ fn a_program_with_a_large_heap_is_passed_over() {
     second.go(other);
     second.assert_ends_with("1");
     assert_eq!(collected(), before + 1);
+}
+
+/// The watchdog looks at every run of every tenant when it is woken, and nobody pays for that. This one takes and gives back more
+/// than what is news to it, 2000 times.
+#[test]
+fn a_program_that_takes_and_gives_back_does_not_wake_the_watchdog_each_time() {
+    let _alone = alone();
+    let holds = Actor::start(
+        1,
+        "const all = Array.from({ length: 100 }, () => new ArrayBuffer(1e6));
+        await host.go();
+        return all.length",
+    );
+    let call = holds.waits();
+    let before = looks();
+    let swings = "for (let i = 0; i < 2000; i++) {
+            const buffer = new ArrayBuffer(9 << 20);
+            await new Promise((done) => setTimeout(done, 0));
+            buffer.transfer(0);
+            await new Promise((done) => setTimeout(done, 0));
+        }
+        return 1";
+    Actor::start(2, swings).assert_ends_with("1");
+    // V8 collects small garbage now and then, and what the program holds is news again.
+    let looks = looks() - before;
+    assert!(looks < 200, "{looks}");
+    holds.go(call);
+    holds.assert_ends_with("100");
 }
 
 /// It hears that only after the collections, and has a second for it among strangers. Else its thread is lost, and with it

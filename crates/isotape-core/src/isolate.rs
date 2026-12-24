@@ -1,6 +1,6 @@
 //! One isolate for one run, with its limits in place.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::io;
 use std::ptr;
@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::allocator::{self, Budget, Held};
 use crate::codec::Walking;
@@ -35,6 +35,8 @@ pub(crate) struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
     share: Rc<Share>,
+    /// When the last full collection began.
+    collects_since: Cell<Instant>,
     /// Memory that V8 points into and never frees.
     pub(crate) views: Views,
 }
@@ -127,6 +129,7 @@ impl RunIsolate {
             running,
             array_buffers,
             share,
+            collects_since: Cell::new(Instant::now()),
             views: Views::default(),
         });
         // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes
@@ -243,6 +246,7 @@ unsafe extern "C" fn collecting(
         watched.share.collecting();
     }
     if kind == FULL_COLLECTION {
+        watched.collects_since.set(Instant::now());
         watched.running.control.collection_begins();
     }
 }
@@ -270,7 +274,8 @@ unsafe extern "C" fn collected(
         }
     }
     let control = &watched.running.control;
-    control.garbage.collected(watched.share.known(), is_full);
+    let full = is_full.then(|| watched.collects_since.get().elapsed());
+    control.garbage.collected(watched.share.known(), full);
     if is_full {
         control.collection_ends();
     }
