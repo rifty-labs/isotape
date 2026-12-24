@@ -315,9 +315,13 @@ export class Session {
         this.#stage = "of runs";
         this.#expect(id);
         return { type: "taken", run: id, bytes: readTaken(body) };
-      default:
+      default: {
         this.#stage = "of runs";
-        return { type: "ended", run: id, ...this.#acceptEnded(id, body) };
+        const ended = this.#acceptEnded(id, body);
+        const { outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent } = ended;
+        // By name: for fields that are spread into an object V8 allocates again after every three.
+        return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent };
+      }
     }
   }
 
@@ -345,7 +349,9 @@ export class Session {
       (type === "cancelled" && !work.cancelled) ||
       (type === "not-begun" && this.#takesMore) ||
       (work.called && nothingRan.has(type)) ||
-      (ended.stays && !ofStopped.has(type))
+      (ended.stays && !ofStopped.has(type)) ||
+      // The first call always has room.
+      (!work.called && (ended.callsNotSent ?? 0) > 0)
     ) {
       throw new ProtocolError("out-of-order");
     }

@@ -3,7 +3,7 @@ import { Held } from "./held.ts";
 import type { Frame, Session } from "./protocol/index.ts";
 import type { Output } from "./types.ts";
 
-/** What a setup left, as V8 stored it. Its bytes go from the setup's process to workers, and nowhere else. */
+/** What a setup left, as V8 stored it. Its bytes go from the setup's process to workers and into `cacheDirectory`, and nowhere else. */
 export class State extends Held {
   protected refusal(why: "foreign" | "released"): IsotapeError {
     if (why === "foreign") {
