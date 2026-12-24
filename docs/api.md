@@ -874,9 +874,9 @@ none is made. A run that begins before the form is ready compiles too.
 
 No variable, object or value of a run is there for the next one. But the compiled form has what V8 worked out about the
 program's functions in the run it was made after, and what is in it takes less time the next time. So a program that
-measures time can tell some of what a run of the same tenant with the same source did: which functions it called, in
-which of them it read the `stack` of an error, and maybe more of this kind. If that must stay secret, for example because
-the runs work for different people, give each of them a `tenant` of their own.
+measures time can tell some of what a run of the same tenant with the same source did: which functions it called,
+which of them were at work when an error was made, and maybe more of this kind. If that must stay secret, for example
+because the runs work for different people, give each of them a `tenant` of their own.
 
 Runs of one tenant share a process, so a program that breaks V8 itself could reach later runs of **the same tenant**.
 

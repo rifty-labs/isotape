@@ -257,10 +257,11 @@ static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// length of the text nor the time of the run says how long that takes: a text of 28 KB can give its functions names
 /// of a million parts, which is quickly done, and V8 writes each part.
 ///
-/// But it writes each object once for a form, and no larger than it is on the heap. There is one exception: the
-/// address of a source map is a part of the text there and written in full. It is no longer than the text, which is on
-/// the heap too. So this bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is,
-/// not what the program added: a form can get to strings that were there before, in a state or an input.
+/// But it writes each object once for a form, as it is on the heap and with a few bytes about it. There is one
+/// exception: the address of a source map is a part of the text there and written in full. It is no longer than the
+/// text, which is on the heap too. So this bounds the time, and what V8 takes from `malloc`, for any text. It counts
+/// all there is, not what the program added: a form can get to strings that were there before, in a state or an
+/// input.
 ///
 /// Modules can share such strings, and each form has its own copy. So once the forms made after one run have more than
 /// this together, no other is made.

@@ -147,9 +147,9 @@ impl Run {
 /// If the heap of the process is still taken by runs that have ended, the new one waits for it, and
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
-/// It waits, too, while the compiled forms of such a run are made. That has no limit of time, but little to do,
-/// see [`KeptText`](crate::KeptText).
 /// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
+/// But whoever an ended run belongs to, the new one waits while its compiled forms are made. That has no limit of
+/// time, but little to do, see [`KeptText`](crate::KeptText).
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {

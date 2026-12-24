@@ -16,8 +16,8 @@ use crate::text::Text;
 ///
 /// **Give each tenant one of their own.** A form is only for the tenant it was made for. Another one with the same
 /// `KeptText` gets none, and could tell from that by time that somebody else runs this text. In the same way the runs of
-/// one tenant can tell some of what the run did after which the form was made: which functions it called, and in
-/// which of them it read the stack of an error.
+/// one tenant can tell some of what the run did after which the form was made: which functions it called, and which of
+/// them were at work when an error was made.
 ///
 /// ```
 /// use isotape_core::{KeptText, Program};

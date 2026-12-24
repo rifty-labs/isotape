@@ -51,10 +51,12 @@ Each file in `candidates/` is one of them, and all there is between it and the h
   line of the program that computes, that can be a part of the difference.
 - isolated-vm makes an isolate, a context and a script synchronously, as its example does. It has asynchronous ways,
   too, which leave the event loop more time.
-- Every side starts a text seen before from what V8 or QuickJS compiled earlier. isotape keeps that when a tenant's
-  second run of the text in one process has ended, and only for this tenant. With isolated-vm and quickjs-wasi the
-  harness hands in what the first run has compiled, to all tenants, so the first program of a new tenant has it, too.
-  The newest hints are from before isotape did this: in them it compiled for every run, and so did bare V8.
+- Every side can start a text seen before from what V8 or QuickJS compiled earlier. isotape keeps that when a tenant's
+  second run of the text in one process has ended, and only for this tenant. A process that has ended has taken it
+  along, and none is made while more than half of the process's heap is taken: with many tenants isotape compiles more
+  often. With isolated-vm and quickjs-wasi the harness hands in what the first run has compiled, to all tenants, so
+  the first program of a new tenant has it, too. The newest hints are from before isotape did this: in them it
+  compiled for every run, and so did bare V8.
 - Every program gets a fresh isolate, or the candidate's equal of one. Nothing of an earlier run is there.
 - Limits: 128 MiB for objects and 128 MiB for `ArrayBuffer`s. isolated-vm and quickjs-wasi have one number for both;
   they get 128 MiB.
