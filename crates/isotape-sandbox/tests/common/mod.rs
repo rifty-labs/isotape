@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 
 use isotape_sandbox::{Closed, Unavailable};
@@ -91,7 +92,12 @@ pub fn wait_for_test() {
 }
 
 pub fn command(inside: &str, args: &[&str]) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    command_of(&std::env::current_exe().unwrap(), inside, args)
+}
+
+/// `program` is a copy of the test.
+pub fn command_of(program: &Path, inside: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
     command
         .args(["--inside", inside])
         .args(args)
@@ -133,7 +139,12 @@ impl End {
     #[track_caller]
     pub fn assert_forbidden(&self, call: &str) {
         assert_eq!(self.signal, Some(libc::SIGSYS), "{self:?}");
-        let said = format!("isotape: the worker process ends: it made the system call {call} (");
+        let how = if cfg!(target_os = "macos") {
+            "did something the sandbox forbids, in"
+        } else {
+            "made"
+        };
+        let said = format!("isotape: the worker process ends: it {how} the system call {call} (");
         assert!(self.stderr.contains(&said), "no {call} in {self:?}");
     }
 }
