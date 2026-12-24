@@ -86,21 +86,7 @@ pub fn start(program: OsString, for_tests: &[&str]) -> ! {
         );
         end(&why);
     }
-    let mut starter = Starter {
-        program,
-        service,
-        workers: HashMap::new(),
-        first_to_end: None,
-        most_memory: None,
-        level: for_tests.get(1).map(PathBuf::from),
-        looked: Instant::now(),
-        out_of_control: HashMap::new(),
-        killed_here: HashSet::new(),
-        told: HashSet::new(),
-        under_way: VecDeque::new(),
-        killed: Vec::new(),
-        answers: Vec::new(),
-    };
+    let mut starter = Starter::new(program, service, for_tests.get(1).map(PathBuf::from));
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits)
         .and_then(|()| starter.work(orders, ended));
@@ -150,6 +136,24 @@ struct Starter {
 }
 
 impl Starter {
+    fn new(program: OsString, service: UnixStream, level: Option<PathBuf>) -> Self {
+        Self {
+            program,
+            service,
+            workers: HashMap::new(),
+            first_to_end: None,
+            most_memory: None,
+            level,
+            looked: Instant::now(),
+            out_of_control: HashMap::new(),
+            killed_here: HashSet::new(),
+            told: HashSet::new(),
+            under_way: VecDeque::new(),
+            killed: Vec::new(),
+            answers: Vec::new(),
+        }
+    }
+
     /// What keeps workers from taking all memory.
     fn bound(
         &mut self,
@@ -644,4 +648,28 @@ fn plain(text: &str) -> String {
     text.chars()
         .map(|char| if is_plain(char) { char } else { ' ' })
         .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_system_did_not_say_at_the_beginning_is_asked_again() {
+        let (service, _hears) = UnixStream::pair().unwrap();
+        let mut starter = Starter::new("/bin/cat".into(), service, None);
+        let not_now = || io::Error::other("not now");
+        starter
+            .bound(Err(not_now()), Err(not_now()), Ok(()))
+            .unwrap();
+        assert!(starter.told.contains("look"));
+        assert!(starter.looks_again_in().is_none(), "there is no worker");
+        let worker = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
+        starter.workers.insert(1, worker.unwrap());
+        assert!(starter.looks_again_in().is_some());
+        starter.look_at_memory().unwrap();
+        assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
+        starter.kill_all();
+        starter.workers.remove(&1).unwrap().wait().unwrap();
+    }
 }

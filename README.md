@@ -248,7 +248,7 @@ the system then ends a worker process first, and your service usually goes on, i
 
 - **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
   container. Whatever else you do, Linux can end your service right after the worker process, before it has the memory of that one
-  back. [A fault in Linux 6.19.9 to 7.3.9](docs/api.md#when-memory-runs-out) makes that more likely.
+  back. [We have seen it](docs/api.md#when-memory-runs-out), on Linux 7.0.
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#limits).

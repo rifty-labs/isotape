@@ -1024,10 +1024,12 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   `'lost'`, a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker process
   cannot take the mark back, also not with a program in it that has broken out of V8.
 - **Your service can still end with it.** Linux may look for the next program to end before the memory of the first is free, and that
-  can be your service, above all while it needs more memory itself. Linux 6.19.9 to 7.3.9 has a fault that makes this more likely in a
-  container or another group with a limit ([CVE-2026-157470](https://www.cve.org/CVERecord?id=CVE-2026-157470)). It is mended in 7.3.10
-  and 7.4, and your distribution may have mended it in a kernel with another number. So on every system let something start
-  the service again.
+  can be your service, or another tenant's worker process. We tried it on Linux 7.0 with 500 MiB for a service and two tenants, one of
+  which filled the memory. While the service took new memory all the time, it ended too in 3 of 12 tries. While it took little or
+  none it stayed in all 24, but in 7 of the 12 with a little the process of the other tenant ended too. Linux has a published fault of
+  this kind in 6.19.9 to 7.3.9, for containers and other groups with a limit:
+  [CVE-2026-157470](https://www.cve.org/CVERecord?id=CVE-2026-157470), mended in 7.3.10 and 7.4. We do not know whether it is the only
+  reason, so on every system let something start the service again.
 - **isotape ends a worker process that has too much before that.** Four times a second the [starter](#life-cycle) looks how much
   memory each worker process has. It ends one that has more than half of all there is, if less than an eighth is left, and the
   reason says "short of memory". "All there is" means the machine, or the smallest memory limit of the groups (cgroups v2)
@@ -1045,7 +1047,8 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   quarter of a second.
 - **If your service ends as a whole when the system ends one of its processes,** the first point does not help it, only
   the second. systemd does that by default: write `OOMPolicy=continue` into the unit of your service. Kubernetes
-  does it too with cgroups v2, by `memory.oom.group`. Where systemd-oomd watches your unit, it also ends all of it at once. See [Before you go live](../README.md#before-you-go-live).
+  does it too with cgroups v2, by `memory.oom.group`. Where systemd-oomd watches your unit, it also ends all of it at once.
+  See [Before you go live](../README.md#before-you-go-live).
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** (`process.on('warning')`, by default on your service's error output)
   says that one of the two cannot be on this system or is weaker, and why. For example `/proc` may be read-only, or hide
   processes (`hidepid`, or `ProtectProc=` in a systemd unit), your service may have an `oom_score_adj` above 500, or its container a limit of cgroups v1. It comes once for
