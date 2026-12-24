@@ -19,7 +19,7 @@
 //! | V8 opens a piece while it collects garbage | Nobody's until the count after that. It cannot be refused, and [`SPARE`] is there for it. |
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
 //! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. |
-//! | A program is stopped | V8 has no limit of its own from then on, so that it gets to where it stops. The program may open [`AFTER_STOP`] in pages, and what else fits. |
+//! | V8 comes to its own limit | From then on it has none, and the limit is kept here: see [`limit_at_the_end`]. A program that is stopped may pass it by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. |
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
@@ -76,8 +76,7 @@ const PIECE: usize = 256 * 1024;
 /// The least an object has that gets a piece to itself: `kMaxRegularHeapObjectSize`.
 const LARGE_OBJECT: usize = PIECE / 2;
 
-/// What a program that is stopped may still open in pages. [`HEAP_CUSHION`] has room for this and for what V8
-/// passes the limit by before, see [`limit_for_v8`].
+/// What a program that is stopped may still open in pages when it is past its limit and [`HEAP_CUSHION`].
 const AFTER_STOP: usize = HEAP_CUSHION / 2;
 
 struct Heap {
@@ -531,22 +530,24 @@ impl Share {
 
     fn may_hold(&self, len: usize) -> bool {
         let more = self.since.get() + len;
-        if len <= PIECE && self.account.is_over() {
-            let pages = self.pages_after_stop.get() + len;
-            self.pages_after_stop.set(pages);
-            return pages <= AFTER_STOP && (self.hold(len) || self.may_go_on_to_stop());
-        }
-        // V8 keeps its own limit for pages, until it has come to that once.
-        if self.known_bytes.get() + more > self.heap_bytes + HEAP_CUSHION && !self.account.is_over()
-        {
-            if !self.refusal.is_last() {
+        // V8 keeps its own limit for pages, until it has come to that once. For a large object it never does.
+        if self.known_bytes.get() + more > self.heap_bytes + HEAP_CUSHION {
+            if self.account.is_over() {
+                if len <= PIECE {
+                    self.pages_after_stop.set(self.pages_after_stop.get() + len);
+                }
+                if self.pages_after_stop.get() > AFTER_STOP {
+                    return false;
+                }
+            } else if self.refusal.is_last() {
+                self.account.stop();
+            } else {
                 // Some of it may be garbage. V8 collects that and asks again.
                 return false;
             }
-            self.account.stop();
         }
         // Here it is the addresses that run out, and not the heap.
-        self.hold(len)
+        self.hold(len) || (len <= PIECE && self.may_go_on_to_stop())
     }
 
     /// A program that is stopped soon sees that, but it may need a few small objects until then. Without them its
@@ -1340,7 +1341,10 @@ mod tests {
         }
         let program = program();
         let opens = |pages| (0..pages).all(|_| program.may_open(PIECE));
+        // Stopped for its time, it may be far from its limit, inside a long call that ends soon.
         program.stopped();
+        assert!(opens((64 * MIB + HEAP_CUSHION) / PIECE));
+        // And past that.
         assert!(opens(AFTER_STOP / PIECE));
         assert!(!opens(1));
     }
