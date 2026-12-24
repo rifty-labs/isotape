@@ -7,12 +7,13 @@
 //! at [`Walking`] and do nothing.
 
 use std::cell::Cell;
+use std::io;
 
 use isotape_protocol::{DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str};
 
 use crate::control::Control;
 use crate::malloc;
-use crate::shared_bytes::{NotShared, Shared};
+use crate::shared_bytes::{self, SharedBytesById};
 
 /// Longer names of classes are cut in the text of a refusal.
 const LONGEST_NAME: usize = 100;
@@ -430,6 +431,8 @@ pub(crate) enum NoRoom {
     Buffers,
     /// The service named shared bytes it has not sent.
     UnknownBytes,
+    /// The system does not map shared bytes.
+    Unmappable(io::Error),
 }
 
 /// The list of its elements takes 256 MiB, which count for the run. So a run that is not over its mark
@@ -444,6 +447,7 @@ const LONGEST_ARRAY: u32 = 32 * 1024 * 1024;
 pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) scope: &'a mut v8::PinScope<'s, 'i>,
     pub(crate) control: &'a Control,
+    pub(crate) shared_bytes: &'a SharedBytesById,
 }
 
 impl Maker<'_, '_, '_> {
@@ -556,15 +560,9 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
-        let shared = self
-            .scope
-            .get_slot::<Shared>()
-            .ok_or(NoRoom::UnknownBytes)?;
-        match shared.array(self.scope, id) {
-            Ok(array) => Ok(array.into()),
-            Err(NotShared::Unknown) => Err(NoRoom::UnknownBytes),
-            Err(NotShared::NoRoom) => Err(NoRoom::Heap),
-        }
+        let bytes = self.shared_bytes.get(id).ok_or(NoRoom::UnknownBytes)?;
+        let view = shared_bytes::view(self.scope, bytes).map_err(NoRoom::Unmappable)?;
+        Ok(view.ok_or(NoRoom::Heap)?.into())
     }
 
     fn array(
@@ -580,6 +578,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
             let mut inner = Maker {
                 scope,
                 control: self.control,
+                shared_bytes: self.shared_bytes,
             };
             let mut array = Vec::with_capacity(elements.left() as usize);
             while let Some(value) = elements.next(&mut inner)? {
@@ -602,6 +601,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         let mut inner = Maker {
             scope,
             control: self.control,
+            shared_bytes: self.shared_bytes,
         };
         while let Some((key, value)) = members.next(&mut inner)? {
             inner.set(object, key, value).map_err(DecodeError::Sink)?;

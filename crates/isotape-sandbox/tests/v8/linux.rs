@@ -3,11 +3,13 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 
-use crate::common::{End, lock, named, run, say};
+use crate::common::{End, close, lock_after, named, run, say};
 
 pub fn main() -> ExitCode {
     crate::common::main(
-        named![program, threads, time_limit, heap_limit, no_entropy,],
+        named![
+            program, threads, time_limit, heap_limit, no_entropy, leftovers
+        ],
         named![
             garbage_collection,
             optimised_code,
@@ -19,6 +21,7 @@ pub fn main() -> ExitCode {
             a_heap_limit_stops_a_program,
             out_of_memory_ends_the_process_in_the_way_of_v8,
             random_numbers_from_the_clock_are_noticed,
+            v8_leaves_no_file_open,
         ],
     )
 }
@@ -37,9 +40,10 @@ fn random(bytes: &mut [u8]) -> bool {
 }
 
 fn start_and_lock() {
+    let closed = close(&[]);
     v8::V8::set_entropy_source(random);
     start_v8();
-    lock(&[]);
+    lock_after(closed);
 }
 
 const HEAP: usize = 64 << 20;
@@ -238,8 +242,9 @@ fn out_of_memory_ends_the_process_in_the_way_of_v8() {
 /// Whoever starts V8 has to give it a source of random numbers, see the crate's
 /// documentation. If that is forgotten, V8 would quietly use the clock.
 fn no_entropy(_: &[String]) {
+    let closed = close(&[]);
     start_v8();
-    lock(&[]);
+    lock_after(closed);
     say("locked");
     drop(isolate());
     say("not noticed");
@@ -251,4 +256,22 @@ fn random_numbers_from_the_clock_are_noticed() {
     let End { stdout, stderr, .. } = end;
     assert_eq!(stdout, "locked\n");
     assert!(stderr.contains("path /dev/urandom;"), "{stderr}");
+}
+
+/// The lock does not close what V8 opened. Without the lock here: under it V8 cannot end its threads.
+fn leftovers(_: &[String]) {
+    close(&[]);
+    v8::V8::set_entropy_source(random);
+    start_v8();
+    assert_eq!(evaluate(&mut isolate(), "1 + 1").unwrap(), "2");
+    // SAFETY: no isolate is left. The threads of V8 are gone after this, so none is reading a file.
+    unsafe { v8::V8::dispose() };
+    v8::V8::dispose_platform();
+    // SAFETY: asks whether a descriptor is open, and changes nothing.
+    let open = (3..1024).filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0);
+    say(&format!("{:?}", open.collect::<Vec<_>>()));
+}
+
+fn v8_leaves_no_file_open() {
+    run("leftovers", &[]).assert_ok("[]\n");
 }

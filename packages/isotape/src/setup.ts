@@ -97,6 +97,9 @@ export class Setup implements ChildOwner {
     this.#child!.end();
   }
 
+  /** It is given no values. */
+  sharedBytesId(): undefined {}
+
   ending(): void {}
 
   gone(reason: string): void {

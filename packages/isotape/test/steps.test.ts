@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions } from "isotape";
+import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions, type SharedBytes } from "isotape";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { workers } from "./processes.ts";
@@ -15,6 +15,8 @@ const programs = [
   "export default (x) => 1",
   // It ends while an answer is on its way.
   "export default (_, host) => { host.large(); host.large(); host.large(); return host.now(); }",
+  // Shared bytes come with an answer, also after it was cancelled or beside others.
+  "export default async (_, host) => { await Promise.all([host.bytes(), host.bytes()]).catch(() => {}); return host.soon(); }",
   "export default (_, host) => host.never()", "export default (_, host) => host.soon()", "export default (_, host) => host.large()", "throw 1",
 ];
 
@@ -26,6 +28,8 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   const isBusy = !isHeavy && random.below(3) === 0;
   // Runs start from states that come and go, and setups have processes beside those of the runs.
   const hasStates = random.below(3) === 0;
+  // Runs are given shared bytes that come and go, in the input or by a host function.
+  const hasBytes = random.below(3) === 0;
   // Programs that ignore their stop, so their process takes no more runs and goes on for a second.
   let deaf = random.below(6) === 0 ? 2 : 0;
   const tenants = isHeavy ? 2 : isBusy ? 3 : 6;
@@ -37,7 +41,19 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     maxRunsPerTenant: random.pick([1, 2, 8]),
     idleProcessMs: random.pick([0, 20, 10_000]),
   });
-  const host = { now: () => 1, never: () => new Promise(() => {}), soon: () => sleep(random.below(8)), large: () => large };
+  const handles: SharedBytes[] = [];
+  const bytes = () => random.pick(handles.slice(-3));
+  const share = () => {
+    results.push(isotape.shareBytes(random.pick([large, large.subarray(0, 9)])).then(
+      (handle) => void handles.push(handle),
+      // While it closes, it still starts processes for the runs that wait, and we come from there.
+      (error) => void (error.code === "ISOTAPE_CLOSED" || seen.wrong.push(`shareBytes is rejected with ${error}`)),
+    ));
+  };
+  const host = {
+    now: () => 1, never: () => new Promise(() => {}), soon: () => sleep(random.below(8)), large: () => large,
+    bytes: () => [bytes(), bytes()],
+  };
   const results: Promise<unknown>[] = [];
   const controllers: AbortController[] = [];
   const environments: PreparedEnvironment[] = [];
@@ -73,7 +89,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     const options: RunOptions = {
       tenant: `tenant ${random.below(tenants)}`,
       code,
-      input: random.below(8) === 0 ? large : 0,
+      input: random.below(8) === 0 ? large : random.below(2) === 0 ? [bytes(), bytes()] : 0,
       host,
       limits: { heapMiB: random.pick([64, 64, 1024, 2048]), wallMs: isDeaf || code.includes("never") ? random.pick([20, 60]) : random.pick([20, 5000]) },
       signal,
@@ -90,6 +106,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   const inside = () => {
     if (random.below(3) > 0) return;
     if (hasStates && random.below(3) === 0) random.pick([() => prepare(), release])();
+    else if (hasBytes && random.below(3) === 0) random.pick([share, () => bytes()?.release()])();
     else if (random.below(2) === 0) cancel();
     else run(random.below(4));
   };
@@ -111,11 +128,14 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     prepare("globalThis.x = 1");
     await results[0];
   }
+  if (hasBytes) share();
   for (let i = 0; i < 60; i++) {
     if (random.below(3) === 0) cancel();
     else run();
     if (hasStates && random.below(12) === 0) prepare();
     if (hasStates && random.below(12) === 0) release();
+    if (hasBytes && random.below(8) === 0) share();
+    if (hasBytes && random.below(8) === 0) bytes()?.release();
     if (random.below(isHeavy ? 8 : 20) === 0) {
       const worker = workers()[0];
       if (worker !== undefined) {

@@ -2,18 +2,23 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
-use isotape_core::{Answer, Error, Input, Limits, Outlet, Program, Run, Setup, Snapshot, Text};
-use isotape_protocol::{
-    self as protocol, Code, FrameReader, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session, SetupLimits,
-    Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
+use isotape_core::{
+    Answer, Error, Input, Limits, Outlet, Program, Run, Setup, SharedBytes, SharedBytesById,
+    SharedBytesInParts, Snapshot, Text,
 };
+use isotape_protocol::{
+    self as protocol, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session,
+    SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
+};
+
+use isotape_sandbox::{Closed, close_inherited};
 
 use crate::end::{end, exit, say};
 use crate::outbox::Outbox;
@@ -94,7 +99,7 @@ impl Outlet for Line {
 }
 
 /// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
-pub type Lock = unsafe fn(&[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable>;
+pub type Lock = unsafe fn(Closed) -> Result<(), isotape_sandbox::Unavailable>;
 
 /// `shared` if tenants that do not trust each other share this process.
 pub fn serve(lock_down: Lock, shared: bool) -> ! {
@@ -104,19 +109,23 @@ pub fn serve(lock_down: Lock, shared: bool) -> ! {
             "this is a bug in isotape, please report it: {panic}"
         ))
     }));
-    isotape_core::start_v8(end);
     // SAFETY: the service gives descriptors 0 and 1 to this process for the protocol, and nothing
     // else here uses them.
     let (input, output) = unsafe { (File::from_raw_fd(0), File::from_raw_fd(1)) };
+    let errors = io::stderr();
+    // Before V8 starts its threads. They open files, and one closed under them would let them close shared
+    // bytes later that got its number.
+    // SAFETY: nothing here has opened a descriptor yet, and the process uses no other it was started with.
+    let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    isotape_core::start_v8(end);
     // The lock forbids this change later.
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
-    let errors = io::stderr();
-    // SAFETY: the process uses no other descriptors and no environment from here on. V8's threads
-    // and one of the core are the only others, and they do not either. Nothing made an io_uring, a shared mapping of a
-    // file or a thread with descriptors of its own.
-    let locked = unsafe { lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
+    // only others, and they do not either. Nothing made an io_uring, a shared mapping of a file or a
+    // thread with descriptors of its own.
+    let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
         .stack_size(64 * 1024)
@@ -187,6 +196,7 @@ const LARGEST_MESSAGE: u32 = 2032 << 20;
 /// Reads until the service closes the pipe. Never waits for a program.
 fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
     let mut objects = Objects::default();
+    let mut arriving = Arriving::default();
     let mut has_work = false;
     let mut has_setup = false;
     let mut reader = FrameReader::new(input);
@@ -198,7 +208,6 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
         };
         let checked = worker.lock().session.check(&header);
         match checked {
-            Ok(Kind::Bytes) => end(&not_yet("bytes")),
             Ok(kind) => {
                 // A setup has the process for itself: every program would start from what comes out of
                 // it, so no program may have been where it is made.
@@ -209,6 +218,20 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 }
                 has_work |= begins;
                 has_setup |= begins && is_setup;
+                if kind == Kind::Bytes {
+                    match arriving.take(&mut reader, &header) {
+                        Ok(None) => {}
+                        Ok(Some(bytes)) => {
+                            // Their body is not looked at.
+                            if let Err(violation) = worker.lock().session.receive(&header, &[]) {
+                                end(&violation.to_string());
+                            }
+                            objects.shared_bytes.insert(header.id, bytes);
+                        }
+                        Err(why) => end(&why),
+                    }
+                    continue;
+                }
             }
             Err(violation) => end(&violation.to_string()),
         }
@@ -253,7 +276,7 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 };
             }
             ToWorker::Answer { call, answer } => {
-                let answer = in_message(&body, answer);
+                let answer = in_message(&body, answer, &objects.shared_bytes);
                 if let Some(run) = worker.lock().runs.get(&id) {
                     run.answer(call, answer);
                 }
@@ -270,18 +293,62 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                     Err(error) => end(&format!("a setup could not start: {error}")),
                 };
             }
-            ToWorker::Bytes => unreachable!("refused at the header"),
+            ToWorker::Bytes => unreachable!("taken a frame at a time"),
         }
     }
 }
 
-fn not_yet(message: &str) -> String {
-    format!("not-supported: this version cannot take the message `{message}` yet")
+/// Shared bytes that have not come whole. They go from the pipe to where they belong, and are never in
+/// the memory of this process a second time as a whole.
+#[derive(Default)]
+struct Arriving {
+    parts: HashMap<u32, SharedBytesInParts>,
+    /// Room for a frame.
+    frame: Vec<u8>,
 }
 
-fn in_message(body: &Arc<Vec<u8>>, answer: protocol::Answer<'_>) -> Answer {
+impl Arriving {
+    /// Takes the payload of the frame `header`, the one `reader` is at. Gives the bytes once this was
+    /// their last frame, or why the process has to end.
+    fn take(
+        &mut self,
+        reader: &mut FrameReader<File>,
+        header: &Header,
+    ) -> Result<Option<SharedBytes>, String> {
+        let said = |error: Error| error.to_string();
+        // A whole message may come between the parts of another with its id, and is not one of them.
+        let parts = if header.offset == 0 {
+            SharedBytesInParts::new(header.total as usize).map_err(said)?
+        } else {
+            let parts = self.parts.remove(&header.id);
+            parts.expect("the first part is kept until the last one")
+        };
+        self.frame.resize(usize::from(u16::MAX), 0);
+        let frame = &mut self.frame[..header.length.into()];
+        reader
+            .read_exact(frame)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::UnexpectedEof => Violation::Truncated.to_string(),
+                _ => error.to_string(),
+            })?;
+        let parts = parts.append(frame).map_err(said)?;
+        if header.is_last() {
+            return parts.finish().map(Some).map_err(said);
+        }
+        self.parts.insert(header.id, parts);
+        Ok(None)
+    }
+}
+
+fn in_message(
+    body: &Arc<Vec<u8>>,
+    answer: protocol::Answer<'_>,
+    shared_bytes: &SharedBytesById,
+) -> Answer {
     match answer {
-        protocol::Answer::Value(value) => Answer::Value(Input::in_message(body, value.offset())),
+        protocol::Answer::Value(value) => {
+            Answer::Value(Input::in_message(body, value.offset()).shared_bytes(shared_bytes))
+        }
         protocol::Answer::Error { message, code } => Answer::Error {
             message: Text::in_message(body, message),
             code: match code {
@@ -299,11 +366,12 @@ fn in_message(body: &Arc<Vec<u8>>, answer: protocol::Answer<'_>) -> Answer {
 struct Objects {
     texts: HashMap<u32, Text>,
     states: HashMap<u32, Snapshot>,
+    shared_bytes: SharedBytesById,
 }
 
 impl Objects {
-    /// Keeps the object that `message` brings, or lets go of the one it releases. Other messages change
-    /// nothing.
+    /// Keeps the text or state that `message` brings, or lets go of the object it releases. Other
+    /// messages change nothing.
     ///
     /// # Safety
     ///
@@ -326,6 +394,7 @@ impl Objects {
             ToWorker::Release => {
                 self.texts.remove(&id);
                 self.states.remove(&id);
+                self.shared_bytes.remove(id);
             }
             _ => {}
         }
@@ -365,7 +434,7 @@ fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, objects: &Objects) -> Program
             host_calls: start.host_calls as usize,
             ..limits(&start.limits)
         })
-        .input(Input::in_message(body, start.input.offset()));
+        .input(Input::in_message(body, start.input.offset()).shared_bytes(&objects.shared_bytes));
     if let Some(environment) = &start.environment {
         program = program.snapshot(&objects.states[environment]);
     }
@@ -419,23 +488,30 @@ mod tests {
     #[test]
     fn what_is_released_is_not_kept() {
         let mut objects = Objects::default();
+        let bytes = SharedBytes::new(b"abc").unwrap();
+        objects.shared_bytes.insert(4, bytes);
         let mut take = |id, message: ToWorker<'_>, body: &Arc<Vec<u8>>| {
             // SAFETY: this process has just stored the only state there is.
             unsafe { objects.take(id, &message, body) }.unwrap();
-            (objects.texts.len(), objects.states.len())
+            let shared_bytes = objects.shared_bytes.len();
+            (objects.texts.len(), objects.states.len(), shared_bytes)
         };
         let (text, state) = (Arc::new(b"export default x".to_vec()), state());
         let kept: [Weak<_>; 2] = [Arc::downgrade(&text), Arc::downgrade(&state)];
-        assert_eq!(take(1, ToWorker::Text(Str::OneByte(&text)), &text), (1, 0));
-        assert_eq!(take(2, ToWorker::Environment, &state), (1, 1));
-        assert_eq!(take(3, ToWorker::Environment, &state), (1, 2));
+        assert_eq!(
+            take(1, ToWorker::Text(Str::OneByte(&text)), &text),
+            (1, 0, 1)
+        );
+        assert_eq!(take(2, ToWorker::Environment, &state), (1, 1, 1));
+        assert_eq!(take(3, ToWorker::Environment, &state), (1, 2, 1));
         drop((text, state));
 
         let nothing = Arc::default();
-        assert_eq!(take(2, ToWorker::Release, &nothing), (1, 1));
+        assert_eq!(take(2, ToWorker::Release, &nothing), (1, 1, 1));
         assert!(kept.iter().all(|body| body.upgrade().is_some()));
-        assert_eq!(take(3, ToWorker::Release, &nothing), (1, 0));
-        assert_eq!(take(1, ToWorker::Release, &nothing), (0, 0));
+        assert_eq!(take(3, ToWorker::Release, &nothing), (1, 0, 1));
+        assert_eq!(take(1, ToWorker::Release, &nothing), (0, 0, 1));
         assert!(kept.iter().all(|body| body.upgrade().is_none()));
+        assert_eq!(take(4, ToWorker::Release, &nothing), (0, 0, 0));
     }
 }
