@@ -7,6 +7,7 @@ import { ProtocolError } from "../../src/protocol/index.ts";
 import { findLongest, Kind, readCall, readEnded } from "../../src/protocol/messages.ts";
 import type { Longest } from "../../src/protocol/wire.ts";
 import { cases, type Random } from "./random.ts";
+import { assertSame } from "./same.ts";
 import { bodyOf, longBytes, writeWorkerValue } from "./worker-value.ts";
 
 const LONG = 64 * 1024;
@@ -95,7 +96,7 @@ test("a value arrives the same, however its message is cut", () => {
       // Tiny pieces at first only, or this takes for ever.
       let left = 100;
       const chunks = cutAt(bytes, () => 1 + random.below(left-- > 0 ? most : LONG));
-      assert.deepEqual(read(kind, chunks), value);
+      assertSame(read(kind, chunks), value);
     }
   }
 });
@@ -191,7 +192,7 @@ test("damaged messages with long bytes give the same with memory of their own as
     ])();
     const chunks = [...cutAt(wire(Kind.call, damaged), () => LONG)];
     const apart = outcome(chunks, new FrameReader(findLongest));
-    assert.deepEqual(apart, outcome(chunks, new FrameReader()));
+    assertSame(apart, outcome(chunks, new FrameReader()));
     seen[apart === "wrong" ? "wrong" : "value"]++;
   }
   assert.ok(seen.value > count / 10 && seen.wrong > count / 10, JSON.stringify(seen));
