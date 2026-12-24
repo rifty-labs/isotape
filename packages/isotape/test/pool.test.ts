@@ -12,7 +12,7 @@ import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
-import { groupOf, isKnown, until, workers } from "./processes.ts";
+import { endAll, groupOf, isKnown, until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
@@ -502,8 +502,7 @@ test("a run cancelled before its new process starts leaves one place, not two", 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 2 });
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
-  for (const worker of workers()) process.kill(worker, "SIGKILL");
-  await until(() => workers().length === 0);
+  await endAll();
   const both = [await held("f"), await held("g")];
   assert.equal(workers().length, 2);
   for (const { end } of both) end();
