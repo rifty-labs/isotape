@@ -6,13 +6,13 @@ type Message = { started: true } | { value: unknown } | { failed: string } | { c
 
 /**
  * A new worker for each program, with `resourceLimits`. Workers have no limit of time: a timer calls `terminate()`, and
- * counts from when the program starts, not from when the worker does.
+ * counts from when the program starts, not from when the worker does. Its file is a CommonJS one, which starts sooner.
  * Node's SECURITY.md: "Node.js trusts the code it is asked to run."
  */
 export const open = (): Candidate => ({
   run: ({ program, input, host, timeMs }) =>
     new Promise((resolve, reject) => {
-      const worker = new Worker(new URL("../inside/worker.js", import.meta.url), {
+      const worker = new Worker(new URL("../inside/worker.cjs", import.meta.url), {
         workerData: { program, input, host: Object.keys(host) },
         resourceLimits: { maxOldGenerationSizeMb: HEAP_MIB },
         env: {},

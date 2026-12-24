@@ -62,9 +62,15 @@ export async function open(): Promise<Candidate> {
         runtime.setInterruptHandler(() => Date.now() > deadline);
         const main = keep(vm.unwrapResult(vm.evalCode(`(${program})`)));
         const returned = keep(vm.unwrapResult(vm.callFunction(main, vm.undefined, given, functions)));
-        const settling = vm.resolvePromise(returned);
         runtime.executePendingJobs();
-        const value = keep(vm.unwrapResult(await settling));
+        // Its README has two ways to a promise's result. This one takes no turn of the event loop, but only once it is there.
+        const state = vm.getPromiseState(returned);
+        let value = returned;
+        if (state.type === "pending") {
+          const settling = vm.resolvePromise(returned);
+          runtime.executePendingJobs();
+          value = keep(vm.unwrapResult(await settling));
+        } else if (state.type === "rejected" || !state.notAPromise) value = keep(vm.unwrapResult(state));
         return { value: vm.dump(value), after };
       } catch (error) {
         after();

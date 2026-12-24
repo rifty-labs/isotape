@@ -42,9 +42,11 @@ export async function open(): Promise<Candidate> {
         let given = "inputs.input";
         if (input instanceof Uint8Array) {
           const parts = Math.ceil(input.length / PART);
-          for (let i = 0; i < parts; i++) {
-            await vm.filesystem.writeFile(`/workspace/input-${i}`, input.subarray(i * PART, (i + 1) * PART));
-          }
+          await Promise.all(
+            Array.from({ length: parts }, (_, i) =>
+              vm.filesystem.writeFile(`/workspace/input-${i}`, input.subarray(i * PART, (i + 1) * PART)),
+            ),
+          );
           given = `await import("node:fs").then(({ readFileSync }) => {
             const first = readFileSync("/workspace/input-0");
             if (${parts} === 1) return new Uint8Array(first.buffer, first.byteOffset, first.length);

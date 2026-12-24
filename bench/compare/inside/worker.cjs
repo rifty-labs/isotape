@@ -1,5 +1,5 @@
 // The harness's part inside a worker of Node.
-import { parentPort, workerData } from "node:worker_threads";
+const { parentPort, workerData } = require("node:worker_threads");
 
 const { program, input, host } = workerData;
 const answers = [];
@@ -9,9 +9,11 @@ const call = (name) => (value) =>
     parentPort.postMessage({ call: answers.push(resolve) - 1, name, with: value });
   });
 parentPort.postMessage({ started: true });
-try {
-  const value = await (0, eval)(`(${program})`)(input, Object.fromEntries(host.map((name) => [name, call(name)])));
-  parentPort.postMessage({ value });
-} catch (error) {
-  parentPort.postMessage({ failed: String(error) });
-}
+(async () => {
+  try {
+    const value = await (0, eval)(`(${program})`)(input, Object.fromEntries(host.map((name) => [name, call(name)])));
+    parentPort.postMessage({ value });
+  } catch (error) {
+    parentPort.postMessage({ failed: String(error) });
+  }
+})();

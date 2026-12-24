@@ -1,10 +1,12 @@
 // The harness's part inside a Deno process: takes one program from stdin, a line of JSON and maybe bytes after it, and
 // answers in lines of JSON. The program could write such lines itself; it can only spoil its own result.
 let rest = new Uint8Array();
+/** There is something to do besides reading. Before that, waiting for it is the quicker way. */
+let busy = false;
 
 /** Reads into `room`, and says how much came. */
 async function read(room) {
-  return (await Deno.stdin.read(room)) ?? Deno.exit(1);
+  return (busy ? await Deno.stdin.read(room) : Deno.stdin.readSync(room)) ?? Deno.exit(1);
 }
 
 async function line() {
@@ -34,6 +36,7 @@ if (bytes !== undefined) {
   rest = new Uint8Array();
 }
 
+busy = true;
 const answers = [];
 const call = (name) => (value) =>
   new Promise((resolve) => {

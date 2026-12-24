@@ -101,11 +101,6 @@ public final class Service {
     }
   }
 
-  static void close(Context context) {
-    context.leave();
-    context.close(true);
-  }
-
   static Result run(Job job) {
     // What happens to a program after its first turn: answers of the service, in the thread that runs it.
     var turns = new LinkedBlockingQueue<Runnable>();
@@ -125,8 +120,6 @@ public final class Service {
         .option("sandbox.MaxErrorStreamSize", "64KB")
         .build();
     boolean ended = false;
-    // Its documentation: entering once spares doing it for every call into the context.
-    context.enter();
     try {
       Value program = context.eval(sourceOf(job.program));
       boolean isBytes = Work.isBytes(job.input);
@@ -151,7 +144,7 @@ public final class Service {
       }
       var value = JsonParser.parseString(outcome.join());
       ended = true;
-      return new Result(value, () -> close(context));
+      return new Result(value, () -> context.close(true));
     } catch (PolyglotException error) {
       throw new Failed(error.getMessage());
     } catch (java.util.concurrent.CompletionException error) {
@@ -159,7 +152,7 @@ public final class Service {
     } catch (InterruptedException error) {
       throw new Failed("interrupted");
     } finally {
-      if (!ended) close(context);
+      if (!ended) context.close(true);
     }
   }
 
