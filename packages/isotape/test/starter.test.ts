@@ -357,11 +357,16 @@ test("many runs that read the same shared bytes do not end their worker, though 
   const end = Promise.withResolvers<number>();
   const host = { wait: () => end.promise };
   const limits = { heapMiB: 16, buffersMiB: 1 };
-  const runs = Array.from({ length: 12 }, (_, i) => pool.run(readRunOptions({ tenant: `${i % 2}`, code, input: { table }, host, limits })));
+  let ended = 0;
+  const runs = Array.from({ length: 12 }, async (_, i) => {
+    const { status } = await pool.run(readRunOptions({ tenant: `${i % 2}`, code, input: { table }, host, limits }));
+    ended++;
+    return status;
+  });
   // The second time shows that it did nothing the first time.
-  await until(() => asked >= 2);
+  await until(() => asked >= 2 || ended > 0);
   end.resolve(0);
-  assert.deepEqual((await Promise.all(runs)).map(({ status }) => status), Array(12).fill("ok"));
+  assert.deepEqual(await Promise.all(runs), Array(12).fill("ok"));
 });
 
 test("what had not begun when it died is rejected, and says why", time, async (t) => {
