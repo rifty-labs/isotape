@@ -257,91 +257,62 @@ function besideFirst<R extends Work, P extends Place>(
 }
 
 /**
- * The worn-out processes that have to make room now: all places are taken, and runs of other tenants wait for one.
- * From then on they have seconds left, not all the time of their runs. Without this a tenant could wear out one process
+ * The worn-out processes that have to make room now, because a run of another tenant needs a place. From
+ * then on they have seconds left, not all the time of their runs. Without this a tenant could wear out one process
  * after another, keep a long run in each, and so hold every place for as long as its limits allow.
  *
  * That is never taken back, whoever comes, ends or is cancelled later: else something that happens again and again could
- * put it off for ever. So each tenant that waits for a place has one that comes free, from the start, and not one after
- * the other: one that comes free anyway, or that of a worn-out process. In a shared process one place is for all.
+ * put it off for ever.
  *
- * Nobody's own runs are ended for its next one, which waits for them. But if a place its own next run would get is
- * needed for one behind it, both need one.
+ * It is all of them, unless enough places are free or come free anyway for the one that waits and those ahead of it.
+ * Who gets which is for `nextStep` to say, and depends on what ends first. A rule that spares some has to foresee that, and where it is
+ * wrong somebody waits for one process after the other.
  *
- * To be asked again until there is none: a tenant may need another place now that its own one goes to one ahead of it.
+ * In a shared process one place is for all, so it is one: the first to be idle of those without a run of the tenant that
+ * waits. Nobody's own runs are ended if only the next one of the same tenant waits.
  */
 export function toMakeRoom<R extends Work, P extends Place>(
   rules: Rules,
-  { line, tenants, open }: Waiting<R, P>,
-  processes: Iterable<P> & { readonly size: number },
+  { line, open }: Waiting<R, P>,
+  processes: Iterable<P>,
 ): P[] {
-  if (hasAlwaysPlace(rules) || line.size === 0 || processes.size < rules.maxProcesses) return [];
+  if (hasAlwaysPlace(rules) || line.size === 0) return [];
   if (rules.shared && open.get("") !== undefined) return [];
-  let places = 0;
-  /** Those that come free, and are for nobody yet. */
-  let free = 0;
-  /** Who has a run in one of them. */
-  const going = new Set<string>();
+  /** Places that are free, or will be within seconds. */
+  let coming = rules.maxProcesses;
+  /** Whose runs are still at work in a process that takes no more. Their next ones wait for that. */
+  const leaving = new Set<string>();
   const worn: P[] = [];
   for (const process of processes) {
-    if (process.successor !== undefined) continue;
-    places++;
-    if (process.idle || process.isEnding) free++;
-    else if (process.leavingSince < Infinity) {
-      free++;
-      going.add(process.domain);
-    } else if (process.isWornOut) worn.push(process);
+    if (process.idle || process.isEnding) continue;
+    if (process.isLeaving) leaving.add(process.domain);
+    if (process.leavingSince < Infinity) continue;
+    coming--;
+    if (process.isWornOut) worn.push(process);
   }
-  if (worn.length === 0 || places < rules.maxProcesses) return [];
-  const mayStart = ({ next, running }: Tenant<R>) => next !== undefined && running < rules.maxRunsPerTenant;
+  if (worn.length === 0) return [];
   if (rules.shared) {
-    if (free > 0) return [];
-    for (const tenant of line) {
-      if (!mayStart(tenant)) continue;
-      const one = firstIdle(worn.filter(({ runs }) => hasOthers(runs, tenant.name)))[0];
-      if (one !== undefined) return [one];
+    if (coming > 0) return [];
+    for (const { name, running } of line) {
+      if (running >= rules.maxRunsPerTenant) continue;
+      const others = worn.filter(({ runs }) => !hasRun(runs, name));
+      if (others.length > 0) return [others.reduce((a, b) => (busyUntil(b) < busyUntil(a) ? b : a))];
     }
     return [];
   }
-  // First those whose place is not for the next run of their own tenant.
-  const isForOwn = ({ domain }: P) => {
-    const owner = tenants.get(domain);
-    return owner !== undefined && mayStart(owner) && open.get(domain) === undefined;
-  };
-  const others = [...firstIdle(worn.filter((one) => !isForOwn(one))), ...firstIdle(worn.filter(isForOwn))].values();
-  const staying = new Set(worn.map(({ domain }) => domain));
-  /** Who waits for one of these, and is ahead of the one looked at. */
-  const ahead = new Set<string>();
-  const needed: P[] = [];
-  for (const tenant of line) {
-    if (!mayStart(tenant)) continue;
-    const { name } = tenant;
-    const process = open.get(name);
-    if (process !== undefined) {
-      // It waits for a run to end, and has its place.
-      if (process.idle && free > 0) free--;
-    } else if (free > 0 && (going.has(name) || !staying.has(name))) free--;
-    else if (staying.has(name)) ahead.add(name);
-    else {
-      let one: P | undefined;
-      do {
-        one = others.next().value;
-        if (one === undefined) return needed;
-        needed.push(one);
-        // If this place goes to its own tenant, ahead of this one, it takes one more.
-      } while (ahead.delete(one.domain));
-    }
+  let waiting = 0;
+  for (const { name, running } of line) {
+    if (open.get(name)?.idle === false) continue;
+    // Also one that waits for its own runs to end: it may take a place before those behind it.
+    waiting++;
+    // With an idle process it needs another one if those ahead take that.
+    if (waiting > coming && running < rules.maxRunsPerTenant && !leaving.has(name)) return worn;
   }
-  return needed;
+  return [];
 }
 
-function firstIdle<P extends Place>(processes: readonly P[]): P[] {
-  const all = processes.map((process) => ({ process, until: busyUntil(process) }));
-  return all.sort((a, b) => a.until - b.until).map(({ process }) => process);
-}
-
-function hasOthers(runs: Iterable<Work>, tenant: string): boolean {
-  for (const { request } of runs) if (request.tenant !== tenant) return true;
+function hasRun(runs: Iterable<Work>, tenant: string): boolean {
+  for (const { request } of runs) if (request.tenant === tenant) return true;
   return false;
 }
 

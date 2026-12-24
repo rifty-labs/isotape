@@ -207,32 +207,27 @@ export function broken(pool: Pool): string[] {
 }
 
 /**
- * Whether places come free for all that wait for one, as far as worn-out processes can give them. For a pool in which
- * nothing can start. Apart from `toMakeRoom`: by counting, and not by who gets which.
+ * Whether there are places for all that need one, or will be within seconds, as far as worn-out processes hold them. For a
+ * pool in which nothing can start.
  */
 export function hasRoomToCome<R extends Work, P extends Place>(
   { maxRuns, maxProcesses, maxRunsPerTenant, shared }: Rules,
   { tenants, open }: Turns<R, P>,
   processes: readonly P[],
 ): boolean {
-  const places = processes.filter(({ successor }) => successor === undefined);
-  const busy = places.filter(({ idle, isEnding }) => !idle && !isEnding);
+  const busy = processes.filter(({ idle, isEnding }) => !idle && !isEnding);
   const staying = busy.filter(({ leavingSince }) => leavingSince === Infinity);
   const worn = staying.filter(({ isWornOut }) => isWornOut);
-  const coming = places.length - staying.length;
-  const waiting = [...tenants.values()]
-    .filter(({ name, next, running }) => next !== undefined && running < maxRunsPerTenant && !open.has(shared ? "" : name))
-    .sort((a, b) => a.turn - b.turn);
+  const waiting = [...tenants.values()].filter(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
   // With more processes than runs, one that waits has a place, and waits for a run to end.
-  if (places.length < maxProcesses || maxProcesses > maxRuns) return true;
+  if (maxProcesses > maxRuns) return true;
   if (shared) {
-    const isHeld = waiting.some(({ name }) => worn.some(({ runs }) => [...runs].some(({ request }) => request.tenant !== name)));
-    return coming > 0 || !isHeld;
+    const isHeld = waiting.some(({ name }) => worn.some(({ runs }) => [...runs].every(({ request }) => request.tenant !== name)));
+    return staying.length < maxProcesses || open.has("") || !isHeld;
   }
-  // One whose last process stays waits for that, and one whose last process goes gets a place like all others.
-  const needy = waiting.filter(({ name }) => !staying.some(({ domain }) => domain === name));
-  const last = needy.findLastIndex(({ name }) => !busy.some(({ domain }) => domain === name));
-  return worn.length === 0 || coming > last;
+  // The others wait for their own.
+  const needy = waiting.filter(({ name }) => !busy.some(({ domain }) => domain === name));
+  return worn.length === 0 || maxProcesses - staying.length >= needy.length;
 }
 
 function isLeftOver({ state: { users, isReleased, isHeld }, holders }: State): boolean {

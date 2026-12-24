@@ -212,21 +212,18 @@ class Round {
     const needed = toMakeRoom(this.rules, this.turns, new Set(this.processes));
     if (needed.length === 0) return false;
     const { shared, maxProcesses } = this.rules;
-    const places = this.processes.filter(({ successor }) => successor === undefined);
-    assert.ok(places.length >= maxProcesses, "a process has to make room, and there may be more");
+    const staying = this.processes.filter(({ idle, isEnding, leavingSince }) => !idle && !isEnding && leavingSince === Infinity);
+    const left = maxProcesses - staying.length;
+    assert.ok(left < (shared ? 1 : this.waits.size), "a process has to make room, and there is a place for each that waits");
     const waiting = this.tenants().filter(({ isAtMost, process }) => !isAtMost && (process === undefined || process.idle));
-    const isForOwn = ({ domain }: Process) => waiting.some(({ name, process }) => name === domain && process === undefined);
+    const isForOthers = ({ runs }: Process) => waiting.some(({ name }) => runs.every(({ request }) => request.tenant !== name));
+    if (shared) assert.ok(needed.length === 1 && isForOthers(needed[0]!), "in a shared process one is enough, without a run of the one that waits");
+    else assert.ok(needed.some(isForOthers), "a process has to make room for the next run of its own tenant");
     for (const process of needed) {
       assert.ok(process.isWornOut && !process.idle && process.leavingSince === Infinity, "one has to make room that does already, or need not");
-      const isForOthers = waiting.some((asks) => asks.process === undefined && process.runs.some(({ request }) => request.tenant !== asks.name));
-      assert.ok(isForOthers, "a process has to make room for its own tenant");
       process.leavingSince = this.now;
     }
     this.checkEnds();
-    const spared = places.filter((one) => one.isWornOut && one.leavingSince === Infinity);
-    if (!shared && needed.some(isForOwn)) assert.ok(spared.every(isForOwn), "one has to make room whose tenant would get the place, and another one need not");
-    const coming = places.filter(({ idle, isEnding, leavingSince }) => idle || isEnding || leavingSince < Infinity);
-    assert.ok(coming.length <= (shared ? 1 : waiting.length), "more processes make room than tenants wait");
     return true;
   }
 
@@ -237,7 +234,7 @@ class Round {
     const isFull = places.length >= this.rules.maxProcesses && places.every(({ idle, isEnding }) => !idle && !isEnding);
     const isHeld = tenants.some(({ name, process, isAtMost, isStuck }) => {
       if (process !== undefined || isAtMost || (isStuck && !this.rules.shared)) return false;
-      return places.some(({ isWornOut, runs }) => isWornOut && runs.some(({ request }) => request.tenant !== name));
+      return places.some(({ isWornOut, runs }) => isWornOut && runs.every(({ request }) => request.tenant !== name));
     });
     if (!isFull || !isHeld) this.heldSince = undefined;
     else assert.ok(this.now - (this.heldSince ??= this.now) <= LATE + MOMENT, "others hold the places for too long");
@@ -575,8 +572,13 @@ test("of several that are leaving, one stays for their tenant, also if the first
   assert.equal(round.waiting.length, 4);
 });
 
-/** A pool in which every process is worn out, with a run of each of these tenants and its wall limit. Then these wait. */
-function wornOut(rules: Rules, processes: readonly (readonly (readonly [tenant: string, wallMs: number])[])[], waiting: readonly string[]) {
+/** A pool in which each of these processes is worn out, with a run of each of these tenants and its wall limit. Then these wait. */
+function wornOut(
+  rules: Rules,
+  processes: readonly (readonly (readonly [tenant: string, wallMs: number])[])[],
+  waiting: readonly string[],
+  idle: readonly string[] = [],
+) {
   const round = new Round(1, rules);
   const make = (tenant: string, wallMs: number): Run => {
     const request = { tenant, limits: { heapMiB: 300, wallMs } };
@@ -594,6 +596,12 @@ function wornOut(rules: Rules, processes: readonly (readonly (readonly [tenant: 
     round.processes.push(process);
     return process;
   });
+  for (const tenant of idle) {
+    const process = new Process(tenant, 0, 0);
+    process.isReady = true;
+    round.processes.push(process);
+    round.turns.open.set(tenant, process);
+  }
   for (const tenant of waiting) round.queue(make(tenant, 1000));
   round.makeRoom();
   return { round, all, since: () => all.map(({ leavingSince }) => leavingSince) };
@@ -614,7 +622,7 @@ test("a process that has to make room has its 10 seconds once, whatever ends mea
 
 test("in a shared process too: a run that ends does not give the time of the others to another process", () => {
   const rules = { maxRuns: 5, maxRunsPerTenant: 2, maxProcesses: 2, shared: true };
-  const { round, all, since } = wornOut(rules, [[["a", 50_000], ["b", 50_000]], [["d", 60_000]]], ["a", "c"]);
+  const { round, all, since } = wornOut(rules, [[["a", 50_000], ["b", 50_000]], [["d", 60_000]]], ["c"]);
   assert.deepEqual(since(), [0, Infinity]);
   round.now = 9000;
   round.leavePlace(all[0]!.runs[1]!, all[0]!);
@@ -622,63 +630,104 @@ test("in a shared process too: a run that ends does not give the time of the oth
   assert.deepEqual(since(), [0, Infinity]);
 });
 
-test("no process makes room whose own tenant would get it, while there is another one", () => {
-  for (const order of ["abc", "cba", "bca"]) {
-    const rules = { maxRuns: 32, maxRunsPerTenant: 8, maxProcesses: 3, shared: false };
-    const { all } = wornOut(rules, [...order].map((tenant) => [[tenant, 50_000]]), ["a", "b", "x"]);
-    assert.deepEqual(all.filter(({ leavingSince }) => leavingSince === 0).map(({ domain }) => domain), ["c"], order);
+test("all worn-out processes make room if a run of another tenant needs a place", () => {
+  const rules = { maxRuns: 32, maxRunsPerTenant: 8, maxProcesses: 3, shared: false };
+  const processes = [[["a", 50_000]], [["b", 60_000]], [["a", 70_000]]] as const;
+  for (const waiting of [["x"], ["a", "x"], ["x", "a"], ["a", "b", "x"]]) {
+    assert.deepEqual(wornOut(rules, processes, waiting).since(), [0, 0, 0], waiting.join());
   }
-  // Else both: the tenant ahead gets the first place.
-  const rules = { maxRuns: 32, maxRunsPerTenant: 8, maxProcesses: 2, shared: false };
-  const { since } = wornOut(rules, [[["a", 50_000]], [["a", 60_000]]], ["a", "x"]);
-  assert.deepEqual(since(), [0, 0]);
+  // These wait for their own runs. If one ahead of another tenant could keep a place like this, it would be for ever.
+  for (const waiting of [["a"], ["b"], ["a", "b"]]) {
+    assert.deepEqual(wornOut(rules, processes, waiting).since(), [Infinity, Infinity, Infinity], waiting.join());
+  }
 });
 
-test("a run that waits for more than a place counts too, one whose tenant is at its maximum does not", () => {
+test("in a shared process it is the first to be idle of those without a run of the tenant that waits", () => {
+  const rules = { maxRuns: 6, maxRunsPerTenant: 4, maxProcesses: 2, shared: true };
+  const both = [["a", 50_000], ["b", 50_000]] as const;
+  assert.deepEqual(wornOut(rules, [[["a", 50_100]], [["b", 50_000]]], ["x"]).since(), [Infinity, 0]);
+  assert.deepEqual(wornOut(rules, [[["a", 50_000]], [["b", 60_000]]], ["a"]).since(), [Infinity, 0]);
+  assert.deepEqual(wornOut(rules, [both, [["b", 60_000]]], ["a"]).since(), [Infinity, 0]);
+  assert.deepEqual(wornOut(rules, [both, both], ["a", "b"]).since(), [Infinity, Infinity]);
+  assert.deepEqual(wornOut(rules, [both, both], ["a", "x"]).since(), [0, Infinity]);
+  assert.deepEqual(wornOut(rules, [both], ["x"]).since(), [Infinity], "there may be one more");
+});
+
+test("a tenant at its maximum needs no place, and one that needs one does also if it waits for a run to end", () => {
   const rules = { maxRuns: 2, maxRunsPerTenant: 1, maxProcesses: 2, shared: false };
   const processes = [[["a", 50_000]], [["b", 60_000]]] as const;
-  assert.deepEqual(wornOut(rules, processes, ["x"]).since(), [0, Infinity]);
   assert.deepEqual(wornOut(rules, processes, ["a"]).since(), [Infinity, Infinity]);
+  assert.deepEqual(wornOut(rules, processes, ["x"]).since(), [0, 0]);
+  assert.deepEqual(wornOut({ ...rules, shared: true }, processes, ["a"]).since(), [Infinity, Infinity]);
   assert.deepEqual(wornOut({ ...rules, shared: true }, processes, ["x"]).since(), [0, Infinity]);
-  assert.deepEqual(wornOut({ ...rules, shared: true }, [processes[0]], ["x"]).since(), [Infinity]);
 });
 
-test("nobody's runs are ended for the next one of the same tenant", () => {
-  for (const shared of [false, true]) {
-    const rules = { maxRuns: 4, maxRunsPerTenant: 4, maxProcesses: 2, shared };
-    const own = [[["a", 50_000]], [["a", 60_000]]] as const;
-    assert.deepEqual(wornOut(rules, own, ["a"]).since(), [Infinity, Infinity]);
-    assert.equal(wornOut(rules, own, ["x"]).since()[0], 0);
-  }
-  // In a shared process: that of others, though its own would be idle first.
-  const rules = { maxRuns: 4, maxRunsPerTenant: 4, maxProcesses: 2, shared: true };
-  assert.deepEqual(wornOut(rules, [[["a", 50_000]], [["b", 60_000]]], ["a"]).since(), [Infinity, 0]);
-});
-
-test("an idle process is no place for others if its own tenant is ahead, and waits only for a run to end", () => {
+test("no worn-out process has to make room while a place comes free for each that waits", () => {
   const rules = { maxRuns: 2, maxRunsPerTenant: 2, maxProcesses: 2, shared: false };
-  for (const [first, second, since] of [["a", "x", 0], ["x", undefined, Infinity]] as const) {
-    const { round, all } = wornOut(rules, [[["b", 50_000], ["b", 50_000]]], []);
-    const idle = new Process("a", 0, 0);
-    idle.isReady = true;
-    round.processes.push(idle);
-    round.turns.open.set("a", idle);
-    for (const tenant of [first, second]) if (tenant !== undefined) round.come(tenant);
+  const processes = [[["b", 50_000], ["b", 50_000]]] as const;
+  assert.deepEqual(wornOut(rules, processes, ["x"], ["a"]).since(), [Infinity]);
+  assert.deepEqual(wornOut(rules, processes, ["a"], ["a"]).since(), [Infinity]);
+  // The idle process is for one of them.
+  assert.deepEqual(wornOut(rules, processes, ["a", "x"], ["a"]).since(), [0]);
+  assert.deepEqual(wornOut(rules, processes, ["x", "a"], ["a"]).since(), [0]);
+});
+
+/** By what becomes of it, and not by who has to make room. */
+test("10 seconds later each tenant that needed a place has one, as far as worn-out processes held them", () => {
+  const { count, random } = cases(20_000);
+  let waited = 0;
+  for (let i = 0; i < count; i++) {
+    const maxProcesses = 1 + random.below(4);
+    const rules = { maxRuns: maxProcesses + random.below(4), maxRunsPerTenant: 1 + random.below(3), maxProcesses, shared: false };
+    const round = new Round(random.below(2 ** 31), rules);
+    const name = () => `t${random.below(5)}`;
+    for (let left = maxProcesses; left > 0; left--) {
+      const tenant = name();
+      const process = new Process(tenant, 0, 0);
+      process.isReady = true;
+      const kind = random.below(8);
+      const isOpen = kind < 2 && !round.turns.open.has(tenant);
+      for (let runs = 1 + random.below(2); runs > 0; runs--) {
+        if (round.running(tenant) >= rules.maxRunsPerTenant || round.turns.running >= rules.maxRuns) break;
+        const request = { tenant, limits: { heapMiB: 300, wallMs: 50_000 + random.below(1000) } };
+        const run = { order: round.came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed: 0 };
+        round.turns.wait(run);
+        round.turns.started(run);
+        process.runs.push(run);
+      }
+      if (process.idle && (round.turns.open.has(tenant) || !isOpen)) continue;
+      if (isOpen) round.turns.open.set(tenant, process);
+      else if (kind === 2) process.leavingSince = 0;
+      else process.isWornOut = true;
+      round.processes.push(process);
+    }
+    for (let runs = 1 + random.below(6); runs > 0; runs--) round.come(name());
     round.settle();
-    assert.equal(all[0]!.leavingSince, since);
+    const needy = new Set(round.waiting.map(({ request }) => request.tenant));
+    for (const { domain, idle } of round.processes) if (!idle) needy.delete(domain);
+    for (const tenant of needy) if (round.running(tenant) >= rules.maxRunsPerTenant) needy.delete(tenant);
+    waited += needy.size;
+    const first = new Set(round.waiting);
+    round.now = LATE;
+    for (const process of round.processes.filter(({ leavingSince }) => leavingSince === 0)) {
+      round.end(process);
+      round.settle();
+      round.lose(process);
+      round.settle();
+    }
+    const isAgain = round.processes.some(({ isWornOut, leavingSince }) => isWornOut && leavingSince === LATE);
+    const still = round.waiting.filter((run) => first.has(run) && needy.has(run.request.tenant) && !round.turns.open.has(run.request.tenant));
+    // Else one that still waits has a place, and waits for a run to end.
+    const isFull = round.processes.filter(({ idle, isEnding }) => !idle && !isEnding).length >= maxProcesses;
+    if (isAgain && isFull) assert.deepEqual(still.map(({ request }) => request.tenant), [], `round ${i}: they wait for one process after the other`);
   }
+  assert.ok(waited > count / 4);
 });
 
 test("a tenant whose process is worn out gets the place of an idle one, if there is always a place for all", () => {
   for (const [maxRuns, starts] of [[2, true], [3, false]] as const) {
     const rules = { maxRuns, maxRunsPerTenant: 2, maxProcesses: 3, shared: false };
-    const { round, all } = wornOut(rules, [[["a", 50_000]]], []);
-    for (const tenant of ["b", "c"]) {
-      const idle = new Process(tenant, 0, 0);
-      idle.isReady = true;
-      round.processes.push(idle);
-      round.turns.open.set(tenant, idle);
-    }
+    const { round, all } = wornOut(rules, [[["a", 50_000]]], [], ["b", "c"]);
     round.come("a");
     round.settle();
     // Else it could take the places of all others, one after another, and each would have to wait for 10 seconds.

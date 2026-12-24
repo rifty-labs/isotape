@@ -384,11 +384,13 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
         return;
       }
       assert.equal(all().length, held);
-      const [first, ...others] = old.filter(({ leavingSince }) => leavingSince < Infinity);
-      assert.ok(first !== undefined && others.length === 0);
+      // In a shared process one place is for all.
+      const going = old.filter(({ leavingSince }) => leavingSince < Infinity);
+      const [first] = going;
+      assert.ok(first !== undefined && going.length === (placement === "shared-process" ? 1 : held));
       const look = (ms: number) => old.forEach((process) => (process.check(first.leavingSince + ms), process.check(first.leavingSince + ms + 600)));
       look(9_000);
-      assert.equal(first.isEnding, false);
+      assert.ok(going.every(({ isEnding }) => !isEnding));
       look(10_100);
       const result = await runs[old.indexOf(first)]!;
       assert.ok(result.status === "lost");
@@ -397,7 +399,7 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
         "isotape ended the worker process. Programs had left too much in it, and a run of another tenant waited for its place.",
       );
       await until(() => all().some(({ runs }) => [...runs].some(({ request }) => request.tenant === "b")));
-      assert.deepEqual(old.filter((process) => pool.state.processes.has(process)), old.filter((process) => process !== first));
+      assert.deepEqual(old.filter((process) => pool.state.processes.has(process) && !process.isEnding), old.filter((process) => !going.includes(process)));
     });
   }
 }
