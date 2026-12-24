@@ -20,7 +20,7 @@
 ;    from the start, by which `check.rs` tries the lock, `97` and `133`, which end nothing, and what has another
 ;    word than `syscall-unix`, `syscall-mach` or `syscall-mig`.
 ; 2. Look what an owned process could do with it. Add it with a reason, or refuse it without the signal as
-;    `socket` is, if the library does well with an error.
+;    `sendto` is, if the library does well with an error.
 ; 3. A name that older versions do not know goes into `(when (defined? 'name) ...)`.
 ; 4. Add a test that makes the call to `tests/promises/macos.rs`. The tests there that try each number turn red if
 ;    one is open that is in none of their lists.
@@ -42,9 +42,6 @@
 
 ; A thread gives itself a name.
 (allow process-info-setcontrol (target self))
-; `lock_down` looks which connections the system's library has opened during the lock. The list needs
-; both.
-(allow process-info-pidinfo process-info-pidfdinfo (target self))
 ; V8 asks how many processors there are, and how fast the clock that counts for it is.
 (allow sysctl-read (sysctl-name "hw.ncpu" "hw.cpufrequency_compat"))
 
@@ -69,8 +66,8 @@
   ; Who am I, and what is allowed above.
   SYS_getpid SYS_issetugid SYS_sysctl SYS_sysctlbyname SYS_proc_info
   SYS_exit))
-; The C library complains to the system's log by these calls, for example about memory, and does well with an
-; error. The signal would end an honest worker for the complaint.
+; Only an error for these two. The C library complains to the system's log by `sendto`, for example about
+; memory: the signal would end an honest worker for the complaint. `check.rs` tries the lock out by `socket`.
 (deny syscall-unix (syscall-number SYS_socket SYS_sendto))
 
 ; Calls into the Mach part of the kernel, all about this process.

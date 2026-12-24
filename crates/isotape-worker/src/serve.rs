@@ -151,8 +151,8 @@ pub fn serve(lock_down: Lock, whom: For) -> ! {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
     // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
-    // only others, and they do not either. Nothing made an io_uring, a shared mapping of a file or a
-    // thread with descriptors of its own.
+    // only others, and they do not either. Nothing here uses a socket but the kept descriptors, which stay
+    // open. Nothing made an io_uring, a shared mapping of a file or a thread with descriptors of its own.
     let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())

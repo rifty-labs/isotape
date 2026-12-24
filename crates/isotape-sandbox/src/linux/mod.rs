@@ -47,7 +47,7 @@ pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unav
 }
 
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<(), Unavailable> {
     let failed = |what| move |error| Unavailable::Setting { what, error };
 
     // Through the thread that asks for it the kernel ties the process to its parent, below.
