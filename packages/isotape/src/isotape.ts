@@ -1,5 +1,6 @@
 import { workerBinary } from "./binary.ts";
 import type { PreparedEnvironment } from "./environment.ts";
+import { Keeper } from "./kept.ts";
 import { checkNode } from "./node.ts";
 import { copyBytes, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
 import { Pool } from "./pool.ts";
@@ -13,7 +14,11 @@ export class Isotape {
 
   constructor(options: IsotapeOptions = {}) {
     checkNode();
-    this.#pool = new Pool(readPoolOptions(options), new Starter(workerBinary()));
+    const poolOptions = readPoolOptions(options);
+    const { cacheDirectory } = poolOptions;
+    const worker = workerBinary();
+    const keeper = cacheDirectory === undefined ? undefined : new Keeper(cacheDirectory, worker);
+    this.#pool = new Pool(poolOptions, new Starter(worker), keeper);
   }
 
   /** Resolves with whatever happens to the program. Rejects with an `IsotapeError` if nothing of it ran. */

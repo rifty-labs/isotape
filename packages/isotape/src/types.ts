@@ -19,7 +19,7 @@ export interface IsotapeOptions {
   readonly maxProcesses?: number;
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
-  /** A directory to keep prepared environments in between service starts. Default: not kept. */
+  /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
 }
 
