@@ -169,19 +169,28 @@ test("`hostErrors` has the first 16", time, async (t) => {
 
 test("a function that never answers is named when the limit is reached, and learns of the end", time, async (t) => {
   const { run } = open(t);
-  let signal: AbortSignal | undefined;
-  const result = await run("a", {
-    code: "export default async (_, host) => { await host.quick(); host.slow(); host.slow(); await host.slower(); }",
-    limits: { wallMs: 1_000 },
-    host: {
-      quick: () => 1,
-      slow: (_, context) => new Promise(() => (signal = context.signal)),
-      slower: () => new Promise(() => {}),
-    },
-  });
-  assert.ok(result.status === "limit" && result.limit === "wall", JSON.stringify(result));
-  assert.deepEqual(result.waitingFor, ["slow", "slower"]);
-  assert.equal(signal!.aborted, true);
+  for (const [limit, limits, first, last] of [
+    ["cpu", { cpuMs: 100 }, "await host.quick();", "host.slower(); for (;;);"],
+    ["wall", { wallMs: 1_000 }, "", "await host.slower();"],
+  ] as const) {
+    const called = new Set<string>();
+    const signals: AbortSignal[] = [];
+    const never = (name: string) => (_: unknown, { signal }: { signal: AbortSignal }) => {
+      called.add(name);
+      signals.push(signal);
+      return new Promise(() => {});
+    };
+    const result = await run("a", {
+      code: `export default async (_, host) => { ${first} host.slow(); host.slow(); ${last} }`,
+      limits,
+      host: { quick: () => 1, slow: never("slow"), slower: never("slower") },
+    });
+    assert.ok(result.status === "limit" && result.limit === limit, JSON.stringify(result));
+    assert.deepEqual(result.waitingFor, [...called]);
+    // On a busy machine the wall time can be over before the calls. Processor time cannot.
+    if (limit === "cpu") assert.deepEqual(result.waitingFor, ["slow", "slower"]);
+    assert.ok(signals.every(({ aborted }) => aborted));
+  }
 });
 
 test("what a function does after the end of the run goes nowhere", time, async (t) => {

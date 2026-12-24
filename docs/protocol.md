@@ -68,7 +68,8 @@ nobody has written to costs next to nothing.
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; wall and processor time in milliseconds, two doubles |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
-| 22 | `back` | run | |
+| 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts |
+| 23 | `back` | run | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -86,11 +87,15 @@ string, or `2` and a double. The outcomes:
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
-sends more. Greeting and version keep their place in every future version, so that two releases that
+sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
+and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
 If `hello` does not come within about 30 seconds of its start, the
-service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
+does so after about 5 seconds, and the runs go to a process started for them. They do that only if it never said `hello`:
+what comes after that, also `unavailable`, may come from a program that owns the process. Both times count from when the starter
+says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
@@ -192,6 +197,14 @@ are no protection.
 - A message that names an object goes after the one that brought it.
 - `release` goes after every message that names the object.
 
+**Answers wait in the service.** The worker reads on whatever its programs do, and a program that computes takes no
+answers. No limit of the run counts those that wait beside it, and in a shared process they would take the memory of all
+tenants. So the service sends a run no more answers while 4 MiB of them were sent and not `taken`; the last one may go
+beyond. The rest wait in the order the host functions finished, and a call whose answer waits is still in flight. The
+worker says `taken` once a program was given 2 MiB, so a run whose answers have less than that in all never causes this message. What it has not
+said is always less than the window: the next answer never waits for a word that does not come. The window is each run's
+own, and nobody else waits for it. When the run is cancelled or has ended, what waits is dropped.
+
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
 Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
 What waits before that can still be overtaken.
@@ -202,9 +215,9 @@ What each side holds the other to, before it acts on a message:
 |---|---|
 | `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole; for `back`, of none whose thread went on |
 | `unknown-call` | the run was not given that function |
-| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
+| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -484,6 +497,8 @@ On top of that:
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
 - **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
   that goes along. Both only up to 4096 bytes.
+- **An answer that waits in the service** is copied once more if the buffer it was written into is more than an eighth
+  longer: a small one, which shares its buffer with others, and a large one whose buffer grew beyond it.
 - **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
@@ -505,7 +520,7 @@ writing a value, a `call` or an `ended` into a buffer with room allocates nothin
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
-A run without host calls is one message each way, a host call one each way. A call whose run has ended gets no answer.
+A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.
 A tenant's first run of a text in a process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program

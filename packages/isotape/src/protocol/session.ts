@@ -14,9 +14,11 @@ import {
   readEnded,
   readHello,
   readLeaving,
+  readTaken,
   readUnavailable,
   readWornOut,
   type Start,
+  TAKEN_ROOM,
   type Unavailable,
   writeAnswer,
   writeHello,
@@ -42,6 +44,8 @@ export type FromWorker =
    */
   | { readonly type: "worn-out"; readonly tenant: number }
   | ({ readonly type: "call"; readonly run: number } & Call)
+  /** The program was given answers whose messages have so many bytes together, since this was said last. */
+  | { readonly type: "taken"; readonly run: number; readonly bytes: number }
   /** What its calls still get as an answer goes nowhere. The last message about this run, unless its thread `stays`. */
   | ({ readonly type: "ended"; readonly run: number } & Ended)
   /** The thread that stayed is back. Never comes for one that is lost. */
@@ -260,9 +264,15 @@ export class Session {
       case Kind.call:
         if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
         return this.#expect(id).valueBytes + CALL_ROOM;
+      case Kind.taken:
+        if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
+        if (this.#expect(id).hostCalls === 0) throw new ProtocolError("out-of-order");
+        return TAKEN_ROOM;
       case Kind.ended:
-        // A call that has begun to arrive has to arrive whole before the end.
-        if (this.#reader.isPartial(Kind.call, id)) throw new ProtocolError("out-of-order");
+        // What has begun to arrive about the run has to arrive whole before the end.
+        if (this.#reader.isPartial(Kind.call, id) || this.#reader.isPartial(Kind.taken, id)) {
+          throw new ProtocolError("out-of-order");
+        }
         return this.#expect(id).endedBytes;
       default:
         throw new ProtocolError("unknown-kind");
@@ -297,6 +307,10 @@ export class Session {
       case Kind.call:
         this.#stage = "of runs";
         return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
+      case Kind.taken:
+        this.#stage = "of runs";
+        this.#expect(id);
+        return { type: "taken", run: id, bytes: readTaken(body) };
       default:
         this.#stage = "of runs";
         return { type: "ended", run: id, ...this.#acceptEnded(id, body) };

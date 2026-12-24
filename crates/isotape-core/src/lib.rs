@@ -144,7 +144,7 @@ pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
 pub use outcome::GuestError;
-pub use program::{Answer, Input, Program};
+pub use program::{Answer, Answered, Input, Program};
 pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};

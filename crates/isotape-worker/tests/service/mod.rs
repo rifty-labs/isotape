@@ -49,6 +49,8 @@ pub enum Message {
     Leaving,
     /// The tenant that left the most.
     WornOut(u32),
+    /// The run, and how many bytes of answers its program has taken.
+    Taken(u32, u32),
     Back(u32),
 }
 
@@ -572,6 +574,12 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
             Message::WornOut(tenant)
         }
         22 => {
+            let mut reader = Reader(body, 0);
+            let taken = Message::Taken(id, reader.varint());
+            assert_eq!(reader.1, body.len(), "bytes after the end");
+            taken
+        }
+        23 => {
             assert_eq!(body.len(), 0);
             Message::Back(id)
         }

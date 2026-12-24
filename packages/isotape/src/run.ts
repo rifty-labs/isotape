@@ -3,11 +3,19 @@ import { badOption, ErrorForGuest, IsotapeError } from "./errors.ts";
 import { cannotCross, type RunRequest } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
-import type { Answer, Call, Ended } from "./protocol/index.ts";
+import type { Answer, Call, Ended, Frame } from "./protocol/index.ts";
 import type { Shared } from "./shared-bytes.ts";
 import type { HostContext, HostError, Output, RunResult } from "./types.ts";
 
 const MAX_HOST_ERRORS = 16;
+
+/** An answer that waits here, because the program has not taken those before it. */
+interface HeldAnswer {
+  readonly frames: Frame[];
+  /** What brings the shared bytes in it. */
+  readonly after: readonly Outgoing[];
+}
+
 /** One of its own for each result: they belong to different callers. */
 const noOutput = (): Output => ({ stdout: "", stderr: "", truncated: false });
 
@@ -81,10 +89,18 @@ export class Run {
   /** Messages after `start` that the pipe has not been given whole. */
   unsent = 0;
   lastAnswer: Outgoing | undefined;
+  /** Bytes of answers that were sent and that the program has not taken, as far as the worker has said. */
+  untaken = 0;
+  /** The part of these that the pipe was given whole. The program cannot have taken more. */
+  takeable = 0;
+  /** Answers that wait until it has, in their order. */
+  heldAnswers: HeldAnswer[] = [];
   /** Host calls that have come and whose functions were not called yet. */
   readonly unstarted: Call[] = [];
   /** How many processes it has been given to. */
   handed = 0;
+  /** How many of them were spare ones that never were up. */
+  neverUp = 0;
   startedAt = 0;
   /** When it was cancelled or settled. Its process ends it soon after that. */
   stoppedAt = Infinity;
@@ -113,7 +129,7 @@ export class Run {
 
   /** Host calls the worker cannot have an answer to yet. */
   get openCalls(): number {
-    return this.#calls.size + this.unsent;
+    return this.#calls.size + this.unsent + this.heldAnswers.length;
   }
 
   called({ call, fn }: Call): void {
@@ -239,6 +255,7 @@ export class Run {
 
   #close(): void {
     this.settled = true;
+    this.heldAnswers = [];
     this.stoppedAt = Math.min(this.stoppedAt, performance.now());
     this.unlisten();
     this.link.cut();

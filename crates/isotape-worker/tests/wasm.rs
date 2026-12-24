@@ -490,7 +490,8 @@ fn a_loop_of_long_instructions_costs_the_process() {
         ("grow", "0x41, 1, 0x40, 0, 0x1a"),
     ] {
         let job = Job {
-            wall_ms: 1000,
+            // Not wall time: on a busy machine that could be over before the loop begins.
+            cpu_ms: 1000,
             ..job(&format!(
                 "const code = [0, 3, 0x40, {body}, 0x0c, 0, 0x0b, 0x0b];
                  new WebAssembly.Instance(new WebAssembly.Module(wasm(section(1, [1, 0x60, 0, 0]), section(3, [1, 0]),
@@ -499,7 +500,7 @@ fn a_loop_of_long_instructions_costs_the_process() {
             ))
         };
         let ended = lost_job(&job, DID_NOT_STOP);
-        assert_eq!(ended.outcome, Outcome::Limit("wall"), "{name}");
+        assert_eq!(ended.outcome, Outcome::Limit("cpu"), "{name}");
     }
 }
 

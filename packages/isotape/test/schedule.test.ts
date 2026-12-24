@@ -24,6 +24,7 @@ interface Run extends Work {
   stoppedAt: number;
   endsAt: number;
   handed: number;
+  neverUp: number;
 }
 
 class Process implements Place {
@@ -154,7 +155,7 @@ class Round {
     const all: Asks[] = [];
     for (const [name, waits] of this.waits) {
       const run = this.waiting.find(({ request }) => request.tenant === name)!;
-      const isAlone = run.handed >= HANDED_BACK || this.isMarked(name);
+      const isAlone = run.handed - run.neverUp >= HANDED_BACK || this.isMarked(name);
       const process = isAlone ? undefined : this.processes.find((one) => one.domain === (shared ? "" : name) && !one.isLeaving);
       const isAtMost = this.running(name) >= maxRunsPerTenant;
       const isFull = places >= this.most || (!isAlone && taking + ending >= maxProcesses);
@@ -375,7 +376,7 @@ class Round {
     process.runs.push(run);
     process.had.add(name);
     process.taken++;
-    if (step.isAlone && run.handed < HANDED_BACK) this.kept++;
+    if (step.isAlone && run.handed - run.neverUp < HANDED_BACK) this.kept++;
     run.handed++;
     run.startedAt = this.now;
     // Many go on up to their limit: only then does it matter which process was to be idle first.
@@ -431,7 +432,7 @@ class Round {
     // No two take the same time, so that it is clear which process is idle first.
     const wallMs = random.pick([150, 3000, LONGEST - 1]) + this.came / 1e6;
     const request = { tenant: tenant ?? `t${random.below(6)}`, limits: { heapMiB: random.pick([300, 1300, 2000, HEAP - 48]), wallMs } };
-    const run = { order: this.came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed: 0 };
+    const run = { order: this.came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed: 0, neverUp: 0 };
     this.queue(run);
   }
 
@@ -618,9 +619,9 @@ interface Asks {
 /** A pool in which each of these processes has runs of these tenants, as many as may go on for ever. None waits yet. */
 function scene(rules: Rules, processes: readonly { readonly runs: readonly string[]; readonly is?: "starting" | "leaving" | "worn out" | "for one" }[]) {
   const round = new Round(1, rules);
-  const make = (tenant: string, handed = 0): Run => {
+  const make = (tenant: string, handed = 0, neverUp = 0): Run => {
     const request = { tenant, limits: { heapMiB: 300, wallMs: LONGEST } };
-    return { order: round.came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed };
+    return { order: round.came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed, neverUp };
   };
   const all = processes.map(({ runs, is }) => {
     const process = new Process(rules.shared ? "" : runs[0]!.slice(0, 1), 0, 0, is === "for one");
@@ -642,8 +643,8 @@ function scene(rules: Rules, processes: readonly { readonly runs: readonly strin
     return process;
   });
   /** This one waits. Whether it has a process after all steps there are. */
-  const comes = (tenant: string, handed?: number) => {
-    const run = make(tenant, handed);
+  const comes = (tenant: string, handed?: number, neverUp?: number) => {
+    const run = make(tenant, handed, neverUp);
     round.queue(run);
     const { random } = round;
     // No run is refused, and each process is ready soon.
@@ -704,6 +705,13 @@ test("a run that two processes have handed back gets one of its own, and the oth
     assert.equal(comes("a"), all[0]);
     assert.deepEqual([own.runs.length, all[0]!.runs.length, round.processes.length], [1, 3, 2]);
   }
+});
+
+test("processes that never were up do not count toward a process of its own", () => {
+  const { all, comes } = scene({ maxRuns: 4, maxRunsPerTenant: 4, maxProcesses: 1, shared: false }, [{ runs: ["a"] }]);
+  assert.equal(comes("a", 2, 2), all[0], "no program had it given back");
+  assert.equal(comes("a", 3, 2), all[0], "one had");
+  assert.ok(comes("a", 3, 1)!.isForOne);
 });
 
 test("a run that is to have a process of its own never goes beside others, and holds no process back", () => {
@@ -840,7 +848,7 @@ function looks(rules: Rules, tenants: number, runsEach: number, prepare: (turns:
   let came = 0;
   const make: Make = (tenant, heapMiB = 128) => {
     const request = { tenant, limits: { heapMiB, wallMs: 1000 } };
-    return { order: came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed: 0 };
+    return { order: came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed: 0, neverUp: 0 };
   };
   const processes = prepare(turns, make);
   for (let i = 0; i < runsEach; i++) for (let j = 0; j < tenants; j++) turns.wait(make(`t${j}`));

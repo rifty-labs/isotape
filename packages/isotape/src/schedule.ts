@@ -22,8 +22,10 @@ export interface Work {
   readonly startedAt: number;
   /** When it was cancelled or settled. Its process ends it soon after that. */
   readonly stoppedAt: number;
-  /** How many processes it was given to. While it waits, each of them has handed it back. */
+  /** How many processes it was given to. While it waits, each of them has given it back. */
   readonly handed: number;
+  /** How many of them were spare ones that never were up. No program had anything to do with that. */
+  readonly neverUp: number;
 }
 
 /** What counts of a process here. */
@@ -218,9 +220,14 @@ export function domainOf(tenant: string, { shared }: Rules): string {
   return shared ? "" : tenant;
 }
 
-/** Whether processes have handed it back so often that it gets one of its own. */
-function needsOwn({ handed }: Work): boolean {
-  return handed >= MOST_HANDED_BACK;
+/** How many processes that were up have handed it back. */
+export function handedBack({ handed, neverUp }: Work): number {
+  return handed - neverUp;
+}
+
+/** Whether that is so often that it gets one of its own. */
+function needsOwn(run: Work): boolean {
+  return handedBack(run) >= MOST_HANDED_BACK;
 }
 
 /**
