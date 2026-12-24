@@ -435,7 +435,8 @@ impl<S: Source> Encoder<'_, S> {
     fn keep_room(&mut self, content: usize) {
         const LARGE: usize = 1 << 20;
         /// More than a tag, a number, a byte to an even offset and [`ENDED_TAIL`] take.
-        const HEAD: usize = 32;
+        const HEAD: usize = 40;
+        const { assert!(HEAD > 1 + 5 + 1 + ENDED_TAIL) };
         /// For small values that follow a large one. Without it the first of them would double the message.
         const SPARE: usize = 1024;
         let next = content + HEAD;
@@ -448,8 +449,8 @@ impl<S: Source> Encoder<'_, S> {
 }
 
 /// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing: two lengths, a flag
-/// and two times.
-const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
+/// and three times.
+const ENDED_TAIL: usize = 1 + 1 + 1 + 24;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> Vec<u16> {

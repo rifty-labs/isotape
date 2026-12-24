@@ -1567,7 +1567,8 @@ pub(crate) mod tests {
 
         let (hand_over, ours) = mpsc::channel();
         let hears = on_a_thread(move |running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
             let handle = isolate.isolate.thread_safe_handle();
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
@@ -1633,7 +1634,8 @@ pub(crate) mod tests {
             return;
         }
         let hears = on_a_thread(|running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
