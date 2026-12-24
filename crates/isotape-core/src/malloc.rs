@@ -458,15 +458,17 @@ impl Table {
         })
     }
 
-    /// Takes a block out. `None` if it is not in, which is so for most.
+    /// False if a block is surely not in, which is so for most.
+    fn may_have(&self, address: usize) -> bool {
+        self.filter(scatter(address)).load(Ordering::Relaxed) != 0
+    }
+
+    /// Takes a block out. `None` if it is not in.
     fn leave(&self, address: usize) -> Option<*const Account> {
         let scattered = scatter(address);
-        let filter = self.filter(scattered);
-        if filter.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
         self.with(scattered, |entries| {
             let owner = entries.remove(home(scattered), address)?;
+            let filter = self.filter(scattered);
             let count = filter.load(Ordering::Relaxed);
             if count != MANY {
                 filter.store(count - 1, Ordering::Relaxed);
@@ -663,9 +665,15 @@ fn freed(block: *mut c_void) {
     if !owner::get().is_null() {
         reach_ahead();
     }
+    if !TABLE.may_have(block.addr()) {
+        return;
+    }
+    // Before the lock, which is a write to memory that other threads use: a block that does not count makes none.
+    let weight = weight(scatter(block.addr()), source::size(block));
+    if weight == 0 {
+        return;
+    }
     if let Some(owner) = TABLE.leave(block.addr()) {
-        // What `weight` said of it.
-        let weight = source::size(block).max(GRAIN);
         // SAFETY: the count that `allocated` took for the entry, which has just been removed.
         let account = unsafe { Arc::from_raw(owner) };
         account.take_off(weight);
@@ -932,6 +940,7 @@ mod tests {
             let mut step = |at: usize, is_in: &mut [bool]| {
                 let address = addresses[at];
                 if is_in[at] {
+                    assert!(table.may_have(address), "{address} is denied");
                     assert!(table.leave(address).is_some(), "{address} is lost");
                 } else {
                     assert!(table.leave(address).is_none());
