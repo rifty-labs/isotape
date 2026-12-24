@@ -32,12 +32,15 @@ impl Outlet for Line {
     fn leaving(&self, why: Lost) {
         self.said.send(Said::Leaving(self.program, why)).unwrap();
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
         let ended = Ended::read(&body);
         self.said.send(Said::Ended(self.program, ended)).unwrap();
+    }
+    fn back(&self) {
+        panic!("a lost thread does not come back");
     }
     fn broken(&self, violation: Violation) -> ! {
         panic!("{violation}")
@@ -126,6 +129,7 @@ fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
             }
             Said::Ended(program, ended) => {
                 ended.assert_limit(ways[program].1);
+                assert!(ended.stays, "{:?}", ways[program]);
                 assert!(std::mem::take(&mut open[program]), "{:?}", ways[program]);
             }
             other => panic!("{other:?}"),

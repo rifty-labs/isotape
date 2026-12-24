@@ -16,10 +16,9 @@
 //!   process takes no new programs: see [`WORN_OUT_AT`].
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::outcome::GuestError;
@@ -383,12 +382,17 @@ fn throw(scope: &mut v8::PinScope<'_, '_>, message: String) {
     }
 }
 
-/// What all programs have added to V8's types.
-static WORN: AtomicUsize = AtomicUsize::new(0);
+/// What programs have added to V8's types.
+#[derive(Default)]
+struct Added {
+    /// The type sections V8 has seen. Those add nothing the second time, so a module that is run again and
+    /// again wears nothing out.
+    sections: HashSet<u64>,
+    all: usize,
+    by_tenant: HashMap<u32, usize>,
+}
 
-/// The type sections V8 has seen. Those add nothing the second time, so a module that is run again and
-/// again wears nothing out.
-static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static ADDED: Mutex<Option<Added>> = Mutex::new(None);
 
 /// With a key that no program knows.
 fn hasher() -> impl Hasher {
@@ -396,8 +400,31 @@ fn hasher() -> impl Hasher {
     KEY.get_or_init(RandomState::new).build_hasher()
 }
 
+/// If that wears the process out, whose programs have added the most.
+fn add_types(tenant: u32, weight: usize, seen_as: Option<u64>) -> Option<u32> {
+    if weight == 0 {
+        return None;
+    }
+    let mut added = ADDED.lock().unwrap_or_else(PoisonError::into_inner);
+    let added = added.get_or_insert_default();
+    if seen_as.is_some_and(|types| !added.sections.insert(types)) {
+        return None;
+    }
+    // `Added` stays small too, however tiny the sections are.
+    let weight = weight + 2 * size_of::<u64>();
+    let before = added.all;
+    added.all += weight;
+    *added.by_tenant.entry(tenant).or_default() += weight;
+    let is_now = before < WORN_OUT_AT && added.all >= WORN_OUT_AT;
+    let amounts = added
+        .by_tenant
+        .iter()
+        .map(|(&tenant, &amount)| (tenant, amount));
+    if is_now { malloc::most(amounts) } else { None }
+}
+
 impl Gate {
-    /// `seen_as`: what stands for the same types in `SEEN`.
+    /// `seen_as`: what stands for the same types in `Added::sections`.
     fn count_types(&self, weight: usize, seen_as: Option<u64>) -> Result<(), String> {
         let types = self.types.get().saturating_add(weight);
         if types > MAX_TYPES {
@@ -410,18 +437,9 @@ impl Gate {
         self.types.set(types);
         // Others wait for the lock, and the program must not be lost with it.
         malloc::uncounted(|| {
-            let is_new = weight > 0
-                && seen_as.is_none_or(|types| {
-                    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-                    seen.get_or_insert_default().insert(types)
-                });
-            if is_new {
-                // `SEEN` stays small too, however tiny the sections are.
-                let weight = weight + 2 * size_of::<u64>();
-                let before = WORN.fetch_add(weight, Ordering::Relaxed);
-                if before < WORN_OUT_AT && before + weight >= WORN_OUT_AT {
-                    self.running.wear_out();
-                }
+            let worn_out_by = add_types(self.running.tenant(), weight, seen_as);
+            if let Some(tenant) = worn_out_by {
+                self.running.wear_out(tenant);
             }
         });
         Ok(())

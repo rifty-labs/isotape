@@ -21,9 +21,11 @@
 //! too much the process is replaced: see [`too_much_code_left`].
 //!
 //! Everything here runs inside V8, maybe under its locks. So nothing is allocated, V8 is not
-//! called, and our one lock is held for a look-up only.
+//! called, and our one lock is held for a look-up only. The exception is [`who_left_the_most_code`]:
+//! V8 does not call it, so it may allocate under the lock. It is for the one time when the process is worn out.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -51,6 +53,8 @@ struct Buffer {
     charged: usize,
     /// From `Arc::into_raw`. Given back with the slot.
     owner: *const Budget,
+    /// Whose program had V8 reserve it. For machine code only.
+    tenant: u32,
     /// In its bucket, or among the free slots.
     next: Link,
 }
@@ -92,6 +96,7 @@ impl Table {
                         len: 0,
                         charged: 0,
                         owner: ptr::null(),
+                        tenant: 0,
                         next: 0,
                     }
                 }; SLOTS],
@@ -280,6 +285,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
             len,
             charged: 0,
             owner,
+            tenant: 0,
             next: 0,
         },
     );
@@ -324,6 +330,23 @@ pub(crate) fn too_much_code_left() -> bool {
     CODE_LEFT.load(Ordering::Relaxed) > MOST_CODE_LEFT && !SAID.swap(true, Ordering::Relaxed)
 }
 
+/// The tenant whose programs have left the most of it. `None` if nothing is left.
+pub(crate) fn who_left_the_most_code() -> Option<u32> {
+    // Others wait for the lock, and a program must not be lost with it.
+    malloc::uncounted(|| {
+        let entries = CODE.lock();
+        let mut tenants = HashMap::<_, usize>::new();
+        for range in &entries.slots[..entries.used as usize] {
+            // SAFETY: the table holds a count of the owner as long as the range is in it. A slot that was given back has none.
+            let owner = unsafe { range.owner.as_ref() };
+            if owner.is_some_and(|owner| owner.is_gone.load(Ordering::Relaxed)) {
+                *tenants.entry(range.tenant).or_default() += range.len;
+            }
+        }
+        malloc::most(tenants)
+    })
+}
+
 /// V8 has reserved `len` addresses for machine code.
 pub(crate) fn reserved_for_code(start: usize, len: usize) {
     if start == 0 {
@@ -353,6 +376,7 @@ pub(crate) fn reserved_for_code(start: usize, len: usize) {
             len,
             charged: 0,
             owner,
+            tenant: malloc::tenant(),
             next: 0,
         },
     );
@@ -514,7 +538,7 @@ pub(crate) mod tests {
         fn leaving(&self, _: Lost) {
             panic!("a program did not stop");
         }
-        fn worn_out(&self) {
+        fn worn_out(&self, _: u32) {
             panic!("the process should go on");
         }
         fn ended(&self, body: Vec<u8>) {
@@ -577,6 +601,8 @@ pub(crate) mod tests {
         assert!(!too_much_code_left());
 
         // The same without V8. What another thread gives back later comes off again.
+        assert_eq!(who_left_the_most_code(), Some(0));
+        let account = malloc::Owner::enter(Arc::new(malloc::Account::of(7)));
         let budget = Budget::new(PAGE);
         let owner = Owner::enter(budget.clone());
         for n in 0..3 {
@@ -584,7 +610,10 @@ pub(crate) mod tests {
         }
         freed(0x50 << 36);
         assert_eq!(budget.code.load(Ordering::Relaxed), 2 * MOST_CODE_LEFT);
+        assert_eq!(who_left_the_most_code(), Some(0), "the program goes on");
         drop(owner);
+        drop(account);
+        assert_eq!(who_left_the_most_code(), Some(7));
         assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left + 2 * MOST_CODE_LEFT);
         freed((0x50 << 36) + MOST_CODE_LEFT);
         assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left + MOST_CODE_LEFT);
@@ -592,6 +621,7 @@ pub(crate) mod tests {
         assert!(!too_much_code_left(), "it says so once");
         freed((0x50 << 36) + 2 * MOST_CODE_LEFT);
         assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left);
+        assert_eq!(who_left_the_most_code(), Some(0), "it has given all back");
         assert_eq!(Arc::strong_count(&budget), 1);
     }
 

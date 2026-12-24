@@ -190,6 +190,15 @@ pub(crate) enum Look {
     Finished,
 }
 
+/// Why [`Control::finish`] has nothing to say: the end of the run was said before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// The thread was still awaited, and now it is back.
+    Back,
+    /// It was given up, and the process is about to end.
+    Lost,
+}
+
 /// What [`Control::give_up`] found.
 pub(crate) enum GivenUp {
     /// The thread is back, or was given up before.
@@ -390,18 +399,17 @@ impl Control {
         (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
 
-    /// Ends the run, on its own thread. From here on nothing can stop it. `None` if its end was said
-    /// before, because the thread is late or was given up.
-    pub(crate) fn finish(&self) -> Option<Finish> {
+    /// Ends the run, on its own thread. From here on nothing can stop it.
+    pub(crate) fn finish(&self) -> Result<Finish, Late> {
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
         let stopped = match (std::mem::replace(&mut state.phase, Phase::Finished), usage) {
-            (Phase::Finished, _) => return None,
+            (Phase::Finished, _) => return Err(Late::Lost),
             (Phase::Overdue(_, hold), _) => {
                 _hold = hold;
-                return None;
+                return Err(Late::Back);
             }
             (Phase::Stopped { why, .. }, _) => Some(why),
             // The watchdog was not quick enough.
@@ -416,7 +424,7 @@ impl Control {
             }
             (Phase::Running, _) => None,
         };
-        Some(state.finish(stopped, usage))
+        Ok(state.finish(stopped, usage))
     }
 
     /// The end of a run that was stopped and whose thread is still busy. `None` if it is back. Keeps
@@ -605,7 +613,7 @@ mod tests {
     fn a_run_ends_once() {
         let control = endless();
         assert!(matches!(control.give_up(), GivenUp::Now(_)));
-        assert!(control.finish().is_none());
+        assert!(matches!(control.finish(), Err(Late::Lost)));
         assert!(matches!(control.give_up(), GivenUp::Finished));
     }
 
@@ -652,7 +660,7 @@ mod tests {
         assert!(matches!(control.look(after + LOST_AFTER), Look::Stuck));
         assert!(matches!(control.give_up(), GivenUp::Overdue(_)));
         assert!(matches!(control.look(after + LOST_AFTER), Look::Finished));
-        assert!(control.finish().is_none());
+        assert!(matches!(control.finish(), Err(Late::Lost)));
     }
 
     #[test]
@@ -660,7 +668,7 @@ mod tests {
         let control = started(Grace::USUAL);
         control.stop(Stop::Cancelled);
         assert!(control.overdue(Hold::new()).is_some());
-        assert!(control.finish().is_none());
+        assert!(matches!(control.finish(), Err(Late::Back)));
         let late = Instant::now() + LOST_AFTER;
         assert!(matches!(control.look(late), Look::Finished));
         assert!(matches!(control.give_up(), GivenUp::Finished));
