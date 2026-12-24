@@ -112,7 +112,7 @@ export class Child implements Asker {
     if (hasFile) return;
     // It is sent places in a file that it does not have.
     if (this.#file?.isUsed) this.end("The file for its long bytes could not be given to it.");
-    else this.closeFile();
+    else this.#closeFile();
   }
 
   /**
@@ -130,7 +130,7 @@ export class Child implements Asker {
   }
 
   /** Once it is gone, and no run has a place in it. The room is free for others then. */
-  closeFile(): void {
+  #closeFile(): void {
     this.#file?.close();
     this.#file = undefined;
   }
@@ -308,7 +308,7 @@ export class Child implements Asker {
     this.outbox.close();
     this.#owner.ending();
     this.#owner.gone(this.#reason(code, signal));
-    this.closeFile();
+    this.#closeFile();
   }
 
   #reason(code: number | null, signal: NodeJS.Signals | null): string {
