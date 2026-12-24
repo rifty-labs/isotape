@@ -5,7 +5,7 @@ import { Outbox } from "./outbox.ts";
 import { type FromWorker, MAX_ERROR_TEXT, ProtocolError, Session } from "./protocol/index.ts";
 import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 
-/** How long a worker may take to be ready. */
+/** How long a worker may take to be ready, from when the system has started it. The starter has its own time for that. */
 const START_MS = 30_000;
 /** How long one that nobody can kill any more has to end by itself. */
 const LEFT_MS = 1_000;
@@ -53,7 +53,6 @@ export class Child implements Asker {
   #exit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
   /** On Linux: it was killed, and not by isotape. */
   #isUnasked = false;
-  #startedAt = Infinity;
   #launched = false;
   #ready = false;
   #keepsService = true;
@@ -93,7 +92,6 @@ export class Child implements Asker {
     // It ended before it began, and nobody would end it again.
     if (this.#ending) return;
     this.#launched = true;
-    this.#startedAt = performance.now();
     try {
       this.#worker = this.#starter.start(this.#whom, this);
       this.#hold();
@@ -219,10 +217,10 @@ export class Child implements Asker {
 
   #lateness(now: number): string | undefined {
     const { fullSince = Infinity } = this.outbox;
-    // Until it has an id the starter is late, and not this one.
-    const isStarted = this.#worker?.pid !== undefined;
+    // Until then the starter is late, and not this one.
+    const { startedAt = Infinity } = this.#worker ?? {};
     const startMs = this.#whom === "later" ? SPARE_START_MS : START_MS;
-    if (isStarted && !this.#ready && now - this.#startedAt > startMs) return "It was not ready in time.";
+    if (!this.#ready && now - startedAt > startMs) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     return undefined;
   }

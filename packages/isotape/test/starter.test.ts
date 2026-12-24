@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { workerBinary } from "../src/binary.ts";
-import { Child } from "../src/child.ts";
+import { Child, type ChildOwner } from "../src/child.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { type Asker, Starter } from "../src/starter.ts";
@@ -165,6 +165,39 @@ test("the service looks for that while it waits for a worker", time, async (t) =
   const now = performance.now.bind(performance);
   t.mock.method(performance, "now", () => now() + 31_000);
   await rejected;
+});
+
+test("a late starter takes nothing from the time a worker has to be up", time, async (t) => {
+  const starter = new Starter(workerBinary(), script("never-up", "exec sleep 1000"));
+  const first = note();
+  starter.start("one", first.asker);
+  await first.stdin;
+  const { pid } = starter;
+  let now = Math.ceil(performance.now());
+  t.mock.method(performance, "now", () => now);
+  // The second is the spare one.
+  for (const [whom, most] of [["one", 30_000], ["later", 5000]] as const) {
+    const starts = watchStarts(t);
+    const gone = Promise.withResolvers<string>();
+    const owner: ChildOwner = { ready() {}, message() {}, sharedBytesId: () => undefined, ending() {}, gone: gone.resolve };
+    const child = new Child(starter, whom, owner);
+    const pass = (ms: number) => child.check((now += ms), undefined);
+    stop(t, pid!);
+    child.launch();
+    pass(most + 1);
+    pass(1000);
+    assert.equal(starts[0]!.kills, 0, "it has not even started");
+    process.kill(pid!, "SIGCONT");
+    await until(() => starts[0]!.pid !== undefined);
+    pass(most - 1000);
+    pass(1000);
+    assert.equal(starts[0]!.kills, 0, "it has all of its time");
+    pass(1);
+    pass(500);
+    assert.equal(starts[0]!.kills, 1);
+    assert.equal(await gone.promise, "isotape ended the worker process. It was not ready in time.");
+  }
+  await starter.close();
 });
 
 test("a worker is over when all it had said has come, not when it has ended", time, async (t) => {
