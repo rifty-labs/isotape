@@ -62,7 +62,8 @@ export interface IsotapeOptions {
 - The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process.
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
-  `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
+  `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
+  Apple silicon.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
   the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
   the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for
@@ -411,6 +412,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
   show them on a page.
 - A `SyntaxError` has the position of the mistake in `stack`.
+- A line of `stack` may name a function and its module but no position, as in `at f (main.js)`. That
+  happens when the program has used up its stack: its position is not known then.
 - `output` has everything written until the end, whatever the status. For `'lost'` it may be
   incomplete, or empty.
 - For a run cancelled before it started, `wallMs` and `cpuMs` are 0.
@@ -853,8 +856,6 @@ next `input`.
 
 ### macOS
 
-The npm package does not run on macOS yet. This is what its worker process does there.
-
 macOS is the weaker one of the two platforms. The sandbox refuses the same things as on Linux: files,
 network, new programs, reading or signalling other processes. It is weaker in these points:
 
@@ -924,7 +925,7 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 
 | Global | Notes |
 |---|---|
-| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep and the first 100 entries of each, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
+| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep, and of each object the first 100 elements or entries and the first 100 properties, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
 | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before, but does not wait for what an `async` callback awaits. At most 10 000 wait at a time, one more is a `RangeError` |
 | `queueMicrotask` | an exception in the callback ends the run with that error; it is not a rejection |
 | `performance.now()`, `performance.timeOrigin` | counted from the start of the program, or of the setup while that runs. For programs in `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
@@ -947,7 +948,7 @@ run. A setup that does not want programs to have them deletes the global after t
 declare const isotape: {
   /** Append to the output exactly these bytes, or this text as UTF-8. */
   write(stream: 'stdout' | 'stderr', data: Uint8Array | string): void;
-  /** Called with each rejection that would end the run, instead of ending it. Not if the result itself is rejected. The last handler set counts. */
+  /** Called with each rejection that would end the run, instead of ending it: whenever the waiting microtasks have run, with every promise that was rejected and that nobody handles. The promise that is the result is not among them; its rejection is the error of the run. It is the result from when the exported function returns it, or from when the module has run to its end and exports it. If it was rejected earlier, the handler may have been called with it. The last handler set counts. */
   onUnhandledRejection(handler: (reason: unknown, promise: Promise<unknown>) => void): void;
   /** Called when `import()` names a module that is not in `modules`, before its promise rejects. If it throws, the promise rejects with that instead. The last handler set counts. */
   onMissingImport(handler: (name: string) => void): void;
@@ -989,7 +990,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the operating system refused the sandbox | the message names the missing feature; allow it for this service |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in | the message has the reason and, if something helps, what: such as a setting of the container or a newer macOS |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system | the message lists the supported ones |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
 

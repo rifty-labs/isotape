@@ -651,6 +651,7 @@ fn call_due_timer(scope: &mut v8::PinScope<'_, '_>) -> Result<bool, End> {
     let mut arguments = Vec::new();
     if let Some(list) = callback.arguments {
         let list = v8::Local::new(caught, list);
+        arguments.reserve_exact(list.length() as usize);
         for index in 0..list.length() {
             let argument = list.get_index(caught, index);
             arguments.push(argument.expect("a list V8 made has all its elements"));
