@@ -21,8 +21,6 @@ pub struct Program {
     pub(crate) tenant: u32,
     pub(crate) snapshot: Option<Snapshot>,
     pub(crate) among_strangers: bool,
-    /// Whether it only tries out a snapshot.
-    pub(crate) is_proof: bool,
 }
 
 /// A value of the wire protocol, not looked at yet.
@@ -84,7 +82,6 @@ impl Program {
             tenant: 0,
             snapshot: None,
             among_strangers: false,
-            is_proof: false,
         }
     }
 

@@ -625,7 +625,6 @@ scenes! {
         for (heap, code) in [
             (128, "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i"),
             (128, "const all = new Map(); for (let i = 0;; i++) all.set(i, i)"),
-            // At its own limit V8 would collect garbage for longer than a program has to stop.
             (512, "const all = []; for (;;) all.push([])"),
             (128, "const all = []; for (let i = 0;; i++) all.push(i)"),
             // Calls beyond the 64 in flight wait on the heap.
@@ -637,7 +636,7 @@ scenes! {
         }
     }
 
-    /// V8's own limit is 12 MiB higher here, and what is garbage does not count.
+    /// What is garbage does not count.
     fn the_limit_is_the_one_that_was_set() {
         let run = |body: &str| {
             let fill = "const fill = (n) => Array.from({ length: n }, () => new Array(1000).fill(1.5));";
@@ -650,6 +649,10 @@ scenes! {
         // 47 MiB that stay and 2 that change. Until V8 collects all garbage, more than 56 survive.
         let garbage = "const all = fill(5800); let some; for (let i = 0; i < 300; i++) some = fill(300); all.at(0)";
         assert_eq!(run(garbage), ended("1"));
+        // 34 MiB, and as much again for a copy: V8 comes to its limit, and the program does not. What survives a
+        // small collection after that may be garbage.
+        let copy = "let one = new Array(4_500_000).fill(1.5); one = one.concat();";
+        assert_eq!(run(&format!("{copy} let some; for (let i = 0; i < 300; i++) some = fill(300); one.at(0)")), ended("1"));
     }
 
     /// `JSON.parse` does not stop when told. The 25 million arrays here would take more than 1 GiB.

@@ -42,7 +42,6 @@ impl Watched {
     /// The heap is full.
     fn stop(&self) {
         self.running.control.stop(Stop::Limit(Limit::Memory));
-        self.share.stopped();
     }
 }
 
@@ -94,7 +93,7 @@ impl RunIsolate {
             .external_references(ops::external_references())
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
             .set_max_young_generation_size_in_bytes(limits.young_heap_bytes())
-            .set_max_old_generation_size_in_bytes(heap::limit_for_v8(limits));
+            .set_max_old_generation_size_in_bytes(limits.old_heap_bytes());
         if let Some(snapshot) = &snapshot {
             // SAFETY: `_snapshot` below keeps the bytes alive until the isolate is gone.
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
@@ -198,7 +197,7 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         // of the range calls `out_of_memory`.
         return current;
     }
-    if watched.share.is_at_the_end() {
+    if watched.share.is_full(current) {
         watched.stop();
     }
     // The same number each time, so a program cannot grow through repeated calls.

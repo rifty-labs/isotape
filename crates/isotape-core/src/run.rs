@@ -422,11 +422,6 @@ fn in_isolate(
             .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
     }
     scope.set_slot(Modules::new(&program.modules));
-    if program.is_proof {
-        // A state that is larger than the limit ends its programs at the first collection of all garbage. A
-        // program as short as this one would not come to that.
-        scope.low_memory_notification();
-    }
     let mut body = Vec::with_capacity(SMALL);
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();

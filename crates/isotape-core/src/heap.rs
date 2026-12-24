@@ -497,21 +497,21 @@ impl Share {
         self.refusal.is_last_try()
     }
 
-    /// V8 cannot make an object and is about to collect garbage for it a last time. That can be for its own limit, or
-    /// because it finds no place in the range, for which the program is not to blame; V8 does not say. Whether the
-    /// program is to be stopped at once. If not, what V8 asks for next is refused no more: it stops the program if
-    /// that is more than its limit has room for.
-    pub(crate) fn is_at_the_end(&self) -> bool {
+    /// V8 cannot make an object and is about to collect garbage for it a last time. Whether that is because the
+    /// heap is full. `limit`: what V8 lets the old objects have now.
+    ///
+    /// V8 announces it in the same way if it finds no place in the range, and does not always ask us before. It lets
+    /// go of the pages of ended programs then, and there may be a place. If the program has far less than its limit,
+    /// we cannot tell. Then it goes on, and what V8 asks for next is not refused: it stops the program if that is
+    /// more than its limit has room for.
+    pub(crate) fn is_full(&self, limit: usize) -> bool {
+        if !cfg!(feature = "ptrcomp") {
+            // There is no range, and nothing is counted.
+            return true;
+        }
         self.refused.set(0);
         self.refusal.last_try();
-        // Without a range V8 does not ask.
-        !cfg!(feature = "ptrcomp")
-    }
-
-    /// The program is stopped for its heap. V8 may have a large object to make first, for which it collects no
-    /// more garbage.
-    pub(crate) fn stopped(&self) {
-        self.account.stop();
+        self.known_bytes.get() + self.since.get() + PIECE >= limit
     }
 
     /// The program asks for a piece of `len` bytes. Whether it gets it; then it is counted as open.
@@ -647,7 +647,6 @@ impl Share {
             return true;
         }
         let (held, survived) = self.measure(isolate);
-        // V8's own limit is a little higher, see `limit_for_v8`.
         let is_past = is_full && survived > self.most_survivors;
         // V8 asks for that once more now, and a program that is stopped first keeps its thread.
         let next = if self.refusal.is_last() {
@@ -747,14 +746,6 @@ pub(crate) fn fits(bytes: usize) -> bool {
     // SAFETY: as in `may_open`.
     let share = unsafe { INSIDE.get().as_ref() };
     share.is_none_or(|share| bytes <= share.heap_bytes)
-}
-
-/// The limit V8 gets for what survives. If more than ours survives, [`Share::collected`] stops the program right
-/// after a collection of all garbage. At its own limit V8 would first collect up to seven times more, which
-/// nothing can interrupt. V8 begins to collect all garbage when what survived and the space for new objects
-/// together reach its limit, so that is still about ours.
-pub(crate) fn limit_for_v8(limits: &Limits) -> usize {
-    limits.old_heap_bytes() + limits.young_heap_bytes() * 3 / 2
 }
 
 /// The limit for V8 once it has come to its own. A table that grows needs its old size and twice that at the same
@@ -1299,11 +1290,15 @@ mod tests {
             return;
         }
         let program = program();
-        for _ in 0..2 {
-            assert!(!program.is_at_the_end());
-            assert!(program.may_open(20 * MIB));
-        }
-        assert!(!program.account.is_over());
+        program.known_bytes.set(20 * MIB);
+        assert!(!program.is_full(60 * MIB));
+        // Nor the next time.
+        assert!(!program.is_full(60 * MIB));
+        // A small object that does not fit is about the heap, the first time too.
+        drop(program);
+        let other = self::program();
+        other.known_bytes.set(60 * MIB - PIECE);
+        assert!(other.is_full(60 * MIB));
     }
 
     /// V8 announces its end before it says for what. It has no other try, so a refusal would cost the thread.
@@ -1316,7 +1311,7 @@ mod tests {
         }
         let program = program();
         assert!(!program.may_open(200 * MIB));
-        assert!(!program.is_at_the_end());
+        assert!(!program.is_full(56 * MIB));
         assert!(program.may_open(200 * MIB));
         assert!(program.account.is_over());
     }
@@ -1342,7 +1337,7 @@ mod tests {
         let program = program();
         let opens = |pages| (0..pages).all(|_| program.may_open(PIECE));
         // Stopped for its time, it may be far from its limit, inside a long call that ends soon.
-        program.stopped();
+        program.account.stop();
         assert!(opens((64 * MIB + HEAP_CUSHION) / PIECE));
         // And past that.
         assert!(opens(AFTER_STOP / PIECE));

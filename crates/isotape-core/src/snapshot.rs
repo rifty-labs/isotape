@@ -173,10 +173,9 @@ impl Snapshot {
                     Limits::MAX_HEAP_BYTES / MIB
                 ));
             }
-            let mut empty = Program::new("export default 0")
+            let empty = Program::new("export default 0")
                 .snapshot(self)
                 .limits(limits);
-            empty.is_proof = true;
             let (says_end, end) = mpsc::channel();
             run::start(empty, Proof(says_end)).map_err(|error| error.to_string())?;
             let ended = end.recv().expect("a run says how it ended");
@@ -295,8 +294,8 @@ fn has_lost_contents(blob: &[u8]) -> bool {
     !found.is_null()
 }
 
-/// What V8 wants free on top of a snapshot, or the heap is full at the first collection of garbage. Measured: up
-/// to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
+/// What V8 wants free on top of a snapshot, or it reports a full heap before the program has
+/// begun. Measured: up to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
 const START_ROOM: usize = 2 * MIB;
 
 /// Stands for what a state depends on: the format, V8, how it was built and its flags, and the native functions it
