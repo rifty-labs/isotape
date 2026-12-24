@@ -864,7 +864,7 @@ next `input`.
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
 | [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
-| Cost | a process per active tenant, and a [spare one](#isotape) | one process |
+| Cost | a process per active tenant, and a [spare one](#isotape) | one process, and old ones that take no more runs until theirs have ended |
 
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
@@ -878,8 +878,9 @@ next `input`.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the
   time of their limits, unless others need its place. A run that was on its way to it begins there, or goes back
-  to the queue as after a program that does not stop, see below. If a run of another tenant waits and there are not places enough for it and those ahead of it,
-  all worn-out processes have 10 seconds left, and the runs that have not finished then are `'lost'`. In
+  to the queue as after a program that does not stop, see below. If a run of another tenant waits, that tenant
+  is not at `maxRunsPerTenant`, and there are not places enough for it and those ahead of it, all worn-out
+  processes have 10 seconds left, and the runs that have not finished then are `'lost'`. In
   `'shared-process'` it is only one of them, because its place is for all: of those without a run of the tenant
   that waits, the one that will be idle first.
   **With `maxProcesses` above `maxRuns`, as by default, there is always a place, and none of this happens.**

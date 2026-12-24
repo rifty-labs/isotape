@@ -127,8 +127,9 @@ What the baseline does:
   and answers, a look at rejected promises, errors with a place.
 - From Node it is the same baseline. Node, the pipes, the messages, the second process and the sandbox are all
   overhead of isotape. The worker is built together with the harness, and says itself which V8 it runs.
-- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
-  `WebAssembly` or resizable buffers. isotape has all of them, and they are part of its overhead.
+- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, nothing that counts
+  or bounds what `WebAssembly` and resizable buffers take. isotape has all of them, and they are part of its
+  overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
   less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
 - It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a
