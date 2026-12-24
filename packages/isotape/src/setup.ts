@@ -116,7 +116,8 @@ export class Setup implements ChildOwner {
 
   /** V8 can also crash over what it cannot keep, and says nothing then. */
   #hint(reason: string): string {
-    if (!reason.startsWith("The worker process ended with signal") || reason.includes("Its last line")) return "";
+    const start = "The worker process ended with signal";
+    if (!reason.startsWith(start) || reason.startsWith(`${start} SIGKILL`) || reason.includes("Its last line")) return "";
     return " V8 may have failed over something the setup left. Leave out parts of the setup to find it.";
   }
 
