@@ -12,8 +12,9 @@ version with `isotape-worker --version`, and ask at [rusty_v8](https://github.co
 
 1. `v8` in `Cargo.toml`, then `cargo update -p v8`. Change nothing else in the same PR.
 2. The new hashes of the prebuilt V8. A build with the old one fails and prints the new one. They are in `ci.yml`,
-   `macos.yml`, `macos-node.yml` and `packaging.yml`, and in `bench/src/main.rs`, which also has those without pointer
-   compression. A test of `packages/packaging` fails if the workflows do not agree.
+   `macos.yml`, `macos-node.yml` and `packaging.yml`, and in `bench/src/main.rs`. `ci.yml` and the bench also have those
+   without pointer compression, which are for the bench only. A test of `packages/packaging` fails if the packages and the
+   tests do not have the same V8.
 3. `node packages/packaging/src/take-notices.ts <version>`, then read what git shows. A library that is new or gone goes
    into `packages/packaging/notices/v8.json`. Packing fails until each one is named.
 4. Push. CI runs all tests on Linux and macOS, in debug and release builds, and tries the packages on clean machines.
