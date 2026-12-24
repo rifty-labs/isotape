@@ -545,7 +545,11 @@ Whole numbers:
   runs is counted as without an `environment`.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
-  for it. When programs have left more than 256 MiB, isotape replaces the process; for the runs in it
+  for it, with one exception: V8 has one list of the kinds of functions that WebAssembly modules import, for the whole
+  process, and when it is full it makes a longer one. The run that adds the next kind is charged for all of that until
+  it ends, 100 MiB or more once programs have imported millions of kinds. If it needs much working memory itself, it
+  can end with `'memory'` for what other programs did, and passes if you repeat it. When programs have left more than
+  256 MiB, isotape replaces the process; for the runs in it
   see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
   576 inside one of V8's functions.
 - V8 also holds memory that is not counted. A process that grows far

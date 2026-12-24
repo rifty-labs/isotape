@@ -505,7 +505,7 @@ fn a_loop_of_long_instructions_costs_the_process() {
 
 /// V8 has room for two million types and never forgets one. No program is blamed for what those before
 /// it used up: the process takes nothing new, and what runs in it goes on. It does not say that it lost
-/// a program, so it does not end by itself after some seconds either.
+/// a program.
 #[test]
 fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
     let mut service = Service::new();
