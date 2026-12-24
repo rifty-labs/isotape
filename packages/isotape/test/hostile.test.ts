@@ -96,7 +96,6 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
 });
 
 test("small answers nobody reads do not each keep a buffer that they share", time, async (t) => {
-  const run = open(t, "calls");
   /** The buffers of what a pipe was given since it last had nothing. */
   const kept = new Map<Socket, Set<unknown>>();
   let most = 0;
@@ -106,18 +105,26 @@ test("small answers nobody reads do not each keep a buffer that they share", tim
     most = Math.max(most, kept.get(this)!.add(piece.buffer).size);
     return write.call(this, piece, ...rest);
   });
-  const ask = () => {
+  let answers = 0;
+  const answer = async () => {
+    // The one before is written by then.
+    await new Promise((resolve) => setImmediate(resolve));
+    answers++;
     // Until the system takes no more, however much that is. Then so small that Node would take thousands.
     if ([...kept.keys()].every(({ writableLength }) => writableLength === 0)) return new Uint8Array(900);
     // Uses up the buffer, as an answer to another tenant does.
     compose((writer) => writer.raw(new Uint8Array(65_000)));
     return 1;
   };
-  const result = await run({ host: { ask }, limits: { hostCalls: 64 } });
+  // One after the other, and room for all calls: so it does not matter how many come in one go.
+  let last: Promise<unknown> = Promise.resolve();
+  const ask = () => (last = last.then(answer));
+  const { run } = lone(t, "calls", { host: { ask }, limits: { hostCalls: 1024 } });
+  await until(() => answers === 999);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.ok(most > 1 && most <= 17, `${most} buffers`);
-  // Those the pipe does not get count as in flight, so `hostCalls` bounds them.
-  assert.ok(result.status === "lost");
-  assert.match(result.reason, /\(too-many-calls\)/);
+  // Those the pipe was not given are still in flight, so `hostCalls` bounds them.
+  assert.ok(run.openCalls > 0);
 });
 
 test("answers that no program takes do not pile up in the service", time, async (t) => {

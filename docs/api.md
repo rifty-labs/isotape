@@ -129,7 +129,7 @@ export interface IsotapeOptions {
   much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
-  [large bytes](#large-bytes) for each run lie in a file instead, and count for neither. An answer is
+  [large bytes](#large-bytes) for each run lie in a file instead, and do not wait for the program. An answer is
   copied as soon as your function has returned it, or its promise is fulfilled, so it takes this memory beside what you keep yourself.
   [The bound for one run, and an example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -740,7 +740,7 @@ const result = await isotape.run({
   at most as many processes as the larger of `maxProcesses` and `maxRuns + 1` ([Processes](#isotape)), and up to
   `maxProcesses` more while setups run.
 - **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends.
-  They do not count toward the 4 MiB, and their calls are not in flight any more. What finds no room there is an answer like any other.
+  They do not count toward the 4 MiB, and their calls are in flight only until the process was sent where the bytes are. What finds no room there is an answer like any other.
 - **Answers of 4 MiB and more that go through the pipe go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
