@@ -614,7 +614,9 @@ test("what the caller that started it has in its context is not kept, in both wa
       const store = {};
       await storage.run(store, () => {
         const { promise, resolve } = Promise.withResolvers();
-        starter.start("one", { piped() {}, ended: resolve, failed: resolve }).kill();
+        const asked = starter.start("one", { piped() {}, ended: resolve, failed: resolve });
+        asked.keepsService(true);
+        asked.kill();
         return promise;
       });
       return new WeakRef(store);
