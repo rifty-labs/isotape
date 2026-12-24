@@ -276,7 +276,8 @@ are three exceptions, because to look for them would cost a check of every eleme
   program it is refused.
 - In your service a built-in object, such as a `Map`, that was given both `Object.prototype` as its prototype
   and properties of its own crosses as a plain object with these properties. Without properties it is refused,
-  and in the program always.
+  and in the program always. Node cannot tell a `WeakRef` or `FinalizationRegistry` without its own prototype
+  from a plain object: such a one arrives as `{}`.
 
 A refusal names the place: `` `orders[3].total` is a Map. Only plain values cross; convert it first ``.
 
