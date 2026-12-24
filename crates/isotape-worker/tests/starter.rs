@@ -45,6 +45,8 @@ impl Starter {
         command
             .args(["start", program])
             .env_clear()
+            // Must not reach a worker.
+            .env("OF_THE_SERVICE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -464,8 +466,11 @@ fn the_end_of_a_worker_is_told_after_its_pipes_have_arrived() {
     let _pipes = ["stdin", "stdout", "stderr"].map(|name| starter.pipe(1, name));
     assert_eq!(starter.line(), r#"{"killed":1}"#);
     worker.wait_for_end();
-    starter.order(KILL, 99);
-    assert_eq!(starter.line(), r#"{"killed":99}"#);
+    // With the first it has noticed the end, and would have told it before it answers the second.
+    for number in [98, 99] {
+        starter.order(KILL, number);
+        assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
+    }
     for _ in 0..3 {
         starter.answer("NODE_HANDLE_ACK");
     }
