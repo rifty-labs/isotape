@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
-import { ProtocolError, ValueError } from "./errors.ts";
+import { ProtocolError } from "./errors.ts";
 import { cutBody, cutMessage, type Frame, FrameReader } from "./frame.ts";
+import { composeLoose, type Loose } from "./loose.ts";
 import {
   type Answer,
   type Call,
@@ -26,7 +27,7 @@ import {
   writeStart,
 } from "./messages.ts";
 import { type SharedBytesId, writeValue } from "./value.ts";
-import { compose, HEADER_BYTES, MAX_BODY, MAX_U32, TOO_LARGE } from "./wire.ts";
+import { compose, HEADER_BYTES, type Long, MAX_U32 } from "./wire.ts";
 
 /** Setup code has no output limit of its own; this is the default of a run. */
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
@@ -77,14 +78,15 @@ const ofStopped: ReadonlySet<Outcome["type"]> = new Set(["limit", "cancelled", "
 const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun"]);
 
 /**
- * Copies the input of a run, before it is known which process will get it. Throws `ValueError` if
- * it cannot cross.
+ * Writes the input of a run, before it is known which process will get it. Its long bytes are still to be copied, see
+ * `Loose`. Throws `ValueError` if it cannot cross.
  */
-export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8Array {
-  const body = compose((writer) => writeValue(writer, input, sharedBytesId)).subarray(HEADER_BYTES);
-  if (body.length > MAX_BODY) throw new ValueError("", TOO_LARGE);
-  return body;
+export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Loose {
+  return composeLoose((writer) => writeValue(writer, input, sharedBytesId));
 }
+
+/** Puts long bytes into the worker's file, and says where. Undefined if they have to go in the message. */
+export type Put = (long: readonly Long[]) => readonly number[] | undefined;
 
 /**
  * The service's end of the pipe to one worker process: gives the frames to write, and reads what
@@ -177,15 +179,17 @@ export class Session {
 
   /**
    * The answer to a host call. Undefined when the run has ended: it goes nowhere. Throws
-   * `ValueError` if the value cannot cross; the call still waits for an answer then.
+   * `ValueError` if the value cannot cross; the call still waits for an answer then. `put` is asked if there are long
+   * bytes in it.
    */
-  answer(run: number, call: number, answer: Answer): Frame[] | undefined {
+  answer(run: number, call: number, answer: Answer, put?: Put): Frame[] | undefined {
     const work = this.#work.get(run);
     if (work === undefined) return undefined;
     const size = work.calls.get(call);
     if (size === undefined) throw new Error(`Host call ${call} of run ${run} is not waiting for an answer`);
-    const message = compose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
-    const frames = cutMessage(Kind.answer, run, message);
+    const loose = composeLoose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
+    const places = loose.long.length === 0 ? undefined : put?.(loose.long);
+    const frames = cutMessage(Kind.answer, run, places === undefined ? loose.whole() : loose.named(places));
     work.calls.delete(call);
     work.callsSize -= size;
     return frames;

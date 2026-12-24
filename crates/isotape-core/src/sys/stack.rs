@@ -18,22 +18,27 @@ const HANDLER_BYTES: usize = 64 * 1024;
 thread_local! {
     /// Where the closed part of this thread's stack begins. 0: it has none.
     static CLOSED: Cell<usize> = const { Cell::new(0) };
+    /// See [`lost_at_zero`].
+    static IS_LOST_AT_ZERO: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Overflow {
-    hand_over: fn(),
+    at_the_end: fn(),
+    at_zero: fn(),
     /// What the process did about each of [`FAULTS`] before.
     before: [libc::sigaction; FAULTS.len()],
 }
 
 static OVERFLOW: OnceLock<Overflow> = OnceLock::new();
 
-/// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `hand_over`
+/// From now on a thread with a [guarded stack](guard_stack) that comes to its end calls `at_the_end`
 /// and then sleeps for ever, whatever it had begun. Without this the process ends.
 ///
-/// `hand_over` runs in a signal handler. The thread may have been inside `malloc` or hold any lock,
-/// so `hand_over` must not allocate and must not take one.
-pub(crate) fn catch_overflows(hand_over: fn()) -> io::Result<()> {
+/// So does a thread that touches memory near address 0 inside [`lost_at_zero`], with `at_zero`.
+///
+/// Both run in a signal handler. The thread may have been inside `malloc` or hold any lock,
+/// so they must not allocate and must not take one.
+pub(crate) fn catch_overflows(at_the_end: fn(), at_zero: fn()) -> io::Result<()> {
     // SAFETY: all zeros is a valid `sigaction`, and both calls get valid ones.
     unsafe {
         let mut before: [libc::sigaction; FAULTS.len()] = std::mem::zeroed();
@@ -42,7 +47,12 @@ pub(crate) fn catch_overflows(hand_over: fn()) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
         }
-        if OVERFLOW.set(Overflow { hand_over, before }).is_err() {
+        let overflow = Overflow {
+            at_the_end,
+            at_zero,
+            before,
+        };
+        if OVERFLOW.set(overflow).is_err() {
             return Ok(());
         }
         let mut action: libc::sigaction = std::mem::zeroed();
@@ -63,9 +73,11 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
         return;
     };
     // SAFETY: the kernel passes a valid `info`, and each of `FAULTS` has an address in it.
-    let address = unsafe { (*info).si_addr() } as usize;
+    let (address, code) = unsafe { ((*info).si_addr() as usize, (*info).si_code) };
     let closed = CLOSED.get();
-    if closed == 0 || !(closed..closed + CLOSED_BYTES).contains(&address) {
+    let is_full = closed != 0 && (closed..closed + CLOSED_BYTES).contains(&address);
+    let is_at_zero = address < NEAR_ZERO && system::is_address_real(code);
+    if !is_full && !(IS_LOST_AT_ZERO.get() && is_at_zero) {
         // Not ours. The same instruction runs again, and whoever was there before hears of it.
         for (fault, before) in FAULTS.iter().zip(&overflow.before) {
             if *fault == signal {
@@ -75,7 +87,11 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
         }
         return;
     }
-    (overflow.hand_over)();
+    if is_full {
+        (overflow.at_the_end)();
+    } else {
+        (overflow.at_zero)();
+    }
     loop {
         let long = libc::timespec {
             tv_sec: 1 << 30,
@@ -84,6 +100,19 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
         // SAFETY: `long` is valid, and nobody asks how much is left.
         unsafe { libc::nanosleep(&long, std::ptr::null_mut()) };
     }
+}
+
+/// No system lets a process use these addresses unless it asks for them, and nobody here does.
+const NEAR_ZERO: usize = 4096;
+
+/// Runs `body`. If this thread, which has a [guarded stack](guard_stack), touches memory near address 0 in
+/// it, it is lost as at the end of its stack. Only for a `body` that runs no code of a program: there such a
+/// fault is a bug in V8, and the process must end.
+pub(crate) fn lost_at_zero<R>(body: impl FnOnce() -> R) -> R {
+    IS_LOST_AT_ZERO.set(true);
+    let result = body();
+    IS_LOST_AT_ZERO.set(false);
+    result
 }
 
 /// Makes this thread one that [`catch_overflows`] covers.

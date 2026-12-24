@@ -15,6 +15,8 @@ use isotape_protocol::{
 
 use crate::control::Control;
 use crate::counts;
+use crate::file::BytesFile;
+use crate::heap;
 use crate::in_place::Message;
 use crate::malloc;
 use crate::shared_bytes::{self, SharedBytesById};
@@ -441,7 +443,7 @@ pub(crate) enum NoRoom {
     Heap,
     /// Its bytes do not fit into the limit for `ArrayBuffer`s.
     Buffers,
-    /// The service named shared bytes it has not sent.
+    /// The service named shared bytes it has not sent, or a place that is not in the file.
     UnknownBytes,
     /// The system does not map shared bytes.
     Unmappable(io::Error),
@@ -466,6 +468,8 @@ pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) shared_bytes: &'a SharedBytesById,
     /// The message, if the program may have its bytes.
     pub(crate) in_place: Option<&'a Message>,
+    /// Where long bytes lie that are not in the message.
+    pub(crate) file: Option<&'a BytesFile>,
 }
 
 impl Maker<'_, '_, '_> {
@@ -554,6 +558,18 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn string(&mut self, value: Str<'_>) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
+        let fits = match value {
+            Str::OneByte(bytes) => heap::fits(bytes.len()),
+            // V8 keeps one byte for each unit if that is enough for all of them.
+            Str::TwoByte(bytes) => {
+                heap::fits(bytes.len())
+                    || heap::fits(bytes.len() / 2)
+                        && bytes.as_chunks::<2>().0.iter().all(|unit| unit[1] == 0)
+            }
+        };
+        if !fits {
+            return Err(NoRoom::Heap);
+        }
         let value = string(self.scope, value, v8::NewStringType::Normal);
         Ok(value.ok_or(NoRoom::Heap)?.into())
     }
@@ -582,6 +598,32 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         Ok(array.ok_or(NoRoom::Buffers)?.into())
     }
 
+    fn bytes_in_file(&mut self, at: u32, len: u32) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        let file = self.file.ok_or(NoRoom::UnknownBytes)?;
+        let len = len as usize;
+        // V8 asks our allocator, which counts them, and collects garbage if there is no room, as for any array of the
+        // program. Only the zeros are left out.
+        // SAFETY: nobody reads the memory before `copy` has written all of it. If that fails, it goes back unread.
+        let store = unsafe {
+            v8::ArrayBuffer::new_backing_store_uninitialized(
+                self.scope,
+                len,
+                v8::BackingStoreOnFailureMode::ReturnNull,
+            )
+        };
+        let store = store.ok_or(NoRoom::Buffers)?;
+        let data = store.data().ok_or(NoRoom::Buffers)?.cast();
+        // SAFETY: `store` has `len` bytes there, and nobody else knows them. Any byte is a `MaybeUninit`.
+        let room = unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), len) };
+        counts::long_copy();
+        file.copy(at as usize, room, || self.go_on())?;
+        // Only now is there an array: until the last look of `copy` the bytes could have been those of another run.
+        let buffer = v8::ArrayBuffer::with_backing_store(self.scope, &store.make_shared());
+        let array = v8::Uint8Array::new(self.scope, buffer, 0, len);
+        Ok(array.ok_or(NoRoom::Buffers)?.into())
+    }
+
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
         let bytes = self.shared_bytes.get(id).ok_or(NoRoom::UnknownBytes)?;
@@ -604,6 +646,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
                 control: self.control,
                 shared_bytes: self.shared_bytes,
                 in_place: self.in_place,
+                file: self.file,
             };
             let mut array = Vec::with_capacity(elements.left() as usize);
             while let Some(value) = elements.next(&mut inner)? {
@@ -628,6 +671,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
             control: self.control,
             shared_bytes: self.shared_bytes,
             in_place: self.in_place,
+            file: self.file,
         };
         while let Some((key, value)) = members.next(&mut inner)? {
             inner.set(object, key, value).map_err(DecodeError::Sink)?;

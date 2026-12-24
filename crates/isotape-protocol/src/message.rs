@@ -363,10 +363,12 @@ pub enum Outcome<'a> {
     NotBegun,
 }
 
-/// Time a program took, in milliseconds.
+/// Time a program waited and took, in milliseconds.
 #[derive(Debug, Clone, Copy)]
 #[allow(missing_docs, reason = "docs/api.md has them")]
 pub struct Usage {
+    /// In this process, until its code began to run or was given up. What was before that only the service knows.
+    pub waited_ms: f64,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -457,11 +459,11 @@ impl<'a> Ended<'a> {
         let body = self.body;
         // Exactly: doubling a large body could be more than a worker can get at once.
         let printed = [stdout, stderr].map(|it| varint_len(it.len()) + it.len());
-        body.reserve_exact(printed.iter().sum::<usize>() + 1 + 2 * size_of::<f64>());
+        body.reserve_exact(printed.iter().sum::<usize>() + 1 + 3 * size_of::<f64>());
         put_bytes(body, stdout);
         put_bytes(body, stderr);
         body.push(u8::from(truncated) | u8::from(self.stays) << 1);
-        for ms in [usage.wall_ms, usage.cpu_ms] {
+        for ms in [usage.waited_ms, usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());
         }
     }

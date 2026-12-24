@@ -83,6 +83,9 @@ impl Sink for Nowhere {
     fn shared_bytes(&mut self, _: u32) -> Result<(), ()> {
         Ok(())
     }
+    fn bytes_in_file(&mut self, _: u32, _: u32) -> Result<(), ()> {
+        Ok(())
+    }
     fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<(), DecodeError<()>> {
         while elements.next(self)?.is_some() {}
         Ok(())
@@ -111,6 +114,7 @@ fn the_hot_path_allocates_only_the_message() {
     let mut from = ModelSource::default();
     let handle = source(&value);
     let usage = Usage {
+        waited_ms: 1.0,
         wall_ms: 1.0,
         cpu_ms: 1.0,
     };
@@ -144,9 +148,9 @@ fn the_hot_path_allocates_only_the_message() {
         ("more", Model::Null),
     ]);
     let size = encode(&large, u32::MAX).unwrap().len();
-    let mut message = Vec::with_capacity(size + 32);
+    let mut message = Vec::with_capacity(size + 40);
     let (_, calls, _) = count(|| encode_into(&mut message, &large, u32::MAX).unwrap());
-    assert_eq!(calls, 0, "writing a large message with 32 bytes to spare");
+    assert_eq!(calls, 0, "writing a large message with 40 bytes to spare");
 
     let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
     assert_eq!(calls, 0, "reading");

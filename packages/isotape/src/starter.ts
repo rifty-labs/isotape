@@ -3,6 +3,7 @@ import { closeSync, openSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
+import { goByMemory } from "./bytes-file.ts";
 import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { inNoContext, launch } from "./launch.ts";
 
@@ -15,6 +16,8 @@ export type Whom = "one" | "later" | "all";
 
 /** The orders. docs/protocol.md, "The starter". */
 const KILL = 0;
+/** Instead of the descriptor of a file. */
+const NO_FILE = 0xffff_ffff;
 const START = { one: 1, later: 2, all: 3 } as const satisfies Record<Whom, number>;
 
 const NAME = "process that starts the workers";
@@ -28,6 +31,8 @@ const ROOM_FOR_OTHERS = 8;
 
 /** Who asked for a worker. Hears nothing before `start` has returned, and nothing after `ended` or `failed`. */
 export interface Asker {
+  /** The system has started it, before its pipes come. `hasFile` if it has the one that was given to `start`. */
+  started(hasFile: boolean): void;
   /** Three times. Each one can close at any time from now on, also before the next one comes. */
   piped(name: PipeName, pipe: Socket): void;
   /** Its pipes may still hold something. `why` if the starter has ended it by itself. */
@@ -53,10 +58,11 @@ export interface Asked {
 
 /** What the starter says. Node adds the socket to one with a `pipe`. */
 type Message =
-  | { readonly started: number; readonly pid: number }
+  | { readonly started: number; readonly pid: number; readonly file: boolean }
   | { readonly of: number; readonly pipe: PipeName }
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
+  | { readonly total: number }
   | { readonly gap: "service" | "end-first" | "look" | "limit"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly unasked?: true }
   | { readonly unavailable: string };
@@ -77,11 +83,20 @@ export class Starter {
     this.#program = program;
   }
 
-  /** Costs one write, and on macOS a look whether there is room for its pipes. Only the first one starts a process here. May throw. */
-  start(whom: Whom, asker: Asker): Asked {
+  /**
+   * Costs one write, and on macOS a look whether there is room for its pipes. Only the first one starts a process here. May
+   * throw. `file` is a descriptor of the file by which the worker gets long bytes, if there is one. It has to stay open until
+   * `started`.
+   */
+  start(whom: Whom, asker: Asker, file?: number): Asked {
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
     if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program));
-    return this.#process.start(whom, asker);
+    return this.#process.start(whom, asker, file);
+  }
+
+  /** Whether the last worker that was to have a file did get it, and so the next one will. */
+  get givesFiles(): boolean {
+    return this.#process?.takesOrders === true && this.#process.givesFiles;
   }
 
   /** Ends the process if it does not answer. Called from time to time. */
@@ -108,6 +123,7 @@ interface Entry {
   pipes: number;
   /** Files that keep the place of those that have not. */
   readonly places: number[];
+  readonly wantsFile: boolean;
 }
 
 class StarterProcess {
@@ -126,6 +142,7 @@ class StarterProcess {
   #why: string | undefined;
   readonly #gone = Promise.withResolvers<void>();
   isGone = false;
+  givesFiles = false;
 
   constructor(binary: string, program: string) {
     this.#program = program;
@@ -156,14 +173,14 @@ class StarterProcess {
     return !this.isGone && !killed && exitCode === null && signalCode === null;
   }
 
-  start(whom: Whom, asker: Asker): Asked {
+  start(whom: Whom, asker: Asker, file: number | undefined): Asked {
     // On Linux Node says so if it cannot take a pipe, and only that worker is lost. On macOS it closes the socket, which
     // ends the starter and all its workers. So there nothing is asked for that would not fit.
     const places = process.platform === "darwin" ? takePlaces() : [];
     const number = ++this.#last;
-    const entry: Entry = { asker, pid: undefined, pipes: 0, places };
+    const entry: Entry = { asker, pid: undefined, pipes: 0, places, wantsFile: file !== undefined };
     this.#askers.set(number, entry);
-    this.#order(START[whom], number);
+    this.#order(START[whom], number, file);
     return {
       get pid() {
         return entry.pid;
@@ -194,11 +211,12 @@ class StarterProcess {
     }
   }
 
-  #order(what: number, number: number): void {
+  #order(what: number, number: number, file = NO_FILE): void {
     if (this.#process.pid === undefined) return;
-    const order = Buffer.alloc(8);
+    const order = Buffer.alloc(12);
     order.writeUInt32LE(what, 0);
     order.writeUInt32LE(number, 4);
+    order.writeUInt32LE(file, 8);
     this.#unanswered.set(what === KILL ? -number : number, performance.now());
     this.#process.stdin!.write(order);
   }
@@ -214,6 +232,8 @@ class StarterProcess {
       const { asker, pipes } = this.#take(ended);
       if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory), unasked);
       asker.failed(NO_ROOM, undefined);
+    } else if ("total" in message) {
+      goByMemory(message.total);
     } else if ("gap" in message) {
       warn(message.gap, printable(message.why));
     } else if ("unavailable" in message) {
@@ -226,6 +246,8 @@ class StarterProcess {
       const entry = this.#askers.get(message.started)!;
       entry.pid = message.pid;
       entry.startedAt = performance.now();
+      if (entry.wantsFile) this.givesFiles = message.file;
+      entry.asker.started(message.file);
     } else {
       this.#unanswered.delete(message.refused);
       this.#take(message.refused).asker.failed(`spawn ${this.#program} ${getSystemErrorName(-message.error)}`, undefined);

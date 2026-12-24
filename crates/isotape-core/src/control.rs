@@ -84,6 +84,7 @@ pub(crate) struct Control {
     /// What V8 holds for the run outside its heap.
     pub(crate) memory: Arc<Account>,
     grace: Grace,
+    accepted: Instant,
     worked: Worked,
     state: Mutex<State>,
     /// An answer came, or the order to stop.
@@ -102,6 +103,15 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<Answered>,
+}
+
+/// `wall` and `cpu` are 0 if no guest code has run.
+#[derive(Default)]
+struct Times {
+    /// From when the run was accepted to when guest code began to run, if it did.
+    waited: Duration,
+    wall: Duration,
+    cpu: Duration,
 }
 
 /// When guest code began to run, by both clocks.
@@ -168,8 +178,9 @@ pub(crate) struct Finish {
     pub(crate) stopped: Option<Stop>,
     /// What left a job, if nothing stopped the run.
     pub(crate) thrown: Option<GuestError>,
-    /// `None` if no guest code has run.
-    pub(crate) usage: Option<Usage>,
+    /// Whether guest code has run.
+    pub(crate) has_begun: bool,
+    pub(crate) usage: Usage,
 }
 
 impl Finish {
@@ -231,6 +242,7 @@ impl Control {
             cpu_time: cpu_time.min(NEVER),
             memory: Arc::new(memory),
             grace: Grace::USUAL,
+            accepted: Instant::now(),
             worked: Worked::default(),
             state: Mutex::default(),
             news,
@@ -399,32 +411,40 @@ impl Control {
         (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
 
+    fn times(&self, state: &State) -> Times {
+        let Some(started) = state.started else {
+            return Times {
+                waited: self.accepted.elapsed(),
+                ..Times::default()
+            };
+        };
+        Times {
+            waited: started.at - self.accepted,
+            wall: started.wall(),
+            cpu: started.cpu(),
+        }
+    }
+
     /// Ends the run, on its own thread. From here on nothing can stop it.
     pub(crate) fn finish(&self) -> Result<Finish, Late> {
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
         let mut state = self.lock();
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match (std::mem::replace(&mut state.phase, Phase::Finished), usage) {
-            (Phase::Finished, _) => return Err(Late::Lost),
-            (Phase::Overdue(_, hold), _) => {
+        let times = self.times(&state);
+        let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
+            Phase::Finished => return Err(Late::Lost),
+            Phase::Overdue(_, hold) => {
                 _hold = hold;
                 return Err(Late::Back);
             }
-            (Phase::Stopped { why, .. }, _) => Some(why),
+            Phase::Stopped { why, .. } => Some(why),
             // The watchdog was not quick enough.
-            (Phase::Running, _) if let Some(limit) = self.memory.limit() => {
-                Some(Stop::Limit(limit))
-            }
-            (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
-                Some(Stop::Limit(Limit::Wall))
-            }
-            (Phase::Running, Some((_, cpu))) if cpu >= self.cpu_time => {
-                Some(Stop::Limit(Limit::Cpu))
-            }
-            (Phase::Running, _) => None,
+            Phase::Running if let Some(limit) = self.memory.limit() => Some(Stop::Limit(limit)),
+            Phase::Running if times.wall >= self.wall_time => Some(Stop::Limit(Limit::Wall)),
+            Phase::Running if times.cpu >= self.cpu_time => Some(Stop::Limit(Limit::Cpu)),
+            Phase::Running => None,
         };
-        Ok(state.finish(stopped, usage))
+        Ok(state.finish(stopped, times))
     }
 
     /// The end of a run that was stopped and whose thread is still busy. `None` if it is back. Keeps
@@ -434,8 +454,8 @@ impl Control {
         let Phase::Stopped { why, told } = state.phase else {
             return None;
         };
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let finish = state.finish(Some(why), usage);
+        let times = self.times(&state);
+        let finish = state.finish(Some(why), times);
         state.phase = Phase::Overdue(told, hold);
         Some(finish)
     }
@@ -443,7 +463,7 @@ impl Control {
     /// Ends a run whose thread will not.
     pub(crate) fn give_up(&self) -> GivenUp {
         let mut state = self.lock();
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
+        let times = self.times(&state);
         let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
             Phase::Finished => return GivenUp::Finished,
             Phase::Overdue(_, hold) => return GivenUp::Overdue(hold),
@@ -452,7 +472,7 @@ impl Control {
             Phase::Running => Stop::Limit(self.memory.limit().unwrap_or(Limit::Memory)),
         };
         self.is_stopped.store(true, Ordering::Relaxed);
-        GivenUp::Now(state.finish(Some(stopped), usage))
+        GivenUp::Now(state.finish(Some(stopped), times))
     }
 
     /// Gives the program what host functions answered. Dropped if the run is over.
@@ -496,7 +516,7 @@ impl Control {
 }
 
 impl State {
-    fn finish(&mut self, stopped: Option<Stop>, usage: Option<(Duration, Duration)>) -> Finish {
+    fn finish(&mut self, stopped: Option<Stop>, times: Times) -> Finish {
         self.phase = Phase::Finished;
         // They may be large, and nobody takes them any more.
         self.answers = VecDeque::new();
@@ -505,10 +525,12 @@ impl State {
         Finish {
             stopped,
             thrown,
-            usage: usage.map(|(wall, cpu)| Usage {
-                wall_ms: ms(wall),
-                cpu_ms: ms(cpu),
-            }),
+            has_begun: self.started.is_some(),
+            usage: Usage {
+                waited_ms: ms(times.waited),
+                wall_ms: ms(times.wall),
+                cpu_ms: ms(times.cpu),
+            },
         }
     }
 }
