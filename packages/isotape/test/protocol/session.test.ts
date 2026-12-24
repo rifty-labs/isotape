@@ -412,9 +412,9 @@ test("what is too large to send changes nothing", (t) => {
   // Node must not really copy 2 GiB: that would take the memory.
   const copyNothing = t.mock.method(Buffer.prototype, "set", () => {});
   assert.throws(() => session.answer(run, 1, { type: "value", value: large.subarray(1) }), tooLarge);
-  // Six bytes say what follows and how much. They count too.
-  assert.equal(encodeInput(large.subarray(7), noSharedBytes).length, 2032 * 2 ** 20);
-  assert.throws(() => encodeInput(large.subarray(6), noSharedBytes), tooLarge);
+  // Six bytes say what follows and how much, and two of padding bring it to a multiple of 8. They count too.
+  assert.equal(encodeInput(large.subarray(9), noSharedBytes).length, 2032 * 2 ** 20);
+  assert.throws(() => encodeInput(large.subarray(8), noSharedBytes), tooLarge);
   copyNothing.mock.restore();
   assert.ok(session.answer(run, 1, { type: "failed" }));
 });
@@ -504,7 +504,7 @@ test("large bytes and inputs are cut without a copy", () => {
       at += HEADER_BYTES + length;
     }
     const before = payload.length - input.length;
-    assert.equal(before % 2, 0);
+    assert.equal(before % 8, 0);
     assert.ok(payload.subarray(before).equals(input));
   }
 });

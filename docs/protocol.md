@@ -42,15 +42,16 @@ It travels in one or more **frames**:
   it is `too-large`.
 
 Why `total` in every frame: the service makes room once, within a limit it set itself, and never
-copies to grow. The worker has no such limit for `input`, so it grows with what arrives, to at most
-twice that.
+copies to grow. For messages of several frames the worker makes room for all of it at the
+first one, but for 128 MiB at most; past that the room grows with what arrives, to at most twice that. Memory
+nobody has written to costs next to nothing.
 
 ## Messages
 
 | Kind | To the worker | Id | Body |
 |---|---|---|---|
 | 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 1 |
-| 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; one byte 0 if this offset is odd; the input, a value |
+| 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
 | 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source. Of its output, 1 MiB is sent, the rest dropped as over `outputBytes` |
@@ -229,8 +230,8 @@ Why like this:
 - **A text is a message of its own**, not a part of the first `start` that needs it. Otherwise all other
   runs of the same code would wait until the large input behind it had arrived.
 - **The input is written at the call of `run`**, when no process is known yet, and later put behind the
-  rest of `start` without a copy. That is what the even offset is for: its wide strings are aligned in
-  either place.
+  rest of `start` without a copy. That is what the offset, a multiple of 8, is for: its wide strings and long
+  bytes are aligned in either place.
 - **The end carries output and times**, so that a run without host calls is one message there and one
   back.
 - **An answer that cannot be sent becomes `failed`**: the program must not learn what your function
@@ -349,7 +350,7 @@ One tag byte, then the content. The kinds are the table "Values" in [api.md](api
 | 6 | bigint | varint `words × 2 + negative`, then the magnitude in 8-byte words, lowest first. At most 2²⁴ words |
 | 7 | string | string, see below |
 | 8 | `Date` | double: whole milliseconds within ±8.64 × 10¹⁵, not `-0`, or NaN |
-| 9 | `Uint8Array` | varint length, the bytes |
+| 9 | `Uint8Array` | varint length, the bytes. If there are 65,536 or more, 0 to 7 bytes 0 come before them, up to an offset in the body that is a multiple of 8 |
 | 10 | array | varint count, the elements |
 | 11 | object | varint count, then for each entry the key (a string without tag, at most 16,383 units) and the value |
 | 12 | shared bytes | varint id. Only to the worker |
@@ -417,6 +418,9 @@ Why like this:
   converted, and lone surrogates survive.
 - **The padding byte** puts UTF-16 where a 2-byte read is aligned. V8 and Node take it from there
   without a copy in between when the body itself starts at an even address.
+- **Long bytes at a multiple of 8.** There an `ArrayBuffer` can lie in the message itself: a program may see it as
+  numbers of 8 bytes, and `Atomics` needs them aligned. Shorter ones are cheap to copy, and
+  small messages do not grow.
 - **Count in front**, not an end mark: V8 knows it before the first element.
 
 ## Copies
@@ -424,16 +428,22 @@ Why like this:
 | | Writing | Reading |
 |---|---|---|
 | Service | value → message, once, and growth. Cutting copies nothing | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
-| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body has several frames. Then body → V8's heap, once. Shared bytes: below |
+| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body is over 128 MiB. Then body → V8's heap, once, but for long bytes and shared bytes: below |
 
 On top of that:
 
 - **Growth.** A buffer that is too small is replaced by one twice as large, and what is in it copied: less
-  than twice the message's length in all. In the service it starts with 64 KiB; in the worker the core can
+  than twice the message's length in all. What costs is less the copy than the new memory it goes to, which the
+  system hands out page by page. In the service it starts with 64 KiB; in the worker the core can
   give one that has room. In the service a small message is copied once more when it begins in a slab and
   does not fit into the rest of it.
 - **The worker reads the pipe through a buffer of 16 KiB.** What it asks of the pipe in smaller pieces is
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
+- **Long bytes stay in the body.** A `Uint8Array` of 64 KiB or more is given to the program where it lies, if the rest
+  of the message is at most a sixteenth of it, and is the program's to write to. The whole message stays in memory as
+  long as the array does; without that condition a program could keep far more than `buffersMiB` counts for it. If
+  the condition does not hold, it is copied like any other. For the room in the limit V8 is asked for a buffer of the
+  same length, which goes back at once and is never written to: so V8 collects garbage and refuses as for a copy.
 - **A call that has to wait** for `hostCalls` or `valueBytes` is copied twice more: as a message onto the
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
 - **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
@@ -507,6 +517,9 @@ cargo fuzz run -s none frames -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none message -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none session -- -runs=100000000 -max_len=4096
 ```
+
+A `Uint8Array` is padded from 64 KiB on, which is more than these inputs have, so of the padding they only reach the
+errors. Whole and damaged ones go through both languages in `tests/differential.rs`.
 
 `-s none` lets it build with the stable compiler. The crate has no `unsafe` code for a sanitizer to
 look into.

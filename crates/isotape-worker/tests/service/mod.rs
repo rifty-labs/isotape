@@ -386,9 +386,7 @@ impl Service {
         for name in job.host {
             put_string(&mut body, name);
         }
-        if body.len() % 2 == 1 {
-            body.push(0);
-        }
+        body.resize(body.len().next_multiple_of(8), 0);
         match job.shared_bytes {
             [] => body.extend(model::encode(&job.input, u32::MAX).unwrap()),
             ids => put_shared_bytes(&mut body, ids),

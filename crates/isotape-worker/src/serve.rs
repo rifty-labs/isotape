@@ -15,8 +15,8 @@ use isotape_core::{
     SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
-    self as protocol, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session,
-    SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
+    self as protocol, ALIGNED_FROM, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare,
+    Session, SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
 };
 
 use isotape_sandbox::{close_inherited, lock_down};
@@ -291,13 +291,14 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             }
             Err(violation) => end(&violation.to_string()),
         }
-        let body = match reader.body(header, LARGEST_MESSAGE) {
+        let (body, bytes) = match reader.body(header, LARGEST_MESSAGE) {
             Ok(Some(mut body)) => {
                 if header.kind == Kind::Environment as u16 {
                     // It stays, and may have grown to twice its length.
                     body.shrink_to_fit();
                 }
-                Arc::new(body)
+                let bytes = body.as_mut_ptr();
+                (Arc::new(body), bytes)
             }
             Ok(None) => continue,
             Err(error) => end(&error.to_string()),
@@ -320,7 +321,11 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 }
             }
             ToWorker::Start(start) => {
-                let mut program = program(&body, &start, &objects);
+                // SAFETY: `bytes` is of this body, which has not changed since. The program is made and started
+                // here, and `body` goes before that.
+                let mut program = unsafe { program(&body, bytes, &start, &objects) };
+                drop(start);
+                drop(body);
                 if shared {
                     program = program.among_strangers();
                 }
@@ -332,12 +337,14 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 };
             }
             ToWorker::Answer { call, answer } => {
-                let answer = in_message(&body, answer, &objects.shared_bytes);
-                let bytes = body.len() as u32;
+                let len = body.len() as u32;
+                // SAFETY: `bytes` is of this body, which has not changed since. The answer goes to its run by
+                // `give`, once, and nothing here looks at `body` after this.
+                let answer = unsafe { in_message(&body, bytes, answer, &objects.shared_bytes) };
                 let answer = Answered {
                     call,
                     answer,
-                    bytes,
+                    bytes: len,
                 };
                 answers.push((id, answer));
             }
@@ -425,14 +432,23 @@ impl Arriving {
     }
 }
 
-fn in_message(
+/// # Safety
+///
+/// That of [`Input::in_place`].
+unsafe fn in_message(
     body: &Arc<Vec<u8>>,
+    bytes: *mut u8,
     answer: protocol::Answer<'_>,
     shared_bytes: &SharedBytesById,
 ) -> Answer {
     match answer {
         protocol::Answer::Value(value) => {
-            Answer::Value(Input::in_message(body, value.offset()).shared_bytes(shared_bytes))
+            let mut value = Input::in_message(body, value.offset()).shared_bytes(shared_bytes);
+            if body.len() >= ALIGNED_FROM {
+                // SAFETY: the caller promises it.
+                value = unsafe { value.in_place(bytes) };
+            }
+            Answer::Value(value)
         }
         protocol::Answer::Error { message, code } => Answer::Error {
             message: Text::in_message(body, message),
@@ -509,7 +525,30 @@ fn limits(limits: &SetupLimits) -> Limits {
     }
 }
 
-fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, objects: &Objects) -> Program {
+/// # Safety
+///
+/// That of [`Input::in_place`].
+unsafe fn program(
+    body: &Arc<Vec<u8>>,
+    bytes: *mut u8,
+    start: &Start<'_>,
+    objects: &Objects,
+) -> Program {
+    let mut input =
+        Input::in_message(body, start.input.offset()).shared_bytes(&objects.shared_bytes);
+    // A name stays for the whole run. In a long message it would keep an input that the program has let go of.
+    let is_long = body.len() >= ALIGNED_FROM;
+    let name = |name| {
+        if is_long {
+            Text::from(name)
+        } else {
+            Text::in_message(body, name)
+        }
+    };
+    if is_long {
+        // SAFETY: the caller promises it, and no name is in this message.
+        input = unsafe { input.in_place(bytes) };
+    }
     // The session has checked that these objects are there.
     let mut program = Program::new(objects.texts[&start.code].clone())
         .tenant(start.tenant)
@@ -519,15 +558,15 @@ fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, objects: &Objects) -> Program
             host_calls: start.host_calls as usize,
             ..limits(&start.limits)
         })
-        .input(Input::in_message(body, start.input.offset()).shared_bytes(&objects.shared_bytes));
+        .input(input);
     if let Some(environment) = &start.environment {
         program = program.snapshot(&objects.states[environment]);
     }
-    for (name, text) in &start.modules {
-        program = program.module(Text::in_message(body, *name), objects.texts[text].clone());
+    for (module, text) in &start.modules {
+        program = program.module(name(*module), objects.texts[text].clone());
     }
-    for name in &start.host {
-        program = program.host_function(Text::in_message(body, *name));
+    for function in &start.host {
+        program = program.host_function(name(*function));
     }
     program
 }
@@ -574,10 +613,106 @@ mod tests {
         Arc::new(ended[at..at + length].to_vec())
     }
 
+    /// Held by each test that gives answers: `counts` is of the whole process.
+    static ANSWERS: Mutex<()> = Mutex::new(());
+
+    enum Said {
+        Call(u32),
+        Ended(Vec<u8>),
+    }
+
+    struct Tell(mpsc::Sender<Said>);
+
+    impl Outlet for Tell {
+        fn call(&self, call: u32, _: &mut Vec<u8>) {
+            self.0.send(Said::Call(call)).unwrap();
+        }
+        fn leaving(&self, _: Lost) {}
+        fn worn_out(&self) {}
+        fn ended(&self, body: Vec<u8>) {
+            self.0.send(Said::Ended(body)).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// Two names, and at offset 8 a value: a `Uint8Array` of 1 MiB. With where its bytes are written.
+    fn message_with_1_mib() -> (Arc<Vec<u8>>, *mut u8) {
+        let mut body = b"mf\0\0\0\0\0\0\x09\x80\x80\x40\0\0\0\0".to_vec();
+        body.reserve_exact(1 << 20);
+        body.resize(body.len() + (1 << 20), 7);
+        let bytes = body.as_mut_ptr();
+        (Arc::new(body), bytes)
+    }
+
+    #[test]
+    fn long_bytes_are_not_copied_and_go_when_the_program_lets_go() {
+        let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut objects = Objects::default();
+        // With room for one of the two only.
+        let code = "
+            import 'm';
+            export default async (x, { f }) => {
+                if (x.length !== 2 ** 20 || x[2 ** 20 - 1] !== 7) throw new Error('input');
+                x.buffer.transfer(0);
+                const y = await f();
+                if (y.length !== 2 ** 20 || y[2 ** 20 - 1] !== 7) throw new Error('answer');
+            }";
+        objects.texts.insert(1, code.into());
+        objects.texts.insert(2, "".into());
+
+        let (body, bytes) = message_with_1_mib();
+        let start = Start {
+            tenant: 1,
+            environment: None,
+            limits: SetupLimits {
+                heap_mib: 16,
+                buffers_mib: 1,
+                cpu_ms: 60_000,
+                wall_ms: 60_000,
+            },
+            output_bytes: 0,
+            value_bytes: 1024,
+            host_calls: 1,
+            code: 1,
+            modules: vec![(Str::OneByte(&body[..1]), 2)],
+            host: vec![Str::OneByte(&body[1..2])],
+            input: protocol::EncodedValue::at(&body, 8),
+        };
+        // SAFETY: `bytes` is of this body, and nothing looks at `body` or `start` after this.
+        let program = unsafe { program(&body, bytes, &start, &objects) };
+        let input = Arc::downgrade(&body);
+        drop(start);
+        drop(body);
+
+        let copies = isotape_core::counts().long_copies;
+        let (sender, says) = mpsc::channel();
+        let run = isotape_core::start(program, Tell(sender)).unwrap();
+        let Said::Call(call) = says.recv().unwrap() else {
+            panic!("ended before the call");
+        };
+        assert!(input.upgrade().is_none(), "a name keeps the whole input");
+
+        let (body, bytes) = message_with_1_mib();
+        let value = protocol::Answer::Value(protocol::EncodedValue::at(&body, 8));
+        // SAFETY: `bytes` is of this body, and nothing looks at `body` after this.
+        let answer = unsafe { in_message(&body, bytes, value, &objects.shared_bytes) };
+        drop(body);
+        run.answer(call, answer);
+        let Said::Ended(ended) = says.recv().unwrap() else {
+            panic!("one call too many");
+        };
+        // A value.
+        assert_eq!(ended[0], 0, "{}", String::from_utf8_lossy(&ended));
+        assert_eq!(isotape_core::counts().long_copies, copies);
+    }
+
     /// So a program wakes once for them. What it does with them is the same either way, so only the count
-    /// shows it. That is of the whole process: no other test here gives answers.
+    /// shows it.
     #[test]
     fn a_run_is_handed_all_its_answers_at_once() {
+        let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
         let nowhere = File::options().write(true).open("/dev/null").unwrap();
         let worker = Worker::new(thread::current(), Outbox::new(nowhere));
         let (sender, said) = mpsc::channel();
@@ -650,7 +785,9 @@ mod tests {
             unsafe { objects.take(id, &ToWorker::Text(Str::OneByte(&text)), &text) }.unwrap();
         }
         // The name of the module, and `undefined`.
-        let body = Arc::new(vec![b'x', 0]);
+        let mut body = vec![b'x', 0];
+        let bytes = body.as_mut_ptr();
+        let body = Arc::new(body);
         let start = Start {
             tenant: 1,
             environment: None,
@@ -672,7 +809,9 @@ mod tests {
         let before = used();
         for used_so_far in [0, 0, 2, 4] {
             let (sender, end) = mpsc::channel();
-            isotape_core::start(program(&body, &start, &objects), End(sender)).unwrap();
+            // SAFETY: `bytes` is of this body, and so short a message is only read.
+            let program = unsafe { program(&body, bytes, &start, &objects) };
+            isotape_core::start(program, End(sender)).unwrap();
             // The value 1.
             assert_eq!(end.recv().unwrap()[..3], [0, 4, 2]);
             // Nothing of the run is left.
