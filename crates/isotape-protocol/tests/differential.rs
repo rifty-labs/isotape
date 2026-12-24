@@ -36,7 +36,7 @@ fn case(random: &mut Random, index: u64) -> Vec<u8> {
     let mut bytes = encode(&value, u32::MAX).unwrap();
     match index % 4 {
         0 => {}
-        1 => bytes = random.bytes(40).iter().map(|byte| byte % 14).collect(),
+        1 => bytes = random.bytes(40).iter().map(|byte| byte % 15).collect(),
         _ => random.mutate(&mut bytes),
     }
     bytes
