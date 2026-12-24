@@ -918,10 +918,13 @@ pub(crate) fn kept_by_this_thread() -> usize {
 /// For tests that count. While another thread makes its cache, `malloc` does without one on this thread.
 #[cfg(all(test, feature = "ptrcomp"))]
 fn make_cache() {
-    while kept_by_this_thread() == 0 {
+    let has_one = (0..100_000).any(|_| {
+        std::thread::yield_now();
         // SAFETY: plain use of the C functions.
         unsafe { libc::free(black_box(libc::malloc(100))) };
-    }
+        kept_by_this_thread() > 0
+    });
+    assert!(has_one, "this thread gets no cache");
 }
 
 #[cfg(test)]
