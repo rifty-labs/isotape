@@ -432,6 +432,7 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
         libc::SYS_swapoff,
         libc::SYS_acct,
         libc::SYS_quotactl,
+        libc::SYS_quotactl_fd,
         libc::SYS_iopl,
         libc::SYS_ioperm,
         libc::SYS_settimeofday,

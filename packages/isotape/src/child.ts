@@ -94,9 +94,10 @@ export class Child implements Asker {
     this.#open++;
     pipe.on("close", () => {
       this.#open--;
+      // The process has ended, or it takes nothing more.
+      if (name === "stdin") this.end();
       this.#finishIfOver();
     });
-    // A pipe closes when its process ends, and otherwise never.
     pipe.on("error", () => this.end());
     if (name === "stdout") {
       pipe.on("end", () => this.end());

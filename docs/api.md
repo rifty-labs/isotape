@@ -393,7 +393,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
 
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
-  system ended it. In
+  system ended it. Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
   `alone: true` says that it was this program or the operating system.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
@@ -816,8 +816,8 @@ next `input`.
 - The starter starts one worker after another. So the first process of a tenant may wait until those of others have
   started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
   the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
-  process waits in the same line. If the starter itself does not answer for 30 seconds, isotape ends it, and with it the
-  workers of all tenants.
+  process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
+  it the workers of all tenants.
 
 ### macOS
 
