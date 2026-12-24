@@ -89,6 +89,8 @@ pub(crate) struct Control {
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
+    /// The thread sleeps in [`wait`](Self::wait). Only that thread writes it, and nobody waits for it to change.
+    is_waiting: AtomicBool,
     /// The program has to stop: `state` says so too, or an exception has left a job. For loops that ask
     /// often.
     is_stopped: AtomicBool,
@@ -246,6 +248,7 @@ impl Control {
             worked: Worked::default(),
             state: Mutex::default(),
             news,
+            is_waiting: AtomicBool::new(false),
             is_stopped: AtomicBool::new(false),
         }
     }
@@ -505,12 +508,16 @@ impl Control {
             if !state.answers.is_empty() {
                 return News::Answers(std::mem::take(&mut state.answers));
             }
-            state = match due.map(|due| due.saturating_duration_since(Instant::now())) {
+            let left = due.map(|due| due.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
+                return News::Due;
+            }
+            self.is_waiting.store(true, Ordering::Relaxed);
+            state = match left {
                 None => self
                     .news
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner),
-                Some(Duration::ZERO) => return News::Due,
                 Some(left) => {
                     self.news
                         .wait_timeout(state, left)
@@ -518,7 +525,13 @@ impl Control {
                         .0
                 }
             };
+            self.is_waiting.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// Whether the program waits for an answer or a timer, and needs no processor.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.is_waiting.load(Ordering::Relaxed)
     }
 }
 

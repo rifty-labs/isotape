@@ -187,6 +187,8 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     // to it.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
+    // It reads how many processors there are, and the lock forbids to open files.
+    isotape_core::keep_a_spare();
     // The lock forbids this change later.
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
@@ -224,7 +226,6 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     begin("isotape-write", || worker.outbox.write_out());
     begin("isotape-late", || worker.late.look());
     worker.outbox.send(Kind::Hello, 0, &mut write_hello());
-    isotape_core::keep_a_spare();
     // After the greeting: a tenant may come meanwhile, and its run goes on beside this.
     if whom == For::Later
         && let Err(error) = isotape_core::warm_up()

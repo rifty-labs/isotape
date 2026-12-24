@@ -242,6 +242,11 @@ pub(crate) fn is_half_free() -> bool {
     heap.taken + heap.awaited() <= SHARED_HEAP_BYTES / 2
 }
 
+/// Runs that have their share: those whose isolate is being made or taken down too.
+pub(crate) fn how_many_run() -> usize {
+    lock().slots.count_ones() as usize
+}
+
 /// A run was cancelled: if it waits here, it need not any more.
 pub(crate) fn wake() {
     // With the lock, or it could come between the look of the run and its sleep.

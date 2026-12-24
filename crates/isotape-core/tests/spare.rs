@@ -4,12 +4,13 @@
 mod common;
 
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use common::{Ended, Outcome, program, small, state};
 use isotape_core::{
     Counts, KeptText, Limits, Lost, Outlet, Program, Run, counts, has_spare, keep_a_spare,
+    keep_a_spare_beside,
 };
 use isotape_protocol::Violation;
 
@@ -154,7 +155,9 @@ scenes! {
 
     /// Whoever waits for anything of a run must not wait for the next one's isolate.
     fn it_is_begun_only_when_the_run_is_gone() {
-        struct Watches(mpsc::Sender<(&'static str, u32)>);
+        /// The second one hears when the test has let go of the run. Before that the end is not over, so the last who
+        /// lets go is always the thread of the run.
+        struct Watches(mpsc::Sender<(&'static str, u32)>, Mutex<mpsc::Receiver<()>>);
         impl Watches {
             fn say(&self, what: &'static str) {
                 self.0.send((what, counts().isolates_ahead)).unwrap();
@@ -172,6 +175,7 @@ scenes! {
             }
             fn ended(&self, _: Vec<u8>) {
                 self.say("ended");
+                assert!(self.1.lock().unwrap().recv().is_err());
             }
             fn broken(&self, violation: Violation) -> ! {
                 panic!("{violation}")
@@ -184,8 +188,11 @@ scenes! {
         }
         for made in [0, 0, 1, 2] {
             let (say, said) = mpsc::channel();
-            let run: Run = isotape_core::start(program("export default 1"), Watches(say)).unwrap();
+            let (holds, let_go) = mpsc::channel();
+            let outlet = Watches(say, Mutex::new(let_go));
+            let run = isotape_core::start(program("export default 1"), outlet).unwrap();
             drop(run);
+            drop(holds);
             assert_eq!(said.iter().collect::<Vec<_>>(), [("ended", made), ("gone", made)]);
             has_spare();
         }
@@ -230,6 +237,67 @@ scenes! {
         let (ended, cost_, has_one) = cost(program(in_a_job));
         ended.assert_error("Error: mine");
         assert_eq!((cost_, has_one), (FOUND_ONE, false));
+    }
+
+    /// It would take a processor from the programs that are at work. One that waits for its host needs none.
+    fn none_is_made_while_programs_need_all_processors() {
+        struct Calls(mpsc::Sender<u32>);
+        impl Outlet for Calls {
+            fn call(&self, call: u32, _: &mut Vec<u8>) {
+                self.0.send(call).unwrap();
+            }
+            fn leaving(&self, _: Lost) {
+                std::process::abort();
+            }
+            fn worn_out(&self, _: u32) {
+                std::process::abort();
+            }
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        let beside = |code: &str| {
+            let (calls, called) = mpsc::channel();
+            let long = Duration::from_secs(120);
+            let limits = Limits { wall_time: long, cpu_time: long, ..small() };
+            let program = program(code).host_function("go").limits(limits);
+            let run = isotape_core::start(program, Calls(calls)).unwrap();
+            called.recv().unwrap();
+            (run, called)
+        };
+        let end = |(run, called): (Run, mpsc::Receiver<u32>)| {
+            run.cancel();
+            drop(run);
+            assert!(called.recv().is_err());
+        };
+        let next = || cost(program("export default 1")).2;
+
+        // One is at work, and the next run needs the other processor.
+        keep_a_spare_beside(2);
+        let works = beside("export default (_, { go }) => { go(); while (true); }");
+        for _ in 0..5 {
+            assert!(!next());
+        }
+        keep_a_spare_beside(3);
+        assert!(next());
+        assert!(cost(program("while (true);").limits(Limits {
+            cpu_time: Duration::from_millis(1),
+            ..small()
+        })).0.outcome == Outcome::Limit("cpu"));
+        assert!(!has_spare());
+        end(works);
+
+        // Its call comes a moment before it waits.
+        keep_a_spare_beside(2);
+        let waits = beside("export default (_, { go }) => go()");
+        assert!((0..1000).any(|_| next()), "it counts as at work");
+        end(waits);
+
+        // With nothing else there it takes the only processor from nobody.
+        keep_a_spare_beside(1);
+        next();
+        assert!(next());
     }
 
     /// What a program finds, and what holds for it, is the same. `for_two` is what two runs that both got a spare isolate say.

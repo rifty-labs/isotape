@@ -8,6 +8,7 @@
 //! - **When it is made.** On the thread of a plain run that came to its own end, after that was said and all of the run is
 //!   gone. Nobody waits for it: a run that comes meanwhile makes its own isolate as always. And only if the last
 //!   two plain runs had the same limits, so runs whose limits always change cause no work.
+//!   Nor while the programs at work leave no processor for it: it would take one from them. See [`is_busy`].
 //! - **How many.** One, or one that is being made. So for each run that ends there is at most one more isolate.
 //! - **When it goes.** It has no share of the heap, so it keeps no run from being accepted. It is made only if there is
 //!   room for more than it needs, see [`Room::ahead`], and is the first thing to go when that gets less.
@@ -21,6 +22,7 @@ use crate::heap::{self, Room};
 use crate::isolate::Blank;
 use crate::program::Program;
 use crate::run::{self, Running};
+use crate::watchdog;
 
 /// A run that was accepted.
 pub(crate) struct Job {
@@ -60,6 +62,8 @@ enum Place {
 
 struct State {
     is_wanted: bool,
+    /// That this process may use.
+    processors: usize,
     /// Of the plain run that was accepted last.
     last: Option<Fits>,
     /// Those of the one before were the same.
@@ -72,6 +76,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     is_wanted: false,
+    processors: 1,
     last: None,
     came_again: false,
     place: Place::Empty,
@@ -85,6 +90,12 @@ fn lock() -> MutexGuard<'static, State> {
 }
 
 impl State {
+    /// What to make one for, if one is to be made.
+    fn fits_next(&self) -> Option<Fits> {
+        let may_be_made = self.is_wanted && self.came_again && self.place == Place::Empty;
+        self.last.filter(|_| may_be_made)
+    }
+
     fn drop_spare(&mut self, is_tight: bool) {
         if matches!(self.place, Place::Making | Place::Ready) {
             self.place = Place::Unwanted { is_tight };
@@ -101,13 +112,36 @@ impl State {
 /// one run with these, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
 /// 1 to 3 MB and a thread. It goes when the heaps of the programs need the room, and no run is refused because of it.
 ///
-/// It does not make the work less, only earlier: a process that is busy all the time gains nothing.
+/// It does not make the work less, only earlier: a process that is busy all the time gains nothing. So none is made while
+/// as many programs are at work as there are processors, the next one counted too. A program that waits for a host function
+/// or a timer is not at work.
+///
+/// Asks the system how many processors there are for this process, so call it before the process gives up its access
+/// to files. If the system does not say, it counts as one.
 ///
 /// ```
 /// isotape_core::keep_a_spare();
 /// ```
 pub fn keep_a_spare() {
-    lock().is_wanted = true;
+    keep_a_spare_beside(std::thread::available_parallelism().map_or(1, usize::from));
+}
+
+/// The same for so many processors. For tests.
+#[doc(hidden)]
+pub fn keep_a_spare_beside(processors: usize) {
+    let mut state = lock();
+    state.is_wanted = true;
+    state.processors = processors;
+}
+
+/// Whether the programs at work need all the processors, once the next run is there. A process that runs nothing else is
+/// never busy: it has nothing to do but this.
+///
+/// Those that wait are asked only here, once for each isolate that could be made. For that a program notes that it waits in
+/// memory of its own, and nothing is written that programs share.
+fn is_busy(processors: usize) -> bool {
+    let at_work = heap::how_many_run().saturating_sub(watchdog::how_many_wait());
+    at_work > 0 && at_work + 1 >= processors
 }
 
 /// Nothing begins in this process any more, or nothing new should.
@@ -154,11 +188,17 @@ pub(crate) struct Reserved(Fits);
 
 /// A plain run has come to its end on this thread. Whether to make a spare isolate here once all of it is gone.
 pub(crate) fn reserve() -> Option<Reserved> {
-    let mut state = lock();
-    let fits = state.last.filter(|_| state.came_again)?;
-    if !state.is_wanted || state.place != Place::Empty {
+    let processors = {
+        let state = lock();
+        state.fits_next()?;
+        state.processors
+    };
+    // Without the lock, which is taken inside of V8 too.
+    if is_busy(processors) {
         return None;
     }
+    let mut state = lock();
+    let fits = state.fits_next()?;
     state.place = Place::Making;
     state.fits = Some(fits);
     Some(Reserved(fits))

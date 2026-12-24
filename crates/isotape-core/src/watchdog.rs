@@ -54,6 +54,13 @@ pub(crate) fn forget(run: &Arc<Running>) {
     lock().runs.retain(|other| !Arc::ptr_eq(other, run));
 }
 
+/// How many programs wait for an answer or a timer.
+pub(crate) fn how_many_wait() -> usize {
+    let watched = lock();
+    let waiting = watched.runs.iter().filter(|run| run.control.is_waiting());
+    waiting.count()
+}
+
 /// Looks at all runs at `at` or before.
 pub(crate) fn look_by(at: Instant) {
     wake_by(&mut lock(), at);
