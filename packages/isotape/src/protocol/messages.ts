@@ -75,7 +75,7 @@ export interface Start {
   /** Modules it may import: exact name, and the id of the text. */
   readonly modules: readonly (readonly [name: string, text: number])[];
   readonly environment?: number | undefined;
-  /** Of `encodeInput`. */
+  /** The body of what `encodeInput` gave. */
   readonly input: Uint8Array;
   /** Names of the host functions. A call refers to one by its place here. */
   readonly host: readonly string[];
@@ -129,6 +129,8 @@ export interface Ended {
   readonly truncated: boolean;
   /** The program did not stop, and its thread goes on. */
   readonly stays: boolean;
+  /** In the process, until its code began to run or was given up. */
+  readonly waitedMs: number;
   readonly wallMs: number;
   readonly cpuMs: number;
 }
@@ -263,10 +265,12 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const stderr = reader.bytes();
   const flags = reader.u8();
   if (flags > 3) throw new ProtocolError("bad-field");
+  const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   reader.end();
-  return { outcome, stdout, stderr, truncated: (flags & 1) !== 0, stays: (flags & 2) !== 0, wallMs, cpuMs };
+  const truncated = (flags & 1) !== 0;
+  return { outcome, stdout, stderr, truncated, stays: (flags & 2) !== 0, waitedMs, wallMs, cpuMs };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

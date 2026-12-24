@@ -9,6 +9,8 @@ export class Start {
   asked: Asked | undefined;
   /** What the service writes to. */
   stdin: Socket | undefined;
+  /** Undefined until the starter has said it. */
+  hasFile: boolean | undefined;
   /** How often the service gave the order to kill it. */
   kills = 0;
   /** Whether the system does not end it when told to, as one that hangs in the kernel. `kill` here still does. */
@@ -38,10 +40,14 @@ export class Start {
 
 const listeners = new Set<(start: Start) => void>();
 const { start } = Starter.prototype;
-Starter.prototype.start = function (whom, asker) {
+Starter.prototype.start = function (whom, asker, file) {
   const seen = new Start();
   for (const listener of [...listeners]) listener(seen);
   const heard: Asker = {
+    started: (hasFile) => {
+      seen.hasFile = hasFile;
+      asker.started(hasFile);
+    },
     piped: (name, pipe) => {
       if (seen.lacksStdin && name === "stdin") return void pipe.destroy();
       seen.pipes++;
@@ -57,7 +63,7 @@ Starter.prototype.start = function (whom, asker) {
       asker.failed(reason, unavailable);
     },
   };
-  const asked = start.call(this, whom, heard);
+  const asked = start.call(this, whom, heard, file);
   seen.asked = asked;
   return {
     get pid() {

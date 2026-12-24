@@ -83,7 +83,19 @@ export class Pool implements Owner, HeldOwner {
     this.#ask(() => this.#turns.wait(run));
     if (aborted) this.#ask(() => this.#cancel(run));
     this.update();
+    // From here on the caller may change what was given. If a process has the run, it has the bytes, too.
+    if (run.process === undefined && !run.settled) this.#copyInput(run);
     return run.result;
+  }
+
+  #copyInput(run: Run): void {
+    try {
+      run.request.input.whole();
+    } catch (error) {
+      run.reject(cannotCross("The input cannot be sent to the program.", error));
+      this.#ask(() => this.#drop(run));
+      this.update();
+    }
   }
 
   async prepare(request: Prepare): Promise<PreparedEnvironment> {

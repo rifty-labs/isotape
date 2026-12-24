@@ -107,13 +107,41 @@ fn an_input_without_room_is_not_the_programs_fault() {
         array_buffer_bytes: 1000,
         ..small()
     };
-    // Many small objects, not one large string: V8 lets a single one through.
     let small = Model::Array((0..300_000).map(|i| Model::Date(i.into())).collect());
-    for value in [Model::Bytes(vec![0; 1001]), small] {
+    // V8 itself would let a single string through.
+    let large = Model::String(vec![b'a'.into(); limits.heap_bytes + 1]);
+    for value in [Model::Bytes(vec![0; 1001]), small, large] {
         let runs = program("export default 1")
             .input(input(&value))
             .limits(limits.clone());
         assert_eq!(try_run(runs).unwrap().outcome, Outcome::InputTooLarge);
+    }
+}
+
+/// A client may send any text in the wide form. V8 keeps it in half of that if it can.
+#[test]
+fn a_wide_text_counts_with_what_v8_makes_of_it() {
+    const UNITS: usize = 18 << 20;
+    let length = UNITS * 2 + 1;
+    for (last, expected) in [(0, Some("18874368")), (1, None)] {
+        // The tag of a string, its length in groups of 7 bits, and a zero for an even start.
+        let mut text = vec![7];
+        text.extend((0..4).map(|group| (length >> (7 * group)) as u8 | 0x80));
+        *text.last_mut().unwrap() &= 0x7f;
+        text.push(0);
+        text.extend([b'a', 0].repeat(UNITS));
+        *text.last_mut().unwrap() = last;
+        let runs = program("export default (text) => text.length")
+            .input(Input::in_message(&Arc::new(text), 0))
+            .limits(Limits {
+                heap_bytes: 32 << 20,
+                ..small()
+            });
+        let ended = try_run(runs).unwrap();
+        match expected {
+            Some(expected) => ended.assert_value(expected),
+            None => assert_eq!(ended.outcome, Outcome::InputTooLarge),
+        }
     }
 }
 

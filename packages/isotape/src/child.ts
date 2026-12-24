@@ -1,4 +1,5 @@
 import type { Socket } from "node:net";
+import { BytesFile } from "./bytes-file.ts";
 import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
@@ -46,6 +47,10 @@ export class Child implements Asker {
   readonly #noteShown: number;
   /** None before its start, or if there can be none. */
   #worker: Asked | undefined;
+  /** This worker's, from its start to its end, and no other's. */
+  #file: BytesFile | undefined;
+  /** Whether it has the file. Undefined until that is known. */
+  #hasFile: boolean | undefined;
   readonly #pipes: Partial<Record<PipeName, Socket>> = {};
   /** Of its pipes, those that are open. */
   #open = 0;
@@ -93,12 +98,41 @@ export class Child implements Asker {
     if (this.#ending) return;
     this.#launched = true;
     try {
-      this.#worker = this.#starter.start(this.#whom, this);
+      this.#file ??= BytesFile.make();
+      this.#worker = this.#starter.start(this.#whom, this, this.#file?.descriptor);
       this.#hold();
     } catch (error) {
       // Not from within this call: the owner may be in the middle of something.
       process.nextTick(() => this.failed(error instanceof Error ? error.message : String(error), undefined));
     }
+  }
+
+  started(hasFile: boolean): void {
+    this.#hasFile = hasFile;
+    if (hasFile) return;
+    // It is sent places in a file that it does not have.
+    if (this.#file?.isUsed) this.end("The file for its long bytes could not be given to it.");
+    else this.#closeFile();
+  }
+
+  /**
+   * To put long bytes into. None on macOS, or if the system does not let the starter have it. Before that is known, the
+   * last worker tells: so the first one of a service gets by the pipe what it is sent before it has started.
+   */
+  openFile(): BytesFile | undefined {
+    if (this.#ending || !(this.#hasFile ?? this.#starter.givesFiles)) return undefined;
+    return this.#launched ? this.#file : (this.#file ??= BytesFile.make());
+  }
+
+  /** The one it has places in, until it is gone. */
+  get file(): BytesFile | undefined {
+    return this.#file;
+  }
+
+  /** Once it is gone, and no run has a place in it. The room is free for others then. */
+  #closeFile(): void {
+    this.#file?.close();
+    this.#file = undefined;
   }
 
   piped(name: PipeName, pipe: Socket): void {
@@ -274,6 +308,7 @@ export class Child implements Asker {
     this.outbox.close();
     this.#owner.ending();
     this.#owner.gone(this.#reason(code, signal));
+    this.#closeFile();
   }
 
   #reason(code: number | null, signal: NodeJS.Signals | null): string {

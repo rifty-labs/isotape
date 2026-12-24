@@ -56,7 +56,7 @@ function write(message: (typeof vectors.toWorker)[number]["message"]): Buffer {
     case "hello":
       return body(writeHello);
     case "start":
-      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes)]);
+      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes).whole().subarray(HEADER_BYTES)]);
     case "answer": {
       const answer: Answer = {
         type: message.answer,
@@ -112,7 +112,7 @@ test("no text of an error is longer than 8192 units", () => {
     body((writer) => {
       writer.u8(1);
       for (const text of ["", "x".repeat(units), ""]) writer.string(text);
-      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 16));
+      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 24));
     });
   assert.equal(readEnded(ended(8192), Infinity).outcome.type, "error");
   assert.throws(() => readEnded(ended(8193), Infinity), { reason: "too-large" });
