@@ -1025,10 +1025,10 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   cannot take the mark back, also not with a program in it that has broken out of V8.
 - **Your service can still end with it.** Linux may look for the next program to end before the memory of the first is free, and that
   can be your service, or another tenant's worker process. We tried it on Linux 7.0 with 500 MiB for a service and two tenants, one of
-  which filled the memory. While the service took new memory all the time, it ended too in 3 of 12 tries. While it took little or
-  none it stayed in all 24, but in 7 of the 12 with a little the process of the other tenant ended too. The service had an
-  `oom_score_adj` of 300. Linux has a published fault of
-  this kind in 6.19.9 to 7.3.9, for containers and other groups with a limit:
+  which filled the memory. While the service took new memory all the time, it ended too in 3 of 12 tries, and in 5 others the
+  process of the other tenant did. With a little new memory the service stayed in all 12, and the process of the other tenant ended in
+  7. With none both stayed in all 12. The service had an `oom_score_adj` of 300. Linux has a published fault of this kind in 6.19.9 to
+  7.3.9, for containers and other groups with a limit:
   [CVE-2026-157470](https://www.cve.org/CVERecord?id=CVE-2026-157470), mended in 7.3.10 and 7.4. We have not shown that this
   is what we saw, so on every system let something start the service again.
 - **isotape ends a worker process that has too much before that.** Four times a second the [starter](#life-cycle) looks how much

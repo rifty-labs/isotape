@@ -931,6 +931,14 @@ fn a_worker_that_somebody_else_killed_is_told_from_one_that_was_to_be_killed() {
         if by_other {
             // SAFETY: no pointers. While the starter stands still it does not collect the worker, so the id is still its own.
             let kill = |id: u32, signal| unsafe { libc::kill(id as libc::pid_t, signal) };
+            // It has to stand still while it waits. Else it may collect the worker before it reads the order.
+            let state = Worker {
+                id: starter.process.id(),
+                pipes: BTreeMap::new(),
+            };
+            while state.state() != Some('S') {
+                thread::sleep(Duration::from_millis(1));
+            }
             kill(starter.process.id(), libc::SIGSTOP);
             assert_eq!(kill(worker.id, libc::SIGKILL), 0);
             worker.wait_for_end();

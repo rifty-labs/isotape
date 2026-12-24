@@ -294,7 +294,8 @@ Only on Linux: if macOS does not say what a worker has, the starter ends with an
   is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files
   it keeps at hand, is less than an eighth. It asks for that only if it has found one with so much. This helps where the kernel ends a
   whole container (`memory.oom.group`) or first moves everything to swap. `VmPTE` counts because one byte read in each 2 MiB fills the
-  tables and no other number. `RssShmem` does not: 8 runs that read the same 64 MiB of shared bytes have 512 MiB there.
+  tables and no other number. While the service stands still and has not read what the starter said about many starts, the starter
+  waits for it and does not look, as on macOS. `RssShmem` does not count: 8 runs that read the same 64 MiB of shared bytes have 512 MiB there.
 
 A limit set ahead does not do: a worker has 74 GiB of addresses before its first run, so `RLIMIT_AS` would bound
 nothing, and `RLIMIT_DATA` counts neither shared memory nor what was made inaccessible.

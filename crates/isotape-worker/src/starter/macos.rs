@@ -88,7 +88,7 @@ pub fn memory_of(process: u32) -> io::Result<u64> {
     }
 }
 
-/// Nobody asks: there is nothing to say here about one that somebody else killed.
+/// It makes no difference here: the service is told nothing about one that somebody else killed.
 pub fn is_ending(_: u32) -> bool {
     false
 }

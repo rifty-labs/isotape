@@ -299,8 +299,8 @@ const gaps = {
     "isotape cannot see how much memory its worker processes take or how much is left, so it may end none that takes too much. " +
     "Let the service read /proc, also what is there of its worker processes (in a systemd unit no `ProtectProc=`), and /sys/fs/cgroup, and give it a memory limit of its own",
   limit:
-    "isotape cannot see whether your container has a memory limit. It goes by the memory of the whole machine, so a worker process may fill the container. " +
-    "Use cgroups v2, and let the container see /sys/fs/cgroup",
+    "Your service may have a memory limit that isotape does not go by. It goes by the memory of the whole machine, so a worker process may fill what the service and its workers may have together. " +
+    "Use cgroups v2, and let the service see its groups in /sys/fs/cgroup",
 };
 const warned = new Set<string>();
 

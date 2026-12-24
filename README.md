@@ -247,7 +247,8 @@ isotape does not yet bound what a whole worker process takes, so one hostile pro
 the system then ends a worker process first, and your service usually goes on, if you have done all of this:
 
 - **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
-  container. Whatever else you do, Linux can end your service right after the worker process, before it has the memory of that one
+  container. systemd gives up after 5 starts within 10 seconds, and a hostile program can cause them: `StartLimitIntervalSec=0` in the
+  `[Unit]` part turns that off. Whatever else you do, Linux can end your service right after the worker process, before it has the memory of that one
   back. [We have seen it](docs/api.md#when-memory-runs-out), on Linux 7.0.
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
