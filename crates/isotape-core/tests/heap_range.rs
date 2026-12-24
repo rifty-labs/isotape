@@ -644,12 +644,15 @@ scenes! {
 
     /// Both states have 1000 MiB of addresses and say none. When the second is there the range is short, and what
     /// each has must be found out although neither collects garbage. There is room for one of them.
+    ///
+    /// The neighbour needs its part in single steps. The two states lie mixed in the range, so that what one leaves
+    /// behind is full of holes, and V8 may find none for a larger piece: see `holes_cost_one_program_and_not_the_process`.
     fn programs_are_counted_when_the_range_is_short() {
         let state = bytes_of("globalThis.all = [];
             for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));");
         let state = with_held(&state, 0, 0).unwrap();
         let neighbour = Actor::start(2000 * MIB, "await host.go(); const all = [];
-            for (let i = 0; i < 230; i++) all.push(new Array(1 << 20).fill(1.5));
+            for (let i = 0; i < 7400; i++) all.push(new Array(30_000).fill(1.5));
             return all.length");
         let call = neighbour.waits().unwrap();
         let runs = [(); 2].map(|()| {
@@ -658,15 +661,37 @@ scenes! {
         while !runs.iter().any(Actor::has_said_something) {
             std::thread::yield_now();
         }
-        // All of it is known now, and fits.
+        // Enough of it is gone now.
         while isotape_core::heap_sums().1 > 384 * MIB {
             std::thread::yield_now();
         }
         neighbour.go(call);
-        assert_eq!(neighbour.end(), ended("230"));
+        assert_eq!(neighbour.end(), ended("7400"));
         for run in &runs {
             run.run.cancel();
         }
+    }
+
+    /// The first state has 1000 MiB of addresses and says none. While it loads the second run begins to wait, and
+    /// finds nobody to count. The first one never collects garbage, and has enough room itself.
+    fn who_begins_while_a_run_waits_is_counted() {
+        let state = bytes_of("globalThis.all = [];
+            for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));");
+        let state = with_held(&state, 0, 0).unwrap();
+        let neighbour = Actor::start(2000 * MIB, "await host.go(); return 1");
+        let call = neighbour.waits().unwrap();
+        let first = Actor::of(program(620 * MIB, "for (;;);").snapshot(&state));
+        while isotape_core::heap_range().1 < 700 * MIB {
+            std::thread::yield_now();
+        }
+        let second = Actor::start(620 * MIB, "return 2");
+        assert_eq!(second.end(), ended("2"));
+        // The first one has to end if the second one needs its room, and may go on if that was quicker. If it has come
+        // to its time limit, the second one has waited for that.
+        first.run.cancel();
+        assert_ne!(first.end().outcome, "wall");
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("1"));
     }
 
     /// V8 finds no place for a long text of the state while it makes the isolate, and stumbles over that before

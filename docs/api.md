@@ -989,8 +989,9 @@ next `input`.
   cancel it. `usage.waitedMs` says how long it waited. If one tenant must not delay another, use
   `'process-per-tenant'`.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
-  in many small pieces. A neighbour that then needs one very large piece, such as an array of 100 MiB, ends
-  with `'memory'` within its own limits, and its process ends as after any program that cannot be stopped. A run
+  in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
+  process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
+  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. A run
   whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
   its process ends in the same way.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is

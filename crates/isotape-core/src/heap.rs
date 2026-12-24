@@ -28,8 +28,9 @@
 //!
 //! Machine code is not in this range, see [`Claim`].
 //!
-//! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for one
-//! very large object although there is enough in all. That one is then lost, with the limit `memory`.
+//! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for a
+//! large object although there is enough in all: seen for 8 MiB, with 2.5 GiB open. That one is then lost, with the
+//! limit `memory`.
 //!
 //! The functions V8 calls here run under its locks. They allocate nothing, do not call V8, and hold our
 //! lock for a few steps only.
@@ -473,9 +474,15 @@ impl Share {
         heap.programs[self.slot] = Some(isolate.thread_safe_handle());
         // Only if the state had more than it says.
         let is_short = heap.is_short(0);
+        let is_awaited = heap.awaited() > 0;
         drop(heap);
         if is_short {
             make_room(0);
+        } else if is_awaited {
+            // Whoever waits could not have us counted while the state was loaded, and may wait for just that.
+            isolate
+                .thread_safe_handle()
+                .request_interrupt(count_now, ptr::null_mut());
         }
     }
 
