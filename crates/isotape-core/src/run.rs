@@ -21,7 +21,7 @@ use crate::program::{Answer, Program};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 use crate::timers::{Callback, Timers};
-use crate::{Error, engine, guest_error, heap, host, threads, uncounted, watchdog};
+use crate::{Error, counts, engine, guest_error, heap, host, threads, uncounted, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -271,10 +271,9 @@ fn in_isolate(
     v8::scope!(let scope, isolate);
     let context = match program.snapshot {
         Some(_) => malloc::uncounted(|| {
-            v8::Context::from_snapshot(scope, 0, Default::default())
-                .expect("a snapshot has a context at index 0")
+            counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
         }),
-        None => v8::Context::new(scope, Default::default()),
+        None => counts::context(scope),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
     match program.snapshot {
@@ -718,7 +717,7 @@ mod tests {
             let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
             take(250 << 20);
             v8::scope!(let scope, &mut isolate.isolate);
-            let context = v8::Context::new(scope, Default::default());
+            let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
             sender.send(body(scope, &running.control)).unwrap();
         });
@@ -829,7 +828,10 @@ mod tests {
             global.set(scope, name.into(), array.into());
             let source = "shared.fill(2); globalThis.copy = shared.slice(); copy[copy.length - 1]";
             let source = v8::String::new(scope, source).unwrap();
-            let script = v8::Script::compile(scope, source, None).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = counts::script(scope, source, &origin).unwrap();
             let last = script.run(scope).unwrap();
             last.uint32_value(scope) == Some(2) && !control.memory.is_over()
         }));

@@ -1,8 +1,8 @@
 # bench: what isotape costs over bare V8
 
-The harness runs the same program twice: with the least code around V8 that gives the result, and with
-isotape. What isotape takes longer is its **overhead**. That is the figure to look at. The milliseconds
-themselves say something about one machine only.
+The harness runs the same program with the least code around V8 that gives the result, and with isotape: its
+core alone, and all of it, as a service in Node uses it. What isotape takes longer is its **overhead**. That is
+the figure to look at. The milliseconds themselves say something about one machine only.
 
 It is not part of the test suite. CI judges no times: it checks that the harness compiles, that every scenario
 runs, and that a virtual Mac is refused.
@@ -13,7 +13,7 @@ runs, and that a virtual Mac is refused.
 cargo run -p isotape-bench
 ```
 
-Needs linux-x64 or macOS-arm64, a commit without local changes, no `config.toml` for cargo
+Needs linux-x64 or macOS-arm64, Node 24.14.1 or newer, a commit without local changes, no `config.toml` for cargo
 (`~/.cargo/config.toml`, or `.cargo/config.toml` in the repository or above it), and a quiet machine: close
 everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once
 with pointer compression in V8 and once without, measures all scenarios for some minutes, prints the table and
@@ -54,6 +54,19 @@ The numbers here are invented:
   `bare V8` has the same flags, so the overhead leaves their price out. The last line gives it: bare V8 takes
   0.5 ms longer with isotape's flags than with V8's own settings. A minus means that the flags save time.
 
+On Linux two more lines follow:
+
+```text
+    bare V8 to its result       4.800 ms
+    isotape from Node           6.800 ms   overhead +2.000 ms (1.42x), spread 0.200 ms
+```
+
+- **isotape from Node**: a service calls `run` and waits for the result. The program runs in the worker process,
+  behind its sandbox and two pipes. This is what a user of isotape gets.
+- **bare V8 to its result** is what that line is compared with. The worker sends the result before it takes the
+  isolate down, and the service does not wait for that. So this baseline stops its clock at the same place. It
+  still takes the isolate down before the next run.
+
 Three other endings:
 
 - **no difference found: it is within the spread**: the starts do not agree well enough to name an overhead.
@@ -82,8 +95,8 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
-| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
-| `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1` | The end of the process |
+| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
+| `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a tenant, which starts its worker process | The end of the process. From Node also the start of Node, which a service has behind it |
 
 What the baseline does:
 
@@ -106,6 +119,8 @@ What the baseline does:
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
   does without what isotape adds for programs that import modules, wait for promises or fail: a table of
   modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
+- From Node it is the same baseline. Node, the pipes, the messages, the second process and the sandbox are all
+  overhead of isotape. The worker is built together with the harness, and says itself which V8 it runs.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
   `WebAssembly`. isotape has all of them, and they are part of its overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
