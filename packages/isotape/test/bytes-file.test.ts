@@ -377,9 +377,11 @@ test("a program that goes on costs the others of a shared process the way by the
   assert.equal((await run("a", { code, input: new Uint8Array(45 * MIB), limits: { cpuMs: 1000, wallMs: 1000 } })).status, "limit");
   const bytes = new Uint8Array(10 * MIB).fill(7);
   const next = () => run("c", { code: `export default ${isIt}`, input: bytes, limits });
-  // In the next process, while the old one is still there.
-  assert.deepEqual(valueOf(await next()), [10 * MIB, true]);
+  // In the next process, while the old one is still there. That one has 10 seconds left, so nothing is waited for before
+  // its last run has what it needs.
+  const inNext = next();
   assert.deepEqual(runs.map(({ handed }) => handed), [1, 1, 1]);
+  assert.notEqual(runs[2]!.process, runs[0]!.process);
   let inFile: number | undefined;
   const { answer: give } = WorkerProcess.prototype;
   t.mock.method(WorkerProcess.prototype, "answer", function (this: WorkerProcess, ...given: Parameters<typeof give>) {
@@ -389,6 +391,7 @@ test("a program that goes on costs the others of a shared process the way by the
   answer.resolve(bytes);
   assert.deepEqual(valueOf(await beside), [10 * MIB, true]);
   assert.equal(inFile, 0, "the answer has the place that the thread may still read");
+  assert.deepEqual(valueOf(await inNext), [10 * MIB, true]);
   // With its last run the old process ends, and the room is free.
   await until(() => bytesTaken() < 45 * MIB);
   const places = watchPlaces(t);

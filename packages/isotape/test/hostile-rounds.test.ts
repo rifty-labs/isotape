@@ -247,4 +247,7 @@ test("a worker taken over reaches no other run, and none stays open", limit(300_
   }
   t.diagnostic(`${counts.calls} calls, ${counts.values} values, ${JSON.stringify(counts.ends)}`);
   assert.ok(counts.calls > count && counts.values > count);
+  // Else nobody looked whether such places are kept.
+  t.diagnostic(`${seen.kept} looks at places of programs that go on`);
+  if (process.platform === "linux") assert.ok(seen.kept > count);
 });

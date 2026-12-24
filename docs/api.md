@@ -788,7 +788,8 @@ const result = await isotape.run({
   process, also if a program that broke V8 stops its process from reading. At a time there are
   at most as many processes as the larger of `maxProcesses` and `maxRuns + 1` ([Processes](#isotape)), and up to
   `maxProcesses` more while setups run.
-- **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends.
+- **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends, or for a
+  [program that does not stop](#placement) until its thread is back or its process has ended.
   They do not count toward the 4 MiB. Your service counts their calls as in flight only until the process was sent where the bytes are;
   calls that wait in the program still wait until it takes these answers. What finds no room there is an answer like any other.
 - **Answers of 4 MiB and more that go through the pipe go to the program one at a time,** also those of calls it made together: the next is sent
@@ -1241,8 +1242,8 @@ next `input`.
   only speed: their large bytes go through the pipe, and arrive the same.
 - **A [program that does not stop](#limits) keeps the large bytes it was given in that file** until its thread is back or its
   process has ended, so for about 15 seconds at most. Until then nobody else's bytes are written there. That counts for its own
-  tenant, whose next runs may find less room. In `'shared-process'` it can also cost the others, for as long: what your host
-  functions return to runs that are still in that process may go through the pipe. That is slower, and never fails or waits for it.
+  tenant, whose next runs may find less room. It can also cost the others, for as long, because all files share one bound: their large
+  inputs may go through the pipe, and so may what your host functions return to them. That is slower, and never fails or waits for it.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue. A tenant

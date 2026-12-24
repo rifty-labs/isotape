@@ -375,6 +375,8 @@ function onStart(id: number, message: Reader): void {
     id, token, functions, hostCalls, valueBytes, open: new Map(), hasCalled: false, cancelled: false, taken: 0,
   };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
+  // With long bytes it often goes on after its end: nobody else may get their places then.
+  if (places.has(id) && random.below(2) === 0) return end(run, nothing(2, 1), "", true);
   runs.set(id, run);
   if (greeted) act(run);
 }
@@ -395,8 +397,10 @@ function onAnswer(id: number, message: Reader, bytes: number): void {
   if (answer.token !== run.token) wrong(`${run.token} gets an answer for ${answer.token}`);
   else if (answer.seed !== seed) wrong(`${run.token} gets the answer to another call`);
   const { large } = answer as { large?: Uint8Array };
+  // A real worker drops what comes after the end: its place may be another run's by then.
+  if (!runs.has(id)) return;
   if (large !== undefined && Buffer.compare(large, patternOf(run.token, large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
-  if (runs.has(id)) act(run);
+  act(run);
 }
 
 setTimeout(() => {

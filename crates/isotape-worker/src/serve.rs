@@ -519,7 +519,8 @@ impl Objects {
             // SAFETY: the service writes a place before it names it, and never makes the file shorter. It uses the place
             // again after it has read the end of the run, and `back` too if that says that the thread goes on. The worker
             // says these after `Outlet::ended` and `Outlet::back` were called. All this is in docs/protocol.md, "The
-            // file", and nobody else writes to this pipe.
+            // file", and nobody else writes to this pipe. Who else can write to the file is there too: no program can, and
+            // other processes of the service's user are trusted not to.
             Some(file) => unsafe { value.file(file) },
             None => value,
         }

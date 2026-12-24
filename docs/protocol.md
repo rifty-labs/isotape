@@ -217,7 +217,7 @@ own, and nobody else waits for it. When the run is cancelled or has ended, what 
 
 Both sides count the length of the body, also of an answer whose long bytes are in [the file](#the-file): then that is a few bytes. Those
 bytes are in no memory of the worker until the program is given them, and then they count toward its limits. What bounds them is the
-file: at most 64 MiB for the answers of one run, whether the program has taken them or not, until the run ends. The next go by the pipe,
+file: at most 64 MiB for the answers of one run, whether the program has taken them or not, until no thread reads there any more. The next go by the pipe,
 in the body, and count.
 
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
@@ -448,8 +448,9 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 - closes the file when the worker has ended and its pipes are read to the end. Until then its last words can hand a run back, whose
   input the service reads from there. Then the system frees the memory, and the next worker may have the room.
 
-So nobody writes to a place while a thread reads it, and the worker copies it like any other memory. A thread that is lost
-never says `back`, and its places are kept until the process is gone: 15 seconds after the `ended` at most, see "Leaving".
+So the service never writes to a place while a thread reads it, and the worker copies it like any other memory. The other
+processes that could write there are trusted not to. A thread that is lost never says `back`, and its places are kept until
+the process is gone: about 15 seconds after the `ended`, or 17 if a program owns the process, see "Leaving".
 
 **How large.** All files of a service together have at most 256 MiB, at most half of `/dev/shm`, and at most an eighth of the memory
 there is: the kernel counts their pages for the group of whoever writes them first, which is the service, and so toward the limit of

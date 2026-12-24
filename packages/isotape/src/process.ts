@@ -23,7 +23,7 @@ const TEXT_OVERHEAD = 4096;
 
 /**
  * What the host functions of one run return goes by the pipe once it has had this much of the file: the places come free
- * only at the end of the run, and one program must not take them all.
+ * only at the end of the run or later, and one program must not take them all.
  */
 const ANSWERS_IN_FILE = 64 * 1024 * 1024;
 
@@ -729,8 +729,9 @@ export class WorkerProcess implements ChildOwner, Place {
     }
   }
 
-  /** Gives up the run's place. One that is not settled goes back to the queue. */
+  /** Gives up the run's place. One that is not settled goes back to the queue, or is rejected if its input is lost. */
   #free(run: Run): void {
+    const isOver = run.settled;
     this.#freePlaces(run, this.#staying.get(run.id));
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
@@ -743,12 +744,12 @@ export class WorkerProcess implements ChildOwner, Place {
       this.idleSince = performance.now();
       this.isNew = false;
     }
-    if (!run.settled) {
+    if (!isOver) {
       // It may wait for long, and would keep all that waited here with it. Nor does this process keep the run and its input.
       this.#child.outbox.withdraw(run.start!);
       run.start = undefined;
       run.texts = [];
-      this.#owner.handBack(run, !this.isSpareStart);
+      if (!run.settled) this.#owner.handBack(run, !this.isSpareStart);
     }
     this.#owner.freed(this, run, this.#staying.has(run.id));
     if (this.idle && this.isLeaving) this.end();

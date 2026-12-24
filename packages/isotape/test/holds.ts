@@ -324,6 +324,8 @@ interface Stuck {
 interface Seen {
   readonly wrong: string[];
   steps: number;
+  /** Looks at places of a program that goes on. */
+  kept: number;
   /** Looks now, between two steps: something may have changed, and the pool did not notice. */
   look(): void;
 }
@@ -348,9 +350,12 @@ export function watchSteps(t: TestContext): Seen {
   const haveMore = new WeakSet<Pool>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly mayGrow: boolean; readonly deadline: number }>();
+  /** What each run had of the file, by its id, until no thread of it can read there: seen from outside, whatever the process says. */
+  const had = new WeakMap<WorkerProcess, Map<number, readonly Place[]>>();
   const seen: Seen = {
     wrong: [],
     steps: 0,
+    kept: 0,
     look: () => {
       for (const pool of pools) {
         note(pool);
@@ -391,6 +396,18 @@ export function watchSteps(t: TestContext): Seen {
     for (const process of processes) {
       const ids = [...process.state.tenants.values()].flatMap(({ texts }) => [...texts.values()].map(({ id }) => id));
       textIds.set(process, { pool, ids });
+    }
+    for (const process of processes) {
+      const { runs, session, file } = process.state;
+      const places = had.get(process) ?? new Map<number, readonly Place[]>();
+      had.set(process, places);
+      for (const [id, run] of runs) if (run.places.length > 0) places.set(id, [...run.places]);
+      for (const id of places.keys()) if (!runs.has(id) && !session.staying.includes(id)) places.delete(id);
+      for (const id of session.staying) {
+        const own = places.get(id) ?? [];
+        if (own.length > 0) seen.kept++;
+        if (own.some((place) => !file!.state.places.includes(place))) tell("a place is free that a thread may still read");
+      }
     }
     for (const process of processes) {
       const { fullSince, runs, wasEnded, leavingSince: now } = process.state;
