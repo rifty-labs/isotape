@@ -121,7 +121,8 @@ seconds since, full collections of garbage not counted, is lost, and its process
 it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
-it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service
+it and ends it as "not begun", and the service gives it to another process, which nobody notices. After the second
+time that is a process that is given nothing else, so the service takes a third for a mistake. The service
 ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 
@@ -141,9 +142,8 @@ that WebAssembly modules define, the code V8 makes for calls from WebAssembly to
 Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost,
 and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
-for no more. The service ends the process as soon as nothing is left in it. If others need its place, the
-service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost
-later, `leaving` still comes, and the 10 seconds begin then, if they have not begun already.
+for no more. The service ends the process as soon as nothing is left in it. If a program is lost
+later, `leaving` still comes, and the 10 seconds begin then.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that

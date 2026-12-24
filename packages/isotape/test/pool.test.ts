@@ -352,14 +352,13 @@ test("a tenant whose programs do not stop takes no second place from the others"
   const beside = await held("a");
   const deaf = await run("a", { code: DEAF, limits: { wallMs: 100, cpuMs: 100 } });
   assert.equal(deaf.status, "limit");
-  const next = run("a");
-  // These go on in their processes. The next run of `a` waits until its last process is gone.
+  // Its last process still has a run. The next one gets a new one, and `b` and `c` go on in theirs.
+  assert.equal((await run("a")).status, "ok");
   assert.equal((await run("b")).status, "ok");
   assert.equal((await run("c")).status, "ok");
   assert.deepEqual(workers().filter((id) => warm.includes(id)), warm);
   beside.end();
   assert.equal((await beside.result).status, "ok");
-  assert.equal((await next).status, "ok");
   assert.deepEqual(workers().filter((id) => warm.includes(id)), warm);
 });
 

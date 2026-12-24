@@ -257,6 +257,20 @@ test("in a shared process, a tenant whose programs do not stop, again and again,
   }
 });
 
+for (const placement of ["shared-process", "process-per-tenant"] as const) {
+  test(`with \`maxProcesses: 1\` a process that was lost keeps nobody waiting: ${placement}`, time, async (t) => {
+    const { run, held } = open(t, { placement, maxProcesses: 1 });
+    const beside = await held("hostile");
+    const [lost] = workers();
+    assert.equal((await run("hostile", { code: DEAF, limits: { cpuMs: 100 } })).status, "limit");
+    // In the default placement the process is given a little longer, and until then the neighbour waits.
+    assert.equal((await run("neighbour")).status, "ok");
+    assert.ok(workers().includes(lost!) && workers().length === 2);
+    beside.end();
+    assert.equal((await beside.result).status, "ok");
+  });
+}
+
 test("a run that is lost with its process says what the process was lost to", time, async (t) => {
   const { held, run } = open(t);
   const names = Array.from({ length: 26_000 }, (_, i) => `export { x${i + 1} as x${i} } from 'names';`);

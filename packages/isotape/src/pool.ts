@@ -7,7 +7,7 @@ import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
-import { domainOf, nextStep, type Step, toMakeRoom, Turns } from "./schedule.ts";
+import { domainOf, MOST_HANDED_BACK, nextStep, type Step, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
@@ -16,8 +16,6 @@ import type { RunResult } from "./types.ts";
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
 const LOOK_MS = 1000;
 const LOOK_LEAST_MS = 10;
-/** After so many processes that ended before they began it, a run is given up. */
-const MOST_HANDED = 3;
 /** After a spare process that broke before a tenant came, there is none for so long: the next one may break too. */
 const SPARE_BROKE_MS = 10_000;
 /** So long the first runs of a tenant that has just got its process hold back the next spare one. */
@@ -29,7 +27,7 @@ export class Pool implements Owner, HeldOwner {
   readonly #options: PoolOptions;
   readonly #binary: string;
   readonly #turns = new Turns<Run, WorkerProcess>();
-  /** Until they are gone, so while others take their places there are more than `maxProcesses`. */
+  /** Until they are gone, so while others take their places there are more than `mostProcesses`. */
   readonly #processes = new Set<WorkerProcess>();
   /** In the order of `prepare`. The first `maxProcesses` have a process of their own, beside those; the others wait. */
   readonly #setups = new Set<Setup>();
@@ -169,12 +167,13 @@ export class Pool implements Owner, HeldOwner {
   }
 
   handBack(run: Run): void {
-    if (run.handed < MOST_HANDED) return;
+    if (run.handed <= MOST_HANDED_BACK) return;
+    // The last one was for this run alone, so no program can have caused it.
     run.reject(
       new IsotapeError(
         "ISOTAPE_WORKER_START_FAILED",
-        `No worker process took the run: ${run.handed}, one after another, were about to end when it came. ` +
-          "Nothing of the program ran. Programs of the same process that do not stop at their limit, or that leave much behind in it, cause this.",
+        `No worker process took the run: ${run.handed}, one after another, were about to end when it came, and the last ` +
+          "had no other run. Nothing of the program ran. This is a mistake in isotape: please report it.",
       ),
     );
   }
@@ -245,7 +244,7 @@ export class Pool implements Owner, HeldOwner {
   }
 
   /**
-   * Starts what can start, and makes room for what cannot. After every change. Not private, so that the tests can
+   * Starts what can start. After every change. Not private, so that the tests can
    * look at `state` each time.
    */
   update(): void {
@@ -260,7 +259,7 @@ export class Pool implements Owner, HeldOwner {
         this.#changed = false;
         while (this.#asked.length > 0) this.#asked.shift()!();
         // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
-        if (this.#startSetup() || this.#advance() || this.#makeRoom()) this.#changed = true;
+        if (this.#startSetup() || this.#advance()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
       }
     } finally {
@@ -334,7 +333,7 @@ export class Pool implements Owner, HeldOwner {
     if (step === undefined || this.#spare === undefined || this.#spare.isFree) return step;
     // One that ends has its place until it is gone, in a moment, and those behind in line wait with the first for that.
     // It is there only if `nextStep` finds a place free.
-    const needsPlace = !this.#turns.open.has(domainOf(step.tenant.name, this.#options));
+    const needsPlace = step.isAlone || !this.#turns.open.has(domainOf(step.tenant.name, this.#options));
     return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses ? undefined : step;
   }
 
@@ -362,7 +361,7 @@ export class Pool implements Owner, HeldOwner {
     if (step === undefined) return false;
     const run = step.tenant.next!;
     try {
-      this.#start(run, step.instead);
+      this.#start(run, step);
     } catch (error) {
       if (run.settled) throw error;
       // It goes to the caller it is about, who may try again: so nothing of the run may happen later.
@@ -372,24 +371,17 @@ export class Pool implements Owner, HeldOwner {
     return true;
   }
 
-  /** Whether there was one that has to. Then it is idle at another time, and another run may start. */
-  #makeRoom(): boolean {
-    const needed = toMakeRoom(this.#options, this.#turns, this.#processes);
-    for (const process of needed) process.makeRoom();
-    return needed.length > 0;
-  }
-
-  #start(run: Run, instead: WorkerProcess | undefined): void {
+  #start(run: Run, { isAlone, instead }: Step<Run, WorkerProcess>): void {
     this.#keepLooking();
     this.#lastStart = performance.now();
     const domain = domainOf(run.request.tenant, this.#options);
-    let process = this.#turns.open.get(domain);
+    let process = isAlone ? undefined : this.#turns.open.get(domain);
     const isNew = process === undefined;
     if (process === undefined) {
       const spare = this.#spare?.isFree ? this.#spare : undefined;
-      process = new WorkerProcess(this.#binary, this.#options.shared, domain, this, spare);
+      process = new WorkerProcess(this.#binary, this.#options.shared, domain, this, spare, isAlone);
       if (spare !== undefined) this.#spare = undefined;
-      this.#turns.open.set(domain, process);
+      if (!isAlone) this.#turns.open.set(domain, process);
       this.#processes.add(process);
       if (instead !== undefined) {
         instead.successor = process;
@@ -405,6 +397,7 @@ export class Pool implements Owner, HeldOwner {
       // its state and shared bytes, which stay for the next one. It costs the tenant no turn.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#drop(run);
+      if (isAlone) process.end();
       this.#endIfNeverUsed(process);
       this.#rest(process);
     }

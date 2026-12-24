@@ -10,7 +10,6 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
-import { type Place, type Rules, toMakeRoom, type Turns, type Work } from "../src/schedule.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -31,9 +30,13 @@ export function broken(pool: Pool): string[] {
   const first = processes.filter(({ predecessor }) => predecessor === undefined);
   const { spare } = state;
   const spares = spare === undefined ? 0 : 1;
-  must(first.length + spares <= maxProcesses, `${first.length + spares} places are taken, of ${maxProcesses}`);
+  const taking = processes.filter(({ isLeaving }) => !isLeaving).length;
+  must(taking + spares <= maxProcesses, `${taking + spares} processes take runs, of ${maxProcesses}`);
+  // docs/api.md, "Processes": also with all that take no more runs.
+  const most = Math.max(maxProcesses, maxRuns + 1);
+  must(first.length + spares <= most, `${first.length + spares} places are taken, of ${most}`);
   const live = processes.filter(({ isLaunched }) => isLaunched).length;
-  must(live + spares <= maxProcesses, "more processes live than may");
+  must(live + spares <= most, "more processes live than may");
   if (spare !== undefined) {
     const { child, wasGiven } = spare.state;
     must(!wasGiven, "a process that was given to a tenant is the spare one");
@@ -46,7 +49,7 @@ export function broken(pool: Pool): string[] {
     must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
   }
   for (const process of processes) {
-    const { predecessor, successor, isLaunched, isLeaving, idle } = process;
+    const { predecessor, successor, isLaunched, isLeaving, idle, taken } = process;
     must(isLaunched === (predecessor === undefined), "a process waits to be launched and for nothing, or the reverse");
     if (predecessor !== undefined) {
       must(state.processes.has(predecessor), "a process waits for one that is gone");
@@ -54,7 +57,7 @@ export function broken(pool: Pool): string[] {
       must(predecessor.isLaunched && predecessor.state.wasEnded, "a process waits for one that does not end");
       must(successor === undefined, "a process waits for one that waits itself");
       must(!idle, "a process waits to be launched and has no run");
-      must(!isLeaving, "a process that waits to be launched takes no runs");
+      must(!isLeaving || taken === 1, "a process that waits to be launched takes no runs, and is not for one alone");
     }
     if (successor !== undefined) must(successor.predecessor === process, "a process is replaced by one that does not wait");
     const isOpen = turns.open.get(process.domain) === process;
@@ -122,7 +125,7 @@ export function broken(pool: Pool): string[] {
   // What each process holds.
   const now = performance.now();
   for (const process of processes) {
-    const { heapMiB, isReady, leavingSince } = process;
+    const { heapMiB, isReady } = process;
     const { runs, texts, textBytes, held, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
     const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
@@ -132,7 +135,7 @@ export function broken(pool: Pool): string[] {
       must(settled || cancelled ? stoppedAt <= now : stoppedAt === Infinity, "when a run stopped is wrong");
       return Math.max(max, Math.min(startedAt + request.limits.wallMs, stoppedAt));
     }, 0);
-    must(process.busyUntil === Math.min(until, leavingSince + LATE_MS), "`busyUntil` is not that of its runs");
+    must(process.busyUntil === until, "`busyUntil` is not that of its runs");
     for (const one of held.keys()) must(one.holders.has(process), "a process has a state or shared bytes nobody knows of");
     if (wasEnded) continue;
     // From here on for those that go on.
@@ -214,34 +217,10 @@ export function broken(pool: Pool): string[] {
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
-  must(toMakeRoom(state.options, turns, state.processes).length === 0, "a worn-out process has to make room, and nothing tells it");
-  must(hasRoomToCome(state.options, turns, processes), "a run waits for a place, and a worn-out process of another tenant need not make room");
+  const isAsked = [...turns.tenants.values()].some(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
+  must(taking + spares > 0 || placed.size >= maxRuns || !isAsked, "all processes take no more runs, and one waits for them");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
-}
-
-/**
- * Whether there are places for all that need one, or will be within seconds, as far as worn-out processes hold them. For a
- * pool in which nothing can start.
- */
-export function hasRoomToCome<R extends Work, P extends Place>(
-  { maxRuns, maxProcesses, maxRunsPerTenant, shared }: Rules,
-  { tenants, open }: Turns<R, P>,
-  processes: readonly P[],
-): boolean {
-  const busy = processes.filter(({ idle, isEnding }) => !idle && !isEnding);
-  const staying = busy.filter(({ leavingSince }) => leavingSince === Infinity);
-  const worn = staying.filter(({ isWornOut }) => isWornOut);
-  const waiting = [...tenants.values()].filter(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
-  // With more processes than runs, one that waits has a place, and waits for a run to end.
-  if (maxProcesses > maxRuns) return true;
-  if (shared) {
-    const isHeld = waiting.some(({ name }) => worn.some(({ runs }) => [...runs].every(({ request }) => request.tenant !== name)));
-    return staying.length < maxProcesses || open.has("") || !isHeld;
-  }
-  // The others wait for their own.
-  const needy = waiting.filter(({ name }) => !busy.some(({ domain }) => domain === name));
-  return worn.length === 0 || maxProcesses - staying.length >= needy.length;
 }
 
 function neededBy({ request: { environment }, sharedBytes = new Set() }: Run): Held[] {
@@ -275,6 +254,8 @@ export function watchSteps(t: TestContext): Seen {
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
   const leavingSince = new WeakMap<WorkerProcess, number>();
+  /** Those that had runs when they took no more. */
+  const wereBusy = new WeakSet<WorkerProcess>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
   const seen: Seen = {
@@ -293,7 +274,7 @@ export function watchSteps(t: TestContext): Seen {
   const tell = (rule: string) => void (seen.wrong.length < 5 && !seen.wrong.includes(rule) && seen.wrong.push(rule));
   const note = (pool: Pool) => {
     if (pool.state.isUpdating) return;
-    const { isClosing, processes, setups, spare } = pool.state;
+    const { isClosing, options, processes, setups, spare } = pool.state;
     for (const process of processes) {
       const { child } = process.state;
       if ((owners.get(child) ?? process) !== process) tell("a process of one tenant is given to another");
@@ -311,11 +292,12 @@ export function watchSteps(t: TestContext): Seen {
       released.delete(held);
       if (pool.ids.isUsed(held.id)) tell("a state or shared bytes are let go, and their id is not free");
     }
-    for (const process of pool.state.processes) {
-      const { fullSince, runs, wasEnded } = process.state;
+    for (const process of processes) {
+      const { fullSince, runs, wasEnded, leavingSince: now } = process.state;
       const since = leavingSince.get(process) ?? Infinity;
-      if (since < Infinity && process.leavingSince !== since) tell("the 10 seconds of a process have begun, and their end moves");
-      leavingSince.set(process, process.leavingSince);
+      if (since < Infinity && now !== since) tell("the 10 seconds of a process have begun, and their end moves");
+      leavingSince.set(process, now);
+      if (process.isLeaving && !process.idle) wereBusy.add(process);
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {
@@ -329,6 +311,8 @@ export function watchSteps(t: TestContext): Seen {
         deadlines.set(run, { handed: run.handed, deadline: run.deadline });
       }
     }
+    const usual = [...processes].filter((process) => process.isLaunched && !wereBusy.has(process)).length;
+    if (usual + (spare === undefined ? 0 : 1) > options.maxProcesses) tell("more than `maxProcesses`, and not because of those that take no more");
   };
   const { update, run, close, released: release } = Pool.prototype;
   const { receive } = Session.prototype;

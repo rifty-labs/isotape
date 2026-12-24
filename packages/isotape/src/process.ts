@@ -6,7 +6,7 @@ import type { Outgoing } from "./outbox.ts";
 import { type Answer, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
-import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
+import { busyUntil, heapOf, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
 import type { Spare } from "./spare.ts";
 
@@ -17,6 +17,8 @@ const TENANTS = 10_000;
 
 /** For the input of a run, on top of its wall limit. */
 export const SEND_MS = 30_000;
+/** A worker ends a program that ignores its limit itself, after one second. This is for one that does not. */
+export const LATE_MS = 10_000;
 
 export interface Text {
   readonly key: TextKey;
@@ -113,16 +115,19 @@ export class WorkerProcess implements ChildOwner, Place {
   #given = 0;
   /** Also those that were taken back before they were sent. */
   #taken = 0;
-  /** Since when it takes no more runs. */
-  #isLeaving = false;
-  #isWornOut = false;
+  #isLeaving: boolean;
+  /** Since when it has only seconds left for the runs it has. Those of a worn-out process have all their time. */
   #leavingSince = Infinity;
   #awake = true;
 
-  /** It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. */
-  constructor(binary: string, shared: boolean, domain: string, owner: Owner, spare?: Spare) {
+  /**
+   * It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. If it is
+   * for one run alone, it takes the first and is leaving from the beginning.
+   */
+  constructor(binary: string, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false) {
     this.domain = domain;
     this.#owner = owner;
+    this.#isLeaving = isForOne;
     this.#child = spare?.giveTo(this) ?? new Child(binary, shared ? "all" : "one", this);
   }
 
@@ -139,6 +144,7 @@ export class WorkerProcess implements ChildOwner, Place {
       textBytes: this.#textBytes,
       held: this.#held,
       wasEnded: this.#child.isEnding,
+      leavingSince: this.#leavingSince,
       session: this.#child.session.state,
       outbox: this.#child.outbox.waiting,
       fullSince: this.#child.outbox.fullSince,
@@ -165,10 +171,6 @@ export class WorkerProcess implements ChildOwner, Place {
     return this.#child.isReady;
   }
 
-  get leavingSince(): number {
-    return this.#leavingSince;
-  }
-
   get busyUntil(): number {
     return busyUntil(this);
   }
@@ -192,15 +194,6 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Whether it will take no more runs, ever. */
   get isLeaving(): boolean {
     return this.#isLeaving;
-  }
-
-  get isWornOut(): boolean {
-    return this.#isWornOut;
-  }
-
-  /** It is worn out, and others need its place: from now on its runs have some seconds, whatever happens. */
-  makeRoom(): void {
-    this.#leavingSince = Math.min(this.#leavingSince, performance.now());
   }
 
   /** Whether it is about to be gone. One that is leaving may first go on with the runs it has. */
@@ -307,9 +300,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   #lateness(now: number): string | undefined {
     if (now - this.#leavingSince > LATE_MS) {
-      return this.#isWornOut
-        ? "Programs had left too much in it, and a run of another tenant waited for its place."
-        : "It had lost a program, and its other runs did not end in time.";
+      return "It had lost a program, and its other runs did not end in time.";
     }
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
@@ -423,8 +414,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   message(message: WorkMessage): void {
     if (message.type === "leaving" || message.type === "worn-out") {
-      this.#isWornOut = message.type === "worn-out";
-      this.#leaves(this.#isWornOut ? Infinity : performance.now());
+      this.#leaves(message.type === "worn-out" ? Infinity : performance.now());
       if (this.idle) this.end();
       return;
     }
@@ -542,7 +532,6 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   ending(): void {
-    this.#isWornOut = false;
     this.#leaves(performance.now());
   }
 
