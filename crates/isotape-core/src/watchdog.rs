@@ -40,7 +40,7 @@ pub(crate) fn start() -> std::io::Result<()> {
 }
 
 /// Watches `run`, whose guest code is about to start, until its thread is back, see
-/// [`forget`], or given up.
+/// [`forget`], or lost.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     let mut watched = lock();
     // Others wait for the lock.

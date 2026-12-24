@@ -20,7 +20,8 @@ export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavai
 
 /**
  * Whom the process is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
- * not trust each other. The worker gives programs of the last coarse clocks, and does some work ahead for the second.
+ * not trust each other. The worker does some work ahead for the second. For the last it gives programs coarse clocks,
+ * and lets no run wait for a program that does not stop.
  */
 export type Whom = "one" | "later" | "all";
 const OPTIONS = { one: [], later: ["--ahead"], all: ["--shared-process"] } as const satisfies Record<Whom, readonly string[]>;

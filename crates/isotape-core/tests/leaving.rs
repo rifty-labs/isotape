@@ -3,7 +3,6 @@
 mod common;
 
 use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
 
 use common::{Ended, Outcome, prepare, program, small};
@@ -32,9 +31,10 @@ impl Outlet for Line {
             said: self.said.clone(),
         };
         isotape_core::start(program("export default 42"), next).unwrap();
-        // Time for it to begin, if it could.
-        for _ in 0..100_000 {
-            thread::yield_now();
+        // Time for it to begin, if it could. Not by giving way: beside the lost program, which never does,
+        // each turn could cost a whole slice of a single processor.
+        for _ in 0..1_000_000 {
+            std::hint::spin_loop();
         }
         self.said.send(Said::Leaving).unwrap();
     }

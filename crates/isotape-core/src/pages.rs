@@ -216,7 +216,8 @@ impl Drop for Owner {
         OWNER.set(ptr::null());
         // SAFETY: the count that `enter` took, given back once. Nothing reads `budget` afterwards.
         let budget = unsafe { Arc::from_raw(self.budget) };
-        // Only this thread has added to it. The isolate is gone, and with it most modules.
+        // Only this thread has added to it. After a run the isolate is gone, and with it most
+        // modules. While a state is measured it is not, but a state has no code of modules.
         if budget.code.load(Ordering::Relaxed) > 0 {
             let _entries = CODE.lock();
             budget.is_gone.store(true, Ordering::Relaxed);

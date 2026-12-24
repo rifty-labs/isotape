@@ -115,6 +115,9 @@ test("only a Uint8Array of a size that can be sent is shared", time, async (t) =
   for (const value of [undefined, null, "text", [1], new ArrayBuffer(8), new Uint16Array(4), new Proxy(new Uint8Array(4), {})]) {
     await assert.rejects(share(value), bad(/^`bytes` is .*\. Allowed: a Uint8Array\.$/));
   }
+  const revocable = Proxy.revocable(new Uint8Array(4), {});
+  revocable.revoke();
+  await assert.rejects(share(revocable.proxy), bad(/^`bytes` is a Proxy\. Allowed: a Uint8Array\.$/));
   const gone = new Uint8Array(4);
   structuredClone(gone, { transfer: [gone.buffer] });
   await assert.rejects(share(gone), bad(/^`bytes` has no bytes any more: /));

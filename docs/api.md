@@ -25,7 +25,7 @@ Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program]
 
 `MiB` is 1,048,576 bytes. Every `Ms` option is milliseconds.
 
-Your service needs Node 24.14.1 or newer. In some older versions a program can choose keys and strings that
+Your service needs Node 24 from 24.14.1 on, or 25.8.2 or newer. In some older versions a program can choose keys and strings that
 make your service slow.
 
 ## Isotape
@@ -66,7 +66,7 @@ export interface IsotapeOptions {
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
-  Apple silicon.
+  Apple silicon. It throws `ISOTAPE_BROKEN_INSTALL` where there is one and the package with it was not installed.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
   the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
   the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for
@@ -85,7 +85,8 @@ export interface IsotapeOptions {
   up on a waiting run, pass a `signal`. Waiting never counts against the program's limits.
 - **Memory to plan for.** Programs hold at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32 ×
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
-  worker process itself, idle ones included; the output a run has collected, up to `outputBytes`, and the
+  worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
+  and those of the runs at work; the output a run has collected, up to `outputBytes`, and the
   values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
@@ -115,7 +116,8 @@ export interface IsotapeOptions {
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
-  work, up to 8 MiB of source texts for each process, and the answers of
+  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and for a moment as
+  much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run. An answer counts as a call in flight until the pipe has taken it, so
   a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -293,10 +295,19 @@ return.
 Everything else is refused, never dropped or converted: functions, symbols (as values or keys), `Map`,
 `Set`, class instances, other typed arrays, promises, proxies, getters and setters, arrays with holes,
 cycles, nesting deeper than 100, and keys longer than 16 383 characters, as `length` counts them. There
-are three exceptions. Properties given to an array, a `Date` or a `Uint8Array`, such as `index` on the result of
-`match`, stay behind without an error. In your service a getter at an array index is read, and must not change
-the value it belongs to; in the program it is refused. And in your service a built-in object whose prototype
-was replaced by `Object.prototype` crosses as a plain object, with its own properties only.
+are three exceptions, because to look for them would cost a check of every element or object:
+
+- Properties given to an array, a `Date`, a `Uint8Array` or a `SharedBytes`, such as `index` on the result of
+  `match`, stay behind without an error, also those with a symbol as key.
+- In your service a getter at an array index is read, and must not change the value it belongs to. A hole
+  is seen only if reading it gives `undefined`: an element put on `Array.prototype` or `Object.prototype`
+  arrives in its place. In the program both are refused.
+- An object without a prototype, or that was given `Object.prototype`, can pass for a plain one. It then
+  arrives as a plain object with its own properties only, often `{}`. A `Map`, `Date` and most other built-in
+  objects are still refused, but not all: an array iterator, a `FinalizationRegistry` or an `Intl` object
+  passes, as does an instance of a class, or what `JSON.rawJSON` returns. In your service a `WeakRef` passes
+  too, and any built-in object may pass if it has properties of its own.
+
 A refusal names the place: `` `orders[3].total` is a Map. Only plain values cross; convert it first ``.
 
 | Refused | What happens |
@@ -450,8 +461,9 @@ call open and wait for the time to run out. Do not bill anybody on them.
   others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
   then the same in words. `out-of-memory` is also a program
   that took too much working memory. One that filled its heap can be behind the first and the last. No text of a program is
-  in it. But a program that broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not
-  plain ASCII becomes `?`.
+  in it. If V8 found an error in itself, the line has none of these names: it says `V8 failed a check of its own` or
+  `V8 says`, and then V8's own words. And a program that broke V8 can write a line of its own, so it is cut to 300
+  characters, and any that is not plain ASCII becomes `?`.
 
 ## Limits
 
@@ -653,7 +665,8 @@ const result = await isotape.run({
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
 - **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
-  not if a function throws at once, cancels the run or closes the `Isotape`. A program gets at most `hostCalls`
+  not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
+  `hostErrors` either. A program gets at most `hostCalls`
   functions started this way, one after the other on your event loop, as at any time before.
 - Calls start in the order the program made them. They may finish in any order.
 - **Small calls made together are sent together.** The first is sent at once, the others when the program next
@@ -740,8 +753,10 @@ const result = await isotape.run({
   `buffer.transferToFixedLength()`. One that the setup has transferred may stay: it holds nothing any more.
 - **What cannot be kept:** objects of `Intl` such as `new Intl.NumberFormat()`; a `FinalizationRegistry` with an
   object that is gone; timers still waiting; an `import()` of a module that has not finished; a
-  resizable `ArrayBuffer`; a changed or deleted `Error.stackTraceLimit`. Do those on first use too. Nor can more than
-  504 MiB of objects, or 1008 MiB in `ArrayBuffer`s, and correspondingly less of both.
+  resizable `ArrayBuffer`; a changed or deleted `Error.stackTraceLimit`; an `ArrayBuffer` that leads to a `DataView`
+  of itself, such as `buffer.view = new DataView(buffer)`, which V8 gets right only in some cases, while
+  `{ buffer, view }` is fine. Do those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in
+  `ArrayBuffer`s, and correspondingly less of both.
   `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
 - **A setup with any of these rejects `ISOTAPE_SETUP_FAILED`,** and so does one that throws, reaches a limit or
   ends its process. isotape looks for what it knows, V8 refuses what else it cannot store, often by ending the
@@ -830,7 +845,9 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   process that has it, and each run maps each of its handles. Both have a bound in the system, often about 65,000
   mappings for a process. If the system refuses a mapping, the run ends with `status: 'error'` before the
   program starts, or the host call rejects with `HOST_FUNCTION_FAILED`; the message says why. If it refuses the
-  memory or the file for a copy, the process ends, and its runs are `'lost'`.
+  memory or the file for a copy, the process ends, and its runs are `'lost'`. With `vm.overcommit_memory=2`,
+  by [the kernel's documentation](https://docs.kernel.org/mm/overcommit-accounting.html), Linux counts each handle in
+  full for each run that maps it, also if the run writes nothing, and so refuses much sooner.
 - One handle holds at most 2032 MiB. `shareBytes` rejects more, and what is not a `Uint8Array`, with
   `ISOTAPE_BAD_OPTION`.
 - A host function that returns a released handle has failed, as if its value could not cross.
@@ -844,10 +861,11 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 
 ## Calling the same function many times
 
-Call `run` with the same `code` and `modules` each time. isotape recognizes each text: a worker process
+Call `run` with the same `code` and `modules` each time. isotape recognizes each text of a tenant: a worker process
 gets it once and keeps the compiled form for that tenant. There is no separate "compile" step and
-nothing to free: the store has a fixed size, 8 MiB of source texts in each process, and texts not used for the longest time leave it first. One
-that comes back is sent and compiled again.
+nothing to free: the store has a fixed size, 8 MiB of source texts for each tenant in each process, and texts not used
+for the longest time leave it first. One that comes back is sent and compiled again. A text counts more than its
+size: by 4 KiB, or by twice the length of the tenant's name if that is more. For `'shared-process'` see also [there](#placement).
 
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
@@ -870,7 +888,7 @@ next `input`.
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
 | [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
-| Cost | a process per active tenant | one process |
+| Cost | a process per active tenant, and a [spare one](#isotape) | one process |
 
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
@@ -892,6 +910,20 @@ next `input`.
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
+- Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
+  could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
+- All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
+  not used for the longest time leave, whoever they belong to, and a run whose text has left sends it again. A tenant
+  with ever new texts takes at most 8 MiB of that room from the others, and then pushes out its own. Texts leave
+  whole, so the last one that makes room may be larger than what was missing.
+- Texts do not count there while a run that names them is on its way to the process. They come on top, at most those of
+  `maxRuns` runs, and push out no other tenant's; in the 8 MiB of their own tenant they do count. isotape does not limit
+  how large `code` and `modules` are, so check that before you call `run`.
+- What a tenant can still notice: that its own texts have left, and from that about how much the others have brought,
+  but not what. To somebody who knows how large a program is, the size can be a hint.
+- A [prepared environment](#prepared-environment) and [shared bytes](#shared-bytes) go to a process once for all tenants.
+  Whoever gets the same handle as another may notice that it was used there before. If that must not be, give each
+  tenant a handle of its own.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue. A tenant
@@ -942,9 +974,9 @@ as this one:
 sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
 ```
 
-4711 is the number of the process. Take only this number from `reason`, and the command from here: a program that
-has broken out of V8 can write that line too, and what follows `sudo` can do anything. If the process ended more
-than an hour ago, ask for more than `1h`, such as `1d`.
+4711 is the number of the process. Take only this number from `reason` or `message`, and the command from here:
+a program that has broken out of V8 can write that line too, and what follows `sudo` can do anything. If the
+process ended more than an hour ago, ask for more than `1h`, such as `1d`.
 
 macOS tells the process of a forbidden call, but not which of its threads made it, so the call in `reason` can be
 the wrong one. The log of macOS has the right one, but only an administrator can read it, so isotape does not do it
@@ -1083,6 +1115,7 @@ export type IsotapeErrorCode =
   | 'ISOTAPE_WORKER_START_FAILED'
   | 'ISOTAPE_SANDBOX_UNAVAILABLE'
   | 'ISOTAPE_UNSUPPORTED_PLATFORM'
+  | 'ISOTAPE_BROKEN_INSTALL'
   | 'ISOTAPE_CACHE_DIRECTORY_UNSAFE';
 ```
 
@@ -1094,9 +1127,10 @@ export type IsotapeErrorCode =
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
-| `ISOTAPE_WORKER_START_FAILED` | a worker process could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run | the message has the reason, often the system's memory or process limits |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in | the message has the reason and, if something helps, what: such as a setting of the container or a newer macOS |
-| `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system | the message lists the supported ones |
+| `ISOTAPE_WORKER_START_FAILED` | a worker process could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
+| `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
+| `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
 
 Errors a program sees when a host call fails:
@@ -1120,10 +1154,10 @@ also compiles one short script of isotape's.
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects |
-| the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
+| a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
+| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |

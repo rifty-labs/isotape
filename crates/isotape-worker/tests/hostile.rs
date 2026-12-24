@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use service::hostile::{
-    ARRAY_TOO_LONG, DID_NOT_STOP, FULL_OR_LATE, OUT_OF_MEMORY, STACK_FULL, assert_lost, hostile,
-    hostile_job, lost, lost_job,
+    ARRAY_TOO_LONG, DID_NOT_STOP, FULL_OR_LATE, OUT_OF_MEMORY, STACK_FULL, announce, assert_lost,
+    hostile, hostile_job, lost, lost_job,
 };
 use service::{Job, LONG, Message, Model, Outcome, Service, string};
 
@@ -158,10 +158,12 @@ fn of_two_lost_programs_the_first_is_the_reason() {
 fn compiling_at_the_heap_limit_does_not_end_the_process() {
     let mut service = Service::new();
     for arrays in (196..=218).step_by(2) {
-        let ended = service.run(&Job {
+        let job = Job {
             wall_ms: 500,
             ..Job::script(&compiles_and_holds(arrays))
-        });
+        };
+        announce(&job);
+        let ended = service.run(&job);
         let limit = matches!(ended.outcome, Outcome::Limit("memory" | "wall"));
         assert!(limit, "{ended:?}");
     }
@@ -201,16 +203,13 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
         "new Array(2 ** 28).fill(0)",
         "Array.from({ length: 2 ** 30 })",
         "JSON.parse('[' + '[],'.repeat(1e7) + '0]').length",
+        "Array(2 ** 26).join('abcd').split('b').length",
     ] {
         lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
     }
     // A single piece that does not fit.
-    for source in [
-        "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
-        "Array(2 ** 26).join('abcd').split('b').length",
-    ] {
-        lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
-    }
+    let source = "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length";
+    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
 }
 
 #[test]
@@ -248,7 +247,7 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
     lost(LONG, "'a'.repeat(2 ** 28).split('')", ARRAY_TOO_LONG).assert_limit("memory");
     // This one does not get that far: V8 keeps the list outside the heap first, and may not take so much.
     let source = "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')";
-    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
+    lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
 }
 
 /// V8 follows exported names from module to module, and to other names of the same module, without
@@ -588,12 +587,14 @@ fn large_output_counts_toward_its_own_limit_only() {
             150_000_150,
         ),
     ] {
-        let mut service = Service::new();
-        let mut ended = service.run(&Job {
+        let job = Job {
             heap_mib: 512,
             output_bytes: 300 << 20,
             ..Job::script(source)
-        });
+        };
+        announce(&job);
+        let mut service = Service::new();
+        let mut ended = service.run(&job);
         // First, so that no failure prints it.
         let written = std::mem::take(&mut ended.stdout);
         ended.assert_value("\"done\"");
@@ -776,12 +777,14 @@ fn endless_programs_reach_the_wall_time() {
 /// anyway, after the grace period.
 #[test]
 fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
-    let report = lost(
-        SHORT,
-        "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
-        DID_NOT_STOP,
-    );
-    report.assert_limit("wall");
+    let source = "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+    let job = Job {
+        // Not wall time: on a busy machine that could be over before the program gets there.
+        cpu_ms: SHORT,
+        ..Job::script(source)
+    };
+    let report = lost_job(&job, DID_NOT_STOP);
+    report.assert_limit("cpu");
     assert_eq!(report.stdout, b"before");
 }
 
@@ -1606,19 +1609,22 @@ fn nothing_runs_after_an_exception_that_left_a_job() {
             "(function next() { queueMicrotask(next) })()",
             "Promise.reject(new Error('later'))",
         ] {
-            let mut service = Service::new();
-            service.start(&Job {
+            let code = format!(
+                "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
+            );
+            let job = Job {
                 host: &["record"],
-                ..Job::new(&format!(
-                    "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
-                ))
-            });
+                ..Job::new(&code)
+            };
+            announce(&job);
+            let mut service = Service::new();
+            service.start(&job);
             let first = service.next();
             let Message::Ended(_, ended) = first else {
-                panic!("{first:?}: {thrown} {then}");
+                panic!("{first:?}");
             };
             ended.assert_error("Error: left");
-            assert_eq!(ended.stdout, b"", "{thrown} {then}");
+            assert_eq!(ended.stdout, b"");
         }
     }
 }

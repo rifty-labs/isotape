@@ -544,12 +544,18 @@ impl Service {
         })
     }
 
+    /// Waits until the worker says that it is leaving. For after the end of the lost run: on a busy machine
+    /// that can come before the worker knows that the program is lost. Another run waits until it does, and is
+    /// handed back only after the word. If nothing is lost it just runs, so this has an end then, too.
     #[track_caller]
     pub fn leaving(&mut self) {
+        let next = self.start(&Job::new("export default 'nothing was lost'"));
         self.wait(|message| match message {
             Message::Leaving => Ok(()),
+            Message::Ended(id, ended) if id == next => panic!("it is not leaving: {ended:?}"),
             other => Err(other),
         });
+        assert_eq!(self.end_of(next).outcome, Outcome::NotBegun);
     }
 
     #[track_caller]
