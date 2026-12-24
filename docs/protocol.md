@@ -65,7 +65,7 @@ nobody has written to costs next to nothing.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
@@ -240,7 +240,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|

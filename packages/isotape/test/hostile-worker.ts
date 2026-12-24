@@ -26,6 +26,7 @@ interface Run {
   readonly valueBytes: number;
   /** Calls without an answer. */
   readonly open: Map<number, { readonly size: number; readonly seed: number }>;
+  hasCalled: boolean;
   cancelled: boolean;
   /** Bytes of answers that it has not said it took. */
   taken: number;
@@ -132,6 +133,7 @@ function call(run: Run, over: Call = {}): void {
   if (!deaf && over.anyway !== true && used + size > run.valueBytes) return;
   const id = over.id ?? nextCall++;
   run.open.set(id, { size, seed });
+  run.hasCalled = true;
   send(Kind.call, run.id, (writer) => {
     writer.varint(id);
     writer.varint(fn);
@@ -148,10 +150,12 @@ function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = fal
     outcome(writer);
     writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
-    writer.u8(random.below(2) + (stays ? 2 : 0));
+    const callsNotSent = !stays && run.hasCalled ? random.pick([0, 3, 0xffff_ffff]) : 0;
+    writer.u8(random.below(2) + (stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
+    if (callsNotSent > 0) writer.varint(callsNotSent);
   });
 }
 
@@ -353,7 +357,9 @@ function onStart(id: number, message: Reader): void {
   if (number !== calledSo) wrong(`${tenant} has two numbers`);
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
-  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false, taken: 0 };
+  const run = {
+    id, token, functions, hostCalls, valueBytes, open: new Map(), hasCalled: false, cancelled: false, taken: 0,
+  };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
   runs.set(id, run);
   if (greeted) act(run);

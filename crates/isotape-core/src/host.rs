@@ -36,6 +36,8 @@ struct State {
     in_flight: HashMap<u32, InFlight>,
     bytes: u32,
     waiting: Option<Waiting>,
+    /// Calls that had to wait and were not sent yet.
+    not_sent: u32,
     /// Answers that came, but the program was not given yet.
     arrived: VecDeque<Answered>,
     /// Messages are written here. Most go to the pipe at once, and the next one uses it again.
@@ -113,6 +115,11 @@ pub(crate) fn expects_answers(scope: &v8::PinScope<'_, '_>) -> bool {
         let state = calls.state.borrow();
         !state.in_flight.is_empty()
     })
+}
+
+/// How many calls wait for room. When the program has ended, they are never sent.
+pub(crate) fn not_sent(scope: &v8::PinScope<'_, '_>) -> u32 {
+    calls(scope).map_or(0, |calls| calls.state.borrow().not_sent)
 }
 
 /// Every host function: the data says which one.
@@ -242,6 +249,7 @@ impl Calls {
         size: u32,
         body: &[u8],
     ) {
+        self.state.borrow_mut().not_sent += 1;
         v8::scope!(let scope, scope);
         let undefined = v8::undefined(scope).into();
         let number = |number| v8::Integer::new_from_unsigned(scope, number).into();
@@ -324,6 +332,7 @@ impl Calls {
                 unsafe { v8::Local::<v8::PromiseResolver>::cast_unchecked(get(entry::PROMISE)) };
             let promise = v8::Global::new(scope, promise);
             let (id, function) = (number(entry::ID), number(entry::FUNCTION));
+            self.state.borrow_mut().not_sent -= 1;
             self.send(id, promise, function, size, body);
         }
     }
