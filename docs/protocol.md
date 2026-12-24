@@ -246,7 +246,7 @@ starter ends with an error, and its workers with it.
 system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
 one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
 with 64 MiB of shared bytes that 1, 4 and 12 runs only read, a worker seems to have 143, 337 and 858 MiB. On GitHub's
-Macs with 14 GiB the level rose when one process really held 7 to 8 GiB. Of `ri_phys_footprint` and `ri_resident_size`
+Macs with 14 GiB the level rose when one process really held 6.75 to 7.75 GiB. Of `ri_phys_footprint` and `ri_resident_size`
 the larger one counts: a process can take pages out of the first and go on using them (`MADV_FREE_REUSABLE`), and the
 second has no compressed ones. So one that has much of both kinds can hold up to twice what counts, by the kernel's
 source; the sum of the two would count most pages twice. Neither has a page that the process holds and cannot reach at

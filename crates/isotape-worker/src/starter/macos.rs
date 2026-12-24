@@ -111,4 +111,13 @@ mod tests {
             .unwrap();
         assert_eq!(super::most_memory(), Some(bytes / 2));
     }
+
+    /// The starter takes that answer for "it is about to end". Any other would end the starter.
+    #[test]
+    fn a_process_that_is_no_more_has_no_memory_to_tell_of() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        let error = super::memory_of(child.id()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    }
 }

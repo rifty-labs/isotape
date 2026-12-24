@@ -892,7 +892,7 @@ next `input`.
   started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
   the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
   process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
-  it the workers of all tenants.
+  it the workers of all tenants, with the same exception on macOS.
 
 ### macOS
 
