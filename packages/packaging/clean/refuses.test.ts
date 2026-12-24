@@ -1,8 +1,10 @@
 // Runs in the container of `Dockerfile`, without a network: ./run.sh
-// Installs that leave out the worker, and whether what the error says mends them.
+// Installs without the worker, and whether what the error says mends them.
 import assert from "node:assert/strict";
+import { globSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { type Manager, MANAGERS, newProject } from "./managers.ts";
+import { type Manager, MANAGERS, newProject, type Project } from "./managers.ts";
 import { openRegistry, type Registry } from "./registry.ts";
 import { TRY } from "./try.ts";
 
@@ -14,43 +16,56 @@ function manager(name: string): Manager {
   return MANAGERS.find((one) => one.name === name)!;
 }
 
-const without: readonly [string, string[], string[]][] = [
-  ["npm", ["npm", "install", "--omit=optional", "isotape"], ["npm", "install", "--include=optional"]],
-  ["pnpm", ["pnpm", "add", "--no-optional", "isotape"], ["pnpm", "install"]],
-  ["yarn 1", ["yarn", "add", "--ignore-optional", "isotape"], ["yarn", "install", "--force"]],
+/** The first use fails with this error, and does not after what the error says to do. */
+async function refusesAndIsMended({ name, node = ["node"] }: Manager, project: Project, why: RegExp): Promise<void> {
+  const install = { npm: "npm install --include=optional", pnpm: "pnpm install" }[name] ?? "yarn install";
+  project.write("try.js", TRY);
+  const said = await project.does(...node, "try.js");
+  assert.match(said, /^ISOTAPE_BROKEN_INSTALL: isotape \S+ needs the package @isotape\/linux-x64-gnu /);
+  assert.match(said, why);
+  assert.ok(said.includes("delete node_modules (with Yarn Plug'n'Play: .yarn/unplugged) and install again"), said);
+  assert.ok(said.includes(install), said);
+  for (const made of ["node_modules", ".yarn/unplugged"]) rmSync(join(project.folder, made), { recursive: true, force: true });
+  await project.does(...install.split(" "));
+  assert.equal(await project.does(...node, "try.js", "run"), "no error\n");
+}
+
+const NOT_INSTALLED = /, and it is not installed\./;
+
+const without: readonly [name: string, ...install: string[]][] = [
+  ["npm", "npm", "install", "--omit=optional", "isotape"],
+  ["npm", "npm", "install", "--os=darwin", "--cpu=arm64", "isotape"],
+  ["pnpm", "pnpm", "add", "--no-optional", "isotape"],
+  ["yarn 1", "yarn", "add", "--ignore-optional", "isotape"],
 ];
-for (const [name, install, mend] of without) {
-  test(`${name}, optional packages left out: the error says so, and what it says helps`, async () => {
+for (const [name, ...install] of without) {
+  test(`${install.join(" ")}: the error says what is missing, and what it says helps`, async () => {
     const project = newProject(manager(name), registry.url);
     await project.does(...install);
-    project.write("try.js", TRY);
-    const said = await project.does("node", "try.js");
-    assert.match(said, /^ISOTAPE_BROKEN_INSTALL: isotape \S+ needs the package @isotape\/linux-x64-gnu \S+, and it is not/);
-    assert.ok(said.includes(mend.join(" ")), said);
-    await project.does(...mend);
-    assert.equal(await project.does("node", "try.js", "run"), "no error\n");
+    await refusesAndIsMended(manager(name), project, NOT_INSTALLED);
   });
 }
 
-test("npm, node_modules of a Mac: the error names the missing package, and what it says helps", async () => {
-  const project = newProject(manager("npm"), registry.url);
-  await project.does("npm", "install", "--os=darwin", "--cpu=arm64", "isotape");
-  project.write("try.js", TRY);
-  assert.match(await project.does("node", "try.js"), /^ISOTAPE_BROKEN_INSTALL: .*@isotape\/linux-x64-gnu/);
-  await project.does("npm", "install", "--include=optional");
-  assert.equal(await project.does("node", "try.js", "run"), "no error\n");
-});
-
-test("yarn 4, set to install for a Mac only: the error says so, and what it says helps", async () => {
+test("yarn 4, set to install for a Mac only: the error names the setting", async () => {
   const yarn = manager("yarn 4, node_modules");
   const project = newProject(yarn, registry.url);
   const settings = yarn.files!(registry.url)[".yarnrc.yml"]!;
   project.write(".yarnrc.yml", `${settings}\nsupportedArchitectures: { os: [darwin], cpu: [arm64] }\n`);
   await project.does(...yarn.add);
   project.write("try.js", TRY);
-  const said = await project.does("node", "try.js");
-  assert.match(said, /^ISOTAPE_BROKEN_INSTALL: .*With yarn 4: yarn install\. If supportedArchitectures is set/);
+  assert.match(await project.does("node", "try.js"), /a setting leaves the package out, such as .*supportedArchitectures/);
   project.write(".yarnrc.yml", settings);
-  await project.does("yarn", "install");
-  assert.equal(await project.does("node", "try.js", "run"), "no error\n");
+  await refusesAndIsMended(yarn, project, NOT_INSTALLED);
 });
+
+// Another run of the package manager alone takes it for installed.
+for (const manager of MANAGERS.filter(({ name }) => name !== "npm --ignore-scripts")) {
+  test(`${manager.name}, the worker's file is gone: the error says so, and what it says helps`, async () => {
+    const project = newProject(manager, registry.url);
+    await project.does(...manager.add);
+    const workers = globSync(["**/isotape-worker", "{node_modules/.pnpm,.yarn}/**/isotape-worker"], { cwd: project.folder });
+    assert.ok(workers.length > 0, "no worker in the project");
+    for (const worker of workers) rmSync(join(project.folder, worker), { force: true });
+    await refusesAndIsMended(manager, project, /It is there, but without its program /);
+  });
+}

@@ -17,7 +17,10 @@ test(refused ? "a container without seccomp: the first run says what is missing"
   const project = newProject(MANAGERS[0]!, registry.url);
   await project.does(...MANAGERS[0]!.add);
   project.write("try.js", TRY);
-  const { output } = await project.run(["node", "try.js", "run"]);
-  if (refused) assert.match(output, /^ISOTAPE_SANDBOX_UNAVAILABLE: .*allows the call `seccomp`/);
-  else assert.equal(output, "no error\n");
+  const said = await project.does("node", "try.js", "run");
+  if (refused) return assert.match(said, /^ISOTAPE_SANDBOX_UNAVAILABLE: .*allows the call `seccomp`/);
+  assert.equal(said, "no error\n");
+  // Hardened from the side of Node: it may read the project and nothing else.
+  const permissions = ["--permission", "--allow-child-process", `--allow-fs-read=${project.folder}`];
+  assert.match(await project.does("node", ...permissions, "try.js", "run"), /^no error$/m);
 });

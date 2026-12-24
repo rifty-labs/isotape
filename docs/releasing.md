@@ -16,7 +16,8 @@ package that is missing, of another version, or may not be executed (`ISOTAPE_BR
 `packages/packaging` makes them. Nothing in it can publish.
 
 ```sh
-export RUSTY_V8_ARCHIVE_SHA256=…  # from .github/workflows/ci.yml, the one for your system
+export RUSTY_V8_ARCHIVE_SHA256=…  # `v8` in .github/workflows/packaging.yml, for your system
+pnpm install --frozen-lockfile
 packages/packaging/linux/build.sh # or macos/build.sh, on a Mac
 node packages/packaging/src/pack.ts --worker linux-x64=target/package/linux-x64/isotape-worker \
   --worker darwin-arm64=…         # on Linux any file will do, to try the rest
@@ -48,7 +49,7 @@ first example of the packed README and a few hostile programs.
 | Row | Machine | Expected |
 |---|---|---|
 | `installs` | Debian 12: npm, npm with `--ignore-scripts`, pnpm, yarn 1, yarn 4 with node_modules and with Plug'n'Play | runs |
-| `refuses` | the same, optional packages left out, or node_modules or yarn's settings made for a Mac | the error names the package, and its command mends it |
+| `refuses` | the same, optional packages left out, the worker's file gone, or node_modules or yarn's settings made for a Mac | the error names the package, and what it says mends it |
 | `musl` | Alpine with `gcompat` | the error names glibc |
 | `old-glibc`, `new-glibc` | see above | runs |
 | `old-kernel` | see above. Needs `/dev/kvm` | runs |

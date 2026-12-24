@@ -23,7 +23,9 @@ test("this machine has no compiler, no Rust, no Python, no workspace and no netw
 
 // The other systems differ in the C library and not in the package managers.
 const only = process.env["ONLY"];
-for (const manager of MANAGERS.filter(({ name }) => only === undefined || name === only)) {
+const managers = MANAGERS.filter(({ name }) => only === undefined || name === only);
+if (managers.length === 0) throw new Error(`There is no package manager ${only}.`);
+for (const manager of managers) {
   test(`${manager.name}: installs, runs the first example, holds hostile programs`, async () => {
     const project = newProject(manager, registry.url);
     await project.does(...manager.add);

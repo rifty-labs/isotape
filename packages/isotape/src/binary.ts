@@ -60,15 +60,13 @@ function builtHere(): string {
 /** The worker of the platform package that belongs to the isotape package in which `from`, a module, lies. */
 export function installed(worker: WorkerPackage, from: string): string {
   const { name, loader } = worker;
-  if (loader !== undefined) {
-    const missing = isForMusl(process.execPath) ? "this Node is built for musl" : !existsSync(loader) && `this system has no ${loader}`;
-    if (missing) {
-      throw unsupported(
-        `The isotape worker needs glibc, and ${missing}.`,
-        "Alpine has musl, and adding gcompat there is not enough: take an image with Debian, such as node:24-slim.",
-      );
-    }
+  if (loader !== undefined && isForMusl(process.execPath)) {
+    throw unsupported(
+      "The isotape worker needs glibc, and this Node is built for musl.",
+      "Alpine has musl, and adding gcompat there is not enough: take an image with Debian, such as node:24-slim.",
+    );
   }
+  if (loader !== undefined && isMissing(loader)) throw unsupported(`The isotape worker needs glibc, and this system has no ${loader}.`);
   const { version } = manifest(fileURLToPath(new URL("../package.json", from)));
   const wanted = `isotape ${version} needs the package ${name} ${version}`;
   let found: string;
@@ -115,11 +113,21 @@ function isForMusl(program: string): boolean {
   return start.includes("/ld-musl-");
 }
 
+/** Not `existsSync`: that throws if Node runs with `--permission` and may not look there. The worker may start all the same. */
+function isMissing(file: string): boolean {
+  try {
+    accessSync(file);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/** One way for all causes and package managers: most of them do not look again at what they have installed once. */
 const INSTALL =
-  "Optional packages were left out, or node_modules or the lockfile comes from another system or version. " +
-  "Run: npm install --include=optional. With pnpm: pnpm install. With yarn 1: yarn install --force. " +
-  "With yarn 4: yarn install. If supportedArchitectures is set for pnpm or yarn, this system has to be in it. " +
-  "If this error stays, delete node_modules and the lockfile first.";
+  "To mend it, delete node_modules (with Yarn Plug'n'Play: .yarn/unplugged) and install again on this system, with optional " +
+  "packages: npm install --include=optional, pnpm install or yarn install. If this error stays, a setting leaves the package " +
+  "out, such as omit, optional, ignore-optional or supportedArchitectures, or the lockfile does: delete that too.";
 
 function manifest(file: string): { readonly version: string } {
   return JSON.parse(readFileSync(file, "utf8"));

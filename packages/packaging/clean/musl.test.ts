@@ -15,7 +15,7 @@ for (const manager of MANAGERS) {
     const project = newProject(manager, registry.url);
     await project.does(...manager.add);
     project.write("try.js", TRY);
-    const { output } = await project.run([...(manager.node ?? ["node"]), "try.js"]);
-    assert.match(output, /^ISOTAPE_UNSUPPORTED_PLATFORM: The isotape worker needs glibc, and this Node is built for musl.*node:24-slim/);
+    const said = await project.does(...(manager.node ?? ["node"]), "try.js");
+    assert.match(said, /^ISOTAPE_UNSUPPORTED_PLATFORM: The isotape worker needs glibc, and this Node is built for musl.*node:24-slim/);
   });
 }
