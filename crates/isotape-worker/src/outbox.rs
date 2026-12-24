@@ -201,6 +201,14 @@ impl Outbox {
         }
     }
 
+    /// Until all that was sent is in the pipe. Needs [`Self::write_out`], and room in the pipe.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn wait_until_written(&self) {
+        while !self.lock().is_empty() {
+            std::thread::yield_now();
+        }
+    }
+
     fn wait_for_room(&self) {
         let mut pipe = libc::pollfd {
             fd: self.pipe.as_raw_fd(),

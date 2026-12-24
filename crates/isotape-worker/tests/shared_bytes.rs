@@ -149,13 +149,14 @@ fn a_program_that_is_lost_with_shared_bytes_leaves_them_to_the_others() {
     let call = service.call_of(other);
     let lost = service.start(&Job {
         shared_bytes: &ids,
-        wall_ms: 200,
+        // Not wall time: on a busy machine that could be over before the program gets there.
+        cpu_ms: 200,
         ..Job::new(
             "export default ([b]) => { b.fill(1); [].indexOf.call({ length: 2 ** 53 - 1 }, b); }",
         )
     });
     service.leaving();
-    service.end_of(lost).assert_limit("wall");
+    service.end_of(lost).assert_limit("cpu");
     service.release(id);
     service.answer_failed(&call);
     service.end_of(other).assert_value("[7,7,1]");

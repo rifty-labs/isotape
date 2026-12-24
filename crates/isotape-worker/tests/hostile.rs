@@ -25,6 +25,12 @@ const NEXT_RESULT: &str = r#"[42,[1,2,3],[],undefined,1048576,true,"Error: e",10
 
 const SHORT: u32 = 300;
 
+/// Shown if the test fails. Many tests go through a list of programs: it failed at the last one shown.
+fn announce(job: &Job) {
+    let start: String = job.code.chars().take(200).collect();
+    eprintln!("the program: {start}");
+}
+
 /// Runs the script `source`, then [`NEXT`], in one process. Checks the second and returns the end of
 /// the first.
 fn hostile(wall_ms: u32, source: &str) -> Ended {
@@ -35,6 +41,7 @@ fn hostile(wall_ms: u32, source: &str) -> Ended {
 }
 
 fn hostile_job(job: &Job) -> Ended {
+    announce(job);
     let mut service = Service::new();
     let first = service.run(job);
     let next = service.run(&Job::script(NEXT));
@@ -82,6 +89,7 @@ fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
 
 /// The same for `job`.
 fn lost_job(job: &Job, whys: &[&str]) -> Ended {
+    announce(job);
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -949,12 +957,14 @@ fn endless_programs_reach_the_wall_time() {
 /// anyway, after the grace period.
 #[test]
 fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
-    let report = lost(
-        SHORT,
-        "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
-        DID_NOT_STOP,
-    );
-    report.assert_limit("wall");
+    let source = "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+    let job = Job {
+        // Not wall time: on a busy machine that could be over before the program gets there.
+        cpu_ms: SHORT,
+        ..Job::script(source)
+    };
+    let report = lost_job(&job, DID_NOT_STOP);
+    report.assert_limit("cpu");
     assert_eq!(report.stdout, b"before");
 }
 
