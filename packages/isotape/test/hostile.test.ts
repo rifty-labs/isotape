@@ -151,7 +151,7 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
     assert.equal(worker.isLeaving, false);
   };
   const late = (ms: number) => look(ms, performance.now());
-  return { worker, run, early, late, gone: gone.promise };
+  return { worker, run, owner, early, late, gone: gone.promise };
 }
 
 test("a process that is never ready is ended after 30 seconds", time, async (t) => {
@@ -183,6 +183,24 @@ test("a process that does not end its run is ended 10 seconds after the wall lim
     assert.equal(result.reason, "isotape ended the worker process. A program in it did not stop.");
     await gone;
   }
+});
+
+test("a run may wait in the worker for one that came before it, and that does not end the process", time, async (t) => {
+  const { worker, run: first, early, late, gone } = lone(t, "endless", { limits: { wallMs: 60_000 } });
+  const second = new Run(request({ limits: { wallMs: 5_000 } }), 1);
+  second.process = worker;
+  worker.start(second);
+  await until(() => first.deadline !== Infinity && second.deadline !== Infinity);
+  // The heap can be full until the first is gone, 60 seconds and what it takes to stop it.
+  early(68_000);
+  assert.ok(second.deadline > first.deadline);
+  // But it does not wait for ever.
+  worker.cancel(first);
+  assert.ok(second.deadline <= performance.now() + 25_000);
+  late(10_100);
+  assert.equal((await second.result).status, "lost");
+  await first.result;
+  await gone;
 });
 
 /** The process of a setup is trusted, but V8 in it may fail in any way. */
@@ -305,10 +323,13 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
 });
 
 test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
-  const { worker, run, gone } = lone(t, "worn out after an end");
+  const { worker, run, owner, gone } = lone(t, "worn out after an end");
+  // The two messages may come in one piece, and then nobody sees the time between them but the owner.
+  let wasLeaving: boolean | undefined;
+  owner.freed = () => (wasLeaving = worker.isLeaving);
   assert.equal((await run.result).status, "ok");
-  assert.equal(worker.isEnding, false);
   await gone;
+  assert.equal(wasLeaving, false);
 });
 
 test("the runs of a process that is worn out have all their time", time, async (t) => {

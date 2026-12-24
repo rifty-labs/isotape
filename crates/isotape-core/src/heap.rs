@@ -38,7 +38,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::allocator::Refusal;
@@ -83,8 +83,8 @@ const AFTER_STOP: usize = HEAP_CUSHION / 2;
 struct Heap {
     /// Of the runs whose end was not said yet.
     claimed: usize,
-    /// Of the isolates that exist. Can hold a run more than `claimed`: its end was said, but its
-    /// isolate is still there.
+    /// Of the isolates that exist, but not that of [`warm_up`](crate::warm_up), which is small and has no
+    /// share. Can hold a run more than `claimed`: its end was said, but its isolate is still there.
     taken: usize,
     /// One bit for each [`Share`] that exists.
     slots: u64,
@@ -101,6 +101,14 @@ impl Heap {
     fn is_short(&self, more: usize) -> bool {
         cfg!(feature = "ptrcomp") && self.taken + more + nobodys() > ROOM
     }
+
+    /// The same, for a run that waits if it is so. Then [`close`] wakes it when it no longer is.
+    fn is_short_until_closed(&self, more: usize) -> bool {
+        ENOUGH_BELOW.fetch_max(ROOM - self.taken - more + 1, Ordering::SeqCst);
+        // Either this sees what a thread has closed, or that thread sees that a run waits.
+        fence(Ordering::SeqCst);
+        self.is_short(more)
+    }
 }
 
 /// An isolate is stuck and never gives its share back, so the process has to end, and no other run
@@ -114,8 +122,8 @@ enum Leaving {
 }
 
 /// Runs begin in the order they were accepted, except that one may go before others if it leaves
-/// them what they need. So a run waits only for isolates of runs that had ended when it was
-/// accepted, and not for those that come after it.
+/// them what they need. So a run waits only for those that were accepted before it: mostly for the isolates
+/// of runs that had ended by then, but see `Claim::new` and [`Share::hold`].
 #[derive(Clone, Copy)]
 struct Place {
     turn: u64,
@@ -132,6 +140,11 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     next_turn: 0,
 });
 static CHANGED: Condvar = Condvar::new();
+
+/// A run that waits could begin if less than this were nobody's. 0: none waits for that. The most if several do.
+///
+/// V8 can close pages of its own accord, on a thread of its own, and nothing else may happen after that.
+static ENOUGH_BELOW: AtomicUsize = AtomicUsize::new(0);
 
 /// Whoever holds this waits for nothing, so a lost thread may take it. Not for `malloc` either: in a
 /// build that does not count, a lost thread may keep its lock, and then nobody could say that the process
@@ -305,6 +318,9 @@ impl Claim {
                     left = Some(nobodys());
                     // Anything may have changed meanwhile.
                     heap = lock();
+                    continue;
+                }
+                if !heap.is_short_until_closed(addresses) {
                     continue;
                 }
             }
@@ -899,7 +915,14 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
     for owner in owners {
         disown(owner, owner.load(Ordering::Relaxed));
     }
-    STEPS.fetch_sub(owners.len() as u64, Ordering::Relaxed);
+    // In this order, see `is_short_until_closed`.
+    STEPS.fetch_sub(owners.len() as u64, Ordering::SeqCst);
+    let enough = ENOUGH_BELOW.load(Ordering::SeqCst);
+    if enough != 0 && nobodys() < enough {
+        // Whoever still waits after that says so again.
+        ENOUGH_BELOW.store(0, Ordering::SeqCst);
+        wake();
+    }
     true
 }
 
@@ -1174,6 +1197,31 @@ mod tests {
         drop(first);
         let heap = lock();
         assert_eq!((heap.awaited(), heap.taken), (0, 0));
+    }
+
+    /// V8 closes pages of ended programs on a thread of its own, a while after it has taken them out of its store.
+    #[test]
+    fn a_run_begins_when_v8_has_closed_enough_and_nothing_else_happens() {
+        if !is_alone("heap::tests::a_run_begins_when_v8_has_closed_enough_and_nothing_else_happens")
+        {
+            return;
+        }
+        START.store(RANGE_BYTES, Ordering::Relaxed);
+        let kept = ROOM - 2048 * MIB;
+        assert_eq!(may_open(RANGE_BYTES, kept), Some(true));
+        let waits = accepted(2048 * MIB + 2 * PIECE);
+        thread::scope(|threads| {
+            let run = threads.spawn(|| waits.take(&Arc::default(), || false).is_some());
+            // It has tried all it can.
+            while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            // Not yet enough.
+            assert!(close(RANGE_BYTES, PIECE));
+            assert_ne!(ENOUGH_BELOW.load(Ordering::Relaxed), 0);
+            assert!(close(RANGE_BYTES + PIECE, PIECE));
+            assert!(run.join().unwrap());
+        });
     }
 
     /// Two programs could take turns with what no share needs, and a run that needs it would never begin.

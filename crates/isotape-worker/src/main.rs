@@ -20,7 +20,8 @@ usage: isotape-worker serve [--ahead | --shared-process]
 `serve` reads the protocol of docs/protocol.md from descriptor 0 and writes it to
 descriptor 1. When it has to end, one line on descriptor 2 says why. With --ahead it is
 started before anybody needs it, and does at once what else the first program would wait for.
-With --shared-process it runs programs of several tenants, and their clocks go in steps of 0.1 ms.
+With --shared-process it runs programs of several tenants: their clocks go in steps of 0.1 ms, and
+none waits for one that does not stop.
 `--v8` says as JSON which V8 it is linked with, and how it starts it. The bench asks that.";
 
 fn v8() -> String {

@@ -257,7 +257,10 @@ function show(value: unknown): string {
     case "boolean":
       return String(value);
     case "object":
-      return value === null ? "null" : Array.isArray(value) ? "an array" : "an object";
+      if (value === null) return "null";
+      // First: `Array.isArray` throws for one that was revoked.
+      if (types.isProxy(value)) return "a Proxy";
+      return Array.isArray(value) ? "an array" : "an object";
     default:
       return `a ${typeof value}`;
   }

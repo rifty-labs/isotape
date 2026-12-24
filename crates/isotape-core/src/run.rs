@@ -72,7 +72,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// The program does not stop, or V8 cannot go on with it. Its thread and its memory are lost
     /// until the process ends, so **the process has to end soon**. Until then the other runs go
     /// on, and those that start end as "not begun". Comes before the `ended` of such a program or
-    /// after it, and can come more than once.
+    /// after it, and can come more than once, also for one program, and with another `why` then. The
+    /// first is why the process ends.
     ///
     /// Four kinds of program do this. One fills the heap or the stack inside a single call of V8's
     /// own code, such as `JSON.parse` of a very long text. One takes more than 512 MiB
@@ -102,7 +103,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
     /// that modules import.
     ///
-    /// Can come after `ended`: how much is left shows only when the isolate is gone.
+    /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
+    /// is too much of more than one kind.
     fn worn_out(&self);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -126,6 +128,10 @@ impl Run {
     }
 
     /// Answers several host calls, and wakes the program once for all of them.
+    ///
+    /// Reads `answers` under a lock of the run. So its iterator must not wait for anything, and must not
+    /// use this [`Run`], or neither ever goes on. The one thread that watches the limits of all programs in
+    /// the process may need that lock too.
     pub fn answer_all(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
         self.0.control.answer(answers);
     }
@@ -381,7 +387,7 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     drop(share);
 }
 
-/// The message `ended`. `None` if the run was given up meanwhile.
+/// The message `ended`. `None` if that was said meanwhile, because the thread was late.
 fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
@@ -1059,8 +1065,8 @@ pub(crate) mod tests {
     }
 
     /// Whether this is a process for the test `name` alone, a path from the root of the crate. If not, runs it
-    /// in one: nothing begins any more in a process that has lost a thread or is worn out, and other tests of
-    /// this one want to run programs.
+    /// in one: nothing begins any more in a process that has lost a thread or used up V8's types, and other
+    /// tests of this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {

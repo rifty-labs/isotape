@@ -115,7 +115,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     });
     let (mut isolate, ended) = ended;
     let Some((finish, left)) = ended else {
-        // It was given up while it ran, and that has been said.
+        // Its thread was late, or lost, and its end has been said.
         isolate.abandon();
         return std::mem::forget(share);
     };
@@ -194,7 +194,8 @@ fn cannot_be_stored(isolate: &mut RunIsolate) -> Option<Left> {
     })
 }
 
-/// Runs the setup. `None` if it was given up meanwhile. `is_made`: V8 has all it starts from.
+/// Runs the setup. `None` if its end was said meanwhile, because the thread was late. `is_made`: V8 has all it
+/// starts from.
 fn evaluate(
     isolate: &mut v8::Isolate,
     setup: &Setup,

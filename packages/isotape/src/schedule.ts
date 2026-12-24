@@ -4,7 +4,7 @@ import { Line } from "./line.ts";
 const HEAP_MIB = 3584;
 /** What V8 may take of it for one run beyond `heapMiB`. */
 const HEAP_MARGIN_MIB = 48;
-/** A worker ends a program that ignores its limit itself, after one second. This is for one that does not. */
+/** The worker itself ends a run that ignores its limit, after one second. This is for a worker that does not. */
 export const LATE_MS = 10_000;
 
 /** What counts of a run here. */
@@ -85,7 +85,8 @@ export function heapOf({ request }: Work): number {
 
 /**
  * When it is idle, but for a few seconds: each of its runs has reached its wall limit then, or was cancelled or
- * has ended already, or the process is ended.
+ * has ended already, or the process is ended. Later if a run had to wait in the worker for others: this only
+ * compares processes.
  */
 export function busyUntil({ runs, leavingSince }: Place): number {
   let until = 0;
