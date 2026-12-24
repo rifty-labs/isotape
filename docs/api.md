@@ -63,7 +63,8 @@ export interface IsotapeOptions {
 }
 ```
 
-- The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process.
+- The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process,
+  unless `prepare` finds in `cacheDirectory` what it needs.
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option, `ISOTAPE_UNSUPPORTED_NODE` if Node is too old, and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
@@ -865,7 +866,8 @@ const result = await isotape.run({
   blindly, so whoever could supply them would own the process. That is why a [directory that keeps
   them](#keep-it-for-the-next-start) has to be yours alone. Each setup runs in a worker process of its
   own, which never runs a program and ends with it. Setups do not wait for runs, nor runs for setups: there are
-  up to `maxProcesses` more processes while setups run. Further setups wait, and start in the order of the calls.
+  up to `maxProcesses` more processes while setups run. Further setups wait, and start in the order of the calls. With
+  `cacheDirectory` it is the order in which isotape has found that there is no file for them.
 - `modules` are for the setup alone. An `import()` that runs later, in a function the setup left, looks in the
   `modules` of the run. So import in the setup what your functions need.
 - A program can change its copy, for instance replace `formatPrice` or `Array.prototype.map`. The
@@ -959,7 +961,8 @@ const result = await isotape.run({
 
   The message names the directory and what to do. Often it is `chmod go-w`: some systems, such as Ubuntu, let the group write to
   every directory a user makes. A volume in Kubernetes often belongs to root and is open to all: mount it with an owner and mode
-  that fit, or change them in an init container.
+  that fit, or change them in an init container. If others could write to the directory itself until now, also delete the `.state`
+  files in it before you use it: isotape cannot tell whether they are its own.
 - **What isotape does not see:** access lists of macOS (`ls -le`) and of network file systems, and who else can write to the disk
   by another way, such as another machine that has mounted it, or another container with the same user number.
 - **Programs cannot get there.** The file is written by your service, with what the process of the setup gave, and no program
@@ -968,12 +971,18 @@ const result = await isotape.run({
   recognizes by the hash of its program file. After an update of isotape each environment is prepared once more. isotape does
   not know what else a setup depends on, such as a clock: if it is to be made anew, change its text, for example a comment.
 - **What the setup computed from the clock or from randomness stays the same over restarts too,** also a key from
-  `crypto.getRandomValues`. And what your setup leaves is on the disk then, readable for this user and root.
+  `crypto.getRandomValues`.
+- **No secret and no customer's data may be anywhere in the setup,** since it is on the disk now: what the setup left, what it
+  printed, and the text of its code, also of parts that left nothing, such as a local variable or a comment. The files are for
+  this user only (mode 600), so root and your backups can read them too. A file stays when you change the setup. If a secret got
+  into one, delete the files.
 - **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the setup
   runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets any of it.
 - **What it takes.** `prepare` resolves when the file is written. The first start is a little slower for that. Later ones
-  read the file and hash it. When the worker's program file is another one than at the last time, as in a new container, isotape
-  also hashes that, 50 MB, once for each `Isotape`. The hashing runs on the thread of your service, 1 MiB at a time.
+  read the file and hash it. If the worker's program file is not the very file that made the state, but a copy, as in a new
+  container or after a new installation, isotape also hashes that, 50 MB, once for each `Isotape`. It does so at every start until
+  the state is made again: delete the files if you want to be rid of it. The hashing runs on the thread of your service, 1 MiB at
+  a time.
 - **How large it gets.** The files take up to 4 GiB together. When there are more, those go first that were not used for the
   longest time. The one just written always stays, and it is no larger than its state, at most about 2 GiB. You may delete files
   at any time. Several services of the same user can share a directory.
@@ -1589,7 +1598,8 @@ short script of isotape's.
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects. [Large bytes](#large-bytes) in the `input`: once into a file in memory, once out of it |
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
-| `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
+| `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service; with `cacheDirectory` once more into a file |
+| `prepare` that finds its file in `cacheDirectory` | none | the state: once from the file into your service |
 | each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#host-functions) that go through the pipe. For each 2 MiB of these at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |

@@ -249,20 +249,70 @@ test("only the same build of the worker gets it, wherever it lies", async (t) =>
   assert.equal(await get(), "kept");
 });
 
+/** Puts `instead` in the place of a function of `node:fs/promises`, until the test ends. */
+function replaceInFiles<Name extends "open" | "mkdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
+  const { [name]: before } = files;
+  files[name] = instead;
+  syncBuiltinESMExports();
+  t.after(() => {
+    files[name] = before;
+    syncBuiltinESMExports();
+  });
+}
+
+/** The paths that are opened from here on. */
+function watchOpens(t: TestContext): string[] {
+  const opened: string[] = [];
+  const { open } = files;
+  replaceInFiles(t, "open", (path, ...more) => {
+    opened.push(String(path));
+    return open(path, ...more);
+  });
+  return opened;
+}
+
+test("a file that changes while it is read never gives other bytes than those that were checked", async (t) => {
+  const { directory, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  const whole = readFileSync(file);
+  const other = Buffer.from(whole).fill(1, whole.length - bytes.length);
+  let change: (() => void) | undefined;
+  /** At which read it changes. */
+  let when = 0;
+  const { open } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path !== file) return handle;
+    const read = handle.read.bind(handle) as (...args: unknown[]) => Promise<unknown>;
+    let reads = 0;
+    const changing = async (...args: unknown[]) => {
+      const result = await read(...args);
+      if (++reads === when) change?.();
+      return result;
+    };
+    return Object.assign(handle, { read: changing });
+  });
+  const pieces = Math.ceil(whole.length / 2 ** 20);
+  assert.equal(pieces, 3);
+  for (when = 1; when <= pieces; when++) {
+    // `get` compares the bytes each time.
+    for (const [name, then, how] of [
+      ["shorter", () => truncateSync(file, 100), when < pieces ? "set up" : "kept"],
+      ["other bytes", () => writeFileSync(file, other), when < pieces ? "set up" : "kept"],
+      ["longer", () => writeFileSync(file, whole.subarray(0, 100), { flag: "a" }), "kept"],
+    ] as const) {
+      writeFileSync(file, whole);
+      change = then;
+      assert.equal(await get(), how, `${name} after read ${when}`);
+    }
+  }
+});
+
 test("the program of the worker is only read if it is another file than the last time", async (t) => {
   const { at, program, get } = keeper(t);
   assert.equal(await get(), "set up");
-  const opened: string[] = [];
-  const { open } = files;
-  t.mock.method(files, "open", (path: string, ...more: [string]) => {
-    opened.push(path);
-    return open(path, ...more);
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  const opened = watchOpens(t);
   assert.equal(await get(), "kept");
   assert.equal(opened.length, 1);
   copyFileSync(program, join(at, "copy"));
@@ -415,6 +465,18 @@ test("if it cannot be written the environment works, and a warning says so once"
   assert.match(warnings[0]!.message, /was not kept in `cacheDirectory`, so the next start prepares it again\. Error: EACCES: /);
 });
 
+test("on a full disk the environment works too if the directory is not there yet", async (t) => {
+  const { directory, get } = keeper(t);
+  let code = "";
+  replaceInFiles(t, "mkdir", (): Promise<never> => Promise.reject(Object.assign(new Error(`${code}: no room, mkdir`), { code })));
+  for (code of ["ENOSPC", "EDQUOT"]) {
+    const warnings = await warningsOf(async () => assert.equal(await get(), "set up"));
+    assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+    assert.match(warnings[0]!.message, new RegExp(`Error: ${code}: no room`));
+  }
+  assert.ok(!existsSync(directory));
+});
+
 test("if something is in the way of its file nothing else is left", async (t) => {
   const { directory, get } = keeper(t);
   await get();
@@ -462,6 +524,12 @@ test("those not used for the longest time go when there are too many bytes", asy
   assert.ok(existsSync(odd));
   assert.equal(readdirSync(directory).length, 3);
   assert.equal(await small.get({ trustedCode: "two" }), "kept");
+  // Also if others seem to be newer, because the clock was set back. It counts first, so only one of them has room.
+  const ahead = [two, await file("three")];
+  for (const path of ahead) utimesSync(path, 2 ** 32, 2 ** 32);
+  const four = await file("four");
+  assert.ok(existsSync(four));
+  assert.equal(ahead.filter(existsSync).length, 1);
 });
 
 test("many at once, of one service and another, keep one whole file", async (t) => {
@@ -496,4 +564,14 @@ test("close waits for a prepare that looks for its file, or ends it", time, asyn
   }
   assert.equal(starts.length, 0);
   fileIn(cacheDirectory);
+});
+
+test("a setup that does not begin reads nothing of the worker's program", async (t) => {
+  const { program, start } = keeper(t);
+  const opened = watchOpens(t);
+  const closed = () => {
+    throw new Error("closed");
+  };
+  await assert.rejects(start().get(readPrepareOptions({ trustedCode: "" }), closed), /closed/);
+  assert.ok(!opened.includes(program));
 });

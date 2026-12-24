@@ -59,7 +59,12 @@ export class Keeper {
 
   /** What is kept of this setup. Or else what `setUp` gives, which is kept from then on. */
   async get(request: Prepare, setUp: () => Promise<Prepared>): Promise<Prepared> {
-    const directory = await safeDirectory(this.#directory);
+    const directory = await safeDirectory(this.#directory).catch((error) => {
+      // It is not there and cannot be made now. Then nothing can be wrong with what is in it either.
+      if (!isFull(error.cause)) throw error;
+      this.#warn(error.cause);
+    });
+    if (directory === undefined) return setUp();
     const worker = await this.#lookAtWorker();
     // `setUp` will say what is wrong with it.
     if (worker === undefined) return setUp();
@@ -67,15 +72,16 @@ export class Keeper {
     const file = join(directory, `${key}.state`);
     const found = await this.#find(file, key, worker);
     if (found !== undefined) return found;
-    // Meanwhile, since the setup has a process of its own.
+    const settingUp = setUp();
+    // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
     const hashing = this.#build(worker);
-    const prepared = await setUp();
+    const prepared = await settingUp;
     try {
       const build = await hashing;
       // Asked last. If somebody has installed another one, nobody knows which of the two made the state or was hashed.
       if ((await this.#lookAtWorker()) === worker) {
         await write(file, { key, build, worker, output: prepared.output }, prepared.bytes);
-        await this.#makeRoom(directory);
+        await this.#makeRoom(directory, file);
       }
     } catch (error) {
       this.#warn(error);
@@ -119,8 +125,8 @@ export class Keeper {
     return this.#hashed.build;
   }
 
-  /** Takes away those that were not used for the longest time, but not the last one. */
-  async #makeRoom(directory: string): Promise<void> {
+  /** Takes away those that were not used for the longest time, but not `written`. */
+  async #makeRoom(directory: string, written: string): Promise<void> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
@@ -129,11 +135,12 @@ export class Keeper {
       const info = await lstat(path).catch(unlessGone);
       if (info?.isFile()) files.push({ path, size: info.size, used: info.mtimeMs });
     }
-    files.sort((one, other) => other.used - one.used);
+    // The times of others prove nothing: the clock may have been set back.
+    files.sort((one, other) => Number(other.path === written) - Number(one.path === written) || other.used - one.used);
     let bytes = 0;
-    for (const [i, { path, size }] of files.entries()) {
+    for (const { path, size } of files) {
       bytes += size;
-      if (i > 0 && bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
+      if (path !== written && bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
     }
   }
 
@@ -307,6 +314,10 @@ function quoted(path: string): string {
 
 function isOfSystem(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && typeof (error as NodeJS.ErrnoException).code === "string" && !(error instanceof IsotapeError);
+}
+
+function isFull(error: unknown): boolean {
+  return isOfSystem(error) && (error.code === "ENOSPC" || error.code === "EDQUOT");
 }
 
 function unlessGone(error: NodeJS.ErrnoException): undefined {
