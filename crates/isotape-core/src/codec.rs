@@ -7,11 +7,12 @@
 //! at [`Walking`] and do nothing.
 
 use std::cell::Cell;
+use std::io;
 
 use isotape_protocol::{Problem, Shape, Sink, Source, Str};
 
 use crate::control::Control;
-use crate::shared_bytes::{NotShared, Shared};
+use crate::shared_bytes::{self, SharedBytesById};
 
 /// Longer names of classes are cut in the text of a refusal.
 const LONGEST_NAME: usize = 100;
@@ -419,6 +420,8 @@ pub(crate) enum NoRoom {
     Buffers,
     /// The service named shared bytes it has not sent.
     UnknownBytes,
+    /// The system does not map shared bytes.
+    Unmappable(io::Error),
 }
 
 /// An array V8 can make; it ends the process if asked for a longer one.
@@ -428,6 +431,7 @@ const LONGEST_ARRAY: u32 = 128 * 1024 * 1024;
 pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) scope: &'a v8::PinScope<'s, 'i>,
     pub(crate) control: &'a Control,
+    pub(crate) shared_bytes: &'a SharedBytesById,
 }
 
 impl Maker<'_, '_, '_> {
@@ -526,15 +530,9 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
-        let shared = self
-            .scope
-            .get_slot::<Shared>()
-            .ok_or(NoRoom::UnknownBytes)?;
-        match shared.array(self.scope, id) {
-            Ok(array) => Ok(array.into()),
-            Err(NotShared::Unknown) => Err(NoRoom::UnknownBytes),
-            Err(NotShared::NoRoom) => Err(NoRoom::Heap),
-        }
+        let bytes = self.shared_bytes.get(id).ok_or(NoRoom::UnknownBytes)?;
+        let view = shared_bytes::view(self.scope, bytes).map_err(NoRoom::Unmappable)?;
+        Ok(view.ok_or(NoRoom::Heap)?.into())
     }
 
     fn array(&mut self, length: u32) -> Result<Self::Array, NoRoom> {

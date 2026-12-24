@@ -28,20 +28,27 @@ pub(crate) struct SharedMemory {
     len: usize,
 }
 
-// SAFETY: the original is read-only from the end of `new` to `drop`, and it belongs to this
+// SAFETY: the original is read-only from the end of `Filling::finish` to `drop`, and it belongs to this
 // object alone. Any thread may read it, map it again or give it back.
 unsafe impl Send for SharedMemory {}
 // SAFETY: as above.
 unsafe impl Sync for SharedMemory {}
 
-impl SharedMemory {
-    /// `bytes` must not be empty: the system has no empty mappings.
-    pub(crate) fn new(bytes: &[u8]) -> io::Result<Self> {
+/// [`SharedMemory`] whose bytes are still to come.
+pub(crate) struct Filling {
+    /// Still writable, and nothing else knows it.
+    shared: SharedMemory,
+    written: usize,
+}
+
+impl Filling {
+    /// Room for `len` bytes. Not 0: the system has no empty mappings.
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
         // SAFETY: a new mapping at an address the system picks touches no existing memory.
         let start = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                bytes.len(),
+                len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANON,
                 -1,
@@ -51,23 +58,45 @@ impl SharedMemory {
         if start == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let shared = Self {
-            original: NonNull::new(start)
-                .ok_or_else(|| io::Error::other("mmap returned address 0"))?,
-            len: bytes.len(),
-        };
-        // SAFETY: the new mapping has room for all of `bytes`, and nothing else knows it.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), start.cast(), bytes.len()) };
+        let original =
+            NonNull::new(start).ok_or_else(|| io::Error::other("mmap returned address 0"))?;
+        Ok(Self {
+            shared: SharedMemory { original, len },
+            written: 0,
+        })
+    }
 
+    /// The next bytes.
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        assert!(
+            bytes.len() <= self.shared.len - self.written,
+            "more bytes than there is room for"
+        );
+        // SAFETY: the mapping has room for `bytes` behind the `written` ones, as was just checked. It
+        // is writable until `finish`, and nothing else knows it, `bytes` included.
+        unsafe {
+            let end = self.shared.original.as_ptr().cast::<u8>().add(self.written);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), end, bytes.len());
+        }
+        self.written += bytes.len();
+        Ok(())
+    }
+
+    /// All bytes are there.
+    pub(crate) fn finish(self) -> io::Result<SharedMemory> {
+        assert_eq!(self.written, self.shared.len, "bytes are missing");
+        let start = self.shared.original.as_ptr();
         // A page nobody has written to since is the same page in every mapping. Read-only, a
         // stray write of ours ends the process instead of changing the bytes for every guest.
         // SAFETY: the whole mapping is ours and no reference to it exists.
-        if unsafe { libc::mprotect(start, shared.len, libc::PROT_READ) } != 0 {
+        if unsafe { libc::mprotect(start, self.shared.len, libc::PROT_READ) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(shared)
+        Ok(self.shared)
     }
+}
 
+impl SharedMemory {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -124,7 +153,7 @@ impl SharedMemory {
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
-        // SAFETY: `original` is the whole mapping made in `new`, and only `self` knows it. The
+        // SAFETY: `original` is the whole mapping made in `Filling::new`, and only `self` knows it. The
         // mappings made of it keep their pages.
         unsafe { libc::munmap(self.original.as_ptr(), self.len) };
     }

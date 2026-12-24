@@ -30,6 +30,7 @@ pub const ENVIRONMENT: u16 = 8;
 pub const ANSWER: u16 = 3;
 pub const CANCEL: u16 = 4;
 pub const TEXT: u16 = 6;
+pub const BYTES: u16 = 7;
 pub const RELEASE: u16 = 9;
 
 /// More than any program here needs, so that a slow machine does not change an outcome.
@@ -60,6 +61,8 @@ pub struct Job<'a> {
     pub environment: u32,
     pub host: &'a [&'a str],
     pub input: Model,
+    /// The input is an array of these shared bytes instead, if there are any.
+    pub shared_bytes: &'a [u32],
     pub heap_mib: u32,
     pub buffers_mib: u32,
     pub cpu_ms: u32,
@@ -77,6 +80,7 @@ impl Default for Job<'_> {
             environment: 0,
             host: &[],
             input: Model::Undefined,
+            shared_bytes: &[],
             heap_mib: 64,
             buffers_mib: 64,
             cpu_ms: LONG,
@@ -206,12 +210,8 @@ impl Service {
 
     pub fn with(command: Command) -> Self {
         let mut service = Self::silent(command);
-        service.greet();
+        service.send(HELLO, 0, &write_hello());
         service
-    }
-
-    pub fn greet(&mut self) {
-        self.send(HELLO, 0, &write_hello());
     }
 
     /// Has said nothing yet.
@@ -288,6 +288,12 @@ impl Service {
         self.last_object
     }
 
+    pub fn shared_bytes(&mut self, bytes: &[u8]) -> u32 {
+        self.last_object += 1;
+        self.send(BYTES, self.last_object, bytes);
+        self.last_object
+    }
+
     pub fn release(&mut self, object: u32) {
         self.send(RELEASE, object, &[]);
     }
@@ -360,8 +366,20 @@ impl Service {
         if body.len() % 2 == 1 {
             body.push(0);
         }
-        body.extend(model::encode(&job.input, u32::MAX).unwrap());
+        match job.shared_bytes {
+            [] => body.extend(model::encode(&job.input, u32::MAX).unwrap()),
+            ids => put_shared_bytes(&mut body, ids),
+        }
         body
+    }
+
+    /// Answers with an array of shared bytes.
+    pub fn answer_shared_bytes(&mut self, call: &Call, ids: &[u32]) {
+        let mut body = Vec::new();
+        put_varint(&mut body, call.call);
+        body.push(0);
+        put_shared_bytes(&mut body, ids);
+        self.send(ANSWER, call.run, &body);
     }
 
     pub fn answer(&mut self, call: &Call, value: &Model) {
@@ -476,22 +494,6 @@ impl Service {
         self.end_of(run)
     }
 
-    /// The system stops the process, whatever it is doing.
-    pub fn stop(&self) {
-        let pid = self.child.id() as libc::pid_t;
-        // SAFETY: the process is our child, and nobody has waited for it: the number is still its own.
-        let code = unsafe { libc::kill(pid, libc::SIGSTOP) };
-        assert_eq!(code, 0);
-    }
-
-    /// Ends the process as the service does. It must not have said anything.
-    pub fn kill(mut self) -> End {
-        self.child.kill().unwrap();
-        let message = self.messages.recv();
-        assert!(message.is_err(), "{message:?}");
-        self.end()
-    }
-
     /// Closes the pipe.
     pub fn close(mut self) -> End {
         self.input = None;
@@ -567,4 +569,14 @@ pub fn put_string(body: &mut Vec<u8>, text: &str) {
         body.push(0);
     }
     body.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+}
+
+/// An array of them.
+pub fn put_shared_bytes(body: &mut Vec<u8>, ids: &[u32]) {
+    body.push(10);
+    put_varint(body, ids.len() as u32);
+    for &id in ids {
+        body.push(12);
+        put_varint(body, id);
+    }
 }

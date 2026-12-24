@@ -23,6 +23,8 @@ export interface ChildOwner {
   /** It is up. Nothing of any program has run before this. */
   ready(): void;
   message(message: WorkMessage): void;
+  /** The id of these shared bytes, which stand in the answer that is being written. Undefined for anything else. */
+  sharedBytesId(value: object): number | undefined;
   /** It takes nothing more, because it was told to end or has ended. `gone` follows. */
   ending(): void;
   /** It has ended, and nothing more comes from it. */
@@ -34,7 +36,7 @@ export const inNoContext = AsyncLocalStorage.snapshot();
 
 /** One process of the worker's program, from its start to its end. Does not know what runs in it. */
 export class Child {
-  readonly session = new Session(() => undefined);
+  readonly session = new Session((value) => this.#owner.sharedBytesId(value));
   readonly outbox = new Outbox();
 
   readonly #owner: ChildOwner;

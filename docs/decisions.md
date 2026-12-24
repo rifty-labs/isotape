@@ -24,6 +24,6 @@ default pays a process per tenant; spare isolates are not shared between tenants
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
 document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand
 on the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is
-no OS sandbox on macOS. Cost: a new macOS may break it. Then isotape refuses to run there, by name, and
-never runs unlocked: the worker tries the lock out at each start. It cannot run inside another sandbox. macOS
-15 is the oldest version it accepts.
+no OS sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file and a
+socket are refused and that threads still work, and refuses to run, by name, if not. A break in any other rule
+only our tests on that version show, so each new macOS needs a run of them. It cannot run inside another sandbox. macOS 15 is the oldest version it accepts.

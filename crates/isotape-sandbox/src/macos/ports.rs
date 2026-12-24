@@ -4,16 +4,23 @@
 //! name, and once the C library has started to a few more. The sandbox stops a process from looking up
 //! services. It does not take what it has, and a message is not a file or a socket that a profile
 //! could refuse.
+//!
+//! It also starts with the places its parent has named for the faults of its programs, for example a crash
+//! reporter. The kernel then sends a message there, with rights to control this process, and the thread waits
+//! for the answer.
 
 use std::ffi::c_int;
 
+use mach2::exception_types::{
+    EXC_MASK_ALL, EXC_MASK_CORPSE_NOTIFY, EXC_MASK_CRASH, EXCEPTION_DEFAULT,
+};
 use mach2::kern_return::{KERN_INVALID_NAME, KERN_SUCCESS, kern_return_t};
 use mach2::mach_port::{mach_port_insert_right, mach_port_mod_refs};
 use mach2::message::MACH_MSG_TYPE_MAKE_SEND;
 use mach2::port::{
     MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, mach_port_name_t,
 };
-use mach2::task::task_set_special_port;
+use mach2::task::{task_set_exception_ports, task_set_special_port};
 use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
@@ -52,7 +59,7 @@ const SEND: u32 = 1 << 16;
 const RECEIVE: u32 = 1 << 17;
 const SEND_ONCE: u32 = 1 << 18;
 
-/// What the kernel itself answers for, by the numbers in `osfmk/kern/ipc_kobject.h`: a thread, the
+/// What the kernel itself answers for, by the numbers in `osfmk/mach_debug/ipc_info.h`: a thread, the
 /// machine, a semaphore, a clock, a voucher. All are about this process or can only be asked for
 /// public facts. [`TASK`] is a process, and has to be this one.
 const KERNEL: [u32; 5] = [1, 3, 23, 25, 37];
@@ -65,6 +72,18 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
     let code =
         unsafe { task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, MACH_PORT_NULL) };
     check("to give up launchd", code)?;
+    // These rights have no name in this process, so the list below does not show them.
+    // SAFETY: takes no pointers. Without a place a fault becomes a signal.
+    let code = unsafe {
+        task_set_exception_ports(
+            mach_task_self(),
+            EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY,
+            MACH_PORT_NULL,
+            EXCEPTION_DEFAULT as c_int,
+            0,
+        )
+    };
+    check("to keep faults from other processes", code)?;
     for name in to_others()? {
         let mut refs = 0;
         // SAFETY: `refs` is alive.
