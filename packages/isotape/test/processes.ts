@@ -108,14 +108,18 @@ for at in range(0, len(threads), 8):
     print(about[48:].split(b"\\0")[0].decode()) # pth_name
 `;
 
+/** The real one: some tests put another in its place, where time stands still or runs. */
+const now = performance.now.bind(performance);
+
 /**
- * Resolves when `reached` is true. A test that waits in vain ends by its own time limit, which does not end this loop.
- * So it gives up later: or else the test file would never end, and nobody would see why the test failed.
+ * Resolves when `reached` is true, and looks again after each `pause`. A test that waits in vain ends by its own time
+ * limit, which does not end this loop. So it gives up later: or else the test file would never end, and nobody would
+ * see why the test failed.
  */
-export async function until(reached: () => boolean): Promise<void> {
-  const latest = performance.now() + 60_000;
+export async function until(reached: () => boolean, pause: () => Promise<unknown> = () => sleep(5)): Promise<void> {
+  const latest = now() + 60_000;
   while (!reached()) {
-    if (performance.now() > latest) throw new Error(`Waited a minute in vain for ${reached}`);
-    await sleep(5);
+    if (now() > latest) throw new Error(`Waited a minute in vain for ${reached}`);
+    await pause();
   }
 }

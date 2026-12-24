@@ -763,7 +763,7 @@ fn neighbours(_: &[String]) {
     ));
 }
 
-/// Nor is one open that the lock itself needed: `sandbox_init` leaves a connection to the system's log.
+/// Nor is one open that the lock itself needed: `sandbox_init` may leave a connection to the system's log.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
 }
