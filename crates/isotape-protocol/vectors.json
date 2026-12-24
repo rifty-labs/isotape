@@ -61,7 +61,7 @@
     { "name": "number over 32 bits", "bytes": "04 ff ff ff ff 10", "error": "bad-number" },
     { "name": "number without end", "bytes": "04 80 80 80 80 80 80 80 80 00", "error": "bad-number" },
     { "name": "double cut", "bytes": "05 00 00 00 00 00 00 f0", "error": "truncated" },
-    { "name": "tag after the last", "bytes": "0d", "error": "unknown-tag" },
+    { "name": "tag after the last", "bytes": "0e", "error": "unknown-tag" },
     { "name": "tag 255", "bytes": "ff", "error": "unknown-tag" },
     { "name": "two values", "bytes": "01 01", "error": "trailing-bytes" },
     { "name": "string longer than the message", "bytes": "07 06 68 69", "error": "truncated" },
@@ -95,7 +95,13 @@
     { "name": "101 objects, each in the last", "bytes": "0b 01 00", "repeat": 101, "error": "too-deep" },
     { "name": "100000 arrays", "bytes": "0a 01", "repeat": 100000, "error": "too-deep" },
     { "name": "shared bytes", "bytes": "0c 01", "error": "bad-shared-bytes" },
-    { "name": "shared bytes without an id", "bytes": "0c", "error": "truncated" }
+    { "name": "shared bytes without an id", "bytes": "0c", "error": "truncated" },
+    { "name": "bytes in the file", "bytes": "0d 00 10 00 00 00 00 01 00 00 00 00 00 00 00 00", "error": "bad-shared-bytes" },
+    { "name": "bytes in the file, too few", "bytes": "0d 00 10 00 00 ff ff 00 00 00 00 00 00 00 00", "error": "bad-field" },
+    { "name": "bytes in the file at an odd place", "bytes": "0d 04 10 00 00 00 00 01 00 00 00 00 00 00 00 00", "error": "bad-field" },
+    { "name": "bytes in the file, padding that is not 0", "bytes": "0d 00 10 00 00 00 00 01 00 00 00 00 00 00 00 01", "error": "bad-field" },
+    { "name": "bytes in the file, cut in the padding", "bytes": "0d 00 10 00 00 00 00 01 00 00 00 00", "error": "truncated" },
+    { "name": "bytes in the file without a length", "bytes": "0d 00 10 00 00 00 00", "error": "truncated" }
   ],
   "toWorker": [
     {"name": "hello", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00", "message": {"type": "hello"}},

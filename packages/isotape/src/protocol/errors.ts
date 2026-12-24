@@ -11,7 +11,7 @@ const reasons = {
   "too-long": "a string is longer than V8 allows, or a key longer than 16,383 characters",
   "bad-bigint": "a bigint is too long or not in its shortest form",
   "bad-date": "a date is outside the range of `Date`",
-  "bad-shared-bytes": "shared bytes stand where they may not",
+  "bad-shared-bytes": "shared bytes, or bytes in the file of a worker, stand where they may not",
   "no-hello": "the first bytes are not isotape's greeting",
   "wrong-version":
     "the worker and this package come from different releases of isotape; install both from the same one",

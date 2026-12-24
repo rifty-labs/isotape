@@ -70,7 +70,7 @@ export class Random {
         Buffer.concat([bytes.subarray(0, at), Buffer.from(run), bytes.subarray(at)]);
       bytes = this.pick([
         () => bytes.subarray(0, at),
-        () => insert(this.below(14)),
+        () => insert(this.below(15)),
         () => insert(0xff, 0xff, 0xff, 0xff, this.pick([0x0f, 0x10])),
         () => insert(this.pick([10, 11]), 0xff, 0x7f),
         () => Buffer.concat([bytes.subarray(0, at), bytes.subarray(at + 1)]),

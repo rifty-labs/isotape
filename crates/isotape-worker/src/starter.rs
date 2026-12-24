@@ -11,8 +11,9 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -21,9 +22,13 @@ use std::time::{Duration, Instant};
 use isotape_sandbox::{close_inherited, lock_starter};
 
 use crate::end::{end, exit};
+use crate::serve::FILE;
 
-/// Of an order: what to do, and the number of the worker, each 4 bytes with the lowest first.
-const ORDER_BYTES: usize = 8;
+/// Of an order: what to do, the number of the worker, and a descriptor of the service, each 4 bytes with the lowest
+/// first.
+const ORDER_BYTES: usize = 12;
+/// In the place of the descriptor: the worker gets no file.
+const NO_FILE: u32 = u32::MAX;
 const KILL: u32 = 0;
 /// The other orders start a worker, with these options.
 const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
@@ -108,6 +113,8 @@ const CLOSED: &str = "the service closed its socket. It may have too many files 
 struct Starter {
     program: OsString,
     service: UnixStream,
+    /// The process that has started this one.
+    service_id: u32,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
     workers: HashMap<u32, Child>,
     /// Has the kernel end workers before all others when no memory is left. None if that cannot be.
@@ -140,6 +147,7 @@ impl Starter {
         Self {
             program,
             service,
+            service_id: parent_id(),
             workers: HashMap::new(),
             first_to_end: None,
             most_memory: None,
@@ -170,11 +178,18 @@ impl Starter {
             }
             Err(error) => self.tell_gap("end-first", &error)?,
         }
+        let sees_all = sees_limits.is_ok();
         if let Err(why) = sees_limits {
             self.tell_gap("limit", &why)?;
         }
         match most_memory {
-            Ok(bytes) => self.most_memory = Some(bytes),
+            Ok(bytes) => {
+                self.most_memory = Some(bytes);
+                // For the files by which workers get long bytes. A number that may be too high is worse than none.
+                if cfg!(target_os = "linux") && sees_all {
+                    self.tell(&format!(r#"{{"total":{}}}"#, bytes.saturating_mul(2)))?;
+                }
+            }
             Err(error) => self.cannot_look(&error)?,
         }
         Ok(())
@@ -219,8 +234,12 @@ impl Starter {
                 }
                 let (orders, rest) = buffer[..length].as_chunks::<ORDER_BYTES>();
                 let whole = length - rest.len();
-                for &[a, b, c, d, number @ ..] in orders {
-                    self.obey(u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(number))?;
+                for order in orders {
+                    let [what, number, file] = [0, 4, 8].map(|at| {
+                        let bytes = order[at..].first_chunk().expect("each has three numbers");
+                        u32::from_le_bytes(*bytes)
+                    });
+                    self.obey(what, number, file)?;
                 }
                 buffer.copy_within(whole..length, 0);
                 length -= whole;
@@ -293,7 +312,7 @@ impl Starter {
         Ok(())
     }
 
-    fn obey(&mut self, what: u32, number: u32) -> Result<(), String> {
+    fn obey(&mut self, what: u32, number: u32, file: u32) -> Result<(), String> {
         if what == KILL {
             // It may have ended meanwhile, and the service hears of that.
             self.kill(number);
@@ -306,9 +325,14 @@ impl Starter {
         if self.workers.contains_key(&number) {
             return Err(format!("worker {number} was started already"));
         }
+        // Without it the worker does its work as well, and the service sends it all bytes by the pipe. Before this process
+        // stands among the first to end: that is to last no longer than the start itself.
+        let file = (file != NO_FILE)
+            .then(|| file_of(self.service_id, file).ok())
+            .flatten();
         let first = self.first_to_end.as_ref();
         let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
-        let spawned = self.spawn(options);
+        let spawned = self.spawn(options, file.as_ref());
         let ended = first.map_or(Ok(()), system::FirstToEnd::end);
         // If the second failed, the starter stands among the first until a next start: it is smaller than any worker.
         if let Err(error) = begun.and(ended) {
@@ -316,7 +340,11 @@ impl Starter {
         }
         match spawned {
             Ok((worker, ends)) => {
-                let mut message = format!(r#"{{"started":{number},"pid":{}}}"#, worker.id());
+                let mut message = format!(
+                    r#"{{"started":{number},"pid":{},"file":{}}}"#,
+                    worker.id(),
+                    file.is_some()
+                );
                 message.push('\n');
                 self.workers.insert(number, worker);
                 for (end, pipe) in ends.into_iter().zip(PIPES) {
@@ -352,8 +380,8 @@ impl Starter {
     }
 
     /// The worker, and the service's ends of its pipes. Nobody else has them, or will: they close by themselves
-    /// where a program is started.
-    fn spawn(&self, options: &[&str]) -> io::Result<(Child, [OwnedFd; 3])> {
+    /// where a program is started. The worker finds `file` at descriptor 3.
+    fn spawn(&self, options: &[&str], file: Option<&File>) -> io::Result<(Child, [OwnedFd; 3])> {
         // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
         let [input, output, errors] = [
             UnixStream::pair()?,
@@ -371,9 +399,22 @@ impl Starter {
         unsafe {
             command.pre_exec(end_with(std::process::id()));
         }
+        if let Some(file) = file {
+            let number = file.as_raw_fd();
+            // SAFETY: the function makes one system call, which is allowed after `fork`. `file` is open until `spawn` has
+            // returned. In the new process 3 is the copy of the service's socket, which would close at the start of
+            // the program, and nothing of the standard library: here the number was never free.
+            unsafe {
+                command.pre_exec(move || match libc::dup2(number, FILE) {
+                    FILE => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                });
+            }
+        }
         let worker = command
             .arg("serve")
             .args(options)
+            .args(file.map(|_| "--file"))
             .env_clear()
             .envs([("TZ", "UTC"), ("LC_ALL", "en_US.UTF-8")])
             // Ctrl+C in a terminal goes to the service, which may want to finish.
@@ -478,6 +519,20 @@ impl Starter {
 
     fn kill_all(&mut self) {
         self.workers.values_mut().for_each(kill);
+    }
+}
+
+/// The file behind a descriptor of the service, for reading only: whoever has this cannot write by it, nor map it to
+/// write. It fails where the system does not let this process look at the service, and where /proc is missing.
+fn file_of(service: u32, number: u32) -> io::Result<File> {
+    let file = File::open(format!("/proc/{service}/fd/{number}"))?;
+    let is = file.metadata()?;
+    // The service lives, so the number was not that of another process. And no name leads to the file: only processes of
+    // the same user can open it, as this one does.
+    if parent_id() == service && is.is_file() && is.nlink() == 0 {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
     }
 }
 
@@ -671,5 +726,23 @@ mod tests {
         assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
         starter.kill_all();
         starter.workers.remove(&1).unwrap().wait().unwrap();
+    }
+
+    /// The service would take a part of it for its files, and it may be far more than the limit that nobody sees.
+    #[test]
+    fn how_much_memory_there_is_is_not_said_if_a_limit_may_be_hidden() {
+        let says = |sees_limits: io::Result<()>| {
+            let (service, mut hears) = UnixStream::pair().unwrap();
+            let mut starter = Starter::new("/bin/cat".into(), service, None);
+            let first_to_end = Err(io::Error::other("not now"));
+            starter.bound(first_to_end, Ok(400), sees_limits).unwrap();
+            assert_eq!(starter.most_memory, Some(400));
+            drop(starter);
+            let mut said = String::new();
+            hears.read_to_string(&mut said).unwrap();
+            said.contains("total")
+        };
+        assert!(says(Ok(())));
+        assert!(!says(Err(io::Error::other("hidden"))));
     }
 }

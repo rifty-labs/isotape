@@ -44,7 +44,7 @@ violations! {
     UnknownCall "unknown-call" "the host call is not waiting for an answer",
     OutOfOrder "out-of-order" "the message cannot come at this point",
     RunInUse "run-in-use" "a run with this id has not ended",
-    UnknownObject "unknown-object" "no text, shared bytes or environment with this id was sent",
+    UnknownObject "unknown-object" "no text, shared bytes or environment with this id was sent, or bytes are not in the file",
     ObjectInUse "object-in-use" "an object with this id was sent before and not released",
 }
 

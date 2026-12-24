@@ -516,6 +516,25 @@ test("one that hangs in its start costs a tenant some seconds, and no run", time
   }
 });
 
+test("the long bytes of a run go with it from one that hung, as the caller gave them", { ...time, skip: process.platform !== "linux" && "here all bytes go by the pipe" }, async (t) => {
+  const { pass } = clock(t);
+  const { pool, run, started, spare } = open(t, {}, ahead("silent"));
+  await run("a");
+  const hangs = await spare();
+  const { child } = pool.state.spare!.state;
+  const input = new Uint8Array(100_000).fill(7);
+  const result = run("b", { input, code: "export default (x) => [x.length, x.every((byte) => byte === 7)]" });
+  assert.equal(child.file?.state.places.length, 1, "they are in the file of that one");
+  input.fill(8);
+  pass(6000);
+  pass(1000);
+  assert.equal(hangs.kills, 1);
+  const got = await result;
+  assert.deepEqual(got.status === "ok" && got.value, [100_000, true]);
+  assert.equal(child.file, undefined, "it is closed");
+  assert.equal(started.length, 3);
+});
+
 test("a run gets no second one after one that hung, however long it has to wait", time, async (t) => {
   const { pass } = clock(t);
   const { pool, run, held, started, spare, hasSpare } = open(t, { maxRuns: 1 }, ahead("silent"));

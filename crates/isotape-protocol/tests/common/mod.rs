@@ -197,6 +197,8 @@ pub fn encode_into(message: &mut Vec<u8>, model: &Model, most: u32) -> Result<u3
 pub struct ModelSink {
     pub promised: usize,
     pub shared: HashMap<u32, Vec<u8>>,
+    /// What stands in the file. Without one no place is right.
+    pub file: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -261,6 +263,11 @@ impl Sink for ModelSink {
     fn shared_bytes(&mut self, id: u32) -> Result<Model, SharedBytesRefused> {
         let bytes = self.shared.get(&id).ok_or(SharedBytesRefused(id))?;
         Ok(Model::Bytes(bytes.clone()))
+    }
+    fn bytes_in_file(&mut self, at: u32, length: u32) -> Result<Model, SharedBytesRefused> {
+        let rest = self.file.get(at as usize..);
+        let bytes = rest.and_then(|rest| rest.get(..length as usize));
+        Ok(Model::Bytes(bytes.ok_or(SharedBytesRefused(at))?.to_vec()))
     }
 
     fn array(
@@ -552,7 +559,7 @@ impl Random {
             let at = self.below(bytes.len() + 1);
             match self.below(6) {
                 0 => bytes.truncate(at),
-                1 => bytes.insert(at, self.below(14) as u8),
+                1 => bytes.insert(at, self.below(15) as u8),
                 2 => {
                     let run = self.pick(&[
                         &[0xff, 0xff, 0xff, 0xff, 0x0f][..],

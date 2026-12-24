@@ -100,6 +100,7 @@ mod counts;
 mod encoding;
 mod engine;
 mod error;
+mod file;
 mod guest_error;
 mod heap;
 mod holes;
@@ -142,6 +143,7 @@ pub use counts::{Counts, counts};
 pub use engine::{Identity, set_up as set_up_v8, v8_identity};
 pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version};
 pub use error::Error;
+pub use file::BytesFile;
 #[doc(hidden)]
 pub use heap::{heap_range, heap_sums};
 pub use kept_text::KeptText;

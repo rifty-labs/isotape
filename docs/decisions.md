@@ -106,3 +106,14 @@ gaps, and the sum that users plan with stays the same. Who has to go is decided 
 who has asked last, which a hostile tenant could turn against a neighbour. The price: two tenants who split the work are
 both within their share, and then all runs of the process go. That the worker may ask is one descriptor of its own
 `/proc/self/status`, opened before the lock, and `pread64` for that alone (#57).
+
+## 2026-12-24 Long bytes go to a worker by a file in memory, and are copied out of it
+
+Manager, on measurements of issue 120. Through the pipe the system copies them twice, 64 KiB at a time, with
+the service's event loop in between. A file in `/dev/shm` takes them in one write, and the worker copies them out on
+the thread of the run. It has no name, belongs to one worker for the whole life of that, and no worker can write to it. Cost: up
+to 256 MiB of memory, or an eighth of what there is, that stays with the workers; other processes of the same user can open it through
+`/proc`, which they cannot with a pipe; a worker that was taken over can read the inputs of earlier runs in it; and
+without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has no such files and keeps the pipe.
+The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
+it. To give programs the file itself and copy nothing is a step of its own.
