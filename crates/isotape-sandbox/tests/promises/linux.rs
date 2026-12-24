@@ -936,10 +936,11 @@ fn arguments(_: &[String]) {
         // New processes, the way `fork` and `vfork` make them.
         (libc::SYS_clone, [17, 0, 0, 0, 0, 0]),
         (libc::SYS_clone, [0x4111, 0, 0, 0, 0, 0]),
-        // The priority of another process, a group, a user.
-        (libc::SYS_setpriority, [0, parent, 19, 0, 0, 0]),
-        (libc::SYS_setpriority, [1, 0, 19, 0, 0, 0]),
-        (libc::SYS_setpriority, [2, 0, 19, 0, 0, 0]),
+        // The priority of another process, a group, a user. To 0, which nearly all have: the last one is about every
+        // process of this user, and what goes up here cannot be taken down again.
+        (libc::SYS_setpriority, [0, parent, 0, 0, 0, 0]),
+        (libc::SYS_setpriority, [1, 0, 0, 0, 0, 0]),
+        (libc::SYS_setpriority, [2, 0, 0, 0, 0, 0]),
         // Undoing the lock: the end with the parent, being readable, a tracer, a filter, and
         // the other thing PR_SET_VMA could come to mean.
         (libc::SYS_prctl, [1, 0, 0, 0, 0, 0]),
