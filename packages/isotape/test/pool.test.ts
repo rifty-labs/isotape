@@ -491,7 +491,7 @@ test("a run cancelled before its new process starts leaves one place, not two", 
   assert.equal((await cancelled).status, "cancelled");
   assert.deepEqual((await Promise.all(others)).map(({ status }) => status), ["ok", "ok"]);
   assert.equal(started.count, 3);
-  assert.deepEqual(beside, [false, false]);
+  assert.deepEqual(beside, [0, 0, 0]);
 });
 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {

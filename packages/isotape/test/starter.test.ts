@@ -43,11 +43,11 @@ function endThoseLeft(t: TestContext, starts: readonly { readonly pid: number | 
 /** Notes what becomes of a worker. */
 function note() {
   const failed = Promise.withResolvers<[reason: string, unavailable: string | undefined]>();
-  const ended = Promise.withResolvers<[code: number | null, signal: string | null, why?: string]>();
+  const ended = Promise.withResolvers<[code: number | null, signal: string | null]>();
   const stdin = Promise.withResolvers<Socket>();
   const asker: Asker = {
     piped: (name, pipe) => void (name === "stdin" && stdin.resolve(pipe)),
-    ended: (...how) => ended.resolve(how),
+    ended: (code, signal) => ended.resolve([code, signal]),
     failed: (...why) => failed.resolve(why),
   };
   return { asker, failed: failed.promise, ended: ended.promise, stdin: stdin.promise };
@@ -72,9 +72,7 @@ test("where the system refuses its lock, the error is that of the sandbox", time
   const says = script("refused", `printf '{"unavailable":"seccomp is missing"}\\n' >&3; exit 1`);
   await assert.rejects(open(t, says).run(), {
     code: "ISOTAPE_SANDBOX_UNAVAILABLE",
-    message:
-      "The operating system refused the sandbox: seccomp is missing. " +
-      "Allow this for your service. isotape runs no program without the sandbox.",
+    message: "isotape runs no program without its sandbox. The worker process said: seccomp is missing.",
   });
 });
 

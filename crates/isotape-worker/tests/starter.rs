@@ -575,7 +575,8 @@ fn all_workers_end_with_the_starter() {
 #[test]
 fn a_worker_gets_nothing_of_the_environment_of_the_service() {
     let script = script("says-environment", "/usr/bin/env\necho end\nread line");
-    let mut worker = Starter::new(&script).start(1);
+    let mut starter = Starter::new(&script);
+    let mut worker = starter.start(1);
     let mut said = String::new();
     while !said.ends_with("end\n") {
         let mut byte = [0];
