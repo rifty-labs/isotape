@@ -265,9 +265,10 @@ fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
 
 #[test]
 fn a_worker_has_its_own_three_pipes_and_nothing_else() {
-    // It says when it is up, and then changes nothing. The shell has the script itself open too.
+    // It says when it is up, and then changes nothing: `>&2` would make the shell keep one more for a moment. It has the
+    // script itself open too.
     let script = std::env::temp_dir().join(format!("isotape-starter-{}", std::process::id()));
-    fs::write(&script, "#!/bin/sh\necho up >&2\nread line\n").unwrap();
+    fs::write(&script, "#!/bin/sh\necho up\nread line\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let script = script.to_str().unwrap();
     let mut starter = Starter::new(script);
@@ -291,7 +292,7 @@ fn a_worker_has_its_own_three_pipes_and_nothing_else() {
     workers.push(starter.start(3));
     for worker in &mut workers {
         let mut said = [0; 3];
-        worker.waiting("stderr").read_exact(&mut said).unwrap();
+        worker.waiting("stdout").read_exact(&mut said).unwrap();
         assert_eq!(&said, b"up\n");
     }
     let mut seen = HashSet::new();

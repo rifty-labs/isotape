@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Isotape, type RunOptions } from "isotape";
-import { workers } from "./processes.ts";
+import { signalIfThere, workers } from "./processes.ts";
 import { cases, limit } from "./protocol/random.ts";
 
 const programs = [
@@ -46,8 +46,8 @@ for (const placement of ["process-per-tenant", "shared-process"] as const) {
         const worker = workers()[0];
         if (worker !== undefined) {
           const signal = random.pick(["SIGKILL", "SIGSTOP", "SIGTERM"] as const);
-          process.kill(worker, signal);
-          if (signal === "SIGSTOP") setTimeout(() => workers().includes(worker) && process.kill(worker, "SIGCONT"), 20);
+          signalIfThere(worker, signal);
+          if (signal === "SIGSTOP") setTimeout(() => workers().includes(worker) && signalIfThere(worker, "SIGCONT"), 20);
         }
       }
       assert.ok(workers().length <= 3);

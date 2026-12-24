@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions, type SharedBytes } from "isotape";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
-import { workers } from "./processes.ts";
+import { signalIfThere, workers } from "./processes.ts";
 import { onStart } from "./starts.ts";
 import { cases, limit, Random } from "./protocol/random.ts";
 
@@ -140,8 +140,8 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
       const worker = workers()[0];
       if (worker !== undefined) {
         const signal = random.pick(["SIGKILL", "SIGSTOP", "SIGSTOP"] as const);
-        process.kill(worker, signal);
-        if (signal === "SIGSTOP") setTimeout(() => workers().includes(worker) && process.kill(worker, "SIGCONT"), isHeavy ? 100 : 20);
+        signalIfThere(worker, signal);
+        if (signal === "SIGSTOP") setTimeout(() => workers().includes(worker) && signalIfThere(worker, "SIGCONT"), isHeavy ? 100 : 20);
       }
     }
     if (random.below(5) === 0) await sleep(random.below(8));

@@ -107,14 +107,13 @@ export class Child implements Asker {
   ended(code: number | null, signal: NodeJS.Signals | null): void {
     this.#exit = { code, signal };
     this.#owner.ending();
-    this.#pipes.stdin?.destroy();
     this.#finishIfOver();
   }
 
   failed(reason: string, unavailable: string | undefined): void {
     if (unavailable !== undefined) this.#unavailable = { what: "sandbox", message: unavailable };
     // One that was told to end for a reason of its own keeps that.
-    if (!this.#hasRun || this.#why === undefined) this.#failure = reason;
+    if (this.#why === undefined) this.#failure = reason;
     // If it runs, it is killed, and what it had said still counts.
     this.ended(null, "SIGKILL");
   }

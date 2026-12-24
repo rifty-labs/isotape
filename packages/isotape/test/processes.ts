@@ -34,6 +34,18 @@ export function workers(): number[] {
   return all.filter(({ parent }) => parents.includes(parent)).map(({ id }) => id);
 }
 
+/**
+ * Sends a signal to a worker that may just have ended. It is no child of this process, so its id is gone at any moment and
+ * does not wait for us to look.
+ */
+export function signalIfThere(worker: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(worker, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
 /** Whether a worker process has begun its setup: only then it has a thread for programs. What it said before that is on its way to us. */
 export function hasBegunSetup(worker: number): boolean {
   try {

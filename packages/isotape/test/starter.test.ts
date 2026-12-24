@@ -47,6 +47,7 @@ function note() {
 
 test("one that cannot live is an error with a name each time, and nothing takes its place", { ...time, ...needsStarter }, async (t) => {
   const cases: [string, RegExp][] = [
+    ["no\0name", /^A worker process could not start\. .*null bytes/],
     [join(folder, "nothing"), /^A worker process could not start\. spawn .*nothing ENOENT$/],
     [script("ends", "echo why it ends >&2; exit 3"), /^A worker process could not start\. The process that starts the workers ended with exit code 3\. Its last line: why it ends$/],
   ];
@@ -113,6 +114,34 @@ test("the service looks for that while it waits for a worker", { ...time, ...nee
     code: "ISOTAPE_WORKER_START_FAILED",
     message: "A worker process could not start. isotape ended the process that starts the workers. It did not answer.",
   });
+});
+
+test("a worker is over when all it had said has come, not when it has ended", time, async (t) => {
+  // What it leaves behind has its pipe too, and speaks later.
+  const { run } = open(t, workerBinary(), script("leaves-one", "(sleep 0.3; echo the last words >&2) & exit 3"));
+  await assert.rejects(run(), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: "A worker process could not start. The worker process ended with exit code 3. Its last line: the last words",
+  });
+});
+
+test("a worker that was told to end for a reason keeps it when the starter dies first", { ...time, ...needsStarter }, async (t) => {
+  const now = join(folder, "now");
+  const speaks = script("speaks", `while [ ! -e '${now}' ]; do sleep 0.05; done; echo This is no message of the protocol; exec sleep 1000`);
+  const { run } = open(t, workerBinary(), speaks);
+  const starts = watchStarts(t);
+  const rejected = assert.rejects(run(), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /^A worker process could not start\. isotape ended the worker process\. /,
+  });
+  await until(() => starts[0]?.pid !== undefined);
+  const [starter] = starters();
+  // It will not follow the order.
+  process.kill(starter!, "SIGSTOP");
+  writeFileSync(now, "");
+  await until(() => starts[0]!.kills === 1);
+  process.kill(starter!, "SIGKILL");
+  await rejected;
 });
 
 test("what had not begun when it died is rejected, and says why", { ...time, ...needsStarter }, async (t) => {
