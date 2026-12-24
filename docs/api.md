@@ -671,13 +671,13 @@ const result = await isotape.run({
   one answer, when its process has read them.
 - **The most that answers to one run, also a hostile one, take in your service** is `hostCalls` answers of the largest size your functions return, one more whose end the
   pipe has not written yet, and about an eighth of all that on top. Those on their way to the process, at most 4 MiB and two answers, can take
-  up to twice their size, and a small one can keep a buffer of 64 KiB that it shared with other messages. While an answer is copied, it needs up to three times its size, one answer at a time, and what is
+  up to twice their size, and each small one can keep a buffer of 64 KiB that it shared with other messages, so up to `hostCalls` of these. While an answer is copied, it needs up to three times its size, one answer at a time, and what is
   left over from that stays until the garbage collector of Node frees it. A text in which one character
   is outside Latin-1 takes two bytes for each of its characters. How large an answer is, only
   your functions decide: isotape refuses none that a message can carry. `limits.hostCalls` lowers the bound for
   a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. A known gap: a program that broke V8 and
   stops its process from reading can make small answers keep about 270 MiB for each process, and none of these options lowers
-  that ([#198](https://github.com/rifty-labs/isotape/issues/198)).
+  that ([#198](https://github.com/rifty-labs/isotape/issues/198)). `maxProcesses` bounds how many processes there are.
 - **Answers of 4 MiB and more go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
@@ -1000,7 +1000,7 @@ next `input`.
   for a run is at most 64 KiB, and at most `hostCalls` calls.
 - [Answers of host functions](#host-functions) that a program does not take lie in its process up to 4 MiB and one answer
   for each run, and the rest in your service, at most those of `hostCalls` calls for each run. A tenant can bring
-  this about with every run it has, so it has at most `maxRunsPerTenant` times that. Each run has its own 4 MiB: one
+  this about with every run it has, so it has at most `maxRunsPerTenant` times that. No limit counts them, `'process-memory'` neither. Each run has its own 4 MiB: one
   that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
