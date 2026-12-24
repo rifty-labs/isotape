@@ -34,10 +34,7 @@ pub const SIDES: &[Side] = &[
     side("bare V8 again", "bare", Some(0)),
     side("isotape-core", "isotape-core", Some(0)),
     side("bare V8, default flags", "bare-default-flags", Some(0)),
-    // There is no worker for other systems yet.
-    #[cfg(target_os = "linux")]
     side("bare V8 to its result", "bare-result", None),
-    #[cfg(target_os = "linux")]
     side("isotape from Node", CLIENT, Some(4)),
 ];
 

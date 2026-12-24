@@ -1,7 +1,4 @@
 //! What the harness needs and cannot build is missing: it says so before the builds, which take minutes.
-//!
-//! Only on Linux isotape is measured from Node.
-#![cfg(target_os = "linux")]
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};

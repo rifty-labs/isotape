@@ -55,7 +55,7 @@ The numbers here are invented:
   `bare V8` has the same flags, so the overhead leaves their price out. The last line gives it: bare V8 takes
   0.5 ms longer with isotape's flags than with V8's own settings. A minus means that the flags save time.
 
-On Linux two more lines follow:
+Two more lines follow:
 
 ```text
     bare V8 to its result       4.800 ms
