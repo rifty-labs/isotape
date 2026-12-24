@@ -17,6 +17,14 @@ interface Entry extends Outgoing {
   followers: Entry[] | undefined;
 }
 
+const SHARED_BYTES = 64 * 1024;
+/**
+ * So much memory the pipe may keep for small messages. What it was given keeps the whole buffer it lies in, and the small
+ * messages to all processes share buffers of 64 KiB: a few bytes in each would keep thousands of them, if a process stops
+ * reading. An answer the pipe is not given waits here, and is still a call in flight.
+ */
+const MOST_KEPT = 16 * SHARED_BYTES;
+
 /**
  * Writes messages to one pipe. Their frames take turns, so a large message holds up no other. Little is
  * given to the pipe ahead of time: what waits here can still be overtaken, what the pipe has cannot.
@@ -28,18 +36,24 @@ export class Outbox {
   #scheduled = false;
   #closed = false;
   #writing = false;
+  /** Bytes of the buffers the pipe may still keep. One counts again if two others came between, or in a later write. */
+  #kept = 0;
   /** Since when the pipe has taken nothing, in the time of `performance.now()`. */
   fullSince: number | undefined;
 
   /** Before this, everything waits. */
   open(pipe: Writable): void {
     this.#pipe = pipe;
-    pipe.on("drain", () => {
-      this.fullSince = undefined;
-      this.#write();
-    });
+    pipe.on("drain", this.#hasTaken);
     this.#writeSoon();
   }
+
+  /** The pipe has let go of all it was given. */
+  readonly #hasTaken = (error?: Error | null): void => {
+    if (error) return;
+    this.fullSince = undefined;
+    this.#write();
+  };
 
   /**
    * `after` are the messages it must not overtake. `onSent` is called when the pipe is given the last of
@@ -103,15 +117,32 @@ export class Outbox {
     const pipe = this.#pipe;
     if (this.#closed || pipe === undefined) return;
     this.#writing = true;
+    if (pipe.writableLength === 0) this.#kept = 0;
+    // Two, because an input can lie in another buffer than what goes in front of it, and many such take turns.
+    let last: ArrayBufferLike | undefined;
+    let before: ArrayBufferLike | undefined;
     pipe.cork();
-    while (this.#turns.length > 0 && !pipe.writableNeedDrain) {
+    while (this.#turns.length > 0 && !pipe.writableNeedDrain && this.#kept < MOST_KEPT) {
       const entry = this.#turns.shift()!;
-      for (const piece of entry.frames[entry.next++]!) pipe.write(piece);
+      const frame = entry.frames[entry.next++]!;
+      for (let i = 0; i < frame.length; i++) {
+        const piece = frame[i]!;
+        const { buffer } = piece;
+        if (buffer !== last) {
+          // A larger one is of one message, and was kept for that while it waited here.
+          if (buffer !== before) this.#kept += Math.min(buffer.byteLength, SHARED_BYTES);
+          before = last;
+          last = buffer;
+        }
+        // "drain" does not come if the pipe has room by its own count.
+        if (this.#kept >= MOST_KEPT && i === frame.length - 1) pipe.write(piece, this.#hasTaken);
+        else pipe.write(piece);
+      }
       if (entry.next < entry.frames.length) this.#turns.push(entry);
       else this.#done(entry);
     }
     pipe.uncork();
-    if (pipe.writableNeedDrain) this.fullSince ??= performance.now();
+    if (pipe.writableNeedDrain || this.#kept >= MOST_KEPT) this.fullSince ??= performance.now();
     this.#writing = false;
   };
 
