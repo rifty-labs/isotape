@@ -1,6 +1,7 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -12,6 +13,7 @@ import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
 import { ANSWER_WINDOW } from "../src/protocol/index.ts";
 import { Session } from "../src/protocol/session.ts";
+import { compose } from "../src/protocol/wire.ts";
 import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
@@ -87,6 +89,34 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.match(result.reason, /\(too-many-calls\)/);
   // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
   assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("small answers nobody reads do not each keep a buffer that they share", time, async (t) => {
+  const run = open(t, "calls");
+  const kept = new WeakMap<Socket, Set<unknown>>();
+  let most = 0;
+  const { write } = Socket.prototype;
+  t.mock.method(Socket.prototype, "write", function (this: Socket, piece: Buffer, ...rest: [never]) {
+    // It has let go of all it had.
+    if (this.writableLength === 0) kept.set(this, new Set());
+    most = Math.max(most, kept.get(this)!.add(piece.buffer).size);
+    return write.call(this, piece, ...rest);
+  });
+  const stop = new AbortController();
+  let calls = 0;
+  const ask = () => {
+    if (++calls === 300) stop.abort();
+    // The first fills the pipe of the system. Of the others Node would keep thousands.
+    if (calls === 1) return new Uint8Array(65_000);
+    // As an answer to another tenant does.
+    compose((writer) => writer.raw(new Uint8Array(65_000)));
+    return calls;
+  };
+  const result = await run({ host: { ask }, limits: { hostCalls: 4 }, signal: stop.signal });
+  assert.ok(most <= 17, `${most} buffers`);
+  // Those the pipe does not get count as in flight, so `hostCalls` bounds them.
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
 });
 
 test("answers that no program takes do not pile up in the service", time, async (t) => {

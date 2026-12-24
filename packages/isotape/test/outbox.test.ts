@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import type { Socket } from "node:net";
+import { Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { Outbox } from "../src/outbox.ts";
 import { cutBody, FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
+import { compose } from "../src/protocol/wire.ts";
 import { left } from "./garbage.ts";
 import { until } from "./processes.ts";
 
@@ -135,4 +137,72 @@ test("nothing is written after `close`", { timeout: 20_000 }, async (t) => {
   pipe.end();
   await once(pipe, "close");
   assert.equal(pipe.bytesWritten, 0);
+});
+
+/** A pipe that takes something only when it is told to: then all it was given. */
+function slow() {
+  const taken: number[][] = [];
+  let next: (() => void) | undefined;
+  const pipe = new Writable({
+    highWaterMark: FRAME,
+    write: (chunk: Buffer, _, done) => (taken.push([chunk[0]!]), (next = done)),
+    writev: (chunks, done) => (taken.push(chunks.map(({ chunk }) => chunk[0])), (next = done)),
+  });
+  const outbox = new Outbox();
+  outbox.open(pipe);
+  const go = () => new Promise((resolve) => setImmediate(resolve));
+  const take = async () => (next?.(), await go());
+  return { pipe, outbox, taken, go, take };
+}
+
+/** A message of one byte, in a buffer that small messages share. */
+const byte = (value: number) => [[compose((writer) => writer.u8(value)).subarray(12)]];
+/** Fills that buffer, as a message to another process does. */
+const another = () => void compose((writer) => writer.raw(new Uint8Array(FRAME - 100)));
+
+test("a pipe that takes nothing keeps few of the buffers that small messages share", { timeout: 20_000 }, async () => {
+  const { pipe, outbox, taken, go, take } = slow();
+  const all = Array.from({ length: 200 }, (_, i) => {
+    another();
+    return outbox.send(byte(i), []);
+  });
+  await go();
+  // 16 of 64 KiB. By their bytes all 200 would find room.
+  assert.equal(pipe.writableLength, 16);
+  assert.equal(all.filter(({ sent }) => sent).length, 16);
+  // It counts as full, also for what comes later: that can still be taken back.
+  assert.notEqual(outbox.fullSince, undefined);
+  const late = outbox.send(byte(200), []);
+  await go();
+  assert.equal(pipe.writableLength, 16);
+  assert.equal(outbox.withdraw(late), true);
+  // It gets the rest as it takes them, in their order, and the end is known.
+  for (let i = 0; i < 13; i++) await take();
+  assert.deepEqual(taken.flat(), all.map((_, i) => i));
+  assert.ok(all.every(({ sent }) => sent));
+  assert.equal(outbox.fullSince, undefined);
+});
+
+test("the same when they are sent one by one", { timeout: 20_000 }, async () => {
+  const { pipe, outbox, taken, go, take } = slow();
+  for (let i = 0; i < 200; i++) {
+    another();
+    outbox.send(byte(i), []);
+    await go();
+  }
+  assert.equal(pipe.writableLength, 16);
+  while (taken.flat().length < 200) await take();
+  assert.deepEqual(taken.flat(), Array.from({ length: 200 }, (_, i) => i));
+});
+
+test("small messages that share a buffer are still one write, and none is copied", { timeout: 20_000 }, async (t) => {
+  const { pipe, outbox, go } = slow();
+  const given = t.mock.method(pipe, "write");
+  another();
+  const frames = Array.from({ length: 1000 }, (_, i) => byte(i % 256));
+  for (const frame of frames) outbox.send(frame, []);
+  await go();
+  assert.equal(pipe.writableLength, 1000);
+  assert.ok(given.mock.calls.every(({ arguments: [piece] }, i) => piece === frames[i]![0]![0]));
+  assert.equal(outbox.fullSince, undefined);
 });
