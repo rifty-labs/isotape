@@ -40,6 +40,9 @@ function script(name: string, text: string): string {
 /** For a script: waits until there is a file with this name, or the tests are over. */
 const waitFor = (file: string) => `while [ -d '${folder}' ] && [ ! -e '${file}' ]; do sleep 0.05; done`;
 
+/** For a script: does not end when its input closes, as a worker would, but when the tests are over. */
+const stays = waitFor(join(folder, "never"));
+
 /** The starter follows no order from here on. It does not stay behind like this if the test fails. */
 function stop(t: TestContext, starter: number): void {
   process.kill(starter, "SIGSTOP");
@@ -270,14 +273,15 @@ test("before a tenant's first process, at most as many of others start as there 
 
 test("a worker that was told to end for a reason keeps it when the starter dies first", time, async (t) => {
   const now = join(folder, "now");
-  const speaks = script("speaks", `while [ ! -e '${now}' ]; do sleep 0.05; done; echo This is no message of the protocol; exec sleep 60`);
+  const speaks = script("speaks", `while [ ! -e '${now}' ]; do sleep 0.05; done; echo This is no message of the protocol; ${stays}`);
   const { run } = open(t, workerBinary(), speaks);
   const starts = watchStarts(t);
   const rejected = assert.rejects(run(), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /^A worker process could not start\. isotape ended the worker process\. /,
   });
-  await until(() => starts[0]?.pid !== undefined);
+  // All it has to say of the start must be here.
+  await until(() => starts[0]?.pid !== undefined && starts[0].pipes === 3);
   const [starter] = starters();
   // It will not follow the order.
   stop(t, starter!);
@@ -370,8 +374,8 @@ test("many runs that read the same shared bytes do not end their worker, though 
 });
 
 test("what had not begun when it died is rejected, and says why", time, async (t) => {
-  // A worker that is never up. On macOS it lives on for that minute: nobody is left who could end it.
-  const { pool, run } = open(t, workerBinary(), script("silent", "exec sleep 60"));
+  // A worker that is never up. On macOS nobody is left who could end it.
+  const { pool, run } = open(t, workerBinary(), script("silent", stays));
   const starts = watchStarts(t);
   const setup = pool.prepare(readPrepareOptions({ trustedCode: "" }));
   const refused = {
@@ -511,25 +515,68 @@ test("a service whose first start has no room for the pipes can end by itself", 
 
 const onlyMacLooks = { ...time, skip: process.platform !== "darwin" && "only macOS needs a look ahead" };
 
-test("many starts at once look for room a few times, not each for all", onlyMacLooks, async (t) => {
+test("each start looks for room for itself, and leaves no file behind", onlyMacLooks, async (t) => {
   const starter = new Starter(workerBinary(), script("ends-at-once", "exit 0"));
-  const { mock } = t.mock.method(fs, "openSync");
+  const [{ mock: opened }, { mock: closed }] = [t.mock.method(fs, "openSync"), t.mock.method(fs, "closeSync")];
   syncBuiltinESMExports();
-  const notes = [];
-  for (let i = 0; i < 32; i++) {
-    const { asker, ended } = note();
-    starter.start("one", asker);
-    notes.push(ended);
-    // As when many requests have come to the service: each is a callback of its own, in the same turn.
-    await new Promise<void>((resolve) => process.nextTick(resolve));
-  }
-  const opened = mock.calls.length;
-  mock.restore();
-  syncBuiltinESMExports();
-  // For 11, 28, 58 and 118 files.
-  assert.equal(opened, 215);
-  await Promise.all(notes);
+  const notes = Array.from({ length: 32 }, note);
+  for (const { asker } of notes) starter.start("one", asker);
+  // The pipes of the last ones die with the starter, or were never asked for.
+  await Promise.all(notes.slice(0, 16).map(({ ended }) => ended));
+  process.kill(starter.pid!, "SIGKILL");
   await starter.close();
+  opened.restore();
+  closed.restore();
+  syncBuiltinESMExports();
+  assert.deepEqual([opened.callCount(), closed.callCount()], [32 * 11, 32 * 11]);
+});
+
+test("what one start has left is what the next one finds, also when pipes come in between", onlyMacLooks, async () => {
+  // Pipes come in the middle of a turn of the event loop, so one that is over says nothing about them.
+  const script = `
+    import { closeSync, openSync } from "node:fs";
+    import { workerBinary } from "../src/binary.ts";
+    import { Starter } from "../src/starter.ts";
+    const starter = new Starter(workerBinary());
+    const start = (piped) => {
+      const ended = Promise.withResolvers();
+      const pipes = [];
+      const asker = { piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
+      starter.start("one", asker).keepsService(true);
+      return ended.promise;
+    };
+    const end = (pipes) => pipes.length === 3 && pipes.forEach((pipe) => pipe.destroy());
+    await start(end);
+    const open = [];
+    try {
+      for (;;) open.push(openSync("/dev/null"));
+    } catch {}
+    for (let i = 0; i < 16; i++) closeSync(open.pop());
+    const said = [];
+    const third = () => {
+      try {
+        start(end);
+        said.push("started");
+      } catch (error) {
+        said.push(error.message);
+      }
+    };
+    await new Promise((resolve) => setImmediate(resolve));
+    let asked = false;
+    const first = (pipes) => {
+      if (!asked) third();
+      asked = true;
+      end(pipes);
+    };
+    await Promise.all([start(first), start(end)]);
+    await starter.close();
+    open.forEach((file) => closeSync(file));
+    console.log(JSON.stringify(said));
+  `;
+  const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
+  const { status, stdout } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
+  const no = "The service could not open its pipes. It may have too many files open (`ulimit -n`).";
+  assert.deepEqual([status, stdout], [0, `${JSON.stringify([no])}\n`]);
 });
 
 test("what comes from it is not in the context of the caller that started it", time, async (t) => {

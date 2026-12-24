@@ -854,8 +854,8 @@ network, new programs, reading or signalling other processes. It is weaker in th
   exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.
 - **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
   process fails to start, as on Linux. isotape has to try that ahead here, because Node would close its connection to the
-  starter otherwise. If other code of yours, or another `Isotape`, takes the last files in the milliseconds
-  after that, Node does close it, and all worker processes of that `Isotape` end: their runs resolve `'lost'`, and the reason names the limit.
+  starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it,
+  and all worker processes of that `Isotape` end: their runs resolve `'lost'`, and the reason names the limit.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
@@ -1031,8 +1031,8 @@ In the worker process, small calls made together are copied once more, all but t
 together, and so is a small end of the run right after them.
 
 A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
-macOS it also opens and closes `/dev/null` 11 times before a start, and at most 20 times for each of many in one turn of
-the event loop, see [macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
+macOS it also opens `/dev/null` 11 times before a start and closes it again, the last three when the pipes come, see
+[macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
 three times and writes a short answer to each. A run in a process that is there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.

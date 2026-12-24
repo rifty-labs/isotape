@@ -100,6 +100,8 @@ interface Entry {
   pid: number | undefined;
   /** How many have arrived. */
   pipes: number;
+  /** Files that keep the place of those that have not. */
+  readonly places: number[];
 }
 
 class StarterProcess {
@@ -114,8 +116,6 @@ class StarterProcess {
   readonly #keepers = new Set<number>();
   readonly #note = new Note();
   #unavailable: string | undefined;
-  /** For so many files there was room in this turn of the event loop. */
-  #room = 0;
   /** Why it was ended. */
   #why: string | undefined;
   readonly #gone = Promise.withResolvers<void>();
@@ -155,12 +155,9 @@ class StarterProcess {
   start(whom: Whom, asker: Asker): Asked {
     // On Linux Node says so if it cannot take a pipe, and only that worker is lost. On macOS it closes the socket, which
     // ends the starter and all its workers. So there nothing is asked for that would not fit.
-    if (process.platform === "darwin") {
-      const missing = [...this.#askers.values()].reduce((sum, { pipes }) => sum + PIPES - pipes, PIPES);
-      this.#findRoom(missing + ROOM_FOR_OTHERS);
-    }
+    const places = process.platform === "darwin" ? takePlaces() : [];
     const number = ++this.#last;
-    const entry: Entry = { asker, pid: undefined, pipes: 0 };
+    const entry: Entry = { asker, pid: undefined, pipes: 0, places };
     this.#askers.set(number, entry);
     this.#order(START[whom], number);
     return {
@@ -176,16 +173,6 @@ class StarterProcess {
         this.#keepService(this.#keepers.size > 0);
       },
     };
-  }
-
-  /**
-   * Throws if there is none. Each of many starts in one turn would try for all before it again, so from the second on it
-   * tries for twice as much as it needs. No pipe arrives before the turn is over.
-   */
-  #findRoom(files: number): void {
-    if (files <= this.#room) return;
-    if (this.#room === 0) setImmediate(() => (this.#room = 0)).unref();
-    this.#room = roomFor(files, this.#room === 0 ? files : 2 * files);
   }
 
   /** Until the end of the process is told: that is when its last pipe has closed. */
@@ -211,6 +198,7 @@ class StarterProcess {
     if ("pipe" in message) {
       const entry = this.#askers.get(message.of)!;
       entry.pipes++;
+      closeAll(entry.places.splice(0, 1));
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
       const { ended, code, signal, memory } = message;
@@ -235,6 +223,7 @@ class StarterProcess {
   #take(number: number): Entry {
     const entry = this.#askers.get(number)!;
     this.#askers.delete(number);
+    closeAll(entry.places);
     this.#keepers.delete(number);
     this.#keepService(this.#keepers.size > 0);
     return entry;
@@ -267,6 +256,7 @@ class StarterProcess {
     clearTimeout(this.#deadline);
     const askers = [...this.#askers.values()];
     this.#askers.clear();
+    for (const { places } of askers) closeAll(places);
     this.#keepers.clear();
     this.#gone.resolve();
     // Each by itself: one may call a hook of the service that throws.
@@ -274,19 +264,22 @@ class StarterProcess {
   }
 }
 
-/** How many files more this process can have, up to `most`. Throws if not even `least`. Nothing but trying says so. */
-function roomFor(least: number, most: number): number {
+/** Opens a file for each pipe that will come. Throws if there is no room for them and a few more: nothing but trying says so. */
+function takePlaces(): number[] {
   const open: number[] = [];
   try {
-    while (open.length < most) open.push(openSync("/dev/null", "r"));
-    return most;
+    while (open.length < PIPES + ROOM_FOR_OTHERS) open.push(openSync("/dev/null", "r"));
+    return open.splice(0, PIPES);
   } catch (error) {
-    if (open.length >= least) return open.length;
     const { code } = error as NodeJS.ErrnoException;
     throw code === "EMFILE" || code === "ENFILE" ? new Error(NO_ROOM) : error;
   } finally {
-    for (const file of open) closeSync(file);
+    closeAll(open);
   }
+}
+
+function closeAll(files: readonly number[]): void {
+  for (const file of files) closeSync(file);
 }
 
 /** No limit of a program: each has kept its own, unless one has broken out. */

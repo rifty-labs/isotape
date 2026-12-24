@@ -279,7 +279,7 @@ test("the worker processes end with the service, also one with a program in a lo
   await until(() => !ids.some(isKnown));
 });
 
-test("the workers end with the service, not later with programs it has started at the same time", time, async () => {
+test("the workers end with the service, not later with programs it has started at the same time", time, async (t) => {
   // Such a program would keep the service's end of a pipe open if it got a copy.
   const script = `
     import { spawn } from "node:child_process";
@@ -292,9 +292,12 @@ test("the workers end with the service, not later with programs it has started a
     const runs = ["a", "b", "c"].map((tenant) => (other(), isotape.run({ tenant, code: "export default 1" })));
     other();
     await Promise.all(runs);
-    void isotape.run({ tenant: "a", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
+    const begun = Promise.withResolvers();
+    const code = "export default async (_, host) => { await host.begun(); for (;;); }";
+    void isotape.run({ tenant: "a", code, host: { begun: begun.resolve }, limits: { cpuMs: 60000, wallMs: 60000 } });
     other();
-    setTimeout(() => console.log(JSON.stringify([[...starters(), ...workers()], others])), 200);
+    await begun.promise;
+    console.log(JSON.stringify([[...starters(), ...workers()], others]));
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
@@ -302,12 +305,12 @@ test("the workers end with the service, not later with programs it has started a
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const [ours, others] = JSON.parse(line.toString()) as [number[], number[]];
+  t.after(() => others.filter(isKnown).forEach((other) => process.kill(other)));
   // One may have been started ahead.
   assert.ok(ours.length >= 4);
   service.kill("SIGKILL");
   await until(() => !ours.some(isKnown));
   assert.deepEqual(others.map(isKnown), others.map(() => true));
-  for (const other of others) process.kill(other);
 });
 
 const lost = "The process that starts the workers ended with signal SIGKILL.";
