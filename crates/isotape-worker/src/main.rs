@@ -25,7 +25,7 @@ started before anybody needs it, and does at once what else the first program wo
 With --shared-process it runs programs of several tenants: their clocks go in steps of 0.1 ms, and
 none waits for one that does not stop.
 `start` starts <program> with `serve` whenever the service asks for a worker, and tells it when
-one ends. See docs/protocol.md, \"The starter\". On macOS it ends a worker that has more than half of the
+one ends. See docs/protocol.md, \"The starter\". It ends a worker that has more than half of the
 machine's memory while the system is short of it. Tests give other <MiB>, and a <file> with the system's level.
 `--v8` says as JSON which V8 it is linked with, and how it starts it. The bench asks that.";
 
