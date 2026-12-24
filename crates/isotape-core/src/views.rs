@@ -29,7 +29,7 @@ pub(crate) fn all_point_into_their_buffers(
     let isolate: &v8::Isolate = scope;
     // SAFETY: these are V8's own declarations in `include/v8-profiler.h` and `v8-isolate.h`. A `Local` is one
     // pointer. `Look` has the layout of a `QueryObjectPredicate`, and more after it that V8 does not touch. A
-    // `std::vector` is three pointers, all null while it is empty, and it stays empty: `look_at` returns false.
+    // `std::vector` is three words, all zero while it is empty, and it stays empty: `look_at` returns false.
     unsafe {
         let profiler = get_heap_profiler(isolate.as_raw_isolate_ptr());
         query_objects(profiler, context, &mut look, &mut found);
