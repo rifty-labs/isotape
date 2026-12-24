@@ -22,13 +22,20 @@ machine that must not stop.
 
 ```sh
 node bench/compare/compare.ts check        # everything once, right results or an error, no figures
-node bench/compare/compare.ts show FILE    # print a result again
+node bench/compare/compare.ts show FILE    # print a result again, without notes added later
 ```
 
 **Every figure is a hint so far**, and each one says so where it stands. The harness does not look yet whether the
 machine is quiet. The newest ones come from a shared GitHub runner:
 [`results/`](results/20261224T062432Z-linux-x64-7f06d2d.md). Do not quote them. They are a picture of one commit, 7f06d2d;
 other commits of isotape give others. `.github/workflows/compare.yml` takes new ones by hand.
+
+**Some of these hints were taken too early, and are to be taken again.** On the lines of one program after another (the
+small program, also of new tenants and before the endless loops start; the prepared environment; the program that
+computes; host calls; bytes), the figures were taken after only 2 to 50 programs. The harness did not look whether the
+engines had come to their usual speed by then. With the small program of one tenant quickjs-wasi had not: V8 goes on for
+a few seconds to make QuickJS's WebAssembly faster. So quickjs-wasi looks slower there than it is, in favour of isotape
+and isolated-vm. What this does to the other lines is not known.
 
 ## Who takes part
 
@@ -115,9 +122,10 @@ and the most; of an even number, the middle is the lower one of the two.
 
 ### Where isotape loses, and why
 
-In the newest hints isotape, in one of its two columns or in both, is behind at least one other candidate on these lines.
-Differences within the spread of the starts are not named. The reasons come from how isotape is built; this harness does
-not take them apart.
+In the newest hints isotape, in one of its two columns or in both, is behind at least one other candidate on these
+lines. Differences within the spread of the starts are not named. The reasons come from how isotape is built; this
+harness does not take them apart. Some were taken too early (see the top), so next to quickjs-wasi isotape may lose by
+more than they show, and on more lines.
 
 | Line | Why |
 |---|---|
