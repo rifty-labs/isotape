@@ -4,6 +4,8 @@ export PATH=/usr/local/bin:/usr/bin:/usr/sbin HOME=/tmp ONLY=npm
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
+# Before that there was no console to write to.
+exec > /dev/console 2>&1
 mount -t tmpfs tmp /tmp
 chmod 1777 /tmp
 /busybox ip link set lo up
