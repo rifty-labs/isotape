@@ -112,6 +112,10 @@ impl Run {
     }
 
     /// Answers several host calls, and wakes the program once for all of them.
+    ///
+    /// Reads `answers` under a lock of the run. So its iterator must not wait for anything, and must not
+    /// use this [`Run`], or neither ever goes on. The one thread that watches the limits of all programs in
+    /// the process may need that lock too.
     pub fn answer_all(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
         self.0.control.answer(answers);
     }
