@@ -132,7 +132,7 @@ pub fn all() -> Vec<Scenario> {
         shared,
     };
 
-    vec![
+    let mut all = vec![
         run("empty", "fresh isolate, empty program", "", "null"),
         after_pause(run(
             "empty-after-pause",
@@ -207,19 +207,32 @@ pub fn all() -> Vec<Scenario> {
             measure: Measure::NewProcess,
             ..run("first-run", "first run in a new process", "1 + 1", "2")
         },
-    ]
+    ];
+    for scenario in &mut all {
+        scenario.title += &who_is_ready(scenario);
+    }
+    all
 }
 
 fn after_pause(run: Scenario) -> Scenario {
     Scenario {
-        // The table is read without the README: the two lines must not be taken for faster than the first.
-        title: format!(
-            "{}, {} ms after the last run; \"to its result\" and \"from Node\" have made their isolate before",
-            run.title,
-            PAUSE.as_millis()
-        ),
         measure: Measure::RunAfterPause,
         ..run
+    }
+}
+
+/// Who has an isolate ready when a run comes. isotape's worker makes one ahead, and the table is read without the README.
+fn who_is_ready(scenario: &Scenario) -> String {
+    match scenario.measure {
+        Measure::RunAfterPause => format!(
+            ", {} ms after the last run; \"to its result\" and \"from Node\" have made their isolate before",
+            PAUSE.as_millis()
+        ),
+        // It makes none for a snapshot, nor before the first run.
+        Measure::NewProcess => String::new(),
+        _ if scenario.snapshot.is_some() => String::new(),
+        Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
+        Measure::PerOperation { .. } => "; \"from Node\" can come out too small or too large (#242)".into(),
     }
 }
 

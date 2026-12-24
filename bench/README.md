@@ -130,7 +130,8 @@ How long a run takes from Node depends on what came just before it. A worker pro
   starts differ more from each other here, and the spread is larger. `bare V8 to its result` makes every isolate within its
   time here, so **the overhead of `isotape from Node` can come out too small**. That holds for every scenario
   without a pause but `snapshot` and `first-run`, for which none is made ahead. In `native-call` and `shared-bytes` often only one
-  of the two runs that are subtracted finds an isolate ready, so there it can come out too small or too large. The fair
+  of the two runs that are subtracted finds an isolate ready, so there it can come out too small or too large. Do not quote
+  these two lines from Node until [#242](https://github.com/rifty-labs/isotape/issues/242) is done. The fair
   comparison is the one after a pause.
 - **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
   for it.
