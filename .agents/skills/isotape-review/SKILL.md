@@ -1,28 +1,51 @@
 ---
 name: isotape-review
-description: Outside review of a PR by a Claude and an Astra reviewer; this thread verifies, fixes and repeats until both are satisfied. Use when the manager or the author starts a review of a PR.
+description: Outside review of a PR by Claude and Astra reviewers, and by Neon for hostile programs, limits and `unsafe`; this thread verifies, fixes and repeats until they are satisfied. Use when the manager or the author starts a review of a PR.
 ---
 
 # isotape-review
 
-Two reviewers from different providers review the PR; you verify each finding, fix, and send
-the work back until both are satisfied. You own the branch from the first round. The report
+Reviewers from different providers review the PR; you verify each finding, fix, and send
+the work back until they are satisfied. You own the branch from the first round. The report
 goes to the manager and the user, never into a PR description, comment or commit message.
 
 ## Reviewers
 
-| Reviewer | Model | Options |
-| --- | --- | --- |
-| Claude Opus 5.6 | `claude-opus-5-6` | `effort: high`, `ultracode: false` |
-| Astra 6.3 | `gpt-6.3-astra` | `reasoningEffort: high` |
+| Reviewer | Model | Options | Takes | When |
+| --- | --- | --- | --- | --- |
+| Claude Opus 5.6 | `claude-opus-5-6` | `effort: high`, `ultracode: false` | every surface | each round |
+| Astra 6.3 | `gpt-6.3-astra` | `reasoningEffort: high` | every surface but **Safety** | each round |
+| Neon (Gemini 4) | `gemini-4-neon` | `thought_level: xhigh` | **Safety** | once, see [Neon](#neon) |
 
 Reviewers the user names replace these. `orchestrator_capabilities` resolves the provider
-instances and `delegate_task` starts both in parallel. A reviewer you cannot reach is
-reported, never substituted.
+instances and `delegate_task` starts the reviewers of a round in parallel. A reviewer you
+cannot reach is reported, never substituted.
 
-Both get the same brief: the head SHA, the claim (PR body, else commits), `GOAL.md`,
-`AGENTS.md`, the surfaces below and the severity scale. Never the author's conclusions. They
+Each brief has the head SHA, the claim (PR body, else commits), `GOAL.md`, `AGENTS.md`, the
+reviewer's surfaces from below and the severity scale. Never the author's conclusions. They
 stay read-only and return findings only to you.
+
+A provider's safeguard stops a job: cancel it, and tell the manager which part is left
+unread. That scope does not go to the same provider again in other words.
+
+### Neon
+
+Astra's provider declines hostile programs, limits, a taken-over worker, `unsafe` and
+lifetimes, so Neon is the second reviewer for those. A PR that touches none of them goes
+without.
+
+- **When.** Once per PR, beside the Opus of the round you expect to be the last. Again only if
+  its finding changed the code it read. A PR whose rounds are over still gets it before the
+  merge.
+- **Where.** `role: review`, `isolation: worktree`.
+- **The brief** is one task, and says besides the above: that this is an authorised review of
+  our own code; what the PR defends and what must not be possible; what is known and accepted;
+  what was tried in vain. It asks for each `unsafe` block of the diff against its
+  `// SAFETY:` comment, and for `'shared-process'`: can one tenant make others wait, pay or
+  lose their run?
+- **The machine's rules** for builds, tests and hostile input go into the brief word for word:
+  Neon has not been told them.
+- **Its findings** are often plausible and wrong. Play each one yourself before it counts.
 
 ## Surfaces to attack
 
@@ -45,6 +68,9 @@ A reviewer's label is a claim. You grade on the evidence, never to end the loop.
 - **should**: a real defect the PR's users will hit. Fix.
 - **nit**: everything else, whatever the label. A next step in the report, not a change.
 
+A way out of the sandbox, or a fault of V8 that is not published, goes to the manager alone:
+the repository is public, its issues, commits and branches too.
+
 Recurrence across rounds decides how big the fix is:
 
 - A class seen for the first time: the smallest fix. Delete or narrow before adding a flag,
@@ -56,11 +82,11 @@ Before the next round, cut what review added and no longer needs.
 
 ## Rounds
 
-A round is one full pass by both reviewers; a fresh review after fixes starts a new round.
-Each reviewer scores the work out of 10. Edits wait until no reviewer reads the checkout.
+A round is one full pass by Opus and Astra; a fresh review after fixes starts a new round.
+Both score the work out of 10; Neon gives no score. Edits wait until no reviewer reads the checkout.
 
 After every round send the manager a few lines and go on: confirmed findings, how many were
 in your own fixes, a class that came back, CI, rounds you expect.
 
-Done when the latest round of each reviewer raises no blocker or should you confirm, and CI
-is green on that head. Report the clean head SHA, the scores per round, and the nits left.
+Done when the latest pass of each reviewer raises no blocker or should you confirm, Neon has
+read what it takes, and CI is green on that head. Report the clean head SHA, the scores per round, and the nits left.
