@@ -109,10 +109,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         return std::mem::forget(share);
     };
     let left = match left {
-        // The code is done: what V8 takes from here on is ours.
-        Left::State if !finish.is_early() => {
-            malloc::uncounted(|| cannot_be_stored(&mut isolate)).unwrap_or(Left::State)
-        }
+        Left::State if !finish.is_early() => cannot_be_stored(&mut isolate).unwrap_or(Left::State),
         left => left,
     };
     let mut body = Vec::new();
@@ -162,7 +159,13 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
 /// V8 writes a state into a buffer that doubles when it is full, and its allocator ends the process
 /// without a word when asked for 2 GiB at once. So a state has to stay below 1 GiB. An object can take
 /// about twice as much there as on the heap; the few MiB below that are for V8's own.
+///
+/// The code is done: what V8 takes from here on is ours.
 fn cannot_be_stored(isolate: &mut RunIsolate) -> Option<Left> {
+    malloc::uncounted(|| is_too_large(isolate))
+}
+
+fn is_too_large(isolate: &mut RunIsolate) -> Option<Left> {
     const MOST: usize = 1008 * 1024 * 1024;
     let size = |isolate: &mut RunIsolate| {
         isolate.used_heap_bytes().saturating_mul(2) + isolate.array_buffer_bytes()
@@ -245,5 +248,46 @@ fn what_it_left(scope: &mut v8::PinScope<'_, '_>, added_late: v8::Local<v8::Func
     match late_names::taken(scope, added_late) {
         Some(why) => Left::CannotBeKept(why),
         None => Left::State,
+    }
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+mod tests {
+    use super::*;
+    use crate::run::tests::{is_alone, on_a_thread};
+
+    /// The code of the setup is done. What we do then to find out whether V8 can store its state is not on its
+    /// account, or a setup close to its bound would be lost for it, and never hear why.
+    #[test]
+    fn a_setup_does_not_pay_for_the_look_at_what_it_left() {
+        if !is_alone("setup::tests::a_setup_does_not_pay_for_the_look_at_what_it_left") {
+            return;
+        }
+        let hears = on_a_thread(|running| {
+            let limits = Limits {
+                array_buffer_bytes: 1010 << 20,
+                ..Limits::default()
+            };
+            let mut isolate = RunIsolate::for_setup(&limits, running.clone());
+            {
+                v8::scope!(let scope, &mut isolate.isolate);
+                let context = counts::context(scope);
+                scope.set_default_context(context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let buffer = v8::ArrayBuffer::new(scope, 1009 << 20);
+                let key = v8::String::new(scope, "kept").unwrap().into();
+                context
+                    .global(scope)
+                    .set(scope, key, buffer.into())
+                    .unwrap();
+            }
+            let left =
+                malloc::without_room(&running.control.memory, || cannot_be_stored(&mut isolate));
+            isolate.abandon();
+            if matches!(left, Some(Left::CannotBeKept(_))) {
+                running.outlet.worn_out(0);
+            }
+        });
+        assert_eq!(hears.recv(), Ok("worn out"));
     }
 }
