@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// `bench/compare` writes it as JSON, so a field that is not there or not known is an error. For an `Option` serde
+/// takes `None` where nothing stands, unless it is told how to read it.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
@@ -14,9 +16,11 @@ pub struct Scenario {
     pub measure: Measure,
     /// Trusted source. The engine runs it once, keeps the state as a startup snapshot, and
     /// starts every program from it.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub snapshot: Option<String>,
     /// The program calls `performance.now()`: milliseconds on a clock that never goes back.
     pub has_clock: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub shared_bytes: Option<SharedBytes>,
     /// Every run is one of the same text, and the engine may start from what V8 compiled in the runs before. If
     /// not, V8 compiles the text in each run, as in the first of a program.
@@ -195,5 +199,27 @@ fn program(expression: &str, result: &str) -> Program {
         },
         result: serde_json::from_str(result).expect("the results above are JSON"),
         shared: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scenario_is_read_with_all_of_its_fields_and_no_others() {
+        for scenario in all() {
+            let whole = serde_json::to_value(&scenario).unwrap();
+            assert!(serde_json::from_value::<Scenario>(whole.clone()).is_ok());
+            for field in whole.as_object().unwrap().keys() {
+                let mut less = whole.clone();
+                less.as_object_mut().unwrap().remove(field);
+                let read = serde_json::from_value::<Scenario>(less);
+                assert!(read.is_err(), "read without {field}");
+            }
+            let mut more = whole;
+            more["new"] = Value::Null;
+            assert!(serde_json::from_value::<Scenario>(more).is_err());
+        }
     }
 }

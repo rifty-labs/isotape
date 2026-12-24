@@ -57,14 +57,16 @@ public final class Service {
   }
 
   /**
-   * `UNTRUSTED` lets no lists, maps or buffers of the host through, so values cross as JSON text, and bytes as a text
-   * with a character for each. The host could write to a buffer of the guest, too, but only eight bytes a call: slower.
+   * `UNTRUSTED` lets no lists, maps or buffers of the host through, so but for numbers values cross as JSON text,
+   * and bytes as a text with a character for each. The host could write to a buffer of the guest, too, but only eight bytes a call: slower.
    */
   static final Source GLUE = Source.create("js", """
       (program, text, isBytes, names, call, done, failed) => {
         const host = {};
         for (const name of names === "" ? [] : names.split(",")) {
-          host[name] = (value) => new Promise((resolve) => call(name, JSON.stringify(value), (answer) => resolve(JSON.parse(answer))));
+          host[name] = (value) => new Promise((resolve) =>
+            call(name, typeof value === "number" ? value : JSON.stringify(value),
+              (answer) => resolve(typeof answer === "number" ? answer : JSON.parse(answer))));
         }
         const fail = (error) => failed(String(error));
         try {
@@ -125,8 +127,11 @@ public final class Service {
       ProxyExecutable call = arguments -> {
         Value resolve = arguments[2];
         resolve.pin();
-        Work.HOST.get(arguments[0].asString()).apply(JsonParser.parseString(arguments[1].asString()))
-            .thenAccept(answer -> turns.add(() -> resolve.executeVoid(answer.toString())));
+        Value value = arguments[1];
+        Work.HOST.get(arguments[0].asString())
+            .apply(value.isNumber() ? new JsonPrimitive(value.asDouble()) : JsonParser.parseString(value.asString()))
+            .thenAccept(answer -> turns.add(() -> resolve.executeVoid(
+                answer instanceof JsonPrimitive given && given.isNumber() ? given.getAsDouble() : answer.toString())));
         return null;
       };
       ProxyExecutable done = arguments -> outcome.complete(arguments[0].asString());

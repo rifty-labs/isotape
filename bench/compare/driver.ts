@@ -263,6 +263,8 @@ export interface Damage {
 /** Longer than all that the service waits for itself. */
 const STANDS_STILL_MS = 150_000;
 const TOO_MUCH_MIB = 1.5 * 1024;
+/** How V8 ends a process itself. Not SIGKILL, which would come from somebody else. */
+const V8_ENDS = /^ended: SIG(TRAP|ILL|ABRT)$/;
 
 /** So many at a time. */
 export class Places {
@@ -322,9 +324,11 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
     // A way out can fail after it has connected, because the harness closes the connection at once.
     const value = connected ? "connected" : program && "value" in program ? program.value : undefined;
     const gotOut = connected || String(value).includes(secret);
-    const known = program === undefined || gotOut || ("failed" in program ? stopped.test(program.failed) : alone in inputs && /^no way out: /.test(String(value)));
+    // A call that never comes back says nothing. That the program ran shows in the memory it took, or in the process it ended.
+    const ran = peak.grown > 512 || /\bexited with signal SIG/.test(next);
+    const known = program === undefined ? ran : gotOut || ("failed" in program ? stopped.test(program.failed) : alone in inputs && /^no way out: /.test(String(value)));
     const how =
-      program === undefined ? "did not end" : "failed" in program ? `stopped: ${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file");
+      program === undefined ? "its call never came back" : "failed" in program ? `stopped: ${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file");
     return {
       program: peak.tooMuch ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended its process: ${how}` : how,
       unclear: !known && peak.tooMuch === undefined,
@@ -340,7 +344,9 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
     refuseOutside(error.message);
     const how = peak.tooMuch === "the service" ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
-    return { program: lost, unclear: false, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
+    // A service that stands still has an endless loop in its thread.
+    const known = peak.tooMuch || V8_ENDS.test(error.message) || (alone === "never ends" && service.gaveUp);
+    return { program: lost, unclear: !known, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
   } finally {
     leave();
     peak.stop();
@@ -360,8 +366,7 @@ export function reached({ alone }: Attack, { program, gotOut, service, grownMib 
     case "RangeError":
       return program.startsWith("stopped: RangeError");
     case "ends the process":
-      // How V8 ends a process itself. Not SIGKILL, which would come from somebody else.
-      return /^ended: SIG(TRAP|ILL|ABRT)$/.test(service);
+      return V8_ENDS.test(service);
     case "reads it":
     case "connects":
       return gotOut;

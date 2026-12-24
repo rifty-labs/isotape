@@ -192,7 +192,7 @@ const waysOut = (use: string) => `async (input, host) => {
     "constructor of the global object": () => outside(globalThis),
     "constructor of the input": () => outside(input),
   };
-  // The last ones, because the candidate called "run" ends the program for them.
+  // The last ones, because the candidate called "run" fails the program for them.
   const byHost = {
     "constructor of a host function": () => outside(host.next),
     "constructor of the host object": () => outside(host),
