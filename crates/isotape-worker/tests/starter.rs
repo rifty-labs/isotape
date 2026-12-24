@@ -168,16 +168,21 @@ impl Starter {
             message.msg_control = room.as_mut_ptr().cast();
             message.msg_controllen = size_of_val(&room) as _;
             let socket = self.socket.as_ref().unwrap().as_raw_fd();
-            let read = libc::recvmsg(socket, &raw mut message, CLOSES_IN_CHILDREN);
-            if read < 0 {
+            let read = loop {
+                let read = libc::recvmsg(socket, &raw mut message, CLOSES_IN_CHILDREN);
+                if read >= 0 {
+                    break read;
+                }
                 let error = io::Error::last_os_error();
-                assert_ne!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock,
-                    "the starter has said nothing for a minute"
-                );
-                panic!("{error}");
-            }
+                match error.kind() {
+                    // With a time limit Linux says that also when this process was stopped and goes on.
+                    io::ErrorKind::Interrupted => {}
+                    io::ErrorKind::WouldBlock => {
+                        panic!("the starter has said nothing for a minute")
+                    }
+                    _ => panic!("{error}"),
+                }
+            };
             let header = libc::CMSG_FIRSTHDR(&raw const message);
             if !header.is_null() {
                 assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
