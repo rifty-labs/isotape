@@ -225,6 +225,11 @@ impl<'a> Reader<'a> {
                     .map(|_| (self.string(), self.value()))
                     .collect(),
             ),
+            // Where the longest bytes in it are. The service may do without.
+            14 => {
+                self.take(8);
+                self.value()
+            }
             tag => panic!("no value has the tag {tag}"),
         }
     }
