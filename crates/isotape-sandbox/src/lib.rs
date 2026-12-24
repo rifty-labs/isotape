@@ -163,6 +163,8 @@
 //!
 //! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
+//! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
+//!   processes are in each. The kernel does not ask the rules about this.
 //!
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
 //!
@@ -171,7 +173,7 @@
 //! has it right: `log show --last 5m --predicate 'eventMessage CONTAINS "deny("'`. Some acts only get an
 //! error, because the call itself is needed or macOS does not ask about it by its number: a signal to
 //! another process, a question about another process. For a process that does not exist `kill` answers
-//! just that, as on Linux.
+//! just that, as on Linux. `sendto` gets an error, too: the C library complains to the system's log by it.
 //!
 //! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
 //! by a call that is forbidden.
@@ -220,8 +222,10 @@ pub struct Closed(());
 /// Keep stderr (2), or nobody will learn which call was forbidden.
 ///
 /// On macOS it also gives back the rights to talk to services of the system, which every process is
-/// started with. Libraries that want such a service later (the system log, users, network names) get
-/// an error. And it fixes the time zone to UTC, and unblocks SIGSYS and the signals of faults.
+/// started with. Libraries that want such a service later (notifications, users, network names) get an
+/// error or, once the lock is on, may end the process by a forbidden call. A crash reporter that the
+/// service has set for itself and its programs hears nothing of this process any more. And it fixes the time
+/// zone to UTC, and makes sure that SIGSYS and the signals of faults are neither blocked nor ignored.
 ///
 /// Where isotape has no sandbox this does nothing, and [`lock_down`] says so.
 ///
@@ -250,9 +254,10 @@ pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavail
 /// # Safety
 ///
 /// From the call on, nothing in this process uses the environment as it was, or a pointer into it
-/// (`getenv`). Reading variables stays possible and finds none.
+/// (`getenv`). Reading variables stays possible and finds none, on macOS only `TZ=UTC`.
 ///
-/// Nothing reads or changes the environment on another thread during the call.
+/// Nothing reads or changes the environment on another thread during the call. On macOS no other thread
+/// opens a socket meanwhile either: it would be closed.
 ///
 /// The process has no io_uring, no shared mapping of a file that was opened for writing, and no
 /// thread with its own table of descriptors. The lock would not cover them; see "When to call
@@ -316,7 +321,10 @@ impl fmt::Display for Unavailable {
                 "/proc/self could not be read ({error}). Mount /proc where this service runs"
             ),
             Self::Setting { what, error } if cfg!(target_os = "macos") => {
-                write!(f, "macOS refused {what} ({error})")
+                write!(
+                    f,
+                    "macOS refused {what} ({error}). This version of macOS may be too new for isotape"
+                )
             }
             Self::Setting { what, error } => write!(
                 f,

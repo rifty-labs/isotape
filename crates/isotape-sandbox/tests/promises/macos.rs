@@ -11,6 +11,10 @@ use std::sync::mpsc;
 use std::{ptr, thread};
 
 use isotape_sandbox::{Closed, Unavailable};
+use mach2::exception_types::EXC_MASK_BREAKPOINT;
+use mach2::message::{MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, mach_msg};
+use mach2::port::MACH_PORT_RIGHT_RECEIVE;
+use mach2::{mach_port, task};
 
 use crate::common::{
     End, close, command, command_of, end, lock, lock_after, named, run, say, try_close,
@@ -34,10 +38,12 @@ pub fn main() -> ExitCode {
             names,
             aborts,
             every_call,
+            every_mach_call,
+            catches_faults,
             libraries,
             cannot_lock,
             wrong_thread,
-            blocked_signal,
+            fault,
             silent,
         ],
         named![
@@ -59,11 +65,14 @@ pub fn main() -> ExitCode {
             threads_from_before_and_after_are_locked,
             a_file_open_during_the_lock_stays_with_its_thread,
             no_call_is_open_that_is_not_listed_here,
+            no_mach_call_is_open_that_is_not_listed_here,
             an_abort_still_looks_like_one,
             what_libraries_do_is_allowed,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
             a_fault_ends_it_even_if_signals_were_blocked,
+            a_fault_ends_it_even_if_signals_were_ignored,
+            a_fault_is_not_told_to_another_process,
         ],
     )
 }
@@ -130,6 +139,11 @@ unsafe extern "C" {
     static mach_task_self_: u32;
     fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> c_int;
     fn task_name_for_pid(task: u32, process: c_int, name: *mut u32) -> c_int;
+    fn mach_host_self() -> u32;
+    fn mach_thread_self() -> u32;
+    fn host_get_special_port(host: u32, node: c_int, which: c_int, port: *mut u32) -> c_int;
+    fn thread_policy_set(thread: u32, flavor: u32, policy: *const u32, len: u32) -> c_int;
+    fn _simple_asl_log(level: c_int, from: *const c_char, text: *const c_char);
 }
 
 // Acts: things a locked process must not be able to do.
@@ -224,7 +238,8 @@ const ACTS: &[(&str, &str, Act)] = &[
     ("connect-old", "system call connect", |socket, args| {
         socket.connect(("127.0.0.1", number(&args[0])))
     }),
-    ("send-old", "system call sendto", |socket, args| {
+    // Without a signal: the C library writes to the system's log by this call.
+    ("send-old", ERROR, |socket, args| {
         socket
             .send_to(b"x", ("127.0.0.1", number::<u16>(&args[0])))
             .map(drop)
@@ -598,7 +613,9 @@ fn it_cannot_reach_services_of_the_system() {
     assert!(done.stdout.contains("found\n"), "{done:?}");
     let (heard, done) = post("locked");
     assert_eq!(heard, "heard nothing\n", "{done:?}");
-    assert!(!done.stdout.contains("found\n"), "{done:?}");
+    // Before it posts, the C library asks for the rights of this program.
+    done.assert_forbidden("csops");
+    run("cannot_lock", &["locked", "look-up"]).assert_ok("not there\n");
 
     // One that comes after the others were given back is noticed.
     let end = run("cannot_lock", &["free", "a right"]);
@@ -622,11 +639,15 @@ fn the_name_of_a_right_that_was_given_back_stays_taken() {
 }
 
 fn post(name: &str) {
-    let name = path(name);
+    // SAFETY: the name ends in zero.
+    unsafe { notify_post(path(name).as_ptr()) };
+    look_up();
+}
+
+fn look_up() {
     let mut port = 0;
-    // SAFETY: the names end in zero, and `port` is alive.
+    // SAFETY: the name ends in zero, and `port` is alive.
     unsafe {
-        notify_post(name.as_ptr());
         let found = bootstrap_look_up(bootstrap_port, c"com.apple.logd".as_ptr(), &mut port);
         say(if found == 0 { "found" } else { "not there" });
     }
@@ -1023,6 +1044,9 @@ const NOT_ASKED: &[u64] = &[
     520, // terminate_with_payload
 ];
 
+/// Refused without a signal, because the C library writes to the system's log by it.
+const SENDTO: u64 = 133;
+
 /// `abort_with_payload` ends the process that calls it, whatever the profile says.
 const ABORT: u64 = 521;
 
@@ -1081,7 +1105,10 @@ fn every_call(_: &[String]) {
             open.extend(answer.map(|answer| (number, answer)));
         }
     }
-    open.retain(|(number, _)| !NOT_ASKED.contains(number));
+    let error = |answer: &io::Result<u64>| answer.as_ref().err()?.raw_os_error();
+    open.retain(|(number, answer)| {
+        !NOT_ASKED.contains(number) && (*number != SENDTO || error(answer) != Some(libc::EPERM))
+    });
     assert!(open.is_empty(), "{open:?}");
 
     say("all refused");
@@ -1089,6 +1116,110 @@ fn every_call(_: &[String]) {
 
 fn no_call_is_open_that_is_not_listed_here() {
     run("every_call", &[]).assert_ok("all refused\n");
+}
+
+/// The same for the Mach part of the kernel, whose calls have negative numbers.
+const OPEN_MACH: &[u64] = &[
+    10, // _kernelrpc_mach_vm_allocate_trap
+    12, // _kernelrpc_mach_vm_deallocate_trap
+    14, // _kernelrpc_mach_vm_protect_trap
+    15, // _kernelrpc_mach_vm_map_trap
+    16, // _kernelrpc_mach_port_allocate_trap
+    18, // _kernelrpc_mach_port_deallocate_trap
+    19, // _kernelrpc_mach_port_mod_refs_trap
+    24, // _kernelrpc_mach_port_construct_trap
+    25, // _kernelrpc_mach_port_destruct_trap
+    26, // mach_reply_port
+    27, // thread_self_trap
+    28, // task_self_trap
+    29, // host_self_trap
+    33, // semaphore_signal_trap
+    36, // semaphore_wait_trap
+    38, // semaphore_timedwait_trap
+    47, // mach_msg2_trap
+    50, // thread_get_special_reply_port
+    59, // swtch_pri
+    61, // syscall_thread_switch
+    63, // mach_vm_reclaim_update_kernel_accounting_trap
+];
+
+/// The sandbox does not ask its list about these.
+const MACH_NOT_ASKED: &[u64] = &[
+    3,  // the time since the machine was started
+    4,  // the same, with the time it slept
+    5,  // not in the published sources: the same number for everyone, whatever the arguments
+    49, // macx_swapoff: macOS refuses it to every process
+];
+
+/// Routines of the kernel that would bring a right to talk to others, or more than a fair share of the
+/// processors. They are called by message and have no short list of numbers to try.
+fn forbidden_routines() -> [(&'static str, c_int); 6] {
+    const BOOTSTRAP: c_int = 4;
+    const TIME_CONSTRAINT: u32 = 2;
+    let mut port = 0;
+    let (mut ports, mut ports_len) = (ptr::null_mut(), 0);
+    let real_time = [0_u32, 240_000, 480_000, 1];
+    // SAFETY: all places are alive during the calls, with room for what the kernel writes.
+    unsafe {
+        let this = mach_task_self_;
+        [
+            (
+                "task_get_special_port",
+                task::task_get_special_port(this, BOOTSTRAP, &mut port),
+            ),
+            (
+                "task_set_special_port",
+                task::task_set_special_port(this, BOOTSTRAP, 0),
+            ),
+            (
+                "mach_ports_lookup",
+                task::mach_ports_lookup(this, &mut ports, &mut ports_len),
+            ),
+            (
+                "task_set_exception_ports",
+                task::task_set_exception_ports(this, EXC_MASK_BREAKPOINT, 0, 1, 0),
+            ),
+            (
+                "host_get_special_port",
+                host_get_special_port(mach_host_self(), -1, BOOTSTRAP, &mut port),
+            ),
+            (
+                "thread_policy_set",
+                thread_policy_set(mach_thread_self(), TIME_CONSTRAINT, real_time.as_ptr(), 4),
+            ),
+        ]
+    }
+}
+
+fn every_mach_call(args: &[String]) {
+    const NONSENSE: u64 = !0x24;
+    let locked = args[0] == "locked";
+    if locked {
+        lock(&[]);
+    }
+    go_on_after_refusals();
+    if locked {
+        let open: Vec<_> = (1..128)
+            .filter(|number| !OPEN_MACH.contains(number) && !MACH_NOT_ASKED.contains(number))
+            .filter_map(|number: u64| {
+                let answer = went_through(number.wrapping_neg(), [NONSENSE; 6])?;
+                Some((number, answer))
+            })
+            .collect();
+        assert!(open.is_empty(), "{open:?}");
+    }
+    let before = REFUSED.load(Ordering::Relaxed);
+    let answers = forbidden_routines();
+    let refused = REFUSED.load(Ordering::Relaxed) - before;
+    if locked {
+        assert!(answers.iter().all(|(_, code)| *code != 0), "{answers:?}");
+    }
+    say(&format!("{refused} of {} refused", answers.len()));
+}
+
+fn no_mach_call_is_open_that_is_not_listed_here() {
+    run("every_mach_call", &["free"]).assert_ok("0 of 6 refused\n");
+    run("every_mach_call", &["locked"]).assert_ok("6 of 6 refused\n");
 }
 
 // What still works.
@@ -1113,6 +1244,9 @@ fn libraries(_: &[String]) {
             assert_eq!(libc::clock_gettime(clock, &mut now), 0, "{clock}");
         }
     }
+    // The C library complains to the system's log.
+    // SAFETY: both texts end in zero.
+    unsafe { _simple_asl_log(3, c"isotape".as_ptr(), c"test".as_ptr()) };
     // Large and small blocks, on threads that end.
     let threads: Vec<_> = (0..8)
         .map(|_| {
@@ -1147,6 +1281,10 @@ fn cannot_lock(args: &[String]) {
             lock(&[]);
         }
         return post(&args[2]);
+    }
+    if args.get(1).is_some_and(|what| what == "look-up") {
+        lock(&[]);
+        return look_up();
     }
     let closed = try_close(&[]);
     if args.get(1).is_some_and(|what| what == "a right") {
@@ -1190,8 +1328,10 @@ fn what_the_system_lacks_is_said() {
     run("wrong_thread", &[]).assert_ok("refused\n");
 }
 
-fn blocked_signal(args: &[String]) {
-    lock(&[]);
+fn fault(args: &[String]) {
+    if args[0] != "free" {
+        lock(&[]);
+    }
     if args[0] == "open" {
         File::open("/dev/urandom").unwrap();
     }
@@ -1199,15 +1339,21 @@ fn blocked_signal(args: &[String]) {
     thread::spawn(|| unsafe { asm!("brk #0") }).join().unwrap();
 }
 
-/// Starts `blocked_signal`. A program inherits which signals are blocked.
-fn with_all_signals_blocked(what: &str) -> End {
-    let mut command = command("blocked_signal", &[what]);
-    // SAFETY: `sigprocmask` may be called between fork and exec.
+/// Starts `fault`. A program inherits which signals are blocked, and which are ignored.
+fn with_all_signals(ignored: bool, what: &str) -> End {
+    let mut command = command("fault", &[what]);
+    // SAFETY: these functions may be called between fork and exec.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             let mut all = std::mem::zeroed();
             libc::sigfillset(&mut all);
-            libc::sigprocmask(libc::SIG_SETMASK, &all, ptr::null_mut());
+            if ignored {
+                for signal in (1..32).filter(|signal| libc::sigismember(&all, *signal) == 1) {
+                    libc::signal(signal, libc::SIG_IGN);
+                }
+            } else {
+                libc::sigprocmask(libc::SIG_SETMASK, &all, ptr::null_mut());
+            }
             Ok(())
         })
     };
@@ -1216,8 +1362,50 @@ fn with_all_signals_blocked(what: &str) -> End {
 
 /// Otherwise the thread would repeat the instruction for ever.
 fn a_fault_ends_it_even_if_signals_were_blocked() {
-    let end = with_all_signals_blocked("fault");
+    let end = with_all_signals(false, "fault");
     assert_eq!(end.signal, Some(libc::SIGTRAP), "{end:?}");
+}
+
+fn a_fault_ends_it_even_if_signals_were_ignored() {
+    let end = with_all_signals(true, "fault");
+    assert_eq!(end.signal, Some(libc::SIGTRAP), "{end:?}");
+}
+
+/// A service with a crash reporter of its own: the kernel tells it of the faults of the programs it starts.
+/// Says how such a program ended.
+fn catches_faults(args: &[String]) {
+    let mut port = 0;
+    // SAFETY: `port` is alive, and the port is this process's own.
+    unsafe {
+        let this = mach_task_self_;
+        for code in [
+            mach_port::mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut port),
+            mach_port::mach_port_insert_right(this, port, port, MACH_MSG_TYPE_MAKE_SEND),
+            // 1 is the plain form of the message.
+            task::task_set_exception_ports(this, EXC_MASK_BREAKPOINT, port, 1, 0),
+        ] {
+            assert_eq!(code, 0);
+        }
+    }
+    let child = command("fault", &[&args[0]]).spawn().unwrap();
+    let process = child.id() as c_int;
+    thread::spawn(move || {
+        let mut message = [0_u32; 256];
+        // SAFETY: there is room for the message. The child waits for the answer, so it has not ended and the
+        // number is still its own.
+        unsafe {
+            let into = message.as_mut_ptr().cast();
+            assert_eq!(mach_msg(into, MACH_RCV_MSG, 0, 1024, port, 0, 0), 0);
+            libc::kill(process, libc::SIGKILL);
+        }
+    });
+    say(&format!("{:?}", end(child).signal));
+}
+
+/// The message carries the right to control the worker, and the thread would wait for the answer.
+fn a_fault_is_not_told_to_another_process() {
+    run("catches_faults", &["free"]).assert_ok(&format!("{:?}\n", Some(libc::SIGKILL)));
+    run("catches_faults", &["fault"]).assert_ok(&format!("{:?}\n", Some(libc::SIGTRAP)));
 }
 
 fn silent(_: &[String]) {
@@ -1233,7 +1421,7 @@ fn silent(_: &[String]) {
 }
 
 fn a_forbidden_call_is_named() {
-    let said = with_all_signals_blocked("open");
+    let said = with_all_signals(false, "open");
     said.assert_forbidden("open");
     assert_eq!(said.stderr.lines().count(), 1, "{said:?}");
 

@@ -62,11 +62,12 @@ fn threads() -> io::Result<i32> {
     }
 }
 
-/// A program inherits which signals are blocked, and a thread does, too. macOS does not end a process whose
-/// fault is blocked: the instruction runs again, for ever. V8 ends the process by such an instruction
-/// when it finds itself broken.
+/// A program inherits which signals are blocked and which are ignored, and a thread the first of the two.
+/// macOS does not end a process for such a fault: the instruction runs again, for ever. V8 ends the process
+/// by such an instruction when it finds itself broken.
 fn unblock_faults() -> io::Result<()> {
-    // SAFETY: the set is written before it is read.
+    // SAFETY: the set and `now` are written before they are read. A handler that is there stays: Rust has
+    // one for a full stack.
     let error = unsafe {
         let mut faults: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut faults);
@@ -79,6 +80,13 @@ fn unblock_faults() -> io::Result<()> {
             libc::SIGSYS,
         ] {
             libc::sigaddset(&mut faults, signal);
+            let mut now: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut now) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if now.sa_sigaction == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_DFL);
+            }
         }
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &faults, std::ptr::null_mut())
     };
@@ -110,7 +118,8 @@ pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
     // more, so it connects to the older one and leaves the connection open. V8 makes no sockets, and
     // now nobody can open anything, so no thread gets the number after this.
     for new in sockets()?.iter().filter(|fd| !before.contains(fd)) {
-        // SAFETY: only that library knows the descriptor. It expects errors from its log.
+        // SAFETY: only that library knows the descriptor. It goes on using the number, but only to send, and
+        // the profile answers that with an error.
         unsafe { libc::close(*new) };
     }
 

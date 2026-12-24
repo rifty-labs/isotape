@@ -85,7 +85,7 @@ string, or `2` and a double. The outcomes:
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
-worker sends `hello` when it is locked and ready. If that does not come within 30 seconds of its start, the
+worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then. If `hello` does not come within 30 seconds of its start, the
 service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut

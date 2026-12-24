@@ -1,5 +1,5 @@
 ; What a locked worker may do on macOS. Everything that is not allowed here is refused. For a call that
-; is not in one of the three lists below the process also gets SIGSYS (`report.rs`).
+; is not in one of the three lists below the process also gets SIGSYS (`report.rs`), except for `sendto`.
 ;
 ; The other rules only refuse. Services of the system ask the kernel, too, what a process may do, and
 ; with a signal in these rules the question alone ends the process. notifyd does it: `tzset` has asked it
@@ -56,6 +56,9 @@
   ; Who am I, and what is allowed above.
   SYS_getpid SYS_issetugid SYS_sysctl SYS_sysctlbyname SYS_proc_info
   SYS_exit))
+; The C library complains to the system's log by this call, for example about memory, and does well with an
+; error. The signal would end an honest worker for the complaint.
+(deny syscall-unix (syscall-number SYS_sendto))
 
 ; Calls into the Mach part of the kernel, all about this process.
 (deny syscall-mach (with send-signal SIGSYS))
@@ -80,7 +83,7 @@
 (allow syscall-mig (kernel-mig-routine
   semaphore_create semaphore_destroy
   ; A program that does not stop is suspended; its processor time is counted.
-  thread_info thread_policy_set thread_suspend thread_resume
+  thread_info thread_suspend thread_resume
   ; The stored state of a program, mapped for each run.
   mach_vm_region mach_vm_remap_external
   ; `realloc` moves large blocks so.

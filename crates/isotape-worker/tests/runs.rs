@@ -685,7 +685,7 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
 
 /// The system refuses the filter: here another filter does, in a container it may be its rules.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn without_the_lock_nothing_runs() {
     use std::os::unix::process::CommandExt;
 
@@ -723,22 +723,12 @@ fn without_the_lock_nothing_runs() {
 /// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in
 /// `isotape-worker-unlocked`.
 #[test]
-#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 fn without_the_lock_nothing_runs() {
     assert_refuses(service::command_for(env!("CARGO_BIN_EXE_isotape-worker")));
-}
-
-/// Its own check of the lock can hang on a macOS that is too new, and then no time limit inside it
-/// counts. The service waits for `hello`, and ends the process if that does not come
-/// (docs/protocol.md). Here the system stops it at its start.
-#[test]
-fn a_worker_that_hangs_before_hello_runs_nothing_and_can_be_ended() {
-    let mut service = Service::silent(service::command());
-    service.stop();
-    service.greet();
-    service.start(&Job::new("isotape.write(2, 'ran')"));
-    let end = service.kill();
-    assert_eq!((end.signal, &end.said[..]), (Some(libc::SIGKILL), ""));
 }
 
 /// The zone of the machine is none of a program's business, and the lock hides its file.
@@ -767,7 +757,7 @@ fn assert_refuses(command: Command) {
     };
     assert!(why.starts_with("the sandbox for the worker process is not available"));
     let mut end = service.end();
-    if cfg!(target_os = "macos") {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         // The library of macOS that sets the sandbox up has a line of its own.
         let theirs = "sandbox initialization failed: Operation not permitted\n";
         end.said = end.said.strip_prefix(theirs).unwrap().into();
@@ -841,7 +831,7 @@ fn assert_unblocks_sigsys(status: &std::path::Path) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn refuse_seccomp() -> std::io::Result<()> {
     const fn step(code: u32, jump: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter {

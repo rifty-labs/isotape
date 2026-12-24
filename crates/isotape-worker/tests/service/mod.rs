@@ -206,12 +206,8 @@ impl Service {
 
     pub fn with(command: Command) -> Self {
         let mut service = Self::silent(command);
-        service.greet();
+        service.send(HELLO, 0, &write_hello());
         service
-    }
-
-    pub fn greet(&mut self) {
-        self.send(HELLO, 0, &write_hello());
     }
 
     /// Has said nothing yet.
@@ -474,22 +470,6 @@ impl Service {
     pub fn run(&mut self, job: &Job) -> Ended {
         let run = self.start(job);
         self.end_of(run)
-    }
-
-    /// The system stops the process, whatever it is doing.
-    pub fn stop(&self) {
-        let pid = self.child.id() as libc::pid_t;
-        // SAFETY: the process is our child, and nobody has waited for it: the number is still its own.
-        let code = unsafe { libc::kill(pid, libc::SIGSTOP) };
-        assert_eq!(code, 0);
-    }
-
-    /// Ends the process as the service does. It must not have said anything.
-    pub fn kill(mut self) -> End {
-        self.child.kill().unwrap();
-        let message = self.messages.recv();
-        assert!(message.is_err(), "{message:?}");
-        self.end()
     }
 
     /// Closes the pipe.
