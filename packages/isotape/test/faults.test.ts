@@ -32,6 +32,7 @@ test("a process killed in the middle of a run loses it, and the next run gets a 
   assert.ok(result.status === "lost");
   assert.deepEqual([result.alone, result.reason], [true, killed]);
   assert.deepEqual(result.output, { stdout: "", stderr: "", truncated: false });
+  assert.ok("callsNotSent" in result && result.callsNotSent === undefined, "nobody knows, so it is not 0");
   assert.equal((await run("a")).status, "ok");
   other.end();
   assert.equal((await other.result).status, "ok");

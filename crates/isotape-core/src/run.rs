@@ -441,9 +441,10 @@ fn in_isolate(
     )));
     let into = &mut body;
     let arguments = [input, host.into()];
-    let written = result(scope, program, &arguments, control).and_then(move |value| {
+    let values = &mut *scope;
+    let written = result(values, program, &arguments, control).and_then(move |value| {
         let most = program.limits.value_bytes;
-        codec::walk(scope, control, move |values| {
+        codec::walk(values, control, move |values| {
             let value = values.own(value);
             Ended::ok(into, values, &value, most)
         })
@@ -465,7 +466,8 @@ fn in_isolate(
             unreachable!("whoever stops a program says why first")
         }
     };
-    running.complete(ended, &finish);
+    // Nothing of the program runs any more, so the number stays what it is.
+    running.complete(ended.calls_not_sent(host::not_sent(scope)), &finish);
     Some(body)
 }
 
@@ -1133,13 +1135,14 @@ pub(crate) mod tests {
             panic!("nothing was left behind");
         }
         fn ended(&self, body: Vec<u8>) {
-            let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
-            _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
-            // Before the two times.
-            let said = match body[body.len() - 17] >> 1 {
-                0 => Said::Ended,
-                _ => Said::Stays,
+            // Last comes the number of calls that were not sent, 0 here. For a thread that goes on there is none, and
+            // the last byte is one of the processor time, which is never 0.
+            let (said, times): (fn(_, _) -> _, _) = match body.split_last().unwrap() {
+                (0, times) => (Said::Ended, times),
+                _ => (Said::Stays, &body[..]),
             };
+            let wall_ms = *times[times.len() - 16..].first_chunk().unwrap();
+            _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
             self.said.send(said(self.name, body[0])).unwrap();
         }
         fn back(&self) {

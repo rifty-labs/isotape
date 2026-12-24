@@ -216,7 +216,10 @@ fn write(message: &Json) -> Vec<u8> {
             };
             let ended = match message["stays"].as_bool() {
                 Some(true) => ended.staying(),
-                _ => ended,
+                _ => match message.get("callsNotSent") {
+                    Some(calls) => ended.calls_not_sent(u32(calls)),
+                    None => ended,
+                },
             };
             ended.finish(
                 &hex(&str(&message["stdout"])),

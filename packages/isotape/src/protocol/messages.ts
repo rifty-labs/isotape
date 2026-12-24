@@ -113,6 +113,8 @@ export interface Ended {
   readonly stays: boolean;
   readonly wallMs: number;
   readonly cpuMs: number;
+  /** Host calls that still waited for room when the program ended. Nobody can say it if the thread goes on. */
+  readonly callsNotSent: number | undefined;
 }
 
 export interface Call {
@@ -230,8 +232,10 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   if (flags > 3) throw new ProtocolError("bad-field");
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
+  const stays = (flags & 2) !== 0;
+  const callsNotSent = stays ? undefined : reader.varint();
   reader.end();
-  return { outcome, stdout, stderr, truncated: (flags & 1) !== 0, stays: (flags & 2) !== 0, wallMs, cpuMs };
+  return { outcome, stdout, stderr, truncated: (flags & 1) !== 0, stays, wallMs, cpuMs, callsNotSent };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

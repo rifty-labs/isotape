@@ -163,6 +163,7 @@ export class Run {
     const { limits } = this.request;
     const base = {
       hostErrors: this.#hostErrors,
+      callsNotSent: ended.callsNotSent,
       output: outputOf(ended),
       usage: { waitedMs: this.startedAt - this.#called, wallMs: ended.wallMs, cpuMs: ended.cpuMs },
     };
@@ -207,12 +208,14 @@ export class Run {
       status: "cancelled",
       output: noOutput(),
       hostErrors: this.#hostErrors,
+      callsNotSent: 0,
       usage: { waitedMs: performance.now() - this.#called, wallMs: 0, cpuMs: 0 },
     });
   }
 
   lose(alone: boolean, reason: string): void {
-    this.#settle({ status: "lost", alone, reason, output: noOutput(), hostErrors: this.#hostErrors });
+    const hostErrors = this.#hostErrors;
+    this.#settle({ status: "lost", alone, reason, output: noOutput(), hostErrors, callsNotSent: undefined });
   }
 
   #settle(result: RunResult): void {

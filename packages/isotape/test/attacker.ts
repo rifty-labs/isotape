@@ -23,7 +23,7 @@ const ended = (run: number, outcome: Uint8Array, stays = false) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
     writer.raw(Uint8Array.of(0, 0, stays ? 2 : 0));
-    writer.raw(new Uint8Array(16));
+    writer.raw(new Uint8Array(stays ? 16 : 17)); // The times, and that no call was left unsent.
   });
 const call = (run: number, id: number) =>
   send(Kind.call, run, (writer) => {

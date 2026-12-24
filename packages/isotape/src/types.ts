@@ -52,6 +52,11 @@ export interface ResultBase {
   readonly output: Output;
   /** Failures of your own host functions in this run, the first 16. */
   readonly hostErrors: readonly HostError[];
+  /**
+   * Host calls that still waited for room when the program ended: your service never saw them. `undefined` if nobody
+   * knows how many: after `'lost'`, and after a `'limit'` or `'cancelled'` whose program did not stop when told.
+   */
+  readonly callsNotSent: number | undefined;
 }
 
 /** The program finished. */

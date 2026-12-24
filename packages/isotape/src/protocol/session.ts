@@ -322,7 +322,9 @@ export class Session {
       (type === "cancelled" && !work.cancelled) ||
       (type === "not-begun" && this.#takesMore) ||
       (work.called && nothingRan.has(type)) ||
-      (ended.stays && !ofStopped.has(type))
+      (ended.stays && !ofStopped.has(type)) ||
+      // The first call always has room.
+      (!work.called && (ended.callsNotSent ?? 0) > 0)
     ) {
       throw new ProtocolError("out-of-order");
     }

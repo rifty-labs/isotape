@@ -88,6 +88,7 @@ for (const { name, kind, body: bytes, message } of vectors.toService) {
       expected.stdout = hex(expected.stdout);
       expected.stderr = hex(expected.stderr);
       expected.stays ??= false;
+      expected.callsNotSent ??= expected.stays ? undefined : 0;
       const { outcome } = expected;
       if (outcome.type === "ok") outcome.value = build(outcome.value);
       if (outcome.type === "environment") outcome.state = hex(outcome.state);
@@ -107,7 +108,7 @@ test("no text of an error is longer than 8192 units", () => {
     body((writer) => {
       writer.u8(1);
       for (const text of ["", "x".repeat(units), ""]) writer.string(text);
-      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 16));
+      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 16 + 1));
     });
   assert.equal(readEnded(ended(8192), Infinity).outcome.type, "error");
   assert.throws(() => readEnded(ended(8193), Infinity), { reason: "too-large" });

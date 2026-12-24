@@ -1,9 +1,10 @@
 /** Host functions and results, with the real worker. */
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { inspect } from "node:util";
-import { ErrorForGuest, type HostContext, type RunResult } from "isotape";
+import { ErrorForGuest, type HostContext, type RunOptions, type RunResult } from "isotape";
 import { priceOrder } from "../examples/customer-functions.ts";
 import { FrameReader } from "../src/protocol/frame.ts";
 import { Pool } from "../src/pool.ts";
@@ -270,11 +271,56 @@ test("of the calls nobody awaits, those over `hostCalls` or `valueBytes` end wit
   readLate(t);
   const started: unknown[] = [];
   const host = { log: (i: unknown) => void started.push(typeof i === "string" ? i.length : i) };
-  assert.equal(value(await run("a", { code: LOGS, input: 5, host, limits: { hostCalls: 2 } })), "done");
+  const byNumber = await run("a", { code: LOGS, input: 5, host, limits: { hostCalls: 2 } });
+  assert.equal(value(byNumber), "done");
+  assert.equal(byNumber.callsNotSent, 3);
   assert.deepEqual(started.splice(0), [1, 2]);
   const code = LOGS.replace("host.log(i)", "host.log('x'.repeat(600))");
-  assert.equal(value(await run("a", { code, input: 5, host, limits: { valueBytes: 1024 } })), "done");
+  const bySize = await run("a", { code, input: 5, host, limits: { valueBytes: 1024 } });
+  assert.equal(value(bySize), "done");
+  assert.equal(bySize.callsNotSent, 4);
   assert.deepEqual(started, [600]);
+});
+
+test("the example of docs/api.md about calls that were never sent is a file, and does what it says", time, async (t) => {
+  const file = "../examples/calls-not-sent.ts";
+  const docs = readFileSync(new URL("../../../docs/api.md", import.meta.url), "utf8");
+  assert.ok(docs.includes(`\`\`\`ts\n${readFileSync(new URL(file, import.meta.url), "utf8")}\`\`\`\n`));
+  const [log, warn] = [t.mock.method(console, "log", () => {}), t.mock.method(console, "warn", () => {})];
+  await import(file);
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [["saved", "a"], ["saved", "b"]]);
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [["3 calls never reached us"]]);
+});
+
+test("`callsNotSent` is a number after every end but one that nobody could count at", time, async (t) => {
+  const { run } = open(t);
+  const controller = new AbortController();
+  // Five calls at once, and room for two. Then `then`.
+  const ends = (then: string, over: Partial<RunOptions> = {}) =>
+    run("a", {
+      code: `export default async (_, host) => { const all = [1, 2, 3, 4, 5].map((i) => host.wait(i)); ${then} }`,
+      host: { wait: () => new Promise(() => {}) },
+      ...over,
+      limits: { hostCalls: 2, wallMs: 20_000, cpuMs: 20_000, ...over.limits },
+    });
+  const seen = async (result: Promise<RunResult>) => {
+    const { status, callsNotSent } = await result;
+    return [status, callsNotSent];
+  };
+  const answers = { host: { wait: (i: unknown) => i } };
+  assert.deepEqual(await seen(ends("return 1")), ["ok", 3]);
+  assert.deepEqual(await seen(ends("throw 1")), ["error", 3]);
+  assert.deepEqual(await seen(ends("await Promise.all(all)", answers)), ["ok", 0], "all were sent in the end");
+  assert.deepEqual(await seen(ends("await all[1]", { host: { wait: (i) => (i === 2 ? i : new Promise(() => {})) } })), ["ok", 2]);
+  assert.deepEqual(await seen(run("a")), ["ok", 0]);
+  // By processor time, which a thread that waits for a busy machine does not use: so the calls come first.
+  assert.deepEqual(await seen(ends("for (;;);", { limits: { cpuMs: 100 } })), ["limit", 3]);
+  const host = { wait: (i: unknown) => (i === 2 && controller.abort(), new Promise(() => {})) };
+  assert.deepEqual(await seen(ends("await all[0]", { host, signal: controller.signal })), ["cancelled", 3]);
+  assert.deepEqual(await seen(run("a", { signal: controller.signal })), ["cancelled", 0], "it never began");
+  // V8 looks for no stop in here.
+  const goesOn = ends("[].indexOf.call({ length: 2 ** 53 - 1 }, 1)", { limits: { cpuMs: 100 } });
+  assert.deepEqual(await seen(goesOn), ["limit", undefined]);
 });
 
 test("a function that comes with the end may throw, cancel its run, start one or close: the end stands", time, async (t) => {

@@ -150,6 +150,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
       }
       if (result.status === "cancelled" && !controller.signal.aborted) wrong.push(`${token} was not cancelled by anybody`);
       if (result.status === "lost" && !/^[\x20-\x7e]{1,500}$/.test(result.reason)) wrong.push(`${token}: odd reason`);
+      if (calls === 0 && (result.callsNotSent ?? 0) > 0) wrong.push(`${token} left calls unsent, and sent none`);
       const { stdout, stderr } = result.output;
       const hasOutput = result.status !== "lost" && result.status !== "cancelled";
       if ((hasOutput || stdout + stderr !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {
