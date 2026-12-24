@@ -545,7 +545,7 @@ test("what one start has left is what the next one finds, also when pipes come i
     const start = (piped) => {
       const ended = Promise.withResolvers();
       const pipes = [];
-      const asker = { piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
+      const asker = { started() {}, piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
       starter.start("one", asker).keepsService(true);
       return ended.promise;
     };

@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { closeSync, constants, ftruncateSync, openSync, readSync, statfsSync, writeSync } from "node:fs";
+import * as fs from "node:fs"; // Not `{ statfsSync }`: Node before 18.15 has none, as in process.ts.
 import { bytesOf, type Long } from "./protocol/index.ts";
 
 /** Where Linux has a file system in memory. */
@@ -7,7 +7,7 @@ const DIRECTORY = "/dev/shm";
 /** What `statfs` calls such a one. Any other would write the bytes of a run to a disk. */
 const TMPFS = 0x01021994;
 /** In the C library's headers, and not among Node's constants. It has `O_DIRECTORY` in it. */
-const O_TMPFILE = 0o20000000 | constants.O_DIRECTORY;
+const O_TMPFILE = 0o20000000 | fs.constants.O_DIRECTORY;
 
 const MIB = 1024 * 1024;
 /** The most all files of this service take together. A worker sees as much of its own. */
@@ -48,9 +48,9 @@ export class BytesFile {
   static make(): BytesFile | undefined {
     if (process.platform !== "linux") return undefined;
     try {
-      if (statfsSync(DIRECTORY).type !== TMPFS) return undefined;
+      if (fs.statfsSync(DIRECTORY).type !== TMPFS) return undefined;
       // Without a name from the start: nobody can open it by one, and it is gone when the last who has it ends.
-      return new BytesFile(openSync(DIRECTORY, O_TMPFILE | constants.O_RDWR | constants.O_EXCL, 0o600));
+      return new BytesFile(fs.openSync(DIRECTORY, O_TMPFILE | fs.constants.O_RDWR | fs.constants.O_EXCL, 0o600));
     } catch {
       return undefined;
     }
@@ -76,7 +76,7 @@ export class BytesFile {
   read({ at, length }: Place): Buffer {
     const bytes = Buffer.allocUnsafeSlow(length);
     for (let done = 0; done < length; ) {
-      const read = readSync(this.descriptor, bytes, done, length - done, at + done);
+      const read = fs.readSync(this.descriptor, bytes, done, length - done, at + done);
       if (read === 0) throw new Error("The file of a worker ends before a place in it does");
       done += read;
     }
@@ -92,7 +92,7 @@ export class BytesFile {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    closeSync(this.descriptor);
+    fs.closeSync(this.descriptor);
     taken -= this.#length;
   }
 
@@ -127,9 +127,9 @@ export class BytesFile {
     if (more <= 0) return true;
     if (taken + more > MOST_BYTES) return false;
     try {
-      const { bsize, blocks, bavail } = statfsSync(DIRECTORY);
+      const { bsize, blocks, bavail } = fs.statfsSync(DIRECTORY);
       if (taken + more > (blocks * bsize) / 2 || more > (bavail * bsize) / 2) return false;
-      ftruncateSync(this.descriptor, length);
+      fs.ftruncateSync(this.descriptor, length);
     } catch {
       return false;
     }
@@ -142,7 +142,7 @@ export class BytesFile {
   #write(bytes: Uint8Array, { at, length }: Place): boolean {
     try {
       for (let done = 0; done < length; ) {
-        const written = writeSync(this.descriptor, bytes, done, length - done, at + done);
+        const written = fs.writeSync(this.descriptor, bytes, done, length - done, at + done);
         if (written === 0) return false;
         done += written;
       }
