@@ -70,6 +70,10 @@ impl Starter {
         options: &[&str],
     ) -> Self {
         let (socket, theirs) = UnixStream::pair().unwrap();
+        // Only for a starter that is broken, so that the test ends and says so. Nothing here takes so long.
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         let theirs = OwnedFd::from(theirs);
         let mut command = Command::new(binary);
         command
@@ -165,7 +169,15 @@ impl Starter {
             message.msg_controllen = size_of_val(&room) as _;
             let socket = self.socket.as_ref().unwrap().as_raw_fd();
             let read = libc::recvmsg(socket, &raw mut message, CLOSES_IN_CHILDREN);
-            assert!(read >= 0, "{}", io::Error::last_os_error());
+            if read < 0 {
+                let error = io::Error::last_os_error();
+                assert_ne!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock,
+                    "the starter has said nothing for a minute"
+                );
+                panic!("{error}");
+            }
             let header = libc::CMSG_FIRSTHDR(&raw const message);
             if !header.is_null() {
                 assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
@@ -217,8 +229,27 @@ impl Starter {
         }
     }
 
+    /// Waits until it has read all orders. It follows them before it reads what comes on its socket after that.
+    #[cfg(target_os = "linux")]
+    fn wait_until_orders_are_read(&self) {
+        let orders = self.orders.as_ref().unwrap().as_raw_fd();
+        let mut waits = 0;
+        loop {
+            let mut unread: libc::c_int = 0;
+            // SAFETY: the pipe is open, and the kernel writes one number, for which there is room.
+            let done = unsafe { libc::ioctl(orders, libc::FIONREAD, &raw mut unread) };
+            assert_eq!(done, 0, "{}", io::Error::last_os_error());
+            if unread == 0 {
+                return;
+            }
+            // As above, only for one that is broken.
+            waits += 1;
+            assert!(waits < 6000, "the starter does not read its orders");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// As long as nobody says that the pipes have arrived, the starter does not look how the worker ended.
-    #[cfg(target_os = "macos")]
     fn start_without_answers(&mut self, number: u32) -> Worker {
         self.order(START, number);
         let id = self.id(number);
@@ -929,26 +960,19 @@ fn a_look_that_fails_is_told_once_ends_nothing_and_is_not_the_last() {
 fn a_worker_that_somebody_else_killed_is_told_from_one_that_was_to_be_killed() {
     let mut starter = Starter::new(YES);
     for (number, by_other, more) in [(1, false, ""), (2, true, r#","unasked":true"#)] {
-        let worker = starter.start(number);
+        // So it does not collect the worker before it has followed the order.
+        let worker = starter.start_without_answers(number);
         if by_other {
-            // SAFETY: no pointers. While the starter stands still it does not collect the worker, so the id is still its own.
-            let kill = |id: u32, signal| unsafe { libc::kill(id as libc::pid_t, signal) };
-            // It has to stand still while it waits. Else it may collect the worker before it reads the order.
-            let state = Worker {
-                id: starter.process.id(),
-                pipes: BTreeMap::new(),
-            };
-            while state.state() != Some('S') {
-                thread::sleep(Duration::from_millis(1));
-            }
-            kill(starter.process.id(), libc::SIGSTOP);
-            assert_eq!(kill(worker.id, libc::SIGKILL), 0);
+            // SAFETY: no pointers. The starter has not collected the worker, so the id is still its own.
+            let done = unsafe { libc::kill(worker.id as libc::pid_t, libc::SIGKILL) };
+            assert_eq!(done, 0);
             worker.wait_for_end();
-            // The service gives the order when it sees that a pipe has closed.
-            starter.order(KILL, number);
-            kill(starter.process.id(), libc::SIGCONT);
-        } else {
-            starter.order(KILL, number);
+        }
+        // The service gives the order also when it sees that a pipe has closed.
+        starter.order(KILL, number);
+        starter.wait_until_orders_are_read();
+        for _ in 0..3 {
+            starter.answer("NODE_HANDLE_ACK");
         }
         let mut said = [starter.line(), starter.line()];
         said.sort();
@@ -1009,15 +1033,14 @@ fn a_service_that_the_kernel_may_end_before_a_worker_hears_of_it_and_workers_com
 #[cfg(target_os = "linux")]
 #[test]
 fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
-    let own = end_first(std::process::id());
-    assert_ne!(
-        own.len(),
-        4,
-        "this test tells the two writes by their length"
-    );
-    let length = own.len() as u32;
-    let refuse = move || refuse(libc::SYS_pwrite64, 2, length);
-    let mut starter = Starter::under(refuse, WORKER, YES, &[]);
+    // The two writes are told apart by their length, 4 for the number of a worker. This process may itself have a number of 4
+    // characters, such as -997 in a container. Everybody may raise their own.
+    let own = "500";
+    let before = move || {
+        fs::write("/proc/self/oom_score_adj", own)?;
+        refuse(libc::SYS_pwrite64, 2, own.len() as u32)
+    };
+    let mut starter = Starter::under(before, WORKER, YES, &[]);
     starter.order(START, 1);
     assert_eq!(
         starter.line(),
