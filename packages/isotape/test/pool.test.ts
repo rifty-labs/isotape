@@ -12,7 +12,7 @@ import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
-import { groupOf, until, workers } from "./processes.ts";
+import { groupOf, isKnown, until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
@@ -45,7 +45,8 @@ test("each tenant has a process of its own, and keeps it", time, async (t) => {
 test("a process is in a group of its own, so Ctrl+C in a terminal does not reach it", time, async (t) => {
   await open(t).run("a");
   const [worker] = workers();
-  assert.equal(groupOf(worker!), worker);
+  assert.ok(worker !== undefined);
+  assert.equal(groupOf(worker), worker);
 });
 
 test("in `shared-process` all have one", time, async (t) => {
@@ -479,9 +480,13 @@ test("thousands of runs cancelled while they wait for the same place", time, asy
 
 test("a run cancelled before its new process starts leaves one place, not two", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1 });
-  // Node tells of a process before the system has started it.
-  const beside: number[] = [];
-  const started = spawns(t, () => beside.push(workers().length));
+  // Node tells of a process before the system has started it. By then the one before must be gone.
+  const beside: boolean[] = [];
+  let before: ChildProcess | undefined;
+  const started = spawns(t, () => {
+    if (before !== undefined) beside.push(isKnown(before.pid!));
+    before = started.last;
+  });
   await run("a");
   // The place of `a` goes to `b`, and after the cancel to `c`, though `b` has another run waiting.
   const controller = new AbortController();
@@ -491,7 +496,7 @@ test("a run cancelled before its new process starts leaves one place, not two", 
   assert.equal((await cancelled).status, "cancelled");
   assert.deepEqual((await Promise.all(others)).map(({ status }) => status), ["ok", "ok"]);
   assert.equal(started.count, 3);
-  assert.deepEqual(beside, [0, 0, 0]);
+  assert.deepEqual(beside, [false, false]);
 });
 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {

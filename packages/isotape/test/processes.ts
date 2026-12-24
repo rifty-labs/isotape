@@ -9,7 +9,10 @@ interface Process {
   group: number;
 }
 
-/** The processes there are. One that has ended is none, even if its parent has not looked yet. */
+/**
+ * The processes there are. One that has ended is none, even if its parent has not looked yet. On macOS this takes as
+ * long as `ps` does, and a process that ends meanwhile may be missing: to see that one was still there, ask `isKnown`.
+ */
 function processes(): Process[] {
   if (process.platform === "linux") return readdirSync("/proc").flatMap((name) => (/^\d+$/.test(name) ? look(name) : []));
   const lines = execFileSync("/bin/ps", ["-Axo", "pid=,ppid=,pgid=,stat=,ucomm="], { encoding: "utf8" });
@@ -84,7 +87,14 @@ for at in range(0, len(threads), 8):
     print(about[48:].split(b"\\0")[0].decode()) # pth_name
 `;
 
-/** Resolves when `reached` is true. A test that waits in vain ends by its own time limit. */
+/**
+ * Resolves when `reached` is true. A test that waits in vain ends by its own time limit, which does not end this loop.
+ * So it gives up later: or else the test file would never end, and nobody would see why the test failed.
+ */
 export async function until(reached: () => boolean): Promise<void> {
-  while (!reached()) await sleep(5);
+  const latest = performance.now() + 60_000;
+  while (!reached()) {
+    if (performance.now() > latest) throw new Error(`Waited a minute in vain for ${reached}`);
+    await sleep(5);
+  }
 }
