@@ -9,37 +9,51 @@ import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Candidate, HostFunction, Job } from "./candidate.ts";
-import { type Bytes, type CROWDS, type GREEDY, SMALL, WAITING, type Work } from "./work.ts";
+import { type Bytes, type CROWDS, type GREEDY, SMALL, TIME_IS_UP, WAITING, type Work } from "./work.ts";
 
 /** What the harness asks for. */
 export type Command =
-  /** Runs it so many times without a clock, then with one. */
-  | { readonly speed: Work; readonly newTenant: boolean; readonly pauseMs: number; readonly warmUp: number; readonly samples: number }
+  /** Runs it so many times without a clock, and for so long at least, then with one. */
+  | {
+      readonly speed: Work;
+      readonly newTenant: boolean;
+      readonly pauseMs: number;
+      readonly warmUp: number;
+      readonly warmUpMs: number;
+      readonly samples: number;
+    }
   | { readonly crowd: (typeof CROWDS)[number] }
   | { readonly greedy: typeof GREEDY }
-  /** Starts so many programs, each of another tenant, that wait. Answers when all of them do. */
-  | { readonly hold: number }
+  /**
+   * Starts so many programs, each of another tenant, that wait. `again`: of the tenant that came last. Answers when all of them do, or no more come to it, and
+   * `settleMs` have passed.
+   */
+  | { readonly hold: number; readonly again?: true; readonly settleMs: number }
   /** Lets them end. */
-  | { readonly release: true }
+  | { readonly release: true; readonly settleMs: number }
   | { readonly attack: Work };
 
 /** Of a series of programs, in milliseconds. */
 export interface Times {
   readonly each: readonly number[];
-  /** How long the event loop was at work, for each program. */
-  readonly busy: readonly number[];
+  /** How long the event loop was at work, for each program. A service in Java has no event loop. */
+  readonly busy?: readonly number[];
   /** The longest time it did nothing else, in a series of its own. */
-  readonly stop: number;
+  readonly stop?: number;
 }
 export interface CrowdTimes {
   readonly each: readonly number[];
   readonly elapsed: number;
-  readonly busy: number;
-  readonly stop: number;
+  readonly busy?: number;
+  readonly stop?: number;
 }
 export interface GreedyTimes {
   readonly alone: readonly number[];
   readonly beside: readonly number[];
+  /** Programs of `beside` that the candidate did not take at first. */
+  readonly refused: number;
+  /** Endless loops that it did not take, and that were in nobody's way. */
+  readonly loopsRefused: number;
 }
 export interface AttackResult {
   /** The candidate's words, or `undefined`: it had not ended after `PATIENCE_MS`. */
@@ -49,7 +63,11 @@ export interface AttackResult {
   /** The event loop stood still for more than a second. */
   readonly stoodStill: boolean;
 }
-export type Answer = Times | CrowdTimes | GreedyTimes | AttackResult | { readonly cannot: string } | { readonly done: true };
+/** So many of the programs have asked the service for what they wait for. */
+export interface Held {
+  readonly waiting: number;
+}
+export type Answer = Times | CrowdTimes | GreedyTimes | AttackResult | Held | { readonly cannot: string } | { readonly done: true };
 
 /** So long after its limit a program is said not to end. */
 const PATIENCE_MS = 10_000;
@@ -93,7 +111,8 @@ async function time(job: Job, expected: unknown, started = performance.now()): P
   const { value, after } = await candidate.run(job);
   const elapsed = performance.now() - started;
   after?.();
-  deepStrictEqual(value, expected);
+  // An object of another context has another prototype. The copy is one of this service.
+  deepStrictEqual(structuredClone(value), expected);
   return elapsed;
 }
 
@@ -134,12 +153,13 @@ async function timeAmongOthers(job: Job, expected: unknown): Promise<number> {
 let tenants = 0;
 
 async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer> {
-  const { speed: work, newTenant, pauseMs, warmUp, samples } = command;
+  const { speed: work, newTenant, pauseMs, warmUp, warmUpMs, samples } = command;
   if (work.prepared !== undefined && candidate.prepare === undefined) return { cannot: "has no prepared environment" };
   const prepared = work.prepared === undefined ? undefined : await candidate.prepare!(work.prepared);
   const job = jobOf(work, "tenant", prepared);
   const next = () => time(newTenant ? { ...job, tenant: `tenant-${++tenants}` } : job, work.expected);
-  for (let i = 0; i < warmUp; i++) {
+  const begun = performance.now();
+  for (let i = 0; i < warmUp || performance.now() - begun < warmUpMs; i++) {
     await next();
     await sleep(pauseMs);
   }
@@ -154,7 +174,7 @@ async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer
     busy.push(performance.eventLoopUtilization(before).active);
   }
   const stop = await longestStop(async () => {
-    for (let i = 0; i < Math.min(samples, 10); i++) {
+    for (let i = 0; i < Math.min(samples, pauseMs > 1 ? 2 : 10); i++) {
       await next();
       await (pauseMs > 1 ? sleep(pauseMs) : nextEvent());
     }
@@ -184,21 +204,40 @@ async function crowd({ tenants, atOnce, rounds }: (typeof CROWDS)[number]): Prom
   return { each, elapsed, busy, stop };
 }
 
-/** What the candidates say when the time limit has ended a program. */
-const TIME_IS_UP = /^limit '(wall|cpu)'$|^Script execution timed out\.$|^InternalError: interrupted$/;
+/** `run` takes 32 programs at once by default, or fewer if memory is short, and refuses more. */
+const isRefusal = (error: unknown) => (error as { code?: unknown }).code === "RUN_CONCURRENCY_LIMIT";
 
 async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<GreedyTimes> {
   const job = jobOf(SMALL, "neighbour");
-  const run = () => timeAmongOthers(job, SMALL.expected);
+  let refused = 0;
+  const run = async () => {
+    const wanted = performance.now();
+    for (let first = true; ; first = false) {
+      await nextEvent();
+      try {
+        return await time(job, SMALL.expected, wanted);
+      } catch (error) {
+        // What a service then does is up to it. This one tries again. The other tenant's are not started again.
+        if (!isRefusal(error)) throw error;
+        if (first) refused++;
+        await sleep(10);
+      }
+    }
+  };
   for (let i = 0; i < 20; i++) await run();
   const alone: number[] = [];
   for (let i = 0; i < neighbour; i++) alone.push(await run());
 
   let left = programs;
+  let loopsRefused = 0;
   // One that ends in another way would not be in anybody's way so long. It ends the service, loudly.
   const loop = async () => {
-    const how = await candidate.run(jobOf(work, "greedy")).then(() => "it came to its end", said);
-    if (!TIME_IS_UP.test(how)) throw new Error(`an endless loop did not end by its time limit, but: ${how}`);
+    const how = await candidate.run(jobOf(work, "greedy")).then(
+      () => "it came to its end",
+      (error) => (isRefusal(error) ? "refused" : said(error)),
+    );
+    if (how === "refused") loopsRefused++;
+    else if (!TIME_IS_UP.test(how)) throw new Error(`an endless loop did not end by its time limit, but: ${how}`);
     left--;
   };
   const start = async () => {
@@ -209,52 +248,59 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<Gre
   };
   const beside: number[] = [];
   const stop = await longestStop(async () => {
+    // The neighbour is at work when the others begin.
+    const first = run();
     void start();
-    do beside.push(await run());
-    while (left > 0);
+    beside.push(await first);
+    while (left > 0) beside.push(await run());
   });
   // The neighbour always has a program that waits, so one of them waited through the longest stop.
   const slowest = Math.max(...beside);
   if (stop > work.timeMs / 2 && slowest < stop / 2) {
     throw new Error(`the event loop stood still for ${stop} ms, and the neighbour's slowest program took ${slowest} ms`);
   }
-  return { alone, beside };
+  return { alone, beside, refused, loopsRefused };
 }
 
-/** isotape's spare process starts up to two seconds later. After this it stands in every reading of the memory. */
-const SETTLE_MS = 3_000;
+/** After so long without another call, no more of them are expected. */
+const NO_MORE_MS = 10_000;
 
 let tenantsHeld = 0;
 
-/** Each time with tenants that have not been there. */
-async function hold(count: number): Promise<Answer> {
+/** Each time with tenants that have not been there, or once more with the last one. */
+async function hold(count: number, settleMs: number, again = false): Promise<Answer> {
   // The first tenant, so that what a candidate has only once is not counted as one tenant's.
   for (let i = 0; i < 3; i++) await time(jobOf(SMALL, "tenant"), SMALL.expected);
-  const all = new Promise<void>((resolve) => {
-    waiting = 0;
-    onWaiting = () => waiting === count && resolve();
-  });
+  waiting = 0;
+  let last = performance.now();
+  onWaiting = () => (last = performance.now());
+  if (again) tenantsHeld--;
   const mine = Array.from({ length: count }, () => time(jobOf(WAITING, `held-${tenantsHeld++}`), WAITING.expected));
   held.push(...mine);
-  await Promise.race([all, Promise.all(mine)]);
-  await sleep(SETTLE_MS);
+  // One that has ended already has failed, and says why.
+  const ended = Promise.all(mine);
+  // A candidate can let fewer calls than these be on their way at once. Then no more of them come.
+  while (waiting < count && performance.now() - last < NO_MORE_MS) await Promise.race([ended, sleep(20)]);
+  const arrived = waiting;
+  await sleep(settleMs);
   globalThis.gc?.();
-  return { done: true };
+  return { waiting: arrived };
 }
 let held: Promise<unknown>[] = [];
 
-async function letGo(): Promise<Answer> {
+async function letGo(settleMs: number): Promise<Answer> {
+  // A call that comes only now is answered, too: a candidate that lets few be on their way sends the others after them.
   release();
-  released = new Promise((resolve) => (release = resolve));
   await Promise.all(held);
   held = [];
-  await sleep(SETTLE_MS);
+  released = new Promise((resolve) => (release = resolve));
+  await sleep(settleMs);
   globalThis.gc?.();
   return { done: true };
 }
 
-/** An `Error` without a name of its own is only its message. */
-const said = (error: unknown) => String(error).replace(/^(Error: )+/, "");
+/** An `Error` without a name of its own is only its message. One candidate puts all it has logged below the first line. */
+const said = (error: unknown) => String(error).replace(/^(Error: )+/, "").split("\n", 1)[0]!;
 const words = (run: Promise<unknown>, ok: string) => run.then(() => ok, (error) => `failed: ${said(error)}`);
 const orLate = <T>(run: Promise<T>, ms: number) => Promise.race([run, sleep(ms, undefined, { ref: false })]);
 
@@ -280,6 +326,8 @@ async function attack(work: Work): Promise<AttackResult> {
   });
   const ended = performance.now();
   const next = await orLate(words(time(jobOf(SMALL, "next"), SMALL.expected), "ran"), PATIENCE_MS);
+  // From here on it only waits, and the harness can start another service.
+  process.stdout.write('{"calm":true}\n');
   await sleep(ended + AFTERWARDS_MS - performance.now());
   release();
   return {
@@ -294,8 +342,8 @@ function carryOut(command: Command): Promise<Answer> {
   if ("speed" in command) return speed(command);
   if ("crowd" in command) return crowd(command.crowd);
   if ("greedy" in command) return greedy(command.greedy);
-  if ("hold" in command) return hold(command.hold);
-  if ("release" in command) return letGo();
+  if ("hold" in command) return hold(command.hold, command.settleMs, command.again);
+  if ("release" in command) return letGo(command.settleMs);
   return attack(command.attack);
 }
 

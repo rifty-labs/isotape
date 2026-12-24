@@ -17,7 +17,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,6 +26,10 @@ jobs:
         with:
           node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
       - run: rustup toolchain install
+      # `run` puts its programs into bubblewrap, and Ubuntu 24.04 lets no program without a profile make a user namespace.
+      - run: |
+          sudo apt-get update && sudo apt-get install --yes bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Every candidate gives the right results
         run: node bench/compare/compare.ts check
       - name: The harness has no type errors

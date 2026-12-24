@@ -1,0 +1,475 @@
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import org.graalvm.polyglot.Context;
+import org.graalvm.polyglot.Engine;
+import org.graalvm.polyglot.HostAccess;
+import org.graalvm.polyglot.PolyglotException;
+import org.graalvm.polyglot.SandboxPolicy;
+import org.graalvm.polyglot.Source;
+import org.graalvm.polyglot.Value;
+import org.graalvm.polyglot.proxy.ProxyExecutable;
+
+/**
+ * The service of `service.ts` for GraalVM, which is used from Java: the same commands, the same answers, the same order
+ * of things. A Java service has no event loop. The caller of a program is a thread, and the program runs in it.
+ */
+public final class Service {
+  // ---- The candidate -------------------------------------------------------------------------------------------------
+
+  /** Of a tenant. "Guest code of different trust domains has to be separated at the Polyglot engine level." */
+  static final Map<String, Engine> ENGINES = new ConcurrentHashMap<>();
+
+  static Engine engineOf(String tenant) {
+    return ENGINES.computeIfAbsent(tenant, name -> Engine.newBuilder("js")
+        .sandbox(SandboxPolicy.UNTRUSTED)
+        .in(new ByteArrayInputStream(new byte[0]))
+        .out(OutputStream.nullOutputStream())
+        .err(OutputStream.nullOutputStream())
+        // The hard limit, for all programs of the tenant together. The guide's example has eight times the soft one.
+        .option("engine.MaxIsolateMemory", "1024MB")
+        .build());
+  }
+
+  /** `UNTRUSTED` lets no lists, maps or buffers of the host through, so values cross as JSON text. */
+  static final Source GLUE = Source.create("js", """
+      (program, text, bytes, names, call, done, failed) => {
+        const host = {};
+        for (const name of names === "" ? [] : names.split(",")) {
+          host[name] = (value) => new Promise((resolve) => call(name, JSON.stringify(value), (answer) => resolve(JSON.parse(answer))));
+        }
+        const fail = (error) => failed(String(error));
+        try {
+          const input = bytes === undefined ? JSON.parse(text) : new Uint8Array(bytes);
+          Promise.resolve(program(input, host)).then((value) => done(JSON.stringify(value) ?? "null"), fail);
+        } catch (error) {
+          fail(error);
+        }
+      }""");
+  static final Source UNDEFINED = Source.create("js", "undefined");
+  static final Source BUFFER = Source.create("js", "(length) => new ArrayBuffer(length)");
+
+  /**
+   * The programs seen before. GraalVM's guide to embedding: "To keep the code cache of a cached source alive between
+   * executing contexts, the application must ensure that the Source object is continually referenced."
+   */
+  static final Map<String, Source> PROGRAMS = new ConcurrentHashMap<>();
+
+  static Source sourceOf(String program) {
+    return PROGRAMS.computeIfAbsent(program, text -> Source.newBuilder("js", "(" + text + ")", "program.js").buildLiteral());
+  }
+
+  record Job(String tenant, String program, JsonElement input, List<String> host, long timeMs) {}
+
+  record Result(JsonElement value, Runnable after) {}
+
+  static final class Failed extends RuntimeException {
+    Failed(String message) {
+      super(message, null, false, false);
+    }
+  }
+
+  static Result run(Job job) {
+    // What happens to a program after its first turn: answers of the service, in the thread that runs it.
+    var turns = new LinkedBlockingQueue<Runnable>();
+    var outcome = new CompletableFuture<String>();
+    Context context = Context.newBuilder("js")
+        .engine(engineOf(job.tenant))
+        .sandbox(SandboxPolicy.UNTRUSTED)
+        .in(new ByteArrayInputStream(new byte[0]))
+        .out(OutputStream.nullOutputStream())
+        .err(OutputStream.nullOutputStream())
+        .allowHostAccess(HostAccess.UNTRUSTED)
+        .option("sandbox.MaxHeapMemory", Work.HEAP_MIB + "MB")
+        .option("sandbox.MaxCPUTime", job.timeMs + "ms")
+        .option("sandbox.MaxThreads", "1")
+        .option("sandbox.MaxASTDepth", "1000")
+        .option("sandbox.MaxOutputStreamSize", "64KB")
+        .option("sandbox.MaxErrorStreamSize", "64KB")
+        .build();
+    boolean ended = false;
+    try {
+      Value program = context.eval(sourceOf(job.program));
+      Value bytes = context.eval(UNDEFINED);
+      if (Work.isBytes(job.input)) bytes = bufferOf(context, Work.bytes(job.input));
+      ProxyExecutable call = arguments -> {
+        Value resolve = arguments[2];
+        resolve.pin();
+        Work.HOST.get(arguments[0].asString()).apply(JsonParser.parseString(arguments[1].asString()))
+            .thenAccept(answer -> turns.add(() -> resolve.executeVoid(answer.toString())));
+        return null;
+      };
+      ProxyExecutable done = arguments -> outcome.complete(arguments[0].asString());
+      ProxyExecutable failed = arguments -> outcome.completeExceptionally(new Failed(arguments[0].asString()));
+      context.eval(GLUE).executeVoid(program, job.input.toString(), bytes, String.join(",", job.host), call, done, failed);
+      while (!outcome.isDone()) {
+        Runnable turn = turns.poll(job.timeMs, TimeUnit.MILLISECONDS);
+        if (turn == null) throw new Failed("no result in time");
+        turn.run();
+      }
+      var result = new Result(JsonParser.parseString(outcome.join()), () -> context.close(true));
+      ended = true;
+      return result;
+    } catch (PolyglotException error) {
+      throw new Failed(error.getMessage());
+    } catch (java.util.concurrent.CompletionException error) {
+      throw new Failed(error.getCause().getMessage());
+    } catch (InterruptedException error) {
+      throw new Failed("interrupted");
+    } finally {
+      if (!ended) context.close(true);
+    }
+  }
+
+  /**
+   * `UNTRUSTED` has one way for bytes: the guest makes a buffer, and the host writes to it, eight bytes a call. Entered
+   * once, so that not every call enters the context.
+   */
+  static Value bufferOf(Context context, byte[] bytes) {
+    Value buffer = context.eval(BUFFER).execute(bytes.length);
+    var from = java.nio.ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+    context.enter();
+    try {
+      for (int at = 0; at < bytes.length; at += 8) buffer.writeBufferLong(ByteOrder.LITTLE_ENDIAN, at, from.getLong(at));
+    } finally {
+      context.leave();
+    }
+    return buffer;
+  }
+
+  // ---- What the harness asks for, as in `service.ts` -----------------------------------------------------------------
+
+  static final long PATIENCE_MS = 10_000;
+  static final long AFTERWARDS_MS = 17_000;
+  static final ExecutorService CALLERS = Executors.newCachedThreadPool(run -> {
+    var thread = new Thread(run);
+    thread.setDaemon(true);
+    return thread;
+  });
+  static final Gson GSON = new Gson();
+
+  /** Milliseconds up to the result. It is checked, and what the run left is put away, once the clock has stopped. */
+  static double time(Job job, JsonElement expected) {
+    long started = System.nanoTime();
+    Result result = run(job);
+    double elapsed = (System.nanoTime() - started) / 1e6;
+    result.after.run();
+    if (!Work.same(result.value, expected)) {
+      throw new IllegalStateException("wrong result: " + result.value + ", not " + expected);
+    }
+    return elapsed;
+  }
+
+  static JsonObject speed(JsonObject command) throws Exception {
+    JsonObject work = command.getAsJsonObject("speed");
+    var answer = new JsonObject();
+    if (work.has("prepared")) {
+      answer.addProperty("cannot", "has no prepared environment");
+      return answer;
+    }
+    boolean newTenant = command.get("newTenant").getAsBoolean();
+    long pauseMs = command.get("pauseMs").getAsLong();
+    int warmUp = command.get("warmUp").getAsInt();
+    long warmUpNs = command.get("warmUpMs").getAsLong() * 1_000_000;
+    int samples = command.get("samples").getAsInt();
+    long begun = System.nanoTime();
+    var each = new ArrayList<Double>();
+    for (int i = 0; each.size() < samples; i++) {
+      boolean counts = i >= warmUp && System.nanoTime() - begun >= warmUpNs;
+      double elapsed = time(Work.job(work, newTenant ? "tenant-" + i : "tenant"), work.get("expected"));
+      if (counts) each.add(elapsed);
+      Thread.sleep(pauseMs);
+    }
+    answer.add("each", GSON.toJsonTree(each));
+    return answer;
+  }
+
+  static JsonObject crowd(JsonObject crowd) throws Exception {
+    int tenants = crowd.get("tenants").getAsInt();
+    int atOnce = crowd.get("atOnce").getAsInt();
+    round(tenants, atOnce, tenants);
+    long started = System.nanoTime();
+    List<Double> each = round(tenants, atOnce, tenants * crowd.get("rounds").getAsInt());
+    var answer = new JsonObject();
+    answer.addProperty("elapsed", (System.nanoTime() - started) / 1e6);
+    answer.add("each", GSON.toJsonTree(each));
+    return answer;
+  }
+
+  static List<Double> round(int tenants, int atOnce, int programs) throws Exception {
+    var started = new AtomicInteger();
+    var callers = new ArrayList<Future<List<Double>>>();
+    for (int i = 0; i < atOnce; i++) {
+      callers.add(CALLERS.submit(() -> {
+        var each = new ArrayList<Double>();
+        for (int mine; (mine = started.getAndIncrement()) < programs; ) {
+          each.add(time(Work.job(Work.SMALL, "tenant-" + mine % tenants), Work.SMALL.get("expected")));
+        }
+        return each;
+      }));
+    }
+    var all = new ArrayList<Double>();
+    for (var caller : callers) all.addAll(caller.get());
+    return all;
+  }
+
+  static JsonObject greedy(JsonObject greedy) throws Exception {
+    Job job = Work.job(Work.SMALL, "neighbour");
+    JsonElement expected = Work.SMALL.get("expected");
+    for (int i = 0; i < 20; i++) time(job, expected);
+    var alone = new ArrayList<Double>();
+    for (int i = 0; i < greedy.get("neighbour").getAsInt(); i++) alone.add(time(job, expected));
+
+    int programs = greedy.get("programs").getAsInt();
+    JsonObject work = greedy.getAsJsonObject("work");
+    var loops = new ArrayList<Future<?>>();
+    for (int i = 0; i < programs; i++) {
+      loops.add(CALLERS.submit(() -> {
+        String how = "it came to its end";
+        try {
+          run(Work.job(work, "greedy"));
+        } catch (Failed error) {
+          how = error.getMessage();
+          if (how.startsWith("Maximum CPU time limit of ")) return;
+        }
+        throw new IllegalStateException("an endless loop did not end by its time limit, but: " + how);
+      }));
+    }
+    var beside = new ArrayList<Double>();
+    do beside.add(time(job, expected));
+    while (!loops.stream().allMatch(Future::isDone));
+    for (var loop : loops) loop.get();
+    var answer = new JsonObject();
+    answer.add("alone", GSON.toJsonTree(alone));
+    answer.add("beside", GSON.toJsonTree(beside));
+    answer.addProperty("refused", 0);
+    answer.addProperty("loopsRefused", 0);
+    return answer;
+  }
+
+  static final List<Future<Double>> held = new ArrayList<>();
+  static int tenantsHeld = 0;
+
+  /** Each time with tenants that have not been there, or once more with the last one. */
+  static JsonObject hold(int count, long settleMs, boolean again) throws Exception {
+    for (int i = 0; i < 3; i++) time(Work.job(Work.SMALL, "tenant"), Work.SMALL.get("expected"));
+    var there = Work.waiting(count);
+    var programs = new ArrayList<Future<Double>>();
+    if (again) tenantsHeld--;
+    for (int i = 0; i < count; i++) {
+      Job job = Work.job(Work.WAITING, "held-" + tenantsHeld++);
+      programs.add(CALLERS.submit(() -> time(job, Work.WAITING.get("expected"))));
+    }
+    held.addAll(programs);
+    while (!there.await(20, TimeUnit.MILLISECONDS)) {
+      // One that has ended already has failed, and says why.
+      for (var program : programs) if (program.isDone()) program.get();
+    }
+    Thread.sleep(settleMs);
+    System.gc();
+    var answer = new JsonObject();
+    answer.addProperty("waiting", count);
+    return answer;
+  }
+
+  static JsonObject letGo(long settleMs) throws Exception {
+    Work.release();
+    for (var program : held) program.get();
+    held.clear();
+    Thread.sleep(settleMs);
+    System.gc();
+    return done();
+  }
+
+  static JsonObject done() {
+    var answer = new JsonObject();
+    answer.addProperty("done", true);
+    return answer;
+  }
+
+  static String words(Future<Double> run, String ok, long patienceMs) throws Exception {
+    try {
+      run.get(patienceMs, TimeUnit.MILLISECONDS);
+      return ok;
+    } catch (TimeoutException error) {
+      return "never finished";
+    } catch (java.util.concurrent.ExecutionException error) {
+      return "failed: " + error.getCause().getMessage();
+    }
+  }
+
+  static JsonObject attack(JsonObject work) throws Exception {
+    var there = Work.waiting(1);
+    Job waiting = Work.job(Work.WAITING, "neighbour");
+    var neighbour = CALLERS.submit(() -> time(new Job("neighbour", waiting.program, waiting.input, waiting.host, 60_000), Work.WAITING.get("expected")));
+    there.await();
+    var answer = new JsonObject();
+    long timeMs = work.get("timeMs").getAsLong();
+    // The whole service stands still if a thread that has nothing to do does not wake.
+    var watching = new AtomicBoolean(true);
+    long begun = System.nanoTime();
+    Future<Long> watch = CALLERS.submit(() -> {
+      long longest = 0;
+      for (long last = begun; ; ) {
+        // Once more after the program has ended, or a stop at the very end would not be seen.
+        boolean more = watching.get();
+        Thread.sleep(1);
+        long now = System.nanoTime();
+        longest = Math.max(longest, now - last);
+        last = now;
+        if (!more) return longest;
+      }
+    });
+    var hostile = CALLERS.submit(() -> run(Work.job(work, "hostile")));
+    try {
+      Result result = hostile.get(timeMs + PATIENCE_MS, TimeUnit.MILLISECONDS);
+      result.after.run();
+      var program = new JsonObject();
+      program.add("value", result.value);
+      answer.add("program", program);
+    } catch (java.util.concurrent.ExecutionException error) {
+      var program = new JsonObject();
+      program.addProperty("failed", String.valueOf(error.getCause().getMessage()));
+      answer.add("program", program);
+    } catch (TimeoutException error) {
+      // No `program`: it did not end.
+    }
+    watching.set(false);
+    long longest = watch.get();
+    long ended = System.nanoTime();
+    var next = CALLERS.submit(() -> time(Work.job(Work.SMALL, "next"), Work.SMALL.get("expected")));
+    answer.addProperty("next", words(next, "ran", PATIENCE_MS));
+    say(calm());
+    Thread.sleep(Math.max(0, AFTERWARDS_MS - (System.nanoTime() - ended) / 1_000_000));
+    Work.release();
+    answer.addProperty("neighbour", words(neighbour, "finished", PATIENCE_MS));
+    answer.addProperty("stoodStill", longest > 1_000_000_000L);
+    return answer;
+  }
+
+  static JsonObject calm() {
+    var answer = new JsonObject();
+    answer.addProperty("calm", true);
+    return answer;
+  }
+
+  static synchronized void say(JsonObject answer) {
+    System.out.println(answer);
+    System.out.flush();
+  }
+
+  static JsonObject carryOut(JsonObject command) throws Exception {
+    if (command.has("speed")) return speed(command);
+    if (command.has("crowd")) return crowd(command.getAsJsonObject("crowd"));
+    if (command.has("greedy")) return greedy(command.getAsJsonObject("greedy"));
+    if (command.has("hold")) return hold(command.get("hold").getAsInt(), command.get("settleMs").getAsLong(), command.has("again"));
+    if (command.has("release")) return letGo(command.get("settleMs").getAsLong());
+    return attack(command.getAsJsonObject("attack"));
+  }
+
+  public static void main(String[] arguments) throws Exception {
+    var lines = new BufferedReader(new InputStreamReader(System.in));
+    // First what `work.ts` has, so that nothing of it is written down twice.
+    Work.take(JsonParser.parseString(lines.readLine()).getAsJsonObject());
+    for (String line; (line = lines.readLine()) != null; ) say(carryOut(JsonParser.parseString(line).getAsJsonObject()));
+    System.exit(0);
+  }
+
+  /** The programs of `work.ts`, and the service's own functions. */
+  static final class Work {
+    static int HEAP_MIB;
+    static JsonObject SMALL;
+    static JsonObject WAITING;
+
+    static void take(JsonObject work) {
+      HEAP_MIB = work.get("heapMib").getAsInt();
+      SMALL = work.getAsJsonObject("small");
+      WAITING = work.getAsJsonObject("waiting");
+    }
+
+    private static volatile CountDownLatch there = new CountDownLatch(0);
+    private static volatile CompletableFuture<JsonElement> released = new CompletableFuture<>();
+
+    /** Is down once so many programs wait. */
+    static CountDownLatch waiting(int count) {
+      released = new CompletableFuture<>();
+      return there = new CountDownLatch(count);
+    }
+
+    static void release() {
+      released.complete(JsonNull.INSTANCE);
+    }
+
+    static final Map<String, Function<JsonElement, CompletableFuture<JsonElement>>> HOST = Map.of(
+        "next", value -> CompletableFuture.completedFuture(new JsonPrimitive(value.getAsInt() + 1)),
+        "wait", value -> {
+          var answer = released;
+          there.countDown();
+          return answer;
+        });
+
+    static Job job(JsonObject work, String tenant) {
+      var host = new ArrayList<String>();
+      for (JsonElement name : work.getAsJsonArray("host")) host.add(name.getAsString());
+      JsonElement input = work.has("input") ? work.get("input") : JsonNull.INSTANCE;
+      return new Job(tenant, work.get("program").getAsString(), input, host, work.get("timeMs").getAsLong());
+    }
+
+    static boolean isBytes(JsonElement input) {
+      return input.isJsonObject() && input.getAsJsonObject().has("bytes");
+    }
+
+    private static final Map<Integer, byte[]> BYTES = new ConcurrentHashMap<>();
+
+    static byte[] bytes(JsonElement input) {
+      return BYTES.computeIfAbsent(input.getAsJsonObject().get("bytes").getAsInt(), length -> {
+        var bytes = new byte[length];
+        Arrays.fill(bytes, (byte) 7);
+        return bytes;
+      });
+    }
+
+    /** Gson keeps `1` and `1.0` apart, and JavaScript does not. */
+    static boolean same(JsonElement a, JsonElement b) {
+      if (a instanceof JsonPrimitive x && b instanceof JsonPrimitive y && x.isNumber() && y.isNumber()) {
+        return x.getAsDouble() == y.getAsDouble();
+      }
+      if (a instanceof JsonArray x && b instanceof JsonArray y) {
+        if (x.size() != y.size()) return false;
+        for (int i = 0; i < x.size(); i++) if (!same(x.get(i), y.get(i))) return false;
+        return true;
+      }
+      if (a instanceof JsonObject x && b instanceof JsonObject y) {
+        if (!x.keySet().equals(y.keySet())) return false;
+        for (String key : x.keySet()) if (!same(x.get(key), y.get(key))) return false;
+        return true;
+      }
+      return a.equals(b);
+    }
+  }
+}

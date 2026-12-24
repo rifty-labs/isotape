@@ -1,0 +1,74 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { newQuickJSWASMModule, newVariant, RELEASE_SYNC, type QuickJSHandle, type QuickJSWASMModule } from "quickjs-emscripten";
+import type { Candidate } from "../candidate.ts";
+import { HEAP_MIB } from "../work.ts";
+
+/**
+ * A runtime of its own for each program, as its README shows. "If you need strictest possible isolation guarantees, you
+ * may create a separate QuickJSWASMModule": each tenant has one. Its types describe `wasmModule`, which spares
+ * compiling the same engine for each of them. It runs in the service's own thread.
+ */
+export async function open(): Promise<Candidate> {
+  const file = fileURLToPath(import.meta.resolve("@jitl/quickjs-wasmfile-release-sync/wasm"));
+  const engine = newVariant(RELEASE_SYNC, { wasmModule: await WebAssembly.compile(await readFile(file)) });
+  const modules = new Map<string, Promise<QuickJSWASMModule>>();
+  return {
+    async run({ tenant, program, input, host, timeMs }) {
+      let made = modules.get(tenant);
+      if (!made) modules.set(tenant, (made = newQuickJSWASMModule(engine)));
+      const runtime = (await made).newRuntime();
+      runtime.setMemoryLimit(HEAP_MIB * 1024 * 1024);
+      // The number of its README. Without a limit, endless recursion leaves a runtime that cannot be disposed.
+      runtime.setMaxStackSize(1024 * 320);
+      const vm = runtime.newContext();
+      const after = () => {
+        vm.dispose();
+        runtime.dispose();
+      };
+      // Numbers as in its README. There is no call that takes any value of the service, so all but bytes cross as JSON.
+      const into = (value: unknown) =>
+        typeof value === "number" ? vm.newNumber(value) : vm.unwrapResult(vm.evalCode(`(${JSON.stringify(value)})`));
+      const handles: QuickJSHandle[] = [];
+      const keep = (handle: QuickJSHandle) => (handles.push(handle), handle);
+      try {
+        const functions = keep(vm.newObject());
+        for (const [name, call] of Object.entries(host)) {
+          const made = vm.newFunction(name, (value) => {
+            const promise = vm.newPromise();
+            call(vm.dump(value)).then((answer) => {
+              if (!vm.alive) return;
+              into(answer).consume((handle) => promise.resolve(handle));
+            });
+            promise.settled.then(() => runtime.alive && runtime.executePendingJobs());
+            return promise.handle;
+          });
+          made.consume((handle) => vm.setProp(functions, name, handle));
+        }
+        let given: QuickJSHandle;
+        if (input instanceof Uint8Array) {
+          const buffer = keep(vm.newArrayBuffer(input.buffer as ArrayBuffer));
+          const view = keep(vm.unwrapResult(vm.evalCode("(buffer) => new Uint8Array(buffer)")));
+          given = keep(vm.unwrapResult(vm.callFunction(view, vm.undefined, buffer)));
+        } else {
+          given = keep(into(input));
+        }
+        const deadline = Date.now() + timeMs;
+        runtime.setInterruptHandler(() => Date.now() > deadline);
+        const main = keep(vm.unwrapResult(vm.evalCode(`(${program})`)));
+        const returned = keep(vm.unwrapResult(vm.callFunction(main, vm.undefined, given, functions)));
+        const settling = vm.resolvePromise(returned);
+        runtime.executePendingJobs();
+        const value = keep(vm.unwrapResult(await settling));
+        const result = vm.dump(value);
+        for (const handle of handles) handle.dispose();
+        return { value: result, after };
+      } catch (error) {
+        for (const handle of handles) if (handle.alive) handle.dispose();
+        after();
+        throw error;
+      }
+    },
+    close: async () => {},
+  };
+}

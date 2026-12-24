@@ -1,0 +1,51 @@
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import type { Candidate } from "../candidate.ts";
+import { HEAP_MIB } from "../work.ts";
+
+const DENO = fileURLToPath(import.meta.resolve("@deno/linux-x64-glibc/deno"));
+const INSIDE = fileURLToPath(new URL("../inside/deno.js", import.meta.url));
+const FLAGS = ["run", "--no-prompt", "--no-remote", "--no-npm", "--no-config", "--no-lock", `--v8-flags=--max-old-space-size=${HEAP_MIB}`];
+
+/**
+ * A process for each program, without any permission. Deno has no limit of time: a timer ends the process, and counts
+ * from when the program starts, not from when Deno does. It has no way to call the service either: the harness brings
+ * calls and values over the process's pipes.
+ */
+export const open = (): Candidate => ({
+  run: ({ program, input, host, timeMs }) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(DENO, [...FLAGS, INSIDE], {
+        env: { DENO_DIR: join(process.env.XDG_CACHE_HOME!, "deno"), DENO_NO_UPDATE_CHECK: "1", NO_COLOR: "1" },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let timer: NodeJS.Timeout | undefined;
+      let late = false;
+      let notes = "";
+      child.stderr.on("data", (chunk) => (notes = (notes + chunk).slice(0, 4000)));
+      child.stdin.on("error", () => {});
+      const bytes = input instanceof Uint8Array;
+      child.stdin.write(`${JSON.stringify({ program, host: Object.keys(host), ...(bytes ? { bytes: input.length } : { input }) })}\n`);
+      if (bytes) child.stdin.write(input);
+      createInterface({ input: child.stdout }).on("line", async (line) => {
+        const message = JSON.parse(line) as { started: true } | { value: unknown } | { failed: string } | { call: number; name: string; with: unknown };
+        if ("started" in message) {
+          timer ??= setTimeout(() => (late = child.kill("SIGKILL")), timeMs);
+        } else if ("call" in message) {
+          child.stdin.write(`${JSON.stringify({ answer: message.call, value: await host[message.name]!(message.with) })}\n`);
+        } else if ("failed" in message) reject(new Error(message.failed));
+        else resolve({ value: message.value });
+      });
+      child.on("error", reject);
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        if (late) return reject(new Error("terminated by the timer"));
+        const lines = notes.split("\n").map((line) => line.replace(/^[\s#]+/, ""));
+        const why = lines.find((line) => line.startsWith("Fatal JavaScript")) ?? lines.find((line) => /fatal|error/i.test(line));
+        reject(new Error(`its process ended: ${signal ?? code}${why ? `, ${why}` : ""}`));
+      });
+    }),
+  close: async () => {},
+});
