@@ -73,6 +73,11 @@ export interface Step<R, P> {
   readonly instead: P | undefined;
 }
 
+/** Whether a run that may start has a place whatever the others do: each busy process has a run, so one is idle. */
+function hasAlwaysPlace({ maxRuns, maxProcesses }: Rules): boolean {
+  return maxProcesses > maxRuns;
+}
+
 /** What a run takes of the heap of its process. */
 export function heapOf({ request }: Work): number {
   return request.limits.heapMiB + HEAP_MARGIN_MIB;
@@ -186,7 +191,8 @@ export function domainOf(tenant: string, { shared }: Rules): string {
  * - one that needs a process gets the place of an idle one. If none is idle, it is promised a busy one, which gets
  *   no new runs until it is idle. Otherwise tenants that always have a next run would keep theirs for ever;
  * - but not one that still has runs in a process that is leaving: if there may be no more processes, it waits for the
- *   end of that, or a tenant with programs that do not stop would take the places of all others, one after another;
+ *   end of that, or a tenant with programs that do not stop would take the places of all others, one after another.
+ *   A worn-out process may go on for as long as its runs may, so where there is always a place nobody waits for that;
  * - in a shared process, one that waits for heap holds back all behind it, or it might wait for ever.
  *
  * However many tenants wait, it looks only at those that have a run at work or a process, at one more for each
@@ -269,8 +275,7 @@ export function toMakeRoom<R extends Work, P extends Place>(
   { line, tenants, open }: Waiting<R, P>,
   processes: Iterable<P> & { readonly size: number },
 ): P[] {
-  // Each busy process has a run. With more processes than runs there is always a place.
-  if (rules.maxProcesses > rules.maxRuns || line.size === 0 || processes.size < rules.maxProcesses) return [];
+  if (hasAlwaysPlace(rules) || line.size === 0 || processes.size < rules.maxProcesses) return [];
   if (rules.shared && open.get("") !== undefined) return [];
   let places = 0;
   /** Those that come free, and are for nobody yet. */
@@ -387,7 +392,7 @@ function roomOf<R extends Work, P extends Place>(
     // Another one has its place already.
     if (process.successor !== undefined) continue;
     const { domain, idle, isLeaving, isEnding } = process;
-    if (isLeaving && !isEnding) leaving.add(domain);
+    if (isLeaving && !isEnding && !(process.isWornOut && hasAlwaysPlace(rules))) leaving.add(domain);
     const owner = rules.shared || (open.get(domain) ?? process) !== process ? undefined : tenants.get(domain);
     others.push({
       process,

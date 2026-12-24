@@ -121,7 +121,7 @@ class Round {
 
   /** Those with a run that waits, the longest first, with that run. */
   tenants(): Asks[] {
-    const { shared, maxRunsPerTenant, maxProcesses } = this.rules;
+    const { shared, maxRuns, maxRunsPerTenant, maxProcesses } = this.rules;
     const places = this.processes.filter(({ successor }) => successor === undefined);
     const all: Asks[] = [];
     for (const [name, waits] of this.waits) {
@@ -129,7 +129,9 @@ class Round {
       const domain = shared ? "" : name;
       const process = this.processes.find((one) => one.domain === domain && !one.isLeaving);
       const isAtMost = this.running(name) >= maxRunsPerTenant;
-      const waitsForOwn = places.some((one) => one.domain === domain && one.isLeaving && !one.idle && !one.isEnding);
+      const waitsForOwn = places.some(
+        (one) => one.domain === domain && one.isLeaving && !one.idle && !one.isEnding && !(one.isWornOut && maxProcesses > maxRuns),
+      );
       const isFull = places.length >= maxProcesses;
       const fits = process === undefined || process.heapMiB + heapOf(run) <= HEAP;
       const needsProcess = process === undefined && isFull && !isAtMost && !waitsForOwn;
@@ -664,6 +666,24 @@ test("an idle process is no place for others if its own tenant is ahead, and wai
     for (const tenant of [first, second]) if (tenant !== undefined) round.come(tenant);
     round.settle();
     assert.equal(all[0]!.leavingSince, since);
+  }
+});
+
+test("a tenant whose process is worn out gets the place of an idle one, if there is always a place for all", () => {
+  for (const [maxRuns, starts] of [[2, true], [3, false]] as const) {
+    const rules = { maxRuns, maxRunsPerTenant: 2, maxProcesses: 3, shared: false };
+    const { round, all } = wornOut(rules, [[["a", 50_000]]], []);
+    for (const tenant of ["b", "c"]) {
+      const idle = new Process(tenant, 0, 0);
+      idle.isReady = true;
+      round.processes.push(idle);
+      round.turns.open.set(tenant, idle);
+    }
+    round.come("a");
+    round.settle();
+    // Else it could take the places of all others, one after another, and each would have to wait for 10 seconds.
+    assert.equal(round.started > 0 || round.waiting.length === 0, starts);
+    assert.equal(all[0]!.leavingSince, Infinity);
   }
 });
 

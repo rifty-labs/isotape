@@ -100,7 +100,8 @@ export interface IsotapeOptions {
   that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
   wait too; only one that has just been started still takes runs until it is ready. While `maxProcesses` exist, a tenant
   that needs a new process because of a [program that does not stop](#limits), or because the old one is
-  [worn out](#placement), waits until the old one has ended, and no process of another tenant makes room for it.
+  [worn out](#placement), waits until the old one has ended, and no process of another tenant makes room for it. With
+  `maxProcesses` above `maxRuns`, as by default, there is always a place, and it does not wait for a worn-out one.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
