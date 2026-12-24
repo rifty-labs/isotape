@@ -82,6 +82,8 @@ export interface Rules {
   readonly maxProcesses: number;
   /** Whether all tenants have the same processes. */
   readonly shared: boolean;
+  /** Another one than `MOST_WITHOUT_ROOM` is for tests. */
+  readonly mostWithoutRoom?: number;
 }
 
 /** A process that takes no new runs until the next one of this tenant has room there. */
@@ -346,6 +348,7 @@ export function nextStep<R extends Work, P extends Place>(
   // In processes of all: no run that takes as much as this has room in any, and so many were found to have none.
   let tooMuch = Infinity;
   let withoutRoom = 0;
+  const { mostWithoutRoom = MOST_WITHOUT_ROOM } = rules;
   for (const tenant of waiting.line) {
     if (tenant.running >= rules.maxRunsPerTenant) continue;
     const next = tenant.next!;
@@ -373,7 +376,7 @@ export function nextStep<R extends Work, P extends Place>(
       if (isDue(rules, waiting, tenant)) return { keep: { tenant, process: firstWithRoom(waiting, heapOf(next)) } };
       // Not before the one that a process is kept for: nobody else gets that, so all could wait for ever. Nobody comes to be
       // ahead of it, so there are few more: those that had a run at work when it was their turn to be looked at.
-      if (++withoutRoom >= MOST_WITHOUT_ROOM && !(waiting.kept !== undefined && waiting.kept.tenant.turn > tenant.turn)) break;
+      if (++withoutRoom >= mostWithoutRoom && !(waiting.kept !== undefined && waiting.kept.tenant.turn > tenant.turn)) break;
       continue;
     }
     let other = room.others.next().value;

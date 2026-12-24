@@ -1228,7 +1228,8 @@ next `input`.
     turn of the next. So with several tenants whose runs are large, the last one waits for all before it.
     These are starts and not time. Where runs take milliseconds, `maxRuns` of them are soon over, and the process may then be kept until the
     longest run in it ends. So with `maxProcesses: 1`, a tenant that always has one large run waiting can keep the short runs of all others
-    waiting for most of the time. Where that matters, let `maxProcesses` be as high as `maxRuns`, or keep `heapMiB` of all runs small.
+    waiting for most of the time. Where that matters, let `maxProcesses` be as high as `maxRuns`, or keep `heapMiB` of all runs small
+    ([#234](https://github.com/rifty-labs/isotape/issues/234)).
 
   A run that has room goes past 100 tenants whose next runs have none, and not past more: isotape looks at no more of them at a time. Behind
   more it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one

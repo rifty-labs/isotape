@@ -154,6 +154,8 @@ class Round {
       maxRunsPerTenant: 1 + random.below(3),
       maxProcesses: 1 + random.below(5),
       shared: random.below(3) === 0,
+      // Here come few tenants. So it is less than it is for users, or no round would see what those behind it get.
+      mostWithoutRoom: random.pick([1, 2, 100]),
     };
     this.often = random.pick([600, 3000, 12_000]);
     this.isUnderAttack = random.below(4) === 0;
@@ -185,8 +187,15 @@ class Round {
       all.push({ name, waits, run, isAlone, process, isAtMost, needsProcess, fits, isBehind: false });
     }
     all.sort((a, b) => a.waits.since - b.waits.since);
-    // Runs that have room go past those that have none.
-    if (shared) return all;
+    if (shared) {
+      // Runs that have room go past so many that have none. Only those ahead of the one that a process is kept for go past more.
+      const without = all.filter((asks) => !asks.isAlone && asks.needsProcess);
+      const last = without[(this.rules.mostWithoutRoom ?? MOST_WITHOUT_ROOM) - 1];
+      const kept = this.turns.kept?.tenant.name;
+      const until = Math.max(last === undefined ? Infinity : all.indexOf(last), all.findIndex(({ name }) => name === kept));
+      for (const asks of all.slice(until + 1)) asks.isBehind = true;
+      return all;
+    }
     // One that gets a process of its own waits for its turn as well: behind one for whom no process is left.
     const owners = this.owners(all);
     const last = all.findIndex((asks) => asks.needsProcess && !asks.isAlone && this.candidates(asks, owners).length === 0);
@@ -305,7 +314,7 @@ class Round {
         if (isBeside) assert.equal(this.reason(asks, owners), "", "one that waits for longer could go beside its first");
       }
       if (step === undefined && this.rules.shared) {
-        const due = tenants.find((asks) => !asks.isAlone && !asks.isAtMost && this.isDue(asks));
+        const due = tenants.find((asks) => !asks.isAlone && !asks.isAtMost && !asks.isBehind && this.isDue(asks));
         return assert.ok(this.turns.kept !== undefined || due === undefined, `${due?.name} has waited long enough, and no process is kept`);
       }
       if (step === undefined) return this.checkPromise(tenants.find(({ needsProcess }) => needsProcess), owners);
@@ -376,6 +385,7 @@ class Round {
     const asks = tenants.find(({ name }) => name === tenant.name);
     assert.ok(asks !== undefined && tenant.next === asks.run, "a later run of a tenant goes first");
     assert.ok(!asks.isAtMost, "a tenant is over its maximum");
+    assert.ok(!asks.isBehind, "a run goes past more that wait than it may");
     assert.ok(asks.fits, "its process has no heap left for it");
     const { process } = asks;
     assert.equal(to, process, "a run goes to another process than its own, or than the oldest with room");
@@ -713,7 +723,10 @@ interface Asks {
   readonly needsProcess: boolean;
   /** Whether its process has heap for it. */
   readonly fits: boolean;
-  /** Whether no process is left for one that waits for longer, and this one is to have one of its own. */
+  /**
+   * Whether no process is left for one that waits for longer, and this one is to have one of its own. In processes of all:
+   * whether too many ahead of it have no room.
+   */
   isBehind: boolean;
 }
 
