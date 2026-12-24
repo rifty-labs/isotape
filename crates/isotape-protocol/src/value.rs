@@ -436,6 +436,7 @@ impl<S: Source> Encoder<'_, S> {
         const LARGE: usize = 1 << 20;
         /// More than a tag, a number, a byte to an even offset and [`ENDED_TAIL`] take.
         const HEAD: usize = 32;
+        const _: () = assert!(HEAD > 1 + 5 + 1 + ENDED_TAIL);
         /// For small values that follow a large one. Without it the first of them would double the message.
         const SPARE: usize = 1024;
         let next = content + HEAD;

@@ -357,7 +357,7 @@ pub struct Usage {
 #[derive(Debug)]
 pub struct Ended<'a> {
     body: &'a mut Vec<u8>,
-    /// How many host calls were never sent. `None` if the thread of the program goes on: nobody can say it then.
+    /// How many host calls were never sent. `None` if the thread of the program is not back: nobody can count them then.
     calls_not_sent: Option<u32>,
 }
 
@@ -427,11 +427,11 @@ impl<'a> Ended<'a> {
     }
 
     /// Host calls of the program that were never sent, because they still waited for room when it ended. Without
-    /// this: none.
+    /// this: none. After [`staying`](Self::staying) it changes nothing: nobody can count them then.
     #[must_use]
     pub fn calls_not_sent(self, calls: u32) -> Self {
         Self {
-            calls_not_sent: Some(calls),
+            calls_not_sent: self.calls_not_sent.map(|_| calls),
             ..self
         }
     }

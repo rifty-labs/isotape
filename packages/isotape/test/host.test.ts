@@ -315,12 +315,16 @@ test("`callsNotSent` is a number after every end but one that nobody could count
   assert.deepEqual(await seen(run("a")), ["ok", 0]);
   // By processor time, which a thread that waits for a busy machine does not use: so the calls come first.
   assert.deepEqual(await seen(ends("for (;;);", { limits: { cpuMs: 100 } })), ["limit", 3]);
-  const host = { wait: (i: unknown) => (i === 2 && controller.abort(), new Promise(() => {})) };
-  assert.deepEqual(await seen(ends("await all[0]", { host, signal: controller.signal })), ["cancelled", 3]);
+  // The third goes out for the answer to the second, so all five have been made then.
+  const host = { wait: (i: unknown) => (i === 2 ? i : (i === 3 && controller.abort(), new Promise(() => {}))) };
+  assert.deepEqual(await seen(ends("await all[0]", { host, signal: controller.signal })), ["cancelled", 2]);
   assert.deepEqual(await seen(run("a", { signal: controller.signal })), ["cancelled", 0], "it never began");
   // V8 looks for no stop in here.
   const goesOn = ends("[].indexOf.call({ length: 2 ** 53 - 1 }, 1)", { limits: { cpuMs: 100 } });
   assert.deepEqual(await seen(goesOn), ["limit", undefined]);
+  // V8 finds no memory in here, and its thread cannot go on.
+  const isFull = ends("'a'.repeat(2 ** 28).split('')", { limits: { heapMiB: 64 } });
+  assert.deepEqual(await seen(isFull), ["limit", undefined]);
 });
 
 test("a function that comes with the end may throw, cancel its run, start one or close: the end stands", time, async (t) => {

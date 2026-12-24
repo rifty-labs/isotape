@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use isotape_protocol::Usage;
 
+use crate::counts;
 use crate::heap::Hold;
 use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
@@ -169,6 +170,8 @@ pub(crate) struct Finish {
     pub(crate) thrown: Option<GuestError>,
     /// `None` if no guest code has run.
     pub(crate) usage: Option<Usage>,
+    /// Host calls that still waited for room. Only the thread of the program can count them, and does it last.
+    pub(crate) calls_not_sent: u32,
 }
 
 impl Finish {
@@ -219,6 +222,12 @@ impl Control {
     pub(crate) fn new(wall_time: Duration, cpu_time: Duration, memory: Account) -> Self {
         /// About 136 years. The clock can count that far from now.
         const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
+        let news = Condvar::new();
+        // Its first use takes memory there. Under our lock the program could be lost for that, and the lock
+        // with it.
+        if cfg!(target_os = "macos") {
+            news.notify_all();
+        }
         Self {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
@@ -226,7 +235,7 @@ impl Control {
             grace: Grace::USUAL,
             worked: Worked::default(),
             state: Mutex::default(),
-            news: Condvar::new(),
+            news,
             is_stopped: AtomicBool::new(false),
         }
     }
@@ -244,6 +253,8 @@ impl Control {
     /// of it may run.
     pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Option<Instant> {
         let clock = ThreadClock::of_this_thread();
+        // Uses the lock in the handle once before it is used under ours: see `new`.
+        isolate.is_execution_terminating();
         let mut state = self.lock();
         if !matches!(state.phase, Phase::Running) || self.memory.is_over() {
             return None;
@@ -443,6 +454,7 @@ impl Control {
         let mut state = self.lock();
         if matches!(state.phase, Phase::Running) {
             state.answers.extend(answers);
+            counts::answers_are_handed();
             // Before that the program would wake to find the lock taken, and sleep once more.
             drop(state);
             self.news.notify_all();
@@ -491,6 +503,7 @@ impl State {
                 wall_ms: ms(wall),
                 cpu_ms: ms(cpu),
             }),
+            calls_not_sent: 0,
         }
     }
 }
@@ -560,6 +573,34 @@ mod tests {
         assert_eq!(control.finish().unwrap().stopped, None);
         control.stop(Stop::Cancelled);
         assert!(!control.is_stopped());
+    }
+
+    /// Lost while it holds the lock, a program would keep it, and the watchdog and whoever cancels would
+    /// wait for ever. If this fails, the process aborts; with `--nocapture` it says `out-of-memory: outside
+    /// any program`.
+    #[test]
+    fn a_run_takes_no_memory_while_it_holds_its_lock() {
+        crate::engine::start(crate::engine::abort);
+        // Each has a `Condvar` that nobody has used, and V8's handle a `Mutex`. The first use of ours may
+        // take memory: nobody waits for it then.
+        let (waits, stops, fails) = (endless(), endless(), endless());
+        drop(waits.lock());
+        let isolates = [&stops, &fails].map(|control| {
+            let isolate = crate::counts::isolate(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            isolate
+        });
+        crate::malloc::without_room(&waits.memory, || {
+            waits.wait(Some(Instant::now() + Duration::from_millis(1)));
+        });
+        crate::malloc::without_room(&stops.memory, || {
+            stops.stop_in(&mut stops.lock(), Stop::Cancelled, Instant::now());
+        });
+        let thrown = GuestError::ours("Error", "thrown".into());
+        crate::malloc::without_room(&fails.memory, || fails.fail(thrown));
+        assert!(stops.is_stopped() && fails.is_stopped());
+        // The last one made goes first.
+        isolates.into_iter().rev().for_each(drop);
     }
 
     #[test]

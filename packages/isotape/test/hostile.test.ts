@@ -1,5 +1,6 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -386,6 +387,44 @@ test("a process that is leaving for a program that goes on has 10 seconds from t
   await gone;
 });
 
+// One that was taken over could else hold the place of another tenant for twice as long.
+test("a process gains no time for a program that goes on by saying late that it is leaving", time, async (t) => {
+  const { worker, run, gone } = lone(t, "goes on", { limits: { wallMs: 100_000 } });
+  assert.equal((await run.result).status, "limit");
+  const beside = new Run(run.request, 1);
+  beside.process = worker;
+  worker.start(beside);
+  await until(() => beside.start?.sent === true);
+  worker.cancel(beside);
+  await until(() => worker.isLeaving);
+  const { staying, leavingSince } = worker.state;
+  for (const [id, one] of staying) staying.set(id, { ...one, since: leavingSince - 9_900 });
+  for (const ms of [5_200, 5_800]) worker.check(leavingSince + ms);
+  assert.equal(worker.isEnding, true);
+  await gone;
+});
+
+test("a run that waits for a program to be gone keeps the service alive, and nothing does after that", time, () => {
+  const script = `
+    import { workerBinary } from "../src/binary.ts";
+    import { readPoolOptions, readRunOptions } from "../src/options.ts";
+    import { Pool } from "../src/pool.ts";
+    import { Starter } from "../src/starter.ts";
+    const pool = new Pool(readPoolOptions({ maxRunsPerTenant: 1 }), new Starter(workerBinary(), process.argv[1]));
+    const run = () => pool.run(readRunOptions({ tenant: "a", code: "" }));
+    console.log((await run()).status);
+    // Later than the process has nothing to run any more.
+    await new Promise((resolve) => setImmediate(resolve));
+    console.log((await run()).status);
+  `;
+  const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script, attacker("is late")], {
+    encoding: "utf8",
+    cwd: import.meta.dirname,
+    timeout: 10_000,
+  });
+  assert.deepEqual({ stdout, status }, { stdout: "limit\nok\n", status: 0 });
+});
+
 test("a program that goes on takes a place of its tenant until its thread is back, and none from the others", time, async (t) => {
   const pool = new Pool(readPoolOptions({ maxRuns: 2, maxRunsPerTenant: 2 }), starterOf("comes back"));
   t.after(async () => {
@@ -477,7 +516,8 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
 for (const attack of ["worn out", "goes on"]) {
   for (const how of ["dead", "silent"]) {
     test(`a starter that is ${how} ends a process as well whose program ${attack === "goes on" ? attack : "wore it out"}`, time, async (t) => {
-      const pool = new Pool(readPoolOptions({ maxProcesses: 2, maxRuns: 3, maxRunsPerTenant: 2 }), starterOf(attack));
+      const own = starterOf(attack);
+      const pool = new Pool(readPoolOptions({ maxProcesses: 2, maxRuns: 3, maxRunsPerTenant: 2 }), own);
       const all = () => [...pool.state.processes];
       t.after(async () => {
         const closed = pool.close(true);
@@ -493,7 +533,8 @@ for (const attack of ["worn out", "goes on"]) {
       const second = run("a");
       await until(() => all().every(({ isReady, runs }) => isReady && [...runs].every(({ start }) => start?.sent)));
       const old = all();
-      const [starter] = starters();
+      // Of this pool: one of a test before could still be about to end.
+      const starter = own.pid;
       if (how === "silent") {
         process.kill(starter!, "SIGSTOP");
         t.after(() => starters().includes(starter!) && process.kill(starter!, "SIGKILL"));
@@ -511,7 +552,8 @@ for (const attack of ["worn out", "goes on"]) {
       void run("a").catch(() => {});
       void run("a").catch(() => {});
       await until(() => all().length > 0 && all().every(({ isReady }) => isReady));
-      assert.notEqual(starters()[0], starter);
+      assert.equal(pool.state.turns.tenants.get("a")!.running, 2);
+      assert.notEqual(own.pid, starter);
     });
   }
 }

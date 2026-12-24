@@ -19,7 +19,7 @@ use isotape_protocol::{
     SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
 };
 
-use isotape_sandbox::{Closed, close_inherited};
+use isotape_sandbox::{close_inherited, lock_down};
 
 use crate::calls::{Calls, Late};
 use crate::end::{end, exit, get_ready, say_lost};
@@ -113,9 +113,6 @@ impl Outlet for Line {
     }
 }
 
-/// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
-pub type Lock = unsafe fn(Closed) -> Result<(), isotape_sandbox::Unavailable>;
-
 /// What the service wants the process for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum For {
@@ -139,7 +136,7 @@ impl For {
     }
 }
 
-pub fn serve(lock_down: Lock, whom: For) -> ! {
+pub fn serve(whom: For) -> ! {
     allow_reports();
     get_ready();
     std::panic::set_hook(Box::new(|panic| {
@@ -537,10 +534,13 @@ mod tests {
 
     use super::*;
 
+    /// Hears the end of a run, and nothing in place of it for each call.
     struct End(mpsc::Sender<Vec<u8>>);
 
     impl Outlet for End {
-        fn call(&self, _: u32, _: &mut Vec<u8>) {}
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            self.0.send(Vec::new()).unwrap();
+        }
         fn leaving(&self, _: Lost) {}
         fn worn_out(&self) {}
         fn ended(&self, body: Vec<u8>) {
@@ -566,6 +566,35 @@ mod tests {
             }
         }
         Arc::new(ended[at..at + length].to_vec())
+    }
+
+    /// So a program wakes once for them. What it does with them is the same either way, so only the count
+    /// shows it. That is of the whole process: no other test here gives answers.
+    #[test]
+    fn a_run_is_handed_all_its_answers_at_once() {
+        let nowhere = File::options().write(true).open("/dev/null").unwrap();
+        let worker = Worker::new(thread::current(), Outbox::new(nowhere));
+        let (sender, said) = mpsc::channel();
+        for id in [1, 2] {
+            let code = "export default async (_, { ask }) => {
+                          await Promise.allSettled([ask(), ask(), ask()]);
+                        }";
+            let program = Program::new(code).host_function("ask");
+            let run = isotape_core::start(program, End(sender.clone())).unwrap();
+            worker.lock().runs.insert(id, run);
+        }
+        for _ in 0..6 {
+            assert_eq!(said.recv().unwrap(), [], "a call");
+        }
+        let of_both = |call| [1, 2].map(|run| (run, call, Answer::Failed));
+        let mut answers = [1, 2, 3].into_iter().flat_map(of_both).collect();
+        let before = isotape_core::counts().answers_handed;
+        give(&worker, &mut answers);
+        let handed = isotape_core::counts().answers_handed - before;
+        assert_eq!(handed, 2, "once for each run");
+        for _ in 0..2 {
+            assert_eq!(said.recv().unwrap()[0], 0, "finished");
+        }
     }
 
     #[test]

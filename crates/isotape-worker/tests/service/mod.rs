@@ -117,46 +117,8 @@ impl<'a> Job<'a> {
     }
 }
 
-/// Whether isotape has a sandbox for this system.
-pub const HAS_SANDBOX: bool = cfg!(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-));
-
-/// The worker the tests run in: the real one, but where isotape has no sandbox it refuses, see
-/// `without_the_lock_nothing_runs`.
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
-#[cfg(all(
-    not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    )),
-    feature = "unlocked-for-tests"
-))]
-const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker-unlocked");
-#[cfg(all(
-    not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    )),
-    not(feature = "unlocked-for-tests")
-))]
-compile_error!(
-    "isotape has no sandbox here: `cargo test --features isotape-worker/unlocked-for-tests`"
-);
-
-/// What that worker says first if there is no lock on it.
-const UNLOCKED: &str = "isotape: THIS WORKER HAS NO SANDBOX. It is only for isotape's own tests: \
-                        never give it a program you do not trust\n";
-
 pub struct Service {
     child: Child,
-    /// It has to say so.
-    is_unlocked: bool,
     input: Option<ChildStdin>,
     /// What [`Self::at_once`] collects.
     together: Option<Vec<u8>>,
@@ -208,11 +170,7 @@ impl End {
 }
 
 pub fn command() -> Command {
-    command_for(WORKER)
-}
-
-pub fn command_for(worker: &str) -> Command {
-    let mut command = Command::new(worker);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_isotape-worker"));
     command
         .arg("serve")
         .env_clear()
@@ -268,7 +226,6 @@ impl Service {
         stdout: Stdio,
         output: impl FnOnce(Option<ChildStdout>) -> R,
     ) -> Self {
-        let is_unlocked = !HAS_SANDBOX && command.get_program() == WORKER;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(stdout)
@@ -302,7 +259,6 @@ impl Service {
             input: child.stdin.take(),
             together: None,
             child,
-            is_unlocked,
             messages,
             kept: VecDeque::new(),
             errors,
@@ -574,13 +530,7 @@ impl Service {
     /// Waits until the worker ends by itself.
     pub fn end(mut self) -> End {
         let status = self.child.wait().unwrap();
-        let mut said = self.errors.join().unwrap();
-        if self.is_unlocked {
-            said = said
-                .strip_prefix(UNLOCKED)
-                .unwrap_or_else(|| panic!("it hides that it has no sandbox: {said:?}"))
-                .into();
-        }
+        let said = self.errors.join().unwrap();
         End {
             code: status.code(),
             signal: status.signal(),
