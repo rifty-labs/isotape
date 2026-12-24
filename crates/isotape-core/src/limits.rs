@@ -6,8 +6,8 @@ use crate::Error;
 
 const MIB: usize = 1024 * 1024;
 
-/// How far V8 may go over [`Limits::heap_bytes`] while it stops a program that reached it. One large object
-/// can pass it by more, see there.
+/// The room beside [`Limits::heap_bytes`] that each program has, for V8 to stop it in once it has reached that. V8 can
+/// pass this too, see there.
 ///
 /// With less, V8 runs out of memory for good while it is still collecting garbage, and the process
 /// has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
@@ -39,7 +39,8 @@ pub struct Limits {
     /// [`array_buffer_bytes`](Self::array_buffer_bytes) is nearly reached, so a program that holds
     /// little may still take all of both.
     ///
-    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program. One large string or array needs
+    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and by up to half of that again, or a quarter of
+    /// what is on the heap, if a call of its own code does not stop. One large string or array needs
     /// its whole size at once, and what grows, such as a `Map`, the old size and the new one together. A
     /// program that passes the limit and the cushion with one is stopped too. The object itself is still made, up
     /// to 1 GiB, if no other program needs the room. Otherwise the program is lost: see

@@ -70,6 +70,13 @@ impl Refusal {
         self.0.store(LAST_TRY, Ordering::Relaxed);
     }
 
+    /// The request that V8 announced its last collection for is over, whether it came here or not.
+    pub(crate) fn last_try_is_over(&self) {
+        let _ = self
+            .0
+            .compare_exchange(LAST_TRY, NONE, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     /// The request that comes now is the last.
     pub(crate) fn is_last(&self) -> bool {
         self.0.load(Ordering::Relaxed) == LAST_TRY
