@@ -98,7 +98,10 @@ export class BytesFile {
     return bytes;
   }
 
-  /** Others may be written there from now on. The worker must have said that the run is over, or never have heard of it. */
+  /**
+   * Others may be written there from now on. So no thread of the worker may read there any more: the worker has said that
+   * the run is over and its thread does not go on, or that it is back, or has never heard of the run, or is gone.
+   */
   free(places: readonly Place[]): void {
     for (const place of places) this.#places.splice(this.#places.indexOf(place), 1);
   }
