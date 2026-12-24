@@ -280,7 +280,7 @@ fn count(bytes: isize) {
 
 /// What the process may have and we know why, but for buffers. Heaps count with the addresses they have open, and
 /// machine code with those it can have. That is more than the memory behind them, so the process can hold as much more of what
-/// nobody knows of. The sum in docs/api.md has them in full, and stays right.
+/// nobody knows of. The sum in docs/api.md has each heap with its limit, and says that they can have more open, up to 4 GiB.
 fn explained() -> isize {
     // Machine code of JavaScript with the whole range it can fill: nobody counts yet how much of it is used.
     let sum =
