@@ -5,6 +5,7 @@ use isotape_protocol::{Code, DecodeError, EncodedValue};
 use crate::codec::{Maker, NoRoom};
 use crate::control::Control;
 use crate::in_place::Message;
+use crate::kept_text::KeptText;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytesById;
 use crate::snapshot::Snapshot;
@@ -13,8 +14,8 @@ use crate::text::Text;
 /// A program and what it runs with. Cheap to clone.
 #[derive(Clone)]
 pub struct Program {
-    pub(crate) code: Text,
-    pub(crate) modules: Vec<(Text, Text)>,
+    pub(crate) code: KeptText,
+    pub(crate) modules: Vec<(Text, KeptText)>,
     pub(crate) host: Vec<Text>,
     /// `None`: `undefined`.
     pub(crate) input: Option<Input>,
@@ -93,8 +94,9 @@ pub enum Answer {
 }
 
 impl Program {
-    /// `code` is the source of an ES module.
-    pub fn new(code: impl Into<Text>) -> Self {
+    /// `code` is the source of an ES module. Give a clone of the same [`KeptText`] each time a program runs
+    /// again, and V8 need not compile it each time.
+    pub fn new(code: impl Into<KeptText>) -> Self {
         Self {
             code: code.into(),
             modules: Vec::new(),
@@ -108,7 +110,7 @@ impl Program {
     }
 
     /// Let the program import `text` by this name.
-    pub fn module(mut self, name: impl Into<Text>, text: impl Into<Text>) -> Self {
+    pub fn module(mut self, name: impl Into<Text>, text: impl Into<KeptText>) -> Self {
         self.modules.push((name.into(), text.into()));
         self
     }
@@ -134,7 +136,8 @@ impl Program {
     /// Who the program belongs to: any number, the same for two programs of one tenant. Without it, 0.
     ///
     /// When the programs of a process hold too much memory [together](Limits::heap_bytes), one of the
-    /// tenant who holds the most is stopped. It changes nothing else.
+    /// tenant who holds the most is stopped. And what V8 compiled is kept for one program of a tenant at a
+    /// time, see [`KeptText`], so nobody can put off that of others. It changes nothing else.
     ///
     /// ```
     /// use isotape_core::Program;

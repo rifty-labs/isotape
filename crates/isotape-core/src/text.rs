@@ -49,8 +49,12 @@ impl Text {
         }
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[self.place.clone()]
+    }
+
     pub(crate) fn as_str(&self) -> Str<'_> {
-        let bytes = &self.bytes[self.place.clone()];
+        let bytes = self.bytes();
         if self.two_byte {
             Str::TwoByte(bytes)
         } else {

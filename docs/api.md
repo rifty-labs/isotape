@@ -3,8 +3,7 @@
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
 does not work yet; an error says so. Also not there yet: isotape has no limit for the memory of a whole worker
-process, only a last resort [on macOS](#macos); and it keeps the source texts of programs, but not their compiled
-form, so each run compiles its own. For a first look, read the [README](../README.md).
+process, only a last resort [on macOS](#macos). For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -81,9 +80,10 @@ export interface IsotapeOptions {
 - **Memory to plan for.** Programs hold at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32 ×
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
   worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
-  and those of the runs at work; the output a run has collected, up to `outputBytes`, and the
-  values it is sending, up to twice `valueBytes`; the rest of a message whose large `Uint8Array` the program
-  keeps, up to a sixteenth of that; all shared bytes that a process has used, until you have
+  with their compiled forms up to five times the space the texts count for, and those of the runs at work; for each tenant one
+  run that has ended, whose heap and buffers stay until its compiled forms are made; the output a run has collected, up to
+  `outputBytes`, and the values it is sending, up to twice `valueBytes`; the rest of a message whose large
+  `Uint8Array` the program keeps, up to a sixteenth of that; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
   memory pages; the working memory of V8, up to 576 MiB for a program and rarely more than a few; the
@@ -850,13 +850,36 @@ nothing to free: the store has a fixed size, 8 MiB of source texts for each tena
 for the longest time leave it first. One that comes back is sent and compiled again. A text counts more than its
 size: by 4 KiB, or by twice the length of the tenant's name if that is more. For `'shared-process'` see also [there](#placement).
 
+The compiled form is made after the second run of a text in a process, when you have the result already. It holds the
+functions that run had called; V8 compiles others when they are first called, in each run. For a program that runs once
+none is made. A run that begins before the form is ready compiles too.
+
+- **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
+  small objects. The prepared environment, the input and the program's own data count too. A program that always has
+  more is compiled in each run, as if it were new. A form that is there is used, whatever a run has on its heap.
+- **It is for one prepared environment**, or for none: the first that the text runs from twice in a row. Runs of the same
+  text from others compile it each time, until you release that environment. If a text takes turns between two from the
+  start, there may be no form.
+- **What it costs:** memory of the worker process, usually up to three times the source, and at most four times and
+  4 KiB. A text whose form would be larger has none. And processor time that no limit of a run counts: for usual
+  programs a small part of what the run took, for a program made to be expensive more than ten times the run. Those 16 MiB
+  bound it, because V8 writes only what is on the heap; and once the forms of a program and its modules have more than
+  16 MiB together, the rest is left for a later run. It is done once for each text, again only after you released the
+  environment, and for one program of a tenant at a time in each process. A run that starts from forms can also have more
+  on its heap than one that compiles: what several modules share is there once for each of them.
+
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
-| `run({ tenant, code })` | isolate, heap, globals | the source and its compiled form | nothing |
-| the same with `environment` | isolate, heap, globals, a private copy of the prepared state | the same, and the prepared state | nothing |
+| `run({ tenant, code })` | isolate, heap, globals | the source and its compiled form | no data; by time, some of what was done |
+| the same with `environment` | isolate, heap, globals, a private copy of the prepared state | the same, and the prepared state | the same |
 
-"Nothing" is what JavaScript can reach. Runs of one tenant share a process, so a program that breaks V8
-itself could reach later runs of **the same tenant**.
+No variable, object or value of a run is there for the next one. But the compiled form has what V8 worked out about the
+program's functions in the run it was made after, and what is in it takes less time the next time. So a program that
+measures time can tell some of what a run of the same tenant with the same source did: which functions it called,
+which of them were at work when an error was made, and maybe more of this kind. If that must stay secret, for example
+because the runs work for different people, give each of them a `tenant` of their own.
+
+Runs of one tenant share a process, so a program that breaks V8 itself could reach later runs of **the same tenant**.
 
 Keeping globals alive from run to run is not offered. Return what you want to keep, and pass it as the
 next `input`.
@@ -938,6 +961,13 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
+- A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
+  made, and with it those of the modules it imports. None is made while more than half is taken, so others wait only for
+  what the rest has no room for: many runs that begin meanwhile, or one with a very large `heapMiB`. They wait until all
+  forms of that run are made. The bounds named there keep that work small, usually far below a second, but it is a bound
+  of the work and not of the time. A tenant can cause it again with each new source it sends twice, for one program at a
+  time. And while more than half is taken, no tenant gets a new form; with the default `heapMiB` that is from 11 runs at
+  once on. Forms that are there stay in use.
 - **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
   Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
   counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
@@ -1208,8 +1238,9 @@ Counts, not times. Tests hold the steps in V8, the messages and most of the copi
 raises one has to say why.
 
 In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
-nothing of them is used again. It compiles the program and each module it imports. A run without a prepared environment
-also compiles one short script of isotape's.
+nothing of them is used again. It compiles the program and each module it imports, unless their
+[compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
+short script of isotape's.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
