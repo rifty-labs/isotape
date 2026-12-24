@@ -428,6 +428,7 @@ class Round {
     this.waiting.splice(this.waiting.indexOf(run), 1);
     if (random.below(12) === 0) {
       // It cannot be sent. It took nothing from anybody, so nothing changes for its tenant or any process.
+      if (this.turns.kept?.tenant.name === name) this.startsKept = this.started;
       this.turns.withdraw(run);
       this.gone(name);
       return;
@@ -484,6 +485,15 @@ class Round {
   /** A run of this tenant waits no more. */
   gone(name: string): void {
     if (!this.waiting.some(({ request }) => request.tenant === name)) this.waits.delete(name);
+  }
+
+  /** While it waits. */
+  cancel(run: Run): void {
+    const { kept } = this.turns;
+    if (kept?.tenant.next === run) this.startsKept = this.started;
+    this.waiting.splice(this.waiting.indexOf(run), 1);
+    this.turns.withdraw(run);
+    this.gone(run.request.tenant);
   }
 
   leave(process: Process): void {
@@ -624,9 +634,7 @@ class Round {
       return;
     }
     if (random.below(10) === 0 && this.waiting.length > 0) {
-      const [run] = this.waiting.splice(random.below(this.waiting.length), 1);
-      this.turns.withdraw(run!);
-      this.gone(run!.request.tenant);
+      this.cancel(random.pick(this.waiting));
     }
     if (random.below(2) > 0 || this.processes.length === 0) return;
     const process = random.pick(this.processes);
@@ -871,6 +879,71 @@ test("the process that is kept is the one to have room first", () => {
   assert.equal(kept(1700, 2, ({ runs: [first] }, { runs: [, last] }) => (stop(first, 50), stop(last, 20))), 1);
   // Those in the first have not begun.
   assert.equal(kept(2000, 1, (first, { runs }) => ((first.isReady = false), (runs[0]!.startedAt = 10))), 1);
+});
+
+test("a run with room goes past as many without as a step looks at", () => {
+  for (const [without, isPast] of [[MOST_WITHOUT_ROOM - 1, true], [MOST_WITHOUT_ROOM, false]] as const) {
+    const { round, comes } = ofAll({ maxProcesses: 1 });
+    comes("a", 1700);
+    for (let i = 0; i < without; i++) assert.equal(comes(`t${i}`, 2048), undefined);
+    const run = { ...round.waiting[0]!, order: round.came++, request: { tenant: "small", limits: { heapMiB: 8, wallMs: 1000 } } };
+    round.turns.wait(run);
+    const step = nextStep(round.rules, round.turns, new Set(round.processes));
+    assert.equal(step !== undefined && "tenant" in step && step.tenant.name === "small", isPast, `behind ${without}`);
+  }
+});
+
+test("a process stays kept if the run after the one it is kept for is cancelled", () => {
+  const { round, comes, ends } = ofAll({ maxProcesses: 1, maxRuns: 6 });
+  comes("a", 1700);
+  for (let i = 0; i < 2; i++) comes("large", 2048);
+  for (let i = 0; i < 6; i++) {
+    comes("small", 8);
+    ends("small");
+  }
+  const { kept } = round.turns;
+  assert.equal(kept?.tenant.name, "large");
+  round.cancel(round.waiting.at(-1)!);
+  assert.equal(round.turns.kept, kept);
+});
+
+test("the run that a process is kept for gets it, however many ahead of it have no room", () => {
+  const many = Array.from({ length: MOST_WITHOUT_ROOM + 1 }, (_, i) => `t${i}`);
+  const rules = { maxRuns: 128, maxRunsPerTenant: 1, maxProcesses: 1, shared: true };
+  // Each of them has a run in a process that takes no more. Its next one waits for that and not for heap.
+  const { round, comes, ends } = scene(rules, [{ runs: many, is: "leaving" }]);
+  for (const tenant of many) assert.equal(comes(tenant, 0, 0, 2048), undefined);
+  comes("a", 0, 0, 1700);
+  assert.equal(comes("large", 0, 0, 2048), undefined);
+  for (let i = 0; i < rules.maxRuns; i++) {
+    comes("small", 0, 0, 8);
+    ends("small");
+  }
+  assert.equal(round.turns.kept?.tenant.name, "large");
+  for (const tenant of many) ends(tenant);
+  assert.equal(round.running("large"), 0);
+  // Now all of them wait for heap, and are ahead of it.
+  ends("a");
+  assert.equal(round.running("large"), 1);
+  ends("large");
+  assert.equal(round.running(many[0]!), 1, "and the others go on after it");
+});
+
+test("a run that is cancelled when a process is kept for it does not make the next one come sooner", () => {
+  const { round, comes, ends } = ofAll({ maxProcesses: 1, maxRuns: 6 });
+  comes("a", 1700);
+  for (const tenant of ["x", "y"]) assert.equal(comes(tenant, 2048), undefined);
+  const pass = (count: number) => {
+    for (let i = 0; i < count; i++) {
+      assert.ok(comes("small", 8) !== undefined);
+      ends("small");
+    }
+  };
+  pass(6);
+  assert.equal(round.turns.kept?.tenant.name, "x");
+  round.cancel(round.waiting.find(({ request }) => request.tenant === "x")!);
+  pass(6);
+  assert.equal(round.turns.kept?.tenant.name, "y");
 });
 
 test("a run that gets a process of its own waits for no heap", () => {

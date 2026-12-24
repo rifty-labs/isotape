@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Isotape, PreparedEnvironment, type PrepareOptions, type RunResult } from "isotape";
-import { stateOf } from "../src/environment.ts";
+import { State, stateOf } from "../src/environment.ts";
+import { ObjectIds } from "../src/process.ts";
 import { open } from "./open.ts";
 import { hasBegunSetup, until, workers } from "./processes.ts";
 import { living, watchStarts } from "./starts.ts";
@@ -27,6 +28,26 @@ test("the example of docs/api.md is a file, and does what it says", time, async 
   const run = t.mock.method(Isotape.prototype, "run");
   await import(file);
   assert.equal(valueOf(await run.mock.calls[0]!.result!), "12.50 EUR");
+});
+
+// docs/protocol.md, "Heap": too little would be a breach, and the worker would end with all its runs.
+test("what a state wastes is read from its head, and never too little", () => {
+  const MIB = 1024 * 1024;
+  const wasted = (held: bigint, addresses: bigint) => {
+    // Not at the start of its buffer, as it comes from a pipe.
+    const bytes = new Uint8Array(new ArrayBuffer(200), 7, 100);
+    const head = new DataView(bytes.buffer, bytes.byteOffset);
+    head.setBigUint64(32, held, true);
+    head.setBigUint64(40, addresses, true);
+    return new State(bytes, { ids: new ObjectIds(), released: () => {} }).wastedMiB;
+  };
+  const held = 5_000_000n;
+  for (const [more, mib] of [[0, 0], [1, 1], [MIB, 1], [MIB + 1, 2], [48 * MIB, 48], [48 * MIB + 1, 49], [632 * MIB, 632]] as const) {
+    assert.equal(wasted(held, held + BigInt(more)), mib, `${more} bytes`);
+  }
+  // No state is like that, and the worker refuses it. Its run must not wait for a room that no process has.
+  assert.equal(wasted(held, 0n), 0);
+  assert.equal(wasted(0n, 2n ** 64n - 1n), 632);
 });
 
 test("every run starts from the same state, whatever the one before did, in any process", time, async (t) => {

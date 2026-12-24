@@ -185,7 +185,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   starts = 0;
   /** See `isDue`. */
   kept: Kept<R, P> | undefined;
-  /** `starts` when a run last started for which a process had been kept. */
+  /** `starts` when a run for which a process had been kept last started or was withdrawn. */
   keptUntil = 0;
   #last = 0;
 
@@ -223,8 +223,11 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   /** It waits no more, and has not started. */
   withdraw(run: R): void {
     const tenant = this.tenants.get(run.request.tenant)!;
-    // The next one may need less.
-    if (this.kept?.tenant === tenant && tenant.next === run) this.kept = undefined;
+    if (this.kept?.tenant === tenant && tenant.next === run) {
+      // The next one may need less. This one had its turn, or tenants that cancel could have a process kept all the time.
+      this.kept = undefined;
+      this.keptUntil = this.starts;
+    }
     tenant.waiting.delete(run);
     if (tenant.next === undefined) this.line.delete(tenant);
     this.#forget(tenant);
@@ -330,7 +333,7 @@ function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R,
  * Or a process is to be kept from now on, and then all is to be decided again.
  *
  * However many tenants wait, it looks only at those that have a run at work or a process, at one more for each
- * process, at one beyond, and at `MOST_WITHOUT_ROOM`.
+ * process, at one beyond, and at `MOST_WITHOUT_ROOM`. While a process is kept, also at all ahead of the one it is kept for.
  */
 export function nextStep<R extends Work, P extends Place>(
   rules: Rules,
@@ -368,7 +371,9 @@ export function nextStep<R extends Work, P extends Place>(
     if (room.ending !== undefined && (isAlone || room.mayTake)) return { ...step, instead: room.ending };
     if (isAmongAll) {
       if (isDue(rules, waiting, tenant)) return { keep: { tenant, process: firstWithRoom(waiting, heapOf(next)) } };
-      if (++withoutRoom === MOST_WITHOUT_ROOM) break;
+      // Not before the one that a process is kept for: nobody else gets that, so all could wait for ever. Nobody comes to be
+      // ahead of it, so there are few more: those that had a run at work when it was their turn to be looked at.
+      if (++withoutRoom >= MOST_WITHOUT_ROOM && !(waiting.kept !== undefined && waiting.kept.tenant.turn > tenant.turn)) break;
       continue;
     }
     let other = room.others.next().value;

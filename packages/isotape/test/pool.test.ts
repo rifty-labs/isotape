@@ -192,16 +192,17 @@ test("runs whose heaps do not fit into one process wait", time, async (t) => {
   assert.ok(small!.status === "ok" && small!.usage.waitedMs >= 300);
 });
 
-/** The tenants whose runs are given to a process, in that order, and how many processes that was. */
+/** The tenants whose runs are given to a process, in that order, to which one, and the processes, each once. */
 function starts(t: TestContext) {
-  const [tenants, processes]: [string[], Set<WorkerProcess>] = [[], new Set()];
+  const [tenants, all, processes]: [string[], WorkerProcess[], Set<WorkerProcess>] = [[], [], new Set()];
   const { start } = WorkerProcess.prototype;
   t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
     tenants.push(run.request.tenant);
+    all.push(this);
     processes.add(this);
     start.call(this, run);
   });
-  return { tenants, processes };
+  return { tenants, all, processes };
 }
 
 // docs/api.md, "Placement".
@@ -238,6 +239,36 @@ test("with one process for all, a tenant leaves room in it, and a run without ro
   assert.equal(workers().length, 1);
 });
 
+test("a run without room gets its turn after `maxRuns` others: one process takes no more until it has room there", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process", maxProcesses: 1, maxRuns: 3 });
+  const started = starts(t);
+  const limits = { wallMs: 20_000, heapMiB: 1700 };
+  const first = await held("a", limits);
+  const large = held("large", { ...limits, heapMiB: 2048 });
+  for (let i = 0; i < 3; i++) assert.equal((await run("b")).status, "ok");
+  const next = run("b");
+  assert.deepEqual(started.tenants, ["a", "b", "b", "b"]);
+  first.end();
+  (await large).end();
+  assert.equal((await next).status, "ok");
+  assert.deepEqual(started.tenants, ["a", "b", "b", "b", "large", "b"]);
+  assert.equal(started.processes.size, 1);
+});
+
+test("a run goes to the process that the rules name, also if that is not the oldest or was idle", time, async (t) => {
+  const { held } = open(t, { placement: "shared-process" });
+  const started = starts(t);
+  const limits = { wallMs: 20_000, heapMiB: 2048 };
+  const runs = [await held("a", limits), await held("b", limits), await held("c", limits)];
+  runs[1]!.end();
+  await runs[1]!.result;
+  runs.push(await held("d", limits));
+  const [, second] = started.processes;
+  assert.equal(started.processes.size, 3);
+  assert.equal(started.all.at(-1), second);
+  for (const { end } of runs) end();
+});
+
 test("a process of all that is not needed any more ends in time, also while a tenant waits for its own runs", time, async (t) => {
   const { run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 1, idleProcessMs: 100 });
   const limits = { wallMs: 20_000, heapMiB: 2048 };
@@ -246,6 +277,8 @@ test("a process of all that is not needed any more ends in time, also while a te
   assert.equal(workers().length, 2);
   second.end();
   await until(() => workers().length === 1);
+  // Else the line is empty, and any process that is idle ends.
+  assert.equal(await Promise.race([first.result, waits, "goes on"]), "goes on");
   first.end();
   assert.equal((await waits).status, "ok");
 });
