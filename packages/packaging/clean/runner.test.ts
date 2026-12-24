@@ -15,23 +15,18 @@ after(() => registry.close());
 const system = `${process.platform}-${process.arch}`;
 const expected = process.env["EXPECT"];
 
-test(`npm on ${system}: ${expected}`, () => {
+test(`npm on ${system}: ${expected}`, async () => {
   const project = newProject(MANAGERS[0]!, registry.url);
-  const does = (...command: string[]): string => {
-    const { code, output } = project.run(command);
-    assert.equal(code, 0, `${command.join(" ")}\n${output}`);
-    return output;
-  };
-  does(...MANAGERS[0]!.add);
+  await project.does(...MANAGERS[0]!.add);
   if (expected === "runs") {
     project.write("first-program.js", firstExample());
     project.write("hostile.js", readFileSync(new URL("hostile.js", import.meta.url), "utf8"));
-    assert.equal(does("node", "first-program.js"), "Hello, Ada!\n");
-    assert.equal(does("node", "hostile.js"), "hostile programs: held\n");
+    assert.equal(await project.does("node", "first-program.js"), "Hello, Ada!\n");
+    assert.equal(await project.does("node", "hostile.js"), "hostile programs: held\n");
   } else {
     assert.equal(expected, "refuses");
     project.write("try.js", TRY);
-    const said = does("node", "try.js");
+    const said = await project.does("node", "try.js");
     assert.ok(said.startsWith(`ISOTAPE_UNSUPPORTED_PLATFORM: There is no isotape worker for ${system}. Supported: `), said);
   }
 });

@@ -13,12 +13,11 @@ after(() => registry.close());
 
 const refused = process.env["SECCOMP"] === "refused";
 
-test(refused ? "a container without seccomp: the first run says what is missing" : "a hardened container: it runs", () => {
+test(refused ? "a container without seccomp: the first run says what is missing" : "a hardened container: it runs", async () => {
   const project = newProject(MANAGERS[0]!, registry.url);
-  const added = project.run(MANAGERS[0]!.add);
-  assert.equal(added.code, 0, added.output);
+  await project.does(...MANAGERS[0]!.add);
   project.write("try.js", TRY);
-  const { output } = project.run(["node", "try.js", "run"]);
+  const { output } = await project.run(["node", "try.js", "run"]);
   if (refused) assert.match(output, /^ISOTAPE_SANDBOX_UNAVAILABLE: .*allows the call `seccomp`/);
   else assert.equal(output, "no error\n");
 });

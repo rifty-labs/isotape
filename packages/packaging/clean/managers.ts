@@ -1,5 +1,6 @@
 // How each package manager installs, and how it leaves out optional packages.
-import { spawnSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,9 +36,17 @@ export const MANAGERS: readonly Manager[] = [
   { name: "yarn 4, Plug'n'Play", path: YARN4, add: ["yarn", "add", "isotape"], files: yarnrc("pnp"), node: ["yarn", "node"] },
 ];
 
+export interface Ended {
+  readonly code: unknown;
+  readonly output: string;
+}
+
 export interface Project {
   readonly folder: string;
-  run(command: readonly string[]): { readonly code: number | null; readonly output: string };
+  /** Not `spawnSync`: the registry it asks lives in this process. */
+  run(command: readonly string[]): Promise<Ended>;
+  /** The same for one that has to end well. Gives what it wrote. */
+  does(...command: string[]): Promise<string>;
   write(file: string, text: string): void;
 }
 
@@ -59,14 +68,18 @@ export function newProject(manager: Manager, registry: string): Project {
     npm_config_audit: "false",
     CI: "1",
   };
-  return {
-    folder,
-    write,
-    run([program, ...args]) {
+  const run = ([program, ...args]: readonly string[]): Promise<Ended> =>
+    new Promise((done) => {
       // On Windows npm is a script for its shell. No argument here has a space.
-      const shell = process.platform === "win32";
-      const { status, stdout, stderr, error } = spawnSync(program!, args, { cwd: folder, env, encoding: "utf8", shell });
-      return { code: status, output: `${error ?? ""}${stdout}${stderr}` };
-    },
+      const options = { cwd: folder, env, timeout: 120_000, shell: process.platform === "win32" };
+      execFile(program!, args, options, (error, stdout, stderr) => {
+        done({ code: error === null ? 0 : (error.code ?? error.signal ?? error.message), output: stdout + stderr });
+      });
+    });
+  const does = async (...command: string[]): Promise<string> => {
+    const { code, output } = await run(command);
+    assert.equal(code, 0, `${command.join(" ")}\n${output}`);
+    return output;
   };
+  return { folder, write, run, does };
 }
