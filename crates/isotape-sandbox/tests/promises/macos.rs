@@ -42,6 +42,7 @@ pub fn main() -> ExitCode {
             every_mach_call,
             catches_faults,
             libraries,
+            own_memory,
             time_zone,
             cannot_lock,
             wrong_thread,
@@ -66,6 +67,7 @@ pub fn main() -> ExitCode {
             others_cannot_read_its_environment,
             the_environment_is_gone_from_memory,
             it_leaves_no_core_dump,
+            it_can_ask_how_much_memory_it_has,
             threads_from_before_and_after_are_locked,
             a_file_open_during_the_lock_stays_with_its_thread,
             no_call_is_open_that_is_not_listed_here,
@@ -1325,6 +1327,20 @@ fn no_mach_call_is_open_that_is_not_listed_here() {
 }
 
 // What still works.
+
+fn own_memory(_: &[String]) {
+    let mut memory = lock(&[]);
+    let before = memory.held().unwrap();
+    let bytes = vec![1_u8; 64 << 20];
+    let with_them = memory.held().unwrap();
+    assert!(with_them > before, "{before} {with_them}");
+    drop(bytes);
+    say("asked");
+}
+
+fn it_can_ask_how_much_memory_it_has() {
+    run("own_memory", &[]).assert_ok("asked\n");
+}
 
 fn libraries(_: &[String]) {
     lock(&[]);

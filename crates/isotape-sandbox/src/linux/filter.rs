@@ -85,7 +85,7 @@ const SYS_FILE_SETATTR: c_long = 469;
 /// What the kernel calls so. In the `libc` crate it is 0, because on a 64-bit system the kernel sets it by itself.
 const O_LARGEFILE: c_int = 0o100_000;
 
-fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
+fn rules(own_pid: libc::pid_t, own_status: c_int) -> Vec<(c_long, Rule)> {
     use Rule::{Allow, AllowIf, Fail};
 
     // The clocks of the system, or the processor time of one thread. The kernel itself wants
@@ -246,6 +246,12 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
         // The kernel makes a thread continue a wait with it after the process was stopped.
         (libc::SYS_restart_syscall, Allow),
         (libc::SYS_getrandom, Allow),
+        // How much memory this process has, from a file that was opened before the lock. The kernel writes it anew
+        // for whoever reads from its beginning, and `read` alone comes there only once.
+        (
+            libc::SYS_pread64,
+            AllowIf(vec![vec![is(0, INT, own_status), is(3, LONG, 0)]]),
+        ),
     ]
 }
 
@@ -477,10 +483,11 @@ const CALL: u32 = 0;
 const ARCH: u32 = 4;
 const ARGUMENTS: u32 = 16;
 
-/// The program. It ends every call with one of: go on, fail with an error, SIGSYS.
-pub(super) fn program(own_pid: libc::pid_t) -> Vec<sock_filter> {
+/// The program. It ends every call with one of: go on, fail with an error, SIGSYS. `own_status` is the open
+/// `/proc/self/status`.
+pub(super) fn program(own_pid: libc::pid_t, own_status: c_int) -> Vec<sock_filter> {
     let trap = end(libc::SECCOMP_RET_TRAP);
-    translate(&rules(own_pid), trap, trap)
+    translate(&rules(own_pid, own_status), trap, trap)
 }
 
 /// See [`refused_to_starter`].
