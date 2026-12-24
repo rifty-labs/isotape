@@ -35,9 +35,6 @@ packages/packaging/clean/run.sh
 glibc and Linux are what the Node project asks for its own builds of Node 24. Node 22 has the holes closed since 22.22.2,
 but its support ends in April 2027, so it is left out.
 
-One question is open on Linux 4.18: a program that filled its memory was once `lost` there and did not reach its limit, for a
-reason the log did not have ([#100](https://github.com/rifty-labs/isotape/issues/100)).
-
 The oldest glibc cannot rise by accident: the build runs in an image with 2.28, named by its digest, and
 `check-worker.ts` reads from the finished worker which version each symbol needs. It fails with the name of the symbol. The
 usual reason is a function that is newer than 2.28, such as `gettid` of glibc 2.30; the system call behind it is there.
