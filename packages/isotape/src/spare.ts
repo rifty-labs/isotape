@@ -32,6 +32,11 @@ export class Spare implements ChildOwner {
     return !this.#given && !this.#ending;
   }
 
+  /** Whether it is up. */
+  get isReady(): boolean {
+    return this.#child.isReady;
+  }
+
   /** From now on it is this owner's alone. */
   giveTo(owner: ChildOwner): Child {
     if (!this.isFree) throw new Error("The spare process is not there to be given away");

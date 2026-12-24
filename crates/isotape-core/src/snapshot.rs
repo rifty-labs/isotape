@@ -324,7 +324,7 @@ impl Outlet for Proof {
         let _ = self.0.send(Said::Leaving);
     }
 
-    fn worn_out(&self) {}
+    fn worn_out(&self, _: u32) {}
 
     fn ended(&self, body: Vec<u8>) {
         let _ = self.0.send(Said::Ended(body));

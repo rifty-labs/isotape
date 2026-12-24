@@ -22,6 +22,7 @@ export const Kind = {
   leaving: 20,
   wornOut: 21,
   taken: 22,
+  back: 23,
 } as const;
 
 /** Raised with every change of the format; both sides must have the same. */
@@ -67,7 +68,7 @@ export interface RunLimits extends SetupLimits {
 
 /** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 export interface Start {
-  /** Any number that is the same for two runs of one tenant that go on at a time, and different for two tenants. */
+  /** The same for all runs of one tenant, and different for two tenants with runs at a time. */
   readonly tenant: number;
   /** The id of the program's text. */
   readonly code: number;
@@ -126,6 +127,8 @@ export interface Ended {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly truncated: boolean;
+  /** The program did not stop, and its thread goes on. */
+  readonly stays: boolean;
   readonly wallMs: number;
   readonly cpuMs: number;
 }
@@ -222,9 +225,16 @@ export function readUnavailable(body: Buffer): Unavailable {
   return { what: what === 0 ? "sandbox" : "other", message };
 }
 
-/** `leaving` or `worn-out`. */
 export function readLeaving(body: Buffer): void {
   new Reader(body).end();
+}
+
+/** The number of the tenant whose programs have left the most. */
+export function readWornOut(body: Buffer): number {
+  const reader = new Reader(body);
+  const tenant = reader.varint();
+  reader.end();
+  return tenant;
 }
 
 /** How many bytes of answers the program has taken since the last time. */
@@ -251,11 +261,12 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const outcome = readOutcome(reader, valueBytes);
   const stdout = reader.bytes();
   const stderr = reader.bytes();
-  const truncated = reader.bool();
+  const flags = reader.u8();
+  if (flags > 3) throw new ProtocolError("bad-field");
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   reader.end();
-  return { outcome, stdout, stderr, truncated, wallMs, cpuMs };
+  return { outcome, stdout, stderr, truncated: (flags & 1) !== 0, stays: (flags & 2) !== 0, wallMs, cpuMs };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

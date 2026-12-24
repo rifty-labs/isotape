@@ -44,6 +44,8 @@ pub struct Ended {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
+    /// Its thread is not back.
+    pub stays: bool,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -86,11 +88,14 @@ impl Ended {
             reader.take(length).to_vec()
         };
         let (stdout, stderr) = (output(), output());
+        let flags = reader.u8();
+        assert!(flags < 4, "{flags}");
         let ended = Self {
             outcome,
             stdout,
             stderr,
-            truncated: reader.u8() == 1,
+            truncated: flags & 1 != 0,
+            stays: flags & 2 != 0,
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
         };
@@ -287,7 +292,7 @@ impl Outlet for Service {
         eprintln!("a program did not stop");
         std::process::abort();
     }
-    fn worn_out(&self) {}
+    fn worn_out(&self, _: u32) {}
     fn ended(&self, body: Vec<u8>) {
         self.0.send(Said::Ended(Ended::read(&body))).unwrap();
     }
@@ -337,7 +342,7 @@ impl Outlet for Quiet {
         eprintln!("a program did not stop; such tests need a process of their own");
         std::process::abort();
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         eprintln!("programs left too much behind; such tests need a process of their own");
         std::process::abort();
     }

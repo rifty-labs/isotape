@@ -40,6 +40,7 @@ pub enum Kind {
     Leaving = 20,
     WornOut = 21,
     Taken = 22,
+    Back = 23,
 }
 
 impl Kind {
@@ -106,8 +107,7 @@ pub struct SetupLimits {
 /// Everything a run needs.
 #[derive(Debug)]
 pub struct Start<'a> {
-    /// The same number for two runs of one tenant that go on at a time, different for two tenants. A tenant with no run
-    /// may come back with another.
+    /// The same number for all runs of one tenant, different for two tenants that have runs at a time.
     pub tenant: u32,
     /// The id of a stored state to start from.
     pub environment: Option<u32>,
@@ -218,7 +218,8 @@ pub(crate) fn read<'a>(kind: Kind, body: &'a [u8]) -> Result<ToWorker<'a>, Viola
         | Kind::Ended
         | Kind::Leaving
         | Kind::WornOut
-        | Kind::Taken => {
+        | Kind::Taken
+        | Kind::Back => {
             return Err(Violation::UnknownKind);
         }
     };
@@ -272,6 +273,14 @@ pub enum Unavailable {
 pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
     let mut body = vec![what as u8];
     put_text(&mut body, message, MAX_ERROR_TEXT);
+    body
+}
+
+/// Programs that are gone have left too much in this process, and those of `tenant`, as [`Start::tenant`] has it, the most.
+/// Kind [`Kind::WornOut`], id 0. See [`wear_out`](crate::Session::wear_out).
+pub fn write_worn_out(tenant: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(varint_len(tenant as usize));
+    put_varint(&mut body, tenant);
     body
 }
 
@@ -368,7 +377,10 @@ pub struct Usage {
 /// The value comes first and the output after it, because a value that cannot cross turns into
 /// another outcome.
 #[derive(Debug)]
-pub struct Ended<'a>(&'a mut Vec<u8>);
+pub struct Ended<'a> {
+    body: &'a mut Vec<u8>,
+    stays: bool,
+}
 
 impl<'a> Ended<'a> {
     /// The program finished with `value`.
@@ -381,7 +393,7 @@ impl<'a> Ended<'a> {
         body.clear();
         body.push(0);
         write_value(body, source, value, most)?;
-        Ok(Self(body))
+        Ok(Self { body, stays: false })
     }
 
     /// It ended in another way.
@@ -426,19 +438,29 @@ impl<'a> Ended<'a> {
             }
             Outcome::NotBegun => body.push(8),
         }
-        Self(body)
+        Self { body, stays: false }
+    }
+
+    /// The program did not stop, and its thread goes on. If it comes back, [`Kind::Back`] says so, with the id of the
+    /// run and an empty body. Until then the service gives that id to no other run.
+    #[must_use]
+    pub fn staying(self) -> Self {
+        Self {
+            stays: true,
+            ..self
+        }
     }
 
     /// Adds what the program printed, at most [`Start::output_bytes`] or
     /// [`PREPARE_OUTPUT_BYTES`] together, and its times. The message is complete then.
     pub fn finish(self, stdout: &[u8], stderr: &[u8], truncated: bool, usage: Usage) {
-        let body = self.0;
+        let body = self.body;
         // Exactly: doubling a large body could be more than a worker can get at once.
         let printed = [stdout, stderr].map(|it| varint_len(it.len()) + it.len());
         body.reserve_exact(printed.iter().sum::<usize>() + 1 + 2 * size_of::<f64>());
         put_bytes(body, stdout);
         put_bytes(body, stderr);
-        body.push(u8::from(truncated));
+        body.push(u8::from(truncated) | u8::from(self.stays) << 1);
         for ms in [usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());
         }
