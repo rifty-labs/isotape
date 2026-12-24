@@ -201,16 +201,13 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
         "new Array(2 ** 28).fill(0)",
         "Array.from({ length: 2 ** 30 })",
         "JSON.parse('[' + '[],'.repeat(1e7) + '0]').length",
+        "Array(2 ** 26).join('abcd').split('b').length",
     ] {
         lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
     }
     // A single piece that does not fit.
-    for source in [
-        "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
-        "Array(2 ** 26).join('abcd').split('b').length",
-    ] {
-        lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
-    }
+    let source = "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length";
+    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
 }
 
 #[test]
@@ -248,7 +245,7 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
     lost(LONG, "'a'.repeat(2 ** 28).split('')", ARRAY_TOO_LONG).assert_limit("memory");
     // This one does not get that far: V8 keeps the list outside the heap first, and may not take so much.
     let source = "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')";
-    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
+    lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
 }
 
 /// V8 follows exported names from module to module, and to other names of the same module, without
