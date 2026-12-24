@@ -233,7 +233,7 @@ const ACTS: &[(&str, &str, Act)] = &[
         // SAFETY: both paths end in zero and are alive.
         check(unsafe { libc::clonefile(path(&args[0]).as_ptr(), path(&args[1]).as_ptr(), 0) })
     }),
-    // Without a signal, these two and `send-old`: the C library writes to the system's log by these calls.
+    // Without a signal, these two and `send-old`: see `ONLY_AN_ERROR`.
     ("connect", ERROR, |_, args| {
         TcpStream::connect(("127.0.0.1", number(&args[0]))).map(drop)
     }),
@@ -776,6 +776,8 @@ fn neighbours(_: &[String]) {
     assert_eq!(unsafe { libc::dup2(socket, 22) }, 22);
     // SAFETY: all are open, and nothing closes them.
     let closed = close(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    // One that nobody kept, from between the two calls.
+    let _ = UdpSocket::bind("127.0.0.1:0").unwrap().into_raw_fd();
     lock_after(closed);
     // The C library has a connection to the system's log once in the life of a process. It was before the
     // lock, so neither a thread nor `sandbox_init` could make it later: the number is there, and closed.
@@ -790,7 +792,7 @@ fn neighbours(_: &[String]) {
     ));
 }
 
-/// Nor is the connection of the C library to the system's log open.
+/// Nor is a socket from before the lock open, or the connection of the C library to the system's log.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
 }
@@ -1096,7 +1098,8 @@ const NOT_ASKED: &[u64] = &[
     520, // terminate_with_payload
 ];
 
-/// Refused without a signal, because the C library writes to the system's log by them.
+/// Refused without a signal: the lock is tried out by the first, and the C library writes to the system's log
+/// by the second.
 const ONLY_AN_ERROR: [u64; 2] = [
     97,  // socket
     133, // sendto

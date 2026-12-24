@@ -173,16 +173,17 @@
 //! has it right: `log show --last 5m --predicate 'eventMessage CONTAINS "deny("'`. Some acts only get an
 //! error, because the call itself is needed or macOS does not ask about it by its number: a signal to
 //! another process, a question about another process. For a process that does not exist `kill` answers
-//! just that. `socket` and `sendto` get an error, too: the C library complains to the system's
-//! log by them.
+//! just that. `sendto` gets an error, too: the C library complains to the system's log by it. So does
+//! `socket`: the lock is tried out by it.
 //!
 //! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
 //! by a call that is forbidden.
 //!
 //! It costs once per process. [`close_inherited`]: one question for the number of threads, one for the
 //! open descriptors and one call to close each that is not kept, and two lists of the rights, with a few
-//! calls for each. The lock: compiling the rules, a list of the open descriptors, one connection to the system's log, a list of the rights
-//! again, one thread. After that the kernel looks at its rules before each system call.
+//! calls for each. The lock: compiling the rules, a list of the open descriptors, one connection to the
+//! system's log, a list of the rights again, one thread. After that the kernel looks at its rules before
+//! each system call.
 
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
