@@ -945,10 +945,10 @@ network, new programs, reading or signalling other processes. It is weaker in th
   until the system or you step in ([#101](https://github.com/rifty-labs/isotape/issues/101)). If your service has to
   exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.
 - **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
-  process fails to start, as on Linux. isotape has to try that ahead here, because Node would close its connection to the
+  process fails to start, as on Linux. isotape has to try that ahead here, with 11 files, because Node would close its connection to the
   starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it,
   and all worker processes of that `Isotape` end: their runs end as [when the starter ends](#life-cycle), and the reason names the limit.
-  With Node's `--permission`, let your service read `/dev/null`: isotape tries with that file, and no process starts without.
+  With Node's `--permission`, let your service read `/dev/null`: isotape tries with that file, and no worker process starts without.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers

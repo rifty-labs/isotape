@@ -651,10 +651,10 @@ test("one who throws when the starter has died does not keep the others from hea
     }
     process.kill(starter.pid, "SIGKILL");
   `;
-  const { stdout } = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+  const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
     timeout: 20_000,
     encoding: "utf8",
   });
-  assert.equal(stdout, "first\nsecond\n");
+  assert.deepEqual([stdout, status], ["first\nsecond\n", 0]);
 });
