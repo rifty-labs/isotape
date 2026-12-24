@@ -45,6 +45,8 @@ export class Child implements Asker {
   #launched = false;
   #ready = false;
   #keepsService = true;
+  /** What `#worker` was told last. */
+  #workerKeeps: boolean | undefined;
   readonly #patience = new Patience();
   /** It was told to end, and why, if not because there is nothing to do. */
   #ending = false;
@@ -82,7 +84,7 @@ export class Child implements Asker {
     this.#startedAt = performance.now();
     try {
       this.#worker = this.#starter.start(this.#whom, this);
-      this.#worker.keepsService(this.#keepsService);
+      this.#hold();
     } catch (error) {
       // Not from within this call: the owner may be in the middle of something.
       process.nextTick(() => this.failed(error instanceof Error ? error.message : String(error), undefined));
@@ -101,7 +103,8 @@ export class Child implements Asker {
     if (name === "stdout") {
       pipe.on("end", () => this.end());
       pipe.on("data", this.#read);
-    } else if (name === "stderr") pipe.on("data", this.#readNote);
+    } else pipe.unref();
+    if (name === "stderr") pipe.on("data", this.#readNote);
     this.#hold();
     if (name === "stdin") this.outbox.open(pipe);
   }
@@ -109,6 +112,10 @@ export class Child implements Asker {
   ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void {
     this.#why ??= why;
     this.#exit = { code, signal };
+    // Nothing that comes late is a reason any more. And whoever waits for the end may have nothing else that keeps the service.
+    this.#ending = true;
+    this.outbox.close();
+    this.#hold();
     this.#owner.ending();
     // Else it closes by itself some time, and until then nothing keeps the service from ending.
     this.#pipes.stdin?.destroy();
@@ -120,9 +127,10 @@ export class Child implements Asker {
     // One that was told to end for a reason of its own keeps that.
     if (this.#why === undefined) this.#failure = reason;
     // On Linux the system has killed it. On macOS nobody does: it ends by itself when its pipe closes, unless a program
-    // has taken it over. What it had said still counts, and what it says after a moment does not.
-    this.outbox.close();
-    setTimeout(() => Object.values(this.#pipes).forEach((pipe) => pipe.destroy()), LEFT_MS).unref();
+    // has taken it over. What it had said still counts, and what it says after a moment does not. If the service stood
+    // still meanwhile, what had come is read first.
+    const close = () => Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
+    setTimeout(() => setImmediate(close), LEFT_MS).unref();
     this.ended(null, "SIGKILL");
   }
 
@@ -136,13 +144,14 @@ export class Child implements Asker {
 
   /** The service stays alive for one that something runs in, or whose end somebody waits for. */
   #hold(): void {
-    const { stdin, stdout, stderr } = this.#pipes;
-    this.#worker?.keepsService(this.#ending || (this.#keepsService && stdout === undefined));
-    if (this.#ending || this.#keepsService) stdout?.ref();
+    const { stdout, stderr } = this.#pipes;
+    const keeps = this.#ending || this.#keepsService;
+    if (keeps) stdout?.ref();
     else stdout?.unref();
-    stdin?.unref();
     if (this.#ending) stderr?.ref();
-    else stderr?.unref();
+    // Not again at each run: from its output on, only its end changes this.
+    const workerKeeps = this.#ending || (keeps && stdout === undefined);
+    if (workerKeeps !== this.#workerKeeps) this.#worker?.keepsService((this.#workerKeeps = workerKeeps));
   }
 
   get isLaunched(): boolean {

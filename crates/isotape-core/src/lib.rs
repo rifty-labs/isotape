@@ -112,7 +112,7 @@ mod timers;
 mod uncounted;
 mod watchdog;
 
-pub use control::STOP_GRACE;
+pub use control::{LOST_AFTER, STOP_GRACE};
 #[doc(hidden)]
 pub use counts::{Counts, counts};
 #[doc(hidden)]

@@ -94,27 +94,37 @@ down: the service kills a process it no longer needs, and when the service itsel
 between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
 kills it when the starter ends, which the end of the service brings about: see [the starter](#the-starter).
 
-**The process** is started by [the starter](#the-starter) as `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
-only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
-their clocks go in steps of 0.1 ms. A setup is sent to one without it. `isotape-worker serve --ahead` is for
-one tenant that is not there yet: right after its `hello` the worker makes an isolate and drops it, so that the first run
-does not pay for what V8 does once in a process. No code runs in that isolate, and messages are taken meanwhile. Descriptor 2 is for people, one line about why the process ends. The service reads it
+**The process** is started by [the starter](#the-starter) as `isotape-worker serve`: this protocol in on descriptor 0
+and out on 1, an environment of only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of
+several tenants in one process: their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop
+(see "Leaving"). A setup is sent to one without it. `isotape-worker serve --ahead` is for one tenant that is not there
+yet: right after its `hello` the worker makes an isolate and drops it, so that the first run does not pay for what V8
+does once in a process. No code runs in that isolate, and messages are taken meanwhile. Descriptor 2 is for people, one
+line about why the process ends. The service reads it
 as hostile text, and kills a process that writes more than 64 KiB there.
 
-**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond it
-while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start` until
-`ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
-is gone, a little after `ended` was written. So a `start` that fits once those are back waits for them; one that
-does not fit even then is a bug of the service, and the worker ends loudly.
+**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
+it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
+until `ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
+thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
+So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
+the order of the `start` messages, so a run waits only for runs that had ended before its own `start` was read. A
+`cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
+ends loudly.
 
-**Leaving.** A program that does not stop when told keeps its thread for good, so its process has to end.
-The worker first says `leaving`: give me nothing more. Then comes the `ended` of that run, with its limit.
-The other runs go on. A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the
-worker does not begin it and ends it as "not begun", and the service gives it to another process, which nobody
-notices. The service ends the process as soon as nothing is left in it. The worker does not do that itself, since
-more may be under way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
-A program whose stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not
-come, nor anything else, and the process ends after the same 10 seconds.
+**Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
+limit. Mostly its thread comes back: V8 was collecting garbage, or the machine was busy. Until then no run begins
+whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
+seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
+it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
+`leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
+A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
+it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service
+ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
+way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost. A program whose
+stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not come, nor
+anything else, and the process ends after the same 10 seconds.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
@@ -203,7 +213,8 @@ service counts the numbers up and uses none again.
 | 0 | kill the worker, if it has not ended | `{"killed":n}` |
 | 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p}` and its pipes, or `{"refused":n,"error":errno}` |
 
-Every order has its answer, in the order they came. If one is missing for 30 seconds, the service kills the starter. Anything
+Every order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
+missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
 **Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a
@@ -242,16 +253,20 @@ After the start only the service and the worker have them.
   pipes a second later, because a worker that a program has taken over need not end. The service lets what they had said
   arrive and gives up their runs. The next start brings a new starter.
 
-**What it may not do**, and neither can what it starts. On Linux a filter on system calls refuses, with an error:
+**What it may not do**, and neither can what it starts. On Linux a filter on system calls refuses, with an error, the calls for:
 
-- the network: any new socket but pairs connected to each other;
+- the network: any new socket but pairs connected to each other, and of those none for datagrams;
 - opening a file for writing, and making, changing, moving or removing one by its name;
-- looking into another process or changing it, and any signal to one but SIGKILL;
+- tracing another process, reading or writing its memory, taking its descriptors, changing its limits, and any signal but
+  SIGKILL and SIGABRT;
 - mounting, other namespaces, other users, and what root could do to the machine.
 
+The list names what is refused, so a call nobody thought of is allowed. Known to stay open: it can start programs and read
+files, because the start of a worker is just that. Files show other processes of the same user too, with their environment:
+also that of the service, and the secrets in it. And it can change how much processor time those get.
+
 It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end
-of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. It can still read
-files and start programs, because the start of a worker is just that. `isotape-sandbox` has both lists.
+of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. `isotape-sandbox` has both lists.
 
 So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
 byte from the service, and says `hello` only after that. If the lock fails, it ends with everything unread.

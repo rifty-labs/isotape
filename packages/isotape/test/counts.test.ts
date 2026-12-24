@@ -1,6 +1,6 @@
 /** What a run costs, as docs/api.md counts it: messages, and what a process is sent once. Real worker, real pipe. */
 import assert from "node:assert/strict";
-import type { ChildProcess } from "node:child_process";
+import { ChildProcess } from "node:child_process";
 import { hash } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { Socket } from "node:net";
@@ -92,6 +92,25 @@ test("a worker costs the service one order, and only the first one a process tha
   await run("a");
   assert.deepEqual(take(), [], "a run in a process that is there costs none");
   assert.equal(spawned.length, before + 1);
+});
+
+test("a run in a process that is there changes only of its output whether it keeps the service", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const seen: string[] = [];
+  const { channel } = spawned.at(-1)!;
+  for (const [of, object] of Object.entries({ socket: Socket.prototype, process: ChildProcess.prototype, channel })) {
+    for (const name of ["ref", "unref"] as const) {
+      if (object === undefined || object === null) continue;
+      const before = object[name] as () => never;
+      t.mock.method(object as Socket, name, function (this: Socket) {
+        seen.push(`${of} ${name}`);
+        return before.call(this);
+      });
+    }
+  }
+  await run("a");
+  assert.deepEqual(seen, ["socket ref", "socket unref"]);
 });
 
 test("a run is one message there and one back, in one write", time, async (t) => {

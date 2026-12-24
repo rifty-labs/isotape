@@ -107,8 +107,8 @@ class StarterProcess {
   readonly #program: string;
   readonly #askers = new Map<number, Entry>();
   #last = 0;
-  /** When the orders were given that it has not answered. It does so in their order. */
-  readonly #unanswered: number[] = [];
+  /** When the orders were given that it has not answered, the oldest first. By the worker, one to kill it with a minus. */
+  readonly #unanswered = new Map<number, number>();
   readonly #patience = new Patience();
   /** Those that keep the service alive. */
   readonly #keepers = new Set<number>();
@@ -201,7 +201,7 @@ class StarterProcess {
     const order = Buffer.alloc(8);
     order.writeUInt32LE(what, 0);
     order.writeUInt32LE(number, 4);
-    this.#unanswered.push(performance.now());
+    this.#unanswered.set(what === KILL ? -number : number, performance.now());
     this.#process.stdin!.write(order);
   }
 
@@ -218,10 +218,13 @@ class StarterProcess {
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
+    } else if ("killed" in message) {
+      this.#unanswered.delete(-message.killed);
+    } else if ("started" in message) {
+      this.#unanswered.delete(message.started);
+      this.#askers.get(message.started)!.pid = message.pid;
     } else {
-      this.#unanswered.shift();
-      if ("started" in message) this.#askers.get(message.started)!.pid = message.pid;
-      if (!("refused" in message)) return;
+      this.#unanswered.delete(message.refused);
       this.#take(message.refused).asker.failed(`spawn ${this.#program} ${getSystemErrorName(-message.error)}`, undefined);
     }
   }
@@ -236,7 +239,7 @@ class StarterProcess {
   }
 
   check(now: number): void {
-    const [oldest = Infinity] = this.#unanswered;
+    const [oldest = Infinity] = this.#unanswered.values();
     if (this.#patience.isOver(now, now - oldest > STALL_MS)) this.#kill("It did not answer.");
   }
 

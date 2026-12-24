@@ -77,6 +77,11 @@ const RECEIVE_FLAGS: c_int = libc::MSG_DONTWAIT | libc::MSG_WAITALL | libc::MSG_
 const MADV_GUARD_INSTALL: c_int = 102;
 const MADV_GUARD_REMOVE: c_int = 103;
 const MFD_NOEXEC_SEAL: c_int = 8;
+// Not in the `libc` crate yet.
+const SYS_SETXATTRAT: c_long = 463;
+const SYS_REMOVEXATTRAT: c_long = 466;
+const SYS_OPEN_TREE_ATTR: c_long = 467;
+const SYS_FILE_SETATTR: c_long = 469;
 
 fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
     use Rule::{Allow, AllowIf, Fail};
@@ -249,8 +254,16 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
 ///
 /// It answers with an error and not with a signal: some libraries only try.
 fn refused_to_starter() -> Vec<(c_long, Rule)> {
-    use Rule::{AllowIf, Fail};
+    use Rule::{Allow, AllowIf, Fail};
 
+    // The kernel goes through this before each call of a worker too, and in order. These come while programs run, and
+    // the filter of the worker says what of them is allowed.
+    let frequent = [
+        libc::SYS_futex,
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_madvise,
+    ];
     let reading = libc::O_CLOEXEC
         | libc::O_NONBLOCK
         | libc::O_NOFOLLOW
@@ -270,9 +283,20 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
         // Reading a file, not writing or making one.
         (libc::SYS_open, vec![only(1, INT, reading)]),
         (libc::SYS_openat, vec![only(2, INT, reading)]),
-        // The pipes of a worker.
-        (libc::SYS_socketpair, vec![is(0, INT, libc::AF_UNIX)]),
-        // Ending one process. A negative number would be a group, or all.
+        // The pipes of a worker, and packets (SOCK_SEQPACKET), by which Rust hears whether a program has started. Not
+        // SOCK_DGRAM, nor SOCK_RAW, which means the same here: datagrams could be sent to any socket that has a name.
+        (
+            libc::SYS_socketpair,
+            vec![
+                is(0, INT, libc::AF_UNIX),
+                Condition {
+                    argument: 1,
+                    mask: 0xf & !4,
+                    value: libc::SOCK_STREAM as u64,
+                },
+            ],
+        ),
+        // Ending one process. A negative number would be a group, or all. Zero is the own group, where nobody else is.
         (
             libc::SYS_kill,
             vec![
@@ -284,6 +308,8 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
                 is(1, INT, libc::SIGKILL),
             ],
         ),
+        // `abort`. It names a thread and its process, and a worker has another number than the starter.
+        (libc::SYS_tgkill, vec![is(2, INT, libc::SIGABRT)]),
         // Its own limits only.
         (libc::SYS_prlimit64, vec![is(0, INT, 0)]),
         (
@@ -345,6 +371,9 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
         libc::SYS_lremovexattr,
         libc::SYS_fremovexattr,
         libc::SYS_open_by_handle_at,
+        SYS_SETXATTRAT,
+        SYS_REMOVEXATTRAT,
+        SYS_FILE_SETATTR,
         // Other processes: their memory, descriptors, threads and signals.
         libc::SYS_ptrace,
         libc::SYS_process_vm_readv,
@@ -370,6 +399,7 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
         libc::SYS_mount,
         libc::SYS_umount2,
         libc::SYS_open_tree,
+        SYS_OPEN_TREE_ATTR,
         libc::SYS_move_mount,
         libc::SYS_fsopen,
         libc::SYS_fsconfig,
@@ -412,8 +442,19 @@ fn refused_to_starter() -> Vec<(c_long, Rule)> {
         libc::SYS_setdomainname,
         libc::SYS_syslog,
     ];
-    let conditional = conditional.map(|(call, group)| (call, AllowIf(vec![group])));
-    let mut rules = Vec::from(conditional);
+    let mut rules = Vec::from(frequent.map(|call| (call, Allow)));
+    rules.extend(conditional.map(|(call, group)| (call, AllowIf(vec![group]))));
+    // Not 8 to 15, which are about whom the kernel sends a signal, and which one: F_SETOWN, F_SETSIG, F_SETOWN_EX. From
+    // 1024 on they are about something else.
+    let no_owner = Condition {
+        argument: 1,
+        mask: 8,
+        value: 0,
+    };
+    rules.push((
+        libc::SYS_fcntl,
+        AllowIf(vec![vec![no_owner], vec![all_set(1, 1024)]]),
+    ));
     rules.extend(hidden.map(|call| (call, Fail(libc::ENOSYS))));
     rules.extend(refused.map(|call| (call, Fail(libc::EPERM))));
     rules

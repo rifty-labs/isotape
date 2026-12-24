@@ -66,9 +66,13 @@ impl Starter {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let number = theirs.as_raw_fd();
-        // SAFETY: both calls are allowed after `fork`, and `theirs` is open until `spawn` has returned.
+        // SAFETY: all calls are allowed after `fork`, a set of zeros is empty, and `theirs` is open until `spawn` has returned.
         unsafe {
             command.pre_exec(move || {
+                // A service may have blocked it, and what it starts inherits that.
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigaddset(&raw mut set, libc::SIGCHLD);
+                libc::sigprocmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
                 let done = if number == 3 {
                     libc::fcntl(3, libc::F_SETFD, 0)
                 } else {
@@ -527,9 +531,9 @@ fn the_end_of_a_worker_is_told_after_its_pipes_have_arrived() {
         pipes: BTreeMap::new(),
     };
     let _pipes = ["stdin", "stdout", "stderr"].map(|name| starter.pipe(1, name));
-    assert_eq!(starter.line(), r#"{"killed":1}"#);
     worker.wait_for_end();
-    // With the first it has noticed the end, and would have told it before it answers the second.
+    // With the first it has noticed the end, and would have told it before it answers the second. The order for the
+    // worker has no answer either: if Node said nothing about the pipes, the service would see that one is missing.
     for number in [98, 99] {
         starter.order(KILL, number);
         assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
@@ -537,6 +541,7 @@ fn the_end_of_a_worker_is_told_after_its_pipes_have_arrived() {
     for _ in 0..3 {
         starter.answer("NODE_HANDLE_ACK");
     }
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
     assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
 }
 
@@ -554,19 +559,24 @@ fn a_worker_whose_pipe_did_not_arrive_is_ended() {
 
 #[test]
 fn all_workers_end_with_the_service() {
-    let mut starter = Starter::new(YES);
-    let workers = [1, 2, 3].map(|number| starter.start(number));
-    // As when it is killed. Nothing of the workers' pipes is closed here: they do not end by that.
-    drop(starter.orders.take());
-    drop(starter.socket.take());
-    workers.iter().for_each(Worker::wait_for_end);
-    // 0, or 1 if it saw the end of the socket first: a program that another test starts at this moment has copies of both,
-    // until it runs, and closes them in an order of its own.
-    let (code, said) = starter.end();
-    assert!(
-        code == Some(0) || said.contains("the service closed"),
-        "{code:?} {said}"
-    );
+    // As when it is killed: both close, and it is chance which one the starter sees first.
+    let one_closes: [fn(&mut Starter); 2] = [|it| it.orders = None, |it| it.socket = None];
+    for close in one_closes {
+        let mut starter = Starter::new(YES);
+        let workers = [1, 2, 3].map(|number| starter.start(number));
+        // Nothing of the workers' pipes is closed here: they do not end by that.
+        close(&mut starter);
+        workers.iter().for_each(Worker::wait_for_end);
+        let is_socket = starter.socket.is_none();
+        let (code, said) = starter.end();
+        if cfg!(target_os = "macos") && is_socket {
+            // There it may also be that Node had no room for a pipe, and the service wants to know.
+            assert_eq!(code, Some(1), "{said}");
+            assert!(said.contains("too many files open"), "{said}");
+        } else {
+            assert_eq!((code, said.as_str()), (Some(0), ""));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

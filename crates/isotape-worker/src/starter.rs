@@ -91,6 +91,7 @@ pub fn start(lock_down: Lock, program: OsString, most_mib: Option<&str>) -> ! {
         looked: Instant::now(),
         out_of_control: HashMap::new(),
         under_way: VecDeque::new(),
+        killed: Vec::new(),
         answers: Vec::new(),
     };
     match starter.work(orders, ended) {
@@ -119,12 +120,15 @@ struct Starter {
     /// Ends of pipes, and whose, until the service says that it has them. macOS has lost some that were closed on
     /// their way (<https://crbug.com/298276>).
     under_way: VecDeque<(u32, OwnedFd)>,
+    /// Workers that were killed while something of theirs was under way. The answer waits for that: if the service said
+    /// nothing about a pipe, it would never hear of the end of the worker either, and has to notice.
+    killed: Vec<u32>,
     /// The beginning of a line of the service.
     answers: Vec<u8>,
 }
 
 impl Starter {
-    /// Returns when the service has closed the orders.
+    /// Returns when the service has closed the orders, or the socket: it closes both when it ends, one after the other.
     fn work(&mut self, mut orders: File, mut ended: UnixStream) -> Result<(), String> {
         let mut buffer = [0; 4096];
         let mut length = 0;
@@ -134,7 +138,6 @@ impl Starter {
                 self.looks_again_in(),
             )
             .map_err(|error| format!("it could not wait for orders: {error}"))?;
-            // First: a service that has ended closed everything, and only this one says so.
             if ready[0] {
                 match orders.read(&mut buffer[length..]) {
                     Ok(0) if length == 0 => return Ok(()),
@@ -157,7 +160,10 @@ impl Starter {
                 self.look()?;
             }
             if ready[1] {
-                self.hear()?;
+                if !self.hear()? {
+                    return Ok(());
+                }
+                self.tell_killed()?;
                 self.look()?;
             }
             if self.looks_again_in() == Some(Duration::ZERO) {
@@ -194,8 +200,8 @@ impl Starter {
             if let Some(worker) = self.workers.get_mut(&number) {
                 kill(worker);
             }
-            // The end of the worker may take the system a while. That this process still works is known at once.
-            return self.tell(&format!(r#"{{"killed":{number}}}"#), None);
+            self.killed.push(number);
+            return self.tell_killed();
         }
         let Some(options) = OPTIONS.get((what - 1) as usize) else {
             return Err(format!("there is no order {what}"));
@@ -285,8 +291,19 @@ impl Starter {
         Ok(())
     }
 
-    /// Reads which descriptors have arrived. They do in the order they were sent.
-    fn hear(&mut self) -> Result<(), String> {
+    /// Not that they have ended: that may take the system a while, and this process still works.
+    fn tell_killed(&mut self) -> Result<(), String> {
+        let under_way = &self.under_way;
+        let is_over = |number: &mut u32| under_way.iter().all(|(other, _)| other != number);
+        let killed: Vec<u32> = self.killed.extract_if(.., is_over).collect();
+        for number in killed {
+            self.tell(&format!(r#"{{"killed":{number}}}"#), None)?;
+        }
+        Ok(())
+    }
+
+    /// Reads which descriptors have arrived. They do in the order they were sent. False if the service is gone.
+    fn hear(&mut self) -> Result<bool, String> {
         let mut buffer = [0; 1024];
         let read = match self.service.read(&mut buffer) {
             // With too many files open Node cannot take a pipe. On Linux it says so and goes on, on macOS it closes this.
@@ -296,7 +313,7 @@ impl Starter {
                         .into(),
                 );
             }
-            Ok(0) => return Err("the service closed the socket and not the orders".into()),
+            Ok(0) => return Ok(false),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
             Err(error) => return Err(format!("the service could not be heard: {error}")),
@@ -322,7 +339,7 @@ impl Starter {
                 kill(worker);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn tell(&self, message: &str, descriptor: Option<BorrowedFd<'_>>) -> Result<(), String> {

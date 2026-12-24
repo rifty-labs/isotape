@@ -304,7 +304,7 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             ToWorker::Start(start) => {
                 let mut program = program(&body, &start, &objects);
                 if shared {
-                    program = program.coarse_clock();
+                    program = program.among_strangers();
                 }
                 // The run may end before it is in the map: its end waits for the lock.
                 let mut open = worker.lock();
