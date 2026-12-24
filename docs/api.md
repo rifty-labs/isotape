@@ -1089,7 +1089,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
 | `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s |
-| `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
+| `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |

@@ -287,7 +287,7 @@ function shortOfMemory(bytes: number): string {
   return (
     `The machine is short of memory, and macOS counts ${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
     "That need not be the fault of its programs: something else may have filled the machine, and shared bytes count once for each run. " +
-    "A repeat may succeed. If this comes again, lower `maxRuns` or the limits: docs/api.md, \"Placement\"."
+    "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"Placement\"."
   );
 }
 

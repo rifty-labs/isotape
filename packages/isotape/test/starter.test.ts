@@ -519,9 +519,11 @@ test("each start looks for room for itself, and leaves no file behind", onlyMacL
   const [{ mock: opened }, { mock: closed }] = [t.mock.method(fs, "openSync"), t.mock.method(fs, "closeSync")];
   syncBuiltinESMExports();
   const notes = Array.from({ length: 32 }, note);
-  for (const { asker } of notes) starter.start("one", asker);
-  // The pipes of the last ones die with the starter, or were never asked for.
+  for (const { asker } of notes.slice(0, 16)) starter.start("one", asker);
   await Promise.all(notes.slice(0, 16).map(({ ended }) => ended));
+  // The pipes of the others never come.
+  stop(t, starter.pid!);
+  for (const { asker } of notes.slice(16)) starter.start("one", asker);
   process.kill(starter.pid!, "SIGKILL");
   await starter.close();
   opened.restore();
