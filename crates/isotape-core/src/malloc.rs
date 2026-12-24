@@ -360,6 +360,13 @@ mod owner {
     thread_local! {
         // Constant and without a destructor, so that to read it takes no memory.
         static OWNER: Cell<*const Account> = const { Cell::new(ptr::null()) };
+        static FREED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts the calls on this thread, from 1.
+    pub(super) fn count() -> usize {
+        FREED.set(FREED.get().wrapping_add(1));
+        FREED.get()
     }
 
     pub(super) fn start() -> bool {
@@ -390,14 +397,28 @@ mod owner {
 
     /// 0 until `start`. The system keeps the lowest keys for itself.
     static KEY: AtomicU64 = AtomicU64::new(0);
+    static FREED: AtomicU64 = AtomicU64::new(0);
 
     /// Before the first hook.
     pub(super) fn start() -> bool {
-        let mut key = 0;
-        // SAFETY: writes the number of a new key into a local of ours.
-        let made = unsafe { libc::pthread_key_create(&mut key, None) } == 0;
-        KEY.store(key, Ordering::Relaxed);
-        made && key != 0
+        [&KEY, &FREED].into_iter().all(|place| {
+            let mut key = 0;
+            // SAFETY: writes the number of a new key into a local of ours.
+            let made = unsafe { libc::pthread_key_create(&mut key, None) } == 0;
+            place.store(key, Ordering::Relaxed);
+            made && key != 0
+        })
+    }
+
+    /// Counts the calls on this thread, from 1. Only the hooks call it, so after `start`.
+    pub(super) fn count() -> usize {
+        let key = FREED.load(Ordering::Relaxed);
+        // SAFETY: `start` made the key, and nobody deletes it. What it holds is a number and no address.
+        unsafe {
+            let count = libc::pthread_getspecific(key).addr().wrapping_add(1);
+            libc::pthread_setspecific(key, ptr::without_provenance(count));
+            count
+        }
     }
 
     pub(super) fn get() -> *const Account {
@@ -774,6 +795,8 @@ fn freed(block: *mut c_void) {
     }
     if !owner::get().is_null() {
         reach_ahead();
+    } else if owner::count().is_multiple_of(EMPTY_AFTER) {
+        empty_cache();
     }
     if !TABLE.may_have(block.addr()) {
         return;
@@ -809,7 +832,7 @@ fn admit(size: usize) -> *const Account {
     owner
 }
 
-/// More of the stack than `malloc` and `free` take on their longest way: 1.2 KiB. A test measures it.
+/// More of the stack than `malloc` and `free` take on their longest way: 1.8 KiB. A test measures it.
 const DEEPER: usize = 8 * 1024;
 
 /// Touches the stack below us. If it ends there, the thread is lost here, and not a moment later in
@@ -847,9 +870,30 @@ pub(crate) fn install() -> bool {
     })
 }
 
-/// Whether threads that allocate at the same time stay out of each other's way. After [`install`] has worked.
-pub(crate) fn has_thread_caches() -> bool {
-    source::has_thread_caches()
+/// Keeps threads that allocate at the same time out of each other's way, once per process. False if that does not work.
+/// It is how V8's `malloc` is set up and nothing of ours, so it does not need [`install`].
+pub(crate) fn cache_per_thread() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(source::cache_per_thread)
+}
+
+/// A thread that runs no program empties its cache each time it has freed this many blocks.
+///
+/// V8's threads free the buffers of programs, and what one of them keeps outlives the program. So a program could leave as
+/// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads and 104
+/// with pages of 16 KiB, and nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it
+/// took and did not need: at most 7 MiB, or 17. The price is one lock more for each size among the 64.
+const EMPTY_AFTER: usize = 64;
+
+/// Gives back the blocks that this thread has freed and keeps. Without [`cache_per_thread`] there are none.
+pub(crate) fn empty_cache() {
+    source::empty_cache();
+}
+
+/// For tests: bytes of freed blocks.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn kept_by_this_thread() -> usize {
+    source::stats().keeps as usize
 }
 
 #[cfg(test)]
@@ -861,8 +905,10 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn few_blocks_take_the_lock_that_all_threads_share() {
-        assert!(install());
+        assert!(cache_per_thread());
         let [before, after] = thread::spawn(|| {
+            let account = Arc::new(Account::default());
+            let _owner = Owner::enter(account);
             let round = || {
                 // SAFETY: plain use of the C functions: every block is freed once.
                 let blocks = [(); 1000].map(|()| black_box(unsafe { libc::malloc(100) }));
@@ -890,22 +936,85 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_thread_keeps_few_of_the_blocks_it_has_freed() {
-        assert!(install());
-        let keeps = thread::spawn(|| {
-            for size in (1..=256).map(|step| step * 16) {
-                // SAFETY: plain use of the C functions: every block is freed once.
-                let blocks = [(); 300].map(|()| black_box(unsafe { libc::malloc(size) }));
-                // SAFETY: as above.
-                blocks
-                    .iter()
-                    .for_each(|&block| unsafe { libc::free(block) });
+        assert!(cache_per_thread());
+        let keeps = kept_by_this_thread;
+        // SAFETY: plain use of the C functions: every block is freed once.
+        let take = |size| black_box(unsafe { libc::malloc(size) }).expose_provenance();
+        // SAFETY: as above.
+        let give = |block| unsafe { libc::free(ptr::with_exposed_provenance_mut(block)) };
+        // Taken on another thread, or they would come out of the cache that is to be filled.
+        let blocks: Vec<_> = (1..=128)
+            .map(|step| [(); 300].map(|()| take(step * 8)))
+            .collect();
+        let (most, after, rest) = thread::spawn(move || {
+            let owner = Owner::enter(Arc::new(Account::default()));
+            let mut rest = Vec::with_capacity(128 * 300);
+            for blocks in blocks {
+                let mut blocks = blocks.into_iter();
+                // One more than there is place for, and half of that size goes back.
+                let mut most = keeps();
+                for block in blocks.by_ref() {
+                    give(block);
+                    if keeps() < most {
+                        break;
+                    }
+                    most = keeps();
+                }
+                while keeps() < most {
+                    give(blocks.next().expect("300 are enough"));
+                }
+                rest.extend(blocks);
             }
-            source::stats().keeps as usize
+            let most = keeps();
+            empty_cache();
+            let after = keeps();
+            drop(owner);
+            (most, after, rest)
         })
         .join()
         .unwrap();
-        let most = source::MOST_CACHED;
-        assert!((most / 4..=most).contains(&keeps), "{keeps}");
+        rest.into_iter().for_each(give);
+        assert_eq!([most, after], [source::MOST_CACHED, 0]);
+    }
+
+    /// Else a program could leave much with V8's threads, which free its buffers and are there for as long as the process.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_thread_without_a_program_keeps_fewer() {
+        assert!(install() && cache_per_thread());
+        // SAFETY: plain use of the C functions: every block is freed once.
+        let take = |size| black_box(unsafe { libc::malloc(size) }).expose_provenance();
+        let blocks: Vec<_> = (1..=1000).map(|at| take(16 * (at % 30) + 1)).collect();
+        let most = thread::spawn(move || {
+            let free = |block| {
+                // SAFETY: as above.
+                unsafe { libc::free(ptr::with_exposed_provenance_mut(block)) };
+                kept_by_this_thread()
+            };
+            blocks.into_iter().map(free).max()
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        // What a new thread takes for itself is in it, too.
+        assert!((4096..=(EMPTY_AFTER + 64) * 512).contains(&most), "{most}");
+    }
+
+    /// C++ reads the last arguments of `configure` where we have written them. If not, it finds one of the ones that
+    /// `fill_the_stack` has left, and the block has some 640 bytes. That was so on macOS.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_block_that_begins_at_a_certain_place_has_the_room_it_always_had() {
+        assert!(install() && cache_per_thread());
+        let mut block = ptr::null_mut();
+        // SAFETY: plain use of the C functions: the block is freed once.
+        let room = unsafe {
+            assert_eq!(libc::posix_memalign(&mut block, 64, 520), 0);
+            let room = source::size(block);
+            libc::free(block);
+            room
+        };
+        assert!((900..=1024).contains(&room), "{room}");
     }
 
     /// In a process of its own: with this much in `TOTAL`, a program of another test would have to stop, or be lost.
@@ -1427,7 +1536,7 @@ mod tests {
             }
             ptr::null_mut()
         }
-        assert!(install());
+        assert!(install() && cache_per_thread());
         let taken = written(allocate, 0) - written(nothing, 0);
         assert!((100..DEEPER / 2).contains(&taken), "{taken}");
     }

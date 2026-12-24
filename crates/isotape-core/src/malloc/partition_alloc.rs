@@ -234,8 +234,13 @@ unsafe extern "C" {
 /// of the process takes one lock, and two programs that allocate much cost several times the processor time
 /// each: <https://github.com/rifty-labs/isotape/issues/227>.
 ///
-/// A thread keeps small blocks it has freed, up to 512 bytes each and 176 KiB together, and gives them back when it ends.
+/// A thread keeps small blocks it has freed, up to 512 bytes each and 224 KiB together, until [`empty`] or its end.
 /// They are on nobody's account then, as all that is freed: our hooks sit in front of this and see every block.
+///
+/// A block that is kept also keeps the pages around it: PartitionAlloc gives back 4 to 16 of them at once, when no block
+/// is left there. Who arranges it that each of the 1664 blocks lies among others has 31 MiB kept, 104 with pages of 16 KiB.
+/// So a thread that waits for its next run empties its cache, and one that never runs a program does it often: see
+/// [`super::EMPTY_AFTER`].
 mod thread_cache {
     use std::ffi::c_void;
 
@@ -245,6 +250,11 @@ mod thread_cache {
         v8::MAJOR_VERSION == 15 && v8::MINOR_VERSION == 8,
         "another V8: compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, then change this number"
     );
+
+    /// `StrongAlias<Tag, bool>` in `strong_alias.h`. Not a plain `bool`: on macOS those on the stack lie one byte
+    /// apart, and structs eight, so C++ would read a byte that we have not written.
+    #[repr(C)]
+    struct Flag(bool);
 
     /// `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`.
     #[repr(C)]
@@ -310,16 +320,16 @@ mod thread_cache {
         /// `allocator_shim::ConfigurePartitions`, in `allocator_shim.h`.
         #[link_name = "_ZN14allocator_shim19ConfigurePartitionsEN15partition_alloc8internal4base11StrongAliasINS_12EnableBrpTagEbEEmNS3_INS_22EnableMemoryTaggingTagEbEENS0_25TagViolationReportingModeENS_18BucketDistributionENS1_29SchedulerLoopQuarantineConfigESA_SA_NS3_INS_28EventuallyZeroFreedMemoryTagEbEENS3_INS_33EnableTighterAlignedAllocBoundTagEbEE"]
         fn configure(
-            count_references: bool,
+            count_references: Flag,
             more_for_references: usize,
-            tag: bool,
+            tag: Flag,
             tags: i32,
             distribution: u8,
             quarantine: Quarantine,
             quarantine_of_thread: Quarantine,
             quarantine_of_sanitized: Quarantine,
-            zero_what_is_freed: bool,
-            tighter_aligned: bool,
+            zero_what_is_freed: Flag,
+            tighter_aligned: Flag,
         );
         /// `allocator_shim::internal::PartitionAllocMalloc::Allocator(size_t)`
         #[link_name = "_ZN14allocator_shim8internal20PartitionAllocMalloc9AllocatorEm"]
@@ -338,9 +348,23 @@ mod thread_cache {
             stats: *mut AnyStats,
             index: usize,
         );
+        /// `partition_alloc::ThreadCache::PurgeCurrentThread()`
+        #[link_name = "_ZN15partition_alloc11ThreadCache18PurgeCurrentThreadEv"]
+        pub(super) safe fn empty();
+    }
+
+    /// Leaves ones on the stack where [`switch_on`] is about to put its arguments, so that C++ does not find a 0 by chance
+    /// where we have written nothing.
+    #[cfg(test)]
+    #[inline(never)]
+    pub(super) fn fill_the_stack() {
+        let mut below = std::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        std::hint::black_box(&mut below).write([1; 4096]);
+        std::hint::black_box(&below);
     }
 
     /// Once per process. Other threads may allocate meanwhile.
+    #[cfg_attr(test, inline(never))]
     pub(super) fn switch_on() {
         // `EnableThreadCacheIfSupported` alone ends the process: the partition that is there from the start has no place for
         // a cache. This makes another one, as Chrome does, that has. A block goes back to the one it came from.
@@ -350,16 +374,16 @@ mod thread_cache {
         // Nobody else calls this in our process; a second call would end it.
         unsafe {
             configure(
-                true,
+                Flag(true),
                 0,
-                false,
+                Flag(false),
                 NO_TAGS,
                 NEUTRAL,
                 NO_QUARANTINE,
                 NO_QUARANTINE,
                 NO_QUARANTINE,
-                false,
-                false,
+                Flag(false),
+                Flag(false),
             );
             enable(root(0));
         }
@@ -390,14 +414,22 @@ mod thread_cache {
     }
 }
 
-/// Whether threads have caches of their own. After [`install`].
-pub(super) fn has_thread_caches() -> bool {
+/// Called once. Whether this thread, and so each other one, has a cache of its own from now on.
+pub(super) fn cache_per_thread() -> bool {
+    #[cfg(test)]
+    thread_cache::fill_the_stack();
+    thread_cache::switch_on();
     thread_cache::works()
 }
 
+pub(super) fn empty_cache() {
+    thread_cache::empty();
+}
+
 /// What a thread keeps at most of blocks it has freed: 128 of each size up to 128 bytes, 64 up to 256, 32 up to 512.
+/// The sizes are 16 bytes apart up to 256, and 64 above.
 #[cfg(test)]
-pub(super) const MOST_CACHED: usize = 176 * 1024;
+pub(super) const MOST_CACHED: usize = 224 * 1024;
 
 #[cfg(test)]
 pub(super) use thread_cache::stats;
@@ -426,7 +458,6 @@ pub(super) fn install() -> bool {
                 && table.batch_free.is_some()
                 && table.try_free_default.is_some());
     if complete {
-        thread_cache::switch_on();
         NEXT.store(first.cast_mut(), Ordering::Release);
         // SAFETY: the table is ours, lives for ever, and is written by nobody else, as this runs
         // once. The function fills the empty places and puts it first.

@@ -111,6 +111,12 @@ pub fn set_up(flags: &[&str]) {
 
 /// The platform is apart because ours counts pages: that is isotape's own work.
 fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
+    if !malloc::cache_per_thread() {
+        die(
+            "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
+             what others do; build isotape with the version of the crate `v8` that it asks for",
+        );
+    }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
     v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
     v8::icu::set_default_locale("en-US");
@@ -143,12 +149,6 @@ pub fn start(die: fn(&str) -> !) {
             die(
                 "what V8 takes from `malloc` cannot be counted with this build of V8, so no \
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
-            );
-        }
-        if !malloc::has_thread_caches() {
-            die(
-                "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
-                 what others do; build isotape with the version of the crate `v8` that it asks for",
             );
         }
         configure(V8_FLAGS, platform::new());

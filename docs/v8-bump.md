@@ -115,7 +115,8 @@ Nothing to do if they are green. If one is red, begin here.
       isotape calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the compiler nor the linker sees
       when their fields change. Compare three declarations in `third_party/partition_alloc/src/partition_alloc` of the new crate
       with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
-      `shim/allocator_shim.h`, `ThreadCacheStats` in `partition_stats.h`. Then change the number.
+      `shim/allocator_shim.h`, `ThreadCacheStats` in `partition_stats.h`. Look at the type of each argument, too: a class
+      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so. Then change the number.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
