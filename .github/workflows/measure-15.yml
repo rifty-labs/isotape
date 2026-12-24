@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        part: ["1", full-off, full-on]
+        part: ["1"]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,4 +32,5 @@ jobs:
           cargo build --locked --release -p isotape-worker
           cp target/release/isotape-worker "$RUNNER_TEMP/on/"
           "$RUNNER_TEMP/off/isotape-worker" --v8; "$RUNNER_TEMP/on/isotape-worker" --v8
-      - run: node packages/isotape/measure/compilers.ts "$RUNNER_TEMP/off/isotape-worker" "$RUNNER_TEMP/on/isotape-worker" ${{ matrix.part }} | tee "$GITHUB_STEP_SUMMARY"
+      - shell: bash
+        run: node packages/isotape/measure/compilers.ts "$RUNNER_TEMP/off/isotape-worker" "$RUNNER_TEMP/on/isotape-worker" ${{ matrix.part }} | tee "$GITHUB_STEP_SUMMARY"
