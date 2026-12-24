@@ -326,13 +326,16 @@ pub(crate) mod tests {
             (run, move || assert!(gone.recv().is_err()))
         };
         while !has_spare() {
-            let (_run, gone) = start();
+            let (run, gone) = start();
+            // It keeps the outlet too.
+            drop(run);
             gone();
         }
         // It gets the isolate, and cannot begin.
         let _hold = heap::Hold::new();
         let (run, gone) = start();
         run.cancel();
+        drop(run);
         gone();
         assert!(!has_spare());
         assert_eq!(counts::counts().spares_dropped, 1);
