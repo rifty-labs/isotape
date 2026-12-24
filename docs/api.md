@@ -113,13 +113,16 @@ export interface IsotapeOptions {
   it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
   process and the others wait for a start.
   There is none before your first run. isotape starts one when the first runs in the process of each tenant have ended or
-  have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later.
-  Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time, and so does a
-  customer who comes under ever new names. Other new tenants then wait for a start, as if there were no spare process. It
-  costs them that time, never a place. A spare process that ends has its place until it is gone, a moment later.
-  It counts toward `maxProcesses`: while as many tenants have a process, there is no spare one. It costs the memory of
-  one idle worker process, does not keep your service from ending, and ends with `close()`, or when no run has begun
-  for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
+  have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later at the
+  earliest.
+  Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
+  being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
+  there were no spare process. It costs them that time, never a place.
+  It counts toward `maxProcesses`: while as many tenants have a process, there is no spare one. When it ends in the last
+  place, a run that needs that place waits a moment until it is gone, and so do the runs behind that one in line.
+  It costs the memory of one idle worker process, and a start: if your service has pauses longer than `idleProcessMs`, each
+  time two processes start where one may do. It does not keep your service from ending, and ends with `close()`, or when no
+  run has begun for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
 - **`cacheDirectory`** saves the work of `prepare` across service starts. Whoever can write to that
   directory controls your worker processes, because V8 does not verify what is stored there. isotape
   refuses, with `ISOTAPE_CACHE_DIRECTORY_UNSAFE`, a directory that is not owned by the current user
@@ -212,9 +215,14 @@ await isotape.close();
   paths, no lookup rules and no request to your service while the program runs. A name that is not
   there fails: `import` ends the run with status `'error'`, `import()` rejects.
 - **Every run evaluates the module again.** Nothing at its top level survives from an earlier run.
-- **The run ends when the result is there.** Timers and promises still pending are dropped. A host
-  call nobody awaited may have started in your service or not, and its answer is dropped. A program that
-  needs a call to finish awaits it.
+- **The run ends when the result is there.** Timers and promises still pending are dropped, but not the
+  [host calls](#host-functions) nobody awaited: your service starts them in their order before the promise of `run`
+  settles. It does not wait for them, and what they return or throw after that goes nowhere.
+  - Only calls that were in flight. At most `hostCalls` are at once, with arguments of at most `valueBytes`
+    together. Those that still waited for room end with the program, and nothing says so. A program that makes more
+    calls and needs all of them awaits them.
+  - Only if the program came to its own end, with a result or an error. If a limit, a cancel or a crash ended it, each
+    of these calls may have started or not.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
   host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
   It does not wait for the wall limit.
@@ -555,9 +563,13 @@ const result = await isotape.run({
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
+- **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
+  not if a function throws at once, cancels the run or closes the `Isotape`. A program gets at most `hostCalls`
+  functions started this way, one after the other on your event loop, as at any time before.
 - Calls start in the order the program made them. They may finish in any order.
-- **Calls made together arrive together.** The first is sent at once, the others when the program next waits
-  or ends. If it goes on computing instead, they are sent about a millisecond later.
+- **Small calls made together are sent together.** The first is sent at once, the others when the program next
+  waits or ends. If it goes on computing instead, they are sent about a millisecond later. An argument of more than
+  about 4 000 bytes is sent alone.
 - Functions run on your service's event loop. One that computes for a long time holds up every run.
 - They run without a `this`, and in the `AsyncLocalStorage` context of the call of `run` they belong to.
 - A function may call `isotape.run`, but the outer run keeps its place in `maxRuns` and
@@ -772,6 +784,9 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - In `'shared-process'` a [program that does not stop](#limits) costs others time: runs in the same process that have
   not begun go back to the queue, and wait there for another turn of their tenant.
+- In `'shared-process'` one thread sends the [calls](#host-functions) of all programs that go on computing. It looks
+  at them once a millisecond and waits for no program, so a tenant cannot keep back the calls of another. What it finds
+  for a run is at most 64 KiB, and at most `hostCalls` calls.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
@@ -823,7 +838,7 @@ export interface CloseOptions {
 }
 ```
 
-- **Start.** Processes start when needed. An idle worker process does not keep your service alive.
+- **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one, Linux copies
   the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this
@@ -969,13 +984,15 @@ also compiles one short script of isotape's.
 | the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them, and small ones take two writes in all | its argument and its answer, as above |
+| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
+In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
+together, and so is a small end of the run right after them.
 
 A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
 macOS it also opens and closes `/dev/null` 11 times or a little more before each start, see [macOS](#macos). Only

@@ -24,7 +24,7 @@ export class Spare implements ChildOwner {
     this.#child.keepsService(false);
   }
 
-  /** Whether it can be given away. It need not be up yet: that is sooner than one started now. */
+  /** Whether it can be given away. It need not be up yet: its start has a lead over one that begins now. */
   get isFree(): boolean {
     return !this.#given && !this.#ending;
   }

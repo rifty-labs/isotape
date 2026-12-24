@@ -75,7 +75,17 @@ impl Calls {
         }
     }
 
-    /// The program waits, or has gone on for too long. Sends what is held; the next call begins anew.
+    /// [`Late`] looks. If the program has waited meanwhile, nothing is left to send, and what it calls
+    /// now stays together.
+    fn late(&self) {
+        let mut held = self.held();
+        held.is_watched = false;
+        if !held.calls.is_empty() {
+            self.let_go_of(&mut held);
+        }
+    }
+
+    /// The program waits. Sends what is held; the next call begins anew.
     pub fn let_go(&self) {
         self.let_go_of(&mut self.held());
     }
@@ -125,7 +135,9 @@ impl Calls {
         if open.session.ended(self.run) {
             if goes_along {
                 held.push(Kind::Ended, self.run, &body);
-                self.worker.outbox.send_frames(self.run, &mut held.frames);
+                // Nothing stays behind: a thread that was given up may still call.
+                let mut frames = std::mem::take(&mut held.frames);
+                self.worker.outbox.send_frames(self.run, &mut frames);
             } else {
                 self.worker.outbox.send(Kind::Ended, self.run, &mut body);
             }
@@ -183,9 +195,7 @@ impl Late {
             drop(watched);
             thread::sleep(HOLD_AT_MOST);
             for calls in these {
-                let mut held = calls.held();
-                held.is_watched = false;
-                calls.let_go_of(&mut held);
+                calls.late();
             }
             watched = self.lock();
         }
@@ -282,5 +292,45 @@ mod tests {
         (104..=106).for_each(call);
         line.waits();
         assert!(writes(&mut pipe).is_empty(), "nothing comes after the end");
+    }
+
+    /// The look that calls before a wait asked for can come in the middle of those after it.
+    #[test]
+    fn a_look_that_finds_nothing_splits_nothing() {
+        let (worker, mut pipe) = worker();
+        let line = Line(Arc::new(Calls::new(worker, RUN)));
+        let call = |number: u8| line.call(number.into(), &mut vec![number]);
+        (1..=2).for_each(call);
+        line.waits();
+        call(3);
+        assert_eq!(writes(&mut pipe).len(), 3, "each of them at once");
+        line.0.late();
+        (4..=5).for_each(call);
+        line.0.late();
+        let together = vec![(Kind::Call as u16, 4), (Kind::Call as u16, 5)];
+        assert_eq!(writes(&mut pipe), [together]);
+    }
+
+    /// The thread of a run that was given up may still call, and what went along with the end is not
+    /// sent again then.
+    #[test]
+    fn a_call_after_the_end_sends_nothing() {
+        for (waits, length) in [(false, MOST_HELD + 1), (true, 1)] {
+            let (worker, mut pipe) = worker();
+            let line = Line(Arc::new(Calls::new(worker, RUN)));
+            line.call(1, &mut vec![1]);
+            line.call(2, &mut vec![2]);
+            line.ended(vec![9]);
+            assert_eq!(
+                writes(&mut pipe).len(),
+                2,
+                "call 1, then call 2 and the end"
+            );
+            if waits {
+                line.waits();
+            }
+            line.call(3, &mut vec![3; length]);
+            assert_eq!(writes(&mut pipe), [[]; 0], "{length} bytes, waits: {waits}");
+        }
     }
 }

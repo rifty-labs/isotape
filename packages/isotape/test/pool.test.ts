@@ -1,6 +1,6 @@
 /** Who runs where, and when: with the real worker. */
 import assert from "node:assert/strict";
-import { createHook } from "node:async_hooks";
+import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { test, type TestContext } from "node:test";
@@ -492,6 +492,19 @@ test("a run cancelled before its new process starts leaves one place, not two", 
   assert.deepEqual((await Promise.all(others)).map(({ status }) => status), ["ok", "ok"]);
   assert.equal(started.count, 3);
   assert.deepEqual(beside, [0, 0, 0]);
+});
+
+test("the timer of the pool does not keep the `AsyncLocalStorage` of the caller that came first", time, async (t) => {
+  const storage = new AsyncLocalStorage<string>();
+  const { setInterval } = globalThis;
+  const seen: unknown[] = [];
+  t.mock.method(globalThis, "setInterval", (...args: Parameters<typeof setInterval>) => {
+    seen.push(storage.getStore());
+    return setInterval(...args);
+  });
+  const { run } = open(t);
+  await storage.run("the first caller", () => run("a"));
+  assert.deepEqual(seen, [undefined]);
 });
 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {

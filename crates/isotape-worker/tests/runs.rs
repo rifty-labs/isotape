@@ -183,33 +183,43 @@ fn calls_made_together_keep_their_order_whatever_their_size() {
     service.close().assert_quiet();
 }
 
-/// A program may compute for long after its calls. Nothing it called may wait for that.
+/// A program may compute for long after its calls. Nothing it called may wait for that, nor what
+/// another program called. The worker makes no difference here between programs of one tenant and of two.
 #[test]
-fn calls_go_out_while_the_program_goes_on() {
+fn calls_go_out_while_programs_go_on() {
     for goes_on in ["while (true) {}", "while (true) await 0"] {
         let mut service = Service::new();
-        let run = service.start(&Job {
-            host: &["ask"],
-            ..Job::new(&format!(
-                "export default async (_, {{ ask }}) => {{
-                   const calls = [ask(1), ask(2)];
-                   // Long enough that they are sent meanwhile: that must work more than once.
-                   for (const start = performance.now(); performance.now() < start + 20;);
-                   await Promise.all(calls);
-                   ask(3); ask(4); ask(5);
-                   {goes_on}
-                 }}"
-            ))
-        });
-        for i in 1..=5 {
-            let call = service.call_of(run);
-            assert_eq!(call.value, number(i));
-            if i <= 2 {
-                service.answer(&call, &number(i));
-            }
+        let start = |service: &mut Service, first: &str| {
+            service.start(&Job {
+                host: &["ask"],
+                ..Job::new(&format!(
+                    "export default async (_, {{ ask }}) => {{
+                       {first}
+                       ask(3); ask(4); ask(5);
+                       {goes_on}
+                     }}"
+                ))
+            })
+        };
+        let hears = |service: &mut Service, run, values: &[u32]| {
+            values.iter().for_each(|&value| {
+                assert_eq!(service.call_of(run).value, number(value));
+            });
+        };
+        let waits = start(&mut service, "await Promise.all([ask(1), ask(2)]);");
+        let calls = [(); 2].map(|()| service.call_of(waits));
+        // Whoever sends the calls of this one has looked at the first one before.
+        let other = start(&mut service, "");
+        hears(&mut service, other, &[3, 4, 5]);
+        for call in &calls {
+            service.answer(call, &number(0));
         }
-        service.cancel(run);
-        assert_eq!(service.end_of(run).outcome, Outcome::Cancelled);
+        // So that must work more than once for a run, and beside one that never waits.
+        hears(&mut service, waits, &[3, 4, 5]);
+        for run in [other, waits] {
+            service.cancel(run);
+            assert_eq!(service.end_of(run).outcome, Outcome::Cancelled);
+        }
         assert_next_works(service);
     }
 }
