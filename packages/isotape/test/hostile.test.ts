@@ -266,7 +266,12 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
   const early = start("early");
   await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. / });
-  await Promise.all([unlocked.gone, early.gone]);
+  const full = start("full");
+  await assert.rejects(full.setup.result, {
+    code: "ISOTAPE_SETUP_FAILED",
+    message: /^The process of the setup held too much memory as a whole, and none of its `limits` is the reason\. /,
+  });
+  await Promise.all([unlocked.gone, early.gone, full.gone]);
 });
 
 test("a pool looks after its setups: one whose process is never ready rejects", time, async (t) => {

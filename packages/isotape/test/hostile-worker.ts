@@ -164,7 +164,7 @@ const nothing = (outcome: number, ...rest: number[]) => (writer: Writer) => writ
 function finish(run: Run): void {
   if (run.cancelled && random.below(4) > 0) return end(run, nothing(3));
   const { value, size } = valueOf(run);
-  if (random.below(5) === 0) return end(run, nothing(2, random.below(4)));
+  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)));
   if (random.below(4) === 0 || size > run.valueBytes) {
     return end(run, (writer) => {
       writer.u8(1);

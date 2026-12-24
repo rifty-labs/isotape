@@ -303,7 +303,7 @@ pub fn write_taken(body: &mut Vec<u8>, bytes: u32) {
     put_varint(body, bytes);
 }
 
-/// Limits that end a run.
+/// Why a run was stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 #[allow(missing_docs, reason = "docs/api.md has the table")]
@@ -312,6 +312,7 @@ pub enum Limit {
     Cpu = 1,
     Wall = 2,
     Value = 3,
+    ProcessMemory = 4,
 }
 
 /// Plain text taken from what a program threw. Longer text is cut.

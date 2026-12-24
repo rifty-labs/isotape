@@ -12,6 +12,8 @@ pub(crate) enum Limit {
     Cpu,
     /// [`Limits::wall_time`](crate::Limits::wall_time).
     Wall,
+    /// The programs of the process held too much together, and this one was chosen to stop.
+    ProcessMemory,
 }
 
 impl Limit {
@@ -20,6 +22,7 @@ impl Limit {
             Self::Memory => isotape_protocol::Limit::Memory,
             Self::Cpu => isotape_protocol::Limit::Cpu,
             Self::Wall => isotape_protocol::Limit::Wall,
+            Self::ProcessMemory => isotape_protocol::Limit::ProcessMemory,
         }
     }
 }
