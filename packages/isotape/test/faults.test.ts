@@ -288,8 +288,10 @@ test("the starter dies while nothing runs: no run hears of it", { ...time, ...ne
   const starts = watchStarts(t);
   await run("a");
   const [starter] = starters();
+  // One that is started after this has another starter.
+  const before = [...starts];
   process.kill(starter!, "SIGKILL");
-  await until(() => starts.every(({ hasEnded }) => hasEnded));
+  await until(() => before.every(({ hasEnded }) => hasEnded));
   assert.equal((await run("a")).status, "ok");
 });
 

@@ -14,7 +14,7 @@ import { Session } from "../src/protocol/index.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { signalIfThere, until, workers } from "./processes.ts";
 import { type Start, watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -499,8 +499,10 @@ test("after processes have taken the places of others, there are still as many a
   const { run, held } = open(t, { maxProcesses: 2 });
   const starts = watchStarts(t);
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
-  for (const worker of workers()) process.kill(worker, "SIGKILL");
-  await until(() => starts.every(({ hasEnded }) => hasEnded));
+  // Not all that were started: another one may come up meanwhile, to stand ready.
+  const killed = workers();
+  for (const worker of killed) signalIfThere(worker, "SIGKILL");
+  await until(() => killed.every((id) => starts.some(({ pid, hasEnded }) => pid === id && hasEnded)));
   const both = [await held("f"), await held("g")];
   assert.equal(workers().length, 2);
   for (const { end } of both) end();
