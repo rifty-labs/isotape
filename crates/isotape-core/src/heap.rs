@@ -1419,6 +1419,16 @@ mod tests {
             assert!(close(at(2), len * PIECE));
             assert_eq!((counts(), ends(), heap_range().1), (8, 6, 2 * PIECE));
         }
+        // Nor do several side by side, in whatever order they go.
+        for order in [[2, 4, 6], [6, 4, 2], [4, 2, 6]] {
+            for step in [2, 4, 6] {
+                assert_eq!(may_open(at(step), 2 * PIECE), Some(true));
+            }
+            for step in order {
+                assert!(close(at(step), 2 * PIECE));
+            }
+            assert_eq!((counts(), ends(), heap_range().1), (8, 6, 2 * PIECE));
+        }
         assert!(close(at(0), 2 * PIECE));
         assert_eq!((counts(), ends(), heap_range().1), (0, 0, 0));
         assert_eq!(MARKED[program.slot].load(Ordering::Relaxed), 0);
@@ -1453,6 +1463,15 @@ mod tests {
             assert!(close(at(before) + 40 * PIECE / 64, 24 * PIECE / 64));
             assert!(close(at(before), 40 * PIECE / 64));
             assert_eq!(counts(), before as u64);
+            // Several side by side, while another one is there that is newer.
+            for step in [0, 2, 4, 6] {
+                assert_eq!(may_open(at(before + step), 2 * PIECE), Some(true));
+            }
+            for step in [0, 2, 4] {
+                assert!(close(at(before + step), 2 * PIECE));
+            }
+            assert_eq!(counts(), before as u64 + 2);
+            assert!(close(at(before + 6), 2 * PIECE));
             assert!(close(at(0), before * PIECE));
         }
         assert_eq!(
