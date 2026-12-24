@@ -5,8 +5,8 @@ For people who build them. What a user has to know is in the [README](../README.
 | Package | What is in it | Packed | Installed |
 |---|---|---|---|
 | `isotape` | the client, JavaScript and types; no dependencies but the two below | 0.1 MB | 0.3 MB |
-| `@isotape/linux-x64-gnu` | the worker for Linux | 19 MB | 52 MB |
-| `@isotape/darwin-arm64` | the worker for macOS | 17 MB | 45 MB |
+| `@isotape/linux-x64-gnu` | the worker for Linux | 19 MB | 54 MB |
+| `@isotape/darwin-arm64` | the worker for macOS | 17 MB | 48 MB |
 
 The two are optional dependencies of the first, in exactly its version. A package manager installs the one whose `os`,
 `cpu` and `libc` fit. No package has an install script, and nothing is downloaded later. When isotape is first used,
@@ -94,9 +94,11 @@ has other notices than these.
 
 1. In a PR, the version in `Cargo.toml`, then both lock files:
    `cargo update --workspace` and `cargo update --workspace --manifest-path crates/isotape-protocol/fuzz/Cargo.toml`.
+   Three numbers and nothing behind them: npm takes a preview such as `0.1.0-beta.1` only with a `--tag`, and the workflow
+   gives none. A test refuses such a version.
 2. After the merge, start the workflow `Release` on `main` by hand. It builds and tries the packages like any other
-   change, writes checksums (`SHA256SUMS`) and a list of what is in each worker (`*.cdx.json`, CycloneDX), and lets npm
-   say what it would publish. All of it is in the artifact `release`. **Here it ends today.**
+   change, writes a list of what is in each worker (`*.cdx.json`, CycloneDX), the order in which the packages go out
+   (`ORDER`) and the checksums of all of it (`SHA256SUMS`), and lets npm say what it would publish. All of it is in the artifact `release`. **Here it ends today.**
 3. The job `hand-in` gives the packages to npm with `npm stage publish`: they wait there, and nobody can install them.
 4. A maintainer looks at them on npm and approves each with a second factor: **the two platform packages first**, then
    `isotape`. Yarn cannot install the main package while one of the others is missing.
@@ -133,7 +135,8 @@ order matters.
    each: **from here on the names are taken.** Do not approve what you handed in. It has no provenance.
 6. On npm, for each of the three packages, a trusted publisher: this repository, the workflow `release.yml`, the
    environment `npm`, and the right to stage only. Go on at once: one that has published nothing within 2 days expires. npm
-   does not say whether handing in counts as that.
+   does not say whether handing in counts as that, so approve the first version (step 9) within the 2 days too. One that
+   has expired can be neither used nor changed: delete it in the settings of the package on npm and make a new one.
 7. Reject the three versions from step 5, as above: `npm stage list`, then `npm stage reject <id>` for each. The same
    version can then be handed in again.
 8. On npm, for each of the three packages, under "Publishing access": "Require two-factor authentication and disallow

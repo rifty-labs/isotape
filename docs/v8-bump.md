@@ -5,7 +5,7 @@ bump goes before other work.
 
 **Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day and opens an issue for the newest
 version, one for each. In a public repository GitHub switches such a schedule off after 60 days without activity. It does
-not see a hole that Chrome has fixed and the crate has not: for that, read the
+not see a hole that Chrome has fixed and the crate has not, and months can go by between two crates. For that, read the
 [releases of Chrome](https://chromereleases.googleblog.com) when they speak of a hole in V8 that is being used. They name
 the version of Chrome, which is another number: `https://chromiumdash.appspot.com/fetch_version?version=<Chrome's>` has
 V8's as `v8_version`. Compare that with `isotape-worker --version`. If the first two parts differ, the numbers do not say
@@ -20,8 +20,9 @@ whether the fix is in ours. Ask at [rusty_v8](https://github.com/denoland/rusty_
    tests do not have the same V8.
 3. `node packages/packaging/src/take-notices.ts <version>`, then read what git shows. A library that is new or gone goes
    into `packages/packaging/notices/v8.json`. Packing fails until each one is named.
-4. Push. CI runs all tests on Linux and macOS, those of `isotape-core` and `isotape-worker` in a release build too, and
-   tries the packages on clean machines.
+4. Push. CI runs all tests on Linux, and on the oldest macOS all but those of `isotape-protocol`, in which nothing differs
+   between systems. On the newer versions of macOS it runs those of the sandbox and the worker. Those of `isotape-core` and
+   `isotape-worker` run in a release build too, and the packages are tried on clean machines.
 5. Look at the list below.
 6. Measure on a quiet machine, before and after: [bench/README.md](../bench/README.md).
 
@@ -50,7 +51,8 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Licences that are only a link.** Packing takes each notice in V8's files, but not a text it only links to. Run
       `grep -rnIE -A8 "Copyright.*(Authors|authors)" v8/src v8/include | grep -E "LICENSE file.*\[|https?://.*LICENSE"` in the
       folder of the new crate, under `~/.cargo/registry/src`. Today that is Go and Dart. Another one needs a text
-      `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`.
+      `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`. This looks at V8 only. In the libraries,
+      under `third_party`, nobody has looked for such links yet.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.

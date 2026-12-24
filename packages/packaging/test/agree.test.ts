@@ -11,7 +11,8 @@ const workflows = globSync(".github/workflows/*.yml", { cwd: REPOSITORY });
 test("the version of a release comes from [workspace.package]", () => {
   assert.equal(releaseVersion('[workspace]\nversion = "9"\n[workspace.package]\nedition = "2024"\nversion = "1.2.3"\n[x]\n'), "1.2.3");
   assert.throws(() => releaseVersion('[package]\nversion = "1.2.3"\n'), /no version/);
-  assert.match(releaseVersion(), /^\d+\.\d+\.\d+/);
+  // No preview such as 1.2.3-beta.1: npm refuses it without `--tag`, and release.yml gives none.
+  assert.match(releaseVersion(), /^\d+\.\d+\.\d+$/);
 });
 
 test("each package is built with the prebuilt V8 that the tests of its system run with", () => {
