@@ -8,7 +8,7 @@ pub mod model;
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 
-use isotape_core::{Error, Input, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
+use isotape_core::{Answer, Error, Input, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
 use model::Model;
 
