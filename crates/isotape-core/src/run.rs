@@ -856,7 +856,6 @@ pub(crate) mod tests {
         ) {
             return;
         }
-        let mut lost = 0;
         // The first that is heard keeps its locks: a process says this once.
         for stack_left in (0..100_000).step_by(400) {
             let hears = on_a_thread(move |running| {
@@ -867,11 +866,10 @@ pub(crate) mod tests {
                 "leaving" => assert_eq!(hears.recv(), Ok("ended"), "{stack_left}"),
                 said => {
                     assert_eq!(said, "worn out", "{stack_left}");
-                    assert!(lost > 0);
+                    assert!(stack_left > 400, "none had too little");
                     return;
                 }
             }
-            lost += 1;
         }
         panic!("nobody heard why");
     }
