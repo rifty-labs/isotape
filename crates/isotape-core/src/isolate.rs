@@ -273,6 +273,8 @@ unsafe extern "C" fn collected(
     match watched.share.collected(&mut isolate, is_full) {
         After::Enough => {}
         After::Stop => watched.stop(),
+        // V8 gives up here too when it finds no room while it collects.
+        After::Lose => lose_this_thread(Lost::OutOfMemory),
         After::CollectAll => {
             // No collection can begin inside another one. A call of V8's own code goes on meanwhile, and V8 collects
             // the garbage itself when it is refused more.

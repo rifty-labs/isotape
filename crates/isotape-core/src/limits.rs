@@ -40,7 +40,8 @@ pub struct Limits {
     /// little may still take all of both.
     ///
     /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and by up to half of that again, or a quarter of
-    /// what is on the heap, if a call of its own code does not stop. One large string or array needs
+    /// what is on the heap, if a call of its own code does not stop. If that leaves other programs less than their
+    /// limit, this one is lost at once: see [`Outlet::leaving`](crate::Outlet::leaving). One large string or array needs
     /// its whole size at once, and what grows, such as a `Map`, the old size and the new one together. A
     /// program that passes the limit and the cushion with one is stopped too. The object itself is still made, up
     /// to 1 GiB, if no other program needs the room. Otherwise the program is lost: see

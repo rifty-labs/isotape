@@ -211,6 +211,66 @@ fn ended(outcome: &str) -> End {
     }
 }
 
+/// Three programs are stopped inside `JSON.parse`, which goes on. What it makes there moves to new pages while V8
+/// collects garbage, and V8 takes no limit below what is on the heap and a quarter more. Their neighbour stays within
+/// its share and opens pages all the time, until the thread of each of the three is lost or done, and long after that.
+fn beside_large_programs_that_do_not_stop(with: fn(Program) -> Program) {
+    let fill = |mib: usize| {
+        format!(
+            "for (let i = 0; i < {mib} * 32; i++) {{
+                const some = new Array(1000);
+                for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                all.push(some);
+            }}"
+        )
+    };
+    let neighbour = Actor::start(
+        100 * MIB,
+        &format!(
+            "const all = []; {} for (let round = 0; await host.go(); round++) {{
+                for (let i = 0; i < 500; i++) {{
+                    const some = new Array(1000);
+                    for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                    all[(round * 500 + i) % all.length] = some;
+                }}
+            }}",
+            fill(70),
+        ),
+    );
+    let mut call = neighbour.waits().unwrap();
+    let hostile = format!(
+        "const text = '[' + '[],'.repeat(25_000_000) + '[]]'; text.indexOf('z');
+        const all = []; {} return JSON.parse(text).length + all.length",
+        fill(960)
+    );
+    let mut hostile: Vec<_> = (0..3)
+        .map(|_| {
+            let Actor { run, says } = Actor::of(with(program(1090 * MIB, &hostile)));
+            (Some(run), says)
+        })
+        .collect();
+    // A thread that is said to be lost may still be at work. What it takes then shows only later.
+    let mut rounds_after = 0;
+    while rounds_after < 400 {
+        neighbour.go(call);
+        call = neighbour.waits().unwrap();
+        hostile.retain_mut(|(run, says)| {
+            loop {
+                match says.try_recv() {
+                    // Its end is said first, and its thread may go on.
+                    Ok(Said::Ended(_)) => *run = None,
+                    Ok(Said::Call(_)) => panic!("it waits for the test"),
+                    Ok(Said::Leaving(_)) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                    Err(mpsc::TryRecvError::Empty) => return true,
+                }
+            }
+        });
+        if hostile.is_empty() {
+            rounds_after += 1;
+        }
+    }
+}
+
 /// Three of these have most of the range.
 const THIRD: usize = 1090 * MIB;
 
@@ -569,6 +629,14 @@ scenes! {
         // A lost thread closes nothing.
         let open = isotape_core::heap_range().1;
         assert!(open < (64 + 48 + 24 + 8) * MIB, "{} MiB", open / MIB);
+    }
+
+    fn large_programs_of_one_tenant_that_do_not_stop_leave_a_neighbour_its_room() {
+        beside_large_programs_that_do_not_stop(|program| program);
+    }
+
+    fn large_programs_of_strangers_that_do_not_stop_leave_a_neighbour_its_room() {
+        beside_large_programs_that_do_not_stop(Program::among_strangers);
     }
 
     /// Alone there is room enough for that.

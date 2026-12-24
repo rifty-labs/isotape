@@ -20,7 +20,7 @@
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
 //! | An isolate is made that no run waits for | [`Room::ahead`]: nobody's, and only if there is room beside all shares. |
 //! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. It does so only with pages for small objects: `--no-large-page-pool` in [`V8_FLAGS`](crate::V8_FLAGS). |
-//! | V8 comes to its own limit | It has none for the one request it is at, and that is counted here: see [`Share::lift`]. A program that is stopped may pass its limit by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. |
+//! | V8 comes to its own limit | It has none for the one request it is at, and that is counted here: see [`Share::lift`]. A program that is stopped may pass its limit by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. If it goes on and leaves the others too little, its thread is lost: [`Share::goes_on_taking`]. |
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
@@ -367,6 +367,7 @@ impl Claim {
             is_asked: Cell::new(false),
             is_past_limit: Cell::new(false),
             pages_after_stop: Cell::new(0),
+            had_after_stop: Cell::new(None),
             lifted: Cell::new(0),
             is_last_lift: Cell::new(false),
             refused: Cell::new(0),
@@ -434,6 +435,8 @@ pub(crate) struct Share {
     /// See [`is_full`](Self::is_full).
     is_past_limit: Cell<bool>,
     pages_after_stop: Cell<usize>,
+    /// The addresses it had when V8 first collected garbage after the stop.
+    had_after_stop: Cell<Option<usize>>,
     /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
     lifted: Cell<usize>,
     /// The program is stopped, and V8 gets no other limit.
@@ -454,6 +457,8 @@ pub(crate) enum After {
     CollectAll,
     /// The program has more than there is for it.
     Stop,
+    /// It was told to stop and did not, and goes on taking what others may need. Its thread must not go on.
+    Lose,
 }
 
 impl Share {
@@ -523,6 +528,9 @@ impl Share {
     pub(crate) fn collected(&self, isolate: &mut v8::Isolate, is_full: bool) -> After {
         let is_enough = self.count(isolate, is_full);
         self.is_collecting.set(false);
+        if self.goes_on_taking() {
+            return After::Lose;
+        }
         match (is_enough, is_full) {
             (true, _) => {
                 self.is_asked.set(false);
@@ -746,6 +754,28 @@ impl Share {
         self.since.set(0);
         self.charge(held.addresses);
         held
+    }
+
+    /// Whether the program is stopped, has more than its share and still takes more, while the others have too little left of
+    /// theirs. Asked once after each collection of garbage.
+    ///
+    /// V8 opens pages while it collects garbage, and nobody can refuse them. A program that is stopped may go on inside a
+    /// call of V8's own code, and V8 takes no limit below what is on the heap and a quarter more. With a large heap that is
+    /// more than [`SPARE`]. [`HEAP_CUSHION`] is for what the others that are stopped at the same time open until their
+    /// next count.
+    ///
+    /// A program that has more than its share and takes no more is about to end, and then all it has is free again. Without its
+    /// thread nothing of it would be.
+    fn goes_on_taking(&self) -> bool {
+        if !self.account.is_over() {
+            return false;
+        }
+        let has = self.known_addresses.get();
+        let Some(had) = self.had_after_stop.get() else {
+            self.had_after_stop.set(Some(has));
+            return false;
+        };
+        has > had && has > self.addresses + self.more.get() && lock().is_short(HEAP_CUSHION)
     }
 
     /// After a collection of garbage. Whether the program has what it may.
@@ -1555,6 +1585,45 @@ mod tests {
         assert!(!program.is_full(56 * MIB));
         assert!(program.may_open(200 * MIB));
         assert!(program.account.is_over());
+    }
+
+    #[test]
+    fn only_a_stopped_program_that_goes_on_past_its_share_is_lost_for_the_others() {
+        if !is_alone(
+            "heap::tests::only_a_stopped_program_that_goes_on_past_its_share_is_lost_for_the_others",
+        ) {
+            return;
+        }
+        let program = program();
+        let share = program.addresses;
+        // Whether it is lost if it has `own` now, and the others have opened all but `left` of what is not its share.
+        let is_lost = |own: usize, left: usize| {
+            program.known_addresses.set(own);
+            program.charge(own);
+            let open = own.min(share) + ROOM - share - left;
+            STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+            program.goes_on_taking()
+        };
+        let (enough, short) = (HEAP_CUSHION, HEAP_CUSHION - PIECE);
+        assert!(!is_lost(share + PIECE, short));
+        assert!(!is_lost(share + 2 * PIECE, short), "nobody has stopped it");
+        program.account.stop();
+        assert!(!is_lost(share + PIECE, short), "it may be about to stop");
+        assert!(!is_lost(share + PIECE, short), "it takes no more");
+        assert!(
+            !is_lost(share + 2 * PIECE, enough),
+            "the others have theirs"
+        );
+        assert!(is_lost(share + 2 * PIECE, short));
+
+        STEPS.store(0, Ordering::Relaxed);
+        let program = self::program();
+        program.account.stop();
+        program.known_addresses.set(PIECE);
+        assert!(!program.goes_on_taking());
+        program.known_addresses.set(program.addresses);
+        STEPS.store((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        assert!(!program.goes_on_taking(), "it has no more than its share");
     }
 
     /// V8 may find a place in the pages it has after its last collection, and not ask us again.
