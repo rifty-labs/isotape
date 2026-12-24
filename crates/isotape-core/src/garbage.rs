@@ -17,8 +17,7 @@
 //! what this costs it stays in proportion to what it takes.
 //!
 //! **Each tenant by itself:** with one [`MARK`] for the process, a tenant that holds much and only waits would make every
-//! neighbour collect for as long as that works. One thing neighbours do feel: V8 also gives back the empty pages it kept
-//! for the next programs of the process, so those open a few anew.
+//! neighbour collect for as long as that works.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -42,17 +41,18 @@ const STEP: usize = 8 * MIB;
 /// How long the others of the tenant wait for one that was asked.
 const PATIENCE: Duration = Duration::from_secs(1);
 
-/// What a program holds, and what of that can be garbage. Its thread writes, the watchdog reads. The numbers guard
-/// nothing, so relaxed ordering is enough for all of them.
+/// What a program holds, and what of that can be garbage. Its thread writes. The watchdog reads, and lowers what
+/// was left. If both do so at once, one collection too many can come of it. The numbers guard nothing else, so relaxed
+/// ordering is enough for all of them.
 #[derive(Default)]
 pub(crate) struct Garbage {
     /// It counts its `ArrayBuffer`s here.
     buffers: OnceLock<Arc<Budget>>,
     /// On the heap after the last collection, a small one too.
     heap: AtomicUsize,
-    /// The least of each since the last full collection. V8 frees buffers on a thread of its own after that.
-    left_on_heap: AtomicUsize,
-    left_in_buffers: AtomicUsize,
+    /// What was left after the last full collection, or the least that was seen since. V8 frees buffers on a thread of its
+    /// own after a collection.
+    left: AtomicUsize,
     /// What it held when it woke the watchdog.
     told: AtomicUsize,
 }
@@ -65,11 +65,10 @@ impl Garbage {
     }
 
     fn is_left(&self, heap: usize) {
-        let buffers = self.in_buffers();
         self.heap.store(heap, Ordering::Relaxed);
-        self.left_on_heap.store(heap, Ordering::Relaxed);
-        self.left_in_buffers.store(buffers, Ordering::Relaxed);
-        self.told.store(heap + buffers, Ordering::Relaxed);
+        let holds = self.holds();
+        self.left.store(holds, Ordering::Relaxed);
+        self.told.store(holds, Ordering::Relaxed);
     }
 
     fn in_buffers(&self) -> usize {
@@ -92,6 +91,7 @@ impl Garbage {
     /// buffers for which V8 has collected nothing yet. On its thread.
     pub(crate) fn tell(&self) {
         let holds = self.holds();
+        self.left.fetch_min(holds, Ordering::Relaxed);
         let told = self.told.load(Ordering::Relaxed);
         if holds >= told + STEP {
             self.told.store(holds, Ordering::Relaxed);
@@ -107,13 +107,9 @@ impl Garbage {
 
     /// The most of it that can be garbage. 0 if that is not worth a full collection.
     pub(crate) fn worth(&self) -> usize {
-        let more = |left: &AtomicUsize, now: usize| {
-            let left = left.fetch_min(now, Ordering::Relaxed).min(now);
-            (left, now - left)
-        };
-        let on_heap = more(&self.left_on_heap, self.heap.load(Ordering::Relaxed));
-        let in_buffers = more(&self.left_in_buffers, self.in_buffers());
-        let (left, garbage) = (on_heap.0 + in_buffers.0, on_heap.1 + in_buffers.1);
+        let holds = self.holds();
+        let left = self.left.fetch_min(holds, Ordering::Relaxed).min(holds);
+        let garbage = holds - left;
         if garbage >= WORTH.max(left) {
             garbage
         } else {
@@ -215,6 +211,9 @@ mod tests {
         runs[2].control.stop(Stop::Cancelled);
         assert_eq!(ask_one(&runs, later + PATIENCE), None);
         assert_eq!(asked(), [true, true, false]);
+        // Nor does one that was asked before it had to.
+        runs[1].control.stop(Stop::Cancelled);
+        assert_eq!(asked(), [true, false, false]);
     }
 
     /// Neither what a tenant holds nor how long it does not hear is a matter of its neighbours.
@@ -239,5 +238,11 @@ mod tests {
         assert_eq!(garbage.worth(), 0);
         assert!(buffers.charge(16 * MIB));
         assert_eq!(garbage.worth(), 16 * MIB);
+        // What the program gives back itself counts too, also if nobody asks for it at that time.
+        garbage.collected(2 * MIB, true);
+        buffers.release(20 * MIB);
+        garbage.tell();
+        assert!(buffers.charge(20 * MIB));
+        assert_eq!(garbage.worth(), 20 * MIB);
     }
 }

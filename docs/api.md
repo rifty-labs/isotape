@@ -692,9 +692,10 @@ Whole numbers:
 - **What a program has dropped does not go at once.** V8 looks through the whole heap only when it is nearly full. So isotape
   asks for that when the programs of one tenant hold more than 64 MiB together in a process, heaps and buffers: first the program that can
   have the most garbage. The program stands still meanwhile, and that counts for its `cpuMs` and `wallMs`. It is asked only if it holds at
-  least 16 MiB more than was left the last time, and at least twice what was left then; if it has held less since, that counts as
-  what was left. So a program that drops nothing is asked each time it has
-  doubled, and one that no longer grows is not asked again. It is reached between two steps, also in a loop without `await`, and
+  least 16 MiB more than was left the last time, and at least twice what was left then; if isotape has seen it hold less since,
+  that counts as what was left. So a program that drops nothing is asked each time it has
+  doubled, and one that no longer grows is not asked again. isotape looks each time
+  a program has grown by 8 MiB. It is reached between two steps, also in a loop without `await`, and
   while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a
   second the tenant's next program is asked. What other tenants hold does not matter, also in `'shared-process'`: many tenants
   there with less than 64 MiB each are not asked, however much that is together, and only their own limits bound it.

@@ -285,7 +285,9 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
     }
     // Else V8 has done so of its own accord meanwhile.
     if control.garbage.worth() > 0 {
-        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        // Not `MemoryPressureLevel::Critical`, though that often collects only once: it also closes the pages that V8 keeps
+        // of ended programs, whoever they were. That can be hundreds of MiB, and this program would pay for it.
+        isolate.low_memory_notification();
         counts::collected_when_asked();
     }
     control.has_collected();

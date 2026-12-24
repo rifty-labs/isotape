@@ -186,6 +186,7 @@ fn a_tenant_that_holds_much_does_not_make_a_neighbour_collect() {
     );
     let call = holds.waits();
     while collected() == before {
+        assert!(!holds.has_ended());
         std::thread::yield_now();
     }
     let before = collected();

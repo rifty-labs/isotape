@@ -30,7 +30,7 @@ pub struct Counts {
     /// [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
     /// How often a program collected its garbage because isotape asked it to, since those of its tenant held much together.
-    /// V8 may go through the heap twice for that.
+    /// V8 goes through the heap at least twice for that.
     pub collected_when_asked: u32,
 }
 

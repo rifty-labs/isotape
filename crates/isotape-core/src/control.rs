@@ -356,9 +356,12 @@ impl Control {
         }
     }
 
-    /// When it was asked, if it has not collected since.
+    /// When it was asked, if it has not collected since and still runs.
     pub(crate) fn asked_at(&self) -> Option<Instant> {
-        self.lock().asked
+        let state = self.lock();
+        state
+            .asked
+            .filter(|_| matches!(state.phase, Phase::Running))
     }
 
     pub(crate) fn has_collected(&self) {
