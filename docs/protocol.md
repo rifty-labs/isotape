@@ -235,8 +235,8 @@ The service does not start workers itself. `isotape-worker start <program>` does
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
 give another one. They alone also say `start <program> <MiB> <file>`, which stands in for half of the machine's memory
-and for the system's level, see "Memory" below; the file may be left out. MiB that are no number end the starter with a
-line that says so, and so do any on Linux.
+and for the system's level, see "Memory on Linux" and "on macOS" below; the file may be left out. MiB that are no number end the starter with a
+line that says so.
 
 **Orders** come on descriptor 0, each of 12 bytes, three `u32`: what to do, the number of the worker, and the number that
 [the file](#the-file) for the worker has among the descriptors of the service, or `ff ff ff ff` for none. The service counts
@@ -265,10 +265,48 @@ with all workers. So the service opens a file there for each of the three pipes 
 tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
-`"memory":bytes` too if the starter killed the worker for having that much. If macOS does not say what a worker has, the
-starter ends with an error, and its workers with it.
+`"memory":bytes` too if the starter killed the worker for having that much, and on Linux `"unasked":true` if the worker was
+killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
+order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
+whether the worker is ending already (`PF_EXITING` in `/proc/<pid>/stat`), and does not take that for its own doing.
 
-**Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
+`{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
+same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
+group, or it is one of cgroups v1, and goes by the machine. They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
+Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
+
+`{"total":bytes}` comes once before the first worker, on Linux: the memory of the machine, or the smallest limit of the groups
+the starter is in. The service bounds [the files](#the-file) by it. It is left out if the starter cannot look or says
+`"limit"`, and then the service puts nothing into files.
+
+**Memory on Linux.** Two things, because each has gaps that the other covers:
+
+- *The kernel ends workers first.* It ends some process when no memory is left, and adds `oom_score_adj` to what each has, in
+  thousandths of all memory there is: with 1000 a worker comes before every process that has 0 or less, whatever that holds, and the largest
+  worker before the others. A service with a number above 0 comes first if it has more than the worker by `1000 - number` thousandths, so the
+  starter tells the service of one above 500 (`service`). A worker cannot write that
+  itself, because the filter of the starter, which it inherits, refuses to open a file for writing. So the starter opens its own
+  `/proc/self/oom_score_adj` before it locks itself, writes 1000 there before each start, and what it had before when the worker
+  is a program. The worker inherits the number. To change it takes a file opened for writing, which its lock refuses. While a
+  start lasts the starter has 1000 too. All workers end with it if the kernel picks it then, but it does only if no worker is larger. Starts
+  come one after the other. If the second write fails the starter keeps 1000 until a next start, and says `end-first`. The
+  number helps also against memory that no number of a process shows, and that the kernel counts for nobody when it chooses: in a container
+  with 256 MiB a child filled a file in memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
+  It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
+  the one that is ending. Only a group of their own for the workers would rule that out (#183).
+- *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. If the first thread
+  of a worker has ended, that file says nothing of memory, and the starter takes the one of another thread. It adds `RssAnon`,
+  `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
+  is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files
+  it keeps at hand, is less than an eighth. It asks for that only if it has found one with so much. This helps where the kernel ends a
+  whole container (`memory.oom.group`) or first moves everything to swap. `VmPTE` counts because one byte read in each 2 MiB fills the
+  tables and no other number. The file by which a worker gets long bytes does not count for it either, and is bounded by the service. While the service stands still and has not read what the starter said about many starts, the starter
+  waits for it and does not look, as on macOS. `RssShmem` does not count: 8 runs that read the same 64 MiB of shared bytes have 512 MiB there.
+
+A limit set ahead does not do: a worker has 74 GiB of addresses before its first run, so `RLIMIT_AS` would bound
+nothing, and `RLIMIT_DATA` counts neither shared memory nor what was made inaccessible.
+
+**Memory on macOS.** The starter asks the system every 250 ms while there are workers what each one holds
 (`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
 system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
 one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
@@ -281,7 +319,6 @@ the moment: one it made inaccessible (`mprotect`), mapped again and did not touc
 All of them come back whole, so code that has broken out of V8 can hide memory in this way (#101). While the service
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
-On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
 parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
@@ -346,12 +383,14 @@ starter opens it anew through `/proc/<service>/fd/<number>`, for reading only, a
 name. The worker gets that as descriptor 3, maps 256 MiB of it for reading, however long it is, and closes the descriptor
 before it locks itself.
 
-**Who can write to it** while the worker has it: the service, and whoever may change the memory of the service anyway. The
-starter and the worker cannot, and neither can a program that has taken the worker over. The system does not let a file
+**Who can write to it** while the worker has it: the service, and other processes of the same user or of root outside of
+isotape's sandboxes. These can open it through `/proc/<service>/fd`, as the starter does, but for writing too. With the
+usual setting of Ubuntu (`ptrace_scope` 1) they can do that even where the system does not let them change the memory of the service. The
+starter and the worker cannot write to it, and neither can a program that has taken the worker over: they may not open any file for writing. The system does not let a file
 be written, made shorter or mapped for writing by a descriptor that only reads, nor such a mapping be made writable. So a
-program never finds its input changed, and no program finds what another one wrote.
+program never finds its input changed by another program, or anything that one wrote.
 
-**Who can read it:** the worker, all of it, for as long as it lives. For a program that has taken its worker over that
+**Who can read it:** those other processes too, and the worker, all of it, for as long as it lives. For a program that has taken its worker over that
 includes the bytes of earlier runs in the same worker. With a process for each tenant those are the runs of its own tenant; with
 `--shared-process` they are those of all tenants, whose runs share the memory of the process too.
 
@@ -360,8 +399,10 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 - writes the bytes first and sends the message after that;
 - keeps the place until the `ended` of the run has arrived, or the worker is gone. Only then it writes others there;
 - never makes the file shorter while the worker lives: the system ends a process that reads behind the end of a file;
-- overwrites nothing for secrecy. The bytes of a run stay until a later run of the worker gets the place, or the worker ends. Then the
-  system frees the memory.
+- writes all long bytes of a message there or none, and makes the file longer only if there is room for all;
+- overwrites nothing for secrecy. The bytes of a run stay until those of a later run of the worker are written over them, or the worker ends;
+- closes the file when the worker has ended and its pipes are read to the end. Until then its last words can hand a run back, whose
+  input the service reads from there. Then the system frees the memory, and the next worker may have the room.
 
 **The worker looks after it has copied.** The `ended` of a run whose thread does not come back in time is said without
 that thread, and it may still be copying when the service writes the bytes of another run to the place. So it copies
@@ -377,8 +418,9 @@ seen them by then, and V8 has not either: the array is made after the last look.
 To read what another process may be writing is a data race for an ordinary copy. The worker loads 8 bytes at a time,
 each load atomic and relaxed, which on the machines isotape runs on is an ordinary load.
 
-**How large.** All files of a service together have at most 256 MiB, and at most half of `/dev/shm`. A file grows by at most half of
-what is free there. The answers to the calls of one run take at most 64 MiB. A thread of Node counts as a service of its own. What
+**How large.** All files of a service together have at most 256 MiB, at most half of `/dev/shm`, and at most an eighth of the memory
+there is: the kernel counts their pages for the group of whoever writes them first, which is the service, and so toward the limit of
+its container. A file grows by at most half of what is free there. The answers to the calls of one run take at most 64 MiB. A thread of Node counts as a service of its own. What
 finds no room goes in the message, by the pipe, as do all bytes on macOS and wherever there is no file: that is slower,
 and the program cannot tell. Containers of Docker have 64 MiB in `/dev/shm` unless told otherwise, so 32 MiB for this.
 

@@ -12,12 +12,22 @@ const O_TMPFILE = 0o20000000 | fs.constants.O_DIRECTORY;
 const MIB = 1024 * 1024;
 /** The most all files of this service take together. A worker sees as much of its own. */
 const MOST_BYTES = 256 * MIB;
+/** They take at most one part of so many of the memory there is. */
+const MEMORY_PART = 8;
 const PAGE_BYTES = 4096;
 
 const pagesOf = (bytes: number) => Math.ceil(bytes / PAGE_BYTES) * PAGE_BYTES;
 
 /** The lengths of all files together. They never become shorter, so nothing takes more than this. */
 let taken = 0;
+
+/** What they may take. Nothing before it is known how much memory there is: their pages count toward the limit of a container. */
+let most = 0;
+
+/** `bytes` is what the machine has, or the smallest limit that holds for this service. The starter finds it. */
+export function goByMemory(bytes: number): void {
+  most = Math.min(MOST_BYTES, bytes / MEMORY_PART);
+}
 
 /** For the tests. */
 export function bytesTaken(): number {
@@ -133,7 +143,7 @@ export class BytesFile {
   #reach(length: number): boolean {
     const more = length - this.#length;
     if (more <= 0) return true;
-    if (taken + more > MOST_BYTES) return false;
+    if (taken + more > most) return false;
     try {
       const { bsize, blocks, bavail } = fs.statfsSync(DIRECTORY);
       if (taken + more > (blocks * bsize) / 2 || more > (bavail * bsize) / 2) return false;

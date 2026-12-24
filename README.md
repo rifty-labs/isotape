@@ -241,6 +241,33 @@ const together = new Isotape({ placement: 'shared-process' });
 
 Nothing else in your code changes between the two.
 
+## Before you go live
+
+isotape does not yet bound what a whole worker process takes, so one hostile program can use up all memory there is. On Linux
+the system then ends a worker process first, and your service usually goes on, if you have done all of this:
+
+- **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
+  container. systemd gives up after 5 starts within 10 seconds, and a hostile program can cause them: `StartLimitIntervalSec=0` in the
+  `[Unit]` part turns that off. Whatever else you do, Linux can end your service right after the worker process, before it has the memory of that one
+  back. [We have seen it](docs/api.md#when-memory-runs-out), on Linux 7.0.
+- **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
+  `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
+  machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#limits).
+- **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
+  worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
+- **In Kubernetes, make the pod `Guaranteed`:** the same request and limit for memory, and for the processor, in each container. In
+  every other pod your service gets an `oom_score_adj` of its own, up to 1000, and the system may end it before a worker process. Elsewhere leave
+  that number at 0 or below.
+- **In a container, look whether `memory.oom.group` is 1** in `/sys/fs/cgroup`. Then the system ends the whole container with the worker.
+  Kubernetes sets it by default with cgroups v2; `singleProcessOOMKill: true` in the
+  [configuration of the kubelet](https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/) turns it off, from
+  Kubernetes 1.32 on.
+- **Look for the warning `ISOTAPE_MEMORY_NOT_WATCHED`** on the error output of your service. It says that a safeguard cannot
+  work on your system, or not fully, and why.
+
+On a Mac the system does not help like this, see [there](docs/api.md#macos). More, and whose runs are lost:
+[When memory runs out](docs/api.md#when-memory-runs-out).
+
 ## What isotape protects against
 
 In both placements a program cannot:
@@ -248,10 +275,8 @@ In both placements a program cannot:
 - run in your service's process;
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
   release) and the shared bytes you give it. The process around it can take more memory, and isotape
-  [does not bound that yet](docs/api.md#limits): for hostile code, put your service and its worker processes
-  together under one limit for memory and swap, [such as that of a container](docs/api.md#limits), and leave enough for the
-  rest of the machine. On macOS that takes a virtual machine. If a worker process fills the limit, the system can end your
-  service too;
+  [does not bound that yet](docs/api.md#limits): do what stands under [Before you go live](#before-you-go-live). On macOS that takes a
+  virtual machine;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;

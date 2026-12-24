@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import type { IsotapeOptions, RunResult } from "isotape";
-import { BytesFile, bytesTaken } from "../src/bytes-file.ts";
+import { BytesFile, bytesTaken, goByMemory } from "../src/bytes-file.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import type { Long } from "../src/protocol/index.ts";
@@ -20,6 +20,10 @@ const time = { timeout: 60_000 };
 const needsFile = { skip: process.platform !== "linux" && "here all bytes go by the pipe" };
 const MIB = 2 ** 20;
 const placements: IsotapeOptions[] = [{ placement: "process-per-tenant" }, { placement: "shared-process" }];
+
+/** So much that it does not bound the files. Else only a starter says it. */
+const MUCH = 2 ** 40;
+goByMemory(MUCH);
 
 /** What one run after another is asked: whether the bytes are those `pattern` gives from `x[0]` on. */
 const CHECK = `
@@ -110,6 +114,16 @@ test("all files together have a bound, and what one gives back another may take"
   assert.equal(other.put(long(new Uint8Array(256 * MIB))), undefined);
   other.close();
   assert.equal(bytesTaken(), before);
+});
+
+test("the files take at most an eighth of the memory there is", needsFile, (t) => {
+  system(t, 100_000 * MIB);
+  t.after(() => goByMemory(MUCH));
+  const file = make(t);
+  // As in a container with 512 MiB.
+  goByMemory(512 * MIB);
+  assert.equal(file.put(long(new Uint8Array(64 * MIB + 1))), undefined);
+  assert.ok(file.put(long(new Uint8Array(64 * MIB))));
 });
 
 test("if there is no room for all, none is written and the file stays as short as it was", needsFile, (t) => {
@@ -280,8 +294,9 @@ test("one tenant may take all the room until its process ends, and the others ge
   assert.equal((await run("a", { code, host: { get: () => new Uint8Array(5 * MIB) }, limits })).status, "ok");
   assert.equal(bytesTaken(), 45 * MIB);
   const places = watchPlaces(t);
-  const input = pattern(6 * MIB);
-  const get = async (tenant: string) => assert.deepEqual(valueOf(await run(tenant, { code: CHECK, input, limits })), [6 * MIB, 0, true]);
+  const input = new Uint8Array(6 * MIB).fill(7);
+  const isIt = "export default (x) => x.length === 6 * 2 ** 20 && x.every((byte) => byte === 7)";
+  const get = async (tenant: string) => assert.equal(valueOf(await run(tenant, { code: isIt, input, limits })), true);
   await get("b");
   // Small runs of its own do not give it back.
   await run("a");

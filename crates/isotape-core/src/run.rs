@@ -761,12 +761,15 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 #[cfg(test)]
 pub(crate) mod tests {
     use std::hint::black_box;
-    use std::sync::{Mutex, mpsc};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileExt;
+    use std::sync::{Barrier, Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
     use crate::allocator::Budget;
     use crate::codec::Maker;
+    use crate::file::BytesFile;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
     use crate::{Limits, sys};
@@ -980,12 +983,14 @@ pub(crate) mod tests {
     fn a_late_thread_makes_nothing_of_the_bytes_of_another_run() {
         const LEN: usize = 8 << 20;
         const ROUNDS: u32 = 24;
+        engine::start(engine::abort);
         let path = std::env::temp_dir().join(format!("isotape-late-{}", std::process::id()));
         std::fs::write(&path, vec![1; LEN]).unwrap();
         let writer = std::fs::File::options().write(true).open(&path).unwrap();
         let file = BytesFile::map(std::fs::File::open(&path).unwrap().as_fd()).unwrap();
         std::fs::remove_file(path).unwrap();
-        // The array, or none if it was dropped. `stop` is called on another thread when the copy is about to begin.
+        // How long it took, and the array, or none if it was dropped. `stop` is called on another thread when the copy is
+        // about to begin.
         let read = |stop: Box<dyn FnOnce(&Control) + Send>| {
             let file = file.clone();
             in_a_run(
@@ -1008,22 +1013,26 @@ pub(crate) mod tests {
                         };
                         begins.wait();
                         let value = isotape_protocol::EncodedValue::at(&message, 0);
-                        let array = value.read(&mut maker).ok()?;
-                        let array = v8::Local::<v8::Uint8Array>::try_from(array).unwrap();
-                        let mut bytes = vec![0; LEN];
-                        assert_eq!(array.copy_contents(&mut bytes), LEN);
-                        Some(bytes)
+                        let began = Instant::now();
+                        let array = value.read(&mut maker);
+                        let took = began.elapsed();
+                        let bytes = array.ok().map(|array| {
+                            let array = v8::Local::<v8::Uint8Array>::try_from(array).unwrap();
+                            let mut bytes = vec![0; LEN];
+                            assert_eq!(array.copy_contents(&mut bytes), LEN);
+                            bytes
+                        });
+                        (took, bytes)
                     })
                 },
             )
         };
-        let began = Instant::now();
-        assert!(read(Box::new(|_| {})).is_some_and(|bytes| bytes.iter().all(|&byte| byte == 1)));
-        let whole = began.elapsed();
+        let (whole, bytes) = read(Box::new(|_| {}));
+        assert!(bytes.is_some_and(|bytes| bytes.iter().all(|&byte| byte == 1)));
         for round in 0..ROUNDS {
             writer.write_all_at(&vec![1; LEN], 0).unwrap();
             let writer = writer.try_clone().unwrap();
-            let bytes = read(Box::new(move |control| {
+            let (_, bytes) = read(Box::new(move |control| {
                 let waited = Instant::now();
                 while waited.elapsed() < whole * round / ROUNDS {
                     std::hint::spin_loop();
