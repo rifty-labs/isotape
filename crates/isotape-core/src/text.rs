@@ -49,6 +49,11 @@ impl Text {
         }
     }
 
+    /// How many bytes it keeps: the whole message.
+    pub(crate) fn held(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes[self.place.clone()]
     }

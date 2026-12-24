@@ -116,8 +116,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// `by`: the [`tenant`](Program::tenant) whose programs have left the most of that kind, all together. Not always
     /// that of the last program: a tenant can see to it that somebody else brings the last bit.
     ///
-    /// Also comes when all programs had to stop because of the [memory of the process](crate::bound_process). Then `by` is the
-    /// tenant whose program had to go first, or 0 if nobody is known to have filled it.
+    /// Also comes when all programs have to stop because of the [memory of the process](crate::bound_process), and before they do.
+    /// Then `by` is the first tenant that had to give a program and is known to have filled it, or 0 if there is none.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -1398,6 +1398,19 @@ pub(crate) mod tests {
         }))
         .unwrap();
         hears
+    }
+
+    /// Its memory comes back when the isolate is gone, and until then nobody else has to go for it.
+    #[test]
+    fn a_program_that_has_ended_is_on_its_way_out() {
+        let hears = on_a_thread(|running| {
+            let was_leaving = running.control.memory.is_leaving();
+            running.finish();
+            if !was_leaving && running.control.memory.is_leaving() {
+                running.outlet.worn_out(0);
+            }
+        });
+        assert_eq!(hears.recv(), Ok("worn out"));
     }
 
     /// The thread that reports lets go of the run when it has said everything. The lost one keeps two for

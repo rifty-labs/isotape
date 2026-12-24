@@ -9,11 +9,12 @@
 //! that part is for. So a program may leave holes where it has had buffers, as an honest cache does that has become
 //! small, and all together stay within what their limits add up to.
 //!
-//! **Who goes** when it is more: the tenant that is furthest above its part, see [`furthest_above`]. If none is, tenants
+//! **Who goes** when it is more: the tenant that is furthest above its part, see [`Here::furthest_above`]. If none is, tenants
 //! share the work: one takes and lets go, and another keeps the blocks between, maybe without knowing. Then it is the one that
-//! has [let go the most](most_let_go).
+//! has [let go the most](Here::most_let_go).
 //!
-//! One program goes, and we look again when it is gone. If it does not hear that it has to stop, the process ends a little
+//! One program goes, and we look again when it is gone. Nobody has to while another one is on its way out, for
+//! whatever reason: what it has comes back. If it does not hear that it has to stop, the process ends a little
 //! later, and until then the others go on: they have done nothing. Only if [`NOT_FAR`] bytes come on top meanwhile,
 //! the next one goes.
 //!
@@ -65,22 +66,25 @@ struct Bound {
     /// The last look was past the mark too.
     is_past: bool,
     steps: usize,
-    going: Option<Going>,
-    /// Whose program was told to stop first since the process came past the mark.
+    /// The least that the process was past the mark, since the last step if there was one.
+    least: isize,
+    /// Whose program was the first that had to stop since the process came past the mark, of those tenants of which we know that
+    /// they have filled it.
     first: Option<u32>,
 }
 
-/// A program that was told to stop and has its memory still.
-struct Going {
-    account: Arc<Account>,
-    /// The least that the process was past the mark since then.
-    least: isize,
+/// The programs whose isolates are there, whether they run or not: until an isolate is gone it has its memory.
+#[derive(Default)]
+struct Here {
+    accounts: Vec<Arc<Account>>,
+    past: Past,
 }
 
 static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
 /// Whether there is one, without the lock.
 static IS_BOUND: AtomicBool = AtomicBool::new(false);
-static PAST: Mutex<Option<Past>> = Mutex::new(None);
+/// Taken after [`BOUND`], if both are.
+static HERE: Mutex<Option<Here>> = Mutex::new(None);
 
 fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -114,7 +118,7 @@ pub fn bound_process_at(mark: isize, held: impl FnMut() -> io::Result<u64> + Sen
         next: None,
         is_past: false,
         steps: 0,
-        going: None,
+        least: isize::MAX,
         first: None,
     });
     IS_BOUND.store(true, Ordering::Release);
@@ -128,19 +132,33 @@ pub(crate) fn first_look(now: Instant) -> Option<Instant> {
 /// The `array_buffer_bytes` of all isolates that are there.
 static ALLOWED: AtomicUsize = AtomicUsize::new(0);
 
-/// The part of one program. Goes when its isolate is gone, and not before: until then it has its memory.
-pub(crate) struct Allowed(usize);
+/// The part of one program. Goes when its isolate is gone, and not before.
+pub(crate) struct Allowed {
+    account: Arc<Account>,
+    bytes: usize,
+}
 
 impl Allowed {
-    pub(crate) fn new(bytes: usize) -> Self {
+    pub(crate) fn new(account: &Arc<Account>, bytes: usize) -> Self {
         ALLOWED.fetch_add(bytes, Ordering::Relaxed);
-        Self(bytes)
+        // Others wait for the lock.
+        malloc::uncounted(|| {
+            let mut here = lock(&HERE);
+            here.get_or_insert_default().accounts.push(account.clone());
+        });
+        let account = account.clone();
+        Self { account, bytes }
     }
 }
 
 impl Drop for Allowed {
     fn drop(&mut self) {
-        ALLOWED.fetch_sub(self.0, Ordering::Relaxed);
+        ALLOWED.fetch_sub(self.bytes, Ordering::Relaxed);
+        malloc::uncounted(|| {
+            if let Some(here) = &mut *lock(&HERE) {
+                here.is_gone(&self.account);
+            }
+        });
     }
 }
 
@@ -149,9 +167,20 @@ static OURS: AtomicIsize = AtomicIsize::new(0);
 
 /// Memory that no program is charged for, for as long as this lives. As much as it can become: a program that writes to
 /// shared bytes gets its own copy of each page.
+#[derive(Default)]
 pub(crate) struct Known(usize);
 
 impl Known {
+    /// For a block of `bytes` of the global allocator. A large one is known, see [`CountsLarge`].
+    pub(crate) fn block(bytes: usize) -> Self {
+        Self::new(if bytes < LARGE { bytes } else { 0 })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.0
+    }
+
     pub(crate) fn new(bytes: usize) -> Self {
         OURS.fetch_add(bytes.cast_signed(), Ordering::Relaxed);
         Self(bytes)
@@ -173,7 +202,7 @@ impl Drop for Known {
 /// ```
 pub struct CountsLarge;
 
-/// Of smaller ones there are not enough to matter.
+/// Of smaller ones there are not enough to matter, but for those that say so: [`Known::block`].
 const LARGE: usize = 64 * 1024;
 
 /// What `block` adds to [`OURS`]. Also asked when it goes, and the answer is the same then: a block is on an account
@@ -240,7 +269,7 @@ fn explained() -> isize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Step {
     Nothing,
-    /// The program that is furthest above has to stop.
+    /// One program has to stop.
     One,
     All,
 }
@@ -256,30 +285,27 @@ impl Bound {
         Ok(isize::try_from(held).unwrap_or(isize::MAX) - may_have)
     }
 
-    /// What follows from it.
-    fn step(&mut self, excess: isize, now: Instant) -> (Step, Instant) {
+    /// What follows from it. `is_leaving`: a program is on its way out and has its memory still.
+    fn step(&mut self, excess: isize, is_leaving: bool, now: Instant) -> (Step, Instant) {
         if excess <= 0 {
             self.is_past = false;
             self.steps = 0;
-            self.going = None;
+            self.least = isize::MAX;
             self.first = None;
             let next = if excess > -NOT_FAR { SOON } else { EVERY };
             return (Step::Nothing, now + next);
         }
-        if let Some(going) = &mut self.going {
-            going.least = going.least.min(excess);
-            let is_gone = going.account.is_closed();
-            if is_gone || excess > going.least + NOT_FAR {
-                self.going = None;
-                // What it has given back shows at the next look.
-                self.is_past = !is_gone;
-            }
+        self.least = self.least.min(excess);
+        if is_leaving && excess <= self.least + NOT_FAR {
+            // What it gives back shows at the next look.
+            self.is_past = false;
             return (Step::Nothing, now + AGAIN);
         }
         if !std::mem::replace(&mut self.is_past, true) {
             return (Step::Nothing, now + AGAIN);
         }
         self.steps += 1;
+        self.least = isize::MAX;
         let step = if self.steps > STEPS {
             Step::All
         } else {
@@ -288,123 +314,159 @@ impl Bound {
         (step, now + AGAIN)
     }
 
-    /// The program that has to go. `None`: all have to.
-    fn choose<'a>(
+    /// Which of `running` has to go. `None`: all have to. `room`: what may be there that nobody knows of.
+    fn choose(
         &mut self,
-        step: Step,
-        past: &Past,
-        running: &[&'a Arc<Account>],
-    ) -> Option<&'a Arc<Account>> {
-        if step == Step::All {
-            return None;
+        here: &Here,
+        running: &[&Arc<Account>],
+        room: isize,
+    ) -> Option<Arc<Account>> {
+        let (goes, is_known) = match here.furthest_above(running) {
+            Some(goes) => (goes, true),
+            None => {
+                let (goes, let_go) = here.most_let_go(running)?;
+                // One that has let go less can be an honest one, and somebody else has done it who is gone.
+                (goes, let_go.cast_signed() > room / 2)
+            }
+        };
+        if is_known {
+            self.first.get_or_insert(goes.tenant());
         }
-        let goes = furthest_above(past, running).or_else(|| most_let_go(past, running))?;
-        self.going = Some(Going {
-            account: goes.clone(),
-            least: isize::MAX,
-        });
-        self.first.get_or_insert(goes.tenant());
         Some(goes)
     }
 }
 
+/// What a [`look`] has found.
+#[derive(Clone, Copy)]
+pub(crate) enum Looked {
+    /// It is not time to look before this.
+    NotBefore(Instant),
+    /// How far the process is past what it may have.
+    Excess(isize),
+}
+
 /// Looks if it is time to. While programs run, on the thread of the watchdog and without its lock: `held` asks
-/// the system. Says what to do and when to look again; `None` without a bound.
-pub(crate) fn look(now: Instant) -> Option<(Step, Instant)> {
+/// the system. `None` without a bound.
+pub(crate) fn look(now: Instant) -> Option<Looked> {
     let mut bound = lock(&BOUND);
     let bound = bound.as_mut()?;
     if let Some(next) = bound.next.filter(|next| now < *next) {
-        return Some((Step::Nothing, next));
+        return Some(Looked::NotBefore(next));
     }
-    let excess = match bound.excess() {
-        Ok(excess) => excess,
+    match bound.excess() {
+        Ok(excess) => Some(Looked::Excess(excess)),
         Err(error) => engine::die(format_args!(
             "the system does not say how much memory the process has: {error}"
         )),
+    }
+}
+
+/// Does what has to happen then with the programs that are `running`, and says when to look again. If all have to go, that is left to
+/// the caller, and here is the tenant to name for it, see [`Bound::first`]. 0, which is none, if whoever has filled the process
+/// is gone or not known: those that are left may only have the bad luck to keep a block in each page.
+pub(crate) fn act(
+    looked: Looked,
+    running: &[&Arc<Account>],
+    now: Instant,
+) -> (Option<Instant>, Option<u32>) {
+    let excess = match looked {
+        Looked::NotBefore(next) => return (Some(next), None),
+        Looked::Excess(excess) => excess,
     };
-    let (step, next) = bound.step(excess, now);
-    bound.next = Some(next);
-    Some((step, next))
-}
-
-/// Does what `step` says. If all have to go, returns the tenant to name for it: whose program had to go first. 0, which is
-/// none, if whoever has filled the process is gone. Those that are left may only have the bad luck to keep a block in
-/// each page.
-pub(crate) fn act(step: Step, running: &[&Arc<Account>]) -> Option<u32> {
-    if step == Step::Nothing || running.is_empty() {
-        return None;
-    }
-    let past = lock(&PAST);
     let mut bound = lock(&BOUND);
-    let bound = bound.as_mut()?;
-    let none = Past::default();
-    if let Some(goes) = bound.choose(step, past.as_ref().unwrap_or(&none), running) {
-        goes.stop_for_all();
-        return None;
+    let here = lock(&HERE);
+    let (Some(bound), Some(here)) = (&mut *bound, &*here) else {
+        return (None, None);
+    };
+    if running.is_empty() {
+        return (None, None);
     }
-    for account in running {
-        account.stop_for_all();
+    let is_leaving = here.accounts.iter().any(|account| account.is_leaving());
+    let (step, next) = bound.step(excess, is_leaving, now);
+    bound.next = Some(next);
+    let room = bound.mark + ALLOWED.load(Ordering::Relaxed).cast_signed();
+    let goes = match step {
+        Step::Nothing => return (Some(next), None),
+        Step::One => bound.choose(here, running, room),
+        Step::All => None,
+    };
+    match goes {
+        Some(goes) => {
+            goes.stop_for_all();
+            (Some(next), None)
+        }
+        None => (Some(next), Some(bound.first.unwrap_or(0))),
     }
-    Some(bound.first.unwrap_or(0))
 }
 
-/// The accounts with what is known of the memory between their blocks.
-fn programs<'a>(running: &[&'a Arc<Account>]) -> Vec<(u32, &'a Holes)> {
-    let of = |account: &&'a Arc<Account>| (account.tenant(), &account.holes);
-    running.iter().map(of).collect()
-}
-
-/// The program to stop first. What a tenant is above its part is what lies between the blocks its programs hold,
-/// see [`Past::made`], with their buffers, less their `array_buffer_bytes`. Of its programs the one that keeps most of it.
-fn furthest_above<'a>(past: &Past, running: &[&'a Arc<Account>]) -> Option<&'a Arc<Account>> {
-    let made = past.made(&programs(running));
-    let mut tenants: HashMap<u32, isize> = HashMap::new();
-    for (account, made) in running.iter().zip(&made) {
-        let (used, limit) = account.buffers();
-        *tenants
-            .entry(account.tenant())
-            .or_insert(made.by_tenant.cast_signed()) += used.cast_signed() - limit.cast_signed();
+impl Here {
+    /// The isolate of `account` is gone.
+    fn is_gone(&mut self, account: &Arc<Account>) {
+        self.accounts.retain(|other| !Arc::ptr_eq(other, account));
+        if IS_BOUND.load(Ordering::Acquire) {
+            let tenant = account.tenant();
+            let others = self.accounts.iter();
+            let of_tenant = others
+                .filter(|other| other.tenant() == tenant)
+                .map(|other| &other.holes);
+            self.past.end(tenant, &account.holes, of_tenant);
+        }
     }
-    let candidates = running
-        .iter()
-        .zip(&made)
-        .filter(|(account, _)| !account.is_over() && tenants[&account.tenant()] > 0);
-    let furthest = candidates.max_by_key(|(account, made)| {
-        let tenant = account.tenant();
-        (
-            tenants[&tenant],
-            tenant,
-            made.by_program,
-            account.buffers().0,
-        )
-    });
-    furthest.map(|(account, _)| *account)
-}
 
-/// Of the tenant that has let go the most, also by programs that have ended, the program that has.
-fn most_let_go<'a>(past: &Past, running: &[&'a Arc<Account>]) -> Option<&'a Arc<Account>> {
-    let let_go = past.let_go(&programs(running));
-    let of = |account: &Arc<Account>| let_go[&account.tenant()];
-    let candidates = running
-        .iter()
-        .filter(|account| !account.is_over() && of(account) > MUCH);
-    let most =
-        candidates.max_by_key(|account| (of(account), account.tenant(), account.holes.let_go()));
-    most.copied()
-}
-
-/// The program of `account` runs no more; `others` are the accounts of all that do.
-pub(crate) fn ended<'a>(account: &Account, others: impl Iterator<Item = &'a Account>) {
-    if !IS_BOUND.load(Ordering::Acquire) {
-        return;
+    /// The accounts with what is known of the memory between their blocks.
+    fn programs(&self) -> Vec<(u32, &Holes)> {
+        let accounts = self.accounts.iter();
+        accounts
+            .map(|account| (account.tenant(), &account.holes))
+            .collect()
     }
-    let tenant = account.tenant();
-    let of_tenant = others
-        .filter(|other| other.tenant() == tenant)
-        .map(|other| &other.holes);
-    lock(&PAST)
-        .get_or_insert_default()
-        .end(tenant, &account.holes, of_tenant);
+
+    /// The program to stop first, of those `running` that do not stop yet. What a tenant is above its part is what lies between
+    /// the blocks its programs hold, see [`Past::made`], with their buffers, less their `array_buffer_bytes`. Of its
+    /// programs the one that keeps most of it.
+    fn furthest_above(&self, running: &[&Arc<Account>]) -> Option<Arc<Account>> {
+        let made = self.past.made(&self.programs());
+        let mut tenants: HashMap<u32, isize> = HashMap::new();
+        for (account, made) in self.accounts.iter().zip(&made) {
+            let (used, limit) = account.buffers();
+            *tenants
+                .entry(account.tenant())
+                .or_insert(made.by_tenant.cast_signed()) +=
+                used.cast_signed() - limit.cast_signed();
+        }
+        let candidates = self
+            .accounts
+            .iter()
+            .zip(&made)
+            .filter(|(account, _)| tenants[&account.tenant()] > 0 && may_go(account, running));
+        let furthest = candidates.max_by_key(|(account, made)| {
+            let tenant = account.tenant();
+            (
+                tenants[&tenant],
+                tenant,
+                made.by_program,
+                account.buffers().0,
+            )
+        });
+        furthest.map(|(account, _)| account.clone())
+    }
+
+    /// Of the tenant that has let go the most, also by programs that are gone, the program that has. And how much that is.
+    fn most_let_go(&self, running: &[&Arc<Account>]) -> Option<(Arc<Account>, usize)> {
+        let let_go = self.past.let_go(&self.programs());
+        let of = |account: &Arc<Account>| let_go[&account.tenant()];
+        let candidates = self
+            .accounts
+            .iter()
+            .filter(|account| of(account) > MUCH && may_go(account, running));
+        let most = candidates
+            .max_by_key(|account| (of(account), account.tenant(), account.holes.let_go()));
+        most.map(|account| (account.clone(), of(account)))
+    }
+}
+
+fn may_go(account: &Arc<Account>, running: &[&Arc<Account>]) -> bool {
+    !account.is_leaving() && running.iter().any(|other| Arc::ptr_eq(other, account))
 }
 
 #[cfg(test)]
@@ -419,21 +481,39 @@ mod tests {
             next: None,
             is_past: false,
             steps: 0,
-            going: None,
+            least: isize::MAX,
             first: None,
         }
     }
+
+    fn here<'a>(accounts: impl IntoIterator<Item = &'a (Arc<Account>, Held)>) -> Here {
+        let accounts = accounts.into_iter().map(|it| it.0.clone()).collect();
+        Here {
+            accounts,
+            past: Past::default(),
+        }
+    }
+
+    impl Here {
+        /// As if all run that are there.
+        fn furthest(&self) -> Option<Arc<Account>> {
+            self.furthest_above(&self.accounts.iter().collect::<Vec<_>>())
+        }
+    }
+
+    const ROOM: isize = MARK.cast_signed();
 
     #[test]
     fn nobody_goes_for_one_look() {
         let mut bound = bound();
         let now = Instant::now();
-        assert_eq!(bound.step(-NOT_FAR, now), (Step::Nothing, now + EVERY));
-        assert_eq!(bound.step(0, now), (Step::Nothing, now + SOON));
-        assert_eq!(bound.step(1, now), (Step::Nothing, now + AGAIN));
-        assert_eq!(bound.step(0, now).0, Step::Nothing);
-        assert_eq!(bound.step(1, now).0, Step::Nothing);
-        assert_eq!(bound.step(1, now).0, Step::One);
+        let mut step = |excess| bound.step(excess, false, now);
+        assert_eq!(step(-NOT_FAR), (Step::Nothing, now + EVERY));
+        assert_eq!(step(0), (Step::Nothing, now + SOON));
+        assert_eq!(step(1), (Step::Nothing, now + AGAIN));
+        assert_eq!(step(0).0, Step::Nothing);
+        assert_eq!(step(1).0, Step::Nothing);
+        assert_eq!(step(1).0, Step::One);
     }
 
     /// A block that comes or goes while the system is asked is on one side only.
@@ -457,52 +537,43 @@ mod tests {
         drop(came);
     }
 
-    /// Tells `account` to stop, as if it was chosen.
-    fn told(bound: &mut Bound, account: &Arc<Account>) {
-        for _ in 0..200 * MIB / 1000 {
-            account.holes.add(1000, 1000);
-        }
-        account.holes.take_off(1000, 200 * MIB / 1000 * 1000);
-        let goes = bound.choose(Step::One, &Past::default(), &[account]);
-        assert!(goes.is_some_and(|goes| Arc::ptr_eq(goes, account)));
-    }
-
     #[test]
-    fn a_step_waits_until_the_last_one_is_gone_and_after_the_last_step_all_go() {
+    fn a_step_waits_for_whoever_leaves_and_after_the_last_step_all_go() {
         let mut bound = bound();
         let now = Instant::now();
-        bound.step(1, now);
+        let mut step = |excess, is_leaving| bound.step(excess, is_leaving, now).0;
         for _ in 0..STEPS {
-            assert_eq!(bound.step(1, now).0, Step::One);
-            let account = Arc::new(Account::of(7));
-            told(&mut bound, &account);
             for _ in 0..1000 {
-                assert_eq!(bound.step(1, now).0, Step::Nothing);
+                assert_eq!(step(1, true), Step::Nothing);
             }
-            account.close();
             // Two looks again.
-            assert_eq!(bound.step(1, now).0, Step::Nothing);
-            assert_eq!(bound.step(1, now).0, Step::Nothing);
+            assert_eq!(step(1, false), Step::Nothing);
+            assert_eq!(step(1, false), Step::One);
         }
-        assert_eq!(bound.step(1, now).0, Step::All);
+        assert_eq!(step(1, true), Step::Nothing);
+        assert_eq!(step(1, false), Step::Nothing);
+        assert_eq!(step(1, false), Step::All);
         // Below the mark once, and it begins anew.
-        bound.step(-1, now);
-        bound.step(1, now);
-        assert_eq!(bound.step(1, now).0, Step::One);
+        step(-1, false);
+        step(1, false);
+        assert_eq!(step(1, false), Step::One);
     }
 
     #[test]
-    fn while_one_does_not_stop_the_next_goes_only_if_much_comes_on_top() {
+    fn while_one_leaves_another_goes_only_if_much_comes_on_top() {
         let mut bound = bound();
         let now = Instant::now();
-        bound.step(1000, now);
-        assert_eq!(bound.step(1000, now).0, Step::One);
-        told(&mut bound, &Arc::new(Account::of(7)));
-        for excess in [2000, 500, 500 + NOT_FAR, 600] {
-            assert_eq!(bound.step(excess, now).0, Step::Nothing);
+        let mut step = |excess| bound.step(excess, true, now).0;
+        for excess in [1000, 2000, 500, 500 + NOT_FAR, 600] {
+            assert_eq!(step(excess), Step::Nothing);
         }
-        assert_eq!(bound.step(501 + NOT_FAR, now).0, Step::Nothing);
-        assert_eq!(bound.step(501 + NOT_FAR, now).0, Step::One);
+        assert_eq!(step(501 + NOT_FAR), Step::Nothing);
+        assert_eq!(step(501 + NOT_FAR), Step::One);
+        // And as much again before the next.
+        assert_eq!(step(501 + 2 * NOT_FAR), Step::Nothing);
+        assert_eq!(step(501 + 3 * NOT_FAR), Step::Nothing);
+        assert_eq!(step(502 + 3 * NOT_FAR), Step::Nothing);
+        assert_eq!(step(502 + 3 * NOT_FAR), Step::One);
     }
 
     /// It is gone when all have to go, and nobody else is named for it.
@@ -510,30 +581,67 @@ mod tests {
     fn who_went_first_is_remembered_until_the_process_fits() {
         let mut bound = bound();
         let now = Instant::now();
-        told(&mut bound, &Arc::new(Account::of(7)));
-        told(&mut bound, &Arc::new(Account::of(8)));
-        bound.step(1, now);
+        for tenant in [7, 8] {
+            let program = program(tenant, 10, 200, 10);
+            let goes = bound.choose(&here([&program]), &[&program.0], ROOM);
+            assert_eq!(goes.unwrap().tenant(), tenant);
+        }
+        bound.step(1, false, now);
         assert_eq!(bound.first, Some(7));
-        bound.step(0, now);
+        bound.step(0, false, now);
         assert_eq!(bound.first, None);
     }
 
     #[test]
     fn if_nobody_is_above_its_part_it_is_who_has_let_go_much() {
-        let takes = [program(1, 128, 120, 0), program(1, 128, 60, 0)];
-        let keeps = program(2, 128, 30, 30);
-        let little = program(3, 128, 15, 0);
+        let programs = [
+            program(1, 128, 120, 0),
+            program(1, 128, 60, 0),
+            program(2, 128, 30, 30),
+            program(3, 128, 15, 0),
+        ];
+        let [first, second, ..] = &programs;
+        let here = here(&programs);
+        let running: Vec<_> = programs.iter().map(|it| &it.0).collect();
         let mut bound = bound();
-        let past = Past::default();
-        let all = [&keeps.0, &takes[1].0, &takes[0].0, &little.0];
-        for expected in &takes {
-            let goes = bound.choose(Step::One, &past, &all).unwrap();
-            assert!(Arc::ptr_eq(goes, &expected.0));
+        for expected in [first, second] {
+            let goes = bound
+                .choose(&here, &running, 300 * MIB.cast_signed())
+                .unwrap();
+            assert!(Arc::ptr_eq(&goes, &expected.0));
             goes.stop_for_all();
         }
         // The one that keeps may not know what it does. Nobody is named for it who has not gone.
-        assert!(bound.choose(Step::One, &past, &all).is_none());
+        assert!(bound.choose(&here, &running, ROOM).is_none());
         assert_eq!(bound.first, Some(1));
+    }
+
+    /// It has dropped much, as a program may that works. Somebody else has filled the process and is gone.
+    #[test]
+    fn who_has_let_go_less_than_half_is_not_named() {
+        let honest = program(1, 128, 120, 20);
+        let mut bound = bound();
+        let goes = bound.choose(&here([&honest]), &[&honest.0], ROOM);
+        assert_eq!(goes.unwrap().tenant(), 1);
+        assert_eq!(bound.first, None);
+    }
+
+    /// One that has ended or stops has its memory until its isolate is gone. It counts for its tenant so long, and is not told
+    /// again.
+    #[test]
+    fn who_is_on_its_way_out_counts_and_is_not_chosen() {
+        let ended = program(1, 50, 100, 50);
+        let stops = program(1, 40, 100, 40);
+        let runs = program(1, 100, 1, 1);
+        let neighbour = program(2, 10, 15, 10);
+        let here = here([&ended, &stops, &runs, &neighbour]);
+        ended.0.ends();
+        stops.0.mark();
+        assert!(ended.0.is_leaving() && stops.0.is_leaving() && !runs.0.is_leaving());
+        // The first is no longer among those that run.
+        let running = [&stops.0, &runs.0, &neighbour.0];
+        let goes = here.furthest_above(&running).unwrap();
+        assert!(Arc::ptr_eq(&goes, &runs.0));
     }
 
     /// A program with `limit` for its buffers has taken `takes` MiB of 1000 bytes each and keeps `keeps` MiB of them.
@@ -564,18 +672,14 @@ mod tests {
                 (0..98 * MIB / size).for_each(|_| account.holes.take_off(size, size));
             }
         }
-        let mut running: Vec<_> = [&honest]
-            .into_iter()
-            .chain(&hostile)
-            .map(|it| &it.0)
-            .collect();
-        while running.len() > 1 {
-            let goes = furthest_above(&Past::default(), &running).unwrap();
+        let mut here = here([&honest].into_iter().chain(&hostile));
+        while here.accounts.len() > 1 {
+            let goes = here.furthest().unwrap();
             assert_ne!(goes.tenant(), 1);
-            running.retain(|account| !Arc::ptr_eq(account, goes));
+            here.is_gone(&goes);
         }
         // All go before it goes alone.
-        assert!(furthest_above(&Past::default(), &running).is_none());
+        assert!(here.furthest().is_none());
     }
 
     /// Each has taken little and is gone. One goes on and keeps a few blocks of each.
@@ -583,15 +687,14 @@ mod tests {
     fn many_short_programs_count_for_their_tenant() {
         let honest = program(1, 128, 120, 60);
         let keeps = program(2, 128, 10, 10);
-        let running = [&honest.0, &keeps.0];
-        assert!(furthest_above(&Past::default(), &running).is_none());
-        let mut past = Past::default();
+        let mut here = here([&honest, &keeps]);
+        assert!(here.furthest().is_none());
         for size in [2000, 3000, 4000, 6000] {
             let short = Holes::default();
             (0..60 * MIB / size).for_each(|_| short.add(size, size));
             (0..1000).for_each(|_| keeps.0.holes.add(size, size));
-            past.end(2, &short, [&keeps.0.holes].into_iter());
+            here.past.end(2, &short, [&keeps.0.holes].into_iter());
         }
-        assert_eq!(furthest_above(&past, &running).unwrap().tenant(), 2);
+        assert_eq!(here.furthest().unwrap().tenant(), 2);
     }
 }

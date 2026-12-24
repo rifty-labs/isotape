@@ -185,6 +185,8 @@ pub(crate) struct Account {
     code: AtomicUsize,
     /// Why its program has to stop, one of these. The first reason stays.
     over: AtomicU8,
+    /// Its program runs no more, whatever the reason.
+    has_ended: AtomicBool,
     /// Its blocks by their size, those of its buffers among them.
     pub(crate) holes: Holes,
     /// Weak, because the budget has this account.
@@ -210,6 +212,15 @@ impl Account {
     /// Whether its program has to stop.
     pub(crate) fn is_over(&self) -> bool {
         self.over.load(Ordering::Relaxed) != NOT_OVER
+    }
+
+    pub(crate) fn ends(&self) {
+        self.has_ended.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether its program has ended or has to: what it has is about to come back.
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.is_over() || self.has_ended.load(Ordering::Relaxed)
     }
 
     /// Why its program has to stop, unless it was told to: then that is the reason.
@@ -292,7 +303,7 @@ impl Account {
     /// The program is gone. What is left are tables of V8 that it was the first to fill, such as
     /// those of `Intl`. No other program is charged for what is there already. Machine code is not among them: most of it is
     /// gone, and `pages` counts the rest.
-    pub(crate) fn close(&self) {
+    fn close(&self) {
         let before = self.held.fetch_or(1, Ordering::Relaxed);
         TOTAL.fetch_sub(before / 2, Ordering::Relaxed);
         let left = before / 2 - self.code.load(Ordering::Relaxed);

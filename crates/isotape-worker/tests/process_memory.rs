@@ -12,7 +12,7 @@ mod service;
 use std::collections::HashMap;
 
 use service::hostile::{DID_NOT_STOP, NEXT, NEXT_RESULT, assert_lost};
-use service::{Call, Ended, Job, Message, Model, Service, command, string};
+use service::{Call, Ended, Job, Message, Model, Outcome, Service, command};
 
 fn job(tenant: u32, code: &str) -> Job<'_> {
     Job {
@@ -186,7 +186,8 @@ fn a_program_that_keeps_holes_with_another_size_goes_alone() {
 }
 
 /// It was told to stop, does not hear it, and has its memory until the process ends. The others have the seconds that
-/// they always have then: nobody of them ends for memory that somebody else is about to give back.
+/// they always have then: nobody of them ends for memory that somebody else is about to give back. It is the same whether
+/// it had to stop for that memory or the service had cancelled it before.
 #[test]
 fn nobody_goes_for_what_a_stopped_program_still_holds() {
     // More than 400 MiB between its blocks.
@@ -197,8 +198,8 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
           for (let n = 0; n < 75 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
           for (let i = 0; i < all.length; i++) if (i % step) all[i].transfer(0); else kept.push(all[i]);
         }
-        await host.meet();
-        [].indexOf.call({ length: 2 ** 53 - 1 }, 1);
+        // Calls from inside: whoever hears it knows that the program does not hear any more.
+        [].indexOf.call({ length: 2 ** 53 - 1, get 0() { host.meet(); } }, 1);
         return kept.length;
       }";
     let works = "export default async (_, host) => {
@@ -207,34 +208,36 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
         while (Date.now() < until);
         return 'done';
       }";
-    let mut service = with_little_room();
-    let neighbour = service.start(&job(2, works));
-    let neighbours = service.call_of(neighbour);
-    // With what this one may have, all fit: 640 MiB. When it is gone there are 384.
-    let makes_room = service.start(&Job {
-        buffers_mib: 256,
-        ..job(3, WAITS)
-    });
-    let last = service.call_of(makes_room);
-    let hostile = service.start(&job(1, hangs));
-    let call = service.call_of(hostile);
-    // So long that the worker says when the program gets it. It hangs from then on.
-    service.answer(&call, &string(&"a".repeat(3 << 20)));
-    let taken = service.next();
-    assert!(
-        matches!(taken, Message::Taken(run, _) if run == hostile),
-        "{taken:?}"
-    );
-    service.answer(&last, &Model::Undefined);
-    service.end_of(makes_room).assert_value("\"done\"");
+    for is_cancelled in [false, true] {
+        let mut service = with_little_room();
+        let neighbour = service.start(&job(2, works));
+        let neighbours = service.call_of(neighbour);
+        // With what this one may have, all fit: 640 MiB. When it is gone there are 384.
+        let makes_room = service.start(&Job {
+            buffers_mib: 256,
+            ..job(3, WAITS)
+        });
+        let last = service.call_of(makes_room);
+        let hostile = service.start(&job(1, hangs));
+        service.call_of(hostile);
+        if is_cancelled {
+            service.cancel(hostile);
+        }
+        service.answer(&last, &Model::Undefined);
+        service.end_of(makes_room).assert_value("\"done\"");
 
-    let ended = service.end_of(hostile);
-    ended.assert_limit("process-memory");
-    assert!(ended.stays);
-    service.leaving();
-    service.answer(&neighbours, &Model::Undefined);
-    service.end_of(neighbour).assert_value("\"done\"");
-    assert_lost(&service.close(), 0, DID_NOT_STOP);
+        let ended = service.end_of(hostile);
+        if is_cancelled {
+            assert_eq!(ended.outcome, Outcome::Cancelled);
+        } else {
+            ended.assert_limit("process-memory");
+        }
+        assert!(ended.stays);
+        service.leaving();
+        service.answer(&neighbours, &Model::Undefined);
+        service.end_of(neighbour).assert_value("\"done\"");
+        assert_lost(&service.close(), 0, DID_NOT_STOP);
+    }
 }
 
 /// One program fills and another keeps, both of one tenant. Many short ones fill, and each is gone before the next.

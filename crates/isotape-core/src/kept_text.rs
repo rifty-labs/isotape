@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::malloc;
+use crate::process::Known;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 
@@ -35,9 +36,14 @@ pub struct KeptText {
 
 impl<T: Into<Text>> From<T> for KeptText {
     fn from(text: T) -> Self {
+        let text = text.into();
+        let form = Form {
+            _known_text: Known::block(text.held()),
+            ..Form::default()
+        };
         Self {
-            text: text.into(),
-            form: Arc::default(),
+            text,
+            form: Arc::new(Mutex::new(form)),
         }
     }
 }
@@ -48,7 +54,9 @@ impl<T: Into<Text>> From<T> for KeptText {
 struct Form {
     /// Where the last run that came to a result without a form had started from.
     last: Option<Base>,
-    kept: Option<(Base, Arc<[u8]>)>,
+    kept: Option<(Base, Arc<[u8]>, Known)>,
+    /// For the text.
+    _known_text: Known,
     is_being_made: bool,
     /// It was too large, or V8 refused it. Another try would cost the same for nothing.
     is_given_up: bool,
@@ -109,7 +117,7 @@ impl KeptText {
 
     pub(crate) fn form(&self, base: &Base) -> Option<Arc<[u8]>> {
         let form = self.lock();
-        let (made_from, bytes) = form.kept.as_ref()?;
+        let (made_from, bytes, _) = form.kept.as_ref()?;
         (made_from == base).then(|| bytes.clone())
     }
 
@@ -118,7 +126,8 @@ impl KeptText {
         let mut form = self.lock();
         // Also one from another state, as long as that is there. Or runs from two states could have forms made for
         // ever, each in place of the other.
-        let has_one = (form.kept.as_ref()).is_some_and(|(from, _)| from == base || from.is_there());
+        let has_one =
+            (form.kept.as_ref()).is_some_and(|(from, ..)| from == base || from.is_there());
         let came_before = form.last.as_ref() == Some(base);
         form.last = Some(base.clone());
         let wants = came_before && !has_one && !form.is_being_made && !form.is_given_up;
@@ -131,12 +140,15 @@ impl KeptText {
         let most = self.text.bytes().len() * MOST_TIMES + SMALL_FORM;
         let bytes = bytes.filter(|bytes| bytes.len() <= most);
         // It stays longer than the program does.
-        let bytes = malloc::uncounted(|| bytes.map(Arc::from));
+        let bytes = malloc::uncounted(|| bytes.map(Arc::<[u8]>::from));
         let mut form = self.lock();
         form.is_being_made = false;
         form.is_given_up = bytes.is_none();
         // If there was another, its state is gone.
-        form.kept = bytes.map(|bytes| (base.clone(), bytes));
+        form.kept = bytes.map(|bytes| {
+            let known = Known::block(bytes.len());
+            (base.clone(), bytes, known)
+        });
     }
 
     /// V8 did not take the form, and compiled the text as if there were none.
@@ -177,6 +189,18 @@ mod tests {
         assert_eq!(text.clone().form(&OWN).as_deref(), Some(&b"form"[..]));
         // The same text a second time has nothing of the first.
         assert_eq!(KeptText::from("1").form(&OWN), None);
+    }
+
+    /// The process has many of them, and nobody else counts what is small.
+    #[test]
+    fn small_texts_and_forms_are_known() {
+        for (size, known) in [(1000, 1000), (64 * 1024 - 1, 64 * 1024 - 1), (64 * 1024, 0)] {
+            let text = KeptText::from("a".repeat(size));
+            text.keep(&OWN, Some(&vec![0; size]));
+            let form = text.lock();
+            let of_form = form.kept.as_ref().unwrap().2.bytes();
+            assert_eq!([form._known_text.bytes(), of_form], [known, known]);
+        }
     }
 
     #[test]

@@ -96,7 +96,7 @@ impl RunIsolate {
         make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
     ) -> Self {
         let memory = malloc::Owner::enter(running.control.memory.clone());
-        let allowed = Allowed::new(limits.array_buffer_bytes);
+        let allowed = Allowed::new(&running.control.memory, limits.array_buffer_bytes);
         let array_buffers = Budget::of(running.control.memory.clone(), limits.array_buffer_bytes);
         running.control.memory.has_buffers(&array_buffers);
         let mut params = v8::CreateParams::default()
