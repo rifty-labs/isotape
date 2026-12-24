@@ -357,7 +357,7 @@ scenes! {
         assert_eq!(counts().spares_dropped, 1);
         // Two in a row again.
         assert_eq!((run().1, has_spare()), (MADE_ITS_OWN, false));
-        assert_eq!(run().2, true);
+        assert!(run().2);
         // One without a state is small, and stays.
         drop(state);
         assert!(!has_spare());
@@ -406,7 +406,7 @@ scenes! {
         let load = || program("export default all.length").snapshot(&state).limits(large()).tenant(1);
         // The first one makes none.
         cost(load());
-        let mut was_beside = || {
+        let was_beside = || {
             has_spare();
             let before = counts();
             let run = common::start(load()).unwrap();
