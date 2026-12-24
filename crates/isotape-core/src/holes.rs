@@ -297,6 +297,8 @@ mod tests {
                 unsafe { libc::free(block) };
             }
             rooms.dedup();
+            // Those with more lie alone, and have no number.
+            rooms.retain(|room| *room <= LARGEST);
             rooms
         }
         assert!(crate::malloc::install());
