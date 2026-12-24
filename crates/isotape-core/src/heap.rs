@@ -18,10 +18,11 @@
 //! | V8 opens a piece for a program: a page, or a large object | [`Share::may_open`] charges its share before. One that would pass it needs [`Share::hold`]. |
 //! | V8 opens a piece while it collects garbage | Nobody's until the count after that. It cannot be refused, and [`SPARE`] is there for it. |
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
-//! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. |
+//! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. It does so only with pages for small objects: `--no-large-page-pool` in [`V8_FLAGS`](crate::V8_FLAGS). |
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
+//! | V8 closes the end of a large object that was cut short | Its last step stays open, and [`close`] remembers whose that is. |
 //!
 //! The shares grow in two places only, [`Claim::take`] and [`Share::hold`], and both look at the whole sum.
 //!
@@ -37,7 +38,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::allocator::Refusal;
@@ -72,8 +73,16 @@ const NEW_ISOLATE: usize = 8 * MIB;
 /// V8 gives out the range in these steps. A page for small objects is one of them.
 const PIECE: usize = 256 * 1024;
 
-/// The least an object has that gets a piece to itself: `kMaxRegularHeapObjectSize`.
-const LARGE_OBJECT: usize = PIECE / 2;
+/// The least that V8 opens for an object with a piece to itself. The object has more than
+/// `kMaxRegularHeapObjectSize`, half a piece, and V8 rounds up to pages of the system.
+const LARGE_OBJECT: usize = PIECE / 2 + PAGE;
+
+/// Of the system. Where it is larger than this we count too much, never too little.
+const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    16 * 1024
+} else {
+    4096
+};
 
 struct Heap {
     /// Of the runs whose end was not said yet.
@@ -334,6 +343,7 @@ impl Claim {
             slot,
             // What a state says need not be true.
             known_bytes: Cell::new(self.held.bytes.min(self.heap_bytes)),
+            known_code: Cell::new(0),
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
             since: Cell::new(0),
             charged: Cell::new(0),
@@ -388,6 +398,8 @@ pub(crate) struct Share {
     slot: usize,
     /// What V8 held after the last collection of garbage, and the addresses that took at most.
     known_bytes: Cell<usize>,
+    /// The machine code it held then. It is not in the range, and V8 counts it against the limit.
+    known_code: Cell<usize>,
     known_addresses: Cell<usize>,
     /// Pieces opened since then.
     since: Cell<usize>,
@@ -498,7 +510,7 @@ impl Share {
             // There is no range, and nothing is counted.
             return true;
         }
-        let known = self.known_bytes.get() + self.since.get();
+        let known = self.known_bytes.get() + self.known_code.get() + self.since.get();
         let is_full = known + PIECE >= limit;
         if !is_full {
             self.is_past_limit.set(true);
@@ -593,14 +605,24 @@ impl Share {
 
     /// Asks V8 what is on the heap. `isolate` was made after [`enter`](Self::enter).
     pub(crate) fn held(&self, isolate: &mut v8::Isolate) -> Held {
-        let (mut bytes, mut large) = (0, 0);
+        self.spaces(isolate).0
+    }
+
+    /// The same, and the bytes of machine code.
+    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize) {
+        let (mut bytes, mut large, mut code) = (0, 0, 0);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
                 continue;
             };
             match space.space_name().to_bytes() {
-                // Not in this range, or shared by all.
-                b"code_space" | b"code_large_object_space" | b"read_only_space" => continue,
+                // Not in this range.
+                b"code_space" | b"code_large_object_space" => {
+                    code += space.space_size();
+                    continue;
+                }
+                // Shared by all.
+                b"read_only_space" => continue,
                 b"new_large_object_space"
                 | b"large_object_space"
                 | b"trusted_large_object_space" => {
@@ -610,16 +632,18 @@ impl Share {
             }
             bytes += space.space_size();
         }
-        Held {
+        let held = Held {
             bytes,
-            addresses: bytes - large + addresses_of(large, &IN_LONG_PIECES[self.slot]),
-        }
+            addresses: bytes - large + addresses_of(large, &MARKED[self.slot]),
+        };
+        (held, code)
     }
 
     /// Finds out what the program has. Some of that can have been nobody's.
     fn measure(&self, isolate: &mut v8::Isolate) -> Held {
-        let held = self.held(isolate);
+        let (held, code) = self.spaces(isolate);
         self.known_bytes.set(held.bytes);
+        self.known_code.set(code);
         self.known_addresses.set(held.addresses);
         self.since.set(0);
         self.charge(held.addresses);
@@ -633,7 +657,8 @@ impl Share {
             return true;
         }
         let held = self.measure(isolate);
-        let is_past = is_full && self.is_past_limit.get() && held.bytes > self.heap_bytes;
+        let bytes = held.bytes + self.known_code.get();
+        let is_past = is_full && self.is_past_limit.get() && bytes > self.heap_bytes;
         // V8 asks for that once more now, and a program that is stopped first keeps its thread.
         let next = if self.refusal.is_last() {
             self.refused.get()
@@ -665,8 +690,8 @@ impl Share {
 
 impl Drop for Share {
     fn drop(&mut self) {
-        // V8 may keep a few long pieces for others. From here on they are nobody's.
-        if IN_LONG_PIECES[self.slot].load(Ordering::Relaxed) != 0 {
+        // V8 has closed them all. What is left is a piece that the system refused after we had counted it.
+        if MARKED[self.slot].load(Ordering::Relaxed) != 0 {
             for owner in &OWNERS {
                 let mark = owner.load(Ordering::Relaxed);
                 if slot_of(mark) == Some(self.slot) {
@@ -706,18 +731,15 @@ impl Drop for Hold {
     }
 }
 
-/// The most addresses that large objects of `bytes` in all can take, of which `long` are in pieces longer
-/// than one step.
+/// The most addresses that large objects of `bytes` in all can take, of which `known` are in steps we know:
+/// see [`OWNERS`].
 ///
-/// Those we have seen. The others look like any page when V8 opens them. Each has more than
-/// [`LARGE_OBJECT`], so they take at most twice their bytes. What the last steps of the long ones hold
-/// counts with them, as we do not know how much that is.
-fn addresses_of(bytes: usize, long: &AtomicU64) -> usize {
-    let long = long.load(Ordering::Relaxed) as usize;
-    let (steps, pieces) = (long >> 32, long & 0xffff_ffff);
-    // The last step of a piece may hold next to nothing.
-    let in_long = (steps - pieces) * PIECE;
-    steps * PIECE + bytes.saturating_sub(in_long) / LARGE_OBJECT * PIECE
+/// The others look like any page when V8 opens them. Each has at least [`LARGE_OBJECT`], so they take less than
+/// twice their bytes.
+fn addresses_of(bytes: usize, known: &AtomicU64) -> usize {
+    let known = known.load(Ordering::Relaxed) as usize;
+    let (steps, pages) = (known >> 32, known & 0xffff_ffff);
+    steps * PIECE + bytes.saturating_sub(pages * PAGE) / LARGE_OBJECT * PIECE
 }
 
 thread_local! {
@@ -766,14 +788,14 @@ fn open_or_promised(steps: u64) -> usize {
     ((steps >> 32) + (steps & 0xffff_ffff)) as usize * PIECE
 }
 
-/// For each step of the range: 0, or the slot of the program that opened a long piece there, plus one.
-/// [`FIRST`] marks where the piece starts.
-static OWNERS: [AtomicU8; RANGE_BYTES / PIECE] = [const { AtomicU8::new(0) }; RANGE_BYTES / PIECE];
-const FIRST: u8 = 1 << 7;
+/// For each step of the range 0, or if we know that a large object is there, a [`mark`] of whose it is. We know it
+/// of a piece longer than one step, and of one whose end V8 has given back because the object was cut short.
+static OWNERS: [AtomicU16; RANGE_BYTES / PIECE] =
+    [const { AtomicU16::new(0) }; RANGE_BYTES / PIECE];
 
-/// For each slot what its program has in pieces longer than one step: the steps times 2^32, plus the
-/// number of pieces.
-static IN_LONG_PIECES: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+/// For each slot what its program has in the steps that are marked: their number times 2^32, plus the pages in
+/// them that we know to be open.
+static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
 /// As many as a `u64` has bits, for [`Heap::slots`].
 const SLOTS: usize = 64;
@@ -784,24 +806,38 @@ const _: () = assert!(
         || SHARED_HEAP_BYTES / (Limits::MIN_HEAP_BYTES + HEAP_CUSHION) <= SLOTS
 );
 
-fn slot_of(mark: u8) -> Option<usize> {
-    usize::from(mark & !FIRST).checked_sub(1)
+/// `bytes` of the step are open, or more.
+fn mark(slot: usize, bytes: usize) -> u16 {
+    ((bytes / PAGE) as u16) << 8 | (slot as u16 + 1)
 }
 
-/// What one step of a long piece counts.
-fn weight(mark: u8) -> u64 {
-    (1 << 32) + u64::from(mark & FIRST != 0)
+fn slot_of(mark: u16) -> Option<usize> {
+    usize::from(mark & 0xff).checked_sub(1)
+}
+
+/// What the step counts in [`MARKED`].
+fn weight(mark: u16) -> u64 {
+    (1 << 32) + u64::from(mark >> 8)
+}
+
+fn own(owner: &AtomicU16, mark: u16) {
+    // The system can have refused a piece here after we have counted it.
+    disown(owner, owner.load(Ordering::Relaxed));
+    if let Some(slot) = slot_of(mark) {
+        MARKED[slot].fetch_add(weight(mark), Ordering::Relaxed);
+    }
+    owner.store(mark, Ordering::Relaxed);
 }
 
 /// Whoever takes the mark away takes it off the count, so that happens once. Nothing if `mark` is no longer there:
 /// another thread may have closed the piece, and a third opened one in its place.
-fn disown(owner: &AtomicU8, mark: u8) {
+fn disown(owner: &AtomicU16, mark: u16) {
     let Some(slot) = slot_of(mark) else {
         return;
     };
     let taken = owner.compare_exchange(mark, 0, Ordering::Relaxed, Ordering::Relaxed);
     if taken.is_ok() {
-        IN_LONG_PIECES[slot].fetch_sub(weight(mark), Ordering::Relaxed);
+        MARKED[slot].fetch_sub(weight(mark), Ordering::Relaxed);
     }
 }
 
@@ -833,7 +869,7 @@ pub fn heap_range() -> (usize, usize) {
 }
 
 /// The steps of the range that these addresses begin in.
-fn steps(start: usize, len: usize) -> Option<&'static [AtomicU8]> {
+fn steps(start: usize, len: usize) -> Option<&'static [AtomicU16]> {
     let range = START.load(Ordering::Relaxed);
     let from = start
         .checked_sub(range)
@@ -865,23 +901,31 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
     }
     if let Some(share) = program.filter(|_| owners.len() > 1) {
         for (at, owner) in owners.iter().enumerate() {
-            // The system can have refused a piece here after we have counted it.
-            disown(owner, owner.load(Ordering::Relaxed));
-            let mark = share.slot as u8 + 1 + if at == 0 { FIRST } else { 0 };
-            IN_LONG_PIECES[share.slot].fetch_add(weight(mark), Ordering::Relaxed);
-            owner.store(mark, Ordering::Relaxed);
+            // V8 has rounded `len` up to whole steps, so the last one may hold next to nothing.
+            let is_last = at + 1 == owners.len();
+            own(owner, mark(share.slot, if is_last { 0 } else { PIECE }));
         }
     }
     Some(true)
 }
 
 /// V8 is about to close them, on any thread. Whether they are in the range.
+///
+/// If they start inside of a step, that one stays open. V8 cuts off the end of a large object like this when the
+/// object was cut short.
 pub(crate) fn close(start: usize, len: usize) -> bool {
     let Some(owners) = steps(start, len) else {
         return false;
     };
     for owner in owners {
         disown(owner, owner.load(Ordering::Relaxed));
+    }
+    let left = start % PIECE;
+    // SAFETY: as in `may_open`.
+    if let Some(share) = unsafe { INSIDE.get().as_ref() }.filter(|_| left != 0)
+        && let Some([cut]) = steps(start - left, PIECE)
+    {
+        own(cut, mark(share.slot, left));
     }
     // In this order, see `is_short_until_closed`.
     STEPS.fetch_sub(owners.len() as u64, Ordering::SeqCst);
@@ -1024,13 +1068,13 @@ mod tests {
         let inside = first.enter();
         assert_eq!(may_open(RANGE_BYTES, 4 * PIECE), Some(true));
         let slot = first.slot;
-        assert_ne!(IN_LONG_PIECES[slot].load(Ordering::Relaxed), 0);
+        assert_ne!(MARKED[slot].load(Ordering::Relaxed), 0);
         drop((inside, first));
         let second = program();
         assert_eq!(second.slot, slot);
-        assert_eq!(IN_LONG_PIECES[slot].load(Ordering::Relaxed), 0);
+        assert_eq!(MARKED[slot].load(Ordering::Relaxed), 0);
         assert!(close(RANGE_BYTES, 4 * PIECE));
-        assert_eq!(IN_LONG_PIECES[slot].load(Ordering::Relaxed), 0);
+        assert_eq!(MARKED[slot].load(Ordering::Relaxed), 0);
         assert_eq!(STEPS.load(Ordering::Relaxed), 0);
     }
 
@@ -1110,19 +1154,40 @@ mod tests {
         assert!(lock().is_short(PIECE));
     }
 
-    /// 260 KiB have two steps of their own, and that is all they take.
+    /// 264 KiB have two steps of their own, and that is all they take.
     #[test]
     fn a_long_piece_counts_once() {
-        let long = AtomicU64::new((2 << 32) + 1);
+        let long = AtomicU64::new(weight(mark(0, PIECE)) + weight(mark(0, 0)));
         assert_eq!(addresses_of(264 * 1024, &long), 2 * PIECE);
-        assert_eq!(addresses_of(2 * PIECE, &long), 4 * PIECE);
-        assert_eq!(addresses_of(132 * 1024, &AtomicU64::new(0)), PIECE);
+        assert_eq!(addresses_of(2 * PIECE, &long), 3 * PIECE);
+        assert_eq!(addresses_of(LARGE_OBJECT, &AtomicU64::new(0)), PIECE);
+    }
+
+    /// V8 gives back all but one page of an array that is cut short, and its step stays open.
+    #[test]
+    fn what_is_left_of_a_large_object_takes_its_whole_step() {
+        if !is_alone("heap::tests::what_is_left_of_a_large_object_takes_its_whole_step") {
+            return;
+        }
+        let program = program();
+        let _inside = program.enter();
+        let addresses = |bytes| addresses_of(bytes, &MARKED[program.slot]);
+        // One looks like any page at first, one is long.
+        assert_eq!(may_open(RANGE_BYTES, PIECE), Some(true));
+        assert_eq!(may_open(RANGE_BYTES + PIECE, 3 * PIECE), Some(true));
+        assert!(close(RANGE_BYTES + PAGE, PIECE - PAGE));
+        assert!(close(RANGE_BYTES + PIECE + PAGE, 3 * PIECE - PAGE));
+        assert_eq!(heap_range().1, 2 * PIECE);
+        assert_eq!(addresses(2 * PAGE), 2 * PIECE);
+        assert!(close(RANGE_BYTES, PIECE));
+        assert!(close(RANGE_BYTES + PIECE, PIECE));
+        assert_eq!((heap_range().1, addresses(0)), (0, 0));
     }
 
     /// The piece was closed and given to another program after its mark was read.
     #[test]
     fn a_program_that_goes_leaves_a_newer_mark_alone() {
-        let first = AtomicU8::new(7);
+        let first = AtomicU16::new(7);
         disown(&first, 5);
         assert_eq!(first.load(Ordering::Relaxed), 7);
     }

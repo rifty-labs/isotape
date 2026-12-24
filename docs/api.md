@@ -502,7 +502,7 @@ Whole numbers:
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
-  the prepared state.
+  the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
 - **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
   `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
   reports `'memory'`, and its process ends as above. The same goes for
@@ -521,9 +521,10 @@ Whole numbers:
   `heapMiB`.
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
-  itself: 130 KiB take 256, and 260 take 512. V8 does not tell isotape how many bytes are in a single step, so
-  those of 128 to 256 KiB count twice. A program that holds hundreds of them can end with `'memory'` below its
-  `heapMiB` if the other programs need the rest.
+  itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
+  number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape how many
+  bytes are in a single step, so those of nearly 256 KiB count twice. A program that holds hundreds of such objects can
+  end with `'memory'` below its `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -938,7 +939,7 @@ next `input`.
   linux-x64 and macOS). 3.5 of them are for programs, and each counts with 48 MiB more than its `heapMiB`: 20 runs
   at once with the default 128. Runs that no longer fit wait.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
-  `heapMiB`: with [large strings and arrays](#limits) it takes up to twice that. What bounds the wait is the
+  `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer: once a run waits, those that are
   there get no more, and no later run gets its room. The waiting run's own time limits have not begun, and you can
   cancel it. If one tenant must not delay another, use

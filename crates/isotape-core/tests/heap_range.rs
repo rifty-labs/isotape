@@ -248,6 +248,7 @@ const WILD: &str = "let all = [];
         () => 'ab'.repeat(1 << (8 + r(10))).match(/ab/g),
         () => Array.from({ length: 1 << r(8) }, () => JSON.parse(text)),
         () => Array.from({ length: 1 << r(18) }, (_, i) => ({ i, some: [i, i + 0.5] })),
+        () => Array.from({ length: 1 << r(11) }, () => { const it = new Array(16_800 + r(60_000)).fill(1.5); it.length = 1 + r(400); return it }),
         () => { all = all.filter(() => r(3)); return 0 },
         () => { for (let i = 0; i < 50; i++) new Array(1 << (10 + r(9))).fill(1.5); return 0 },
         () => { for (const it of all) if (it instanceof WebAssembly.Table && r(3) === 0) it.grow(1 << r(16)); return 0 },
@@ -325,6 +326,92 @@ scenes! {
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("110"));
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// V8 gives back the memory of an array that is cut short, and keeps its 256 KiB of addresses. Then 4 KiB count
+    /// against the limit.
+    fn who_keeps_the_addresses_of_short_arrays_leaves_the_others_theirs() {
+        let neighbour = Actor::start(THIRD, &format!("await host.go(); {IN_PIECES} return all.length"));
+        let call = neighbour.waits().unwrap();
+        let wasteful = "const all = [];
+            for (let i = 0; i < 12_000; i++) {
+                const array = new Array(16_800).fill(1.5);
+                array.length = 1;
+                all.push(array);
+            }
+            await host.go(); return all.length";
+        let wasteful: Vec<_> = (0..2).map(|_| Actor::start(THIRD, wasteful)).collect();
+        for program in &wasteful {
+            if let Err(end) = program.waits() {
+                assert_eq!(end, ended("memory"));
+            }
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("110"));
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// V8 could give the place of a large array that is garbage to another program, without a question to us. Then the
+    /// other one was charged for it twice.
+    fn garbage_of_a_neighbour_costs_nothing() {
+        // With these and the two below no address is left beyond the shares.
+        let others = [2048, 1088].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        let neighbour = Actor::start(128 * MIB, "for (;;) {
+                await host.go();
+                let last; for (let i = 0; i < 20; i++) last = new Array(1 << 17).fill(1.5);
+            }");
+        let mut drops = neighbour.waits().unwrap();
+        let run = Actor::start(128 * MIB, "const all = [];
+            for (let i = 0; i < 50; i++) {
+                await host.go();
+                for (let j = 0; j < 2; j++) all.push(new Array(1 << 17).fill(1.5));
+            }
+            // V8 collects garbage, and the program is counted.
+            for (let i = 0; i < 100; i++) Array.from({ length: 10_000 }, (_, i) => ({ i }));
+            return all.length");
+        for _ in 0..50 {
+            neighbour.go(drops);
+            drops = neighbour.waits().unwrap();
+            run.go(run.waits().unwrap());
+        }
+        assert_eq!(run.end(), ended("100"));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
+    /// V8 counts the machine code of regular expressions against the limit, though it is not in the range. Whoever
+    /// fills the rest is stopped, and does not lose the thread.
+    fn machine_code_counts_against_the_limit() {
+        let neighbour = Actor::start(16 * MIB, "await host.go(); return 'still here'");
+        let call = neighbour.waits().unwrap();
+        let run = Actor::start(128 * MIB, "const expressions = [];
+            const word = n => {
+                let word = '';
+                for (let k = 0; k < 6; k++) {
+                    word += String.fromCharCode(97 + n % 26);
+                    n = (n * 31 + 17) >>> 0;
+                }
+                return word;
+            };
+            for (let i = 0; i < 1000; i++) {
+                const words = Array.from({ length: 400 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
+                const expression = new RegExp(words.join('|'));
+                // The second time V8 makes machine code.
+                expression.test('zzzz qqqq xxxx');
+                expression.test('zzzz qqqq xxxy');
+                expressions.push(expression);
+            }
+            const all = [];
+            for (;;) {
+                for (let i = 0; i < 20_000; i++) all.push({ i, some: [i, i + 0.5] });
+                for (const expression of expressions) expression.test('zzzz qqqq xxxx');
+            }");
+        assert_eq!(run.end(), ended("memory"));
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
     /// Alone there is room enough for that.
@@ -445,7 +532,7 @@ scenes! {
     }
 
     /// 91 MiB in 182 MiB of addresses. The program waits until the range has room for what its state wastes, on
-    /// top of its share. It can be cancelled meanwhile.
+    /// top of its share. One that was cancelled does not keep it waiting.
     fn what_a_state_wastes_is_there_before_the_program_begins() {
         let state = "globalThis.all = [];
             for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));";

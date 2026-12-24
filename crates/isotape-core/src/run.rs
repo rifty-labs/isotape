@@ -1092,7 +1092,14 @@ pub(crate) mod tests {
                     .env(WILD, address)
                     .output()
                     .unwrap();
-                assert_eq!(ended.status.success(), is_lost, "{address}: {ended:?}");
+                // A test that fails ends with a code.
+                let is_killed =
+                    std::os::unix::process::ExitStatusExt::signal(&ended.status).is_some();
+                assert_eq!(
+                    (ended.status.success(), is_killed),
+                    (is_lost, !is_lost),
+                    "{address}: {ended:?}"
+                );
             }
             return;
         };
@@ -1101,7 +1108,8 @@ pub(crate) mod tests {
         let hears = on_a_thread(move |_| {
             sys::lost_at_zero(|| {
                 let nothing: *const u64 = std::ptr::without_provenance(address);
-                // SAFETY: nothing is there. The point is what the system does about that.
+                // SAFETY: nothing is there, so by the rules of Rust this must not be. A volatile read is one load of the
+                // processor, and what the system does about that is the point. Nothing goes on after it on this thread.
                 std::hint::black_box(unsafe { nothing.read_volatile() });
             });
         });
