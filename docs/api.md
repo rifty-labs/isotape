@@ -1313,6 +1313,8 @@ export interface CloseOptions {
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
+  It finishes when every process is gone. If the system never ends one, it does not finish, also with `cancelRuns: true`:
+  put a limit of your own around it if you cannot wait.
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
   stopped as for a time limit, and resolves within one second, or as soon after as your event loop is
   free. If the run had already ended, its result stands.
