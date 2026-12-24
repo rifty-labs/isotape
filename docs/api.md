@@ -413,17 +413,20 @@ export interface Limits {
   at the same time: a `Map` of numbers has room for 4 million entries. A program that goes on adding to an object,
   an array or a `Map` ends with `'memory'` too, and its process keeps running. If your programs need more, raise
   `heapMiB`.
-- **Strings and arrays of 128 to 256 KiB each take 256 KiB** of the 4 GiB that the
-  [heaps of a process](#placement) share. A program that holds very many of them can end with `'memory'` below its `heapMiB`
-  if the other programs need the rest.
+- **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
+  [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
+  itself: 130 KiB take 256, and 260 take 512. V8 does not tell isotape how many bytes are in a single step, so
+  those of 128 to 256 KiB count twice. A program that holds hundreds of them can end with `'memory'` below its
+  `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
-  code stays far below: running the 9 MB TypeScript compiler takes 20 to 30 MiB. One thing can surprise you:
-  a single function that is very large and runs often. V8 takes four times the memory to compile one twice
-  the size. A generated function with 500 variables and as many `if`s took 160 MiB, and one with 1000 more
-  than is allowed. Split such a function. Another is text of more than about 125 MB from one
-  `JSON.stringify`: V8 holds it twice while it grows.
+  code stays far below: running the 9 MB TypeScript compiler takes 20 to 30 MiB. Two things can surprise
+  you. One is a single function that is very large and runs often. V8 takes four times the memory to compile
+  one twice the size. A generated function with 500 variables and as many `if`s took 160 MiB, and one with
+  1000 more than is allowed. Split such a function. Large JSON is another: one array of more than about 8
+  million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one `JSON.stringify`,
+  passes the bound, because V8 holds a list twice while it grows. Do it in parts.
 - **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
   `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
   whoever took the last of it. In the default placement all programs of a process are one tenant's.
@@ -462,8 +465,8 @@ export interface Limits {
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
-  entries: isotape needs working memory for each while it builds it, and more than about that many numbers
-  or strings fit into no program's memory, whatever its `heapMiB`. In parts of a million they do. An answer
+  entries: isotape needs working memory for each while it builds it, and about that many numbers or
+  texts already pass what a program may hold, whatever its `heapMiB`. In parts of a million they fit. An answer
   whose bytes do not fit `buffersMiB` makes that call reject with a `RangeError`; one that does not fit
   `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
@@ -602,6 +605,7 @@ const result = await isotape.run({
   when the setup deleted them. Look them up on first use; to take them away from programs, delete them in
   the run, before the program's code. Do not assign to these names in the setup. V8 adds its own all the
   same: a program can still reach the real `WebAssembly`, and a filled-in `Iterator` function makes V8 fail.
+- Setup can have 128 resizable `ArrayBuffer`s at a time, like a program. One more is a `RangeError`.
 - **What cannot be kept:** formatters such as `new Intl.NumberFormat()`, a `FinalizationRegistry`, an
   `ArrayBuffer` with a `maxByteLength` of 4 GiB or more, timers still pending, a changed `Error.stackTraceLimit`, and a frozen or sealed `Error`, `Iterator`,
   `Iterator.prototype` or `globalThis`. Do those on first use too. V8 has more it cannot keep, and it
@@ -700,16 +704,26 @@ next `input`.
   needs no root and no user namespaces: on Linux it is a filter on system calls (seccomp) that a process
   puts on itself, which ordinary containers allow. Where it cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
+- **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
+  keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
+  and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
-  linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
-  than 32 runs at once with the default 128. isotape keeps each program to its part, with one gap: programs
-  can use the 4 GiB so that what is free is in many small pieces. A neighbour that then needs one very large piece,
-  such as an array of 100 MiB, ends with `'memory'` within its own limits, and its process ends as after any
-  program that cannot be stopped.
+  linux-x64 and macOS). 3.5 of them are for programs, and each counts with 48 MiB more than its `heapMiB`: 20 runs
+  at once with the default 128. Runs that no longer fit wait.
+- **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
+  `heapMiB`: with [large strings and arrays](#limits) it takes up to twice that. What bounds the wait is the
+  `wallMs` of the runs that are there already, 10 s by default: none of them gets more once a run waits. The waiting
+  run's own time limits have not begun, and you can cancel it. If one tenant must not delay another, use
+  `'process-per-tenant'`.
+- isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
+  in many small pieces. A neighbour that then needs one very large piece, such as an array of 100 MiB, ends
+  with `'memory'` within its own limits, and its process ends as after any program that cannot be stopped. A run
+  whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
+  its process ends in the same way.
 
 ## Life cycle
 
@@ -785,7 +799,8 @@ It works as in a browser, with these differences:
 - Types stay in the process after the program has ended, and so does the code V8 makes for calls from
   WebAssembly to JavaScript that run often, and a note for each pair of an imported signature and a number of
   parameters of the function given for it. When there is too much of any, isotape replaces the process. Runs
-  that are in it finish.
+  that are in it finish. Until then the types of earlier programs can take about 1 MiB from the heap of a run that
+  uses WebAssembly.
 - An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
   value that can leave the program: a result or an argument with one in it is a `TypeError`.
 

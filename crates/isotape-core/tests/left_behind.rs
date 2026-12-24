@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{Ended, Outcome, program, small};
-use isotape_core::{Limits, Outlet, Program};
+use isotape_core::{Limits, Outlet, Program, Snapshot};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -90,6 +90,8 @@ fn what_programs_leave_behind_wears_the_process_out() {
             break;
         }
         assert_eq!(said, [done()]);
+        // This runs a program too, but has nobody to tell.
+        Snapshot::build("1").unwrap();
     }
     assert!(rounds > 1, "one program alone does not do it");
     assert_eq!(

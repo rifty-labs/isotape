@@ -20,6 +20,8 @@ pub struct Program {
     pub(crate) tenant: u32,
     pub(crate) snapshot: Option<Snapshot>,
     pub(crate) shared_bytes: HashMap<Arc<str>, SharedBytes>,
+    /// It is ours, to try a snapshot. Nobody hears what is said of it, except how it ends.
+    pub(crate) is_proof: bool,
 }
 
 /// A value of the wire protocol, not looked at yet.
@@ -67,6 +69,7 @@ impl Program {
             tenant: 0,
             snapshot: None,
             shared_bytes: HashMap::new(),
+            is_proof: false,
         }
     }
 

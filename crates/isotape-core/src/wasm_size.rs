@@ -65,7 +65,7 @@ pub(crate) const fn type_weight(types: usize, bytes: usize) -> usize {
 }
 
 /// Never too little for a module that V8 accepts. For anything else V8 stops at the first error,
-/// and what it has read by then is counted. `types` gets the bytes of all sections with types.
+/// and what it has read by then is counted. `types` gets all sections with types.
 pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
     let mut size = Size {
         kept: module.len().saturating_add(MODULE),
@@ -91,6 +91,8 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
             .kept
             .saturating_add(section.len().saturating_mul(factor));
         if id == TYPES {
+            // With its length: the same bytes cut into other sections are other types, of another weight.
+            types.write_usize(section.len());
             types.write(section);
             let weight = type_weight(count_types(section), section.len());
             size.types = size.types.saturating_add(weight);
@@ -279,6 +281,13 @@ mod tests {
             known_as(&once),
             known_as(&module(&[(TYPES, b"\x01\x5e\x7f\x00")]))
         );
+        // The same bytes cut in two are not the same types, and can count for far less.
+        let whole = module(&[(TYPES, b"\x04\x5f\x00\x5f\x00\x5f\x00\x5f\x00")]);
+        let cut = module(&[
+            (TYPES, b"\x04\x5f\x00"),
+            (TYPES, b"\x5f\x00\x5f\x00\x5f\x00"),
+        ]);
+        assert_ne!(known_as(&whole), known_as(&cut));
     }
 
     #[test]

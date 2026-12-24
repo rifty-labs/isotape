@@ -9,7 +9,7 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violatio
 
 use crate::codec::{self, Maker, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
-use crate::heap::{self, Room, Share};
+use crate::heap::{self, Held, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
@@ -19,7 +19,7 @@ use crate::program::{Answer, Program};
 use crate::shared_bytes::SharedBytes;
 use crate::snapshot::Snapshot;
 use crate::timers::Timers;
-use crate::{Error, engine, guest_error, host, threads, wasm, watchdog};
+use crate::{Error, engine, guest_error, host, pages, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -117,13 +117,17 @@ impl Run {
     /// Stops the program. Its outcome is "cancelled", unless it had another one before.
     pub fn cancel(&self) {
         self.0.control.stop(Stop::Cancelled);
+        heap::look_again();
     }
 }
 
 /// Starts `program` in a fresh isolate, on a thread that runs nothing else meanwhile, and returns.
 /// What comes of it goes to `outlet`, maybe before this returns.
 ///
-/// If the heap of the process is still taken by runs that have ended, the new one waits for it.
+/// If the heap of the process is still taken by runs that have ended, the new one waits for it. It also waits
+/// while programs hold more than their limits because they waste addresses, see
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes), and until there is room for what the state of its snapshot
+/// wastes. That can take until those programs end. Its own time does not run meanwhile.
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
@@ -131,6 +135,7 @@ pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
     engine::start(engine::abort);
     watchdog::start().map_err(|error| Error::System("a thread", error))?;
     let limits = &program.limits;
+    let held = held_by(&program);
     let running = Arc::new(Running {
         control: Control::new(
             limits.wall_time,
@@ -138,13 +143,21 @@ pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
             Account::of(program.tenant),
         ),
         output: SharedOutput::new(limits.output_bytes),
-        claim: heap::Claim::new(limits.heap_bytes)?,
+        claim: heap::Claim::new(limits.heap_bytes, held)?,
         outlet: Box::new(outlet),
     });
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(program, running)))
         .map_err(|error| Error::System("a thread", error))?;
     Ok(run)
+}
+
+fn held_by(program: &Program) -> Held {
+    program
+        .snapshot
+        .as_ref()
+        .map(Snapshot::held)
+        .unwrap_or_default()
 }
 
 /// What others than the run's own thread know of it.
@@ -225,8 +238,8 @@ const SMALL: usize = 512;
 
 /// The whole life of a run.
 fn on_thread(program: Program, running: Arc<Running>) {
-    let memory = running.control.memory.clone();
-    let Some(share) = Share::take(&program.limits, memory) else {
+    let held = held_by(&program);
+    let Some(share) = Share::take(program.limits.heap_bytes, held, &running.control) else {
         if let Some(finish) = running.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
             let outcome = match finish.stopped {
@@ -239,7 +252,7 @@ fn on_thread(program: Program, running: Arc<Running>) {
         return;
     };
     isolate::guarded(&running, || {
-        let room = Room::make(program.snapshot.as_ref().map_or(0, Snapshot::heap_bytes));
+        let room = Room::make(held.addresses);
         let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
         let ended = in_isolate(&mut isolate.isolate, &program, &running, &share, room);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
@@ -271,6 +284,9 @@ fn in_isolate(
     share.run();
     drop(room);
     let scope = &mut v8::ContextScope::new(scope, context);
+    if !program.is_proof && (malloc::too_much_left() || pages::too_much_code_left()) {
+        running.wear_out();
+    }
     wasm::guard(scope, running.clone());
     match program.snapshot {
         Some(_) => wasm::open_in_snapshot(scope),
@@ -559,7 +575,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::allocator::Budget;
-    use crate::{Limits, pages, sys};
+    use crate::{Limits, sys};
 
     struct Line(mpsc::Sender<&'static str>);
 
@@ -634,8 +650,8 @@ pub(crate) mod tests {
         let (sender, receiver) = mpsc::channel();
         on_a_thread(move |running| {
             let program = Program::new("");
-            let memory = running.control.memory.clone();
-            let share = Share::take(&program.limits, memory).unwrap();
+            let heap_bytes = program.limits.heap_bytes;
+            let share = Share::take(heap_bytes, Held::default(), &running.control).unwrap();
             let mut isolate = RunIsolate::new(&program, running.clone(), share);
             take(250 << 20);
             v8::scope!(let scope, &mut isolate.isolate);
@@ -717,8 +733,33 @@ pub(crate) mod tests {
         assert_eq!(hears.iter().collect::<Vec<_>>(), ["worn out", "ended"]);
     }
 
-    /// Whether this is a process for the test `name` alone. If not, runs it in one: nothing begins any
-    /// more in a process that has lost a thread, and other tests of this one want to run programs.
+    /// What `valueBytes` lets through fits: every element costs 40 bytes there and one handle here.
+    #[test]
+    fn a_long_result_takes_one_handle_for_each_element() {
+        if !is_alone("run::tests::a_long_result_takes_one_handle_for_each_element") {
+            return;
+        }
+        const LENGTH: i32 = 600_000;
+        let mut message = Vec::with_capacity(LENGTH as usize + 100);
+        assert!(with_6_mib_left(move |scope, control| {
+            // Elements that are `undefined` are looked at once more: they could be holes.
+            let list = v8::Array::new(scope, LENGTH);
+            let undefined = v8::undefined(scope).into();
+            for index in 0..LENGTH as u32 {
+                v8::scope!(let scope, scope);
+                list.set_index(scope, index, undefined).unwrap();
+            }
+            let written = codec::walk(scope, control, |values| {
+                let value = values.own(list.into());
+                isotape_protocol::write_value(&mut message, values, &value, u32::MAX).is_ok()
+            });
+            written && !control.memory.is_over()
+        }));
+    }
+
+    /// Whether this is a process for the test `name` alone, a path from the root of the crate. If not, runs it
+    /// in one: nothing begins any more in a process that has lost a thread or is worn out, and other tests of
+    /// this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
@@ -745,7 +786,7 @@ pub(crate) mod tests {
         let running = Arc::new(Running {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
             output: SharedOutput::new(0),
-            claim: heap::Claim::new(limits.heap_bytes).unwrap(),
+            claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
         });
         threads::run(Box::new(move || {

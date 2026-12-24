@@ -60,7 +60,11 @@ impl RunIsolate {
 
         // Loading a snapshot is no act of the program: see `Limits::heap_bytes`.
         let heap = share.enter();
-        let mut isolate = malloc::uncounted(|| v8::Isolate::new(params));
+        // V8 loads the long texts of the state here. If it finds no place for one, it collects figures about
+        // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
+        // there yet, at address 0 plus an offset. No handler of ours can be set before that.
+        let make = || sys::lost_at_zero(|| v8::Isolate::new(params));
+        let mut isolate = malloc::uncounted(make);
         // Only now: what V8 reserves for an isolate is no buffer of the program.
         let pages = pages::Owner::enter(array_buffers.clone());
         isolate.set_oom_error_handler(out_of_memory);
@@ -104,8 +108,8 @@ pub(crate) fn configure(isolate: &mut v8::Isolate) {
 /// program must not print through V8: see `printed` in `engine.rs`.
 unsafe extern "C" fn nobody_hears(_: v8::Local<v8::Message>, _: v8::Local<v8::Value>) {}
 
-/// V8 calls this when it is about to go over the heap limit, and also when the allocator has
-/// or `heap` has refused memory and V8 is about to collect garbage for it a last time.
+/// V8 calls this when it is about to go over the heap limit, and also when the allocator or `heap` has
+/// refused memory and V8 is about to collect garbage for it a last time.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
     // SAFETY: `data` is the `Watched` of this isolate, which outlives it; V8 calls this on
     // the isolate's own thread.
