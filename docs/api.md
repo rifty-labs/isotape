@@ -571,8 +571,8 @@ Whole numbers:
   the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
 - **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as
   `JSON.parse` of a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it
-  passes the limit, V8 has no way to stop the program alone. The run still reports `'memory'`, and its process
-  ends as above. The same goes for
+  passes the limit and does not come to its end soon after, V8 has no way to stop the program alone. The run still
+  reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
   until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
@@ -585,7 +585,8 @@ Whole numbers:
   default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
   of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
   at the same time: a `Map` of numbers has room for 4 million entries. A program that goes on adding to an object,
-  an array or a `Map` ends with `'memory'` too, and its process keeps running. With a large `heapMiB` a bound of V8's own
+  an array or a `Map` ends with `'memory'` too, if not one of its time limits comes first, and its process keeps
+  running. Only if the other programs of the process need the room that the larger place takes, the process ends as above. With a large `heapMiB` a bound of V8's own
   can come first, such as 16 million entries for a `Map`: that is a `RangeError`, and the run goes on. The end needs time:
   V8 may collect all garbage of the full heap twice before the program sees that it is stopped, and if that takes
   more than 5 seconds, the process ends. In `'shared-process'` it is one second, see [Placement](#placement). In our
