@@ -837,7 +837,7 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 #[cfg(test)]
 pub(crate) mod tests {
     use std::hint::black_box;
-    use std::sync::{Barrier, Mutex, mpsc};
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
