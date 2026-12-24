@@ -44,15 +44,12 @@ jobs:
         run: |
           cargo clippy --locked -p isotape-bench --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
           cargo test --locked -p isotape-bench
-          cargo build --locked -p isotape-worker
           cargo run --locked -p isotape-bench -- check
       # The bench measures this build too, and no other test makes it. It has a V8 of its own.
       - name: And without pointer compression
         env:
           RUSTY_V8_ARCHIVE_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
-        run: |
-          cargo build --locked --no-default-features -p isotape-worker --features isotape-worker/uncounted-for-bench
-          cargo run --locked --no-default-features -p isotape-bench -- check
+        run: cargo run --locked --no-default-features -p isotape-bench -- check
 
   # Apart from the job above, because the two together take longer than one may: most of this is the build.
   rust-release:
