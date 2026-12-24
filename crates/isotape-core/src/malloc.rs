@@ -40,6 +40,7 @@
 //! made to be called anywhere, for a program past its bound: see [`isolate::is_in_atomics_wait`].
 
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hint::black_box;
 use std::mem::MaybeUninit;
@@ -230,10 +231,6 @@ impl Account {
     /// Its program has to stop so that the others have room. For the watchdog, which then tells it.
     pub(crate) fn stop_for_all(&self) {
         self.set_over(OVER_TOGETHER);
-    }
-
-    pub(crate) fn tenant(&self) -> u32 {
-        self.tenant
     }
 
     /// Its program was told to stop. Nobody else has to go for what it still holds.
