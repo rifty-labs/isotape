@@ -280,6 +280,20 @@ const WILD: &str = "let all = [];
         if (r(12) === 0) all = [];
     }";
 
+/// The end of a program with a heap of 64 MiB, in which V8 comes to its own limit before `body` begins. To make the
+/// table of this object larger it needs the old one and one of twice the size, and that is granted. Then all of it
+/// is garbage.
+fn after_the_limit(body: &str) -> End {
+    let code = format!(
+        "const fill = (n) => Array.from({{ length: n }}, () => new Array(1000).fill(1.5));
+        let table = {{}};
+        for (let i = 0; i < 1_600_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+        table = null;
+        {body}"
+    );
+    Actor::start(64 * MIB, &code).end()
+}
+
 scenes! {
     /// V8 keeps the pages of programs that have ended for up to 16 s. They are nobody's.
     fn pages_of_ended_programs_are_no_neighbours_loss() {
@@ -462,10 +476,10 @@ scenes! {
         assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
-    /// The same after V8 came to its limit once, for a copy of 34 MiB. From then on V8 has no limit for it.
-    fn machine_code_counts_after_the_limit_too() {
-        let end = Actor::start(64 * MIB, "let one = new Array(4_500_000).fill(1.5); one = one.concat(); one = null;
-            const word = n => {
+    /// Neither V8 nor the count of pages would see it: 1000 of these expressions have about 170 MiB of machine code, and
+    /// 20 MiB on the heap.
+    fn machine_code_counts_when_v8_has_no_limit() {
+        let end = after_the_limit("const word = n => {
                 let word = '';
                 for (let k = 0; k < 6; k++) {
                     word += String.fromCharCode(97 + n % 26);
@@ -474,14 +488,14 @@ scenes! {
                 return word;
             };
             const expressions = [];
-            for (let i = 0; i < 3000; i++) {
-                const words = Array.from({ length: 400 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
+            for (let i = 0; i < 1000; i++) {
+                const words = Array.from({ length: 2000 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
                 const expression = new RegExp(words.join('|'));
                 expression.test('zzzz qqqq xxxx');
                 expression.test('zzzz qqqq xxxy');
                 expressions.push(expression);
             }
-            return expressions.length").end();
+            return 1");
         assert_eq!(end, ended("memory"));
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
@@ -791,10 +805,19 @@ scenes! {
         // 47 MiB that stay and 2 that change. Until V8 collects all garbage, more than 56 survive.
         let garbage = "const all = fill(5800); let some; for (let i = 0; i < 300; i++) some = fill(300); all.at(0)";
         assert_eq!(run(garbage), ended("1"));
-        // 34 MiB, and as much again for a copy: V8 comes to its limit, and the program does not. What survives a
-        // small collection after that may be garbage.
-        let copy = "let one = new Array(4_500_000).fill(1.5); one = one.concat();";
-        assert_eq!(run(&format!("{copy} let some; for (let i = 0; i < 300; i++) some = fill(300); one.at(0)")), ended("1"));
+    }
+
+    /// It is kept here from then on. What is left after a collection of all garbage counts, and nothing else does.
+    fn the_limit_stays_when_v8_has_none() {
+        let keeps = |arrays| {
+            after_the_limit(&format!("const all = fill({arrays});
+                let some; for (let i = 0; i < 60; i++) some = fill(1000);
+                return all.length"))
+        };
+        // 36 MiB that stay and 8 that change: V8 opens more than 64 before it collects all garbage.
+        assert_eq!(keeps(4500), ended("4500"));
+        // 75 MiB.
+        assert_eq!(keeps(9300), ended("memory"));
     }
 
     /// 55 MiB of small objects, of which one in eight stays. Then the program holds under 10 MiB, most of its pages are
