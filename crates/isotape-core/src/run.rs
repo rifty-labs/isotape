@@ -75,7 +75,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// Four kinds of program do this. One fills the heap or the stack inside a single call of V8's
     /// own code, such as `JSON.parse` of a very long text. One takes more than 512 MiB
     /// [outside the heap](crate::Limits::heap_bytes) in such a call, or any more once it was told to stop
-    /// and all programs together hold 3 GiB. One asks for an array that is too
+    /// and all programs together hold 3 GiB; in small pieces 64 MiB later. One asks for an array that is too
     /// long for V8. And one is busy in such calls after it was told to stop, for 0.9 seconds of
     /// processor time without full collections of garbage, or for
     /// [`LOST_AFTER`](crate::LOST_AFTER), or [`STOP_GRACE`](crate::STOP_GRACE) if it runs
@@ -269,6 +269,11 @@ impl Running {
     }
 
     pub(crate) fn complete(&self, ended: Ended<'_>, finish: &Finish) {
+        // Uncounted: a program that was told to stop could be lost here, with its end not said.
+        malloc::uncounted(|| self.write_end(ended, finish));
+    }
+
+    fn write_end(&self, ended: Ended<'_>, finish: &Finish) {
         let output = self.output.take();
         let nothing = Usage {
             wall_ms: 0.0,
@@ -276,14 +281,16 @@ impl Running {
         };
         let (stdout, stderr) = (&output.stdout, &output.stderr);
         let usage = finish.usage.unwrap_or(nothing);
-        malloc::uncounted(|| ended.finish(stdout, stderr, output.truncated, usage));
+        ended.finish(stdout, stderr, output.truncated, usage);
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
-        // First: whoever hears of the end may start the next run at once.
-        self.claim.release();
-        // Under a lock that all runs share.
-        malloc::uncounted(|| self.outlet.ended(body));
+        // The outlet has a lock that all runs share.
+        malloc::uncounted(|| {
+            // First: whoever hears of the end may start the next run at once.
+            self.claim.release();
+            self.outlet.ended(body);
+        });
     }
 
     /// The outcome of a run that did not come to its end, or never got as far as its code.
@@ -619,7 +626,7 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         return Err(End::error(
             "Error",
             "The program waits for a promise that nothing can settle: no timer and no host call \
-             is pending. (Atomics.waitAsync does not work yet.)",
+             is pending.",
         ));
     }
     if let Some(state) = state(scope) {
