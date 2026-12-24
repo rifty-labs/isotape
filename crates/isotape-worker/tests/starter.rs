@@ -102,6 +102,7 @@ impl Starter {
     }
 
     /// How many it may have open from now on.
+    #[cfg(target_os = "linux")]
     fn allow_descriptors(&self, most: u64) {
         let limit = libc::rlimit {
             rlim_cur: most,
@@ -583,7 +584,8 @@ fn a_worker_whose_pipe_did_not_arrive_is_ended() {
 }
 
 /// The system counts the descriptors that wait in sockets for all processes of a user together, and refuses one more to a
-/// process that may have fewer open.
+/// process that may have fewer open. macOS has no call that sets this for another process.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_whose_pipes_cannot_be_sent_is_ended_and_no_other() {
     let mut starter = Starter::new(YES);
@@ -601,6 +603,7 @@ fn a_worker_whose_pipes_cannot_be_sent_is_ended_and_no_other() {
 }
 
 /// Sends 100 descriptors that nobody takes.
+#[cfg(target_os = "linux")]
 fn fill(socket: &UnixStream) {
     let numbers = [socket.as_raw_fd(); 100];
     let mut room = [0_u64; 64];
