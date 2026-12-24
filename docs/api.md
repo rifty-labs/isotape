@@ -270,11 +270,11 @@ Everything else is refused, never dropped or converted: functions, symbols (as v
 cycles, nesting deeper than 100, and keys longer than 16 383 characters, as `length` counts them. There
 are three exceptions, because to look for them would cost a check of every element or object:
 
-- Properties given to an array, a `Date` or a `Uint8Array`, such as `index` on the result of `match`, stay
-  behind without an error, also those with a symbol as key.
+- Properties given to an array, a `Date`, a `Uint8Array` or a `SharedBytes`, such as `index` on the result of
+  `match`, stay behind without an error, also those with a symbol as key.
 - In your service a getter at an array index is read, and must not change the value it belongs to. A hole
-  arrives as the element that `Array.prototype` or `Object.prototype` has at its index, if someone put one
-  there. In the program both are refused.
+  is seen only if reading it gives `undefined`: an element put on `Array.prototype` or `Object.prototype`
+  arrives in its place. In the program both are refused.
 - An object without a prototype, or that was given `Object.prototype`, can pass for a plain one. It then
   arrives as a plain object with its own properties only, often `{}`. A `Map`, `Date` and most other built-in
   objects are still refused, but not all: an array iterator, a `FinalizationRegistry` or an `Intl` object

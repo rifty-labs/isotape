@@ -303,6 +303,14 @@ test("an array that inherits from another array is an instance, not a plain one"
   assert.match(refusal(Object.setPrototypeOf([1, , 3], [7, 8, 9])), /^The value is an instance of Array\./);
   assert.match(refusal(Object.setPrototypeOf([1, , 3], Object.setPrototypeOf([7, 8, 9], null))), /^The value is /);
   assert.match(refusal(Object.setPrototypeOf([1], { total: () => 3 })), /^The value is an instance of Object\./);
+  class Table extends Array {}
+  Object.defineProperty(Table.prototype, Symbol.unscopables, { value: { total: true } });
+  assert.match(refusal(new Table()), /^The value is an instance of Table\./);
+});
+
+test("bytes whose prototype inherits from nothing are refused with their place", () => {
+  const bytes = runInNewContext("Object.setPrototypeOf(Uint8Array.prototype, null); new Uint8Array(2)");
+  assert.match(refusal({ bytes }), /^`bytes` is an instance of Uint8Array\./);
 });
 
 test("a subclass is one also when it overrides what is looked at", () => {

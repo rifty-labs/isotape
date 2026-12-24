@@ -88,9 +88,9 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     return writeEntries(writer, value, shared, path);
   }
   if (Array.isArray(value)) {
-    // Only the prototype of all arrays has this property of its own, also in another realm. Any other is some
-    // class of the service.
-    if (prototype !== Array.prototype && !Object.hasOwn(prototype!, Symbol.unscopables)) {
+    // The prototype of all arrays is an array itself, also in another realm, and has this property of its
+    // own. One that inherits from it is some class of the service.
+    if (prototype !== Array.prototype && !(Array.isArray(prototype) && Object.hasOwn(prototype, Symbol.unscopables))) {
       throw refused(path, `is ${describe(value)}`);
     }
     return writeElements(writer, value, shared, path);
@@ -131,8 +131,8 @@ function isRoot(prototype: object): boolean {
  */
 function isForeign(prototype: object, property: "getTime" | "BYTES_PER_ELEMENT"): boolean {
   if (!Object.hasOwn(prototype, property)) return false;
-  let parent: object = Object.getPrototypeOf(prototype);
-  if (property === "BYTES_PER_ELEMENT") parent = Object.getPrototypeOf(parent);
+  let parent: object | null = Object.getPrototypeOf(prototype);
+  if (parent !== null && property === "BYTES_PER_ELEMENT") parent = Object.getPrototypeOf(parent);
   return parent !== null && isRoot(parent);
 }
 
