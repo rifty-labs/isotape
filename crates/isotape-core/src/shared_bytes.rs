@@ -183,9 +183,9 @@ impl Drop for Mapping {
 unsafe extern "C" {
     /// `v8::BackingStore::EmptyDeleter`: does nothing. V8 knows it by its address, and does not count
     /// memory that has it as the program's: freeing the buffer would not give any back. With another
-    /// function V8 collects the whole heap again and again because of large shared bytes, though there is
-    /// nothing to win. The `v8` crate does not have it, so here it is by its name in C++. Should V8 rename
-    /// it, this does not link.
+    /// function V8 collects the whole heap because of large shared bytes, though there is nothing to win.
+    /// The `v8` crate does not have it, so here it is by its name in C++. Should V8 rename it, this does
+    /// not link.
     #[link_name = "_ZN2v812BackingStore12EmptyDeleterEPvmS1_"]
     fn empty_deleter(start: *mut c_void, len: usize, data: *mut c_void);
 }

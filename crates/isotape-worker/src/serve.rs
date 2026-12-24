@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::iter;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
@@ -18,6 +18,8 @@ use isotape_protocol::{
     self as protocol, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session,
     SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
 };
+
+use isotape_sandbox::{Closed, close_inherited};
 
 use crate::calls::{Calls, Late};
 use crate::end::{end, exit, say};
@@ -100,7 +102,7 @@ impl Outlet for Line {
 }
 
 /// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
-pub type Lock = unsafe fn(&[BorrowedFd<'_>]) -> Result<(), isotape_sandbox::Unavailable>;
+pub type Lock = unsafe fn(Closed) -> Result<(), isotape_sandbox::Unavailable>;
 
 /// What the service wants the process for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,19 +134,23 @@ pub fn serve(lock_down: Lock, whom: For) -> ! {
             "this is a bug in isotape, please report it: {panic}"
         ))
     }));
-    isotape_core::start_v8(end);
     // SAFETY: the service gives descriptors 0 and 1 to this process for the protocol, and nothing
     // else here uses them.
     let (input, output) = unsafe { (File::from_raw_fd(0), File::from_raw_fd(1)) };
+    let errors = io::stderr();
+    // Before V8 starts its threads. They open files, and one closed under them would let them close shared
+    // bytes later that got its number.
+    // SAFETY: nothing here has opened a descriptor yet, and the process uses no other it was started with.
+    let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    isotape_core::start_v8(end);
     // The lock forbids this change later.
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
-    let errors = io::stderr();
-    // SAFETY: the process uses no other descriptors and no environment from here on. V8's threads
-    // and one of the core are the only others, and they do not either. Nothing made an io_uring, a shared mapping of a
-    // file or a thread with descriptors of its own.
-    let locked = unsafe { lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
+    // only others, and they do not either. Nothing made an io_uring, a shared mapping of a file or a
+    // thread with descriptors of its own.
+    let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
         .stack_size(64 * 1024)

@@ -427,13 +427,16 @@ export class WorkerProcess implements ChildOwner, Place {
     const named = this.#named;
     this.#named = undefined;
     if (named === undefined) this.#sendAnswer(run, frames, [run.lastAnswer]);
-    else {
-      this.#owner.step(() => {
-        const held = (run.sharedBytes ??= new Set());
-        for (const shared of named) held.add(shared);
-        this.#sendAnswer(run, frames, [run.lastAnswer, ...Array.from(named, (shared) => this.#bring(shared))]);
-      });
-    }
+    else this.#bringAnswer(run, frames, named);
+  }
+
+  /** Apart from `answer`, which would make room for this closure at each call, also without shared bytes. */
+  #bringAnswer(run: Run, frames: Frame[], named: Set<Shared>): void {
+    this.#owner.step(() => {
+      const held = (run.sharedBytes ??= new Set());
+      for (const shared of named) held.add(shared);
+      this.#sendAnswer(run, frames, [run.lastAnswer, ...Array.from(named, (shared) => this.#bring(shared))]);
+    });
   }
 
   #sendAnswer(run: Run, frames: Frame[], after: (Outgoing | undefined)[]): void {

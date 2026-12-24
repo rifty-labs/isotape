@@ -826,7 +826,6 @@ fn assert_refuses(command: Command) {
 fn a_blocked_signal_does_not_hide_a_forbidden_call() {
     use std::os::unix::process::CommandExt;
 
-    const SIGSYS_BIT: u64 = 1 << (libc::SIGSYS - 1);
     fn block() -> std::io::Result<()> {
         // SAFETY: both calls get a set that lives as long as they run, and the first one fills it.
         unsafe {
@@ -844,10 +843,7 @@ fn a_blocked_signal_does_not_hide_a_forbidden_call() {
     service.run(&Job::new("export default 1")).assert_value("1");
     let mut threads = 0;
     for thread in std::fs::read_dir(format!("/proc/{}/task", service.id())).unwrap() {
-        let status = std::fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
-        let blocked = status.lines().find_map(|line| line.strip_prefix("SigBlk:"));
-        let blocked = u64::from_str_radix(blocked.unwrap().trim(), 16).unwrap();
-        assert_eq!(blocked & SIGSYS_BIT, 0, "{status}");
+        assert_unblocks_sigsys(&thread.unwrap().path().join("status"));
         threads += 1;
     }
     assert!(
@@ -855,6 +851,39 @@ fn a_blocked_signal_does_not_hide_a_forbidden_call() {
         "V8's threads and that of the run are among them"
     );
     service.close().assert_quiet();
+}
+
+/// V8 does not wait for its threads to be ready, so one may still be starting. It blocks the signal for a
+/// moment then, three times: the C library starts a thread with all signals blocked, V8's allocator
+/// blocks them all while it holds its lock, and the kernel blocks SIGSYS while our handler answers a call.
+/// So this waits for the thread itself. If it sleeps with SIGSYS alone blocked, it will stay so.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn assert_unblocks_sigsys(status: &std::path::Path) {
+    const SIGSYS_BIT: u64 = 1 << (libc::SIGSYS - 1);
+    let mut asleep_since = None;
+    loop {
+        let status = std::fs::read_to_string(status).unwrap();
+        let value = |key| {
+            let mut lines = status.lines();
+            lines
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap()
+                .trim()
+        };
+        let blocked = u64::from_str_radix(value("SigBlk:"), 16).unwrap();
+        if blocked & SIGSYS_BIT == 0 {
+            return;
+        }
+        // The kernel writes these lines one after another, and the thread may wake up between them. If this
+        // number is the same in two texts, it has slept from one to the other.
+        let sleeps = value("voluntary_ctxt_switches:").to_owned();
+        let is_asleep = value("State:").starts_with('S') && blocked == SIGSYS_BIT;
+        let asleep = is_asleep.then_some(sleeps);
+        assert!(asleep.is_none() || asleep != asleep_since, "{status}");
+        asleep_since = asleep;
+        std::thread::yield_now();
+    }
 }
 
 #[cfg(target_os = "linux")]
