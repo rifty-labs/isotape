@@ -55,17 +55,30 @@ impl Budget {
         self.used.load(Ordering::Relaxed)
     }
 
-    fn reserve(&self, len: usize) -> bool {
+    /// For a buffer that does not come from the allocator. `None` if it goes over the limit. V8 has not asked,
+    /// so it will not ask again.
+    pub(crate) fn hold(self: &Arc<Self>, len: usize) -> Option<Held> {
+        self.grant(len).then(|| Held {
+            budget: self.clone(),
+            len,
+        })
+    }
+
+    fn grant(&self, len: usize) -> bool {
         // Buffers are freed on V8's own threads, so the count is atomic. It guards no other
         // memory, so relaxed ordering is enough.
-        let granted = len <= LARGEST_BUFFER
+        len <= LARGEST_BUFFER
             && self
                 .used
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     let total = used.checked_add(len)?;
                     (total <= self.limit).then_some(total)
                 })
-                .is_ok();
+                .is_ok()
+    }
+
+    fn reserve(&self, len: usize) -> bool {
+        let granted = self.grant(len);
         let refusal = if granted || self.refusal.load(Ordering::Relaxed) == LAST_TRY {
             NONE
         } else {
@@ -89,6 +102,18 @@ impl Budget {
             self.release(len);
         }
         data
+    }
+}
+
+/// Bytes of a [`Budget`] that a program has until this goes, on any thread.
+pub(crate) struct Held {
+    budget: Arc<Budget>,
+    len: usize,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.budget.release(self.len);
     }
 }
 

@@ -283,13 +283,14 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             }
             Err(violation) => end(&violation.to_string()),
         }
-        let body = match reader.body(header, LARGEST_MESSAGE) {
+        let (body, bytes) = match reader.body(header, LARGEST_MESSAGE) {
             Ok(Some(mut body)) => {
                 if header.kind == Kind::Environment as u16 {
                     // It stays, and may have grown to twice its length.
                     body.shrink_to_fit();
                 }
-                Arc::new(body)
+                let bytes = body.as_mut_ptr();
+                (Arc::new(body), bytes)
             }
             Ok(None) => continue,
             Err(error) => end(&error.to_string()),
@@ -312,7 +313,10 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 }
             }
             ToWorker::Start(start) => {
-                let mut program = program(&body, &start, &objects);
+                // SAFETY: `bytes` is of this body, which has not changed since. The program is made and started
+                // here, and nothing here looks at `body` or `start` after that. The names of modules and
+                // host functions are other parts of it.
+                let mut program = unsafe { program(&body, bytes, &start, &objects) };
                 if shared {
                     program = program.among_strangers();
                 }
@@ -324,7 +328,9 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 };
             }
             ToWorker::Answer { call, answer } => {
-                let answer = in_message(&body, answer, &objects.shared_bytes);
+                // SAFETY: `bytes` is of this body, which has not changed since. The answer goes to its run by
+                // `give`, once, and nothing here looks at `body` after this.
+                let answer = unsafe { in_message(&body, bytes, answer, &objects.shared_bytes) };
                 answers.push((id, call, answer));
             }
             ToWorker::Cancel => {
@@ -411,14 +417,20 @@ impl Arriving {
     }
 }
 
-fn in_message(
+/// # Safety
+///
+/// That of [`Input::in_place`].
+unsafe fn in_message(
     body: &Arc<Vec<u8>>,
+    bytes: *mut u8,
     answer: protocol::Answer<'_>,
     shared_bytes: &SharedBytesById,
 ) -> Answer {
     match answer {
         protocol::Answer::Value(value) => {
-            Answer::Value(Input::in_message(body, value.offset()).shared_bytes(shared_bytes))
+            let value = Input::in_message(body, value.offset()).shared_bytes(shared_bytes);
+            // SAFETY: the caller promises it.
+            Answer::Value(unsafe { value.in_place(bytes) })
         }
         protocol::Answer::Error { message, code } => Answer::Error {
             message: Text::in_message(body, message),
@@ -495,7 +507,18 @@ fn limits(limits: &SetupLimits) -> Limits {
     }
 }
 
-fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, objects: &Objects) -> Program {
+/// # Safety
+///
+/// That of [`Input::in_place`].
+unsafe fn program(
+    body: &Arc<Vec<u8>>,
+    bytes: *mut u8,
+    start: &Start<'_>,
+    objects: &Objects,
+) -> Program {
+    let input = Input::in_message(body, start.input.offset()).shared_bytes(&objects.shared_bytes);
+    // SAFETY: the caller promises it.
+    let input = unsafe { input.in_place(bytes) };
     // The session has checked that these objects are there.
     let mut program = Program::new(objects.texts[&start.code].clone())
         .tenant(start.tenant)
@@ -505,7 +528,7 @@ fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, objects: &Objects) -> Program
             host_calls: start.host_calls as usize,
             ..limits(&start.limits)
         })
-        .input(Input::in_message(body, start.input.offset()).shared_bytes(&objects.shared_bytes));
+        .input(input);
     if let Some(environment) = &start.environment {
         program = program.snapshot(&objects.states[environment]);
     }

@@ -18,6 +18,13 @@ export const MAX_BODY = MAX_BODY_MIB * 1024 * 1024;
 /** What is said of a value or a message that is too large. */
 export const TOO_LARGE = `is larger than ${MAX_BODY_MIB} MiB.`;
 
+/**
+ * A `Uint8Array` of this many bytes or more has its content at a multiple of `ALIGNMENT` in the message: where an
+ * `ArrayBuffer` can lie without a copy. One that fits into a frame is quickly copied, and is not padded.
+ */
+export const ALIGNED_FROM = 64 * 1024;
+const ALIGNMENT = 8;
+
 const SLAB_BYTES = 64 * 1024;
 const NOTHING = Buffer.alloc(0);
 const NOT_LATIN1 = /[^\x00-\xff]/;
@@ -110,9 +117,16 @@ export class Writer {
     this.#position = this.#buffer.writeDoubleLE(value, this.#position);
   }
 
-  /** Goes to an even offset, where a value written apart may be put: it began at offset 0. */
-  even(): void {
-    if (this.length % 2 === 1) this.u8(0);
+  /** Zeros up to a multiple of `ALIGNMENT`, where a value written apart may be put: it began at offset 0. */
+  align(): void {
+    while (this.length % ALIGNMENT !== 0) this.u8(0);
+  }
+
+  /** The length and the content of a `Uint8Array`. */
+  content(value: Uint8Array): void {
+    this.varint(byteLength(value));
+    if (byteLength(value) >= ALIGNED_FROM) this.align();
+    this.raw(value);
   }
 
   /** Length and content. */
@@ -257,6 +271,19 @@ export class Reader {
 
   bytes(): Buffer {
     const length = this.varint();
+    const start = this.take(length);
+    return this.buffer.subarray(start, start + length);
+  }
+
+  /** The content of a `Uint8Array`: as `bytes`, and padded if it is long. */
+  content(): Buffer {
+    const length = this.varint();
+    if (length >= ALIGNED_FROM) {
+      const end = Math.ceil(this.position / ALIGNMENT) * ALIGNMENT;
+      for (let i = this.take(end - this.position); i < end; i++) {
+        if (this.buffer[i] !== 0) throw new ProtocolError("bad-field");
+      }
+    }
     const start = this.take(length);
     return this.buffer.subarray(start, start + length);
   }

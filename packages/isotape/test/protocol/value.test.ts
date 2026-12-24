@@ -473,6 +473,21 @@ function watchBuffers(t: TestContext, most: number, seen: (buffer: Buffer) => vo
   };
 }
 
+test("long bytes begin at a multiple of 8 in the message, and shorter ones take no byte more", () => {
+  for (const length of [2 ** 16 - 1, 2 ** 16]) {
+    const bytes = new Uint8Array(length).fill(7);
+    for (let before = 0; before < 8; before++) {
+      const value = ["x".repeat(before), bytes, 1];
+      const message = encode(value);
+      const head = 2 + 2 + before + 1 + 3;
+      const start = length < 2 ** 16 ? head : Math.ceil(head / 8) * 8;
+      assert.equal(message.length, start + length + 2, `${length} bytes, ${before} before`);
+      assert.equal(message.indexOf(7, head), start);
+      assertSame(decode(message), value);
+    }
+  }
+});
+
 test("a long message makes the buffer grow by doubling", (t) => {
   const writer = new Writer();
   writer.begin();

@@ -9,9 +9,13 @@
 use std::cell::Cell;
 use std::io;
 
-use isotape_protocol::{DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str};
+use isotape_protocol::{
+    ALIGNED_FROM, DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str,
+};
 
 use crate::control::Control;
+use crate::counts;
+use crate::in_place::Message;
 use crate::malloc;
 use crate::shared_bytes::{self, SharedBytesById};
 
@@ -448,6 +452,8 @@ pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) scope: &'a mut v8::PinScope<'s, 'i>,
     pub(crate) control: &'a Control,
     pub(crate) shared_bytes: &'a SharedBytesById,
+    /// The message, if the program may have its bytes.
+    pub(crate) in_place: Option<&'a Message>,
 }
 
 impl Maker<'_, '_, '_> {
@@ -547,6 +553,15 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn bytes(&mut self, value: &[u8]) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
+        let in_place = self
+            .in_place
+            .and_then(|message| message.array(self.scope, value));
+        if let Some(array) = in_place {
+            return Ok(array.into());
+        }
+        if value.len() >= ALIGNED_FROM {
+            counts::long_copy();
+        }
         let buffer = v8::ArrayBuffer::maybe_new(self.scope, value.len()).ok_or(NoRoom::Buffers)?;
         if let Some(data) = buffer.data() {
             // SAFETY: the new buffer has `value.len()` bytes there, and nobody else knows it yet.
@@ -579,6 +594,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
                 scope,
                 control: self.control,
                 shared_bytes: self.shared_bytes,
+                in_place: self.in_place,
             };
             let mut array = Vec::with_capacity(elements.left() as usize);
             while let Some(value) = elements.next(&mut inner)? {
@@ -602,6 +618,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
             scope,
             control: self.control,
             shared_bytes: self.shared_bytes,
+            in_place: self.in_place,
         };
         while let Some((key, value)) = members.next(&mut inner)? {
             inner.set(object, key, value).map_err(DecodeError::Sink)?;

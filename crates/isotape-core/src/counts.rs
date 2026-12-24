@@ -16,6 +16,9 @@ pub struct Counts {
     pub contexts_from_a_state: u32,
     /// Source texts of ours and of programs. What a program compiles by itself, as with `eval`, is not in it.
     pub compiles: u32,
+    /// `Uint8Array`s of 64 KiB or more that were copied out of a message. One that is nearly all of its
+    /// message is not: see [`Input::in_place`](crate::Input::in_place).
+    pub long_copies: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -23,6 +26,7 @@ static ISOLATES_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static COMPILES: AtomicU32 = AtomicU32::new(0);
+static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -32,7 +36,12 @@ pub fn counts() -> Counts {
         contexts: CONTEXTS.load(Relaxed),
         contexts_from_a_state: CONTEXTS_FROM_A_STATE.load(Relaxed),
         compiles: COMPILES.load(Relaxed),
+        long_copies: LONG_COPIES.load(Relaxed),
     }
+}
+
+pub(crate) fn long_copy() {
+    LONG_COPIES.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn isolate(params: v8::CreateParams) -> v8::OwnedIsolate {

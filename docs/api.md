@@ -83,7 +83,8 @@ export interface IsotapeOptions {
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
   worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
   and those of the runs at work; the output a run has collected, up to `outputBytes`, and the
-  values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
+  values it is sending, up to twice `valueBytes`; the rest of a message whose large `Uint8Array` the program
+  keeps, up to a sixteenth of that; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
   memory pages; the working memory of V8, up to 576 MiB for a program and rarely more than a few; the
@@ -1113,6 +1114,8 @@ also compiles one short script of isotape's.
 
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
+In the worker process a `Uint8Array` of 64 KiB or more that is nearly all of an input or an answer costs no copy beyond
+the one out of the pipe. So give large bytes alone, or with little beside them.
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
 

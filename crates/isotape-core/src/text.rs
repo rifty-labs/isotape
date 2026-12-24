@@ -1,5 +1,6 @@
 use std::fmt;
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 
 use isotape_protocol::Str;
@@ -50,7 +51,13 @@ impl Text {
     }
 
     pub(crate) fn as_str(&self) -> Str<'_> {
-        let bytes = &self.bytes[self.place.clone()];
+        assert!(self.place.end <= self.bytes.len());
+        // Not a slice of all bytes: a program may be writing to another part of the message, see
+        // `Input::in_place`.
+        // SAFETY: the place is inside the bytes, and `self` keeps them. Nobody writes to a text.
+        let bytes = unsafe {
+            slice::from_raw_parts(self.bytes.as_ptr().add(self.place.start), self.place.len())
+        };
         if self.two_byte {
             Str::TwoByte(bytes)
         } else {

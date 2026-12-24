@@ -197,6 +197,10 @@ impl<'a> Reader<'a> {
             8 => Model::Date(self.f64()),
             9 => {
                 let length = self.varint() as usize;
+                if length >= 64 * 1024 {
+                    let padding = self.1.next_multiple_of(8) - self.1;
+                    assert!(self.take(padding).iter().all(|&byte| byte == 0));
+                }
                 Model::Bytes(self.take(length).to_vec())
             }
             10 => Model::Array((0..self.varint()).map(|_| self.value()).collect()),
@@ -244,6 +248,18 @@ pub fn string(text: &str) -> Model {
 pub fn input(value: &Model) -> Input {
     let message = model::encode(value, u32::MAX).unwrap();
     Input::in_message(&Arc::new(message), 0)
+}
+
+/// The same as the worker gives it: a program may have long bytes where they lie.
+pub fn input_in_place(value: &Model) -> Input {
+    let mut message = model::encode(value, u32::MAX).unwrap();
+    // As the pipe is read: with room for the message and no more.
+    message.shrink_to_fit();
+    let start = message.as_mut_ptr();
+    let input = Input::in_message(&Arc::new(message), 0);
+    // SAFETY: `start` is of this message, which nobody else has. Whoever calls this clones neither the input nor
+    // the program it goes to.
+    unsafe { input.in_place(start) }
 }
 
 /// For programs that call no host functions.

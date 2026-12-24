@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use common::{Ended, model::Model, program, state, string};
-use isotape_core::{Counts, Program, counts};
+use isotape_core::{Counts, Input, Program, counts};
 
 /// Counts the pieces of memory with room for [`LARGE`] bytes.
 struct Counting;
@@ -64,6 +64,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         contexts: after.contexts - before.contexts,
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
         compiles: after.compiles - before.compiles,
+        long_copies: after.long_copies - before.long_copies,
     };
     (cost, pieces)
 }
@@ -98,6 +99,7 @@ fn a_run_costs_what_is_written_here() {
         contexts_from_a_state: 1,
         // The state has the script's work in it.
         compiles: 1,
+        long_copies: 0,
     };
     let run = || program("export default one").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
@@ -107,6 +109,34 @@ fn a_run_costs_what_is_written_here() {
     let takes = |code: &str| program(code).input(common::input(&large));
     let (_, pieces) = cost(takes("export default (x) => x.length"), "1048577");
     assert_eq!(pieces, 0, "reading an input");
+
+    // Long bytes stay where they came, if they are nearly all of the message.
+    let bytes = |len: usize| Model::Bytes(vec![7; len]);
+    let copies = |input: Input, result: &str| {
+        let code = "export default (x) => [x].flat().map((x) => x.length).join()";
+        cost(program(code).input(input), &format!("{result:?}"))
+            .0
+            .long_copies
+    };
+    for len in [LARGE, 64 * 1024] {
+        let small = Model::Number(1.0);
+        let nearly_all = Model::Array(vec![bytes(len), bytes(len / 32), small]);
+        let lengths = format!("{len},{},", len / 32);
+        assert_eq!(copies(common::input_in_place(&nearly_all), &lengths), 0);
+        // Else the program could keep more than it is charged for.
+        let not_all = Model::Array(vec![bytes(len), bytes(len / 8)]);
+        let lengths = format!("{len},{}", len / 8);
+        let expected = 1 + u32::from(len / 8 >= 64 * 1024);
+        assert_eq!(copies(common::input_in_place(&not_all), &lengths), expected);
+        // And whoever cannot promise that nobody else uses the message gets a copy.
+        assert_eq!(copies(common::input(&bytes(len)), &len.to_string()), 1);
+    }
+    // One that fits into a frame is copied as ever, and that is not counted.
+    assert_eq!(
+        copies(common::input_in_place(&bytes(64 * 1024 - 1)), "65535"),
+        0
+    );
+
     // And into the message that the service gets, which is the one large piece.
     let text = "export default 'x'.repeat(2 ** 20 + 1)";
     let (_, pieces) = cost(program(text), &format!("{:?}", "x".repeat(LARGE + 1)));
