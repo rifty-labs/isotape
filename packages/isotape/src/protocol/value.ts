@@ -104,7 +104,7 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     }
     if (byteLength(value) > MAX_BODY) throw new ValueError(show(path), TOO_LARGE);
     writer.u8(Tag.bytes);
-    return writer.bytes(value);
+    return writer.content(value);
   }
   if (types.isDate(value) && (prototype === Date.prototype || isForeign(prototype!, "getTime"))) {
     writer.u8(Tag.date);
@@ -311,7 +311,7 @@ function read(reader: Reader, depth: number): unknown {
       return new Date(time);
     }
     case Tag.bytes: {
-      const bytes = reader.bytes();
+      const bytes = reader.content();
       reader.charge(Charge.bytes + bytes.length);
       return new Uint8Array(bytes);
     }

@@ -953,6 +953,7 @@ pub(crate) mod tests {
                     scope,
                     control,
                     shared_bytes,
+                    in_place: None,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
