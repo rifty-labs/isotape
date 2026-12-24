@@ -73,7 +73,7 @@ pub fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
 
 /// The same for `job`.
 pub fn lost_job(job: &Job, whys: &[&str]) -> Ended {
-    lost_beside(&[128], job, whys)
+    lost_beside(&[64], job, whys)
 }
 
 /// The same beside a run for each of `heaps`, with a heap of that many MiB.

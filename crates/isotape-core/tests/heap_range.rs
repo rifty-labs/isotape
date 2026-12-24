@@ -391,6 +391,33 @@ fn assert_dropped_code_is_collected(then: &str) {
     assert_eq!(end, ended("\"whole\""));
 }
 
+/// Expressions with 250 MiB of machine code and hardly anything on the heap. Few new objects are made, so V8 collects
+/// no garbage for them. V8 comes to its own limit before.
+const CODE: &str = "let table = {};
+    for (let i = 0; i < 1_600_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+    table = null;
+    const word = n => {
+        let word = '';
+        for (let k = 0; k < 6; k++) {
+            word += String.fromCharCode(97 + n % 26);
+            n = (n * 31 + 17) >>> 0;
+        }
+        return word;
+    };
+    const expressions = [];
+    for (let i = 0; i < 20; i++) {
+        const text = Array.from({ length: 5000 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0)).join('|');
+        for (let flags = 0; flags < 32; flags++) {
+            const expression = new RegExp(text, [...'dgmsy'].filter((_, k) => flags >> k & 1).join(''));
+            for (let k = 0; k < 3; k++) {
+                expression.lastIndex = 0;
+                expression.test('zzzz qqqq xxxx');
+            }
+            expressions.push(expression);
+        }
+    }
+    return expressions.length";
+
 scenes! {
     /// If the range for machine code is full, V8 loses the next program that needs any, and the process with it.
     fn programs_that_fill_the_range_for_code_cost_no_thread() {
@@ -684,6 +711,29 @@ scenes! {
             return 1");
         assert_eq!(end, ended("memory"));
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// All programs share 512 MiB for it. V8 looks at it only when it comes to its limit or collects garbage, so it has
+    /// to have a limit again.
+    fn machine_code_of_several_programs_costs_no_thread() {
+        let programs: Vec<_> = (0..4).map(|_| Actor::start(64 * MIB, CODE)).collect();
+        for program in programs {
+            let end = program.end_for_good();
+            // Or the range is nearly full before: on arm64 it has half as much room.
+            assert!(end == ended("memory") || end == ended("process-memory"), "{end:?}");
+        }
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// V8 makes these pairs without a look at the order to stop. They are new objects first, in pages it has. It opens
+    /// the pages they move to while it collects garbage, and that cannot be refused.
+    fn what_moves_to_new_pages_after_the_stop_is_bounded() {
+        let code = "return Object.entries(new Array(1e7).fill(0)).length";
+        let end = Actor::start(64 * MIB, code).end_for_good();
+        assert_eq!((&*end.outcome, end.lost.is_some()), ("memory", true));
+        // A lost thread closes nothing.
+        let open = isotape_core::heap_range().1;
+        assert!(open < (64 + 48 + 24 + 8) * MIB, "{} MiB", open / MIB);
     }
 
     /// Alone there is room enough for that.

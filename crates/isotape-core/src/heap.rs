@@ -19,7 +19,7 @@
 //! | V8 opens a piece while it collects garbage | Nobody's until the count after that. It cannot be refused, and [`SPARE`] is there for it. |
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
 //! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. It does so only with pages for small objects: `--no-large-page-pool` in [`V8_FLAGS`](crate::V8_FLAGS). |
-//! | V8 comes to its own limit | From then on it has none, and the limit is kept here: see [`limit_at_the_end`]. A program that is stopped may pass it by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. |
+//! | V8 comes to its own limit | It has none for the one request it is at, and that is counted here: see [`Share::lift`]. A program that is stopped may pass its limit by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. |
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
@@ -363,6 +363,8 @@ impl Claim {
             is_asked: Cell::new(false),
             is_past_limit: Cell::new(false),
             pages_after_stop: Cell::new(0),
+            lifted: Cell::new(0),
+            is_last_lift: Cell::new(false),
             refused: Cell::new(0),
             steps_to_stop: Cell::new(4),
             refusal: Refusal::default(),
@@ -428,6 +430,10 @@ pub(crate) struct Share {
     /// See [`is_full`](Self::is_full).
     is_past_limit: Cell<bool>,
     pages_after_stop: Cell<usize>,
+    /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
+    lifted: Cell<usize>,
+    /// The program is stopped, and V8 gets no other limit.
+    is_last_lift: Cell<bool>,
     /// The size of the piece that was refused last.
     refused: Cell<usize>,
     /// See [`may_go_on_to_stop`](Self::may_go_on_to_stop). For all programs together less than a part of [`SPARE`].
@@ -551,6 +557,58 @@ impl Share {
         is_full
     }
 
+    /// The limit for V8 when it has come to its own. `initial`: the first it had.
+    ///
+    /// A table that grows needs its old size and twice that at the same time. V8 has to let that through, or the thread
+    /// is lost. So it has no limit for the request it is at, which is counted in [`may_open`](Self::may_open). Right
+    /// after that it needs one again, see [`lowered`](Self::lowered): nobody asks us for machine code, nor for the pages
+    /// that V8 opens while it collects garbage.
+    ///
+    /// Once the program is stopped, V8 gets that one time more. A call that does not stop when told would go on growing.
+    pub(crate) fn lift(&self, current: usize, initial: usize) -> usize {
+        let limit = initial + HEAP_CUSHION;
+        if !cfg!(feature = "ptrcomp") {
+            return limit;
+        }
+        if self.account.is_over() && self.is_last_lift.replace(true) {
+            return current;
+        }
+        self.lifted.set(limit);
+        RANGE_BYTES
+    }
+
+    /// The request that V8 announced its last collection for is over. The limit it has to get again, if it has another.
+    pub(crate) fn lowered(&self) -> Option<usize> {
+        self.refusal.last_try_is_over();
+        let limit = self.lifted.get();
+        if limit == 0 {
+            return None;
+        }
+        let has = self.known_bytes.get() + self.known_code.get() + self.since.get();
+        // V8 sets none that is less than what is on the heap and a quarter of that, garbage included. Then it has to be
+        // told again after the next collection.
+        if has + has / 4 <= limit {
+            self.lifted.set(0);
+        }
+        Some(if self.account.is_over() {
+            limit.max(has + AFTER_STOP)
+        } else {
+            limit
+        })
+    }
+
+    /// V8 calls `callback` between two steps of the program.
+    pub(crate) fn interrupt(
+        &self,
+        callback: unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut c_void),
+        data: *mut c_void,
+    ) {
+        let program = lock().programs[self.slot].clone();
+        if let Some(program) = program {
+            program.request_interrupt(callback, data);
+        }
+    }
+
     /// The program asks for a piece of `len` bytes. Whether it gets it; then it is counted as open.
     fn may_open(&self, len: usize) -> bool {
         let is_granted = self.may_hold(len) && open_for_program(len);
@@ -567,7 +625,7 @@ impl Share {
 
     fn may_hold(&self, len: usize) -> bool {
         let more = self.since.get() + len;
-        // V8 keeps its own limit for pages, until it has come to that once. For a large object it never does.
+        // V8 keeps its own limit for pages, but not for the request it has come to that for, and never for a large object.
         if self.known_bytes.get() + more > self.heap_bytes + HEAP_CUSHION {
             if self.account.is_over() {
                 if len <= PIECE {
@@ -696,7 +754,7 @@ impl Share {
         let held = self.measure(isolate);
         let bytes = held.bytes + self.known_code.get();
         // Machine code is not asked for, and V8 opens many pages while it collects. So this is where both are seen
-        // once V8 has no limit for them. Some of it may be garbage until all of that is collected.
+        // once V8 has come to its limit. Some of it may be garbage until all of that is collected.
         let most = self.heap_bytes + if is_full { 0 } else { HEAP_CUSHION };
         let is_past = self.is_past_limit.get() && bytes > most;
         // V8 asks for that once more now, and a program that is stopped first keeps its thread.
@@ -801,16 +859,6 @@ pub(crate) fn code_opened(start: usize, len: usize) -> bool {
     let share = unsafe { INSIDE.get().as_ref() };
     let program = share.map(|share| (&share.account.javascript, share.slot));
     code::opened(program, start, len)
-}
-
-/// The limit for V8 once it has come to its own. A table that grows needs its old size and twice that at the same
-/// time. V8 has to let that through, or the thread is lost: here it is counted, see [`Share::may_open`].
-pub(crate) fn limit_at_the_end(initial: usize) -> usize {
-    if cfg!(feature = "ptrcomp") {
-        RANGE_BYTES
-    } else {
-        initial + HEAP_CUSHION
-    }
 }
 
 /// See [`Share::enter`].
@@ -1451,7 +1499,49 @@ mod tests {
         assert!(program.account.is_over());
     }
 
-    /// V8 has no limit for pages once it has come to its own.
+    /// V8 also announces its end for what does not come here, such as machine code. The next piece has its own tries.
+    #[test]
+    fn an_end_that_was_not_for_a_piece_stops_nobody_later() {
+        if !is_alone("heap::tests::an_end_that_was_not_for_a_piece_stops_nobody_later") {
+            return;
+        }
+        let program = program();
+        assert!(!program.is_full(56 * MIB));
+        program.lift(56 * MIB, 56 * MIB);
+        program.lowered();
+        assert!(!program.may_open(200 * MIB));
+        assert!(!program.account.is_over());
+    }
+
+    #[test]
+    fn v8_has_no_limit_for_one_request_and_only_once_after_a_stop() {
+        if !is_alone("heap::tests::v8_has_no_limit_for_one_request_and_only_once_after_a_stop") {
+            return;
+        }
+        let program = program();
+        let limit = 56 * MIB + HEAP_CUSHION;
+        for _ in 0..2 {
+            assert_eq!(program.lift(56 * MIB, 56 * MIB), RANGE_BYTES);
+            assert_eq!(program.lowered(), Some(limit));
+            assert_eq!(program.lowered(), None);
+        }
+        // V8 sets none below what there is and a quarter more. So it is told until there is less.
+        program.lift(limit, 56 * MIB);
+        program.known_bytes.set(limit - PIECE);
+        assert_eq!(program.lowered(), Some(limit));
+        program.known_bytes.set(limit / 2);
+        assert_eq!(program.lowered(), Some(limit));
+        assert_eq!(program.lowered(), None);
+
+        program.account.stop();
+        program.known_bytes.set(limit);
+        assert_eq!(program.lift(limit, 56 * MIB), RANGE_BYTES);
+        assert_eq!(program.lowered(), Some(limit + AFTER_STOP));
+        let current = limit + AFTER_STOP;
+        assert_eq!(program.lift(current, 56 * MIB), current);
+    }
+
+    /// V8 has no limit for the request it has come to its own for.
     #[test]
     fn pages_count_against_the_limit() {
         if !is_alone("heap::tests::pages_count_against_the_limit") {

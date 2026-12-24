@@ -532,11 +532,12 @@ Whole numbers:
   default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
   of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
   at the same time: a `Map` of numbers has room for 4 million entries. A program that goes on adding to an object,
-  an array or a `Map` ends with `'memory'` too, and its process keeps running. That needs time:
+  an array or a `Map` ends with `'memory'` too, and its process keeps running. With a large `heapMiB` a bound of V8's own
+  can come first, such as 16 million entries for a `Map`: that is a `RangeError`, and the run goes on. The end needs time:
   V8 may collect all garbage of the full heap twice before the program sees that it is stopped, and if that takes
-  more than 5 seconds, the process ends. In our tests no process
-  was lost with a `heapMiB` of up to 1024, and some were with 2048. With about five times more work than
-  processors that was so up to 256, and some were lost with 512. If your programs need more, raise `heapMiB`.
+  more than 5 seconds, the process ends. In `'shared-process'` it is one second, see [Placement](#placement). In our
+  tests, all with 5 seconds, no process was lost with a `heapMiB` of up to 1024, and some were with 2048. With about
+  five times more work than processors that was so up to 256, and some were lost with 512. If your programs need more, raise `heapMiB`.
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one

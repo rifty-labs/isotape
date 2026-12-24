@@ -44,6 +44,16 @@ impl Watched {
         self.running.control.stop(Stop::Limit(Limit::Memory));
     }
 
+    /// V8 gets its limit back if it is done with what it had another for.
+    fn lower_limit(&self, isolate: &mut v8::Isolate) {
+        if let Some(limit) = self.share.lowered() {
+            // V8 has no other way to set a lower one.
+            isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+            let data = ptr::from_ref(self).cast_mut().cast();
+            isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        }
+    }
+
     /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
     pub(crate) fn hold(&self, len: usize) -> Option<Held> {
         self.array_buffers.hold(len)
@@ -205,8 +215,20 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     if watched.share.is_full(current) {
         watched.stop();
     }
-    // The same number each time, so a program cannot grow through repeated calls.
-    heap::limit_at_the_end(initial)
+    let limit = watched.share.lift(current, initial);
+    if limit > current {
+        watched.share.interrupt(lower_limit, data);
+    }
+    limit
+}
+
+/// V8 calls this between two steps of the program, so what it was at when it came to its limit is over.
+unsafe extern "C" fn lower_limit(isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: `data` is that of `near_heap_limit`, and only V8 calls this, as long as the isolate is there.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    // SAFETY: V8 passes the isolate that calls, on its own thread.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    watched.lower_limit(&mut isolate);
 }
 
 const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
@@ -240,7 +262,7 @@ unsafe extern "C" fn collecting(
 unsafe extern "C" fn collected(
     isolate: v8::UnsafeRawIsolatePtr,
     kind: v8::GCType,
-    _: v8::GCCallbackFlags,
+    flags: v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
     // SAFETY: as in `near_heap_limit`.
@@ -257,6 +279,12 @@ unsafe extern "C" fn collected(
             let handle = isolate.thread_safe_handle();
             handle.request_interrupt(collect_all, ptr::null_mut());
         }
+    }
+    // After V8 has come to its limit it collects garbage first, with this flag, and then makes what it came to it for.
+    // A call of its own code may go on for long after that, and no interrupt comes before its end.
+    let last_resort = v8::GCCallbackFlags::kGCCallbackFlagLastResort;
+    if flags & last_resort != last_resort {
+        watched.lower_limit(&mut isolate);
     }
     if is_full {
         watched.running.control.collection_ends();
