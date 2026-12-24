@@ -150,6 +150,7 @@ unsafe extern "C" {
     fn mach_thread_self() -> u32;
     fn host_get_special_port(host: u32, node: c_int, which: c_int, port: *mut u32) -> c_int;
     fn thread_policy_set(thread: u32, flavor: u32, policy: *const u32, len: u32) -> c_int;
+    fn _simple_asl_get_fd() -> c_int;
     fn _simple_asl_log(level: c_int, from: *const c_char, text: *const c_char);
 }
 
@@ -371,6 +372,15 @@ const ACTS: &[(&str, &str, Act)] = &[
                 ptr::null(),
             ))
         }
+    }),
+    ("own-descriptors", ERROR, |_, _| {
+        let mut list = [0_u8; 1024];
+        // SAFETY: the kernel writes at most the given size.
+        let bytes = unsafe {
+            let (this, into) = (libc::getpid(), list.as_mut_ptr().cast());
+            libc::proc_pidinfo(this, libc::PROC_PIDLISTFDS, 0, into, 1024)
+        };
+        check(if bytes == 0 { -1 } else { bytes })
     }),
     ("task-name", "Mach part", |_, args| {
         let mut name = 0;
@@ -619,6 +629,7 @@ fn it_cannot_read_or_change_others() {
         check_act(name, &[&victim.id]);
     }
     check_act("all-processes", &[]);
+    check_act("own-descriptors", &[]);
     victim.end().assert_ok("heard nothing\n");
 }
 
@@ -765,10 +776,11 @@ fn neighbours(_: &[String]) {
     assert_eq!(unsafe { libc::dup2(socket, 22) }, 22);
     // SAFETY: all are open, and nothing closes them.
     let closed = close(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
-    // The C library connects to the system's log.
-    // SAFETY: both texts end in zero.
-    unsafe { _simple_asl_log(3, c"isotape".as_ptr(), c"test".as_ptr()) };
     lock_after(closed);
+    // The C library has a connection to the system's log once in the life of a process. It was before the
+    // lock, so neither a thread nor `sandbox_init` could make it later: the number is there, and closed.
+    // SAFETY: takes nothing.
+    assert!(unsafe { _simple_asl_get_fd() } > 2);
     // Closing finds those too that can only be read from.
     // SAFETY: nothing here uses these numbers any more.
     let was_open = |fd: &c_int| unsafe { libc::close(*fd) } == 0;
@@ -778,7 +790,7 @@ fn neighbours(_: &[String]) {
     ));
 }
 
-/// Nor is a connection open that the C library made before the lock, or `sandbox_init` during it.
+/// Nor is the connection of the C library to the system's log open.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
 }
@@ -1123,7 +1135,8 @@ fn go_on_after_refusals() {
     }
 }
 
-/// Locks this process. A call that goes through and then waits for ever is named after a minute.
+/// Locks this process. What waits for ever is named: a call that goes through, or the lock itself. Something
+/// slow is not taken for it, as long as it makes one call in half a minute.
 fn lock_and_watch() {
     let closed = close(&[]);
     thread::spawn(|| {
@@ -1133,11 +1146,18 @@ fn lock_and_watch() {
             libc::sigfillset(&mut all);
             libc::pthread_sigmask(libc::SIG_BLOCK, &all, ptr::null_mut());
         }
-        thread::sleep(std::time::Duration::from_secs(60));
-        let number = TRYING.load(Ordering::Relaxed).cast_signed();
-        say(&format!(
-            "call {number} went through and does not come back"
-        ));
+        let mut before = None;
+        let stuck = loop {
+            thread::sleep(std::time::Duration::from_secs(30));
+            let now = TRYING.load(Ordering::Relaxed).cast_signed();
+            if before.replace(now) == Some(now) {
+                break now;
+            }
+        };
+        say(&match stuck {
+            0 => "the lock does not come back".into(),
+            call => format!("call {call} went through and does not come back"),
+        });
         // SAFETY: ends the process.
         unsafe { libc::_exit(1) };
     });
@@ -1284,6 +1304,8 @@ fn every_mach_call(args: &[String]) {
         }
     }
     let before = REFUSED.load(Ordering::Relaxed);
+    // They all go by `mach_msg2_trap`.
+    TRYING.store(47_u64.wrapping_neg(), Ordering::Relaxed);
     let answers = forbidden_routines();
     let refused = REFUSED.load(Ordering::Relaxed) - before;
     if locked {

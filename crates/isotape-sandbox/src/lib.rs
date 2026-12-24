@@ -52,7 +52,7 @@
 //! 4. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
 //!    covers them. Isolates and more threads can be made later.
 //! 5. Read what has to come from disk, such as a stored snapshot. Close what you open: the lock
-//!    does not, and an owned process could go on using it.
+//!    does not, but for sockets on macOS, and an owned process could go on using it.
 //! 6. Call [`lock_down`], on the main thread.
 //! 7. Only now greet the service, and read from it only after that. Guest code it has sent already waits
 //!    in the pipe, so no guest byte is in the process before the lock. If the greeting cannot be written,
@@ -181,7 +181,7 @@
 //!
 //! It costs once per process. [`close_inherited`]: one question for the number of threads, one for the
 //! open descriptors and one call to close each that is not kept, and two lists of the rights, with a few
-//! calls for each. The lock: compiling the rules, two lists of the open descriptors, a list of the rights
+//! calls for each. The lock: compiling the rules, a list of the open descriptors, one connection to the system's log, a list of the rights
 //! again, one thread. After that the kernel looks at its rules before each system call.
 
 #[cfg(any(
@@ -263,7 +263,8 @@ pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavail
 /// (`getenv`). Reading variables stays possible and finds none, on macOS only `TZ=UTC`.
 ///
 /// Nothing reads or changes the environment on another thread during the call. On macOS nothing uses a socket
-/// that was opened since [`close_inherited`], not even to close it: the call closes them.
+/// that was opened since [`close_inherited`], not even to close it: the call closes them. The descriptors that
+/// were kept are still open: another socket with the number of one would stay open.
 ///
 /// The process has no io_uring, no shared mapping of a file that was opened for writing, and no
 /// thread with its own table of descriptors. The lock would not cover them; see "When to call

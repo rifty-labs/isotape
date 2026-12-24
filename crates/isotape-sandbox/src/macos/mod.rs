@@ -12,6 +12,7 @@ use crate::Unavailable;
 unsafe extern "C" {
     fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
     fn tzset();
+    fn _simple_asl_get_fd() -> c_int;
     static mut bootstrap_port: libc::mach_port_t;
     static mut environ: *const *const c_char;
     fn _NSGetArgc() -> *mut c_int;
@@ -120,10 +121,15 @@ pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<(), Unavailable> {
     }
     report::install().map_err(failed("a handler for SIGSYS"))?;
     // The C library connects to the system's log when it first has a complaint, and leaves the connection
-    // open. An owned process could write to it.
-    // SAFETY: the caller promises that nobody uses another socket. The library goes on using the number, but
-    // only to send, and the profile answers that with an error.
-    unsafe { close_other_sockets(kept) }.map_err(failed("to list the open descriptors"))?;
+    // open. An owned process could write to it. The library connects only once, so it does that here, before
+    // the sockets are closed: a complaint of a thread or of `sandbox_init` after that makes no new one.
+    // SAFETY: the first takes nothing. The caller promises that nobody uses another socket. The library goes
+    // on using the number, but only to send, and the profile answers that with an error.
+    unsafe {
+        _simple_asl_get_fd();
+        close_other_sockets(kept)
+    }
+    .map_err(failed("to list the open descriptors"))?;
     install_profile()?;
 
     // SAFETY: the caller promises that nobody else uses the environment.
