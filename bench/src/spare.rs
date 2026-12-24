@@ -221,7 +221,8 @@ pub fn serve(id: &str, on: &str, callers: &str, pauses: &str) -> Result<(), Stri
     let took = sys::now() - started;
     has_spare();
     let after = counts();
-    let on_the_way = |counts: Counts| counts.isolates - counts.isolates_ahead;
+    // Each has one context. The isolates that only make V8 give back memory have none.
+    let on_the_way = |counts: Counts| counts.contexts - counts.contexts_ahead;
     let runs = times.len() as f64;
     let measured = Measured {
         to_result: median(&times),
