@@ -37,6 +37,30 @@ jobs:
       - run: cargo clippy --locked --all-targets --features isotape-worker/unlocked-for-tests -- -D warnings -D clippy::undocumented_unsafe_blocks
       # The feature adds a program for tests where isotape has no sandbox. Here it has to take the lock like the other.
       - run: cargo test --locked --features isotape-worker/unlocked-for-tests
+      - name: The fuzz targets build
+        run: cargo check --locked --manifest-path crates/isotape-protocol/fuzz/Cargo.toml
+      # Looks at no time: that is measured apart, on a quiet machine.
+      - name: The bench harness compiles, and its scenarios run once
+        run: |
+          cargo clippy --locked -p isotape-bench --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+          cargo test --locked -p isotape-bench
+          cargo run --locked -p isotape-bench -- check
+      # The bench measures this build too, and no other test makes it. It has a V8 of its own.
+      - name: And without pointer compression
+        env:
+          RUSTY_V8_ARCHIVE_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+        run: cargo run --locked --no-default-features -p isotape-bench -- check
+
+  # Apart from the job above, because the two together take longer than one may: most of this is the build.
+  rust-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
       # How deep a stack is depends on the compiler. A lost program has made a release build stand
       # still for ever where a debug build did not.
       - name: What loses programs, in a release build too
@@ -46,22 +70,6 @@ jobs:
         run: |
           test -x target/release/isotape-worker
           test ! -e target/release/isotape-worker-unlocked
-      - name: The fuzz targets build
-        run: cargo check --locked --manifest-path crates/isotape-protocol/fuzz/Cargo.toml
-      # Looks at no time: that is measured apart, on a quiet machine.
-      - name: The bench harness compiles, and its scenarios run once
-        run: |
-          cargo clippy --locked -p isotape-bench --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
-          cargo test --locked -p isotape-bench
-          cargo build --locked -p isotape-worker
-          cargo run --locked -p isotape-bench -- check
-      # The bench measures this build too, and no other test makes it. It has a V8 of its own.
-      - name: And without pointer compression
-        env:
-          RUSTY_V8_ARCHIVE_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
-        run: |
-          cargo build --locked --no-default-features -p isotape-worker --features isotape-worker/uncounted-for-bench
-          cargo run --locked --no-default-features -p isotape-bench -- check
 
   # The oldest C library the worker is for, glibc 2.28. An old one opens other files and makes other system calls,
   # and the sandbox ends a process for what it does not know.

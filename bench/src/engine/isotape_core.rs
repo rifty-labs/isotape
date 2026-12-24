@@ -1,7 +1,7 @@
 //! isotape's core, called from Rust as a consumer would.
 
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use isotape_core::{
     Input, KeptText, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
@@ -91,7 +91,7 @@ impl Side for IsotapeCore {
         }
     }
 
-    fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Instant>) {
+    fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Duration>) {
         let (end, ended) = mpsc::channel();
         drop(isotape_core::start(program(), End(end)).expect("the program can start"));
         let body = ended.recv().expect("every run has an end");
