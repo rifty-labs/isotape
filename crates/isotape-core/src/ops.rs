@@ -243,6 +243,7 @@ pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
 
 /// V8 takes memory for each waiter, and holds a lock of the whole process meanwhile. It needs that lock to
 /// stop any program. If a program were lost for want of that memory, no limit would hold for the others.
+/// `Atomics.wait` takes a fixed amount there, and gets it: see `WAITER` in malloc.rs.
 /// What has to be there before it can be opened: <https://github.com/rifty-labs/isotape/issues/12>
 fn close_wait_async(scope: Scope<'_, '_, '_>) -> Option<()> {
     let native = natives().iter().find(|native| native.global == "Atomics")?;

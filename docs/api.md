@@ -227,7 +227,7 @@ await isotape.close();
   - Only if the program came to its own end, with a result or an error. If a limit, a cancel or a crash ended it, each
     of these calls may have started or not.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
-  host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
+  host call or work of V8's own (compiling WebAssembly) is pending.
   It does not wait for the wall limit.
 - **No default export** ends the run with status `'error'`.
 - **Unhandled errors.** An exception that leaves a callback of a timer or of `queueMicrotask`, or a
