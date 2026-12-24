@@ -893,7 +893,8 @@ next `input`.
   when the 10 seconds began.
   **Once the 10 seconds have begun, their end never moves:** no run that comes, ends or is cancelled later, and
   nothing a program does, puts it off or takes it back. isotape looks about once a second, so the process ends
-  within about two seconds after that, and a run that finishes before it does still counts. So no tenant can
+  within about two seconds after that, unless the [starter](#life-cycle) is late, and a run that finishes before it
+  does still counts. So no tenant can
   wear out one process after another and hold all places with a long run in each. Who gets the places is still a
   matter of turns, and a new process has to start, so others may wait longer than that.
   isotape does not foresee who gets which place. It counts the tenants ahead in line, but for those with a
