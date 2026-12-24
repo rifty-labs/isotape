@@ -648,17 +648,6 @@ fn a_service_of_another_release_is_refused() {
     }
 }
 
-/// A loud error until it works.
-#[test]
-fn what_does_not_work_yet_says_so() {
-    let mut service = Service::new();
-    service.send(7, 1, &[0; 10]);
-    service.end().assert_said(
-        1,
-        "not-supported: this version cannot take the message `bytes`",
-    );
-}
-
 #[test]
 fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
     let mut service = Service::new();

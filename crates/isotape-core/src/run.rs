@@ -1,13 +1,14 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
+use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
 
 use crate::clock::{self, Clock};
-use crate::codec::{self, Maker, NoRoom};
+use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
@@ -16,7 +17,6 @@ use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
-use crate::shared_bytes::Shared;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 use crate::timers::{Callback, Timers};
@@ -229,7 +229,7 @@ pub(crate) const SMALL: usize = 512;
 
 /// The whole life of a run. `program` goes before `running`, and with that the outlet: whoever sees the
 /// outlet go knows that nothing of the program is left.
-fn on_thread(running: Arc<Running>, program: Program) {
+fn on_thread(running: Arc<Running>, mut program: Program) {
     let least = program.snapshot.as_ref().map(Snapshot::least_limits);
     if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
         // V8 ends the process if there is no room for a state, so that must not be tried.
@@ -243,7 +243,7 @@ fn on_thread(running: Arc<Running>, program: Program) {
     };
     isolate::guarded(&running, || {
         let mut isolate = RunIsolate::new(&program, running.clone());
-        let ended = in_isolate(&mut isolate.isolate, &program, &running);
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -255,7 +255,7 @@ fn on_thread(running: Arc<Running>, program: Program) {
 /// The message `ended`. `None` if the run was given up meanwhile.
 fn in_isolate(
     isolate: &mut v8::Isolate,
-    program: &Program,
+    program: &mut Program,
     running: &Arc<Running>,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
@@ -280,10 +280,14 @@ fn in_isolate(
             .get_current_context()
             .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
     }
-    scope.set_slot(Shared::new(&program.shared_bytes));
     scope.set_slot(Modules::new(&program.modules));
     let mut body = Vec::with_capacity(SMALL);
-    let input = program.input.value().read(&mut Maker { scope, control });
+    // Let go of here: it holds all shared bytes there were when it came.
+    let input = program.input.take();
+    let input = match input {
+        Some(input) => input.read(scope, control),
+        None => Ok(v8::undefined(scope).into()),
+    };
     let input = match input {
         Ok(input) => Some(input),
         Err(DecodeError::Violation(violation)) => running.outlet.broken(violation),
@@ -291,6 +295,16 @@ fn in_isolate(
             running.outlet.broken(Violation::UnknownObject)
         }
         Err(DecodeError::Sink(NoRoom::Heap | NoRoom::Buffers)) => None,
+        Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
+            let finish = control.finish()?;
+            let why = GuestError::ours("Error", unmappable("the input", &error));
+            let outcome = match finish.stopped {
+                Some(_) => no_result(&finish),
+                None => Outcome::Error(why.as_text()),
+            };
+            running.complete(Ended::other(&mut body, outcome), &finish);
+            return Some(body);
+        }
     };
     let arguments = input.and_then(|input| Some((input, host::install(scope, program, running)?)));
     let started = arguments.and_then(|arguments| Some((arguments, control.attach(handle)?)));
@@ -337,6 +351,14 @@ fn in_isolate(
     };
     running.complete(ended, &finish);
     Some(body)
+}
+
+/// `place` is where the program would have found them.
+pub(crate) fn unmappable(place: &str, error: &io::Error) -> String {
+    format!(
+        "The system could not give the program the shared bytes in {place}: {error}. Too many of them \
+         may be in use at once."
+    )
 }
 
 /// Why there is no value.
