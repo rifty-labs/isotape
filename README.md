@@ -245,21 +245,24 @@ Nothing else in your code changes between the two.
 
 In both placements a program cannot:
 
-- run in your service's process, or crash it;
+- run in your service's process;
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
-  release) and the shared bytes you give it;
+  release) and the shared bytes you give it. The process around it can take more memory, and isotape
+  [does not bound that yet](docs/api.md#limits): for hostile code, give your service a memory limit of its own, such as
+  that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
+  service too;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
 - call anything of yours but the functions in `host`;
 - change what another run sees: globals, prepared environments and shared bytes are private to each run.
 
-What a serious bug in V8 could still do depends on the placement:
+What a serious bug in V8 could still do depends on the placement. [Such bugs are common](#when-v8-has-a-hole):
 
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | not directly, but it can use up the memory of the machine; on a Mac it can also hide that from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
+| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
@@ -271,6 +274,34 @@ What isotape does **not** protect against:
   start, and how often a program may call your functions, is yours to decide.
 - **Bugs in the operating system's kernel, and all processor side channels.** If you need a barrier against
   those, run the whole service in a virtual machine per customer.
+
+## When V8 has a hole
+
+Holes are found in V8 again and again, and Chrome gets the fix first. isotape takes V8 ready-built from the
+[`v8` crate](https://crates.io/crates/v8). We follow its newest version, but the V8 in it is behind Chrome: by weeks, and at
+times by months. Even for the same version of V8, Chrome has fixes that the newest crate does not. They are public by then.
+So expect that somebody knows a hole that is still open here.
+
+That is why V8 is not the only barrier. Behind it stand two more:
+
+- **A process for each tenant**, with `'process-per-tenant'`. A program that breaks out of V8 is then in a process that
+  runs nothing of any other tenant. It has that tenant's own runs, and can call the functions you gave them.
+- **A lock on system calls**, in both placements. Whoever has taken over the process still cannot open files or network
+  connections, or start programs. But isotape's limits on memory and processor time no longer hold for them. Until the
+  process ends they can use up both, call the functions you gave the programs, and look for a hole in the operating
+  system. isotape checks what such a process sends to your service. [On macOS](docs/api.md#macos) this lock is weaker.
+
+**With `'shared-process'` the first one is missing.** The lock still guards your service and your machine, but between
+one tenant and the next there is only V8, with the holes that are open in it that day. Do not choose it for code of
+strangers.
+
+A scheduled job looks once a day for a new version of the crate and opens
+[an issue](https://github.com/rifty-labs/isotape/issues?q=is%3Aissue+in%3Atitle+V8+author%3Aapp%2Fgithub-actions), and
+another one when there has been no new V8 for 30 days. Bringing a new one in goes before other work, and it reaches you with
+the next version of isotape, so install those soon. To see which V8 you have, start the worker
+with `--version`: it is the file `isotape-worker` in the package `@isotape/linux-x64-gnu` or `@isotape/darwin-arm64`, which
+your package manager has installed beside `isotape`. [A new V8](docs/v8-bump.md) says how to compare that with the one in
+Chrome.
 
 ## More
 

@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { faults, noticeFile, noticesInFiles, readV8Notices, thirdPartyNotices } from "../src/licences.ts";
-import { newer, versionInLock } from "../src/new-v8.ts";
+import { newer, standstill, versionInLock } from "../src/new-v8.ts";
 import { REPOSITORY } from "../src/version.ts";
 
 const notices = { version: "1.0.0", inside: [{ name: "A", folders: ["third_party/a"], licence: "MIT", texts: [] }], outside: { "third_party/b": "tests" } };
@@ -52,6 +52,21 @@ test("a new v8 crate: by number and not by date, no withdrawn one, no preview", 
   assert.equal(newer("158.1.0", [release("152.3.0"), release("158.1.0")]), undefined);
   assert.equal(newer("158.1.0", [release("158.9.0"), release("158.10.0"), release("9.0.0")])?.num, "158.10.0");
   assert.equal(newer("158.1.0", [release("159.0.0", true), release("160.0.0-rc.1")]), undefined);
+});
+
+test("a V8 that stands still is noticed, also when new crates come out with the same one", async () => {
+  // From crates.io, 2026.
+  const crates: Readonly<Record<string, readonly [date: string, v8: string]>> = {
+    "152.2.0": ["2026-08-20T18:00:00Z", "15.2.124.1"],
+    "152.1.0": ["2026-08-08T00:00:00Z", "15.2.124.1"],
+    "152.0.0": ["2026-08-01T14:00:00Z", "15.2.124.1"],
+    "150.4.0": ["2026-07-26T00:00:00Z", "15.0.245.2"],
+  };
+  const releases = Object.entries(crates).map(([num, [created_at]]) => ({ num, yanked: false, created_at }));
+  const on = (day: string) => standstill(releases, async (num) => crates[num]![1], new Date(`${day}T12:00:00Z`));
+  assert.equal(await on("2026-08-31"), undefined);
+  // The newest crate is 13 days old, its V8 is not.
+  assert.deepEqual(await on("2026-09-02"), { v8: "15.2.124.1", since: "2026-08-01" });
 });
 
 // With the real sources: each of these was missing once. release-files.ts cannot see that, it makes the same text again.

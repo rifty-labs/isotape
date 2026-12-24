@@ -80,7 +80,7 @@ export interface IsotapeOptions {
 - **Memory to plan for.** Programs hold at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32 ×
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
   worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
-  with their compiled forms up to five times the size of the texts, and those of the runs at work; for each tenant one
+  with their compiled forms up to five times the space the texts count for, and those of the runs at work; for each tenant one
   run that has ended, whose heap and buffers stay until its compiled forms are made; the output a run has collected, up to
   `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
@@ -230,7 +230,7 @@ await isotape.close();
   - Only if the program came to its own end, with a result or an error. If a limit, a cancel or a crash ended it, each
     of these calls may have started or not.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
-  host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
+  host call or work of V8's own (compiling WebAssembly) is pending.
   It does not wait for the wall limit.
 - **No default export** ends the run with status `'error'`.
 - **Unhandled errors.** An exception that leaves a callback of a timer or of `queueMicrotask`, or a
@@ -437,11 +437,11 @@ call open and wait for the time to run out. Do not bill anybody on them.
   quick. And one that was called but had not begun is named.
 - `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
   others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
-  then the same in words. `out-of-memory` is also a program
-  that took too much working memory. One that filled its heap can be behind the first and the last. No text of a program is
-  in it. If V8 found an error in itself, the line has none of these names: it says `V8 failed a check of its own` or
-  `V8 says`, and then V8's own words. And a program that broke V8 can write a line of its own, so it is cut to 300
-  characters, and any that is not plain ASCII becomes `?`.
+  then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
+  the process together, and then the program may have held little itself. One that filled its heap can be behind
+  the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
+  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. And a program that
+  broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 
 ## Limits
 
@@ -541,7 +541,8 @@ Whole numbers:
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
   isotape does not bound this yet. If you run hostile code, give the service a memory limit of its own, such
-  as that of a container.
+  as that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
+  service too, so let something start it again.
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`.
@@ -554,10 +555,8 @@ Whole numbers:
   256 MiB, isotape replaces the process; for the runs in it
   see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
   576 inside one of V8's functions.
-- V8 also holds memory that is not counted. A process that grows far
-  past the limits of its runs is ended. If it had only one run since it started, that run reports
-  `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
-  `'lost'`.
+- V8 also holds memory that is not counted, and isotape has no limit yet for the memory of a whole process. What is
+  said above about a memory limit for your service goes for this too.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
@@ -870,12 +869,13 @@ none is made. A run that begins before the form is ready compiles too.
 
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
-| `run({ tenant, code })` | isolate, heap, globals | the source and its compiled form | no data; by time, which functions were called |
+| `run({ tenant, code })` | isolate, heap, globals | the source and its compiled form | no data; by time, some of what was done |
 | the same with `environment` | isolate, heap, globals, a private copy of the prepared state | the same, and the prepared state | the same |
 
-No variable, object or value of a run is there for the next one. But a function that has to be compiled takes longer at
-its first call. So a program that measures time can tell which of **its own** functions had been called when its
-compiled form was made, by a run of the same tenant with the same source. If that must stay secret, for example because
+No variable, object or value of a run is there for the next one. But the compiled form has what V8 worked out about the
+program's functions in the run it was made after, and what is in it takes less time the next time. So a program that
+measures time can tell some of what a run of the same tenant with the same source did: which functions it called, in
+which of them it read the `stack` of an error, and maybe more of this kind. If that must stay secret, for example because
 the runs work for different people, give each of them a `tenant` of their own.
 
 Runs of one tenant share a process, so a program that breaks V8 itself could reach later runs of **the same tenant**.
@@ -889,7 +889,7 @@ next `input`.
 |---|---|---|
 | Who shares a worker process | runs with the same `tenant` | all runs |
 | Between tenants stands | the operating system's process boundary, and the isolate | the isolate only |
-| A security hole in V8 | exposes only that tenant's own runs | can expose every tenant's data in the process, call your functions and forge results in their name |
+| A security hole in V8 | exposes only that tenant's own runs, but none of isotape's limits on memory and processor time holds for their process any more | can expose every tenant's data in the process, call your functions and forge results in their name |
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
 | [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
@@ -903,6 +903,9 @@ next `input`.
   [weaker](#macos) than on Linux. Also, code that has broken out of V8 can use up the memory of a Mac: it can hide it from
   the [last resort](#macos) there. On Linux a memory limit of your container stops that. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
+- **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** V8 always has
+  holes, also published ones that [isotape does not have the fix for yet](../README.md#when-v8-has-a-hole). It suits programs
+  you would also run side by side in one process of your own: your own team's rules, or one customer per service instance.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
@@ -927,8 +930,6 @@ next `input`.
   process at work that still takes their runs, and also one that waits for its own runs to end. So a process may
   have to go although the run that waits would have had a place in time without it, even if its tenant has an
   idle process. Nobody's runs are ended if only the next one of the same tenant waits.
-- `'shared-process'` suits programs you would also run side by side in one process of your own: your
-  own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant

@@ -253,11 +253,14 @@ fn compile_once<'s>(
 static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Forms are made only if no more than this is on the heap, without the area for small new objects, which has
-/// [16 MiB](crate::Limits::young_heap_bytes) at most. V8 cannot be stopped while it makes a form, and neither the length
-/// of the text nor the time of the run says how long that takes: a text of 28 KB can give its functions names of a
-/// million parts, which is quickly done, and V8 writes each part. But it writes only what is on the heap, and each object
-/// once for a form. (One string is a part of the text there and written in full: the address of a source map.) So this bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is, not
-/// what the program added: a form can get to strings that were there before, in a state or an input.
+/// [16 MiB](crate::Limits::young_heap_bytes) at most. V8 cannot be stopped while it makes a form, and neither the
+/// length of the text nor the time of the run says how long that takes: a text of 28 KB can give its functions names
+/// of a million parts, which is quickly done, and V8 writes each part.
+///
+/// But it writes each object once for a form, and no larger than it is on the heap. There is one exception: the
+/// address of a source map is a part of the text there and written in full. It is no longer than the text, which is on
+/// the heap too. So this bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is,
+/// not what the program added: a form can get to strings that were there before, in a state or an input.
 ///
 /// Modules can share such strings, and each form has its own copy. So once the forms made after one run have more than
 /// this together, no other is made.
