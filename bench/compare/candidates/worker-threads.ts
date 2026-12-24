@@ -2,6 +2,8 @@ import { Worker } from "node:worker_threads";
 import type { Candidate } from "../candidate.ts";
 import { HEAP_MIB } from "../work.ts";
 
+const INSIDE = new URL("../inside/worker.cjs", import.meta.url);
+
 type Message = { started: true } | { value: unknown } | { failed: string } | { call: number; name: string; with: unknown };
 
 /**
@@ -12,7 +14,7 @@ type Message = { started: true } | { value: unknown } | { failed: string } | { c
 export const open = (): Candidate => ({
   run: ({ program, input, host, timeMs }) =>
     new Promise((resolve, reject) => {
-      const worker = new Worker(new URL("../inside/worker.cjs", import.meta.url), {
+      const worker = new Worker(INSIDE, {
         workerData: { program, input, host: Object.keys(host) },
         resourceLimits: { maxOldGenerationSizeMb: HEAP_MIB },
         env: {},
