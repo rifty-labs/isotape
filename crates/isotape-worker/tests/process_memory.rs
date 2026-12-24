@@ -12,7 +12,7 @@ mod service;
 use std::collections::HashMap;
 
 use service::hostile::{NEXT, NEXT_RESULT};
-use service::{Call, Ended, Job, Message, Model, Service, command};
+use service::{Call, Ended, Job, LONG, Message, Model, Service, command};
 
 fn job(tenant: u32, code: &str) -> Job<'_> {
     Job {
@@ -79,11 +79,16 @@ fn sizes(sizes: &[f64]) -> Model {
     Model::Array(sizes.iter().map(|size| Model::Number(*size)).collect())
 }
 
-/// A worker in which 128 MiB need no explanation. The option takes the room for machine code too, 512 MiB, and there is
-/// next to none here.
+/// A worker in which 128 MiB need no explanation. The option takes the room for machine code too, and there is next to none
+/// here.
 fn with_little_room() -> Service {
+    let machine_code = if cfg!(target_arch = "aarch64") {
+        256
+    } else {
+        512
+    };
     let mut command = command();
-    command.args(["--mark", "-384"]);
+    command.args(["--mark", &(128 - machine_code).to_string()]);
     let mut service = Service::with(command);
     let first = service.next();
     assert!(matches!(first, Message::Hello), "{first:?}");
@@ -267,8 +272,8 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
     let mut start = |tenant, code, input| {
         let run = service.start(&Job {
             input: Model::Number(input),
-            // If nobody has to go, they end by this.
-            wall_ms: 60_000,
+            // If nobody has to go, a holder ends by this, and the neighbour does not.
+            wall_ms: if tenant == 1 { 60_000 } else { LONG },
             ..job(tenant, code)
         });
         (run, service.call_of(run))
@@ -303,6 +308,11 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
     }
     for (run, _) in &leavers {
         ended[run].assert_value("\"done\"");
+    }
+    for (run, end) in &ended {
+        if !leavers.iter().any(|(leaver, _)| leaver == run) {
+            end.assert_limit("process-memory");
+        }
     }
     assert_eq!(worn_out, [1]);
     service.answer(&neighbours, &Model::Undefined);
