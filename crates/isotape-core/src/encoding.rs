@@ -3,7 +3,7 @@
 //! What a decoder remembers between two calls is one small number in the object itself. So a decoder
 //! can be stored in a snapshot like any object.
 
-use crate::ops::throw;
+use crate::ops::{is_stopped, throw};
 
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
@@ -72,12 +72,9 @@ impl Decoder {
         };
     }
 
-    /// Splits `bytes` before the first character whose end is missing.
-    fn hold_back<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
-        let (whole, rest) = bytes.split_at(bytes.len() - unfinished(bytes));
+    fn hold_back(&mut self, rest: &[u8]) {
         self.pending[..rest.len()].copy_from_slice(rest);
         self.pending_count = rest.len();
-        whole
     }
 }
 
@@ -116,20 +113,17 @@ pub(crate) fn new_decoder(
         let Some(name) = encoding.to_string(scope) else {
             return;
         };
-        let name = crate::guest_error::cut(scope, name, 100);
-        let spaces = ['\t', '\n', '\x0c', '\r', ' '];
-        let known = [
-            "unicode-1-1-utf-8",
-            "unicode11utf8",
-            "unicode20utf8",
-            "utf-8",
-            "utf8",
-            "x-unicode20utf8",
-        ];
-        let wanted = name.trim_matches(spaces).to_ascii_lowercase();
-        if !known.contains(&wanted.as_str()) {
-            let message = format!("TextDecoder knows only UTF-8, not \"{name}\"");
-            return throw(scope, v8::Exception::range_error, &message);
+        match is_utf8(scope, name) {
+            Some(true) => {}
+            Some(false) => {
+                const LONGEST: usize = 100;
+                let more = if name.length() > LONGEST { "..." } else { "" };
+                let name = crate::guest_error::cut(scope, name, LONGEST);
+                let message = format!("TextDecoder knows only UTF-8, not \"{name}{more}\"");
+                return throw(scope, v8::Exception::range_error, &message);
+            }
+            // V8 goes on with the end of the program.
+            None => return,
         }
     }
     let Some(fatal) = option(scope, args.get(1), "fatal") else {
@@ -144,6 +138,40 @@ pub(crate) fn new_decoder(
         ..Decoder::default()
     };
     decoder.keep(scope, args.this());
+}
+
+/// Whether the label of an encoding is one of UTF-8. `None` if the program was stopped: a label may have
+/// any number of spaces around it.
+fn is_utf8(scope: &v8::PinScope<'_, '_>, label: v8::Local<v8::String>) -> Option<bool> {
+    const KNOWN: [&str; 6] = [
+        "unicode-1-1-utf-8",
+        "unicode11utf8",
+        "unicode20utf8",
+        "utf-8",
+        "utf8",
+        "x-unicode20utf8",
+    ];
+    let longest = KNOWN.map(str::len).into_iter().max().unwrap_or(0);
+    let mut wanted = String::new();
+    let mut has_ended = false;
+    let mut units = [0; 4096];
+    for start in (0..label.length()).step_by(units.len()) {
+        if is_stopped(scope) {
+            return None;
+        }
+        let units = &mut units[..(label.length() - start).min(4096)];
+        label.write_v2(scope, start as u32, units, v8::WriteFlags::empty());
+        for &unit in &*units {
+            match u8::try_from(unit) {
+                Ok(b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') => has_ended = !wanted.is_empty(),
+                Ok(byte) if byte.is_ascii() && !has_ended && wanted.len() < longest => {
+                    wanted.push(byte.to_ascii_lowercase().into());
+                }
+                _ => return Some(false),
+            }
+        }
+    }
+    Some(KNOWN.contains(&&*wanted))
 }
 
 /// A yes or no in an object of options. `None` if asking for it threw.
@@ -347,21 +375,34 @@ fn decode_all<'s>(
         {
             return Err(NoText::Stopped);
         }
-        let piece;
-        (piece, bytes) = bytes.split_at(bytes.len().min(PIECE));
-        let last = bytes.is_empty();
+        // What an earlier call held back is put before a small piece, so that little is copied.
+        let size = if decoder.pending_count == 0 {
+            PIECE
+        } else {
+            64
+        };
+        let (piece, after) = bytes.split_at(bytes.len().min(size));
+        let last = after.is_empty();
         let joined;
-        let piece = if decoder.pending_count == 0 {
+        let text_bytes = if decoder.pending_count == 0 {
             piece
         } else {
             joined = [&decoder.pending[..decoder.pending_count], piece].concat();
             &joined
         };
-        let mut whole = if last && !stream {
-            piece
+        let count = if last && !stream {
+            0
         } else {
-            decoder.hold_back(piece)
+            unfinished(text_bytes)
         };
+        let (mut whole, rest) = text_bytes.split_at(text_bytes.len() - count);
+        if last {
+            decoder.hold_back(rest);
+        } else {
+            // It is the end of `piece`, which is longer than any character: the next piece begins there.
+            decoder.hold_back(&[]);
+            bytes = &bytes[piece.len() - count..];
+        }
         if !whole.is_empty() && !decoder.begun {
             decoder.begun = true;
             if !decoder.ignore_bom {
