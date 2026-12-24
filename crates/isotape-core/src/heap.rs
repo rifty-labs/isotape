@@ -105,6 +105,8 @@ struct Heap {
     /// In no order; each has its turn. Grows in [`with_a_place`] only.
     queue: Vec<Place>,
     next_turn: u64,
+    /// How often [`give_up`] was called.
+    given_up: u64,
 }
 
 impl Heap {
@@ -154,6 +156,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     leaving: Leaving::No,
     queue: Vec::new(),
     next_turn: 0,
+    given_up: 0,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -262,6 +265,14 @@ pub(crate) fn wake() {
     drop(heap);
 }
 
+/// Drops an isolate that is no run's. V8 keeps some of its pages, and they were nobody's before, too. So a run that has
+/// emptied V8's store before that, or just now, could not see that it is worth doing again. Runs that wait hear of it here.
+pub(crate) fn give_up<T>(isolate: T) {
+    drop(isolate);
+    lock().given_up += 1;
+    CHANGED.notify_all();
+}
+
 /// What an isolate holds that has started from a snapshot, before its program begins.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Held {
@@ -326,16 +337,18 @@ impl Claim {
 
     /// Waits until runs that have ended gave back enough, and programs what they have beyond their shares.
     /// `None` if the process is about to end, or if `is_cancelled` says so; see [`wake`]. `let_go` gives back what the
-    /// thread of the run has and can do without. It comes before all else that makes room.
+    /// thread of the run has and can do without. It comes before all else that makes room, and before the run waits: others
+    /// may need that room, and cannot ask for it.
     pub(crate) fn take(
         &self,
         account: &Arc<Account>,
         is_cancelled: impl Fn() -> bool,
-        mut let_go: impl FnMut(),
+        let_go: impl FnOnce(),
     ) -> Option<Rc<Share>> {
         let addresses = self.place.needs;
-        // What was nobody's when the run had tried all it can to make that less.
-        let mut left = None;
+        let mut let_go = Some(let_go);
+        // What was nobody's when the run had tried all it can to make that less, and `given_up` before it did.
+        let mut tried = None;
         let mut heap = lock();
         loop {
             if heap.leaving == Leaving::Said || is_cancelled() {
@@ -345,15 +358,22 @@ impl Claim {
                 CHANGED.notify_all();
                 return None;
             }
-            if heap.may_begin(self.place) {
-                if !heap.is_short(addresses) {
-                    break;
-                }
-                if left != Some(nobodys()) {
+            let may_begin = heap.may_begin(self.place);
+            if may_begin && !heap.is_short(addresses) {
+                break;
+            }
+            if let Some(let_go) = let_go.take() {
+                drop(heap);
+                let_go();
+                heap = lock();
+                continue;
+            }
+            if may_begin {
+                let given_up = heap.given_up;
+                if tried != Some((nobodys(), given_up)) {
                     drop(heap);
-                    let_go();
                     make_room(addresses);
-                    left = Some(nobodys());
+                    tried = Some((nobodys(), given_up));
                     // Anything may have changed meanwhile.
                     heap = lock();
                     continue;
@@ -1158,6 +1178,8 @@ pub(crate) fn empty_the_store() {
             .memory_pressure_notification(v8::MemoryPressureLevel::Critical);
     });
     INSIDE.set(program);
+    #[cfg(all(test, feature = "ptrcomp"))]
+    tests::the_store_is_empty();
 }
 
 #[cfg(all(test, feature = "ptrcomp"))]
@@ -1168,6 +1190,17 @@ mod tests {
 
     use super::*;
     use crate::run::tests::is_alone;
+
+    thread_local! {
+        /// What happens on this thread when it has emptied V8's store the next time.
+        static THEN: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn the_store_is_empty() {
+        if let Some(then) = THEN.take() {
+            then();
+        }
+    }
 
     /// The share of a run that does not count as accepted any more.
     fn share(heap_bytes: usize, held: Held) -> Rc<Share> {
@@ -1279,6 +1312,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(crate::counts().isolates, 1);
+        assert_eq!(lock().given_up, 1, "runs that wait have to hear of it");
     }
 
     /// Every step that is open is charged to one share or to nobody.
@@ -1492,21 +1526,21 @@ mod tests {
         });
     }
 
-    /// The run has emptied V8's store while the isolate was still there, and V8 keeps some pages of it.
-    #[test]
-    fn a_run_begins_when_a_spare_isolate_is_gone_and_nothing_else_happens() {
-        if !is_alone(
-            "heap::tests::a_run_begins_when_a_spare_isolate_is_gone_and_nothing_else_happens",
-        ) {
-            return;
-        }
+    /// A spare isolate, and a run that finds room only when V8 keeps nothing of it.
+    fn spare_and_run_without_room() -> (spare::Spare, Claim) {
         empty_the_store();
-        // It needs all but this, which stays open always.
+        // This stays open always.
         let least = nobodys();
         let spare = spare::tests::ready_one();
-        let waits = accepted(200 * MIB);
+        let run = accepted(200 * MIB);
         let others = ((ROOM - 200 * MIB - least) / PIECE) as u64;
         STEPS.fetch_add(others, Ordering::Relaxed);
+        (spare, run)
+    }
+
+    /// `goes` is how the spare isolate goes, when the run has emptied V8's store and waits. V8 keeps some pages of it.
+    fn a_run_begins_when(goes: impl FnOnce(spare::Spare)) {
+        let (spare, waits) = spare_and_run_without_room();
         thread::scope(|threads| {
             let run = threads.spawn(|| waits.take(&Arc::default(), || false, || ()).is_some());
             // It has tried all it can.
@@ -1514,11 +1548,70 @@ mod tests {
                 thread::yield_now();
             }
             let before = crate::counts().isolates;
-            assert!(spare.wait().is_none());
+            goes(spare);
             assert!(run.join().unwrap());
             // It has emptied the store once more. V8 does so too, but many seconds later.
             assert_eq!(crate::counts().isolates - before, 1);
         });
+    }
+
+    #[test]
+    fn a_run_begins_when_a_spare_isolate_is_gone_and_nothing_else_happens() {
+        if !is_alone(
+            "heap::tests::a_run_begins_when_a_spare_isolate_is_gone_and_nothing_else_happens",
+        ) {
+            return;
+        }
+        a_run_begins_when(|spare| assert!(spare.wait().is_none()));
+    }
+
+    #[test]
+    fn a_run_begins_when_a_spare_isolate_goes_with_a_cancelled_run() {
+        if !is_alone("heap::tests::a_run_begins_when_a_spare_isolate_goes_with_a_cancelled_run") {
+            return;
+        }
+        a_run_begins_when(crate::run::tests::cancelled_with);
+    }
+
+    /// It is gone after the run has emptied V8's store, and before it has looked what that gave.
+    #[test]
+    fn a_run_begins_if_a_spare_isolate_goes_while_it_makes_room() {
+        if !is_alone("heap::tests::a_run_begins_if_a_spare_isolate_goes_while_it_makes_room") {
+            return;
+        }
+        let (spare, run) = spare_and_run_without_room();
+        THEN.set(Some(Box::new(|| assert!(spare.wait().is_none()))));
+        let before = crate::counts().isolates;
+        assert!(run.take(&Arc::default(), || false, || ()).is_some());
+        // As above.
+        assert_eq!(crate::counts().isolates - before, 2);
+    }
+
+    /// Whoever needs the room cannot ask a run for it that has the isolate and waits.
+    #[test]
+    fn a_run_lets_go_of_what_it_has_before_it_waits() {
+        if !is_alone("heap::tests::a_run_lets_go_of_what_it_has_before_it_waits") {
+            return;
+        }
+        let _hold = Hold::new();
+        let run = accepted(100 * MIB);
+        let (looks, has_let_go) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let is_over = AtomicBool::new(false);
+        thread::scope(|threads| {
+            // It cannot begin. The third time it looks it is cancelled.
+            threads.spawn(|| {
+                while !is_over.load(Ordering::Relaxed) {
+                    wake();
+                    thread::yield_now();
+                }
+            });
+            let is_cancelled = || looks.fetch_add(1, Ordering::Relaxed) == 2;
+            let let_go = || has_let_go.store(true, Ordering::Relaxed);
+            let share = run.take(&Arc::default(), is_cancelled, let_go);
+            is_over.store(true, Ordering::Relaxed);
+            assert!(share.is_none());
+        });
+        assert!(has_let_go.into_inner());
     }
 
     /// Lost while it holds the lock, a program would keep it. This can fail on macOS only.

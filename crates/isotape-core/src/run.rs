@@ -286,7 +286,7 @@ impl Running {
     }
 
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
-    fn share_or(&self, let_go: impl FnMut()) -> Option<Rc<Share>> {
+    fn share_or(&self, let_go: impl FnOnce()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
         let share = self.claim.take(&self.control.memory, is_cancelled, let_go);
         if share.is_none() {
@@ -453,16 +453,18 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         });
         return None;
     }
-    // If the range is short, the isolate that is here goes first. The run makes one when there is room.
+    // If it has to wait, or the range is short, the isolate that is here goes first. The run makes one when there is room.
     let share = running.share_or(|| {
-        if spare.take().is_some() {
-            counts::spare_dropped();
+        if let Some(spare) = spare.take() {
+            spare.give_up();
         }
     });
     let Some(share) = share else {
-        // It goes after the outlet, for which others may wait.
-        if spare.is_some() {
-            counts::spare_dropped();
+        // First the outlet, for which others may wait.
+        drop(program);
+        drop(running);
+        if let Some(spare) = spare {
+            spare.give_up();
         }
         return None;
     };
@@ -968,6 +970,16 @@ pub(crate) mod tests {
             is_setup: false,
         });
         (running, hears)
+    }
+
+    /// A run that got this isolate and was cancelled before it could begin.
+    #[cfg(feature = "ptrcomp")]
+    pub(crate) fn cancelled_with(spare: Spare) {
+        let (running, hears) = running();
+        running.control.stop(Stop::Cancelled);
+        let program = Program::new("");
+        assert!(on_thread(Job { program, running }, Some(spare)).is_none());
+        assert_eq!(hears.iter().collect::<Vec<_>>(), ["ended"]);
     }
 
     /// V8 can run out of memory deep inside functions that call themselves. What is left of the

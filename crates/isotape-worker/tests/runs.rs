@@ -1071,7 +1071,8 @@ fn a_worker_keeps_an_isolate_ready() {
     };
     for _ in 0..2 {
         service.run(&Job::new("export default 1")).assert_value("1");
-        // The next run gets the thread of this one if nothing keeps it.
+        // The next run gets the thread of this one if nothing keeps it. A thread can sleep for a moment before it is
+        // free, so once in a while this would not see that no isolate is kept. It is never red without a reason.
         count();
     }
     let other = Job {

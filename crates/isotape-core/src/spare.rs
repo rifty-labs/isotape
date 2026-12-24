@@ -151,7 +151,7 @@ pub(crate) fn keep_none() {
 }
 
 /// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
-/// thread need not empty V8's store. A run that waits for just that is woken when the isolate is gone, and does so.
+/// thread need not empty V8's store. A run that waits for just that hears when the isolate is gone, and does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
 }
@@ -240,17 +240,19 @@ impl Spare {
                 }
                 Place::Unwanted => {
                     drop(state);
-                    counts::spare_dropped();
-                    drop(self);
-                    // A run that needs the room may have emptied V8's store before that, and V8 has kept some of these
-                    // pages. It looks again now.
-                    heap::wake();
+                    self.give_up();
                     set_empty(&mut lock());
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
             }
         }
+    }
+
+    /// It goes without a run.
+    pub(crate) fn give_up(self) {
+        counts::spare_dropped();
+        heap::give_up(self);
     }
 
     /// `None` if there is too little room.
