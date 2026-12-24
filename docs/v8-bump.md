@@ -123,9 +123,9 @@ Nothing to do if they are green. If one is red, begin here.
       | Ours | V8's | What no test sees |
       |---|---|---|
       | `Registers` in `isolate.rs` | `RegisterState` in `include/v8-unwinder.h` | V8 only reads it. If it has grown, V8 reads past the end of ours |
-      | `Sample` in `isolate.rs` | `SampleInfo` in the same file | a new field that fits into the last six bytes, or that V8 does not write in the test |
-      | `Look`, `Methods` and `Objects` in `views.rs` | `QueryObjectPredicate` in `include/v8-profiler.h`, and `std::vector` | V8 only calls the methods, by their order: two destructors, then `Filter`. If another one comes before it, V8 calls the wrong one |
-      | `Dispatch` in `malloc/partition_alloc.rs` | `AllocatorDispatch` in `allocator_dispatch.h` of PartitionAlloc | two functions of one kind that changed places, or one with other arguments. A worker refuses to start only if a usual one no longer counts (`proves_itself`) |
+      | `Sample` in `isolate.rs` | `SampleInfo` in the same file | a new field that fits into the last five bytes, or that V8 does not write in the test |
+      | `Look`, `Methods` and `Objects` in `views.rs` | `QueryObjectPredicate` in `include/v8-profiler.h`, and `std::vector` | V8 only calls the methods, by their order: two destructors, then `Filter`. If that is no longer the third, V8 calls something else, at worst what lies behind our list |
+      | `Dispatch` in `malloc/partition_alloc.rs` | `AllocatorDispatch` in `allocator_dispatch.h` of PartitionAlloc | two functions of one kind that changed places, one with other arguments, or a new one that V8 leaves empty in its own table. `install` notices only if one we need is missing, or a usual one no longer counts |
 - [ ] **Licences that are only a link.** Packing takes each notice in V8's files, but not a text it only links to. Run
       `grep -rnIE -A8 "Copyright.*(Authors|authors)" v8/src v8/include | grep -E "LICENSE file.*\[|https?://.*LICENSE"` in the
       folder of the new crate, under `~/.cargo/registry/src`. Today that is Go and Dart. Another one needs a text

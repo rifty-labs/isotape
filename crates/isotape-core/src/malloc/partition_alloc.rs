@@ -335,17 +335,16 @@ mod tests {
         if !is_alone("malloc::source::tests::a_table_ends_for_v8_where_it_ends_for_us") {
             return;
         }
-        /// A table with memory behind it that nobody has a reason to write to.
+        /// A table with memory behind it that nobody has a reason to write to. It is empty, as V8 fills only empty places.
         #[repr(C)]
         struct InFront {
             table: Dispatch,
             behind: [usize; 32],
         }
-        const UNTOUCHED: usize = 0xA5A5;
         let in_front = Box::into_raw(Box::new(InFront {
             // SAFETY: zeros are null pointers and `None`.
             table: unsafe { MaybeUninit::zeroed().assume_init() },
-            behind: [UNTOUCHED; 32],
+            behind: [0; 32],
         }));
         // SAFETY: returns the first table, which is never null and never freed.
         let first = unsafe { first_dispatch() };
@@ -355,6 +354,6 @@ mod tests {
         // SAFETY: V8 writes to a table only while it puts it in, and this one is in.
         let InFront { table, behind } = unsafe { &*in_front };
         assert_eq!(table.next, first);
-        assert_eq!(*behind, [UNTOUCHED; 32]);
+        assert_eq!(*behind, [0; 32]);
     }
 }
