@@ -195,9 +195,10 @@ own, and nobody else waits for it. When the run is cancelled or has ended, what 
 
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
 Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams. And
-only while what it holds keeps less than 1 MiB of memory: a small message keeps the whole 64 KiB buffer it was written
-into, so a few bytes in each of thousands would keep hundreds of MiB for a process that stops reading. An answer the pipe
-was not given counts as a call in flight, so `hostCalls` bounds those.
+only while what it holds lies in less than 1 MiB of buffers: a small message keeps the whole 64 KiB buffer it was written
+into, so a few bytes in each of thousands would keep hundreds of MiB for a process that stops reading. A buffer that is
+larger belongs to one message and counts as 64 KiB. An answer the pipe was not given is still a call in flight, so
+`hostCalls` bounds those.
 What waits before that can still be overtaken.
 
 What each side holds the other to, before it acts on a message:
