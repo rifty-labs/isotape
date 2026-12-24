@@ -586,8 +586,14 @@ Whole numbers:
   can come first, such as 16 million entries for a `Map`: that is a `RangeError`, and the run goes on. The end needs time:
   V8 may collect all garbage of the full heap twice before the program sees that it is stopped, and if that takes
   more than 5 seconds, the process ends. In `'shared-process'` it is one second, see [Placement](#placement). In our
-  tests, all with 5 seconds, no process was lost with a `heapMiB` of up to 1024, and some were with 2048. With about
-  five times more work than processors that was so up to 256, and some were lost with 512. If your programs need more, raise `heapMiB`.
+  tests, all with 5 seconds, no process was lost with a `heapMiB` of up to 1024 on a machine with nothing else to do, and
+  some were with 2048.
+- **With a small part of a processor, such as `cpu: 200m` in Kubernetes, a full heap can cost the process.** The 5
+  seconds above are real time, and collecting the garbage takes five times as long there. In our tests with a fifth of a
+  processor that happened to an object with number keys at the default `heapMiB`, and to more kinds of programs at 256
+  and 512. The run still ends with `'memory'`. The last line of the process says `did-not-stop`, and the next run gets
+  another process. In `'shared-process'` the time is one second, so it happens sooner, and the other runs in the process
+  have 10 seconds to finish. A larger part of a processor helps, and mostly a smaller `heapMiB`: there is less to collect.
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
