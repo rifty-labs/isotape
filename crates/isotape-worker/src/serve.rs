@@ -607,14 +607,14 @@ mod tests {
         };
         let used = || isotape_core::counts().forms_used;
         let before = used();
-        for run in 0..4 {
-            assert_eq!(used() - before, [0, 0, 2, 4][run]);
+        for used_so_far in [0, 0, 2, 4] {
             let (sender, end) = mpsc::channel();
             isotape_core::start(program(&body, &start, &objects), End(sender)).unwrap();
             // The value 1.
             assert_eq!(end.recv().unwrap()[..3], [0, 4, 2]);
             // Nothing of the run is left.
             assert!(end.recv().is_err());
+            assert_eq!(used() - before, used_so_far);
         }
     }
 }
