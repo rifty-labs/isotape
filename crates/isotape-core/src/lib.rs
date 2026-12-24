@@ -102,6 +102,7 @@ mod engine;
 mod error;
 mod guest_error;
 mod heap;
+mod holes;
 mod host;
 mod in_place;
 mod inspect;
