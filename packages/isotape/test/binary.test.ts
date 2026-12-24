@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { installed, workerBinary } from "../src/binary.ts";
+import { installed, noWorkerFor, workerBinary } from "../src/binary.ts";
 
 // The real path: on macOS the folder for such files is reached by a link.
 const root = realpathSync(mkdtempSync(join(tmpdir(), "isotape-binary-")));
@@ -93,11 +93,23 @@ test("other systems: an error that names them and says which ones there are", ()
       Object.defineProperties(process, { platform: { value: real.platform }, arch: { value: real.arch } });
     }
   };
-  for (const [platform, arch] of [["linux", "arm64"], ["darwin", "x64"], ["win32", "x64"], ["freebsd", "x64"]] as const) {
+  for (const [platform, arch] of [["linux", "arm64"], ["win32", "x64"], ["freebsd", "x64"]] as const) {
     const { code, message } = on(platform, arch);
     assert.equal(code, "ISOTAPE_UNSUPPORTED_PLATFORM");
     assert.ok(message.startsWith(`There is no isotape worker for ${platform}-${arch}. Supported: linux-x64`), message);
   }
-  assert.match(on("darwin", "x64").message, /install the one for arm64/);
   assert.match(on("win32", "x64").message, /WSL 2/);
+});
+
+test("Node for Intel on a Mac with Apple silicon: another Node is what helps", () => {
+  // As `os.cpus()` names the processor there.
+  for (const processor of ["Apple M1", "VirtualApple @ 2.50GHz"]) {
+    const { code, message } = noWorkerFor("darwin-x64", processor);
+    assert.equal(code, "ISOTAPE_UNSUPPORTED_PLATFORM");
+    assert.match(message, /^This Node is the build for Intel, and this Mac has Apple silicon\. Install Node for arm64/);
+    assert.doesNotMatch(message, /no isotape worker|Supported/);
+  }
+  const { message } = noWorkerFor("darwin-x64", "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz");
+  assert.match(message, /^There is no isotape worker for darwin-x64\. Supported: /);
+  assert.doesNotMatch(message, /Install Node/);
 });

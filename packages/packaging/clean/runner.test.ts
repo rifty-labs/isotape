@@ -27,6 +27,10 @@ test(`npm on ${system}: ${expected}`, async () => {
     assert.equal(expected, "refuses");
     project.write("try.js", TRY);
     const said = await project.does("node", "try.js");
-    assert.ok(said.startsWith(`ISOTAPE_UNSUPPORTED_PLATFORM: There is no isotape worker for ${system}. Supported: `), said);
+    const why =
+      system === "darwin-x64"
+        ? "This Node is the build for Intel, and this Mac has Apple silicon. Install Node for arm64"
+        : `There is no isotape worker for ${system}. Supported: `;
+    assert.ok(said.startsWith(`ISOTAPE_UNSUPPORTED_PLATFORM: ${why}`), said);
   }
 });

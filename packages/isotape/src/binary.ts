@@ -1,5 +1,6 @@
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { cpus } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IsotapeError } from "./errors.ts";
@@ -27,9 +28,23 @@ export const WORKER_PACKAGES: Readonly<Record<string, WorkerPackage>> = {
 export function workerBinary(): string {
   const system = `${process.platform}-${process.arch}`;
   const worker = WORKER_PACKAGES[system];
-  if (worker === undefined) throw unsupported(`There is no isotape worker for ${system}.`, HINTS[system]);
+  if (worker === undefined) throw noWorkerFor(system, cpus()[0]?.model ?? "");
   // Node runs no TypeScript from node_modules. So this is a checkout of the repository, or else the package.
   return import.meta.url.endsWith(".ts") ? builtHere() : installed(worker, import.meta.url);
+}
+
+/** The error for a system that is not in the list. `processor` is what Node calls it. */
+export function noWorkerFor(system: string, processor: string): IsotapeError {
+  // Node for Intel runs on Apple silicon too, by Rosetta, and takes the Mac for one with Intel.
+  if (system === "darwin-x64" && processor.includes("Apple")) {
+    return new IsotapeError(
+      "ISOTAPE_UNSUPPORTED_PLATFORM",
+      "This Node is the build for Intel, and this Mac has Apple silicon. Install Node for arm64, " +
+        "delete node_modules and run your installation again with it.",
+    );
+  }
+  const hint = system === "win32-x64" ? "On Windows, run your service in WSL 2." : undefined;
+  return unsupported(`There is no isotape worker for ${system}.`, hint);
 }
 
 /** Of the two builds of this repository, the newer one. */
@@ -81,11 +96,6 @@ const INSTALL =
   "Optional packages were left out, or node_modules or the lockfile comes from another system or version. " +
   "Run: npm install --include=optional. If this error stays, delete node_modules and the lockfile first. " +
   "With pnpm or yarn, install without --no-optional or --ignore-optional.";
-
-const HINTS: Readonly<Record<string, string>> = {
-  "darwin-x64": "If this Mac has Apple silicon, its Node is the one for Intel: install the one for arm64.",
-  "win32-x64": "On Windows, run your service in WSL 2.",
-};
 
 function manifest(file: string): { readonly version: string } {
   return JSON.parse(readFileSync(file, "utf8"));

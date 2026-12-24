@@ -56,7 +56,7 @@ first example of the packed README and a few hostile programs.
 | `no-seccomp` | a container that forbids `seccomp` | `ISOTAPE_SANDBOX_UNAVAILABLE` names it |
 
 CI also installs them without a container on macOS, where they run, and on Windows and Linux on arm64, where the error
-names the system.
+names the system. With Node for Intel on a Mac with Apple silicon, it says to install the other one.
 
 ## Crash reports
 
