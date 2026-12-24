@@ -20,7 +20,7 @@ const LINES: Readonly<Record<string, string>> = {
 };
 
 /** The middle one of all starts, and the least and the most. */
-function show_(cells: readonly Cell[], figure: string): string {
+function middle(cells: readonly Cell[], figure: string): string {
   const none = cells.find((cell) => "none" in cell);
   if (none) return none.none as string;
   const values = cells.map((cell) => (cell as Record<string, number>)[figure]).filter((value) => value !== undefined);
@@ -29,13 +29,13 @@ function show_(cells: readonly Cell[], figure: string): string {
 }
 
 function damage({ program, gotOut, neighbour, service, next, grownMib }: Damage): string {
-  const said = program.replaceAll("|", "\\|").replaceAll("\n", " ").slice(0, 160);
+  const said = program.replace(/no way out: .*/, "no way out").replaceAll("|", "\\|").replaceAll("\n", " ");
   return [
     gotOut ? `**got out**: ${said}` : said,
     `neighbour: ${neighbour}`,
     `service: ${service}`,
     `next program: ${next}`,
-    `grew by ${Math.round(grownMib)} MiB`,
+    `grew by ${Math.round(grownMib)} MiB, ${HINT}`,
   ].join("<br>");
 }
 
@@ -46,13 +46,13 @@ export function show(report: Report): string {
   const speeds = speed.flatMap(({ title, figures, cells }) =>
     Object.entries(figures).map(([figure, unit]) => [
       `${title}: ${LINES[figure] ?? figure}, ${unit}`,
-      ...cells.map((each) => show_(each, figure)),
+      ...cells.map((each) => middle(each, figure)),
     ]),
   );
   return `# isotape and others, ${report.at.slice(0, 10)}
 
-**Every figure here is a ${HINT}, not a measurement to quote**: it was not taken on a quiet machine. The words in the second
-table do not depend on that; the MiB there do.
+**Every figure here is a ${HINT}, not a measurement to quote**: it was not taken on a quiet machine. The second table
+shows one run of each hostile program. Where an outcome is known to differ from run to run, the README says so.
 
 Commit ${report.commit}, ${report.node}, ${report.machine}. Versions: ${sides.map(({ name, version }) => `${name} ${version}`).join("; ")}.
 
@@ -70,7 +70,7 @@ ${table(
     [
       "The program runs in",
       "the service's process",
-      ...places.map(({ process, filtered }) => `${process} process${filtered ? ", with a filter on system calls" : ""}`),
+      ...places.map(({ process, filtered }) => `${process}${filtered ? ", with a filter on system calls" : ""}`),
     ],
     ...attacks.map(({ title, alone, damage: each }) => [title, damage(alone), ...each.map(damage)]),
   ],

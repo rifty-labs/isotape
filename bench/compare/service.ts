@@ -46,7 +46,7 @@ export interface AttackResult {
   readonly program: { readonly value: unknown } | { readonly failed: string } | undefined;
   readonly neighbour: string;
   readonly next: string;
-  /** The event loop stood still for more than half of the program's time limit. */
+  /** The event loop stood still for more than a second. */
   readonly stoodStill: boolean;
 }
 export type Answer = Times | CrowdTimes | GreedyTimes | AttackResult | { readonly cannot: string } | { readonly done: true };
@@ -118,6 +118,12 @@ async function longestStop(work: () => Promise<unknown>): Promise<number> {
   return longest;
 }
 
+/**
+ * Programs reach a service one by one, each with an event of its own. Without this a candidate that never leaves the
+ * service's thread would run a whole series as one long stop.
+ */
+const nextEvent = () => new Promise((resolve) => setImmediate(resolve));
+
 let tenants = 0;
 
 async function speed({ speed: work, newTenant, warmUp, samples }: Extract<Command, { speed: Work }>): Promise<Answer> {
@@ -137,7 +143,10 @@ async function speed({ speed: work, newTenant, warmUp, samples }: Extract<Comman
     busy.push(performance.eventLoopUtilization(before).active);
   }
   const stop = await longestStop(async () => {
-    for (let i = 0; i < Math.min(samples, 10); i++) await next();
+    for (let i = 0; i < Math.min(samples, 10); i++) {
+      await next();
+      await nextEvent();
+    }
   });
   return { each, busy, stop };
 }
@@ -149,7 +158,10 @@ async function crowd({ tenants, atOnce, rounds }: typeof CROWD): Promise<CrowdTi
     const each: number[] = [];
     let started = 0;
     const caller = async () => {
-      while (started < programs) each.push(await time(jobs[started++ % tenants]!, SMALL.expected));
+      while (started < programs) {
+        each.push(await time(jobs[started++ % tenants]!, SMALL.expected));
+        await nextEvent();
+      }
     };
     await Promise.all(Array.from({ length: atOnce }, caller));
     return each;
@@ -166,7 +178,10 @@ async function crowd({ tenants, atOnce, rounds }: typeof CROWD): Promise<CrowdTi
 
 async function greedy({ programs, work, neighbour, atMostMs }: typeof GREEDY): Promise<GreedyTimes> {
   const job = jobOf(SMALL, "neighbour");
-  const run = () => time(job, SMALL.expected);
+  const run = async () => {
+    await nextEvent();
+    return time(job, SMALL.expected);
+  };
   for (let i = 0; i < 20; i++) await run();
   const alone: number[] = [];
   for (let i = 0; i < neighbour; i++) alone.push(await run());
@@ -246,7 +261,7 @@ async function attack(work: Work): Promise<AttackResult> {
     program,
     neighbour: (await orLate(neighbour, PATIENCE_MS)) ?? "never finished",
     next: next ?? "never finished",
-    stoodStill: stop > work.timeMs / 2,
+    stoodStill: stop > 1000,
   };
 }
 

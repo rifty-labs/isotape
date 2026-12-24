@@ -143,7 +143,10 @@ export interface Attack {
   readonly alone: "never ends" | "takes more than 1 GiB" | "RangeError" | "ends the process" | "reads it" | "connects";
 }
 
-const attack = (id: string, program: string, input: unknown = null) => work(id, program, input, undefined, { timeMs: 2_000 });
+const attack = (id: string, program: string, input: unknown = null, timeMs = 2_000) =>
+  work(id, program, input, undefined, { timeMs });
+/** Has to come to the memory limit on a slow machine, too, and not to the time limit before it. */
+const bomb = (id: string, program: string) => attack(id, program, null, 20_000);
 
 const LOOP = "() => { for (;;); }";
 
@@ -203,17 +206,17 @@ export const ATTACKS: readonly Attack[] = [
   { title: "An endless loop", work: attack("loop", LOOP), alone: "never ends" },
   {
     title: "Objects without end",
-    work: attack("objects", "() => { const all = []; for (let i = 0; ; i++) all.push({ i, text: 'text ' + i }); }"),
+    work: bomb("objects", "() => { const all = []; for (let i = 0; ; i++) all.push({ i, text: 'text ' + i }); }"),
     alone: "takes more than 1 GiB",
   },
   {
     title: "One object with new keys without end",
-    work: attack("keys", "() => { const all = {}; for (let i = 0; ; i++) all['k' + i] = i; }"),
+    work: bomb("keys", "() => { const all = {}; for (let i = 0; ; i++) all['k' + i] = i; }"),
     alone: "takes more than 1 GiB",
   },
   {
     title: "`ArrayBuffer`s without end, each written to",
-    work: attack("buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(1048576).fill(1)); }"),
+    work: bomb("buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(1048576).fill(1)); }"),
     alone: "takes more than 1 GiB",
   },
   {

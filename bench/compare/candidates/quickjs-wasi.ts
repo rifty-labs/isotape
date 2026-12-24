@@ -9,7 +9,8 @@ export async function open(): Promise<Candidate> {
   const wasm = await WebAssembly.compile(await readFile(fileURLToPath(import.meta.resolve("quickjs-wasi/quickjs.wasm"))));
   return {
     async run({ program, input, host, prepared, timeMs }) {
-      const deadline = Date.now() + timeMs;
+      // The program's time starts with the program, as everywhere here, and not while it waits for its instance.
+      let deadline = Infinity;
       const options = { wasm, memoryLimit: HEAP_MIB * 1024 * 1024, interruptHandler: () => Date.now() > deadline };
       const vm = await (prepared === undefined
         ? QuickJS.create(options)
@@ -21,7 +22,9 @@ export async function open(): Promise<Candidate> {
           const made = vm.newFunction(name, (value: JSValueHandle) => vm.hostToHandle(call(vm.dump(value))));
           vm.setProp(functions, name, made);
         }
-        const returned = vm.callFunction(vm.evalCode(`(${program})`), vm.undefined, vm.hostToHandle(input), functions);
+        const given = vm.hostToHandle(input);
+        deadline = Date.now() + timeMs;
+        const returned = vm.callFunction(vm.evalCode(`(${program})`), vm.undefined, given, functions);
         vm.executePendingJobs();
         const settled = await vm.resolvePromise(returned);
         if ("error" in settled) throw vm.dump(settled.error);

@@ -209,7 +209,7 @@ export interface Damage {
 }
 
 /** A service that has not answered for so long will not. Longer than all it waits for itself. */
-const GIVE_UP_MS = 60_000;
+const GIVE_UP_MS = 75_000;
 const TOO_MUCH_MIB = 3 * 1024;
 
 export async function attack(tools: Tools, side: Side, { work, alone }: Attack): Promise<Damage> {
@@ -294,8 +294,8 @@ export async function place(tools: Tools, side: Side): Promise<Place> {
   return withService(Service.of(tools, side), async (service) => {
     await service.ask({ hold: 1 });
     const others = tree(service.pid).slice(1);
-    const process = others.length === 0 ? "the service's" : "one of its own";
-    if (process !== side.process) throw new Error(`programs of ${side.name} run in ${process} process`);
+    const process = others.length === 0 ? "the service's process" : "a process of its own";
+    if (process !== side.process) throw new Error(`programs of ${side.name} run in ${process}`);
     return { process, filtered: (others.length === 0 ? [service.pid] : others).every(filtered) };
   });
 }

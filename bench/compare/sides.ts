@@ -9,7 +9,7 @@ export interface Side {
   readonly flags: readonly string[];
   readonly version: string;
   /** Where programs run. The harness looks whether that is so. */
-  readonly process: "the service's" | "one of its own";
+  readonly process: "the service's process" | "a process of its own";
 }
 
 const lock = JSON.parse(readFileSync(new URL("package-lock.json", import.meta.url), "utf8")) as {
@@ -23,19 +23,19 @@ export const NOTHING: Side = {
   candidate: "nothing",
   flags: [],
   version: "",
-  process: "the service's",
+  process: "the service's process",
 };
 
 /** `commit` is that of this repository. */
 export const sides = (commit: string): readonly Side[] => [
-  { name: "bare V8", flags: [], version: commit, process: "one of its own" },
-  { name: "isotape", candidate: "isotape", flags: [], version: commit, process: "one of its own" },
+  { name: "bare V8", flags: [], version: commit, process: "a process of its own" },
+  { name: "isotape", candidate: "isotape", flags: [], version: commit, process: "a process of its own" },
   {
     name: "isotape, `shared-process`",
     candidate: "isotape-shared",
     flags: [],
     version: commit,
-    process: "one of its own",
+    process: "a process of its own",
   },
   {
     name: "isolated-vm, in the service",
@@ -43,20 +43,20 @@ export const sides = (commit: string): readonly Side[] => [
     // Its README: "you must pass `--no-node-snapshot`".
     flags: ["--no-node-snapshot"],
     version: version("isolated-vm"),
-    process: "the service's",
+    process: "the service's process",
   },
   {
     name: "isolated-vm, in a Node of its own",
     candidate: "isolated-vm-apart",
     flags: [],
     version: version("isolated-vm"),
-    process: "one of its own",
+    process: "a process of its own",
   },
   {
     name: "quickjs-wasi",
     candidate: "quickjs-wasi",
     flags: [],
     version: version("quickjs-wasi"),
-    process: "the service's",
+    process: "the service's process",
   },
 ];

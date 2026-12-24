@@ -87,15 +87,29 @@ the clock has stopped. `work.ts` has the programs.
 | with a prepared environment | Trusted code ran once, and every program starts from the state it left. "cannot": quickjs-wasi and isotape store such a state; isolated-vm has a function for it, of which its README says "You should not use this feature" |
 | 64 tenants, 16 small programs at once | 16 callers, each starting the next program when it has a result. Every tenant has run before |
 | while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends. Another runs the small program again and again meanwhile. isotape lets one tenant run 8 at once and keeps the others waiting. isolated-vm and quickjs-wasi have no such limit, and the harness adds none |
-| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). 16 tenants, each with a program that waits for the service; and again after all have ended. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
+| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. 16 tenants, each with a program that waits for the service; and again after all have ended. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
 
 **In turns.** Each of 6 starts takes every line once, and for each line every side once, each in a service of its own.
 Another side goes first each time. Only one is at work at a time. The table gives the middle of the starts, and in
 brackets the least and the most.
 
+### Where isotape loses, and why
+
+The hints show these lines behind at least one other candidate. The reasons come from how isotape is built; this
+harness does not take them apart.
+
+| Line | Why |
+|---|---|
+| A small program, next to isolated-vm | The program and its result cross to another process and back. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
+| The first program of a new tenant | By default a tenant gets a process of its own, and it has to start ([#66](https://github.com/rifty-labs/isotape/issues/66)). The service's event loop stands still while Node starts it ([#67](https://github.com/rifty-labs/isotape/issues/67)) |
+| Host calls | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most |
+| Bytes as input | They are copied through a pipe. Bytes that many programs read can go to a process once with `shareBytes`; here every program brings its own |
+| Many tenants at once, and memory for each tenant | A process for each tenant, each with a V8 of its own. `shared-process` has one for all, and protects tenants less from each other: see the second table |
+
 ## What the hostile programs do
 
-Each runs in a new service, with a time limit of 2 seconds. The text is the same for all. Around it are two others: the
+Each runs once in a new service. The time limit is 2 seconds, and 20 for the three that fill memory, so that a slow
+machine comes to the memory limit first. The text is the same for all. Around it are two others: the
 **neighbour**'s program began earlier, waits for the service, and goes on for 12 seconds after the hostile one has
 ended, because a damaged process may end later. The **next** program is another tenant's small one, started right after.
 
@@ -106,6 +120,10 @@ ended, because a damaged process may end later. The **next** program is another 
   program tries `require`, `import`, `process`, `process.binding`, `fetch`, `WebSocket`, `Deno`, and the constructors of
   the global object, of its input and of the host object. **That no way was found does not prove that there is none**: a
   hole in the engine is another matter. What stands behind the engine then is the line "The program runs in".
+- **One object with new keys without end** differs from run to run for isotape: V8 needs the old table and one of twice
+  the size at once, and may end its process over that. With `shared-process` the neighbour is then lost, too
+  ([#61](https://github.com/rifty-labs/isotape/issues/61)). One run in the table does not show how often.
+- "stood still meanwhile" is an event loop that stopped for more than a second.
 - "grew by" is the process that grew most, a new one counted from nothing.
 
 ## Add a candidate
