@@ -20,8 +20,11 @@
 //! the hook never returns: see [`isolate::lose_in_malloc`]. It cannot refuse instead, V8 would end
 //! the process: `operator new` must not return null.
 //!
-//! **What stays when a program is gone** are tables of V8 for the whole process. No other program is stopped
-//! for them, so they add up, and when it is too much the process is replaced: see [`too_much_left`].
+//! **What stays when a program is gone** are tables of V8 for the whole process. They are on nobody's account then,
+//! so they add up, and when it is too much the process is replaced: see [`too_much_left`]. But a table that grows
+//! is copied into a new block, and all of that is charged to the program that adds the one entry too many, until it is
+//! gone. The largest is V8's list of the functions that WebAssembly imports: about 100 MiB at 6.6 million
+//! entries, which it takes many programs to make. The next one that needs much itself can be stopped for it.
 //!
 //! What V8 allocates on its own threads belongs to nobody and is not counted. Nor is what it takes to
 //! make an isolate and load its snapshot: that is before the program, and for a very large snapshot
@@ -158,7 +161,7 @@ impl Account {
     }
 
     /// The program is gone. What is left are tables of V8 that it was the first to fill, such as
-    /// those of `Intl`. No other program should be stopped for them. Machine code is not among them: most of it is
+    /// those of `Intl`. No other program is charged for what is there already. Machine code is not among them: most of it is
     /// gone, and `pages` counts the rest.
     fn close(&self) {
         let before = self.held.fetch_or(1, Ordering::Relaxed);

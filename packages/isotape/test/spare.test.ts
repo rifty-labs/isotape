@@ -1,9 +1,8 @@
 /** The process that stands ready for the next tenant: when there is one, who gets it, and what it may not do. */
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
-import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -13,8 +12,10 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { Session } from "../src/protocol/index.ts";
+import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { isKnown, until, workers } from "./processes.ts";
+import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -22,13 +23,10 @@ after(() => rmSync(folder, { recursive: true }));
 
 /** A pool whose rules are looked at after each step, and the processes it has started. */
 function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinary()) {
-  const pool = new Pool(readPoolOptions(options), binary);
-  const started: ChildProcess[] = [];
-  const listener = (message: unknown) => void started.push((message as { process: ChildProcess }).process);
-  subscribe("child_process", listener);
+  const pool = new Pool(readPoolOptions(options), new Starter(workerBinary(), binary));
+  const started = watchStarts(t);
   // Before `watchSteps`, which looks until its own hook, so that it sees the close too.
   t.after(async () => {
-    unsubscribe("child_process", listener);
     await pool.close(true);
     assert.deepEqual(seen.wrong, []);
   });
@@ -44,16 +42,16 @@ function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinar
     return { end: end.resolve, result };
   };
   const hasSpare = () => pool.state.spare !== undefined;
-  /** The process that stands ready now. */
+  /** The process that stands ready now. The system knows it already. */
   const spare = async () => {
-    await until(hasSpare);
+    await until(() => hasSpare() && started.at(-1)!.pid !== undefined);
     return started.at(-1)!;
   };
   /** It dies, and the pool has heard of it. */
   const lose = async () => {
     await spare();
     const lost = pool.state.spare;
-    started.at(-1)!.kill("SIGKILL");
+    await started.at(-1)!.kill();
     await until(() => pool.state.spare !== lost);
   };
   return { pool, run, held, started, hasSpare, spare, lose };
@@ -62,10 +60,12 @@ function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinar
 /** A worker's program where each process does this instead, or only the spare ones, while the others are real. */
 const only = (does: string) => program(does, `exec ${attacker(does)}`);
 const ahead = (does: string) => program(`ahead ${does}`, `[ "$2" = --ahead ] && exec ${attacker(does)}\nexec '${workerBinary()}' "$@"`);
-const attacker = (does: string) => `'${process.execPath}' '${import.meta.dirname}/attacker.ts' '${does}' ${process.pid}`;
+const attacker = (does: string) => `'${process.execPath}' '${import.meta.dirname}/attacker.ts' '${does}'`;
 
 function program(name: string, script: string): string {
   const file = join(folder, name.replaceAll(" ", "-"));
+  // Once: the starter may be starting it for the test before this one, and then the system lets nobody write to it.
+  if (existsSync(file)) return file;
   writeFileSync(file, `#!/bin/sh\n${script}\n`);
   chmodSync(file, 0o755);
   return file;
@@ -105,7 +105,7 @@ test("the next tenant gets the process that stands ready, and then another one d
   for (const tenant of ["a", "b", "a"]) await run(tenant);
   await quiet();
   assert.equal(started.length, 3);
-  assert.ok(first.exitCode === null && second.exitCode === null);
+  assert.ok(!first.hasEnded && !second.hasEnded);
 });
 
 test("a tenant that is new gets a process where nothing of the others can be seen", time, async (t) => {
@@ -218,7 +218,7 @@ test("a tenant that loses its process again and again takes it each time, and th
   for (let i = 0; i < 4; i++) {
     const ready = await spare();
     const { result } = await held("a");
-    ready.kill("SIGKILL");
+    await ready.kill();
     assert.equal((await result).status, "lost", "it was in that process");
   }
   const others = await Promise.all([run("b"), run("a"), run("c")]);
@@ -258,7 +258,7 @@ test("one that ends has its place until it is gone", time, async (t) => {
   assert.ok([...pool.state.processes].some(({ domain, idle }) => domain === "a" && !idle), "a does not");
   assert.equal((await a).status, "ok");
   assert.equal((await b).status, "ok");
-  assert.equal(ready.signalCode, "SIGKILL");
+  assert.equal(ready.exit?.signal, "SIGKILL");
   assert.equal(workers().length, 2);
 });
 
@@ -385,7 +385,7 @@ test("while nobody knows whether processes work, none is started ahead", time, a
   t.mock.timers.tick(1000);
   await quiet();
   assert.equal(started.length, 1);
-  started[0]!.kill("SIGKILL");
+  await started[0]!.kill();
   await assert.rejects(result, { code: "ISOTAPE_WORKER_START_FAILED" });
 });
 
@@ -393,12 +393,12 @@ test("one that is never up is ended", time, async (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const { pool, run, started } = open(t, { idleProcessMs: 2 ** 31 - 1 }, ahead("silent"));
   await run("a");
-  await until(() => pool.state.spare !== undefined);
+  await until(() => pool.state.spare !== undefined && started[1]!.pid !== undefined);
   // Each look at the clock is a minute later.
   let now = performance.now();
   t.mock.method(performance, "now", () => (now += 60_000));
   for (let i = 0; i < 2; i++) t.mock.timers.tick(1000);
-  await until(() => started[1]!.signalCode === "SIGKILL");
+  await until(() => started[1]!.exit?.signal === "SIGKILL");
 });
 
 test("a tenant may come before it is up", time, async (t) => {
@@ -437,7 +437,7 @@ test("it ends when no run has begun for as long as a process may be idle", time,
   assert.equal((await run("b")).status, "ok");
   // Also if it is the only process left.
   await spare();
-  started[2]!.kill("SIGKILL");
+  await started[2]!.kill();
   await until(() => workers().length === 1);
   pass(300);
   await until(() => workers().length === 0);
@@ -477,9 +477,7 @@ test("`close` ends it, and starts none after the last run", time, async (t) => {
 test("a hook of the service that closes the pool while it is started", time, async (t) => {
   const { pool, run, started } = open(t);
   let closed: Promise<void> | undefined;
-  const listener = () => void (started.length === 2 && (closed ??= pool.close(false)));
-  subscribe("child_process", listener);
-  t.after(() => unsubscribe("child_process", listener));
+  watchStarts(t, () => void (started.length === 2 && (closed ??= pool.close(false))));
   await run("a");
   await until(() => closed !== undefined);
   await closed;
@@ -490,9 +488,7 @@ test("a hook of the service that closes the pool while it is started", time, asy
 test("a hook of the service that needs it while it is started gets it", time, async (t) => {
   const { run, started } = open(t);
   let result: ReturnType<typeof run> | undefined;
-  const listener = () => void (started.length === 2 && (result ??= run("b")));
-  subscribe("child_process", listener);
-  t.after(() => unsubscribe("child_process", listener));
+  watchStarts(t, () => void (started.length === 2 && (result ??= run("b"))));
   await run("a");
   await until(() => result !== undefined);
   assert.equal((await result!).status, "ok");

@@ -9,6 +9,7 @@ import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
 import type { Spare } from "./spare.ts";
+import type { Starter } from "./starter.ts";
 
 /** Source texts a process keeps: this much for each tenant and in all, each counted with at least so much on top. */
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
@@ -155,11 +156,11 @@ export class WorkerProcess implements ChildOwner, Place {
    * It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. If it is
    * for one run alone, it takes the first and is leaving from the beginning.
    */
-  constructor(binary: string, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false) {
+  constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false) {
     this.domain = domain;
     this.#owner = owner;
     this.#isLeaving = isForOne;
-    this.#child = spare?.giveTo(this) ?? new Child(binary, shared ? "all" : "one", this);
+    this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
   }
 
   launch(): void {
@@ -259,8 +260,8 @@ export class WorkerProcess implements ChildOwner, Place {
         limits,
       });
     } catch (error) {
-      // Its texts are in the store already, and no `start` will go out and make room.
-      this.#dropTexts(tenant);
+      // It has no place here, so nothing would bound the texts of many such runs once the pipe has a part of them.
+      for (const text of new Set(texts)) if (text.unsent === 0 && !text.message.sent) this.#dropText(text);
       throw error;
     }
     const { run: id, frames } = started;
@@ -305,7 +306,7 @@ export class WorkerProcess implements ChildOwner, Place {
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
     // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
-    if (this.#child.outbox.fullSince === undefined && this.#child.outbox.withdraw(run.start!)) {
+    if (!this.#child.outbox.isBusy && this.#child.outbox.withdraw(run.start!)) {
       // The worker never hears of it.
       this.#given--;
       this.#child.session.forget(run.id);
@@ -622,7 +623,7 @@ export class WorkerProcess implements ChildOwner, Place {
   gone(reason: string): void {
     for (const run of this.#runs.values()) {
       if (!run.settled) {
-        if (this.#child.began) run.lose(this.#given === 1, reason);
+        if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
         else run.reject(this.#child.refusal(reason));
       }

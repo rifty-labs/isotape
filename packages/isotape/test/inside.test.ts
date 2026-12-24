@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Isotape, type PreparedEnvironment } from "isotape";
 import { watchSteps } from "./holds.ts";
-import { until, workers } from "./processes.ts";
+import { signalIfThere, until, workers } from "./processes.ts";
 import { cases, limit, Random } from "./protocol/random.ts";
 
 interface Call {
@@ -100,7 +100,7 @@ async function play(seed: number, t: TestContext): Promise<number> {
     closeReturned = true;
   };
   const kill = () => {
-    for (const worker of workers()) process.kill(worker, "SIGKILL");
+    for (const worker of workers()) signalIfThere(worker, "SIGKILL");
   };
   const own = hasStates ? [prepare, release, release] : [];
   const act = () => void random.pick([run, run, run, cancel, cancel, cancel, cancel, cancel, kill, close, ...own])();

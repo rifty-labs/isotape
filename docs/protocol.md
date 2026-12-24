@@ -94,14 +94,15 @@ A time limit of the worker's own would not do: before `hello` it tries its sandb
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
 between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, Linux
-kills it: the worker asked for this at its start. macOS has nothing like it, and such a process may live on.
+kills it when the starter ends, which the end of the service brings about: see [the starter](#the-starter). macOS has
+nothing like it, and such a process may live on.
 
-**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of only
-`TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
-their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop (see "Leaving").
-`isotape-worker serve --ahead` is for one tenant that is not there yet: right after its `hello` the worker makes
-an isolate and drops it, so that the first run does not pay for what V8 does once in a process. No code runs in
-that isolate, and messages are taken meanwhile. A setup is sent only to a process with neither option.
+**The process** is started by [the starter](#the-starter) as `isotape-worker serve`: this protocol in on descriptor 0
+and out on 1, an environment of only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of
+several tenants in one process: their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop
+(see "Leaving"). `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its `hello` the
+worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process. No code
+runs in that isolate, and messages are taken meanwhile. A setup is sent only to a process with neither option.
 
 Descriptor 2 is for people, one line about why the process ends. The service reads it as hostile text, and kills a
 process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has
@@ -141,7 +142,7 @@ moment, for either.
 | `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it took more working memory there than a program may hold, see `docs/api.md` |
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
-| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
+| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
 that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
@@ -168,8 +169,8 @@ program may have been there. The worker ends loudly if a `prepare` comes after a
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
 **A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape, for V8 and how it was built, and for the native functions a state can refer to; and two numbers of 8
-bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+of isotape, for V8, how it was built and its flags, and for the native functions a state can refer to; and two numbers
+of 8 bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
 bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
 are no protection.
@@ -229,6 +230,78 @@ Why like this:
   back.
 - **An answer that cannot be sent becomes `failed`**: the program must not learn what your function
   returned, and the call must not wait forever.
+
+## The starter
+
+On Linux the service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
+started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
+and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
+give another one.
+
+**Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
+service counts the numbers up and uses none again.
+
+| | Order | Answer |
+|---|---|---|
+| 0 | kill the worker, if it has not ended | `{"killed":n}` |
+| 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p}` and its pipes, or `{"refused":n,"error":errno}` |
+
+Every order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
+missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
+else than these orders, such as the number of a worker that is there, ends it with a line that says why.
+
+A starter that cannot lock itself says `{"unavailable":"…"}`, with what the system lacks, and ends without an answer to any
+order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`.
+
+**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a
+line each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends
+the service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the
+way one Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are
+Node's own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could
+not take one, for want of descriptors, the worker is killed; also if the system refuses to send one, because the
+processes of the user have too many on the way. The service sees that a pipe is missing.
+
+`{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived.
+
+**Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
+parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
+
+**Descriptors.** A worker inherits its own three pipes and nothing else: all others close by themselves where a program starts.
+After the start only the service and the worker have them.
+
+**Ends.** All workers end with the starter, and it ends with the service:
+
+- The service ends in any way: the orders end, and the starter kills all workers and exits.
+- The starter ends in any way: on Linux the system kills each worker (`PR_SET_PDEATHSIG`, set before the worker is a program,
+  and again by itself). The service lets what they had said arrive and gives up their runs. The next start brings a new starter.
+
+**What is refused to it**, and to what it starts. On Linux a filter on system calls answers these with an error:
+
+- the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+- opening a file for writing, and the calls that make, change, move or remove one by its name;
+- the calls that trace another process, read or write its memory, take its descriptors or change its limits, and those that
+  send it a signal, but for SIGKILL and SIGABRT;
+- the calls for shared memory, semaphores and message queues with a key or a name;
+- the calls for mounting, other namespaces and other users;
+- those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
+  name, its log, swap, accounting, quotas and access to devices by port.
+
+This is a promise about these calls and not about what else leads to the same: a list of what is refused cannot give that.
+Known to stay open: it can start programs and read files, because the start of a worker is just that. Files show other
+processes of the same user too, with their environment and, where the system allows it, their memory: also those of the
+service, and the secrets in them. Through `ioctl` it can have the system send others a signal about a descriptor. And it
+can change how much processor time they get.
+
+It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end
+of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. `isotape-sandbox` has both lists.
+
+So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
+byte from the service, and says `hello` only after that. If the lock fails, it says `hello` and `unavailable`, and ends
+with everything unread.
+
+**On macOS** there is no starter yet, and the service starts each worker itself, with `spawn` of Node. The system
+chooses between the two, not what fails: on Linux a starter that cannot run is an error. A sandbox cannot be put on
+twice there, so a starter would have none, or its workers could not put on theirs.
 
 ## Values
 
@@ -379,6 +452,8 @@ calls, cancel, a stored state, and damage at the end.
 
 `tests/pipe.rs` of `isotape-worker` sends damaged sessions to the real worker while programs run in it: it
 goes on, or ends with the error's name.
+
+`tests/starter.rs` of `isotape-worker` plays the service for the starter, with orders that are none among them.
 
 `hostile-rounds.test.ts` puts a worker that breaks the protocol at random behind the real service, a process for each
 tenant. Every result and host call says which run it was made for, and the test counts what the service holds.

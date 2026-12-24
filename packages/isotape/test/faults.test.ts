@@ -5,8 +5,11 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunOptions, RunResult } from "isotape";
+import { Session } from "../src/protocol/session.ts";
+import { HAS_STARTER } from "../src/starter.ts";
 import { open } from "./open.ts";
-import { isKnown, until, workers } from "./processes.ts";
+import { isKnown, needsStarter, starters, until, workers } from "./processes.ts";
+import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
@@ -45,10 +48,11 @@ test("a process killed in the middle of a run loses it, and the next run gets a 
 
 test("a process killed while idle is not noticed", time, async (t) => {
   const { run } = open(t);
+  const starts = watchStarts(t);
   await run("a");
-  const worker = kill();
-  // Until this process, its parent, has looked.
-  await until(() => !isKnown(worker));
+  kill();
+  // Until this process has heard of it. The system may forget a worker before that: this is not its parent.
+  await until(() => starts[0]!.hasEnded);
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -103,12 +107,17 @@ test("cancel during a loop, during a call, and as the run ends", time, async (t)
 
 test("a run cancelled before it is sent, and after that but before the process is ready", time, async (t) => {
   const { run } = open(t);
-  for (const tenant of ["not sent", "sent"]) {
+  const starts = watchStarts(t);
+  const cancels = t.mock.method(Session.prototype, "cancel");
+  for (const [i, tenant] of ["not sent", "sent"].entries()) {
     const controller = new AbortController();
     const result = run(tenant, { signal: controller.signal, code: "for (;;);" });
-    if (tenant === "sent") await new Promise((resolve) => setImmediate(resolve));
+    const start = starts.at(-1)!;
+    // It is sent as soon as the worker's pipes are there, and the worker is not ready then.
+    if (tenant === "sent") await until(() => start.pipes === 3, () => new Promise((resolve) => setImmediate(resolve)));
     controller.abort();
     assert.equal((await result).status, "cancelled");
+    assert.equal(cancels.mock.callCount(), i, "how many cancels the workers were told");
   }
 });
 
@@ -315,11 +324,12 @@ test("a run that is lost with its process says what the process was lost to", ti
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
   const script = `
     import { Isotape } from "isotape";
-    import { workers } from "./processes.ts";
+    import { starters, workers } from "./processes.ts";
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
-    void isotape.run({ tenant: "b", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
-    setTimeout(() => console.log(workers().join()), 200);
+    const code = "export default (_, host) => { host.begins(); for (;;); }";
+    const host = { begins: () => console.log([...starters(), ...workers()].join()) };
+    void isotape.run({ tenant: "b", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
@@ -327,7 +337,64 @@ test("the worker processes end with the service, also one with a program in a lo
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const ids = line.toString().trim().split(",").map(Number);
-  assert.equal(ids.length, 2);
+  // There may be one more, that stands ready.
+  assert.ok(ids.length >= (HAS_STARTER ? 3 : 2));
   service.kill("SIGKILL");
   await until(() => !ids.some(isKnown));
+});
+
+const lost = "The process that starts the workers ended with signal SIGKILL.";
+
+test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", { ...time, ...needsStarter }, async (t) => {
+  const { run, held, busy } = open(t);
+  const waits = await held("a");
+  const loops = busy("b", 50_000);
+  const beside = await held("b");
+  const [starter] = starters();
+  const before = workers();
+  process.kill(starter!, "SIGKILL");
+  for (const result of await Promise.all([waits.result, loops, beside.result])) {
+    assert.ok(result.status === "lost");
+    // No program is to blame, also not one that was alone.
+    assert.deepEqual([result.alone, result.reason], [false, lost]);
+  }
+  // Nothing says so but the system: they were killed, and are not our children.
+  await until(() => !before.some(isKnown));
+  assert.equal((await run("a")).status, "ok");
+  assert.equal(starters().length, 1);
+  assert.notEqual(starters()[0], starter);
+});
+
+test("if the starter dies with many workers, Node does not warn the service of a leak", { ...time, ...needsStarter }, async (t) => {
+  const warnings: Error[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const { held, run } = open(t);
+  // One more than Node allows to listen for the same.
+  const runs = await Promise.all(Array.from({ length: 11 }, (_, i) => held(`${i}`)));
+  process.kill(starters()[0]!, "SIGKILL");
+  for (const { result } of runs) assert.equal((await result).status, "lost");
+  assert.equal((await run("a")).status, "ok");
+  assert.deepEqual(warnings, []);
+});
+
+test("the starter dies while nothing runs: no run hears of it", { ...time, ...needsStarter }, async (t) => {
+  const { run } = open(t);
+  const starts = watchStarts(t);
+  await run("a");
+  const [starter] = starters();
+  // One that is started after this has another starter.
+  const before = [...starts];
+  process.kill(starter!, "SIGKILL");
+  await until(() => before.every(({ hasEnded }) => hasEnded));
+  assert.equal((await run("a")).status, "ok");
+});
+
+test("`close` leaves no process, also none that starts workers", time, async (t) => {
+  const { isotape, run } = open(t);
+  await run("a");
+  assert.equal(starters().length, HAS_STARTER ? 1 : 0);
+  await isotape.close();
+  assert.deepEqual([starters(), workers()], [[], []]);
 });
