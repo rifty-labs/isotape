@@ -594,7 +594,7 @@ mod tests {
     impl Outlet for End {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
         fn leaving(&self, _: Lost) {}
-        fn worn_out(&self) {}
+        fn worn_out(&self, _: u32) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
         }

@@ -17,6 +17,7 @@ import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
 import { Starter } from "../src/starter.ts";
+import { numberOf } from "../src/tenant-number.ts";
 import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
@@ -599,6 +600,29 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
     }
   }
 }
+
+test("a process of one run alone marks nobody, whatever it says", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses: 1 }), starterOf("worn out"));
+  const seen = watchSteps(t);
+  const all = () => [...pool.state.processes];
+  t.after(async () => {
+    const closed = pool.close(true);
+    for (const process of all()) process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  const run = (signal?: AbortSignal) => void pool.run(request({ tenant: "a", limits: { wallMs: 100_000 }, signal }));
+  run();
+  await until(() => all()[0]!.isLeaving);
+  const controller = new AbortController();
+  run(controller.signal);
+  const [shared, own] = all();
+  await until(() => [...own!.runs].every(({ start }) => start?.sent));
+  controller.abort();
+  // It says this after the other.
+  await until(() => own!.state.leavingSince < Infinity);
+  assert.deepEqual([shared!.wornBy, own!.wornBy], [numberOf("a"), undefined]);
+});
 
 // The starter ends such a process, or should.
 for (const attack of ["worn out", "goes on"]) {

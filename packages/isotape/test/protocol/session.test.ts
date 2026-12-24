@@ -51,7 +51,7 @@ const failedSetup = hex("01 00 00 00 00");
 const stored = hex("06 01 aa");
 const notBegun = hex("08");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
-const wornOut = wire(cutBody(Kind.wornOut, 0, new Uint8Array(0)));
+const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
 
 function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false): Buffer {
   const bytes = body((writer) => {
@@ -165,7 +165,7 @@ test("`leaving` is about no run, is empty, and comes after the greeting", () => 
 test("a worker that is worn out takes nothing more, and may still have to leave", () => {
   const { session, start } = open();
   const [first, second, third] = [start(), start(), start()];
-  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out" }]);
+  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out", tenant: 7 }]);
   assert.throws(() => start(), /is leaving/);
   assert.equal(receive(session, ended(first, notBegun), ended(second, ok)).length, 2);
   assert.deepEqual(receive(session, leaving), [{ type: "leaving" }]);
@@ -176,8 +176,8 @@ test("a worker that is worn out takes nothing more, and may still have to leave"
     receive(session, first);
     refuses(session, "out-of-order", wornOut);
   }
-  refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, new Uint8Array(0))));
-  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, new Uint8Array(1))));
+  refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, hex("07"))));
+  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, hex("07 00"))));
 });
 
 const back = (run: number) => wire(cutBody(Kind.back, run, new Uint8Array(0)));

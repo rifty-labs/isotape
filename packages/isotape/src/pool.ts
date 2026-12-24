@@ -198,6 +198,7 @@ export class Pool implements Owner, HeldOwner {
   leaving(process: WorkerProcess): void {
     const { open } = this.#turns;
     if (open.get(process.domain) === process) open.delete(process.domain);
+    this.#mark(process);
     this.update();
   }
 
@@ -205,6 +206,7 @@ export class Pool implements Owner, HeldOwner {
     // Here and not with its runs: they may all be cancelled.
     if (process.isSpareStart) this.#spareBrokeAt = performance.now();
     this.#processes.delete(process);
+    this.#mark(process);
     const { predecessor, successor } = process;
     if (successor !== undefined) {
       successor.predecessor = undefined;
@@ -218,6 +220,14 @@ export class Pool implements Owner, HeldOwner {
 
   moved(): void {
     this.update();
+  }
+
+  /** A process is worn out, or one that was is gone. In a process of one tenant there is nobody to keep from it. */
+  #mark({ wornBy }: WorkerProcess): void {
+    if (!this.#options.shared || wornBy === undefined) return;
+    const marked = new Set<number>();
+    for (const { wornBy } of this.#processes) if (wornBy !== undefined) marked.add(wornBy);
+    this.#turns.marked = marked;
   }
 
   #leavePlace(process: WorkerProcess, run: Run, stays: boolean): void {

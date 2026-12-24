@@ -101,7 +101,7 @@ impl Outlet for MadeAtTheEnd {
     fn leaving(&self, _: Lost) {
         panic!("the program stops");
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("the program leaves next to nothing");
     }
     fn ended(&self, _: Vec<u8>) {
@@ -315,7 +315,7 @@ impl<F: FnOnce() + Send + 'static> Outlet for Then<F> {
     fn leaving(&self, _: Lost) {
         panic!("the program stops");
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("the program leaves next to nothing");
     }
     fn ended(&self, body: Vec<u8>) {

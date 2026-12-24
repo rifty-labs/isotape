@@ -107,8 +107,7 @@ pub struct SetupLimits {
 /// Everything a run needs.
 #[derive(Debug)]
 pub struct Start<'a> {
-    /// The same number for two runs of one tenant that go on at a time, different for two tenants. A tenant with no run
-    /// may come back with another.
+    /// The same number for all runs of one tenant, different for two tenants that have runs at a time.
     pub tenant: u32,
     /// The id of a stored state to start from.
     pub environment: Option<u32>,
@@ -274,6 +273,14 @@ pub enum Unavailable {
 pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
     let mut body = vec![what as u8];
     put_text(&mut body, message, MAX_ERROR_TEXT);
+    body
+}
+
+/// Programs that are gone have left too much in this process, and those of `tenant`, as [`Start::tenant`] has it, the most.
+/// Kind [`Kind::WornOut`], id 0. See [`wear_out`](crate::Session::wear_out).
+pub fn write_worn_out(tenant: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(varint_len(tenant as usize));
+    put_varint(&mut body, tenant);
     body
 }
 

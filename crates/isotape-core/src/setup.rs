@@ -304,7 +304,7 @@ mod tests {
                 malloc::without_room(&running.control.memory, || cannot_be_stored(&mut isolate));
             isolate.abandon();
             if matches!(left, Some(Left::CannotBeKept(_))) {
-                running.outlet.worn_out();
+                running.outlet.worn_out(0);
             }
         });
         assert_eq!(hears.recv(), Ok("worn out"));

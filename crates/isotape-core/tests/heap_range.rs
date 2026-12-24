@@ -63,7 +63,7 @@ impl Outlet for Line {
     fn leaving(&self, why: Lost) {
         let _ = self.0.send(Said::Leaving(why));
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
