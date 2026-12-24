@@ -124,14 +124,15 @@ test("a run cancelled before it is sent, and after that but before the process i
 test("`close({ cancelRuns: true })` during runs, calls and answers leaves no process", time, async (t) => {
   const { isotape, run, busy } = open(t);
   const starts = watchStarts(t);
-  const answering = Promise.withResolvers<void>();
+  const [calling, answering] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const runs = [
     busy("a", 20_000),
-    run("a", { code: CALL, host: { call: never } }),
+    run("a", { code: CALL, host: { call: () => (calling.resolve(), never()) } }),
     run("b", {
       code: CALL,
       host: {
-        call: () => {
+        call: async () => {
+          await calling.promise;
           // It reads nothing for now, so the answer is on its way when `close` comes.
           process.kill(starts[1]!.pid!, "SIGSTOP");
           setImmediate(answering.resolve);
@@ -173,6 +174,8 @@ test("a cancel does not overtake the run it is for", time, async (t) => {
 test("a cancel is not held up by a large answer", time, async (t) => {
   const { run } = open(t);
   const starts = watchStarts(t);
+  const cancels = t.mock.method(Session.prototype, "cancel");
+  const written: Uint8Array[] = [];
   const controller = new AbortController();
   const answer = new Uint8Array(500 << 20);
   const result = await run("a", {
@@ -182,8 +185,10 @@ test("a cancel is not held up by a large answer", time, async (t) => {
     host: {
       call: () => {
         // It reads nothing for now, so the pipe has the first part of the answer and no more when the cancel comes.
-        const { pid } = starts[0]!;
+        const { pid, stdin } = starts[0]!;
         process.kill(pid!, "SIGSTOP");
+        const { write } = stdin!;
+        t.mock.method(stdin!, "write", (piece: Uint8Array) => (written.push(piece), write.call(stdin, piece)));
         setImmediate(() => {
           controller.abort();
           setImmediate(() => process.kill(pid!, "SIGCONT"));
@@ -193,7 +198,11 @@ test("a cancel is not held up by a large answer", time, async (t) => {
     },
   });
   assert.equal(result.status, "cancelled");
-  assert.ok(starts[0]!.stdin!.bytesWritten < answer.length, "the worker had all of the answer before the cancel");
+  const [cancel] = cancels.mock.calls[0]!.result!.flat();
+  const before = written.slice(0, written.indexOf(cancel!));
+  assert.ok(written.includes(cancel!), "the worker was told");
+  const bytes = before.reduce((sum, { length }) => sum + length, 0);
+  assert.ok(bytes > 0 && bytes < answer.length, `the cancel went out after ${bytes} bytes of the answer`);
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -369,12 +378,13 @@ test("the worker processes end with a thread of Node that ends without `close`",
       .then(([{ Isotape }, { starters, workers }]) => {
         const code = "export default (_, host) => { host.begins(); for (;;); }";
         const host = { begins: () => parentPort.postMessage([...starters(), ...workers()]) };
-        return new Isotape().run({ tenant: "a", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
+        return new Isotape({ maxProcesses: 1 }).run({ tenant: "a", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
       });
   `;
   const thread = new Worker(script, { eval: true });
   t.after(() => thread.terminate());
   const [ids] = (await once(thread, "message")) as [number[]];
+  // With one place there is no spare one.
   assert.equal(ids.length, 2);
   await thread.terminate();
   // Not `isKnown`: nobody in that thread looks any more how its child ended, so the system still knows that.

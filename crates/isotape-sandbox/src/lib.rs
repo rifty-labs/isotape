@@ -280,6 +280,7 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// code, so this is a second wall behind careful reading of its orders. An error is now the answer to
 ///
 /// - the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+/// - those for an io_uring: through its memory the system would take orders for what is refused here;
 /// - opening a file for writing, and the calls that make, change, move or remove one by its name;
 /// - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and
 ///   those that send it a signal, but for SIGKILL and SIGABRT;

@@ -113,7 +113,7 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     send(Kind.unavailable, 0, (writer) => {
       writer.u8(0);
-      writer.string(`seccomp\n is missing${", allow it".repeat(800)}`);
+      writer.string(`seccomp\n is missing${", allow it".repeat(1000)}`);
     });
   },
   /** Leaves, and does not end its run. */

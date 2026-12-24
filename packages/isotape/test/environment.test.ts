@@ -234,20 +234,19 @@ test("close waits for a setup, or ends it", time, async () => {
 
 test("setups do not wait for runs, and at most `maxProcesses` of them have a process", time, async (t) => {
   const { isotape, held } = open(t, { maxProcesses: 2 });
-  const starts = watchStarts(t);
+  let most = 0;
+  const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
   const programs = await Promise.all([held("a"), held("b")]);
   const order: number[] = [];
-  let most = 0;
   const setups = [0, 1, 2, 3, 4].map(async (i) => {
     // The third fails: its place goes on to the next all the same.
     const trustedCode = i === 2 ? "throw 1" : `globalThis.x = ${i}`;
     await isotape.prepare({ trustedCode }).catch(() => {});
-    most = Math.max(most, living(starts));
     order.push(i);
   });
   assert.equal(starts.length, 4);
   await Promise.all(setups);
-  assert.ok(most <= 4, `${most} processes`);
+  assert.equal(most, 4);
   assert.deepEqual(order.toSorted(), [0, 1, 2, 3, 4]);
   for (const { end, result } of programs) {
     end();

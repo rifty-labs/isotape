@@ -206,14 +206,11 @@ test("a new tenant gets the place of the longest idle process", time, async (t) 
 
 test("a tenant that always has a next run does not keep its process from the others", time, async (t) => {
   const { busy, run } = open(t, { maxProcesses: 1 });
-  const starts = watchStarts(t);
-  let done = false;
   let most = 0;
+  const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
+  let done = false;
   const chain = async () => {
-    while (!done) {
-      await busy("a", 30);
-      most = Math.max(most, living(starts));
-    }
+    while (!done) await busy("a", 30);
   };
   // Two at a time, so that one always runs when the other ends.
   const chains = [chain(), new Promise((resolve) => setTimeout(resolve, 15)).then(chain)];

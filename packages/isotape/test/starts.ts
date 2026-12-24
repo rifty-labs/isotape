@@ -85,11 +85,11 @@ export function watchStarts(t: TestContext, then: (start: Start) => void = () =>
 }
 
 /**
- * How many of them the system still knows. For the most there are at once: unlike `workers`, it takes no longer than a
- * process that has to end first may live on.
+ * How many of them are asked for or still known to the system. Ask at each start, in `then` of `watchStarts`: one that has
+ * to end first may be gone a moment later. `workers` would take longer than that on macOS.
  */
 export function living(starts: readonly Start[]): number {
-  return starts.filter(({ pid }) => pid !== undefined && isKnown(pid)).length;
+  return starts.filter(({ pid, hasEnded }) => (pid === undefined ? !hasEnded : isKnown(pid))).length;
 }
 
 /**
