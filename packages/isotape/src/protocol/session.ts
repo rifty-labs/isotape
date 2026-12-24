@@ -292,9 +292,12 @@ export class Session {
       case Kind.call:
         this.#stage = "of runs";
         return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
-      default:
+      default: {
         this.#stage = "of runs";
-        return { type: "ended", run: id, ...this.#acceptEnded(id, body) };
+        const { outcome, stdout, stderr, truncated, stays, wallMs, cpuMs, callsNotSent } = this.#acceptEnded(id, body);
+        // By name: for fields that are spread into an object V8 allocates again after every three.
+        return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, wallMs, cpuMs, callsNotSent };
+      }
     }
   }
 

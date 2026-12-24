@@ -15,7 +15,7 @@ import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
 import { groupOf, isKnown, until, workers } from "./processes.ts";
-import { endAll, type Start, watchStarts } from "./starts.ts";
+import { endAll, living, type Start, watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
@@ -192,6 +192,21 @@ test("runs whose heaps do not fit into one process wait", time, async (t) => {
   assert.ok(small!.status === "ok" && small!.usage.waitedMs >= 300);
 });
 
+// docs/api.md, "Placement": also the wait of a tenant that has done nothing has an end, with that of a run there.
+test("in a shared process a run without heap holds back those of others that would fit, until a run has ended", time, async (t) => {
+  const { busy, run, held } = open(t, { placement: "shared-process" });
+  const first = busy("a", 300, { limits: { wallMs: 300, cpuMs: 300, heapMiB: 2048 } });
+  const second = held("a", { wallMs: 20_000, heapMiB: 2048 });
+  const neighbour = await run("b");
+  assert.ok(neighbour.status === "ok" && neighbour.usage.waitedMs >= 300);
+  assert.equal((await first).status, "limit");
+  // It has not waited for this one, which goes on.
+  const { end, result } = await second;
+  assert.equal(await Promise.race([result, "goes on"]), "goes on");
+  end();
+  assert.equal((await result).status, "ok");
+});
+
 test("a new tenant gets the place of the longest idle process", time, async (t) => {
   const { run } = open(t, { maxProcesses: 2 });
   await run("a");
@@ -206,13 +221,11 @@ test("a new tenant gets the place of the longest idle process", time, async (t) 
 
 test("a tenant that always has a next run does not keep its process from the others", time, async (t) => {
   const { busy, run } = open(t, { maxProcesses: 1 });
-  let done = false;
   let most = 0;
+  const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
+  let done = false;
   const chain = async () => {
-    while (!done) {
-      await busy("a", 30);
-      most = Math.max(most, workers().length);
-    }
+    while (!done) await busy("a", 30);
   };
   // Two at a time, so that one always runs when the other ends.
   const chains = [chain(), new Promise((resolve) => setTimeout(resolve, 15)).then(chain)];

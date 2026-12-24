@@ -19,6 +19,17 @@ differences.
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
 default pays a process per tenant; spare isolates are not shared between tenants.
 
+## 2026-12-24 What V8 compiled is kept in the process that compiled it, and nowhere else
+
+Manager and author. A worker keeps the compiled form of a program that comes again (V8 calls it a
+code cache). V8 trusts such bytes: of the text it compares little more than the length, and forged ones
+can make it do anything. So a form hangs on the text object it was made from and is never looked up;
+it belongs to one tenant, and is never sent, stored or shared. It does come from a process that ran
+guest code, but whoever could forge it has broken V8 there already and has every later run in that
+process anyway. V8 cannot be stopped while it writes a form, so one is made only if the heap it is
+written from is small; no other number we tried bounds the time and memory for every text. Cost: each process
+compiles for itself, twice, a form is lost with its process, and a program with a large heap has none.
+
 ## 2026-12-23 What V8 takes from `malloc` is counted, through a hook in V8's own archive
 
 Manager. One function of 20 KB can make V8's compilers take gigabytes that no limit of V8 counts, so

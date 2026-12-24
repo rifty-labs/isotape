@@ -161,26 +161,28 @@ export class Run {
   end(ended: Ended): void {
     const { outcome } = ended;
     const { limits } = this.request;
-    const base = {
-      hostErrors: this.#hostErrors,
-      callsNotSent: ended.callsNotSent,
-      output: outputOf(ended),
-      usage: { waitedMs: this.startedAt - this.#called, wallMs: ended.wallMs, cpuMs: ended.cpuMs },
-    };
+    // Each result names them again: for fields that are spread into an object V8 allocates again after every three.
+    const hostErrors = this.#hostErrors;
+    const { callsNotSent } = ended;
+    const output = outputOf(ended);
+    const usage = { waitedMs: this.startedAt - this.#called, wallMs: ended.wallMs, cpuMs: ended.cpuMs };
     switch (outcome.type) {
       case "ok":
-        return this.#settle({ status: "ok", value: outcome.value, ...base });
+        return this.#settle({ status: "ok", value: outcome.value, hostErrors, callsNotSent, output, usage });
       case "error":
-        return this.#settle({ status: "error", error: outcome.error, ...base });
+        return this.#settle({ status: "error", error: outcome.error, hostErrors, callsNotSent, output, usage });
       case "limit":
         return this.#settle({
           status: "limit",
           limit: outcome.limit,
           waitingFor: [...new Set(this.#calls.values())],
-          ...base,
+          hostErrors,
+          callsNotSent,
+          output,
+          usage,
         });
       case "cancelled":
-        return this.#settle({ status: "cancelled", ...base });
+        return this.#settle({ status: "cancelled", hostErrors, callsNotSent, output, usage });
       case "input-too-large":
         return this.reject(
           new IsotapeError(

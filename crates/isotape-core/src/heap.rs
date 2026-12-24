@@ -117,6 +117,12 @@ pub(crate) fn leave(say: impl FnOnce()) {
     CHANGED.notify_all();
 }
 
+/// Whether what live isolates may take is no more than half of the heap. Then the next run finds room for its share,
+/// unless many come at once or it asks for more than half.
+pub(crate) fn is_half_free() -> bool {
+    lock().taken <= SHARED_HEAP_BYTES / 2
+}
+
 /// A run was cancelled: if it waits here, it need not any more.
 pub(crate) fn wake() {
     // With the lock, or it could come between the look of the run and its sleep.

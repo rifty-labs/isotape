@@ -11,8 +11,8 @@ use std::thread::{self, Thread};
 use std::time::Duration;
 
 use isotape_core::{
-    Answer, Error, Input, Limits, Lost, Outlet, Program, Run, Setup, SharedBytes, SharedBytesById,
-    SharedBytesInParts, Snapshot, Text,
+    Answer, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup, SharedBytes,
+    SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
     self as protocol, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare, Session,
@@ -443,7 +443,7 @@ fn in_message(
 /// What runs name by its id.
 #[derive(Default)]
 struct Objects {
-    texts: HashMap<u32, Text>,
+    texts: HashMap<u32, KeptText>,
     states: HashMap<u32, Snapshot>,
     shared_bytes: SharedBytesById,
 }
@@ -463,7 +463,7 @@ impl Objects {
     ) -> Result<(), Error> {
         match message {
             ToWorker::Text(text) => {
-                self.texts.insert(id, Text::in_message(body, *text));
+                self.texts.insert(id, Text::in_message(body, *text).into());
             }
             ToWorker::Environment => {
                 // SAFETY: the caller's promise.
@@ -625,5 +625,48 @@ mod tests {
         assert_eq!(take(1, ToWorker::Release, &nothing), (0, 0, 1));
         assert!(kept.iter().all(|body| body.upgrade().is_none()));
         assert_eq!(take(4, ToWorker::Release, &nothing), (0, 0, 0));
+    }
+
+    #[test]
+    fn runs_of_one_text_share_what_v8_compiled() {
+        let mut objects = Objects::default();
+        for (id, text) in [
+            (1, "import { x } from 'x'; export default x"),
+            (2, "export const x = 1"),
+        ] {
+            let text = Arc::new(text.as_bytes().to_vec());
+            // SAFETY: it is no state.
+            unsafe { objects.take(id, &ToWorker::Text(Str::OneByte(&text)), &text) }.unwrap();
+        }
+        // The name of the module, and `undefined`.
+        let body = Arc::new(vec![b'x', 0]);
+        let start = Start {
+            tenant: 1,
+            environment: None,
+            limits: SetupLimits {
+                heap_mib: 16,
+                buffers_mib: 16,
+                cpu_ms: 10_000,
+                wall_ms: 10_000,
+            },
+            output_bytes: 0,
+            value_bytes: 100,
+            host_calls: 1,
+            code: 1,
+            modules: vec![(Str::OneByte(&body[..1]), 2)],
+            host: Vec::new(),
+            input: protocol::EncodedValue::at(&body, 1),
+        };
+        let used = || isotape_core::counts().forms_used;
+        let before = used();
+        for used_so_far in [0, 0, 2, 4] {
+            let (sender, end) = mpsc::channel();
+            isotape_core::start(program(&body, &start, &objects), End(sender)).unwrap();
+            // The value 1.
+            assert_eq!(end.recv().unwrap()[..3], [0, 4, 2]);
+            // Nothing of the run is left.
+            assert!(end.recv().is_err());
+            assert_eq!(used() - before, used_so_far);
+        }
     }
 }

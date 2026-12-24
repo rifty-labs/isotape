@@ -33,9 +33,10 @@ A red test is not made to fit. It says that V8 behaves differently, and the comm
 A new crate often has the V8 of the one before, and a new V8 can take months: V8 15.2 was the newest on crates.io from
 1 August to 2 December 2026.
 
-**Also with the newest crate, and within the same version of V8, fixes are missing.** Chrome goes on mending a version after
-rusty_v8 has taken it. The crates of 2 and 8 December have V8 as it was on 7 November; on 24 December the branch it came from
-had fixes for dozens of published holes more (#151, which also says how to look again). The daily job does not see this.
+**Also with the newest crate, and within the same line of V8, such as 15.8, fixes can be missing.** Chrome goes on mending a
+line after rusty_v8 has taken it, and only the last numbers of the version change. The crates of 2 and 8 December have V8 as
+it was on 7 November; on 24 December the branch it came from had fixes for dozens of published holes more (#151, which also
+says how to look again). The daily job does not see this.
 
 **Nobody has tried any of what follows.** It is what one can read in rusty_v8, and no promise that it works or how long it
 takes. [GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of
@@ -46,7 +47,7 @@ can use a V8 that we have built. There are three places to take the fix from:
 
 | From | Good | Bad |
 |---|---|---|
-| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same version of V8 with the fixes made for it since | it ends when Chrome stops mending that version |
+| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same line of V8, with the fixes made for it since | it ends when Chrome stops mending that line |
 | `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
 | one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
 
@@ -85,6 +86,7 @@ Nothing to do if they are green. If one is red, begin here.
 | The names V8 adds only when a program starts | `WATCHER` in `late_names.rs` | `isotape-core/tests/snapshots.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
 | What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
+| V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
@@ -111,6 +113,10 @@ Nothing to do if they are green. If one is red, begin here.
       output of all test runs, also green ones.
 - [ ] **Reasons that may be gone.** Several flags work around something in V8; each names its issue.
 - [ ] **The release notes** of rusty_v8 between the two versions, for changes in what is prebuilt and in its features.
+- [ ] **What V8 writes into a compiled form** (its code cache). The bound for the time and memory of that is what is on
+      the heap, see `MOST_ON_THE_HEAP` in `modules.rs`. So nothing may be written that is larger than it is on the heap:
+      look at slices and external strings in `src/snapshot/code-serializer.*` and `serializer.cc`. And `new_space` still
+      has to be the name of the area for small new objects, or fewer programs get a form.
 - [ ] **What a user sees:** V8's version in `docs/`, and texts of errors that changed.
 
 Whoever adds something to isotape that counts on how V8 is made inside adds a line to one of the two lists.
