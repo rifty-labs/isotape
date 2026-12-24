@@ -40,21 +40,27 @@ export function memory(pid: number): number {
 
 function filters(pid: number | "self"): number {
   const count = /^Seccomp_filters:\s+(\d+)$/m.exec(read(`/proc/${pid}/status`))?.[1];
-  if (count === undefined) throw new Error(`Linux does not say how many filters on system calls process ${pid} has`);
+  if (count === undefined) throw new Error(`Linux does not say how many filters on system calls process ${pid} has, or it has ended`);
   return Number(count);
 }
 /** Whether the process has a filter on system calls of its own. All of a container can have one, the harness too. */
 export const filtered = (pid: number) => filters(pid) > filters("self");
 
+/** One number for each table of processes it is in, from the outermost. */
+const numbers = (pid: number | "self") => /^NSpid:(.*)$/m.exec(read(`/proc/${pid}/status`))?.[1]!.trim().split(/\s+/).length ?? 0;
+/** Whether it does not see the machine's processes: it has "namespaces" of its own, as Linux calls them. */
+export const secluded = (pid: number) => numbers(pid) > numbers("self");
+
 /**
  * The most memory a process has had, as Linux keeps it. Looks again and again, because that goes with the process. Ends
- * all of them when one takes more than `mostMib`: the machine is needed.
+ * a process that takes more than `mostMib`: the machine is needed. The others go on, or do not, by themselves.
  */
 export class Peak {
   /** MiB of each process, when it was first seen and now. A process that began later began with nothing. */
   readonly #seen = new Map<number, { first: number; most: number }>();
   readonly #timer: NodeJS.Timeout;
-  tooMuch = false;
+  /** Which one it had to end: the service itself, or one under it. */
+  tooMuch: "the service" | "another" | undefined;
 
   constructor(pid: number, mostMib: number) {
     const look = (first: boolean) => {
@@ -63,10 +69,11 @@ export class Peak {
         if (Number.isNaN(most)) continue;
         const seen = this.#seen.get(each) ?? { first: first ? most : 0, most };
         this.#seen.set(each, { ...seen, most });
-      }
-      if (this.grown > mostMib) {
-        this.tooMuch = true;
-        end(pid);
+        if (most - seen.first <= mostMib) continue;
+        if (each === pid) this.tooMuch = "the service";
+        else this.tooMuch ??= "another";
+        // A process under it takes those with it that it has started.
+        end(each);
       }
     };
     look(true);

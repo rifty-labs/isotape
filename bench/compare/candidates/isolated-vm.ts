@@ -26,7 +26,9 @@ export function open(): Candidate {
       };
       try {
         const context = isolate.createContextSync();
-        context.global.setSync("input", new ivm.ExternalCopy(input).copyInto({ release: true, transferIn: true }));
+        // The README: "Primitives (except for `Symbol`) are always transferable".
+        const primitive = typeof input !== "object" || input === null;
+        context.global.setSync("input", primitive ? input : new ivm.ExternalCopy(input).copyInto({ release: true, transferIn: true }));
         // The program never sees a `Reference`, which the README warns of, only a function around it.
         const names = Object.keys(host);
         const functions = names.map(

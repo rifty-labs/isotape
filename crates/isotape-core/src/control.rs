@@ -187,6 +187,8 @@ pub(crate) struct Finish {
     /// Whether guest code has run.
     pub(crate) has_begun: bool,
     pub(crate) usage: Usage,
+    /// Host calls that still waited for room. Only the thread of the program can count them, and does it last.
+    pub(crate) calls_not_sent: u32,
 }
 
 impl Finish {
@@ -570,6 +572,7 @@ impl State {
                 wall_ms: ms(times.wall),
                 cpu_ms: ms(times.cpu),
             },
+            calls_not_sent: 0,
         }
     }
 }

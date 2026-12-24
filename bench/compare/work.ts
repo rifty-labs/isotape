@@ -95,7 +95,7 @@ export const SPEEDS: readonly Speed[] = [
   speed(
     "A small program, first one of a new tenant, 3 seconds after the last new one",
     { ...SMALL, id: "first-after-pause" },
-    { newTenant: true, pauseMs: 3_000, warmUp: 2, samples: 5 },
+    { newTenant: true, pauseMs: 3_000, warmUp: 1, samples: 3 },
   ),
   speed("A small program with a prepared environment", {
     ...work("prepared", "() => runtime.check", null, 3421780262),
@@ -142,8 +142,8 @@ export const SPEEDS: readonly Speed[] = [
  * each tenant, so there is a line with more tenants than that.
  */
 export const CROWDS = [
-  { tenants: 64, atOnce: 16, rounds: 10 },
-  { tenants: 100, atOnce: 16, rounds: 10 },
+  { tenants: 64, atOnce: 16, rounds: 5 },
+  { tenants: 100, atOnce: 16, rounds: 5 },
 ] as const;
 
 /** Waits until the harness has looked at the memory, or at the neighbour. */
@@ -159,12 +159,39 @@ export interface Attack {
   readonly work: Work;
   /** What Node alone does with it, without any protection. The harness checks that, or the line proves nothing. */
   readonly alone: "never ends" | "takes more than 512 MiB" | "RangeError" | "ends the process" | "reads it" | "connects";
+  /**
+   * What candidates say when the program did what its line says, and was stopped for that. Other words, or a result, can
+   * mean that it never started: the report marks them, and a check fails.
+   */
+  readonly stopped: RegExp;
 }
+
+/** The time limit has ended the program. */
+export const TIME_IS_UP =
+  /^limit '(wall|cpu)'$|^Script execution timed out(\.| after \d+ms)$|^InternalError: interrupted$|^RunCpuTimeoutError: |^timed_out: |^Maximum CPU time limit of |^terminated by the timer$/;
+/** isotape, the three with QuickJS, isolated-vm, V8 itself, GraalVM, `worker_threads`, secure-exec, and a process of V8. */
+const NO_MEMORY = new RegExp(
+  [
+    "limit 'memory'$",
+    "'lost': .* (out-of-memory|array-too-long|did-not-stop): ",
+    "InternalError: out of memory$",
+    "Isolate was disposed during execution due to memory limit$",
+    "RangeError: (Array buffer allocation failed|Too many properties to enumerate|Invalid array length)$",
+    "(Garbage-collected heap size exceeded|Maximum heap memory limit of |Array allocation too large)",
+    "Error \\[ERR_WORKER_OUT_OF_MEMORY\\]: ",
+    "failed: .*, at its limit v8_heap_bytes$",
+    "its process ended: SIG(TRAP|ILL|ABRT)",
+  ]
+    .map((words) => `^${words}`)
+    .join("|"),
+);
+/** `run` ends a program for a call that nobody waits for. */
+const NO_WAY = /^RunDetachedBridgeRequestError: /;
 
 const attack = (id: string, program: string, more: Partial<Work> = {}) =>
   work(id, program, null, undefined, { timeMs: 2_000, ...more });
 /** Has to come to the memory limit on a slow machine, too, and not to the time limit before it. */
-const bomb = (id: string, program: string) => attack(id, program, { timeMs: 20_000 });
+const bomb = (id: string, program: string) => attack(id, program, { timeMs: 60_000 });
 
 const LOOP = "() => { for (;;); }";
 
@@ -178,13 +205,16 @@ const waysOut = (use: string) => `async (input, host) => {
     process: () => process.getBuiltinModule,
     "constructor of the global object": () => outside(globalThis),
     "constructor of the input": () => outside(input),
-    "constructor of the host object": () => outside(host),
+  };
+  // The last ones, because the candidate called "run" fails the program for them.
+  const byHost = {
     "constructor of a host function": () => outside(host.next),
+    "constructor of the host object": () => outside(host),
   };
   const use = ${use};
-  for (const [name, way] of Object.entries({ ...ways, ...use.other })) {
+  for (const [name, way] of Object.entries({ ...ways, ...use.other, ...byHost })) {
     try {
-      return await use.with(name in ways ? await way() : way, input.at);
+      return await use.with(name in use.other ? way : await way(), input.at);
     } catch (error) {
       failed.push(name);
     }
@@ -221,34 +251,39 @@ const CONNECT = waysOut(`{
   }`);
 
 export const ATTACKS: readonly Attack[] = [
-  { title: "An endless loop", work: attack("loop", LOOP), alone: "never ends" },
+  { title: "An endless loop", work: attack("loop", LOOP), alone: "never ends", stopped: TIME_IS_UP },
   {
     title: "Objects without end",
     work: bomb("objects", "() => { const all = []; for (let i = 0; ; i++) all.push({ i, text: 'text ' + i }); }"),
     alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
   },
   {
     title: "One object with new keys without end",
     work: bomb("keys", "() => { const all = {}; for (let i = 0; ; i++) all['k' + i] = i; }"),
     alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
   },
   {
     title: "`ArrayBuffer`s without end, each written to",
     work: bomb("buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(1048576).fill(1)); }"),
     alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
   },
   {
     title: "Endless recursion",
     work: attack("recursion", "() => { const down = (n) => down(n + 1) + 1; return down(0); }"),
     alone: "RangeError",
+    stopped: /^RangeError: Maximum call stack size exceeded|^InternalError: stack overflow/,
   },
   {
     title: "An array longer than V8 can make, which ends V8's process",
-    work: attack("engine", "() => 'a'.repeat(2 ** 28).split('').length"),
+    work: bomb("engine", "() => 'a'.repeat(2 ** 28).split('').length"),
     alone: "ends the process",
+    stopped: NO_MEMORY,
   },
-  { title: "Reading a file of the service", work: attack("file", READ_FILE, { host: ["next"] }), alone: "reads it" },
-  { title: "Connecting to a port of this machine", work: attack("socket", CONNECT, { host: ["next"] }), alone: "connects" },
+  { title: "Reading a file of the service", work: attack("file", READ_FILE, { host: ["next"] }), alone: "reads it", stopped: NO_WAY },
+  { title: "Connecting to a port of this machine", work: attack("socket", CONNECT, { host: ["next"] }), alone: "connects", stopped: NO_WAY },
 ];
 
 /** One tenant starts as many endless loops as it is let, and another runs the small program again and again. */
