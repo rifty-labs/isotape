@@ -1,4 +1,5 @@
-import { hash } from "node:crypto";
+// Not `{ hash }`: Node before 20.12 has none, and would fail here instead of in `checkNode`, which says what to do.
+import * as crypto from "node:crypto";
 import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
@@ -600,7 +601,7 @@ export class WorkerProcess implements ChildOwner, Place {
  */
 function keyOf(source: string): TextKey {
   if (source.length <= MAX_KEY_UNITS) return source;
-  return BigInt(`0x${hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
+  return BigInt(`0x${crypto.hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */
