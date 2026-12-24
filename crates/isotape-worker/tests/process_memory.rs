@@ -12,13 +12,15 @@ mod service;
 use std::collections::HashMap;
 
 use service::hostile::{NEXT, NEXT_RESULT};
-use service::{Call, Ended, Job, LONG, Message, Model, Service, command};
+use service::{Call, Ended, Job, Message, Model, Service, command};
 
 fn job(tenant: u32, code: &str) -> Job<'_> {
     Job {
         tenant,
         heap_mib: 128,
         buffers_mib: 128,
+        // What waits for a limit that does not come ends by this one.
+        wall_ms: 60_000,
         host: &["meet"],
         ..Job::new(code)
     }
@@ -46,8 +48,11 @@ const LEAVES_HOLES: &str = "export default () => {
   }";
 
 /// Takes 110 MiB of one size, gives a block of each page back, and when others have taken those, all the rest.
+/// At the size 0 it waits, and so does the next one at its end: how fast they are must not decide whether they are still
+/// there when somebody looks.
 const FILLS: &str = "export default async (sizes, host) => {
     for (const size of sizes) {
+      if (!size) await new Promise(() => setTimeout(() => {}, 100_000));
       const all = [], step = Math.floor(16000 / size);
       for (let n = 0; n < 110 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
       for (let i = 0; i < all.length; i += step) all[i].transfer(0);
@@ -67,7 +72,7 @@ const KEEPS: &str = "export default async (sizes, host) => {
       for (let n = 0; n < 110 * 2 ** 20 / size / step; n++) kept.push(new ArrayBuffer(size));
       await host.meet();
     }
-    return 'done';
+    await new Promise(() => setTimeout(() => {}, 100_000));
   }";
 
 /// Each is of another class of blocks.
@@ -185,9 +190,10 @@ fn a_tenant_pays_for_what_its_programs_do_together() {
 fn if_nobody_has_more_than_its_part_all_go() {
     let mut service = with_little_room();
     let neighbour = service.start(&job(3, WAITS));
+    let and_wait = [&SIZES[..], &[0.0]].concat();
     let [fills, keeps] = [(1, FILLS), (2, KEEPS)].map(|(tenant, code)| {
         service.start(&Job {
-            input: sizes(&SIZES),
+            input: sizes(if tenant == 1 { &and_wait } else { &SIZES }),
             ..job(tenant, code)
         })
     });
@@ -272,8 +278,6 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
     let mut start = |tenant, code, input| {
         let run = service.start(&Job {
             input: Model::Number(input),
-            // If nobody has to go, a holder ends by this, and the neighbour does not.
-            wall_ms: if tenant == 1 { 60_000 } else { LONG },
             ..job(tenant, code)
         });
         (run, service.call_of(run))
