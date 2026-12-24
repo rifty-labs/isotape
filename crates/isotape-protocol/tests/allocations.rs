@@ -170,6 +170,19 @@ fn the_hot_path_allocates_only_the_message() {
     });
     assert!(largest < size as usize + 3000, "{largest} for {size}");
 
+    // The room after a large value is enough for a little more and for the end.
+    let alone = Model::Array(vec![three_mib()]);
+    let with_more = Model::Array(vec![three_mib(), Model::Null, Model::Number(1.5)]);
+    let [alone, with_more] = [source(&alone), source(&with_more)].map(|value| {
+        let (_, calls, _) = count(|| {
+            let mut body = Vec::new();
+            let ended = Ended::ok(&mut body, &mut from, &value, u32::MAX).unwrap();
+            ended.finish(b"", b"", false, usage);
+        });
+        calls
+    });
+    assert_eq!(with_more, alone, "small values after a large one");
+
     // One module and one host function; the lists are all that reading makes.
     let mut start = vec![
         1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f', 0,

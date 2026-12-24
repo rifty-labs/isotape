@@ -10,6 +10,7 @@ import { type Link, Run } from "./run.ts";
 import { domainOf, nextStep, type Step, toMakeRoom, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
+import { Spare } from "./spare.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -17,6 +18,10 @@ const LOOK_MS = 1000;
 const LOOK_LEAST_MS = 10;
 /** After so many processes that ended before they began it, a run is given up. */
 const MOST_HANDED = 3;
+/** After a spare process that broke before a tenant came, there is none for so long: the next one may break too. */
+const SPARE_BROKE_MS = 10_000;
+/** So long the first runs of a tenant that has just got its process hold back the next spare one. */
+const FIRST_RUNS_MS = 1000;
 
 /** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
 export class Pool implements Owner, HeldOwner {
@@ -28,6 +33,13 @@ export class Pool implements Owner, HeldOwner {
   readonly #processes = new Set<WorkerProcess>();
   /** In the order of `prepare`. The first `maxProcesses` have a process of their own, beside those; the others wait. */
   readonly #setups = new Set<Setup>();
+  /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
+  #spare: Spare | undefined;
+  /** When the last one broke that nobody had yet. */
+  #spareBrokeAt = -Infinity;
+  #spareSoon: NodeJS.Immediate | undefined;
+  /** When a run was last given to a process. */
+  #lastStart = -Infinity;
   /** Accepted and not settled. */
   readonly #runs = new Set<Run>();
   #accepted = 0;
@@ -255,7 +267,49 @@ export class Pool implements Owner, HeldOwner {
       // Whatever fails goes to the caller, and must not be the last thing the pool does.
       this.#updating = false;
     }
-    if (this.#runs.size + this.#processes.size + this.#setups.size === 0) this.#closing?.resolve();
+    if (this.#closing !== undefined) this.#spare?.retire();
+    if (this.#runs.size + this.#processes.size + this.#setups.size === 0 && this.#spare === undefined) {
+      this.#closing?.resolve();
+    }
+    // Not now: what a run has just given should reach the service first.
+    if (this.#spareSoon === undefined && this.#wantsSpare()) {
+      this.#spareSoon = setImmediate(() => this.#makeSpare()).unref();
+    }
+  }
+
+  /**
+   * Whether it is time to start a spare process. That stops the event loop for as long as the system takes, so it
+   * waits until the first runs in each tenant's process are over or have gone on for a while: whoever has just been
+   * given the spare one does not pay for the next. Runs that wait do not put it off, or one tenant that always has some
+   * would keep it from all.
+   */
+  #wantsSpare(): boolean {
+    const { maxProcesses, idleProcessMs, shared } = this.#options;
+    // All tenants of a shared process have it already. And with 0 nothing is to be idle.
+    if (shared || this.#closing !== undefined || this.#spare !== undefined) return false;
+    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses) return false;
+    const now = performance.now();
+    if (now - this.#spareBrokeAt < SPARE_BROKE_MS || now - this.#lastStart >= idleProcessMs) return false;
+    for (const { isReady, isNew, since } of this.#processes) {
+      if (!isReady || (isNew && now - since < FIRST_RUNS_MS)) return false;
+    }
+    return true;
+  }
+
+  #makeSpare(): void {
+    this.#spareSoon = undefined;
+    // `spawn` calls hooks of the service.
+    if (this.#wantsSpare()) {
+      this.step(() => {
+        const spare = new Spare(this.#binary, (broke) => {
+          this.#spare = undefined;
+          if (broke) this.#spareBrokeAt = performance.now();
+          this.update();
+        });
+        this.#spare = spare;
+        spare.launch();
+      });
+    }
   }
 
   /** Whether there was one to start. */
@@ -276,7 +330,12 @@ export class Pool implements Owner, HeldOwner {
   }
 
   #next(): Step<Run, WorkerProcess> | undefined {
-    return nextStep(this.#options, this.#turns, this.#processes);
+    const step = nextStep(this.#options, this.#turns, this.#processes);
+    if (step === undefined || this.#spare === undefined || this.#spare.isFree) return step;
+    // One that ends has its place until it is gone, in a moment, and those behind in line wait with the first for that.
+    // It is there only if `nextStep` finds a place free.
+    const needsPlace = !this.#turns.open.has(domainOf(step.tenant.name, this.#options));
+    return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses ? undefined : step;
   }
 
   /** For the tests: test/holds.ts has what must be true of it after every step. */
@@ -285,6 +344,7 @@ export class Pool implements Owner, HeldOwner {
       options: this.#options,
       turns: this.#turns,
       processes: this.#processes,
+      spare: this.#spare,
       setups: this.#setups,
       runs: this.#runs,
       isUpdating: this.#updating,
@@ -321,11 +381,14 @@ export class Pool implements Owner, HeldOwner {
 
   #start(run: Run, instead: WorkerProcess | undefined): void {
     this.#keepLooking();
+    this.#lastStart = performance.now();
     const domain = domainOf(run.request.tenant, this.#options);
     let process = this.#turns.open.get(domain);
     const isNew = process === undefined;
     if (process === undefined) {
-      process = new WorkerProcess(this.#binary, this.#options.shared, domain, this);
+      const spare = this.#spare?.isFree ? this.#spare : undefined;
+      process = new WorkerProcess(this.#binary, this.#options.shared, domain, this, spare);
+      if (spare !== undefined) this.#spare = undefined;
       this.#turns.open.set(domain, process);
       this.#processes.add(process);
       if (instead !== undefined) {
@@ -346,6 +409,7 @@ export class Pool implements Owner, HeldOwner {
       this.#rest(process);
     }
     if (!isNew || process.isEnding) return;
+    if (process.isLaunched) return;
     if (instead === undefined) process.launch();
     else instead.end();
   }
@@ -377,7 +441,10 @@ export class Pool implements Owner, HeldOwner {
       if (!this.#endIfUnused(process, this.#options.idleProcessMs)) process.check(now);
     }
     for (const setup of this.#setups) setup.check(now);
-    if (this.#processes.size + this.#setups.size > 0) return;
+    if (now - this.#lastStart >= this.#options.idleProcessMs) this.#spare?.retire();
+    this.#spare?.check(now);
+    this.#makeSpare();
+    if (this.#processes.size + this.#setups.size > 0 || this.#spare !== undefined) return;
     clearInterval(this.#timer);
     this.#timer = undefined;
   };

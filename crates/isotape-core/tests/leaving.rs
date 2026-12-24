@@ -54,20 +54,20 @@ fn nothing_begins_once_the_process_says_that_it_is_leaving() {
     let (said, hears) = mpsc::channel();
     let endless = "[].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
     let endless = Program::new(endless).limits(Limits {
-        wall_time: Duration::from_millis(50),
+        // Not wall time: on a busy machine that could be over before the program gets there.
+        cpu_time: Duration::from_millis(50),
         ..small()
     });
     isotape_core::start(endless, Line { name: "lost", said }).unwrap();
 
-    assert_eq!(hears.recv().unwrap(), Said::Leaving);
-    let mut ends = [hears.recv().unwrap(), hears.recv().unwrap()];
-    ends.sort_by_key(|end| matches!(end, Said::Ended("next", _)));
+    let mut said: Vec<Said> = hears.iter().take(3).collect();
+    // On a busy machine this end can come before anybody knows that the program is lost.
+    let end = Said::Ended("lost", Outcome::Limit("cpu"));
+    let at = said.iter().position(|it| *it == end);
+    said.remove(at.unwrap_or_else(|| panic!("{said:?}")));
     assert_eq!(
-        ends,
-        [
-            Said::Ended("lost", Outcome::Limit("wall")),
-            Said::Ended("next", Outcome::NotBegun),
-        ]
+        said,
+        [Said::Leaving, Said::Ended("next", Outcome::NotBegun)]
     );
 
     let setup = prepare(Setup::new("globalThis.x = 1").limits(small()));

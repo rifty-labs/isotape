@@ -55,6 +55,9 @@ jobs:
           cargo test --locked -p isotape-bench
           cargo build --locked -p isotape-worker
           cargo run --locked -p isotape-bench -- check
+          # The bench measures this build too, and no other test makes it.
+          cargo build --locked --no-default-features -p isotape-worker --features isotape-worker/uncounted-for-bench
+          cargo run --locked --no-default-features -p isotape-bench -- check
 
   typescript:
     runs-on: ubuntu-24.04

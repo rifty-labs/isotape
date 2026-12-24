@@ -403,11 +403,16 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
     if !cleaned.is_ok_and(|status| status.success()) {
         return Err("cargo cannot remove the V8 it built before".into());
     }
+    let mut features = v8.features.to_vec();
+    // The worker does not start this V8 by itself: it cannot count what it takes from malloc.
+    if !v8.features.contains(&"ptrcomp") {
+        features.push("isotape-worker/uncounted-for-bench");
+    }
     let output = cargo()
         .args(["build", "--locked", "--release", "--no-default-features"])
         // The worker is the part of isotape that a service starts. Both have a feature of each name.
         .args(["-p", env!("CARGO_PKG_NAME"), "-p", "isotape-worker"])
-        .args(["--features", &v8.features.join(",")])
+        .args(["--features", &features.join(",")])
         // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
         .arg("--message-format=json-render-diagnostics")
         .output()

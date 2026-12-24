@@ -187,6 +187,17 @@ impl<R: Read> FrameReader<R> {
         Ok(header)
     }
 
+    /// Whether [`Self::next_frame`], and taking the payload after it, would not wait for the pipe: all of
+    /// the next frame has been read into the buffer. False if the current payload was not taken.
+    pub fn has_next(&self) -> bool {
+        match self.pipe.buffer().split_first_chunk::<HEADER_BYTES>() {
+            Some(([_, _, l0, l1, ..], rest)) => {
+                self.left == 0 && rest.len() >= usize::from(u16::from_le_bytes([*l0, *l1]))
+            }
+            None => false,
+        }
+    }
+
     /// Takes the payload of the frame `header`, the one [`Self::next_frame`] just gave. Gives the
     /// message's body once this was its last frame. `most` is the largest body it may have.
     ///

@@ -690,8 +690,8 @@ fn an_access_out_of_bounds_is_an_error_and_a_full_stack_still_ends_only_its_prog
         modules: &[("names", &renames)],
         ..Job::new("import { x0 } from 'names'")
     });
-    service.leaving_with(full);
     service.end_of(full).assert_limit("memory");
+    service.leaving();
     service.answer(&call, &Model::Undefined);
     service.end_of(beside).assert_value(expected);
     service

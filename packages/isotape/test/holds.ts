@@ -3,6 +3,7 @@
  * break without any run showing it at once: more processes than allowed, a place given out twice, a run that is lost.
  */
 import type { TestContext } from "node:test";
+import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
@@ -28,8 +29,22 @@ export function broken(pool: Pool): string[] {
 
   // Places. Each has one process, and at most one that waits for it.
   const first = processes.filter(({ predecessor }) => predecessor === undefined);
-  must(first.length <= maxProcesses, `${first.length} places are taken, of ${maxProcesses}`);
-  must(processes.filter(({ isLaunched }) => isLaunched).length <= maxProcesses, "more processes live than may");
+  const { spare } = state;
+  const spares = spare === undefined ? 0 : 1;
+  must(first.length + spares <= maxProcesses, `${first.length + spares} places are taken, of ${maxProcesses}`);
+  const live = processes.filter(({ isLaunched }) => isLaunched).length;
+  must(live + spares <= maxProcesses, "more processes live than may");
+  if (spare !== undefined) {
+    const { child, wasGiven } = spare.state;
+    must(!wasGiven, "a process that was given to a tenant is the spare one");
+    must(processes.every((process) => process.state.child !== child), "the spare process is also a tenant's");
+    must(child.isLaunched, "a spare process is kept that was not started");
+    must(child.session.state.runs.length === 0, "the spare process has a run");
+    // The greeting may still wait for the pipe.
+    must(child.outbox.waiting.length <= 1, "the spare process is sent something");
+    must(!state.options.shared && state.options.idleProcessMs > 0, "there is a spare process where there may be none");
+    must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
+  }
   for (const process of processes) {
     const { predecessor, successor, isLaunched, isLeaving, idle } = process;
     must(isLaunched === (predecessor === undefined), "a process waits to be launched and for nothing, or the reverse");
@@ -201,7 +216,7 @@ export function broken(pool: Pool): string[] {
   must(state.next() === undefined, "a run could start, and nothing starts it");
   must(toMakeRoom(state.options, turns, state.processes).length === 0, "a worn-out process has to make room, and nothing tells it");
   must(hasRoomToCome(state.options, turns, processes), "a run waits for a place, and a worn-out process of another tenant need not make room");
-  must(processes.length + state.setups.size === 0 || state.isLooking, "nothing looks for processes that are late");
+  must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
 }
 
@@ -255,6 +270,8 @@ export function watchSteps(t: TestContext): Seen {
   const pools = new Set<Pool>();
   const released = new Map<Held, Pool>();
   const stuck = new WeakMap<WorkerProcess, Stuck>();
+  /** Whose each process of the system is, from when it was given to a tenant. */
+  const owners = new WeakMap<Child, WorkerProcess>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
   const leavingSince = new WeakMap<WorkerProcess, number>();
@@ -276,8 +293,14 @@ export function watchSteps(t: TestContext): Seen {
   const tell = (rule: string) => void (seen.wrong.length < 5 && !seen.wrong.includes(rule) && seen.wrong.push(rule));
   const note = (pool: Pool) => {
     if (pool.state.isUpdating) return;
-    const { isClosing, processes, setups } = pool.state;
-    if (isClosing && processes.size + setups.size === 0) pools.delete(pool);
+    const { isClosing, processes, setups, spare } = pool.state;
+    for (const process of processes) {
+      const { child } = process.state;
+      if ((owners.get(child) ?? process) !== process) tell("a process of one tenant is given to another");
+      owners.set(child, process);
+    }
+    if (spare !== undefined && owners.has(spare.state.child)) tell("a process of a tenant is the spare one again");
+    if (isClosing && processes.size + setups.size === 0 && spare === undefined) pools.delete(pool);
     else pools.add(pool);
     seen.steps++;
     broken(pool).forEach(tell);
@@ -330,8 +353,8 @@ export function watchSteps(t: TestContext): Seen {
   };
   Pool.prototype.close = async function (cancelRuns) {
     await close.call(this, cancelRuns);
-    const { runs, setups, processes } = this.state;
-    if (runs.size + setups.size + processes.size > 0) tell("the pool says it is closed, and something of it goes on");
+    const { runs, setups, processes, spare } = this.state;
+    if (runs.size + setups.size + processes.size > 0 || spare !== undefined) tell("the pool says it is closed, and something of it goes on");
   };
   Pool.prototype.run = function (request) {
     const result = (() => {

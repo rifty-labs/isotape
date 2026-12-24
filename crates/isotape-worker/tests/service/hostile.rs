@@ -1,6 +1,6 @@
 //! One hostile program and what is beside it or comes after it.
 
-use super::{Ended, Job, Outcome, Service, string};
+use super::{Ended, Job, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 pub const NEXT: &str = "
@@ -22,8 +22,21 @@ pub fn hostile(wall_ms: u32, source: &str) -> Ended {
 pub fn hostile_job(job: &Job) -> Ended {
     let mut service = Service::new();
     let first = service.run(job);
-    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
-    service.close().assert_quiet();
+    let next = service.run(&Job::script(NEXT));
+    let end = service.close();
+    let value = match &next.outcome {
+        Outcome::Ok(value) => show(value),
+        _ => String::new(),
+    };
+    assert_eq!(
+        value,
+        NEXT_RESULT,
+        "after {:?} with {}, which ended as {:?}: {next:?} {end:?}",
+        job.code,
+        show(&job.input),
+        first.outcome
+    );
+    end.assert_quiet();
     first
 }
 
@@ -44,10 +57,12 @@ pub fn lost_job(job: &Job) -> Ended {
     });
     let call = service.call_of(beside);
     let first = service.start(job);
-    service.leaving_with(first);
     let first = service.end_of(first);
+    // On a busy machine the end may come before the worker knows that the program is lost. A run waits
+    // until it does.
     let next = service.run(&Job::script(NEXT));
     assert_eq!(next.outcome, Outcome::NotBegun);
+    service.leaving();
     service.answer(&call, &string("waited"));
     service
         .end_of(beside)

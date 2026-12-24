@@ -39,7 +39,8 @@ pub(crate) fn start() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Watches `run`, whose guest code is about to start, until it is [`forget`]-ed or given up.
+/// Watches `run`, whose guest code is about to start, until its thread is back, see
+/// [`forget`], or given up.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     let mut watched = lock();
     // Others wait for the lock.
@@ -75,10 +76,14 @@ pub(crate) fn wake() {
 
 fn watch() {
     loop {
-        let (stuck, next) = look_at_all(&mut lock());
+        let (stuck, overdue, next) = look_at_all(&mut lock());
         // Reporting takes locks of others, who may be waiting for ours.
+        // First: this may keep the process from one more run that would be handed back.
         for run in stuck {
             run.give_up();
+        }
+        for run in overdue {
+            run.say_overdue();
         }
         // Whoever has woken this thread meanwhile keeps it from sleeping.
         match next {
@@ -88,8 +93,11 @@ fn watch() {
     }
 }
 
-/// Stops the runs that have to, and returns those that do not stop, and when to look again.
-fn look_at_all(watched: &mut Watched) -> (Vec<Arc<Running>>, Option<Instant>) {
+type Runs = Vec<Arc<Running>>;
+
+/// Stops the runs that have to. Returns those that do not stop, those whose end is to be said though their
+/// thread may come back, and when to look again.
+fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
     /// While all programs together hold too much. Another one may pass the first in the meantime.
     const OFTEN: Duration = Duration::from_millis(5);
     let now = Instant::now();
@@ -99,10 +107,17 @@ fn look_at_all(watched: &mut Watched) -> (Vec<Arc<Running>>, Option<Instant>) {
         .map(|run| &*run.control.memory)
         .collect();
     let mut next = malloc::stop_largest(&accounts).then_some(now + OFTEN);
+    let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
+    let mut overdue = Vec::new();
     watched.runs.retain(|run| match run.control.look(now) {
         Look::Later(at) => {
-            next = Some(next.map_or(at, |next| next.min(at)));
+            look_at(at);
+            true
+        }
+        Look::Overdue(at) => {
+            look_at(at);
+            overdue.push(run.clone());
             true
         }
         Look::Stuck => {
@@ -112,5 +127,5 @@ fn look_at_all(watched: &mut Watched) -> (Vec<Arc<Running>>, Option<Instant>) {
         Look::Finished => false,
     });
     watched.wakes = next;
-    (stuck, next)
+    (stuck, overdue, next)
 }

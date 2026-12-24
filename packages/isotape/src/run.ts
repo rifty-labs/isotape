@@ -81,6 +81,8 @@ export class Run {
   /** Messages after `start` that the pipe has not been given whole. */
   unsent = 0;
   lastAnswer: Outgoing | undefined;
+  /** Host calls that have come and whose functions were not called yet. */
+  readonly unstarted: Call[] = [];
   /** How many processes it has been given to. */
   handed = 0;
   startedAt = 0;
