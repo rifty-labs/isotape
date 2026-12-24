@@ -4,7 +4,7 @@ The experiment from the rifty repository (`experiments/v8-direct`), copied as it
 only: read it, measure against it, do not build on its file layout.
 
 **Do not quote any figure from this folder**, also not from the pages and the `results.json` files:
-they are of an early prototype, taken with harnesses that nobody has checked since, and what they say
+they are of early experiments, with harnesses that nobody has checked since, and what they say
 of isolated-vm and GraalVM is no measure of either. isotape next to others is in
 [`bench/compare`](../bench/compare/README.md).
 

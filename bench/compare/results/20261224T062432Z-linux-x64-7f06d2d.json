@@ -1,4 +1,5 @@
 {
+ "note": "Added later: some lines were taken too early, which with the small program shows quickjs-wasi slower than it is. bench/compare/README.md says which lines. They are to be taken again.",
  "format": 1,
  "hint": true,
  "at": "2026-12-24T06:24:32.335Z",
