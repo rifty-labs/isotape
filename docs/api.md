@@ -1650,8 +1650,9 @@ that isolate. `usage`, `wallMs` and `cpuMs` begin with the program, as always.
   wait for a host function or a timer need none.
 - While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
 - A run that finds none, or one that is still being made, makes its own and waits for nothing.
-- **It helps a service with gaps between its runs, not a burst.** There is one, so when many runs come at once, nearly all make their
-  own: 94 to 97 of 100 in a test with 16 to 32 at a time. When one comes right after the other, about half do.
+- **It helps a service with gaps between its runs, not a burst.** There is one, and none is made while the processors
+  are busy. So when many runs come at once, nearly all make their own: 99 to 100 of 100 in a test with as many at a time as there
+  are processors, or four times as many. When one comes right after the other, about half do.
 - It makes the work earlier, not less. One that is made and then not used is work for nothing: at most one for each run.
 
 ### Large bytes
