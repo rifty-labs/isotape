@@ -4,7 +4,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use isotape_core::{
-    Input, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
+    Input, KeptText, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
+    Text,
 };
 use isotape_protocol::Violation;
 
@@ -44,7 +45,8 @@ impl Outlet for End {
 impl Side for IsotapeCore {
     const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
 
-    type Program = Program;
+    /// Gives the program of the next run.
+    type Program = Box<dyn Fn() -> Program>;
 
     fn start(scenario: &Scenario) -> Self {
         // One of the builds has nothing to count with. The report says so.
@@ -57,31 +59,45 @@ impl Side for IsotapeCore {
     }
 
     /// Shared bytes come as its input.
-    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
-        let shared = program.shared;
-        let mut program = Program::new(program.source.as_str()).limits(Limits {
+    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Self::Program {
+        let limits = Limits {
             heap_bytes: scenario.heap_bytes,
             // The limits are on, and far enough away for a debug build on a busy machine.
             wall_time: Duration::from_secs(60),
             cpu_time: Duration::from_secs(60),
             ..Limits::default()
-        });
-        if let Some(snapshot) = &self.snapshot {
-            program = program.snapshot(snapshot);
-        }
-        if !self.shared.is_empty() {
+        };
+        let snapshot = self.snapshot.clone();
+        let input = (!self.shared.is_empty()).then(|| {
             let mut by_id = SharedBytesById::default();
-            for (id, bytes) in (0..shared).zip(&self.shared) {
+            for (id, bytes) in (0..program.shared).zip(&self.shared) {
                 by_id.insert(id, bytes.clone());
             }
-            program = program.input(array_of_shared(shared).shared_bytes(&by_id));
+            array_of_shared(program.shared).shared_bytes(&by_id)
+        });
+        let of = move |code: KeptText| {
+            let mut program = Program::new(code).limits(limits.clone());
+            if let Some(snapshot) = &snapshot {
+                program = program.snapshot(snapshot);
+            }
+            if let Some(input) = &input {
+                program = program.input(input.clone());
+            }
+            program
+        };
+        let text = Text::from(program.source.as_str());
+        if scenario.is_known {
+            let program = of(text.into());
+            Box::new(move || program.clone())
+        } else {
+            // Each has the text for itself, so no run leaves the next what V8 compiled.
+            Box::new(move || of(text.clone().into()))
         }
-        program
     }
 
-    fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
+    fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Duration>) {
         let (end, ended) = mpsc::channel();
-        drop(isotape_core::start(program.clone(), End(end)).expect("the program can start"));
+        drop(isotape_core::start(program(), End(end)).expect("the program can start"));
         let body = ended.recv().expect("every run has an end");
         // The end comes before the isolate goes, and that counts too.
         ended.recv().expect_err("a run has one end");

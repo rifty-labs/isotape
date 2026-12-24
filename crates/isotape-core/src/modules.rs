@@ -2,12 +2,15 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 
 use isotape_protocol::Str;
 
 use crate::codec;
 use crate::counts;
 use crate::guest_error;
+use crate::heap;
+use crate::kept_text::{Base, KeptText};
 use crate::malloc;
 use crate::ops::Handler;
 use crate::outcome::GuestError;
@@ -16,7 +19,11 @@ use crate::text::Text;
 
 /// Lives in a slot of the isolate.
 pub(crate) struct Modules {
-    texts: HashMap<Name, Text>,
+    texts: HashMap<Name, KeptText>,
+    /// What compiled forms have to be made from to be used here. `None`: they are neither used nor made.
+    base: Option<Base>,
+    /// Compiled here without a form. V8 gives the script of a module only before that has run.
+    without_form: RefCell<Vec<(KeptText, v8::Global<v8::UnboundModuleScript>)>>,
     /// No name is longer; a longer one is not copied out of the heap to look.
     longest: usize,
     compiled: RefCell<HashMap<Name, v8::Global<v8::Module>>>,
@@ -40,9 +47,9 @@ fn name_of(text: Str<'_>) -> Name {
 }
 
 impl Modules {
-    pub(crate) fn new(texts: &[(Text, Text)]) -> Self {
+    pub(crate) fn new(texts: &[(Text, KeptText)], base: Option<Base>) -> Self {
         // Like the message they came in: no work of the program.
-        let texts: HashMap<Name, Text> = malloc::uncounted(|| {
+        let texts: HashMap<Name, KeptText> = malloc::uncounted(|| {
             texts
                 .iter()
                 .map(|(name, text)| (name_of(name.as_str()), text.clone()))
@@ -51,6 +58,8 @@ impl Modules {
         Self {
             longest: texts.keys().map(|name| name.len()).max().unwrap_or(0),
             texts,
+            base,
+            without_form: RefCell::default(),
             compiled: RefCell::default(),
             waited: RefCell::default(),
         }
@@ -97,7 +106,7 @@ impl From<GuestError> for Failure {
 /// Compiles `code` and all it imports. Nothing has run then. `name` stands for it in stack traces.
 pub(crate) fn load_main<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    code: &Text,
+    code: &KeptText,
     name: &str,
 ) -> Result<v8::Local<'s, v8::Module>, End> {
     let name = Text::from(name);
@@ -108,13 +117,16 @@ pub(crate) fn load_main<'s>(
 
 fn compile<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    text: &Text,
+    text: &KeptText,
     name: &Text,
 ) -> Result<v8::Local<'s, v8::Module>, Failure> {
+    let base = modules(scope).base.clone();
+    // Has to stay until V8 has read it.
+    let form = base.as_ref().and_then(|base| text.form(base));
     v8::tc_scope!(let caught, scope);
     // Both are strings of the message format, which has none longer than V8 can make.
     let (Some(source), Some(name)) = (
-        codec::string(caught, text.as_str(), v8::NewStringType::Normal),
+        codec::string(caught, text.text().as_str(), v8::NewStringType::Normal),
         codec::string(caught, name.as_str(), v8::NewStringType::Normal),
     ) else {
         return Err(End::error("RangeError", "the source is longer than V8 can take").into());
@@ -132,9 +144,31 @@ fn compile<'s>(
         true,
         None,
     );
-    let mut source = v8::script_compiler::Source::new(source, Some(&origin));
-    match counts::module(caught, &mut source) {
-        Some(module) => Ok(module),
+    let compiled = match &form {
+        None => {
+            let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+            counts::module(caught, &mut source)
+        }
+        Some(form) => {
+            let form = v8::CachedData::new(form);
+            let mut source =
+                v8::script_compiler::Source::new_with_cached_data(source, Some(&origin), form);
+            let (module, is_taken) = counts::module_from_a_form(caught, &mut source);
+            if !is_taken {
+                text.was_refused();
+            }
+            module
+        }
+    };
+    match compiled {
+        Some(module) => {
+            if base.is_some() && form.is_none() {
+                let script = module.get_unbound_module_script(caught);
+                let kept = (text.clone(), v8::Global::new(caught, script));
+                modules(caught).without_form.borrow_mut().push(kept);
+            }
+            Ok(module)
+        }
         None => {
             let thrown = caught.exception().filter(|_| !caught.has_terminated());
             let place = caught
@@ -202,7 +236,7 @@ fn load_imports(
 fn compile_once<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     key: &Name,
-    text: &Text,
+    text: &KeptText,
     name: &Text,
 ) -> Result<v8::Local<'s, v8::Module>, Failure> {
     if let Some(module) = modules(scope).compiled(scope, key) {
@@ -215,6 +249,74 @@ fn compile_once<'s>(
     Ok(module)
 }
 
+/// Tenants for whom a form is being made.
+static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Forms are made only if no more than this is on the heap, without the area for small new objects, which has
+/// [16 MiB](crate::Limits::young_heap_bytes) at most. V8 cannot be stopped while it makes a form, and neither the
+/// length of the text nor the time of the run says how long that takes: a text of 28 KB can give its functions names
+/// of a million parts, which is quickly done, and V8 writes each part.
+///
+/// But it writes each object once for a form, as it is on the heap and with a few bytes about it. There is one
+/// exception: the address of a source map is a part of the text there and written in full. It is no longer than the
+/// text, which is on the heap too. So this bounds the time, and what V8 takes from `malloc`, for any text. It counts
+/// all there is, not what the program added: a form can get to strings that were there before, in a state or an
+/// input.
+///
+/// Modules can share such strings, and each form has its own copy. So once the forms made after one run have more than
+/// this together, no other is made.
+const MOST_ON_THE_HEAP: usize = 16 << 20;
+
+/// Garbage included. New objects too, if they are large: V8 has no fixed bound for those.
+fn heap_bytes(isolate: &mut v8::Isolate) -> usize {
+    (0..isolate.number_of_heap_spaces())
+        .filter_map(|at| isolate.get_heap_space_statistics(at))
+        .filter(|space| space.space_name() != c"new_space")
+        .map(|space| space.space_used_size())
+        .sum()
+}
+
+/// The program of this isolate came to its result, and that was said. Makes the forms that its next runs start from,
+/// on the processor time of nobody's limit. So there is at most one such work for a tenant at a time, and none
+/// while a run could be waiting for the heap of this one. What V8 takes from `malloc` for it counts as the program's.
+/// What is not done now, the next run does.
+pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32) {
+    let mut compiled = modules(scope).without_form.take();
+    let Some(base) = modules(scope).base.clone() else {
+        return;
+    };
+    if compiled.is_empty() || !heap::is_half_free() || heap_bytes(scope) > MOST_ON_THE_HEAP {
+        return;
+    }
+    // A text with two names came once.
+    compiled.sort_unstable_by_key(|(text, _)| text.address());
+    compiled.dedup_by_key(|(text, _)| text.address());
+    let lock = || MAKING.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut making = lock();
+        if making.contains(&tenant) {
+            return;
+        }
+        // Under a lock that all runs share.
+        malloc::uncounted(|| making.push(tenant));
+    }
+    let mut written = 0;
+    for (text, script) in compiled {
+        if written > MOST_ON_THE_HEAP {
+            break;
+        }
+        if !text.wants_form(&base) {
+            continue;
+        }
+        v8::scope!(let scope, scope);
+        let form = counts::form(&v8::Local::new(scope, script));
+        let form = form.as_deref().map(|form| &**form);
+        written += form.map_or(0, <[u8]>::len);
+        text.keep(&base, form);
+    }
+    lock().retain(|&other| other != tenant);
+}
+
 fn in_text(scope: &v8::PinScope<'_, '_>, name: v8::Local<v8::String>) -> Text {
     Text::from(name.to_rust_string_lossy(scope))
 }
@@ -223,7 +325,7 @@ fn in_text(scope: &v8::PinScope<'_, '_>, name: v8::Local<v8::String>) -> Text {
 fn find(
     scope: &v8::PinScope<'_, '_>,
     specifier: v8::Local<v8::String>,
-) -> Result<(Name, Text), GuestError> {
+) -> Result<(Name, KeptText), GuestError> {
     let modules = modules(scope);
     let length = specifier.length();
     if length <= modules.longest {
@@ -374,7 +476,7 @@ fn load(
     scope: &mut v8::PinScope<'_, '_>,
     specifier: v8::Local<v8::String>,
     key: Name,
-    text: Text,
+    text: KeptText,
 ) -> Result<(), Failure> {
     let name = in_text(scope, specifier);
     let module = compile_once(scope, &key, &text, &name)?;
@@ -474,5 +576,79 @@ fn give_error<'s>(
 ) {
     if let Some((resolver, _)) = parts(scope, &args) {
         resolver.reject(scope, args.get(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use isotape_protocol::Violation;
+
+    use super::*;
+    use crate::lost::Lost;
+    use crate::{Outlet, Program};
+
+    struct End(mpsc::Sender<Vec<u8>>);
+
+    impl Outlet for End {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {}
+        fn leaving(&self, _: Lost) {}
+        fn worn_out(&self, _: u32) {}
+        fn ended(&self, body: Vec<u8>) {
+            self.0.send(body).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// Runs `text`, which gives 7, until nothing of the run is left.
+    fn run(text: &KeptText, tenant: u32) {
+        let (sender, end) = mpsc::channel();
+        crate::start(Program::new(text.clone()).tenant(tenant), End(sender)).unwrap();
+        // The outcome 0, and the number as the protocol writes it.
+        assert_eq!(end.recv().unwrap()[..3], [0, 4, 14]);
+        assert!(end.recv().is_err());
+    }
+
+    fn own(tenant: u32) -> Base {
+        Base::of(tenant, None)
+    }
+
+    #[test]
+    fn a_form_that_v8_refuses_is_counted_and_the_text_compiled() {
+        let text = KeptText::from("export default 7");
+        run(&text, 1);
+        run(&text, 1);
+        let mut form = text.form(&own(1)).unwrap().to_vec();
+        // In V8's head, where it says which version made it.
+        form[4] ^= 1;
+        text.keep(&own(1), Some(&form));
+        let before = counts::counts();
+        run(&text, 1);
+        run(&text, 1);
+        run(&text, 1);
+        let after = counts::counts();
+        // Once: it was let go.
+        assert_eq!(after.forms_refused, before.forms_refused + 1);
+        assert!(text.form(&own(1)).is_none());
+    }
+
+    #[test]
+    fn a_tenant_has_one_form_made_at_a_time_and_holds_up_no_other() {
+        let [one, other] = ["export default 7", "export default 7"].map(KeptText::from);
+        MAKING.lock().unwrap().push(100);
+        for _ in 0..3 {
+            run(&one, 100);
+            run(&other, 101);
+        }
+        assert!(one.form(&own(100)).is_none());
+        assert!(other.form(&own(101)).is_some());
+        MAKING.lock().unwrap().retain(|&tenant| tenant != 100);
+        run(&one, 100);
+        run(&one, 100);
+        assert!(one.form(&own(100)).is_some());
+        assert!(!MAKING.lock().unwrap().contains(&100));
     }
 }

@@ -3,8 +3,7 @@
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
 does not work yet; an error says so. Also not there yet: isotape has no limit for the memory of a whole worker
-process, only a last resort [on macOS](#macos); and it keeps the source texts of programs, but not their compiled
-form, so each run compiles its own. For a first look, read the [README](../README.md).
+process, only a last resort [on macOS](#macos). For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -89,8 +88,9 @@ export interface IsotapeOptions {
 - **Memory to plan for.** Programs hold at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32 ×
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
   worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
-  and those of the runs at work; the output a run has collected, up to `outputBytes`, and the
-  values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
+  with their compiled forms up to five times the space the texts count for, and those of the runs at work; for each tenant one
+  run that has ended, whose heap and buffers stay until its compiled forms are made; the output a run has collected, up to
+  `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
   memory pages; the working memory of V8, up to 576 MiB for a program and rarely more than a few; the
@@ -533,7 +533,7 @@ Whole numbers:
   ended: at once if no other run is in it, or else with the last of them, after 14 seconds at most. With
   `maxRunsPerTenant: 1` the next run of this tenant waits for that. In `'shared-process'` the others in the process can be
   those of other tenants, and it waits for 10 seconds at most, however long theirs may go on. Only a program that has
-  broken out of V8 and owns the process can make that 15, there also for a tenant that has done nothing.
+  broken out of V8 and owns the process can make that about 17, there also for a tenant that has done nothing.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
   taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
@@ -577,9 +577,16 @@ Whole numbers:
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
-  isotape does not bound this yet. If you run hostile code, give the service a memory limit of its own, such
-  as that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
-  service too, so let something start it again.
+  isotape does not bound this yet. If you run hostile code, put one limit around your service and its
+  worker processes together, and leave enough for the rest of the machine. It has to cover swap too, or they can fill
+  that. With Docker, `--memory 4g --memory-swap 4g` gives a container 4 GiB and no swap; for a service of systemd it is
+  `MemoryMax=4G` and `MemorySwapMax=0`. An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more
+  than a warning. So look before you rely on it: in the container,
+  `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 4294967296 and 0. For systemd the two files are
+  in the folder of the service, such as `/sys/fs/cgroup/system.slice/my-service.service`. If they are not there or say
+  something else, do not count on the limit. Neither `ulimit` nor Node's memory options limit the service and its workers
+  together. On macOS run both in a virtual machine. If a worker process fills the limit, the system can end your service
+  too, so let something start it again.
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`.
@@ -593,7 +600,7 @@ Whole numbers:
   see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
   576 inside one of V8's functions.
 - V8 also holds memory that is not counted, and isotape has no limit yet for the memory of a whole process. What is
-  said above about a memory limit for your service goes for this too.
+  said above about a limit around your service and its workers goes for this too.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
@@ -886,13 +893,36 @@ nothing to free: the store has a fixed size, 8 MiB of source texts for each tena
 for the longest time leave it first. One that comes back is sent and compiled again. A text counts more than its
 size: by 4 KiB, or by twice the length of the tenant's name if that is more. For `'shared-process'` see also [there](#placement).
 
+The compiled form is made after the second run of a text in a process, when you have the result already. It holds the
+functions that run had called; V8 compiles others when they are first called, in each run. For a program that runs once
+none is made. A run that begins before the form is ready compiles too.
+
+- **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
+  small objects. The prepared environment, the input and the program's own data count too. A program that always has
+  more is compiled in each run, as if it were new. A form that is there is used, whatever a run has on its heap.
+- **It is for one prepared environment**, or for none: the first that the text runs from twice in a row. Runs of the same
+  text from others compile it each time, until you release that environment. If a text takes turns between two from the
+  start, there may be no form.
+- **What it costs:** memory of the worker process, usually up to three times the source, and at most four times and
+  4 KiB. A text whose form would be larger has none. And processor time that no limit of a run counts: for usual
+  programs a small part of what the run took, for a program made to be expensive more than ten times the run. Those 16 MiB
+  bound it, because V8 writes only what is on the heap; and once the forms of a program and its modules have more than
+  16 MiB together, the rest is left for a later run. It is done once for each text, again only after you released the
+  environment, and for one program of a tenant at a time in each process. A run that starts from forms can also have more
+  on its heap than one that compiles: what several modules share is there once for each of them.
+
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
-| `run({ tenant, code })` | isolate, heap, globals | the source and its compiled form | nothing |
-| the same with `environment` | isolate, heap, globals, a private copy of the prepared state | the same, and the prepared state | nothing |
+| `run({ tenant, code })` | isolate, heap, globals | the source and its compiled form | no data; by time, some of what was done |
+| the same with `environment` | isolate, heap, globals, a private copy of the prepared state | the same, and the prepared state | the same |
 
-"Nothing" is what JavaScript can reach. Runs of one tenant share a process, so a program that breaks V8
-itself could reach later runs of **the same tenant**.
+No variable, object or value of a run is there for the next one. But the compiled form has what V8 worked out about the
+program's functions in the run it was made after, and what is in it takes less time the next time. So a program that
+measures time can tell some of what a run of the same tenant with the same source did: which functions it called,
+which of them were at work when an error was made, and maybe more of this kind. If that must stay secret, for example
+because the runs work for different people, give each of them a `tenant` of their own.
+
+Runs of one tenant share a process, so a program that breaks V8 itself could reach later runs of **the same tenant**.
 
 Keeping globals alive from run to run is not offered. Return what you want to keep, and pass it as the
 next `input`.
@@ -915,10 +945,10 @@ next `input`.
   puts on itself, which ordinary containers allow, and the [starter](#life-cycle) locks itself too, as far as
   its work allows. On macOS it is the one browsers use there, and
   [weaker](#macos) than on Linux. Also, code that has broken out of V8 can use up the memory of a Mac: it can hide it from
-  the [last resort](#macos) there. On Linux a memory limit of your container stops that. Where a lock cannot be set up, `run` rejects
-  `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
-- **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** V8 always has
-  holes, also published ones that [isotape does not have the fix for yet](../README.md#when-v8-has-a-hole). It suits programs
+  the [last resort](#macos) there. On Linux [a limit around your service and its workers](#limits) stops that. Where a
+  lock cannot be set up, `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
+- **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** Holes are
+  found in V8 again and again, and [isotape usually gets the fixes later than Chrome](../README.md#when-v8-has-a-hole). It suits programs
   you would also run side by side in one process of your own: your own team's rules, or one customer per service instance.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
@@ -937,14 +967,14 @@ next `input`.
 
   | | Worn-out processes | What they keep of programs that are gone | Beside them |
   |---|---|---|---|
-  | `'shared-process'` | 1, until the runs of others in it have ended | about 600 MiB in the ones we measured | a process for each of its runs, at most 8, with what that run may take and nothing of those before it |
+  | `'shared-process'` | 1, until the runs of others in it have ended | about 600 MiB in each of the three we measured | a process for each of its runs, at most 8, with what that run may take and nothing of those before it |
   | `'process-per-tenant'` | at most 8, each with a run of its own that goes on | about 600 MiB each, together about 5 GiB | nothing more: its 8 runs are in them |
 
   It can be more if several of its programs were at work in the process when that was worn out: they go on, and leave something too.
 
 - **Several hostile tenants wear out one process each.** So N of them can keep N worn-out processes, N × 600 MiB, if runs of
-  others go on in each. There are never more than `maxRuns` of these, by default 32: that would be of the order of 10 to 20 GiB, and
-  takes about as many tenants. (That is one process multiplied, not 32 measured.) So do not let one customer come under many names.
+  others go on in each. There are never more than `maxRuns` of these, by default 32: that would be about 19 GiB, and takes about as
+  many tenants. (That is three processes multiplied, not 32 measured.) So do not let one customer come under many names.
   What else helps: a smaller `maxRuns` or shorter `wallMs`, or `'process-per-tenant'` for tenants you do not trust.
 - **A tenant that means no harm can be the one with the most, and then it loses time and nothing else.** isotape goes by what programs
   have left and cannot know why. A hostile tenant can even bring that about, by leaving just less than another one. Then that
@@ -963,6 +993,12 @@ next `input`.
   Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of
   it in line. Each time that takes at most the `wallMs` of the runs in it, and about 12 seconds more if the process does not end them, or 42
   if it does not even read them. A tenant can bring that about at each of its turns, so where strangers share few processes, keep `wallMs` short.
+- **In `'shared-process'` a run can also wait for heap,** with the default options too. If the next run in line does not fit into
+  the 3584 MiB of the process, all behind it wait, also those that would fit, or it might wait for ever. Each run counts with its
+  `heapMiB` and 48 more. It takes until enough runs there have ended, so at most the `wallMs` of the longest, and a tenant can bring
+  it about at each of its turns: with `heapMiB: 2048` two runs are enough. So if strangers share the process, keep `heapMiB` small,
+  for all runs that one tenant may have at once well below 3584 together, and `wallMs` short
+  ([#177](https://github.com/rifty-labs/isotape/issues/177)).
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
@@ -990,6 +1026,13 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
+- A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
+  made, and with it those of the modules it imports. None is made while more than half is taken, so others wait only for
+  what the rest has no room for: many runs that begin meanwhile, or one with a very large `heapMiB`. They wait until all
+  forms of that run are made. The bounds named there keep that work small, usually far below a second, but it is a bound
+  of the work and not of the time. A tenant can cause it again with each new source it sends twice, for one program at a
+  time. And while more than half is taken, no tenant gets a new form; with the default `heapMiB` that is from 11 runs at
+  once on. Forms that are there stay in use.
 - **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
   Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
   counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
@@ -1006,8 +1049,8 @@ next `input`.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.
 - The starter starts one worker after another. So the first process of a tenant may wait until those of others have
-  started that were asked for earlier: at most the larger of `maxProcesses` and `maxRuns + 1` for their runs, of these no more
-  than `maxRunsPerTenant` for one tenant, and `maxProcesses` for setups. That is the time
+  started that were asked for earlier: at most the larger of `maxProcesses` and `maxRuns + 1` for their runs, and
+  `maxProcesses` for setups. That is the time
   the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
   process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
   it the workers of all tenants, with the same exception on macOS.
@@ -1034,13 +1077,13 @@ network, new programs, reading or signalling other processes. It is weaker in th
   `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says "The machine is short of memory". It is no
   limit to plan with: use [`limits`](#limits) for that, and see [Placement](#placement) for honest runs that have much
   together. Until macOS reports it, a process can have more, and
-  many processes together can have more than the machine has. On Linux nobody looks yet: there only a limit of the
-  container holds, if you set one.
+  many processes together can have more than the machine has. On Linux nobody looks yet: there only
+  [a limit around your service and its workers](#limits) holds, if you set one.
 - **Code that has broken out of V8 can hide memory from this,** with one call. So this helps against code that takes much
   without care, not against code that knows of it. No program inside V8 can. But code that runs natively in
   the worker process can put memory where neither of the two numbers isotape asks for shows it, and so fill the memory of the machine
   until the system or you step in ([#101](https://github.com/rifty-labs/isotape/issues/101)). If your service has to
-  exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.
+  exclude that, run it on Linux with [such a limit](#limits), or on macOS in a virtual machine.
 - **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
   process fails to start, as on Linux. isotape has to try that ahead here, with 11 files, because Node would close its connection to the
   starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it,
@@ -1261,8 +1304,9 @@ Counts, not times. Tests hold the steps in V8, the messages and most of the copi
 raises one has to say why.
 
 In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
-nothing of them is used again. It compiles the program and each module it imports. A run without a prepared environment
-also compiles one short script of isotape's.
+nothing of them is used again. It compiles the program and each module it imports, unless their
+[compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
+short script of isotape's.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|

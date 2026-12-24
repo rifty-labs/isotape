@@ -122,10 +122,10 @@ test("bytes that are not the protocol", time, async (t) => {
 test("no sandbox, no run", time, async (t) => {
   await assert.rejects(open(t, "no sandbox")(), {
     code: "ISOTAPE_SANDBOX_UNAVAILABLE",
-    // All of it: what to do comes last, and it is not the same on every system.
+    // As much as a worker of ours may say, because what to do comes last. This one says more.
     message:
       "isotape runs no program without its sandbox. The worker process said: " +
-      `seccomp? is missing${", allow it".repeat(50)}.`,
+      `${`seccomp? is missing${", allow it".repeat(1000)}`.slice(0, 8192)}.`,
   });
 });
 

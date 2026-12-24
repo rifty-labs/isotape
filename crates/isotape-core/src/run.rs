@@ -11,6 +11,7 @@ use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
 use crate::isolate::{self, RunIsolate};
+use crate::kept_text::{Base, KeptText};
 use crate::limits::Limits;
 use crate::lost::Lost;
 use crate::malloc::{self, Account};
@@ -20,7 +21,6 @@ use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
 use crate::snapshot::Snapshot;
-use crate::text::Text;
 use crate::timers::{Callback, Timers};
 use crate::{Error, counts, engine, guest_error, heap, host, pages, threads, wasm, watchdog};
 
@@ -156,6 +156,8 @@ impl Run {
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
 /// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
+/// But whoever an ended run belongs to, the new one waits while its compiled forms are made. That has no limit of
+/// time, but little to do, see [`KeptText`](crate::KeptText).
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
@@ -403,7 +405,8 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     drop(share);
 }
 
-/// The message `ended`. `None` if that was said meanwhile, because the thread was late.
+/// The message `ended`, still to be sent. `None` if that was done: here, or meanwhile because the thread was
+/// late.
 fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
@@ -433,7 +436,8 @@ fn in_isolate(
             .get_current_context()
             .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
     }
-    scope.set_slot(Modules::new(&program.modules));
+    let base = Base::of(program.tenant, program.snapshot.as_ref());
+    scope.set_slot(Modules::new(&program.modules, Some(base)));
     let mut body = Vec::with_capacity(SMALL);
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
@@ -478,9 +482,11 @@ fn in_isolate(
     )));
     let into = &mut body;
     let arguments = [input, host.into()];
-    let written = result(scope, program, &arguments, control).and_then(move |value| {
-        let most = program.limits.value_bytes;
-        codec::walk(scope, control, move |values| {
+    let most = program.limits.value_bytes;
+    let value = result(scope, program, &arguments, control);
+    let inside = &mut *scope;
+    let written = value.and_then(move |value| {
+        codec::walk(inside, control, move |values| {
             let value = values.own(value);
             Ended::ok(into, values, &value, most)
         })
@@ -495,7 +501,12 @@ fn in_isolate(
         _ if finish.is_early() => {
             running.complete_without_value(&mut body, running.no_result(&finish), &finish);
         }
-        Ok(ended) => running.complete(ended, &finish),
+        Ok(ended) => {
+            running.complete(ended, &finish);
+            running.say_end(body);
+            modules::make_forms(scope, program.tenant);
+            return None;
+        }
         Err(End::Error(error)) => {
             running.complete_without_value(&mut body, Outcome::Error(error.as_text()), &finish);
         }
@@ -562,7 +573,7 @@ fn result<'s>(
 /// a promise if there is an `await` at the top. `name` stands for the module in stack traces.
 pub(crate) fn begin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    code: &Text,
+    code: &KeptText,
     name: &str,
 ) -> Result<(v8::Local<'s, v8::Module>, v8::Local<'s, v8::Value>), End> {
     let module = modules::load_main(scope, code, name)?;
@@ -976,7 +987,7 @@ pub(crate) mod tests {
         }
         let modules = [("m".repeat(10_000_000).into(), "".into())];
         assert!(with_6_mib_left(move |scope, control| {
-            scope.set_slot(Modules::new(&modules));
+            scope.set_slot(Modules::new(&modules, None));
             !control.memory.is_over()
         }));
     }
@@ -1495,9 +1506,15 @@ pub(crate) mod tests {
         // then the program is lost.
         let fills = Program::new("let all; while (true) all = [all]");
         process.start("fills", fills.limits(limits(256 << 20)), grace, || {});
-        process.says(Said::Stays("fills", LIMIT));
+        // Whoever is first says its end: the watchdog, or the program's own thread, on a machine that is very busy.
+        let mut then = vec![Said::Ended("next", OK)];
+        match process.1.recv().unwrap() {
+            Said::Ended("fills", LIMIT) => {}
+            Said::Stays("fills", LIMIT) => then.push(Said::Back("fills")),
+            other => panic!("{other:?}"),
+        }
         process.start_small("next");
-        process.says_all(vec![Said::Back("fills"), Said::Ended("next", OK)]);
+        process.says_all(then);
         beside.answer(1, Answer::Failed);
         process.says(Said::Ended("beside", OK));
     }
