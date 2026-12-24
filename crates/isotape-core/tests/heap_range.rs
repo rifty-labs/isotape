@@ -817,9 +817,9 @@ scenes! {
     /// Programs make and drop objects of every shape, one program at a time, and after each step the sums are right.
     /// Shares take the whole range. Nothing the others do may cost the two that keep to small objects.
     ///
-    /// `ISOTAPE_SEED` takes another way through it.
+    /// `ISOTAPE_SEED` takes another way through it. The one we take sees it if what large objects waste is not counted.
     fn random_programs_keep_to_their_shares() {
-        let seed = std::env::var("ISOTAPE_SEED").map_or(1, |it| it.parse().unwrap());
+        let seed = std::env::var("ISOTAPE_SEED").map_or(2, |it| it.parse().unwrap());
         let mut random = Random(seed);
         // Its state wastes 91 MiB.
         let state = "globalThis.kept = [];
@@ -852,7 +852,7 @@ scenes! {
         programs.extend(HEAPS.map(|heap| wild(heap, random.below(1000))));
         // `None`: it begins, or waits for its share. The others may have more than theirs.
         let mut calls: Vec<_> = programs.iter().map(|program| program.waits().ok()).collect();
-        let mut checked = 0;
+        let (mut checked, mut is_lost) = (0, false);
         'steps: for step in 0..200 {
             let at = random.below(programs.len() as u64) as usize;
             if let Some(call) = calls[at] {
@@ -864,6 +864,7 @@ scenes! {
                         assert_eq!(end.outcome, "memory", "step {step}");
                         if end.lost.is_some() {
                             // <https://github.com/rifty-labs/isotape/issues/6>. Now nothing begins any more.
+                            is_lost = true;
                             break 'steps;
                         }
                         let next = wild(HEAPS[at - MODEST.len()], random.below(1000));
@@ -884,7 +885,8 @@ scenes! {
             assert!(isotape_core::heap_range().1 <= shares + nobodys, "step {step}");
             check_the_count(0);
         }
-        assert!(checked > 0);
+        eprintln!("checked {checked} steps, a thread was lost: {is_lost}");
+        assert!(checked >= if is_lost { 1 } else { 100 }, "{checked}");
         for (program, call) in programs.iter().zip(calls).take(MODEST.len()) {
             program.go(call.unwrap());
             program.waits().unwrap();
