@@ -110,6 +110,8 @@ export class Child implements Asker {
     this.#why ??= why;
     this.#exit = { code, signal };
     this.#owner.ending();
+    // Else it closes by itself some time, and until then nothing keeps the service from ending.
+    this.#pipes.stdin?.destroy();
     this.#finishIfOver();
   }
 
@@ -120,7 +122,6 @@ export class Child implements Asker {
     // On Linux the system has killed it. On macOS nobody does: it ends by itself when its pipe closes, unless a program
     // has taken it over. What it had said still counts, and what it says after a moment does not.
     this.outbox.close();
-    this.#pipes.stdin?.destroy();
     setTimeout(() => Object.values(this.#pipes).forEach((pipe) => pipe.destroy()), LEFT_MS).unref();
     this.ended(null, "SIGKILL");
   }

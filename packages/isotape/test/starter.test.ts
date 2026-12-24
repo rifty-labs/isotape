@@ -133,6 +133,28 @@ test("a worker is over when all it had said has come, not when it has ended", ti
   });
 });
 
+test("the end of a worker is heard even if nothing else keeps the service", time, async () => {
+  // What the worker leaves behind has its input open for longer than the worker lives, and nothing else.
+  const worker = script("leaves-input", "exec 3<&0; sleep 3 <&3 >&- 2>&- & exit 3");
+  const service = `
+    import { workerBinary } from "../src/binary.ts";
+    import { readPoolOptions, readRunOptions } from "../src/options.ts";
+    import { Pool } from "../src/pool.ts";
+    import { Starter } from "../src/starter.ts";
+    const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), ${JSON.stringify(worker)}));
+    const error = await pool.run(readRunOptions({ tenant: "a", code: "" })).catch((error) => error);
+    await pool.close(false);
+    console.log(error.code);
+  `;
+  const { status, stdout } = spawnSync(process.execPath, ["--input-type=module", "-e", service], {
+    cwd: import.meta.dirname,
+    timeout: 20_000,
+    encoding: "utf8",
+  });
+  // 13 is a promise that nobody will settle.
+  assert.deepEqual([status, stdout], [0, "ISOTAPE_WORKER_START_FAILED\n"]);
+});
+
 test("a worker that was told to end for a reason keeps it when the starter dies first", time, async (t) => {
   const now = join(folder, "now");
   const speaks = script("speaks", `while [ ! -e '${now}' ]; do sleep 0.05; done; echo This is no message of the protocol; exec sleep 1000`);
