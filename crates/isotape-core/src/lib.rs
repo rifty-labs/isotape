@@ -146,7 +146,9 @@ pub use error::Error;
 pub use file::BytesFile;
 #[doc(hidden)]
 pub use heap::{heap_range, heap_sums};
-pub use kept_pages::{look_after_kept_pages, look_after_kept_pages_every};
+pub use kept_pages::{
+    is_looking_after_kept_pages, look_after_kept_pages, look_after_kept_pages_every,
+};
 pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;

@@ -354,7 +354,9 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
             ToWorker::Hello => {}
             ToWorker::Text(_) | ToWorker::Environment | ToWorker::Release => {
                 // SAFETY: the service sends only what a setup's process of its own gave it, a build of
-                // this program, and nobody else writes to this pipe. The descriptor is not shared.
+                // this program, now or before a restart: then it kept the bytes in a file that no other
+                // user can write or replace, and has checked the hash of the very bytes it sends. Nobody
+                // else writes to this pipe. The descriptor is not shared.
                 if let Err(error) = unsafe { objects.take(id, &message, &body) } {
                     end(&error.to_string());
                 }

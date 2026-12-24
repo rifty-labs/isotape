@@ -628,6 +628,7 @@ test("a service whose first start has no room for the pipes can end by itself", 
     import { closeSync, openSync } from "node:fs";
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     const starter = new Starter(workerBinary());
     const open = [];
     try {
@@ -637,7 +638,7 @@ test("a service whose first start has no room for the pipes can end by itself", 
     for (let i = 0; i < 11; i++) closeSync(open.pop());
     let said = "started";
     try {
-      starter.start("one", { piped() {}, ended() {}, failed() {} }).keepsService(false);
+      starter.start("one", deaf).keepsService(false);
     } catch (error) {
       said = error.message;
     }
@@ -677,11 +678,12 @@ test("what one start has left is what the next one finds, also when pipes come i
     import { closeSync, openSync } from "node:fs";
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     const starter = new Starter(workerBinary());
     const start = (piped) => {
       const ended = Promise.withResolvers();
       const pipes = [];
-      const asker = { started() {}, piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
+      const asker = { ...deaf, piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
       starter.start("one", asker).keepsService(true);
       return ended.promise;
     };
@@ -749,6 +751,7 @@ test("what the caller that started it has in its context is not kept, in both wa
     import { AsyncLocalStorage } from "node:async_hooks";
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     import { left } from "./garbage.ts";
     const storage = new AsyncLocalStorage();
     const starter = new Starter(workerBinary());
@@ -756,7 +759,7 @@ test("what the caller that started it has in its context is not kept, in both wa
       const store = {};
       await storage.run(store, () => {
         const { promise, resolve } = Promise.withResolvers();
-        const asked = starter.start("one", { started() {}, piped() {}, ended: resolve, failed: resolve });
+        const asked = starter.start("one", { ...deaf, ended: resolve, failed: resolve });
         asked.keepsService(true);
         asked.kill();
         return promise;
@@ -780,10 +783,11 @@ test("one who throws when the starter has died does not keep the others from hea
   const script = `
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     process.on("uncaughtException", ({ message }) => console.log(message));
     const starter = new Starter(workerBinary());
     for (const name of ["first", "second"]) {
-      const worker = starter.start("one", { piped() {}, ended() {}, failed() { throw new Error(name); } });
+      const worker = starter.start("one", { ...deaf, failed() { throw new Error(name); } });
       // Nothing else does.
       worker.keepsService(true);
     }
