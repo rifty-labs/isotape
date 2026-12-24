@@ -1616,6 +1616,8 @@ pub(crate) mod tests {
         match process.1.recv().unwrap() {
             Said::Ended("fills", LIMIT) => {}
             Said::Stays("fills", LIMIT) => then.push(Said::Back("fills")),
+            // It came back while the watchdog was about to say so.
+            Said::Back("fills") => process.says(Said::Stays("fills", LIMIT)),
             other => panic!("{other:?}"),
         }
         process.start_small("next");

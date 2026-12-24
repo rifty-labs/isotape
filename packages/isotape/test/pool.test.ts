@@ -11,6 +11,7 @@ import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
+import type { Run } from "../src/run.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
@@ -194,17 +195,28 @@ test("runs whose heaps do not fit into one process wait", time, async (t) => {
 
 // docs/api.md, "Placement": also the wait of a tenant that has done nothing has an end, with that of a run there.
 test("in a shared process a run without heap holds back those of others that would fit, until a run has ended", time, async (t) => {
-  const { busy, run, held } = open(t, { placement: "shared-process" });
-  const first = busy("a", 300, { limits: { wallMs: 300, cpuMs: 300, heapMiB: 2048 } });
-  const second = held("a", { wallMs: 20_000, heapMiB: 2048 });
-  const neighbour = await run("b");
-  assert.ok(neighbour.status === "ok" && neighbour.usage.waitedMs >= 300);
-  assert.equal((await first).status, "limit");
+  const { run, held } = open(t, { placement: "shared-process" });
+  const started: string[] = [];
+  const { start } = WorkerProcess.prototype;
+  t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
+    started.push(run.request.tenant);
+    start.call(this, run);
+  });
+  const limits = { wallMs: 20_000, heapMiB: 2048 };
+  const first = await held("a", limits);
+  const next = held("a", limits);
+  const neighbour = run("b");
+  // Whether a run may start is decided as soon as it is there.
+  await new Promise(setImmediate);
+  assert.deepEqual(started, ["a"]);
+  first.end();
+  assert.equal((await neighbour).status, "ok");
+  assert.deepEqual(started, ["a", "a", "b"]);
   // It has not waited for this one, which goes on.
-  const { end, result } = await second;
-  assert.equal(await Promise.race([result, "goes on"]), "goes on");
-  end();
-  assert.equal((await result).status, "ok");
+  const second = await next;
+  assert.equal(await Promise.race([second.result, "goes on"]), "goes on");
+  second.end();
+  assert.deepEqual([(await first.result).status, (await second.result).status], ["ok", "ok"]);
 });
 
 test("a new tenant gets the place of the longest idle process", time, async (t) => {

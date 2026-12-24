@@ -105,7 +105,8 @@ export interface IsotapeOptions {
   **A small `maxProcesses` does not bound what hostile programs can take.** A process that takes no more programs stays
   until its last run has ended, and a new one starts beside it, see [Processes](#isotape). Each such process needs a run
   that is still going on, so one tenant can keep up to `maxRunsPerTenant` of them, and all tenants together `maxRuns`.
-  Each comes with all of the above: the process itself, up to 2 GiB of working memory and its own copy of the shared bytes.
+  Each comes with all of the above: the process itself, its own copy of the shared bytes, and its working memory. From 2 GiB of that on
+  isotape stops programs of the process, and what these still hold until they are gone [comes on top](#limits).
   **A program that [does not stop](#limits) counts toward `maxRunsPerTenant` until it is gone,** but not toward `maxRuns`,
   or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant` programs in memory, and
   all together can have more than `maxRuns`. With the other options at their defaults, and 256 MiB for a program:
@@ -1008,11 +1009,13 @@ next `input`.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
   How long a run waits for a process: with `maxProcesses` above `maxRuns`, as by default, not at all, but for the start.
   Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of
-  it in line. Each time that takes at most the `wallMs` of the runs in it, and about 12 seconds more if the process does not end them, or 42
-  if it does not even read them. A tenant can bring that about at each of its turns, so where strangers share few processes, keep `wallMs` short.
+  it in line. Each time that takes at most the start of that process, if it is new, and the `wallMs` of the runs in it, and more only if something is wrong with that process: about 12 seconds
+  if it does not end them, up to 42 if it reads what they were given too slowly; and a start is given up after about 32.
+  A tenant can bring such a wait about at each of its turns, so where strangers share few processes, keep `wallMs` short.
 - **In `'shared-process'` a run can also wait for heap,** with the default options too. If the next run in line does not fit into
   the 3584 MiB of the process, all behind it wait, also those that would fit, or it might wait for ever. Each run counts with its
-  `heapMiB` and 48 more. It takes until enough runs there have ended, so at most the `wallMs` of the longest, and a tenant can bring
+  `heapMiB` and 48 more, from the moment it is given to the process. It takes until enough runs there have ended: at most the start of
+  the process, if it is new, and the `wallMs` of the longest, with the same seconds more as above if something is wrong with it. A tenant can bring
   it about at each of its turns: with `heapMiB: 2048` two runs are enough. So if strangers share the process, keep `heapMiB` small,
   for all runs that one tenant may have at once well below 3584 together, and `wallMs` short
   ([#177](https://github.com/rifty-labs/isotape/issues/177)).
@@ -1213,7 +1216,8 @@ export interface CloseOptions {
 }
 ```
 
-- **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive.
+- **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive. One
+  with a program that [has not stopped yet](#limits) does, though its run has ended, until that is gone.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one, Linux copies
   the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this
