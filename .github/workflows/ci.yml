@@ -67,7 +67,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
-      # The rest of bench/compare runs once a week. It speaks to the bench in JSON, which no compiler looks at.
+      # The rest of bench/compare runs by hand. It speaks to the bench in JSON, which no compiler looks at.
       - name: bench/compare still fits isotape and the bench
         run: node bench/compare/compare.ts own
 

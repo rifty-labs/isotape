@@ -13,7 +13,7 @@ import { type Bytes, type CROWDS, type GREEDY, SMALL, TIME_IS_UP, WAITING, type 
 
 /** What the harness asks for. */
 export type Command =
-  /** Runs it so many times without a clock, and for so long at least, then with one. */
+  /** `warmUpMs`: one tenant's programs run for so long first. Then so many without a clock, and then with one. */
   | {
       readonly speed: Work;
       readonly newTenant: boolean;
@@ -22,8 +22,8 @@ export type Command =
       readonly warmUpMs: number;
       readonly samples: number;
     }
-  | { readonly crowd: (typeof CROWDS)[number] }
-  | { readonly greedy: typeof GREEDY }
+  | { readonly crowd: (typeof CROWDS)[number]; readonly warmUpMs: number }
+  | { readonly greedy: typeof GREEDY; readonly warmUpMs: number }
   /**
    * Starts so many programs, each of another tenant, that wait. `again`: of the tenant that came last. Answers when all of them do, or no more come to it, and
    * `settleMs` have passed.
@@ -152,14 +152,19 @@ async function timeAmongOthers(job: Job, expected: unknown): Promise<number> {
 
 let tenants = 0;
 
+/** An engine and a service get faster while they run. In every line they have run for a while. */
+async function warm(job: Job, expected: unknown, ms: number): Promise<void> {
+  for (const begun = performance.now(); performance.now() - begun < ms; await sleep(1)) await time(job, expected);
+}
+
 async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer> {
   const { speed: work, newTenant, pauseMs, warmUp, warmUpMs, samples } = command;
   if (work.prepared !== undefined && candidate.prepare === undefined) return { cannot: "has no prepared environment" };
   const prepared = work.prepared === undefined ? undefined : await candidate.prepare!(work.prepared);
   const job = jobOf(work, "tenant", prepared);
   const next = () => time(newTenant ? { ...job, tenant: `tenant-${++tenants}` } : job, work.expected);
-  const begun = performance.now();
-  for (let i = 0; i < warmUp || performance.now() - begun < warmUpMs; i++) {
+  await warm(job, work.expected, warmUpMs);
+  for (let i = 0; i < warmUp; i++) {
     await next();
     await sleep(pauseMs);
   }
@@ -183,7 +188,7 @@ async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer
 }
 
 /** `atOnce` callers, each of which starts the next program as soon as it has a result. */
-async function crowd({ tenants, atOnce, rounds }: (typeof CROWDS)[number]): Promise<CrowdTimes> {
+async function crowd({ tenants, atOnce, rounds }: (typeof CROWDS)[number], warmUpMs: number): Promise<CrowdTimes> {
   const jobs = Array.from({ length: tenants }, (_, i) => jobOf(SMALL, `tenant-${i}`));
   const round = async (programs: number) => {
     const each: number[] = [];
@@ -194,6 +199,7 @@ async function crowd({ tenants, atOnce, rounds }: (typeof CROWDS)[number]): Prom
     await Promise.all(Array.from({ length: atOnce }, caller));
     return each;
   };
+  await warm(jobs[0]!, SMALL.expected, warmUpMs);
   await round(tenants);
   const before = performance.eventLoopUtilization();
   const started = performance.now();
@@ -204,10 +210,14 @@ async function crowd({ tenants, atOnce, rounds }: (typeof CROWDS)[number]): Prom
   return { each, elapsed, busy, stop };
 }
 
-/** `run` takes 32 programs at once by default, or fewer if memory is short, and refuses more. */
-const isRefusal = (error: unknown) => (error as { code?: unknown }).code === "RUN_CONCURRENCY_LIMIT";
+/**
+ * The candidate had no room for the program. `run` takes 32 at once by default, or fewer if memory is short, and refuses
+ * more. secure-exec fails one that has waited 31 seconds for something inside, and has no option for that.
+ */
+const isRefusal = (error: unknown) =>
+  (error as { code?: unknown }).code === "RUN_CONCURRENCY_LIMIT" || String(error).includes("ERR_AGENTOS_BRIDGE_CALL_TIMEOUT");
 
-async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<GreedyTimes> {
+async function greedy({ programs, work, neighbour }: typeof GREEDY, warmUpMs: number): Promise<GreedyTimes> {
   const job = jobOf(SMALL, "neighbour");
   let refused = 0;
   const run = async () => {
@@ -224,6 +234,7 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<Gre
       }
     }
   };
+  await warm(job, SMALL.expected, warmUpMs);
   for (let i = 0; i < 20; i++) await run();
   const alone: number[] = [];
   for (let i = 0; i < neighbour; i++) alone.push(await run());
@@ -310,6 +321,8 @@ async function attack(work: Work): Promise<AttackResult> {
   const neighbour = words(time(jobOf({ ...WAITING, timeMs: 150_000 }, "neighbour"), WAITING.expected), "finished");
   const early = await Promise.race([there, neighbour]);
   if (early !== undefined) throw new Error(`the neighbour's program did not wait, but: ${early}`);
+  // Where the service ends before this, no hostile program has done it.
+  process.stdout.write('{"begins":true}\n');
   let program: AttackResult["program"];
   const stop = await longestStop(async () => {
     program = await orLate(
@@ -340,8 +353,8 @@ async function attack(work: Work): Promise<AttackResult> {
 
 function carryOut(command: Command): Promise<Answer> {
   if ("speed" in command) return speed(command);
-  if ("crowd" in command) return crowd(command.crowd);
-  if ("greedy" in command) return greedy(command.greedy);
+  if ("crowd" in command) return crowd(command.crowd, command.warmUpMs);
+  if ("greedy" in command) return greedy(command.greedy, command.warmUpMs);
   if ("hold" in command) return hold(command.hold, command.settleMs, command.again);
   if ("release" in command) return letGo(command.settleMs);
   return attack(command.attack);

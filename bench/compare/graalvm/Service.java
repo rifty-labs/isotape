@@ -179,6 +179,12 @@ public final class Service {
     return elapsed;
   }
 
+  /** An engine and a service get faster while they run. In every line they have run for a while. */
+  static void warm(Job job, JsonElement expected, JsonObject command) throws Exception {
+    long ns = command.get("warmUpMs").getAsLong() * 1_000_000;
+    for (long begun = System.nanoTime(); System.nanoTime() - begun < ns; Thread.sleep(1)) time(job, expected);
+  }
+
   static JsonObject speed(JsonObject command) throws Exception {
     JsonObject work = command.getAsJsonObject("speed");
     var answer = new JsonObject();
@@ -189,23 +195,23 @@ public final class Service {
     boolean newTenant = command.get("newTenant").getAsBoolean();
     long pauseMs = command.get("pauseMs").getAsLong();
     int warmUp = command.get("warmUp").getAsInt();
-    long warmUpNs = command.get("warmUpMs").getAsLong() * 1_000_000;
     int samples = command.get("samples").getAsInt();
-    long begun = System.nanoTime();
+    warm(Work.job(work, "tenant"), work.get("expected"), command);
     var each = new ArrayList<Double>();
     for (int i = 0; each.size() < samples; i++) {
-      boolean counts = i >= warmUp && System.nanoTime() - begun >= warmUpNs;
       double elapsed = time(Work.job(work, newTenant ? "tenant-" + i : "tenant"), work.get("expected"));
-      if (counts) each.add(elapsed);
+      if (i >= warmUp) each.add(elapsed);
       Thread.sleep(pauseMs);
     }
     answer.add("each", GSON.toJsonTree(each));
     return answer;
   }
 
-  static JsonObject crowd(JsonObject crowd) throws Exception {
+  static JsonObject crowd(JsonObject command) throws Exception {
+    JsonObject crowd = command.getAsJsonObject("crowd");
     int tenants = crowd.get("tenants").getAsInt();
     int atOnce = crowd.get("atOnce").getAsInt();
+    warm(Work.job(Work.SMALL, "tenant-0"), Work.SMALL.get("expected"), command);
     round(tenants, atOnce, tenants);
     long started = System.nanoTime();
     List<Double> each = round(tenants, atOnce, tenants * crowd.get("rounds").getAsInt());
@@ -232,15 +238,19 @@ public final class Service {
     return all;
   }
 
-  static JsonObject greedy(JsonObject greedy) throws Exception {
+  static JsonObject greedy(JsonObject command) throws Exception {
+    JsonObject greedy = command.getAsJsonObject("greedy");
     Job job = Work.job(Work.SMALL, "neighbour");
     JsonElement expected = Work.SMALL.get("expected");
+    warm(job, expected, command);
     for (int i = 0; i < 20; i++) time(job, expected);
     var alone = new ArrayList<Double>();
     for (int i = 0; i < greedy.get("neighbour").getAsInt(); i++) alone.add(time(job, expected));
 
     int programs = greedy.get("programs").getAsInt();
     JsonObject work = greedy.getAsJsonObject("work");
+    // The neighbour is at work when the others begin.
+    var first = CALLERS.submit(() -> time(job, expected));
     var loops = new ArrayList<Future<?>>();
     for (int i = 0; i < programs; i++) {
       loops.add(CALLERS.submit(() -> {
@@ -255,8 +265,8 @@ public final class Service {
       }));
     }
     var beside = new ArrayList<Double>();
-    do beside.add(time(job, expected));
-    while (!loops.stream().allMatch(Future::isDone));
+    beside.add(first.get());
+    while (!loops.stream().allMatch(Future::isDone)) beside.add(time(job, expected));
     for (var loop : loops) loop.get();
     var answer = new JsonObject();
     answer.add("alone", GSON.toJsonTree(alone));
@@ -340,6 +350,7 @@ public final class Service {
         if (!more) return longest;
       }
     });
+    say(only("begins"));
     var hostile = CALLERS.submit(() -> run(Work.job(work, "hostile")));
     try {
       Result result = hostile.get(timeMs + PATIENCE_MS, TimeUnit.MILLISECONDS);
@@ -359,7 +370,7 @@ public final class Service {
     long ended = System.nanoTime();
     var next = CALLERS.submit(() -> time(Work.job(Work.SMALL, "next"), Work.SMALL.get("expected")));
     answer.addProperty("next", words(next, "ran", PATIENCE_MS));
-    say(calm());
+    say(only("calm"));
     Thread.sleep(Math.max(0, AFTERWARDS_MS - (System.nanoTime() - ended) / 1_000_000));
     Work.release();
     answer.addProperty("neighbour", words(neighbour, "finished", PATIENCE_MS));
@@ -367,9 +378,9 @@ public final class Service {
     return answer;
   }
 
-  static JsonObject calm() {
+  static JsonObject only(String name) {
     var answer = new JsonObject();
-    answer.addProperty("calm", true);
+    answer.addProperty(name, true);
     return answer;
   }
 
@@ -380,8 +391,8 @@ public final class Service {
 
   static JsonObject carryOut(JsonObject command) throws Exception {
     if (command.has("speed")) return speed(command);
-    if (command.has("crowd")) return crowd(command.getAsJsonObject("crowd"));
-    if (command.has("greedy")) return greedy(command.getAsJsonObject("greedy"));
+    if (command.has("crowd")) return crowd(command);
+    if (command.has("greedy")) return greedy(command);
     if (command.has("hold")) return hold(command.get("hold").getAsInt(), command.get("settleMs").getAsLong(), command.has("again"));
     if (command.has("release")) return letGo(command.get("settleMs").getAsLong());
     return attack(command.getAsJsonObject("attack"));

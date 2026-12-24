@@ -16,7 +16,7 @@ export interface Side {
   readonly call: string;
   /** Links to what it was used by, of this very version where there is one. */
   readonly docs: string;
-  /** It keeps getting faster while one tenant's programs run, so they run for so long before the clock counts. */
+  /** It keeps getting faster for longer than the others, so its service runs for so long before the clock counts. */
   readonly warmUpMs?: number;
   /** Stands next to each of its figures. */
   readonly warning?: string;
@@ -87,7 +87,6 @@ export const sides = (commit: string): readonly Side[] => {
       process: "the service's process",
       call: `\`QuickJS.create({ memoryLimit: ${BYTES}, interruptHandler })\``,
       docs: readme("quickjs-wasi"),
-      warmUpMs: 5_000,
     },
     {
       name: "quickjs-emscripten",
@@ -97,7 +96,6 @@ export const sides = (commit: string): readonly Side[] => {
       process: "the service's process",
       call: `\`runtime.setMemoryLimit(${BYTES})\`, \`setMaxStackSize(327680)\`, \`setInterruptHandler\``,
       docs: readme("quickjs-emscripten"),
-      warmUpMs: 5_000,
     },
     {
       name: "`run`",
@@ -114,7 +112,7 @@ export const sides = (commit: string): readonly Side[] => {
       flags: [],
       version: version("secure-exec"),
       process: "one process for all tenants",
-      call: `\`createVm({ limits: { jsRuntime: { v8HeapLimitMb: ${HEAP_MIB} } } })\`, \`evaluate(…, { timeoutMs })\``,
+      call: `\`createVm({ limits: { jsRuntime: { v8HeapLimitMb: ${HEAP_MIB}, cpuTimeLimitMs } } })\`, \`evaluate(…, { timeoutMs })\``,
       docs: `${readme("secure-exec")}, [limits](https://github.com/rivet-dev/agentos/blob/v${version("secure-exec")}/docs/content/docs/resource-limits.mdx)`,
     },
     {

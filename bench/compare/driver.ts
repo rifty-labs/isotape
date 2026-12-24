@@ -112,6 +112,8 @@ export const median = (values: readonly number[]) => quantile(values, 0.5);
 
 const NO_SERVICE = { none: "the baseline has no service" };
 
+const warmUpMs = (side: Side, short: boolean) => (short ? 0 : (side.warmUpMs ?? 5_000));
+
 export const speedMeasure = (speed: Speed): Measure => ({
   title: speed.title,
   figures: { time: "ms", busy: "ms", stop: "ms" },
@@ -124,8 +126,7 @@ export const speedMeasure = (speed: Speed): Measure => ({
         newTenant: speed.newTenant,
         pauseMs: speed.pauseMs,
         warmUp,
-        // A new tenant has nothing that could have become faster.
-        warmUpMs: short || speed.newTenant ? 0 : (side.warmUpMs ?? 0),
+        warmUpMs: warmUpMs(side, short),
         samples,
       }),
     );
@@ -183,7 +184,7 @@ const crowdMeasure = (many: (typeof CROWDS)[number]): Measure => ({
   async take(tools, side, short) {
     if (side.candidate === undefined) return NO_SERVICE;
     const crowd = short ? { ...many, rounds: 1 as 5 } : many;
-    const answer = await withService(Service.of(tools, side), (service) => service.ask({ crowd }));
+    const answer = await withService(Service.of(tools, side), (service) => service.ask({ crowd, warmUpMs: warmUpMs(side, short) }));
     const { each, elapsed, busy, stop } = answer as CrowdTimes;
     return { rate: (each.length / elapsed) * 1000, p99: quantile(each, 0.99), ...(busy !== undefined && { busy, stop: stop! }) };
   },
@@ -192,9 +193,11 @@ const crowdMeasure = (many: (typeof CROWDS)[number]): Measure => ({
 const greedyMeasure: Measure = {
   title: `The small program of one tenant while another starts ${GREEDY.programs} endless loops, ${GREEDY.work.timeMs} ms allowed each`,
   figures: { "p99 before": "ms", "p99 meanwhile": "ms", "slowest meanwhile": "ms", "not taken at first": "of 100", "endless loops refused": `of ${GREEDY.programs}` },
-  async take(tools, side) {
+  async take(tools, side, short) {
     if (side.candidate === undefined) return NO_SERVICE;
-    const answer = await withService(Service.of(tools, side), (service) => service.ask({ greedy: GREEDY }));
+    const answer = await withService(Service.of(tools, side), (service) =>
+      service.ask({ greedy: GREEDY, warmUpMs: warmUpMs(side, short) }),
+    );
     const { alone, beside, refused, loopsRefused } = answer as GreedyTimes;
     return {
       "p99 before": quantile(alone, 0.99),
@@ -316,17 +319,27 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
       throw new Error(`Something outside ended a process, most likely for want of memory. Free some and start again. ${how}`);
     }
   };
+  const fills = alone === "takes more than 512 MiB";
+  const endsEngine = fills || alone === "ends the process";
+  let begun = false;
   try {
     await service.ask({ attack: { ...work, input } }, STANDS_STILL_MS);
+    begun = true;
+    await service.answer(STANDS_STILL_MS);
     leave();
     const { program, neighbour, next, stoodStill } = (await service.answer(STANDS_STILL_MS)) as AttackResult;
     for (const each of [program && "failed" in program ? program.failed : "", neighbour, next]) refuseOutside(each);
     // A way out can fail after it has connected, because the harness closes the connection at once.
     const value = connected ? "connected" : program && "value" in program ? program.value : undefined;
     const gotOut = connected || String(value).includes(secret);
-    // A call that never comes back says nothing. That the program ran shows in the memory it took, or in the process it ended.
-    const ran = peak.grown > 512 || /\bexited with signal SIG/.test(next);
-    const known = program === undefined ? ran : gotOut || ("failed" in program ? stopped.test(program.failed) : alone in inputs && /^no way out: /.test(String(value)));
+    const known = gotOut || (
+      program === undefined
+        ? // It says nothing. That the program ran shows in the memory it took, or in the process it ended.
+          peak.grown > 512 || (endsEngine && /\bexited with signal SIG(TRAP|ILL|ABRT)\b/.test(next))
+        : "failed" in program
+          ? stopped.test(program.failed) && (!fills || peak.grown > HEAP_MIB / 2)
+          : alone in inputs && /^no way out: /.test(String(value))
+    );
     const how =
       program === undefined ? "its call never came back" : "failed" in program ? `stopped: ${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file");
     return {
@@ -340,12 +353,12 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
     };
   } catch (error) {
     // Hostile programs end a process by a signal. An exit code is a fault in the service, the harness or a candidate.
-    if (!(error instanceof ServiceEnded) || error.message.startsWith("ended: exit code")) throw error;
+    if (!begun || !(error instanceof ServiceEnded) || error.message.startsWith("ended: exit code")) throw error;
     refuseOutside(error.message);
     const how = peak.tooMuch === "the service" ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
     // A service that stands still has an endless loop in its thread.
-    const known = peak.tooMuch || V8_ENDS.test(error.message) || (alone === "never ends" && service.gaveUp);
+    const known = peak.tooMuch || (alone === "never ends" ? service.gaveUp : endsEngine && V8_ENDS.test(error.message));
     return { program: lost, unclear: !known, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
   } finally {
     leave();

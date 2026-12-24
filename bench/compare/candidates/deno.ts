@@ -17,8 +17,9 @@ const FLAGS = ["run", "--no-prompt", "--no-remote", "--no-npm", "--no-config", "
 export const open = (): Candidate => ({
   run: ({ program, input, host, timeMs }) =>
     new Promise((resolve, reject) => {
-      const child = spawn(DENO, [...FLAGS, INSIDE], {
-        env: { DENO_DIR: join(process.env.XDG_CACHE_HOME!, "deno"), DENO_NO_UPDATE_CHECK: "1", NO_COLOR: "1" },
+      // Linux ends it with the service, or nobody would end an endless loop whose timer has gone.
+      const child = spawn("setpriv", ["--pdeathsig", "KILL", DENO, ...FLAGS, INSIDE], {
+        env: { PATH: process.env.PATH, DENO_DIR: join(process.env.XDG_CACHE_HOME!, "deno"), DENO_NO_UPDATE_CHECK: "1", NO_COLOR: "1" },
         stdio: ["pipe", "pipe", "pipe"],
       });
       let timer: NodeJS.Timeout | undefined;

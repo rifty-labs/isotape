@@ -24,9 +24,15 @@ export async function open(): Promise<Candidate> {
           timeout: timeMs,
         },
       ]);
+      // The result of a program that ran out of memory does not say so. This does.
+      let reached = "";
       const vm = await createVm({
+        onLimitWarning: ({ limit, fillPercent }) => {
+          if (fillPercent >= 100) reached = `, at its limit ${limit}`;
+        },
         defaultSoftware: false,
-        limits: { jsRuntime: { v8HeapLimitMb: HEAP_MIB } },
+        // It ends a program after 30 seconds of a processor by default. Some have longer here.
+        limits: { jsRuntime: { v8HeapLimitMb: HEAP_MIB, cpuTimeLimitMs: Math.max(timeMs, 30_000) } },
         ...(functions.length > 0 && { hostFunctions: { service: Object.fromEntries(functions) } }),
       });
       const after = () => void vm.dispose();
@@ -40,8 +46,11 @@ export async function open(): Promise<Candidate> {
             await vm.filesystem.writeFile(`/workspace/input-${i}`, input.subarray(i * PART, (i + 1) * PART));
           }
           given = `await import("node:fs").then(({ readFileSync }) => {
+            const first = readFileSync("/workspace/input-0");
+            if (${parts} === 1) return new Uint8Array(first.buffer, first.byteOffset, first.length);
             const input = new Uint8Array(${input.length});
-            for (let i = 0; i < ${parts}; i++) input.set(readFileSync("/workspace/input-" + i), i * ${PART});
+            input.set(first);
+            for (let i = 1; i < ${parts}; i++) input.set(readFileSync("/workspace/input-" + i), i * ${PART});
             return input;
           })`;
         }
@@ -53,7 +62,7 @@ export async function open(): Promise<Candidate> {
         if (result.outcome !== "succeeded") {
           // An error of the program is on stderr. A program that ran out of memory leaves "Error: null" there.
           const thrown = result.stderr?.split("\n").find((line) => /^\w*Error\b/.test(line) && line !== "Error: null");
-          throw new Error((result.outcome === "failed" && thrown) || `${result.outcome}: ${result.error?.message}`);
+          throw new Error((result.outcome === "failed" && thrown) || `${result.outcome}: ${result.error?.message}${reached}`);
         }
         return { value: result.value, after };
       } catch (error) {

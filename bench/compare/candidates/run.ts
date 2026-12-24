@@ -14,13 +14,15 @@ export function open(): Candidate {
   return {
     async run({ program, input, host, timeMs }) {
       const bytes = input instanceof Uint8Array;
-      const given = bytes
-        ? `new Uint8Array(${input.length}); for (let at = 0; at < input.length; at += ${PART}) input.set(await service.part(at), at)`
-        : JSON.stringify(input);
+      const given = !bytes
+        ? JSON.stringify(input)
+        : input.length <= PART
+          ? "await service.part(0)"
+          : `new Uint8Array(${input.length}); for (let at = 0; at < input.length; at += ${PART}) input.set(await service.part(at), at)`;
       const result = await runner.run({
         source: `const input = ${given}; return await (${program})(input, globalThis.host ?? {});`,
         hostFunctions: {
-          ...(bytes && { service: { part: (at: number) => input.slice(at, at + PART) } }),
+          ...(bytes && { service: { part: (at: number) => (input.length <= PART ? input : input.slice(at, at + PART)) } }),
           ...(Object.keys(host).length > 0 && { host: host as Record<string, (value: never) => Promise<unknown>> }),
         },
         limits: { timeoutMs: timeMs + START_MS, cpuTimeoutMs: timeMs, memoryLimitBytes: HEAP_MIB * 1024 * 1024 },

@@ -169,8 +169,22 @@ export interface Attack {
 /** The time limit has ended the program. */
 export const TIME_IS_UP =
   /^limit '(wall|cpu)'$|^Script execution timed out(\.| after \d+ms)$|^InternalError: interrupted$|^RunCpuTimeoutError: |^timed_out: |^Maximum CPU time limit of |^terminated by the timer$/;
-const NO_MEMORY =
-  /^limit 'memory'$|^'lost': .* (out-of-memory|array-too-long|did-not-stop): |out of memory|memory limit|heap size exceeded|heap memory limit|too large|invalid size|Array buffer allocation failed|^RangeError: (Too many properties|Invalid array length)|^failed: execution exited with code 1$|^its process ended: SIG(TRAP|ILL|ABRT)/i;
+/** isotape, the three with QuickJS, isolated-vm, V8 itself, GraalVM, `worker_threads`, secure-exec, and a process of V8. */
+const NO_MEMORY = new RegExp(
+  [
+    "limit 'memory'$",
+    "'lost': .* (out-of-memory|array-too-long|did-not-stop): ",
+    "InternalError: out of memory$",
+    "Isolate was disposed during execution due to memory limit$",
+    "RangeError: (Array buffer allocation failed|Too many properties to enumerate|Invalid array length)$",
+    "(Garbage-collected heap size exceeded|Maximum heap memory limit of |Array allocation too large)",
+    "Error \\[ERR_WORKER_OUT_OF_MEMORY\\]: ",
+    "failed: .*, at its limit v8_heap_bytes$",
+    "its process ended: SIG(TRAP|ILL|ABRT)",
+  ]
+    .map((words) => `^${words}`)
+    .join("|"),
+);
 /** `run` ends a program for a call that nobody waits for. */
 const NO_WAY = /^RunDetachedBridgeRequestError: /;
 

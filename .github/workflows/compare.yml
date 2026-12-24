@@ -1,4 +1,5 @@
-# isotape next to others: bench/compare/README.md. By hand or once a week, never on a pull request: it blocks nothing.
+# isotape next to others: bench/compare/README.md. By hand only, because the log
+# shows what hostile programs did with other products, and anybody can read it.
 name: Compare
 
 on:
@@ -8,8 +9,6 @@ on:
         description: Measure too. A shared runner gives hints, not figures.
         type: boolean
         default: false
-  schedule:
-    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
@@ -17,7 +16,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
