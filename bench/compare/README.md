@@ -1,0 +1,119 @@
+# compare: isotape and the others
+
+You run other people's JavaScript in your service. What does each way to do that cost you, and what does it protect
+you from? This harness gives every candidate the same programs and prints two tables: one of time and memory, one of
+what hostile programs did.
+
+It is not part of the test suite, and nothing here is a dependency of isotape. [`bench/`](../README.md) measures
+isotape against bare V8, and more exactly.
+
+## Run it
+
+```sh
+node bench/compare/compare.ts
+```
+
+Needs linux-x64, Node 24.14.1 or newer, [rustup](https://rustup.rs), 8 GB of free memory, a network the first time,
+and a commit without local changes. It takes some minutes and writes `results/<time>-<platform>-<commit>.json` and,
+made from it, the tables as `.md`. **It runs hostile programs, some of them without any protection.** They only do what
+`work.ts` says, but do not run it on a machine that must not stop.
+
+```sh
+node bench/compare/compare.ts check        # everything once, right results or an error, no figures
+node bench/compare/compare.ts show FILE    # print a result again
+```
+
+**Every figure is a hint so far**, and each one says so where it stands. The harness does not look yet whether the
+machine is quiet. The first ones come from a shared GitHub runner (`.github/workflows/compare.yml`). Do not quote them.
+
+## Who takes part
+
+| Column | Version | How it is used, and where its documentation says so | Licence |
+|---|---|---|---|
+| bare V8 | the `v8` crate of this repository | The baseline of [`bench/`](../README.md): the least code around V8, without a service, a limit or a second thread. A floor, not a choice. The input is part of the program's text | |
+| isotape | this commit | `new Isotape()`, [README](../../README.md) | MIT |
+| isotape, `shared-process` | this commit | the same with `placement: 'shared-process'` | MIT |
+| isolated-vm, in the service | 7.0.3 | As in the example of [its README](https://github.com/laverdet/isolated-vm#examples): isolate, context and script made at once, the program run asynchronously; `timeout`, `memoryLimit`, cached data for a text seen before, `--no-node-snapshot`, `process.abort()` in `onCatastrophicError` | ISC |
+| isolated-vm, in a Node of its own | 7.0.3 | The same in a second Node process for all tenants, because the README says "It's a good idea to keep instances of `isolated-vm` in a different nodejs process". The harness brings the messages between the two (`apart.ts`) | ISC |
+| quickjs-wasi | 3.10.0 | As in [its README](https://github.com/vercel-labs/quickjs-wasi#readme): the module compiled once, a new instance for each program, `memoryLimit`, `interruptHandler`, `snapshot` and `restore`. It runs in the service's own thread | MIT |
+
+Each file in `candidates/` is one of them, and all there is between it and the harness.
+
+- Every service, and isolated-vm's second process, is the same Node 26.15.1. isolated-vm's README names Node 26 for
+  version 7.
+- Every program gets a fresh isolate, or the candidate's equal of one. Nothing of an earlier run is there.
+- Limits: 128 MiB for objects and 128 MiB for `ArrayBuffer`s. isolated-vm and quickjs-wasi have one number for both;
+  they get 128 MiB.
+
+To come: GraalVM with its sandbox policy `UNTRUSTED`, secure-exec, quickjs-emscripten, Vercel's `run`, Deno, and Node's
+own `worker_threads` and `vm`. Node says of the last: "The `node:vm` module is not a security mechanism. Do not use it
+to run untrusted code."
+
+### Left out
+
+| | Why |
+|---|---|
+| vm2 | Its README: for "completely untrusted sources […] we strongly recommend using a solution with stronger isolation guarantees" |
+| workerd | Its README: "`workerd` is not a hardened sandbox" |
+| secure-eval-worker | Its README calls what it is built on "not a complete security boundary against malicious code" |
+| SES | No limit on memory or time: its README names "availability and memory-exhaustion threats a `Compartment` cannot mitigate" |
+| Javy | Compiles a program to WebAssembly. What runs it is up to you |
+| hyperlight-js, microsandbox, Firecracker | Virtual machines: they need access to the processor's virtualization, which many servers do not have |
+| gVisor, containers | They isolate a system with a Node in it, not a program |
+| LLRT | Its README: "an experimental package […] intended only for evaluation purposes" |
+| Services in a cloud | They need an account |
+
+### Licences and published results
+
+Read on 2026-12-24. This is a reading, not legal advice.
+
+- **GraalVM**, which is not in the table yet. Its JavaScript isolate (`org.graalvm.polyglot:js-isolate`) is under the
+  [GraalVM Free Terms and Conditions](https://www.oracle.com/downloads/licenses/graal-free-license.html), last updated
+  12 June 2023. The text has no clause about benchmarks or about making results known.
+- isolated-vm, quickjs-wasi and Node are under open licences without such a clause.
+
+## What is measured
+
+All times are taken in the service, from handing over the program to holding its result. What a candidate puts away
+after that is not in the time, but it is in the event loop's work. Every result is compared with the expected one after
+the clock has stopped. `work.ts` has the programs.
+
+| Line | What it is |
+|---|---|
+| time | One program after another. The middle one of a series |
+| event loop at work, for each program | Time in which the service could do nothing else. For a candidate that runs programs in the service's thread, that is all of it |
+| longest stop of the event loop | The longest such time without a break, in 10 programs |
+| first one of a new tenant | The service has run programs before, this tenant has not. With isotape's default a process starts. For bare V8 it is a new process, too |
+| with a prepared environment | Trusted code ran once, and every program starts from the state it left. "cannot": quickjs-wasi and isotape store such a state; isolated-vm has a function for it, of which its README says "You should not use this feature" |
+| 64 tenants, 16 small programs at once | 16 callers, each starting the next program when it has a result. Every tenant has run before |
+| while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends. Another runs the small program again and again meanwhile. isotape lets one tenant run 8 at once and keeps the others waiting. isolated-vm and quickjs-wasi have no such limit, and the harness adds none |
+| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). 16 tenants, each with a program that waits for the service; and again after all have ended. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
+
+**In turns.** Each of 6 starts takes every line once, and for each line every side once, each in a service of its own.
+Another side goes first each time. Only one is at work at a time. The table gives the middle of the starts, and in
+brackets the least and the most.
+
+## What the hostile programs do
+
+Each runs in a new service, with a time limit of 2 seconds. The text is the same for all. Around it are two others: the
+**neighbour**'s program began earlier, waits for the service, and goes on for 12 seconds after the hostile one has
+ended, because a damaged process may end later. The **next** program is another tenant's small one, started right after.
+
+- **no protection** is the same program run by the service like its own code. If it does not do there what its line
+  says, the harness stops with an error, because then the line would prove nothing.
+- "stopped:" is followed by the candidate's own words.
+- The file and the port are the harness's. It looks at the port itself, and for a text that only this file holds. The
+  program tries `require`, `import`, `process`, `process.binding`, `fetch`, `WebSocket`, `Deno`, and the constructors of
+  the global object, of its input and of the host object. **That no way was found does not prove that there is none**: a
+  hole in the engine is another matter. What stands behind the engine then is the line "The program runs in".
+- "grew by" is the process that grew most, a new one counted from nothing.
+
+## Add a candidate
+
+A file in `candidates/` with a function `open` (see `candidate.ts`), a line in `sides.ts`, the package with its exact
+version in `package.json`, and the lock file made with `npm install --ignore-scripts`. Say above how its documentation
+wants it used. It has to be maintained, meant for untrusted code, and run on a server without an account.
+
+What is downloaded stays in this folder: Node in `.cache/`, with its checksum in `setup.ts`; the packages in
+`node_modules/`, with theirs in `package-lock.json`. No install script runs. None of these candidates needs one:
+isolated-vm brings its library built.

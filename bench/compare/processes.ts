@@ -1,0 +1,90 @@
+/** Looks at a service and all processes under it from outside, in `/proc`. */
+import { readdirSync, readFileSync } from "node:fs";
+
+function read(file: string): string {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    // The process has ended.
+    return "";
+  }
+}
+
+/** The process and everything under it. */
+export function tree(pid: number): number[] {
+  let threads: string[] = [];
+  try {
+    threads = readdirSync(`/proc/${pid}/task`);
+  } catch {
+    return [];
+  }
+  const children = threads.flatMap((thread) => read(`/proc/${pid}/task/${thread}/children`).split(" ").filter(Boolean));
+  return [pid, ...children.flatMap((child) => tree(Number(child)))];
+}
+
+const kib = (text: string, name: string) => Number(new RegExp(`^${name}:\\s+(\\d+) kB`, "m").exec(text)?.[1] ?? NaN);
+
+/**
+ * MiB that the processes have for themselves. Without the pages of program files, which processes of one program share.
+ * Not Linux's `Pss`: a process that protects itself, as isotape's worker does, does not let that be read.
+ */
+export function memory(pid: number): number {
+  const parts = tree(pid).map((each) => {
+    const status = read(`/proc/${each}/status`);
+    return kib(status, "RssAnon") + kib(status, "RssShmem");
+  });
+  const sum = parts.reduce((all, part) => all + part, 0) / 1024;
+  if (Number.isNaN(sum)) throw new Error("a process ended while its memory was read");
+  return sum;
+}
+
+/** Whether a filter on system calls holds for the process. */
+export const filtered = (pid: number) => /^Seccomp:\s+2$/m.test(read(`/proc/${pid}/status`));
+
+/**
+ * The most memory a process has had, as Linux keeps it. Looks again and again, because that goes with the process. Ends
+ * all of them when one takes more than `mostMib`: the machine is needed.
+ */
+export class Peak {
+  /** MiB of each process, when it was first seen and now. A process that began later began with nothing. */
+  readonly #seen = new Map<number, { first: number; most: number }>();
+  readonly #timer: NodeJS.Timeout;
+  tooMuch = false;
+
+  constructor(pid: number, mostMib: number) {
+    const look = (first: boolean) => {
+      for (const each of tree(pid)) {
+        const most = kib(read(`/proc/${each}/status`), "VmHWM") / 1024;
+        if (Number.isNaN(most)) continue;
+        const seen = this.#seen.get(each) ?? { first: first ? most : 0, most };
+        this.#seen.set(each, { ...seen, most });
+      }
+      if (this.grown > mostMib) {
+        this.tooMuch = true;
+        end(pid);
+      }
+    };
+    look(true);
+    this.#timer = setInterval(look, 20, false);
+  }
+
+  /** MiB, of the process that grew most. */
+  get grown(): number {
+    return Math.max(0, ...[...this.#seen.values()].map(({ first, most }) => most - first));
+  }
+
+  stop(): void {
+    clearInterval(this.#timer);
+  }
+}
+
+/** Ends all of it. */
+export function end(pid: number): void {
+  for (const each of tree(pid).reverse()) {
+    try {
+      process.kill(each, "SIGKILL");
+    } catch {
+      // It has ended.
+    }
+  }
+}

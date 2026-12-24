@@ -1,0 +1,79 @@
+/**
+ * Gets what the harness needs. Everything comes with a pinned checksum, lands under `bench/compare`, and no install
+ * script runs.
+ */
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const HERE = dirname(fileURLToPath(import.meta.url));
+export const ROOT = join(HERE, "../..");
+export const CACHE = join(HERE, ".cache");
+
+const PLATFORM = `${process.platform}-${process.arch}`;
+
+/** From https://nodejs.org/dist/v26.15.1/SHASUMS256.txt. isolated-vm's README names Node 26 for its version 7. */
+const NODE = { version: "26.15.1", sha256: "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd" };
+
+/** The prebuilt V8 for the `v8` crate, as in `bench/src/main.rs`. After an update the build fails and prints the new one. */
+const V8_SHA256 = "9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375";
+
+export interface Tools {
+  readonly node: string;
+  /** The baseline of `bench/`. */
+  readonly bench: string;
+}
+
+/** Nothing of your shell gets to a candidate, a compiler or the package manager, but what they need to start. */
+export function environment(more: Record<string, string> = {}): Record<string, string> {
+  const kept = ["HOME", "PATH", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "HTTPS_PROXY", "https_proxy"];
+  return { ...Object.fromEntries(kept.flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : []))), ...more };
+}
+
+export async function setUp(): Promise<Tools> {
+  if (PLATFORM !== "linux-x64") throw new Error(`The comparison runs on linux-x64 only for now, and this is ${PLATFORM}.`);
+  mkdirSync(CACHE, { recursive: true });
+  const node = join(await unpacked(`node-v${NODE.version}-${PLATFORM}`), "bin/node");
+  installPackages(node);
+  execFileSync("cargo", ["build", "--locked", "--release", "-p", "isotape-worker", "-p", "isotape-bench"], {
+    cwd: ROOT,
+    env: environment({ RUSTY_V8_ARCHIVE_SHA256: V8_SHA256 }),
+    stdio: "inherit",
+  });
+  return { node, bench: join(ROOT, "target/release/isotape-bench") };
+}
+
+/** The folder with Node in it. It is there only if the checksum was right. */
+async function unpacked(name: string): Promise<string> {
+  const folder = join(CACHE, name);
+  if (existsSync(folder)) return folder;
+  const url = `https://nodejs.org/dist/v${NODE.version}/${name}.tar.gz`;
+  console.error(`Fetching ${url}`);
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const found = createHash("sha256").update(bytes).digest("hex");
+  if (found !== NODE.sha256) throw new Error(`${url} has the checksum ${found}, not ${NODE.sha256}. It was not unpacked.`);
+  const part = `${folder}.part`;
+  rmSync(part, { recursive: true, force: true });
+  mkdirSync(part);
+  execFileSync("tar", ["-xz", "--strip-components=1", "-C", part], { input: bytes });
+  renameSync(part, folder);
+  return folder;
+}
+
+/** `npm ci` checks every package against the hash in the lock file. */
+function installPackages(node: string): void {
+  const lock = readFileSync(join(HERE, "package-lock.json"), "utf8");
+  const stamp = join(HERE, "node_modules/.isotape-compare");
+  if (existsSync(stamp) && readFileSync(stamp, "utf8") === lock) return;
+  const npm = join(dirname(node), "../lib/node_modules/npm/bin/npm-cli.js");
+  execFileSync(node, [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], {
+    cwd: HERE,
+    env: environment({ npm_config_cache: join(CACHE, "npm"), npm_config_userconfig: "/dev/null" }),
+    stdio: "inherit",
+  });
+  writeFileSync(stamp, lock);
+}

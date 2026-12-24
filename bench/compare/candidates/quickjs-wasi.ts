@@ -1,0 +1,41 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { type JSValueHandle, QuickJS, type Snapshot } from "quickjs-wasi";
+import type { Candidate } from "../candidate.ts";
+import { HEAP_MIB } from "../work.ts";
+
+/** As its README shows: compiled once, a fresh instance for each program, in the service's own thread. */
+export async function open(): Promise<Candidate> {
+  const wasm = await WebAssembly.compile(await readFile(fileURLToPath(import.meta.resolve("quickjs-wasi/quickjs.wasm"))));
+  return {
+    async run({ program, input, host, prepared, timeMs }) {
+      const deadline = Date.now() + timeMs;
+      const options = { wasm, memoryLimit: HEAP_MIB * 1024 * 1024, interruptHandler: () => Date.now() > deadline };
+      const vm = await (prepared === undefined
+        ? QuickJS.create(options)
+        : QuickJS.restore(prepared as Snapshot, options));
+      const after = () => vm.dispose();
+      try {
+        const functions = vm.newObject();
+        for (const [name, call] of Object.entries(host)) {
+          const made = vm.newFunction(name, (value: JSValueHandle) => vm.hostToHandle(call(vm.dump(value))));
+          vm.setProp(functions, name, made);
+        }
+        const returned = vm.callFunction(vm.evalCode(`(${program})`), vm.undefined, vm.hostToHandle(input), functions);
+        vm.executePendingJobs();
+        const settled = await vm.resolvePromise(returned);
+        if ("error" in settled) throw vm.dump(settled.error);
+        return { value: vm.dump(settled.value), after };
+      } catch (error) {
+        after();
+        throw error;
+      }
+    },
+    async prepare(text) {
+      using vm = await QuickJS.create({ wasm });
+      vm.evalCode(text).dispose();
+      return vm.snapshot();
+    },
+    close: async () => {},
+  };
+}

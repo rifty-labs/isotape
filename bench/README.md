@@ -7,6 +7,8 @@ the figure to look at. The milliseconds themselves say something about one machi
 It is not part of the test suite. CI judges no times: it checks that the harness compiles, that every scenario
 runs, and that a virtual Mac is refused.
 
+isotape next to isolated-vm and others, and what each protects from: [`compare/`](compare/README.md).
+
 ## Run it
 
 ```sh

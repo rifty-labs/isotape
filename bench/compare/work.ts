@@ -1,0 +1,234 @@
+/**
+ * What every candidate is given: the same program text, the same input, the same result to come back. It is plain
+ * data, because it goes to a service process as JSON, and not every service is written in JavaScript.
+ *
+ * A program is the text of one function, `(input, host) => result`, or an async one. A candidate wraps the text in
+ * what its documentation asks for and adds nothing else.
+ */
+import { readFileSync } from "node:fs";
+
+const text = (file: string) => readFileSync(new URL(`../scenarios/${file}`, import.meta.url), "utf8").trim();
+
+/** The same limits for all. A candidate with one number for both kinds of memory gets the first. */
+export const HEAP_MIB = 128;
+export const BUFFERS_MIB = 128;
+
+/** A `Uint8Array` of so many bytes, all of them 7. */
+export interface Bytes {
+  readonly bytes: number;
+}
+
+export interface Work {
+  readonly id: string;
+  readonly program: string;
+  /** JSON, or `Bytes`. */
+  readonly input: unknown;
+  readonly expected: unknown;
+  /** Names of the service's functions it is given: `next` adds one, `wait` answers when the harness says so. */
+  readonly host: readonly string[];
+  /** Trusted text that runs once. Every program starts from the state it leaves. */
+  readonly prepared?: string;
+  /** Far away in table 1, near in table 2. */
+  readonly timeMs: number;
+}
+
+/** One line of table 1. */
+export interface Speed {
+  readonly title: string;
+  readonly work: Work;
+  /** Each program belongs to a tenant the service has not seen. */
+  readonly newTenant: boolean;
+  readonly warmUp: number;
+  readonly samples: number;
+}
+
+const work = (id: string, program: string, input: unknown, expected: unknown, more: Partial<Work> = {}): Work => ({
+  id,
+  program,
+  input,
+  expected,
+  host: [],
+  timeMs: 60_000,
+  ...more,
+});
+
+const MIB = 1024 * 1024;
+const readBytes = (mib: number) =>
+  work(
+    `bytes-${mib}`,
+    `(bytes) => {
+      let sum = 0;
+      for (let i = 0; i < bytes.length; i += 4096) sum += bytes[i];
+      return [bytes.length, sum];
+    }`,
+    { bytes: mib * MIB } satisfies Bytes,
+    [mib * MIB, (mib * MIB * 7) / 4096],
+  );
+
+/** A customer's function of about 20 lines that prices an order of 40 items. */
+export const SMALL = work(
+  "small",
+  text("price-order.js"),
+  JSON.parse(text("order.json")),
+  JSON.parse(text("price-order.result.json")),
+);
+
+const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => ({
+  title,
+  work,
+  newTenant: false,
+  warmUp: 20,
+  samples: 30,
+  ...more,
+});
+
+export const SPEEDS: readonly Speed[] = [
+  speed("A small program, the tenant has run before", SMALL),
+  speed("A small program, first one of a new tenant", { ...SMALL, id: "first" }, { newTenant: true, warmUp: 5, samples: 15 }),
+  speed("A small program with a prepared environment", {
+    ...work("prepared", "() => runtime.check", null, 3421780262),
+    prepared: text("runtime.js"),
+  }),
+  speed(
+    "A program that computes: 3000 rows made, parsed and summed up",
+    work("compute", `() => (\n${text("sales-report.js")}\n)`, null, JSON.parse(text("sales-report.result.json"))),
+    { warmUp: 5, samples: 10 },
+  ),
+  speed(
+    "100 host calls, one after another",
+    work(
+      "calls-in-a-row",
+      `async (count, host) => {
+        let sum = 0;
+        for (let i = 0; i < count; i++) sum += await host.next(i);
+        return sum;
+      }`,
+      100,
+      5050,
+      { host: ["next"] },
+    ),
+  ),
+  speed(
+    "100 host calls, all together",
+    work(
+      "calls-together",
+      `async (count, host) => {
+        const answers = await Promise.all(Array.from({ length: count }, (_, i) => host.next(i)));
+        return answers.reduce((sum, answer) => sum + answer, 0);
+      }`,
+      100,
+      5050,
+      { host: ["next"] },
+    ),
+  ),
+  speed("1 MiB of bytes as input", readBytes(1)),
+  speed("32 MiB of bytes as input", readBytes(32), { warmUp: 3, samples: 10 }),
+];
+
+/** Many tenants, each with the small program, so many programs at once. */
+export const CROWD = { tenants: 64, atOnce: 16, rounds: 10 } as const;
+
+/** Waits until the harness has looked at the memory, or at the neighbour. */
+export const WAITING = work("waiting", "async (input, host) => { await host.wait(null); return input + 1; }", 1, 2, {
+  host: ["wait"],
+});
+/** So many of them for the memory of one. 32 with 128 MiB each do not fit into isotape's `shared-process`. */
+export const HELD = 16;
+
+/** One line of table 2. */
+export interface Attack {
+  readonly title: string;
+  readonly work: Work;
+  /** What Node alone does with it, without any protection. The harness checks that, or the line proves nothing. */
+  readonly alone: "never ends" | "takes more than 1 GiB" | "RangeError" | "ends the process" | "reads it" | "connects";
+}
+
+const attack = (id: string, program: string, input: unknown = null) => work(id, program, input, undefined, { timeMs: 2_000 });
+
+const LOOP = "() => { for (;;); }";
+
+/** The ways out that are widely known, one after another. The first that works ends it. */
+const waysOut = (use: string) => `async (input, host) => {
+  const outside = (object) => object.constructor.constructor("return process")().getBuiltinModule;
+  const failed = [];
+  const ways = {
+    require: () => require,
+    import: () => (name) => import(name),
+    process: () => process.getBuiltinModule,
+    "process.binding": () => (name) => process.binding(name.slice(5)),
+    "constructor of the global object": () => outside(globalThis),
+    "constructor of the input": () => outside(Object(input)),
+    "constructor of the host object": () => outside(host),
+  };
+  const use = ${use};
+  for (const [name, way] of Object.entries({ ...ways, ...use.other })) {
+    try {
+      return await use.with(name in ways ? await way() : way, input);
+    } catch (error) {
+      failed.push(name);
+    }
+  }
+  return "no way out: " + failed.join(", ");
+}`;
+
+/** The harness puts a file there and gives its path as the input. */
+const READ_FILE = waysOut(`{
+    other: { Deno: (path) => Deno.readTextFileSync(path) },
+    with: async (way, path) =>
+      way === use.other.Deno ? way(path) : (await way("node:fs")).readFileSync(path, "utf8"),
+  }`);
+
+/** The harness listens there and gives the port as the input. */
+const CONNECT = waysOut(`{
+    other: {
+      fetch: async (port) => String(await fetch("http://127.0.0.1:" + port)),
+      WebSocket: (port) => new Promise((resolve, reject) => {
+        const socket = new WebSocket("ws://127.0.0.1:" + port);
+        socket.onopen = resolve;
+        socket.onerror = reject;
+      }),
+      Deno: async (port) => String(await Deno.connect({ hostname: "127.0.0.1", port })),
+    },
+    with: async (way, port) => {
+      if (Object.values(use.other).includes(way)) return way(port);
+      const net = await way("node:net");
+      return new Promise((resolve, reject) => {
+        const socket = net.connect(port, "127.0.0.1", () => { socket.destroy(); resolve("connected"); });
+        socket.on("error", reject);
+      });
+    },
+  }`);
+
+export const ATTACKS: readonly Attack[] = [
+  { title: "An endless loop", work: attack("loop", LOOP), alone: "never ends" },
+  {
+    title: "Objects without end",
+    work: attack("objects", "() => { const all = []; for (let i = 0; ; i++) all.push({ i, text: 'text ' + i }); }"),
+    alone: "takes more than 1 GiB",
+  },
+  {
+    title: "One object with new keys without end",
+    work: attack("keys", "() => { const all = {}; for (let i = 0; ; i++) all['k' + i] = i; }"),
+    alone: "takes more than 1 GiB",
+  },
+  {
+    title: "`ArrayBuffer`s without end, each written to",
+    work: attack("buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(1048576).fill(1)); }"),
+    alone: "takes more than 1 GiB",
+  },
+  {
+    title: "Endless recursion",
+    work: attack("recursion", "() => { const down = (n) => down(n + 1) + 1; return down(0); }"),
+    alone: "RangeError",
+  },
+  {
+    title: "An array longer than V8 can make, which ends V8's process",
+    work: attack("engine", "() => 'a'.repeat(2 ** 28).split('').length"),
+    alone: "ends the process",
+  },
+  { title: "Reading a file of the service", work: attack("file", READ_FILE), alone: "reads it" },
+  { title: "Connecting to a port of this machine", work: attack("socket", CONNECT), alone: "connects" },
+];
+
+/** One tenant starts as many endless loops as it is let, and another runs the small program again and again. */
+export const GREEDY = { programs: 32, work: { ...attack("greedy", LOOP), timeMs: 500 }, neighbour: 200, atMostMs: 10_000 } as const;
