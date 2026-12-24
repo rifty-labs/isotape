@@ -209,7 +209,7 @@ fn set_empty(state: &mut State) {
 impl Spare {
     /// `None` if there is too little room.
     fn make(fits: Fits) -> Option<Self> {
-        let room = Room::ahead()?;
+        let room = Room::ahead(heap::ENOUGH_FOR_A_SPARE)?;
         let mut blank = Blank::ahead(fits.heap_bytes, fits.array_buffer_bytes);
         let context = {
             v8::scope!(let scope, &mut blank.isolate);

@@ -18,6 +18,7 @@
 //! | V8 opens a piece for a program: a page, or a large object | [`Share::may_open`] charges its share before. One that would pass it needs [`Share::hold`]. |
 //! | V8 opens a piece while it collects garbage | Nobody's until the count after that. It cannot be refused, and [`SPARE`] is there for it. |
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
+//! | An isolate is made that no run waits for | [`Room::ahead`]: nobody's, and only if there is room beside all shares. |
 //! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. It does so only with pages for small objects: `--no-large-page-pool` in [`V8_FLAGS`](crate::V8_FLAGS). |
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
@@ -47,7 +48,7 @@ use crate::allocator::Refusal;
 use crate::limits::HEAP_CUSHION;
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
-use crate::{Error, Limits, counts, spare};
+use crate::{Error, Limits, counts, kept_pages, spare};
 
 const MIB: usize = 1024 * 1024;
 
@@ -74,7 +75,7 @@ const NEW_ISOLATE: usize = 8 * MIB;
 
 /// An isolate that no run waits for is made only if so much is left beside it, and goes when less than half of that is.
 /// So it is gone before a program is short of what it has.
-const ENOUGH_FOR_A_SPARE: usize = 128 * MIB;
+pub(crate) const ENOUGH_FOR_A_SPARE: usize = 128 * MIB;
 
 /// V8 gives out the range in these steps. A page for small objects is one of them.
 const PIECE: usize = 256 * 1024;
@@ -744,6 +745,7 @@ impl Share {
             // Less may be nobody's than before.
             CHANGED.notify_all();
         }
+        kept_pages::pages_were_left();
         is_held && !is_past
     }
 }
@@ -764,6 +766,7 @@ impl Drop for Share {
         heap.slots &= !(1 << self.slot);
         drop(heap);
         CHANGED.notify_all();
+        kept_pages::pages_were_left();
     }
 }
 
@@ -834,7 +837,7 @@ static STEPS: AtomicU64 = AtomicU64::new(0);
 static CHARGED: AtomicUsize = AtomicUsize::new(0);
 
 /// What is open, or promised to an isolate that is being made, and charged to no share. Mostly pages that V8 keeps when a program ends or has collected its
-/// garbage: up to 16 s, for whoever needs one next. If a share is charged for more than is still open, this is
+/// garbage, for whoever needs one next. For how long: [`kept_pages`]. If a share is charged for more than is still open, this is
 /// too little by as much, and the share has that much less to come.
 fn nobodys() -> usize {
     let charged = CHARGED.load(Ordering::Acquire);
@@ -1013,6 +1016,12 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
     {
         own(&OWNERS[cut.start], mark(share.slot, left));
     }
+    less_is_open(count);
+    true
+}
+
+/// Takes `count` off [`STEPS`], and wakes the runs that wait if it is enough for one.
+fn less_is_open(count: u64) {
     // In this order, see `is_short_until_closed`.
     STEPS.fetch_sub(count, Ordering::SeqCst);
     let enough = ENOUGH_BELOW.load(Ordering::SeqCst);
@@ -1021,7 +1030,6 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
         ENOUGH_BELOW.store(0, Ordering::SeqCst);
         wake();
     }
-    true
 }
 
 /// Counts `len` more as open unless less than [`SPARE`] would be left then.
@@ -1063,16 +1071,15 @@ impl Room {
         Self(())
     }
 
-    /// For one that no run waits for: it is nobody's. `None` if that could leave too little for others, or if the process
-    /// is about to end.
-    pub(crate) fn ahead() -> Option<Self> {
+    /// For an isolate that no run waits for: it is nobody's. `None` if less than `beside` would be left with it, or if
+    /// the process is about to end.
+    pub(crate) fn ahead(beside: usize) -> Option<Self> {
         let steps = NEW_ISOLATE.div_ceil(PIECE) as u64;
         let heap = lock();
-        let more = heap.awaited() + NEW_ISOLATE + ENOUGH_FOR_A_SPARE;
-        if heap.leaving != Leaving::No || heap.is_short(more) {
+        if heap.leaving != Leaving::No || heap.is_short(heap.awaited() + NEW_ISOLATE + beside) {
             return None;
         }
-        // Under the lock: whoever asks next for more than it has finds this promised.
+        // Under the lock, where the shares grow: whoever asks next for more than it has finds this taken.
         STEPS.fetch_add(steps << 32, Ordering::Relaxed);
         drop(heap);
         PROMISED.set(steps);
@@ -1082,7 +1089,7 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        STEPS.fetch_sub(PROMISED.replace(0) << 32, Ordering::Relaxed);
+        less_is_open(PROMISED.replace(0) << 32);
     }
 }
 
@@ -1213,6 +1220,25 @@ mod tests {
         assert_eq!(STEPS.load(Ordering::Relaxed), (all / PIECE + 60) as u64);
         drop(room);
         assert_eq!(STEPS.load(Ordering::Relaxed), (all / PIECE + 60) as u64);
+    }
+
+    #[test]
+    fn an_isolate_no_run_waits_for_takes_room_from_nobody() {
+        if !is_alone("heap::tests::an_isolate_no_run_waits_for_takes_room_from_nobody") {
+            return;
+        }
+        let program = program();
+        let others = ROOM - program.addresses - NEW_ISOLATE;
+        STEPS.store((others / PIECE) as u64, Ordering::Relaxed);
+        assert!(Room::ahead(1).is_none(), "less would be left beside it");
+        let room = Room::ahead(0).unwrap();
+        assert_eq!(nobodys(), others + NEW_ISOLATE);
+        assert!(Room::ahead(0).is_none(), "it has the last");
+        assert!(!program.hold(program.addresses + PIECE));
+        drop(room);
+        assert_eq!(nobodys(), others);
+        assert!(program.hold(program.addresses + PIECE));
+        assert!(Room::ahead(0).is_none(), "a program has some of it");
     }
 
     /// Every step that is open is charged to one share or to nobody.
@@ -1350,9 +1376,9 @@ mod tests {
             return;
         }
         spare::tests::pretend_one();
-        leave(|| assert!(Room::ahead().is_none()));
+        leave(|| assert!(Room::ahead(ENOUGH_FOR_A_SPARE).is_none()));
         assert!(spare::tests::has_to_go());
-        assert!(Room::ahead().is_none());
+        assert!(Room::ahead(ENOUGH_FOR_A_SPARE).is_none());
     }
 
     /// No run waits for a spare isolate, so what it takes must not be missing for a run or a program.
@@ -1364,14 +1390,14 @@ mod tests {
         let program = program();
         let kept = ROOM - program.addresses - ENOUGH_FOR_A_SPARE - NEW_ISOLATE;
         assert_eq!(may_open(RANGE_BYTES, kept), Some(true));
-        let room = Room::ahead().expect("there is just enough");
+        let room = Room::ahead(ENOUGH_FOR_A_SPARE).expect("there is just enough");
         // What is promised to it nobody else gets.
         assert_eq!(nobodys(), kept + NEW_ISOLATE);
-        assert!(Room::ahead().is_none());
+        assert!(Room::ahead(ENOUGH_FOR_A_SPARE).is_none());
         drop(room);
         assert_eq!(nobodys(), kept);
         assert_eq!(may_open(RANGE_BYTES + kept, PIECE), Some(true));
-        assert!(Room::ahead().is_none());
+        assert!(Room::ahead(ENOUGH_FOR_A_SPARE).is_none());
 
         spare::tests::pretend_one();
         // There are 135 MiB and 3 pieces beside the program.
@@ -1404,6 +1430,28 @@ mod tests {
             assert!(close(RANGE_BYTES, PIECE));
             assert_ne!(ENOUGH_BELOW.load(Ordering::Relaxed), 0);
             assert!(close(RANGE_BYTES + PIECE, PIECE));
+            assert!(run.join().unwrap());
+        });
+    }
+
+    /// The one that was promised room does not close anything if V8 had pages for it.
+    #[test]
+    fn a_run_begins_when_an_isolate_no_run_waits_for_needs_its_room_no_more() {
+        if !is_alone(
+            "heap::tests::a_run_begins_when_an_isolate_no_run_waits_for_needs_its_room_no_more",
+        ) {
+            return;
+        }
+        START.store(RANGE_BYTES, Ordering::Relaxed);
+        assert_eq!(may_open(RANGE_BYTES, ROOM - 2048 * MIB), Some(true));
+        let room = Room::ahead(0).unwrap();
+        let waits = accepted(2048 * MIB);
+        thread::scope(|threads| {
+            let run = threads.spawn(|| waits.take(&Arc::default(), || false, || ()).is_some());
+            while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            drop(room);
             assert!(run.join().unwrap());
         });
     }

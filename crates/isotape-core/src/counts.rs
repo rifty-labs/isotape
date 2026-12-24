@@ -13,7 +13,8 @@ pub struct Counts {
     pub isolates: u32,
     pub isolates_from_a_state: u32,
     /// Those that were made before there was a run for them, see [`keep_a_spare`](crate::keep_a_spare). The others were
-    /// made on the way of a run, between [`start`](crate::start) and the first line of its program.
+    /// made on the way of a run, between [`start`](crate::start) and the first line of its program, but for a few empty ones
+    /// that make V8 give back memory.
     pub isolates_ahead: u32,
     /// The same goes for these.
     pub contexts: u32,
