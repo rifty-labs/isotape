@@ -36,9 +36,10 @@ jobs:
         build:
           # 22.04 as in rusty_v8: with a newer glibc the archive would ask for newer symbols.
           - { system: linux, kind: ptrcomp, runner: ubuntu-22.04 }
+          - { system: macos, kind: ptrcomp, runner: macos-15 }
           # Only for our tests and the bench.
           - { system: linux, kind: plain, runner: ubuntu-22.04 }
-          - { system: macos, kind: ptrcomp, runner: macos-15 }
+          - { system: macos, kind: plain, runner: macos-15 }
     name: ${{ matrix.build.system }}, ${{ matrix.build.kind }}, ${{ matrix.twin }}
     runs-on: ${{ matrix.build.runner }}
     timeout-minutes: 350

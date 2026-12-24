@@ -15,7 +15,7 @@ for one in "$1"/*-a; do
   cp "$one"/* "$release/"
   builds=$((builds + 1))
 done
-[ "$builds" = 3 ] || { echo "there are $builds builds, not 3" >&2; exit 1; }
+[ "$builds" = 4 ] || { echo "there are $builds builds, not 4" >&2; exit 1; }
 
 # The sources too: V8's tag stays, but Deno's branch does not.
 work=$(mktemp -d)
