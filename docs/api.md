@@ -152,9 +152,7 @@ export interface IsotapeOptions {
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
-  The heaps of programs that have ended stay in their process for the next ones, together at most 4 GiB. Once no run
-  has ended there and none has collected garbage for 15 to 30 seconds, they go back to the system, but for 16 MiB at
-  most, also while a long run goes on beside them. Where runs go on ending, they go back after about a minute at the latest.
+  The heaps of programs that have ended go back to the system about half a minute later, see [Placement](#placement).
 - **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
   wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
   it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
@@ -1019,6 +1017,12 @@ next `input`.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
+- **The heaps of programs that have ended stay in their process for about half a minute.** The next programs there begin
+  sooner with that memory, whoever's they are. It is at most 4 GiB for a process, together with the heaps of programs
+  that still run. In `'shared-process'` one tenant can leave that much beside the runs of all others.
+  What no program has taken by then goes back to the system, except for 16 MiB at most. No tenant can put that off by
+  starting runs or making garbage, and no run waits for it. There is one exception: if the programs at work may still take
+  almost all that is left of the 4 GiB, it stays until one of them has ended or a new run needs the room.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,

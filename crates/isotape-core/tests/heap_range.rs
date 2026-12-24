@@ -219,6 +219,25 @@ fn fill_with_pages_of_ended_programs() {
     assert!(isotape_core::heap_range().1 > 2000 * MIB);
 }
 
+/// V8 looks for pages to close every second, and starts its task again after 5. Before the first program.
+fn with_v8s_timer() {
+    v8::V8::set_flags_from_string("--memory-pool-timeout=1");
+    isotape_core::look_after_kept_pages_every(Duration::MAX);
+}
+
+/// `between`: what others do meanwhile. Waits for V8, however long that takes, but not for ever.
+fn look_until_they_are_gone(mut between: impl FnMut()) {
+    for _ in 0..600 {
+        between();
+        isotape_core::look_after_kept_pages();
+        if isotape_core::heap_range().1 < 32 * MIB {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("still open: {} MiB", isotape_core::heap_range().1 / MIB);
+}
+
 struct Random(u64);
 
 impl Random {
@@ -264,7 +283,7 @@ const WILD: &str = "let all = [];
     }";
 
 scenes! {
-    /// V8 keeps the pages of programs that have ended for up to 16 s. They are nobody's.
+    /// V8 keeps the pages of programs that have ended for a while. They are nobody's.
     fn pages_of_ended_programs_are_no_neighbours_loss() {
         fill_with_pages_of_ended_programs();
         let next: Vec<_> = (0..3)
@@ -918,19 +937,15 @@ scenes! {
         }
     }
 
-    /// The test looks in place of the thread, so no time has to pass. V8's own task never comes here, see `alone`.
-    fn pages_of_ended_programs_go_when_nothing_happens() {
-        isotape_core::look_for_quiet_every(Duration::MAX);
-        // It goes on all the time, and keeps what it has.
+    /// V8 closes them on a thread of its own, but not always by itself. The test looks in place of our thread.
+    fn pages_of_ended_programs_go_while_a_program_goes_on() {
+        with_v8s_timer();
+        // It keeps what it has.
         let beside = Actor::start(100 * MIB, "const all = Array.from({ length: 1000 }, (_, i) => ({ i }));
             await host.go(); return all.reduce((sum, { i }) => sum + i, 0)");
         let call = beside.waits().unwrap();
         fill_with_pages_of_ended_programs();
-        isotape_core::look_for_quiet();
-        assert!(isotape_core::heap_range().1 > 2000 * MIB, "one may have ended since the thread began");
-        isotape_core::look_for_quiet();
-        assert!(isotape_core::heap_sums().1 < 16 * MIB, "{:?}", isotape_core::heap_sums());
-        assert!(isotape_core::heap_range().1 < 32 * MIB);
+        look_until_they_are_gone(|| ());
         check_the_count(0);
         beside.go(call);
         assert_eq!(beside.end(), ended("499500"));
@@ -938,32 +953,57 @@ scenes! {
     }
 
     fn a_tenant_with_a_run_now_and_then_does_not_keep_the_pages_of_another() {
-        isotape_core::look_for_quiet_every(Duration::MAX);
+        with_v8s_timer();
         fill_with_pages_of_ended_programs();
-        for look in 1..=4 {
+        look_until_they_are_gone(|| {
             let small = Actor::of(program(16 * MIB, "return 1").tenant(2));
             assert_eq!(small.end(), ended("1"));
             small.gone();
-            assert!(isotape_core::heap_range().1 > 2000 * MIB, "before look {look}: programs follow each other");
-            isotape_core::look_for_quiet();
-        }
-        assert!(isotape_core::heap_range().1 < 16 * MIB, "after a fourth look they do not wait any longer");
+        });
     }
 
-    /// As in a service, but the thread looks more often. V8's task does not come.
-    fn a_thread_looks_for_quiet_and_does_so_again_for_the_next_programs() {
-        isotape_core::look_for_quiet_every(Duration::from_millis(20));
+    /// Nor one that collects garbage all the time.
+    fn a_tenant_that_collects_garbage_does_not_keep_the_pages_of_another() {
+        with_v8s_timer();
+        let busy = "for (;;) { for (let i = 0; i < 5000; i++) new Array(1000).fill(1.5); await host.go(); }";
+        let busy = Actor::of(program(64 * MIB, busy).tenant(2));
+        let mut call = busy.waits().unwrap();
+        fill_with_pages_of_ended_programs();
+        look_until_they_are_gone(|| {
+            busy.go(call);
+            call = busy.waits().unwrap();
+        });
+    }
+
+    /// Each of those that wait is charged for more than it has opened, so the sum of what is nobody's is too small.
+    fn programs_that_wait_do_not_hide_the_pages_of_another() {
+        isotape_core::look_after_kept_pages_every(Duration::MAX);
+        let waiting: Vec<_> = (0..7).map(|_| Actor::of(program(16 * MIB, "await host.go()").tenant(2))).collect();
+        for program in &waiting {
+            program.waits().unwrap();
+        }
+        let large = Actor::start(128 * MIB, "const all = []; for (let i = 0; i < 6000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
+        assert_eq!(large.end(), ended("6000"));
+        large.gone();
+        assert!(isotape_core::heap_sums().1 < 16 * MIB && isotape_core::heap_range().1 > 48 * MIB);
+        assert!(has_thread_for_pages());
+    }
+
+    /// As in a service, but all times are shorter. The thread's is the longer one, as there: see [`with_v8s_timer`].
+    fn a_thread_looks_after_the_pages_and_ends_and_does_so_again() {
+        with_v8s_timer();
+        isotape_core::look_after_kept_pages_every(Duration::from_millis(5500));
         for _ in 0..2 {
             let large = Actor::start(THIRD, &format!("{IN_PAGES} return all.length"));
             assert_eq!(large.end(), ended("118"));
             large.gone();
-            while isotape_core::heap_range().1 > 16 * MIB {
-                std::thread::yield_now();
+            while isotape_core::heap_range().1 > 16 * MIB || cfg!(target_os = "linux") && has_thread_for_pages() {
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
 
-    fn small_programs_need_no_thread_that_looks() {
+    fn small_programs_need_no_thread() {
         for _ in 0..3 {
             let programs: Vec<_> = (0..8).map(|_| Actor::start(128 * MIB, "return 1")).collect();
             for program in programs {
@@ -971,27 +1011,38 @@ scenes! {
                 program.gone();
             }
         }
-        assert!(!cfg!(target_os = "linux") || !has_thread_that_looks());
+        assert!(!cfg!(target_os = "linux") || !has_thread_for_pages());
     }
 
-    /// Pages that V8 keeps after a collection of garbage are nobody's too, and no program has to end for them to go.
-    fn garbage_of_a_program_that_waits_goes_as_well() {
-        isotape_core::look_for_quiet_every(Duration::MAX);
-        let program = Actor::start(THIRD, &format!("let kept; {{ {IN_PAGES} kept = all }}
-            await host.go(); kept = undefined;
-            // Until V8 has collected all of the first.
-            for (;;) {{ const more = []; for (let i = 0; i < 1000; i++) more.push(new Array(1000).fill(1.5)); await host.go(); }}"));
-        let mut call = program.waits().unwrap();
-        while isotape_core::heap_sums().1 < 500 * MIB {
-            program.go(call);
-            call = program.waits().unwrap();
+    /// V8 ends the process if an isolate finds no room. Here programs have all that is there for them, and V8 keeps pages in
+    /// most of the rest.
+    fn a_look_at_a_full_range_harms_nobody() {
+        isotape_core::look_after_kept_pages_every(Duration::MAX);
+        let before = Actor::start(400 * MIB, "const all = []; for (let i = 0; i < 44_000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
+        assert_eq!(before.end(), ended("44000"));
+        before.gone();
+        // Large objects, for which V8 has no use for these pages.
+        let grows = "const all = []; for (;;) { for (let i = 0; i < 20; i++) all.push(new Array(16_800).fill(1.5)); await host.go(); }";
+        let mut programs: Vec<_> = (0..3).map(|_| Actor::start(THIRD, grows)).collect();
+        let (mut most, mut looks, mut skipped) = (0, 0, 0);
+        while !programs.is_empty() {
+            programs.retain(|program| match program.waits() {
+                Ok(call) => {
+                    program.go(call);
+                    true
+                }
+                Err(end) => {
+                    assert_eq!(end, ended("memory"));
+                    false
+                }
+            });
+            most = most.max(isotape_core::heap_range().1);
+            looks += 1;
+            skipped += usize::from(!isotape_core::look_after_kept_pages());
         }
-        assert!(has_thread_that_looks());
-        isotape_core::look_for_quiet();
-        isotape_core::look_for_quiet();
-        assert!(isotape_core::heap_sums().1 < 16 * MIB, "{:?}", isotape_core::heap_sums());
-        program.go(call);
-        program.waits().unwrap();
+        assert!(most > 3900 * MIB, "{} MiB", most / MIB);
+        assert!(0 < skipped && skipped < looks, "{skipped} of {looks}");
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
 
     /// What we count is what the system has open.
@@ -1015,14 +1066,14 @@ scenes! {
 }
 
 #[cfg(target_os = "linux")]
-fn has_thread_that_looks() -> bool {
+fn has_thread_for_pages() -> bool {
     let threads = std::fs::read_dir("/proc/self/task").unwrap();
     let names = threads.map(|thread| std::fs::read_to_string(thread.unwrap().path().join("comm")));
-    names.flatten().any(|name| name.trim() == "isotape-quiet")
+    names.flatten().any(|name| name.trim() == "isotape-pages")
 }
 
 #[cfg(not(target_os = "linux"))]
-fn has_thread_that_looks() -> bool {
+fn has_thread_for_pages() -> bool {
     true
 }
 
