@@ -437,7 +437,7 @@ Whole numbers:
   those that do not are `'lost'`. So a stopped program can keep a processor and its heap for 15 seconds at most.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. The 4 seconds are never in `wallMs`. They are in `waitedMs`
-  only if the run went back to the queue.
+  only if the run went back to the queue. With `'shared-process'` there is no such wait, see [Placement](#placement).
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input` or of the prepared state.
@@ -734,8 +734,12 @@ next `input`.
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
-- In `'shared-process'` a [program that does not stop](#limits) costs others time: runs in the same process that have
-  not begun go back to the queue, and wait there for another turn of their tenant.
+- **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
+  its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
+  one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue, and wait
+  there for another turn of their tenant. A tenant can do this again and again, and a program with a large full heap can
+  do it without meaning to. Each time costs the others the start of a process. Only when `maxProcesses` exist, all wait
+  until an old one has ended, 10 seconds at most each time. So with `'shared-process'` keep `maxProcesses` well above 1.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.

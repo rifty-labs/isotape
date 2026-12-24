@@ -10,7 +10,7 @@ use isotape_protocol::Usage;
 
 use crate::heap::Hold;
 use crate::outcome::{GuestError, Limit};
-use crate::program::Answer;
+use crate::program::{Answer, Program};
 use crate::sys::ThreadClock;
 use crate::watchdog;
 
@@ -19,7 +19,8 @@ use crate::watchdog;
 /// claims a length of 2^53, loop without ever looking.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
-/// A thread that still does not come back is lost at the latest this long after the stop.
+/// A thread that still does not come back is lost at the latest this long after the stop, or after
+/// [`STOP_GRACE`] if its program runs [`among_strangers`](crate::Program::among_strangers).
 pub const LOST_AFTER: Duration = Duration::from_secs(5);
 
 /// When to stop waiting for a program that was told to stop.
@@ -44,6 +45,21 @@ impl Grace {
         work: Duration::from_millis(900),
         wall: LOST_AFTER,
     };
+
+    /// While its end is said and its thread is not back, all others wait. A program could do that to
+    /// other tenants again and again, so among them there is no such time.
+    const AMONG_STRANGERS: Self = Self {
+        wall: STOP_GRACE,
+        ..Self::USUAL
+    };
+
+    pub(crate) fn of(program: &Program) -> Self {
+        if program.among_strangers {
+            Self::AMONG_STRANGERS
+        } else {
+            Self::USUAL
+        }
+    }
 }
 
 /// A program whose processor time is nearly over, but which waits, would be looked at again and

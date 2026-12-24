@@ -89,15 +89,17 @@ down: the service kills a process it no longer needs, and when the service itsel
 between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
 kills it: the worker asked for this at its start.
 
-**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
-only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
-their clocks go in steps of 0.1 ms. A setup is sent to one without it. Descriptor 2 is for people, one line about why the process ends. The service reads it
+**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of only
+`TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
+their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop (see "Leaving"). A setup
+is sent to one without it. Descriptor 2 is for people, one line about why the process ends. The service reads it
 as hostile text, and kills a process that writes more than 64 KiB there.
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
 it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
 until `ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
-is gone: a little after `ended` was written, or up to 4 seconds after it if the program did not stop when told.
+is gone: a little after `ended` was written, or up to 4 seconds after it if the program did not stop when told and the
+process is not a shared one.
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
 the order of the `start` messages, so a run waits only for runs that had ended before its own `start` was read. A
 `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
@@ -106,7 +108,8 @@ ends loudly.
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
 limit. Mostly its thread comes back: V8 was collecting garbage, or the machine was busy. Until then no run begins
 whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
-seconds since, full collections of garbage not counted, is lost, and its process has to end. The worker says
+seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
+it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
 it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service

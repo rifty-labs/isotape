@@ -69,7 +69,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// own code, such as `JSON.parse` of a very long text. One asks for an array that is too long
     /// for V8. And one is busy in such calls after it was told to stop, for 0.9 seconds of
     /// processor time without full collections of garbage, or for
-    /// [`LOST_AFTER`](crate::LOST_AFTER): a long one, such as
+    /// [`LOST_AFTER`](crate::LOST_AFTER), or [`STOP_GRACE`](crate::STOP_GRACE) if it runs
+    /// [`among_strangers`](Program::among_strangers): a long one, such as
     /// `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
     /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop.
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
@@ -112,10 +113,12 @@ impl Run {
 /// If the heap of the process is still taken by runs that have ended, the new one waits for it, and
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
+/// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
-    start_with(program, outlet, Grace::USUAL)
+    let grace = Grace::of(&program);
+    start_with(program, outlet, grace)
 }
 
 fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run, Error> {
@@ -306,7 +309,7 @@ fn in_isolate(
     }
     .expect("no program has run in this context yet that could make this fail");
 
-    if program.coarse_clock {
+    if program.among_strangers {
         // Not part of a snapshot: V8 adds `Temporal` only now.
         let clock = clock::coarse_nanoseconds;
         scope
@@ -336,7 +339,7 @@ fn in_isolate(
     watchdog::add(running, started);
     scope.set_slot(RefCell::new(RunState::new(
         &program.limits,
-        program.coarse_clock,
+        program.among_strangers,
         running.clone(),
         started,
     )));
@@ -946,6 +949,35 @@ mod tests {
         late.leave();
         drop(given_up);
         process.says(Said::Ended("next", NOT_BEGUN));
+    }
+
+    /// The worst a program can do to the others: it does not work, so only the time that passes tells that
+    /// it is late. Among strangers its thread is lost then, at once. Else a tenant could do this again and
+    /// again, and each time all others would wait.
+    #[test]
+    fn nobody_waits_for_the_thread_of_a_stranger() {
+        if !is_alone("nobody_waits_for_the_thread_of_a_stranger") {
+            return;
+        }
+        let process = Process::new();
+        let outlet = Named {
+            name: "hostile",
+            said: process.0.clone(),
+            when_called: || {
+                loop {
+                    std::thread::park();
+                }
+            },
+            wall_ms: mpsc::channel().0,
+        };
+        let hostile = start(calls_host().among_strangers(), outlet).unwrap();
+        process.says(Said::Called("hostile", 1));
+        hostile.cancel();
+        // In this order the service hears that it needs a new process before it could send one more here.
+        process.says(Said::Leaving("hostile"));
+        process.says(Said::Ended("hostile", CANCELLED));
+        process.start_small("neighbour");
+        process.says(Said::Ended("neighbour", NOT_BEGUN));
     }
 
     /// V8 collects garbage a few times more after the stop, and nothing can interrupt it. With 1 GiB
