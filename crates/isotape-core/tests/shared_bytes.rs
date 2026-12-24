@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 
 use common::{Ended, small, try_run};
 use isotape_core::{
-    Answer, Error, Input, Limits, Outlet, Program, Run, SharedBytes, SharedBytesById,
+    Answer, Error, Input, Limits, Lost, Outlet, Program, Run, SharedBytes, SharedBytesById,
 };
 use isotape_protocol::Violation;
 
@@ -43,7 +43,7 @@ impl Outlet for Line {
     fn call(&self, call: u32, _: &mut Vec<u8>) {
         self.0.send(Said::Call(call)).unwrap();
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         panic!("a program did not stop");
     }
     fn ended(&self, body: Vec<u8>) {

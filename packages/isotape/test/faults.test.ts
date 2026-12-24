@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { RunResult } from "isotape";
+import type { RunOptions, RunResult } from "isotape";
 import { open } from "./open.ts";
 import { isKnown, until, workers } from "./processes.ts";
 
@@ -255,6 +255,27 @@ test("in a shared process, a tenant whose programs do not stop, again and again,
     assert.equal((await full).status, "limit");
     await until(() => !workers().includes(lost!));
   }
+});
+
+test("a run that is lost with its process says what the process was lost to", time, async (t) => {
+  const { held, run } = open(t);
+  const names = Array.from({ length: 26_000 }, (_, i) => `export { x${i + 1} as x${i} } from 'names';`);
+  const ways: Record<string, Partial<RunOptions>> = {
+    "out-of-memory": { code: "export default () => 'a'.repeat(2 ** 28).replace(/a/g, 'bb')" },
+    "array-too-long": { code: "export default () => 'a'.repeat(2 ** 28).split('')" },
+    "stack-full": { code: "import { x0 } from 'names'", modules: { names: `${names.join("")}export let x26000` } },
+    // Processor time, or on a busy machine it could be stopped before it gets there.
+    "did-not-stop": { code: DEAF, limits: { cpuMs: 100 } },
+  };
+  await Promise.all(
+    Object.entries(ways).map(async ([name, way]) => {
+      const beside = await held(name, { wallMs: 50_000 });
+      await run(name, way);
+      const result = await beside.result;
+      assert.ok(result.status === "lost", `${name}: ${result.status}`);
+      assert.match(result.reason, new RegExp(`Its last line: isotape: the worker process ends: ${name}: [ -~]+$`));
+    }),
+  );
 });
 
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {

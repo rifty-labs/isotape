@@ -8,7 +8,7 @@ pub mod model;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use isotape_core::{Error, Input, Limits, Outlet, Program, Run, Setup, Snapshot};
+use isotape_core::{Error, Input, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
 use model::Model;
 
@@ -253,7 +253,7 @@ impl Outlet for Quiet {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         panic!("a program did not stop; such tests need a process of their own");
     }
     fn ended(&self, body: Vec<u8>) {

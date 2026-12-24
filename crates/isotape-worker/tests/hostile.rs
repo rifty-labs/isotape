@@ -12,7 +12,7 @@ mod service;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::{Ended, Job, LONG, Message, Outcome, Service, show, string};
+use service::{End, Ended, Job, LONG, Message, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 const NEXT: &str = "
@@ -54,21 +54,33 @@ fn hostile_job(job: &Job) -> Ended {
     first
 }
 
+/// Why the process ends, from the list in docs/protocol.md.
+const OUT_OF_MEMORY: &[&str] = &["out-of-memory: "];
+const ARRAY_TOO_LONG: &[&str] = &["array-too-long: "];
+const STACK_FULL: &[&str] = &["stack-full: "];
+const DID_NOT_STOP: &[&str] = &["did-not-stop: "];
+/// For a program that is told to stop at its heap limit and goes on filling the heap, in a function of
+/// V8's own. It depends on the machine what is over first: the memory, or its time to stop.
+const FULL_OR_LATE: &[&str] = &["out-of-memory: ", "did-not-stop: "];
+
+#[track_caller]
+fn assert_lost(end: &End, code: i32, whys: &[&str]) {
+    let said = whys.iter().find(|why| end.said.contains(**why));
+    end.assert_said(code, said.unwrap_or(&whys[0]));
+}
+
 /// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
-/// finishes, and the next one is handed back.
-fn lost(wall_ms: u32, source: &str) -> Ended {
-    lost_job(&Job {
+/// finishes, and the next one is handed back. The process says one of `whys`.
+fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
+    let job = Job {
         wall_ms,
         ..Job::script(source)
-    })
+    };
+    lose(&job, whys).expect("the process ended without an answer")
 }
 
-fn lost_job(job: &Job) -> Ended {
-    lose(job).expect("the process ended without a word")
-}
-
-/// `None` if the process could say nothing more and ended.
-fn lose(job: &Job) -> Option<Ended> {
+/// `None` if the process could give no answer any more, and ended. Also then it says one of `whys`.
+fn lose(job: &Job, whys: &[&str]) -> Option<Ended> {
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -77,8 +89,7 @@ fn lose(job: &Job) -> Option<Ended> {
     let call = service.call_of(beside);
     let first = service.start(job);
     let Some(first) = service.end_of_if_alive(first) else {
-        let end = service.end();
-        assert_eq!((end.code, &*end.said), (Some(1), ""));
+        assert_lost(&service.end(), 1, whys);
         return None;
     };
     // On a busy machine the end may come before the worker knows that the program is lost. A run waits
@@ -90,9 +101,7 @@ fn lose(job: &Job) -> Option<Ended> {
     service
         .end_of(beside)
         .assert_value(r#"["waited","undefined"]"#);
-    service
-        .close()
-        .assert_said(0, "a program did not stop when told, or V8 could not go on");
+    assert_lost(&service.close(), 0, whys);
     Some(first)
 }
 
@@ -200,9 +209,30 @@ fn a_thread_that_goes_on_after_its_limit_has_an_end() {
     service.leaving();
     service.answer(&call, &string("go on"));
     service.end_of(beside).assert_value("\"finished\"");
-    service
-        .end()
-        .assert_said(1, "a program did not stop when told, or V8 could not go on");
+    assert_lost(&service.end(), 1, DID_NOT_STOP);
+}
+
+/// One line is for one process. The program that was lost first is why the others have to go.
+#[test]
+fn of_two_lost_programs_the_first_is_the_reason() {
+    let mut service = Service::new();
+    let second = service.start(&Job {
+        host: &["wait"],
+        wall_ms: 5000,
+        ..Job::new(
+            "export default async (_, host) => {
+               await host.wait();
+               [].indexOf.call({ length: 2 ** 53 - 1 }, 1);
+             }",
+        )
+    });
+    let call = service.call_of(second);
+    let first = service.start(&Job::script("'a'.repeat(2 ** 28).split('')"));
+    service.end_of(first).assert_limit("memory");
+    service.leaving();
+    service.answer(&call, &string("go on"));
+    service.end_of(second).assert_limit("wall");
+    assert_lost(&service.close(), 0, ARRAY_TOO_LONG);
 }
 
 /// Without the compiler flags in `engine.rs` this fails about one time in four, not always:
@@ -254,10 +284,16 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
     for source in [
         "new Array(2 ** 28).fill(0)",
         "Array.from({ length: 2 ** 30 })",
-        "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
         "JSON.parse('[' + '[],'.repeat(1e7) + '0]').length",
     ] {
-        lost(LONG, source).assert_limit("memory");
+        lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
+    }
+    // A single piece that does not fit.
+    for source in [
+        "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
+        "Array(2 ** 26).join('abcd').split('b').length",
+    ] {
+        lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
     }
 }
 
@@ -266,6 +302,7 @@ fn a_leaked_program_keeps_what_it_wrote() {
     let report = lost(
         LONG,
         "isotape.write('stdout', 'before'); new Array(2 ** 28).fill(0)",
+        FULL_OR_LATE,
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
@@ -281,6 +318,7 @@ fn running_out_of_heap_inside_a_write_ends_the_run() {
          const long = 'ab'.repeat(2 ** 27), a = [];
          for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
          isotape.write('stdout', long)",
+        OUT_OF_MEMORY,
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
@@ -295,7 +333,7 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
         "'a'.repeat(2 ** 28).split('')",
         "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')",
     ] {
-        lost(LONG, source).assert_limit("memory");
+        lost(LONG, source, ARRAY_TOO_LONG).assert_limit("memory");
     }
 }
 
@@ -303,8 +341,8 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
 /// a look at the stack. No number of modules is few enough: one is.
 ///
 /// Now and then V8 takes memory on this way, and if the stack is full just there, the lost thread
-/// keeps the lock of `malloc`, which all threads need. The process can say nothing more then, but it
-/// ends. Which length meets that differs from build to build: of these, 34 and 35 did in a debug
+/// keeps the lock of `malloc`, which all threads need. The process says why and nothing more then, and
+/// it ends. Which length meets that differs from build to build: of these, 34 and 35 did in a debug
 /// build and 13 to 15 in a release build. https://github.com/rifty-labs/isotape/issues/34
 #[test]
 fn a_full_stack_loses_the_program_and_not_its_neighbours() {
@@ -336,10 +374,12 @@ fn a_full_stack_loses_the_program_and_not_its_neighbours() {
                     .zip(texts.iter().map(String::as_str)),
             );
             let last = modules.last().unwrap().0;
-            let lost = lose(&Job {
+            let code = format!("import {{ x0 }} from '{last}'");
+            let job = Job {
                 modules: &modules,
-                ..Job::new(&format!("import {{ x0 }} from '{last}'"))
-            });
+                ..Job::new(&code)
+            };
+            let lost = lose(&job, STACK_FULL);
             match lost {
                 Some(ended) => ended.assert_limit("memory"),
                 None => _ = inside_malloc.fetch_add(1, Ordering::Relaxed),
@@ -452,7 +492,7 @@ fn nothing_beside_a_lost_program_waits_without_an_end() {
     for run in (1..last).filter(|&run| run <= 12) {
         service.end_of(run).assert_limit("wall");
     }
-    service.end().assert_said(1, "V8 could not go on");
+    assert_lost(&service.end(), 1, ARRAY_TOO_LONG);
 }
 
 // ArrayBuffers.
@@ -679,6 +719,7 @@ fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
     let report = lost(
         SHORT,
         "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
+        DID_NOT_STOP,
     );
     report.assert_limit("wall");
     assert_eq!(report.stdout, b"before");

@@ -11,7 +11,7 @@ use std::thread::{self, Thread};
 use std::time::Duration;
 
 use isotape_core::{
-    Answer, Error, Input, Limits, Outlet, Program, Run, Setup, SharedBytes, SharedBytesById,
+    Answer, Error, Input, Limits, Lost, Outlet, Program, Run, Setup, SharedBytes, SharedBytesById,
     SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
@@ -22,7 +22,7 @@ use isotape_protocol::{
 use isotape_sandbox::{Closed, close_inherited};
 
 use crate::calls::{Calls, Late};
-use crate::end::{end, exit, say};
+use crate::end::{end, exit, get_ready, say_lost};
 use crate::outbox::Outbox;
 
 /// How long the other runs may go on after a program that did not stop. docs/protocol.md has it too.
@@ -79,16 +79,17 @@ impl Outlet for Line {
         self.0.let_go();
     }
 
-    fn leaving(&self) {
+    fn leaving(&self, why: Lost) {
         // First of all, and without a lock: the lost thread may hold one of V8's, and others may
         // wait for it with one of ours. It may also hold the one of `malloc`, so nothing up to here
         // may allocate. Starting a thread would.
         LEAVES.store(true, Ordering::Release);
         self.0.worker.leave.unpark();
+        // Before the first lock that another one may keep for ever: then this line is all the service hears.
+        say_lost(why);
         let mut open = self.0.worker.lock();
         if open.session.leave() {
             self.0.worker.outbox.send_first(Kind::Leaving, 0);
-            say("a program did not stop when told, or V8 could not go on with it");
         }
     }
 
@@ -129,6 +130,7 @@ impl For {
 
 pub fn serve(lock_down: Lock, whom: For) -> ! {
     allow_reports();
+    get_ready();
     std::panic::set_hook(Box::new(|panic| {
         end(&format!(
             "this is a bug in isotape, please report it: {panic}"
@@ -519,7 +521,7 @@ mod tests {
 
     impl Outlet for End {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
-        fn leaving(&self) {}
+        fn leaving(&self, _: Lost) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
         }
