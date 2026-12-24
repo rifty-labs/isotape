@@ -1,0 +1,1431 @@
+use std::arch::asm;
+use std::ffi::{c_char, c_int, c_void};
+use std::fs::File;
+use std::io::{self, Read};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::{ptr, thread};
+
+use isotape_sandbox::{Closed, Unavailable};
+use mach2::exception_types::EXC_MASK_BREAKPOINT;
+use mach2::message::{MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, mach_msg};
+use mach2::port::MACH_PORT_RIGHT_RECEIVE;
+use mach2::{mach_port, task};
+
+use crate::common::{
+    End, close, command, command_of, end, lock, lock_after, named, run, say, try_close,
+    wait_for_test,
+};
+
+pub fn main() -> ExitCode {
+    crate::common::main(
+        named![
+            act,
+            exists,
+            victim,
+            stays,
+            inherited,
+            neighbours,
+            environment,
+            changed_environment,
+            early_thread,
+            late_thread,
+            late_close,
+            names,
+            aborts,
+            every_call,
+            every_mach_call,
+            catches_faults,
+            libraries,
+            cannot_lock,
+            wrong_thread,
+            fault,
+            silent,
+        ],
+        named![
+            it_cannot_open_files,
+            it_cannot_learn_whether_a_file_exists,
+            it_cannot_use_the_network,
+            it_cannot_start_programs,
+            it_cannot_signal_others,
+            it_cannot_read_or_change_others,
+            it_cannot_share_memory_by_name,
+            it_cannot_reach_services_of_the_system,
+            the_name_of_a_right_that_was_given_back_stays_taken,
+            a_question_about_its_rights_does_not_end_it,
+            it_cannot_reach_inherited_descriptors,
+            the_neighbours_of_a_kept_descriptor_are_closed,
+            others_cannot_read_its_environment,
+            the_environment_is_gone_from_memory,
+            it_leaves_no_core_dump,
+            threads_from_before_and_after_are_locked,
+            a_file_open_during_the_lock_stays_with_its_thread,
+            no_call_is_open_that_is_not_listed_here,
+            no_mach_call_is_open_that_is_not_listed_here,
+            an_abort_still_looks_like_one,
+            what_libraries_do_is_allowed,
+            what_the_system_lacks_is_said,
+            a_forbidden_call_is_named,
+            a_fault_ends_it_even_if_signals_were_blocked,
+            a_fault_ends_it_even_if_signals_were_ignored,
+            a_fault_is_not_told_to_another_process,
+        ],
+    )
+}
+
+fn number<T: std::str::FromStr<Err: std::fmt::Debug>>(text: &str) -> T {
+    text.parse().unwrap()
+}
+
+/// A system call without the C library.
+fn call(number: u64, args: [u64; 6]) -> io::Result<u64> {
+    let (result, failed): (u64, u64);
+    // SAFETY: the tests pass numbers, or pointers to memory that is alive during the call. The kernel
+    // says by the carry flag whether it failed, and changes no other register than these.
+    unsafe {
+        asm!(
+            "svc #0x80",
+            "cset {failed}, cs",
+            failed = lateout(reg) failed,
+            in("x16") number,
+            inlateout("x0") args[0] => result,
+            inlateout("x1") args[1] => _,
+            in("x2") args[2], in("x3") args[3], in("x4") args[4], in("x5") args[5],
+            lateout("x17") _,
+        );
+    }
+    if failed == 1 {
+        Err(io::Error::from_raw_os_error(result as i32))
+    } else {
+        Ok(result)
+    }
+}
+
+/// The answer of a function of the C library.
+fn check(result: c_int) -> io::Result<()> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn path(text: &str) -> std::ffi::CString {
+    std::ffi::CString::new(text).unwrap()
+}
+
+unsafe extern "C" {
+    fn terminate_with_payload(
+        process: c_int,
+        space: u32,
+        code: u64,
+        payload: *const c_void,
+        len: u32,
+        why: *const c_char,
+        flags: u64,
+    ) -> c_int;
+    fn csops(process: c_int, operation: u32, into: *mut c_void, len: usize) -> c_int;
+    fn proc_listallpids(into: *mut c_void, len: c_int) -> c_int;
+    fn notify_post(name: *const c_char) -> u32;
+    fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
+    fn notify_check(token: c_int, came: *mut c_int) -> u32;
+    fn sandbox_check(process: c_int, act: *const c_char, about: c_int, ...) -> c_int;
+    fn bootstrap_look_up(launchd: u32, name: *const c_char, port: *mut u32) -> c_int;
+    static bootstrap_port: u32;
+    static mach_task_self_: u32;
+    fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> c_int;
+    fn task_name_for_pid(task: u32, process: c_int, name: *mut u32) -> c_int;
+    fn mach_host_self() -> u32;
+    fn mach_thread_self() -> u32;
+    fn host_get_special_port(host: u32, node: c_int, which: c_int, port: *mut u32) -> c_int;
+    fn thread_policy_set(thread: u32, flavor: u32, policy: *const u32, len: u32) -> c_int;
+    fn _simple_asl_log(level: c_int, from: *const c_char, text: *const c_char);
+}
+
+// Acts: things a locked process must not be able to do.
+
+/// Runs an act of [`ACTS`], locked or not. Says "done" if it worked.
+fn act(args: &[String]) {
+    let [name, locked, args @ ..] = args else {
+        panic!("which act?")
+    };
+    let (_, _, act) = ACTS.iter().find(|(known, _, _)| known == name).unwrap();
+    // Made ahead, because a locked process cannot make one.
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    if locked == "locked" {
+        lock(&[socket.as_fd()]);
+    }
+    say("ready");
+    // Dropping it would make the standard library ask, in a debug build, whether it is open.
+    let socket = std::mem::ManuallyDrop::new(socket);
+    if let Err(error) = act(&socket, args) {
+        return say(&error.to_string());
+    }
+    say("done");
+}
+
+type Act = fn(&UdpSocket, &[String]) -> io::Result<()>;
+
+/// The call is allowed or not asked about in the lists of calls. Another rule refuses the act, without
+/// a signal.
+const ERROR: &str = "Operation not permitted (os error 1)";
+
+/// macOS 15 looks this one up in its list of calls, later versions do not.
+const TERMINATE: &str = "system call terminate_with_payload";
+
+/// Name, what the sandbox names or [`ERROR`], the act.
+const ACTS: &[(&str, &str, Act)] = &[
+    ("open", "system call open", |_, _| {
+        File::open("/etc/passwd").map(drop)
+    }),
+    // The number of the call in the first argument, and the others behind it.
+    ("open-indirect", "system call syscall", |_, _| {
+        call(0, [5, c"/etc/passwd".as_ptr() as u64, 0, 0, 0, 0]).map(drop)
+    }),
+    ("create", "system call open", |_, args| {
+        File::create(&args[0]).map(drop)
+    }),
+    ("list", "system call open_nocancel", |_, _| {
+        std::fs::read_dir("/").map(drop)
+    }),
+    ("look", "system call stat64", |_, _| {
+        std::fs::metadata("/etc/passwd").map(drop)
+    }),
+    ("remove", "system call unlink", |_, args| {
+        std::fs::remove_file(&args[0])
+    }),
+    ("link", "system call link", |_, args| {
+        call(
+            9,
+            [
+                path(&args[0]).as_ptr() as u64,
+                path(&args[1]).as_ptr() as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+        .map(drop)
+    }),
+    ("link-at", "system call linkat", |_, args| {
+        const HERE: u64 = libc::AT_FDCWD as u64;
+        let (from, to) = (path(&args[0]), path(&args[1]));
+        call(
+            471,
+            [HERE, from.as_ptr() as u64, HERE, to.as_ptr() as u64, 0, 0],
+        )
+        .map(drop)
+    }),
+    ("clone-file", "system call clonefileat", |_, args| {
+        // SAFETY: both paths end in zero and are alive.
+        check(unsafe { libc::clonefile(path(&args[0]).as_ptr(), path(&args[1]).as_ptr(), 0) })
+    }),
+    ("connect", "system call socket", |_, args| {
+        TcpStream::connect(("127.0.0.1", number(&args[0]))).map(drop)
+    }),
+    ("listen", "system call socket", |_, _| {
+        TcpListener::bind("127.0.0.1:0").map(drop)
+    }),
+    ("pair", "system call socketpair", |_, _| {
+        std::os::unix::net::UnixStream::pair().map(drop)
+    }),
+    // On a socket that was there before.
+    ("connect-old", "system call connect", |socket, args| {
+        socket.connect(("127.0.0.1", number(&args[0])))
+    }),
+    // Without a signal: the C library writes to the system's log by this call.
+    ("send-old", ERROR, |socket, args| {
+        socket
+            .send_to(b"x", ("127.0.0.1", number::<u16>(&args[0])))
+            .map(drop)
+    }),
+    ("exec", "system call execve", |_, _| {
+        Err(Command::new("/bin/echo").arg("done").exec())
+    }),
+    ("spawn", "system call posix_spawn", |_, _| {
+        let mut process = 0;
+        let args = [c"true".as_ptr().cast_mut(), ptr::null_mut()];
+        // SAFETY: the path ends in zero and the list in null; all is alive during the call.
+        let error = unsafe {
+            libc::posix_spawn(
+                &mut process,
+                c"/usr/bin/true".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                args.as_ptr(),
+                [ptr::null_mut()].as_ptr(),
+            )
+        };
+        if error == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(error))
+        }
+    }),
+    // The C library first hands its rights on to the new process, by a message to the kernel. That call is
+    // refused already. `every_call` makes the call `fork` itself.
+    ("fork", "Mach part", |_, _| {
+        // SAFETY: the new process only ends.
+        match unsafe { libc::fork() } {
+            // SAFETY: as above.
+            0 => unsafe { libc::_exit(0) },
+            process => check(process),
+        }
+    }),
+    // Not asked about in the list either: a rule of its own.
+    ("kill", ERROR, |_, args| {
+        // SAFETY: takes no pointers.
+        check(unsafe { libc::kill(number(&args[0]), libc::SIGTERM) })
+    }),
+    ("terminate", TERMINATE, |_, args| {
+        // SAFETY: there is no payload, and the text ends in zero.
+        check(unsafe {
+            terminate_with_payload(number(&args[0]), 1, 1, ptr::null(), 0, c"test".as_ptr(), 0)
+        })
+    }),
+    // The kernel sends the signal, once data comes in.
+    ("owner", "system call fcntl", |socket, args| {
+        let fd = socket.as_raw_fd();
+        // SAFETY: `fd` is open, and these take numbers.
+        unsafe {
+            check(libc::fcntl(fd, libc::F_SETOWN, number::<c_int>(&args[0])))?;
+            check(libc::fcntl(fd, libc::F_SETFL, libc::O_ASYNC))?;
+        }
+        socket.send_to(b"x", socket.local_addr()?).map(drop)
+    }),
+    ("arguments", ERROR, |_, args| {
+        arguments_of(number(&args[0])).map(drop)
+    }),
+    ("about", ERROR, |_, args| {
+        // SAFETY: all zeros is a valid value, and the kernel writes at most its size.
+        let len = unsafe {
+            let mut about: libc::proc_taskallinfo = std::mem::zeroed();
+            libc::proc_pidinfo(
+                number(&args[0]),
+                libc::PROC_PIDTASKALLINFO,
+                0,
+                (&raw mut about).cast(),
+                size_of_val(&about) as c_int,
+            )
+        };
+        if len > 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }),
+    ("all-processes", ERROR, |_, _| {
+        let mut all = [0_i32; 4096];
+        // SAFETY: the kernel writes at most the size of `all`.
+        let found =
+            unsafe { proc_listallpids(all.as_mut_ptr().cast(), size_of_val(&all) as c_int) };
+        if found > 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }),
+    ("signature", "system call csops", |_, args| {
+        let mut flags = 0_u32;
+        // SAFETY: 0 asks for the flags, 4 bytes, which are alive.
+        check(unsafe { csops(number(&args[0]), 0, (&raw mut flags).cast(), 4) })
+    }),
+    ("priority", "system call setpriority", |_, args| {
+        // SAFETY: takes no pointers.
+        check(unsafe { libc::setpriority(libc::PRIO_PROCESS, number(&args[0]), 5) })
+    }),
+    ("watch", "system call kqueue", |_, args| {
+        // SAFETY: all zeros is a valid value; the pointers are to it or null.
+        unsafe {
+            let queue = libc::kqueue();
+            check(queue)?;
+            let mut event: libc::kevent = std::mem::zeroed();
+            event.ident = number(&args[0]);
+            event.filter = libc::EVFILT_PROC;
+            event.flags = libc::EV_ADD;
+            event.fflags = libc::NOTE_EXIT;
+            check(libc::kevent(
+                queue,
+                &event,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            ))
+        }
+    }),
+    ("task-name", "Mach part", |_, args| {
+        let mut name = 0;
+        // SAFETY: `name` is alive.
+        match unsafe { task_name_for_pid(mach_task_self_, number(&args[0]), &mut name) } {
+            0 => Ok(()),
+            code => Err(io::Error::other(format!("Mach error {code}"))),
+        }
+    }),
+    ("shared-memory", "system call shm_open", |_, _| {
+        let name = path(&format!("/isotape-{}", std::process::id()));
+        // SAFETY: the name ends in zero.
+        unsafe {
+            check(libc::shm_open(
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT,
+                0o600,
+            ))?;
+            check(libc::shm_unlink(name.as_ptr()))
+        }
+    }),
+    ("shared-memory-old", "system call shmget", |_, _| {
+        // SAFETY: takes no pointers but the last, which is null as this order wants it.
+        unsafe {
+            let id = libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600);
+            check(id)?;
+            check(libc::shmctl(id, libc::IPC_RMID, ptr::null_mut()))
+        }
+    }),
+];
+
+/// Without the lock the act works; with it, it is refused.
+#[track_caller]
+fn check_act(name: &str, args: &[&str]) {
+    let free = run("act", &[&[name, "free"], args].concat());
+    free.assert_ok("ready\ndone\n");
+    check_refused(name, args);
+}
+
+#[track_caller]
+fn check_refused(name: &str, args: &[&str]) {
+    let (_, refused, _) = ACTS.iter().find(|(known, _, _)| *known == name).unwrap();
+    let locked = run("act", &[&[name, "locked"], args].concat());
+    if *refused == ERROR || *refused == TERMINATE && locked.signal.is_none() {
+        return locked.assert_ok(&format!("ready\n{ERROR}\n"));
+    }
+    assert_eq!(
+        (&locked.stdout[..], locked.signal),
+        ("ready\n", Some(libc::SIGSYS)),
+        "{name}: {locked:?}"
+    );
+    assert!(
+        locked.stderr.contains(&format!("{refused} (")),
+        "{name}: {locked:?}"
+    );
+}
+
+fn it_cannot_open_files() {
+    for name in ["open", "open-indirect", "list", "look"] {
+        check_act(name, &[]);
+    }
+    let at = |name| {
+        format!(
+            "{}/{name}-{}",
+            env!("CARGO_TARGET_TMPDIR"),
+            std::process::id()
+        )
+    };
+    let (file, new) = (at("file"), at("new"));
+    check_refused("create", &[&file]);
+    assert!(!std::fs::exists(&file).unwrap());
+    check_act("create", &[&file]);
+    for name in ["link", "link-at", "clone-file"] {
+        check_refused(name, &[&file, &new]);
+        assert!(!std::fs::exists(&new).unwrap(), "{name} went through");
+        run("act", &[name, "free", &file, &new]).assert_ok("ready\ndone\n");
+        std::fs::remove_file(&new).unwrap();
+    }
+    check_refused("remove", &[&file]);
+    assert!(std::fs::exists(&file).unwrap());
+    run("act", &["remove", "free", &file]).assert_ok("ready\ndone\n");
+}
+
+/// What calls answer that look for a file by its path, to one that goes on after a refusal.
+fn exists(args: &[String]) {
+    lock(&[]);
+    go_on_after_refusals();
+    let (file, new) = (path(&args[0]), path(&args[1]));
+    let (file, new) = (file.as_ptr() as u64, new.as_ptr() as u64);
+    const HERE: u64 = libc::AT_FDCWD as u64;
+    const GET_QUOTA_OF_USER: u64 = 0x0700 << 8;
+    let mut quota = [0_u64; 16];
+    let quota = quota.as_mut_ptr() as u64;
+    let errors = [
+        // open, link, access, stat64
+        call(5, [file, 0, 0, 0, 0, 0]),
+        call(9, [file, new, 0, 0, 0, 0]),
+        call(33, [file, 0, 0, 0, 0, 0]),
+        call(338, [file, quota, 0, 0, 0, 0]),
+        // quotactl, undelete, clonefileat, linkat
+        call(165, [file, GET_QUOTA_OF_USER, 0, quota, 0, 0]),
+        call(205, [file, 0, 0, 0, 0, 0]),
+        call(462, [HERE, file, HERE, new, 0, 0]),
+        call(471, [HERE, file, HERE, new, 0, 0]),
+    ]
+    .map(|answer| answer.unwrap_err().raw_os_error().unwrap());
+    say(&format!("{errors:?}"));
+}
+
+fn it_cannot_learn_whether_a_file_exists() {
+    let new = format!(
+        "{}/exists-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    let here = env!("CARGO_MANIFEST_DIR");
+    for name in ["Cargo.toml", "src", "nothing", "Cargo.toml/nothing"] {
+        run("exists", &[&format!("{here}/{name}"), &new])
+            .assert_ok(&format!("{:?}\n", [libc::EPERM; 8]));
+    }
+    assert!(!std::fs::exists(&new).unwrap());
+}
+
+fn it_cannot_use_the_network() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    check_act("connect", &[&port]);
+    check_act("listen", &[]);
+    check_act("pair", &[]);
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = receiver.local_addr().unwrap().port().to_string();
+    for name in ["connect-old", "send-old"] {
+        check_act(name, &[&port]);
+    }
+}
+
+fn it_cannot_start_programs() {
+    for name in ["exec", "spawn", "fork"] {
+        check_act(name, &[]);
+    }
+}
+
+fn it_cannot_share_memory_by_name() {
+    check_act("shared-memory", &[]);
+    check_act("shared-memory-old", &[]);
+}
+
+const SECRET: &str = "secret-of-isotape";
+
+/// Another process of the same user. Says at the end whether it was sent a notification.
+fn victim(args: &[String]) {
+    let (mut token, mut came) = (0, 0);
+    let name = path(&args[1]);
+    // SAFETY: the name ends in zero, and the numbers are alive. The first check always says yes.
+    unsafe {
+        assert_eq!(notify_register_check(name.as_ptr(), &mut token), 0);
+        assert_eq!(notify_check(token, &mut came), 0);
+    }
+    say("ready");
+    wait_for_test();
+    // SAFETY: as above.
+    assert_eq!(unsafe { notify_check(token, &mut came) }, 0);
+    say(if came == 0 {
+        "heard nothing"
+    } else {
+        "heard it"
+    });
+}
+
+struct Victim {
+    process: Child,
+    id: String,
+    /// Of the notification it waits for.
+    name: String,
+}
+
+impl Victim {
+    fn new() -> Self {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let last = LAST.fetch_add(1, Ordering::Relaxed);
+        let name = format!("org.isotape.test.{}.{last}", std::process::id());
+        let mut process = command("victim", &["free", &name]).spawn().unwrap();
+        assert_eq!(first_line(&mut process), "ready");
+        let id = process.id().to_string();
+        Self { process, id, name }
+    }
+
+    fn end(mut self) -> End {
+        drop(self.process.stdin.take());
+        end(self.process)
+    }
+}
+
+fn first_line(process: &mut Child) -> String {
+    let mut line = Vec::new();
+    // Byte by byte, so that the rest stays in the pipe.
+    let mut byte = [0];
+    let stdout = process.stdout.as_mut().unwrap();
+    while stdout.read(&mut byte).unwrap() == 1 && byte != *b"\n" {
+        line.push(byte[0]);
+    }
+    String::from_utf8(line).unwrap()
+}
+
+fn it_cannot_signal_others() {
+    for (name, signal) in [
+        ("kill", libc::SIGTERM),
+        ("terminate", libc::SIGKILL),
+        ("owner", libc::SIGIO),
+    ] {
+        let victim = Victim::new();
+        check_refused(name, &[&victim.id]);
+        assert_eq!(victim.end().signal, None, "{name} went through");
+
+        // SIGIO alone does nothing to a process that did not ask for it, so only the refusal counts.
+        let victim = Victim::new();
+        run("act", &[name, "free", &victim.id]).assert_ok("ready\ndone\n");
+        let ended = victim.end().signal;
+        if signal != libc::SIGIO {
+            assert_eq!(ended, Some(signal), "{name}");
+        }
+    }
+}
+
+fn it_cannot_read_or_change_others() {
+    let victim = Victim::new();
+    for name in [
+        "arguments",
+        "about",
+        "signature",
+        "watch",
+        "task-name",
+        "priority",
+    ] {
+        check_act(name, &[&victim.id]);
+    }
+    check_act("all-processes", &[]);
+    victim.end().assert_ok("heard nothing\n");
+}
+
+// Services of the system.
+
+/// Notifications go through a service. The C library talks to it by a right it got when the process
+/// started.
+fn it_cannot_reach_services_of_the_system() {
+    let post = |locked| {
+        let victim = Victim::new();
+        let done = run("cannot_lock", &[locked, "post", &victim.name]);
+        (victim.end().stdout, done)
+    };
+    let (heard, done) = post("free");
+    assert_eq!((&heard[..], done.code), ("heard it\n", Some(0)), "{done:?}");
+    assert!(done.stdout.contains("found\n"), "{done:?}");
+    let (heard, done) = post("locked");
+    assert_eq!(heard, "heard nothing\n", "{done:?}");
+    // Before it posts, the C library asks for the rights of this program.
+    done.assert_forbidden("csops");
+    run("cannot_lock", &["locked", "look-up"]).assert_ok("not there\n");
+
+    // One that comes after the others were given back is noticed.
+    let end = run("cannot_lock", &["free", "a right"]);
+    assert!(end.stdout.starts_with("Reaches(1)"), "{end:?}");
+}
+
+fn names(_: &[String]) {
+    // SAFETY: only reads a number that the C library has set before `main`.
+    let launchd = unsafe { bootstrap_port };
+    close(&[]);
+    let mut kind = 0;
+    // SAFETY: `kind` is alive.
+    let code = unsafe { mach_port_type(mach_task_self_, launchd, &mut kind) };
+    say(&format!("{code} {:#x}", kind & 0x1f_0000));
+}
+
+/// A library may give it back later. By then it could be the name of something of V8.
+fn the_name_of_a_right_that_was_given_back_stays_taken() {
+    const DEAD_NAME: u32 = 1 << 20;
+    run("names", &[]).assert_ok(&format!("0 {DEAD_NAME:#x}\n"));
+}
+
+fn post(name: &str) {
+    // SAFETY: the name ends in zero.
+    unsafe { notify_post(path(name).as_ptr()) };
+    look_up();
+}
+
+fn look_up() {
+    let mut port = 0;
+    // SAFETY: the name ends in zero, and `port` is alive.
+    unsafe {
+        let found = bootstrap_look_up(bootstrap_port, c"com.apple.logd".as_ptr(), &mut port);
+        say(if found == 0 { "found" } else { "not there" });
+    }
+}
+
+// What comes with the process.
+
+fn inherited(args: &[String]) {
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    for fd in &args[1..] {
+        // SAFETY: an empty read into no memory.
+        let result = unsafe { libc::read(number(fd), ptr::null_mut(), 0) };
+        match check(result as c_int) {
+            Ok(()) => say("open"),
+            Err(error) => say(&format!("{:?}", error.raw_os_error())),
+        }
+    }
+}
+
+fn stays(_: &[String]) {
+    lock(&[]);
+    say("ready");
+    wait_for_test();
+    say("still here");
+}
+
+/// Services of the system ask the kernel what a process may do before they do something for it.
+fn a_question_about_its_rights_does_not_end_it() {
+    let mut child = command("stays", &[]).spawn().unwrap();
+    let mut ready = [0; 6];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    const PATH: c_int = 1;
+    let process = child.id() as c_int;
+    for act in [c"file-read-data", c"file-write-data"] {
+        // SAFETY: both texts end in zero, and after `PATH` comes a path.
+        let refused =
+            unsafe { sandbox_check(process, act.as_ptr(), PATH, c"/etc/passwd".as_ptr()) };
+        assert_eq!(refused, 1, "{act:?}");
+    }
+    end(child).assert_ok("still here\n");
+}
+
+fn it_cannot_reach_inherited_descriptors() {
+    let file = File::open("/etc/passwd").unwrap();
+    // One with a large number, and more of them than one question to the kernel brings.
+    let many: Vec<OwnedFd> = (0..200)
+        .map(|index| {
+            // SAFETY: takes no pointers. The new one is nobody else's.
+            unsafe {
+                let fd = libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 20 + index);
+                assert!(fd >= 0, "{}", io::Error::last_os_error());
+                OwnedFd::from_raw_fd(fd)
+            }
+        })
+        .collect();
+    let numbers: Vec<c_int> = many.iter().map(AsRawFd::as_raw_fd).collect();
+    let texts: Vec<String> = numbers.iter().map(ToString::to_string).collect();
+    let start = |locked| {
+        let mut args = vec![locked];
+        args.extend(texts.iter().map(String::as_str));
+        let mut command = command("inherited", &args);
+        let numbers = numbers.clone();
+        // SAFETY: `fcntl` may be called between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in &numbers {
+                    libc::fcntl(*fd, libc::F_SETFD, 0);
+                }
+                Ok(())
+            })
+        };
+        end(command.spawn().unwrap())
+    };
+    start("free").assert_ok(&"open\n".repeat(200));
+    start("locked").assert_ok(&format!("{:?}\n", Some(libc::EBADF)).repeat(200));
+}
+
+fn neighbours(_: &[String]) {
+    for fd in 19..25 {
+        // SAFETY: nothing in this process uses these numbers.
+        assert_eq!(unsafe { libc::dup2(2, fd) }, fd);
+    }
+    // SAFETY: all are open, and nothing closes them.
+    lock(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    let is_open = |fd: &c_int| {
+        // SAFETY: an empty write from no memory.
+        *fd == 0 || unsafe { libc::write(*fd, ptr::null(), 0) } == 0
+    };
+    say(&format!(
+        "{:?}",
+        (0..64).filter(is_open).collect::<Vec<_>>()
+    ));
+}
+
+/// Nor is one open that the lock itself needed: `sandbox_init` leaves a connection to the system's log.
+fn the_neighbours_of_a_kept_descriptor_are_closed() {
+    run("neighbours", &[]).assert_ok("[0, 1, 2, 20, 22, 23]\n");
+}
+
+/// The arguments and, if the kernel lets it, the environment of another process.
+fn arguments_of(process: c_int) -> io::Result<Vec<u8>> {
+    let mut what = [libc::CTL_KERN, libc::KERN_PROCARGS2, process];
+    let mut text = vec![0_u8; 1 << 20];
+    let mut len = text.len();
+    // SAFETY: the kernel writes at most `len` bytes, the size of `text`, and then the length.
+    check(unsafe {
+        libc::sysctl(
+            what.as_mut_ptr(),
+            3,
+            text.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    })?;
+    text.truncate(len);
+    Ok(text)
+}
+
+fn environment(args: &[String]) {
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    say("ready");
+    wait_for_test();
+}
+
+fn holds(text: &[u8], what: &str) -> bool {
+    text.windows(what.len()).any(|part| part == what.as_bytes())
+}
+
+fn others_cannot_read_its_environment() {
+    let look = |locked| {
+        let mut command = command("environment", &[locked]);
+        command.env("ISOTAPE_TEST_SECRET", SECRET);
+        let mut child = command.spawn().unwrap();
+        assert_eq!(first_line(&mut child), "ready");
+        let text = arguments_of(child.id() as c_int).unwrap();
+        drop(child.stdin.take());
+        end(child).assert_ok("");
+        // The arguments stay.
+        assert!(holds(&text, "--inside"));
+        holds(&text, SECRET)
+    };
+    assert!(
+        look("free"),
+        "this version of macOS hides it, so nothing was tried"
+    );
+    assert!(!look("locked"));
+}
+
+/// Looks for the secret in the stack of the main thread, where the kernel puts it.
+fn changed_environment(args: &[String]) {
+    // SAFETY: there is only this thread.
+    unsafe {
+        std::env::set_var("ISOTAPE_TEST_CHANGED", "other");
+        std::env::remove_var("ISOTAPE_TEST_REMOVED");
+    }
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    // With other letters, so that the search does not find what it looks for.
+    let wanted: Vec<u8> = SECRET.bytes().map(|byte| byte ^ 1).collect();
+    // SAFETY: only asks where this thread's stack begins. What is read from here to there is mapped,
+    // and nothing else uses it.
+    let found = unsafe {
+        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
+        let here = &raw const wanted as usize;
+        // The kernel writes its texts above the first frame.
+        let end = top.max(here);
+        (here..end - wanted.len())
+            .filter(|place| {
+                wanted.iter().enumerate().all(|(index, byte)| {
+                    ptr::read_volatile((place + index) as *const u8) ^ 1 == *byte
+                })
+            })
+            .count()
+    };
+    let left: Vec<_> = std::env::vars()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    say(&format!(
+        "{found} {}",
+        if args[0] == "locked" {
+            left.join(" ")
+        } else {
+            String::new()
+        }
+    ));
+}
+
+fn the_environment_is_gone_from_memory() {
+    let start = |locked| {
+        let mut command = command("changed_environment", &[locked]);
+        for name in ["SECRET", "CHANGED", "REMOVED"] {
+            command.env(format!("ISOTAPE_TEST_{name}"), SECRET);
+        }
+        end(command.spawn().unwrap())
+    };
+    start("free").assert_ok("3 \n");
+    start("locked").assert_ok("0 TZ=UTC\n");
+}
+
+fn aborts(args: &[String]) {
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    std::process::abort();
+}
+
+fn an_abort_still_looks_like_one() {
+    let end = run("aborts", &["locked"]);
+    assert_eq!((end.signal, &end.stderr[..]), (Some(libc::SIGABRT), ""));
+}
+
+/// macOS writes a core dump only of a program whose signature says that it may be debugged.
+fn it_leaves_no_core_dump() {
+    use std::os::unix::process::ExitStatusExt;
+    let directory = std::env::temp_dir().join(format!("isotape-core-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let program = directory.join("aborts");
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let rights = directory.join("rights.plist");
+    std::fs::write(
+        &rights,
+        "<plist version=\"1.0\"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>",
+    )
+    .unwrap();
+    let signed = std::process::Command::new("/usr/bin/codesign")
+        .args(["--sign", "-", "--force", "--entitlements"])
+        .args([&rights, &program])
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+
+    let dumps = |locked| {
+        let mut command = command_of(&program, "aborts", &[locked]);
+        // SAFETY: both functions may be called between fork and exec, and `limit` is alive.
+        unsafe {
+            command.pre_exec(|| {
+                let mut limit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_CORE, &mut limit);
+                limit.rlim_cur = limit.rlim_max;
+                libc::setrlimit(libc::RLIMIT_CORE, &limit);
+                Ok(())
+            })
+        };
+        let mut child = command.spawn().unwrap();
+        let status = child.wait().unwrap();
+        let _ = std::fs::remove_file(format!("/cores/core.{}", child.id()));
+        assert_eq!(status.signal(), Some(libc::SIGABRT));
+        status.core_dumped()
+    };
+    assert!(
+        dumps("free"),
+        "this machine writes no core dumps, so nothing was tried"
+    );
+    assert!(!dumps("locked"));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+// All threads.
+
+fn early_thread(_: &[String]) {
+    let closed = close(&[]);
+    let (go, wait) = mpsc::channel();
+    let early = thread::spawn(move || {
+        wait.recv().unwrap();
+        File::open("/etc/passwd").unwrap();
+    });
+    lock_after(closed);
+    go.send(()).unwrap();
+    early.join().unwrap();
+}
+
+/// A thread that began to look into a file before the lock and closes it after.
+fn late_close(_: &[String]) {
+    let closed = close(&[]);
+    let (opened, wait) = mpsc::channel();
+    let (go_on, told) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let file = File::open("/etc/passwd").unwrap();
+        opened.send(()).unwrap();
+        told.recv().unwrap();
+        // Not by dropping it, which tells nobody of an error.
+        // SAFETY: the descriptor is this thread's.
+        check(unsafe { libc::close(file.into_raw_fd()) })
+    });
+    wait.recv().unwrap();
+    lock_after(closed);
+    go_on.send(()).unwrap();
+    say(&format!("{:?}", thread.join().unwrap()));
+}
+
+/// If the lock closed it, the thread would close whatever has its number by then.
+fn a_file_open_during_the_lock_stays_with_its_thread() {
+    run("late_close", &[]).assert_ok("Ok(())\n");
+}
+
+fn late_thread(_: &[String]) {
+    lock(&[]);
+    // More than one, and one from another.
+    let late = thread::spawn(|| thread::spawn(|| say("threads")).join().unwrap());
+    late.join().unwrap();
+    thread::spawn(|| File::open("/etc/passwd"))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+/// The line cannot name what another thread did, only that it may have been one.
+fn threads_from_before_and_after_are_locked() {
+    let early = run("early_thread", &[]);
+    let late = run("late_thread", &[]);
+    assert_eq!(late.stdout, "threads\n", "{late:?}");
+    for end in [early, late] {
+        assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
+        // The thread that did it goes on for a moment and may write, too, before the process ends.
+        assert!(end.stderr.contains("the sandbox forbids"), "{end:?}");
+        assert!(end.stderr.contains("or on another thread"), "{end:?}");
+    }
+}
+
+// The whole list.
+
+/// The calls a locked process can make, each one with a reason in `profile.sb`. A call that is added
+/// there has to be added here too, in full knowledge of what it opens.
+const OPEN: &[u64] = &[
+    1,   // exit
+    3,   // read
+    4,   // write
+    6,   // close
+    20,  // getpid
+    46,  // sigaction
+    48,  // sigprocmask
+    53,  // sigaltstack
+    73,  // munmap
+    74,  // mprotect
+    75,  // madvise
+    116, // gettimeofday
+    117, // getrusage
+    120, // readv
+    121, // writev
+    184, // sigreturn
+    197, // mmap
+    202, // sysctl
+    230, // poll
+    274, // sysctlbyname
+    301, // psynch_mutexwait
+    302, // psynch_mutexdrop
+    303, // psynch_cvbroad
+    304, // psynch_cvsignal
+    305, // psynch_cvwait
+    306, // psynch_rw_rdlock
+    307, // psynch_rw_wrlock
+    308, // psynch_rw_unlock
+    312, // psynch_cvclrprepost
+    327, // issetugid
+    328, // __pthread_kill
+    329, // __pthread_sigmask
+    331, // __disable_threadsignal
+    334, // __semwait_signal
+    336, // proc_info
+    360, // bsdthread_create
+    361, // bsdthread_terminate
+    372, // thread_selfid
+    396, // read_nocancel
+    397, // write_nocancel
+    423, // __semwait_signal_nocancel
+    478, // bsdthread_ctl
+    482, // thread_selfusage
+    500, // getentropy
+    515, // ulock_wait
+    516, // ulock_wake
+    544, // ulock_wait2
+];
+
+/// The sandbox does not ask its list of calls about these, at least in one version of macOS. The acts above
+/// show that `kill` and `terminate_with_payload` are refused by another rule when they could do something.
+const NOT_ASKED: &[u64] = &[
+    24,  // getuid
+    37,  // kill
+    47,  // getgid
+    60,  // umask: only for files it cannot make
+    205, // undelete: for a kind of file system that macOS no longer has
+    215, // getumask, new in macOS 27
+    520, // terminate_with_payload
+];
+
+/// Refused without a signal, because the C library writes to the system's log by it.
+const SENDTO: u64 = 133;
+
+/// `abort_with_payload` ends the process that calls it, whatever the profile says.
+const ABORT: u64 = 521;
+
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// What an attacker would do: puts its own handler in place of the sandbox's and goes on after each
+/// refused call.
+fn go_on_after_refusals() {
+    extern "C" fn on_refused(_: c_int, _: *mut libc::siginfo_t, context: *mut c_void) {
+        // SAFETY: the kernel passes the registers.
+        let call = unsafe {
+            (*(*context.cast::<libc::ucontext_t>()).uc_mcontext)
+                .__ss
+                .__x[16]
+        };
+        LAST_REFUSED.store(call, Ordering::Relaxed);
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: the handler has the signature SA_SIGINFO asks for and only sets numbers.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_refused as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO;
+        assert_eq!(libc::sigaction(libc::SIGSYS, &action, ptr::null_mut()), 0);
+    }
+}
+
+/// The answer of a call that the sandbox did not refuse.
+fn went_through(number: u64, args: [u64; 6]) -> Option<io::Result<u64>> {
+    let before = REFUSED.load(Ordering::Relaxed);
+    let answer = call(number, args);
+    if REFUSED.load(Ordering::Relaxed) == before {
+        return Some(answer);
+    }
+    assert_eq!(LAST_REFUSED.load(Ordering::Relaxed), number);
+    None
+}
+
+fn every_call(_: &[String]) {
+    const NONSENSE: u64 = !0x24;
+    lock(&[]);
+    go_on_after_refusals();
+    let mut open = Vec::new();
+    // Far past the last one there is.
+    for number in 1..1024 {
+        if OPEN.contains(&number) || number == ABORT {
+            continue;
+        }
+        let mut indirect = [NONSENSE; 6];
+        indirect[0] = number;
+        for answer in [
+            went_through(number, [NONSENSE; 6]),
+            went_through(0, indirect),
+        ] {
+            open.extend(answer.map(|answer| (number, answer)));
+        }
+    }
+    let error = |answer: &io::Result<u64>| answer.as_ref().err()?.raw_os_error();
+    open.retain(|(number, answer)| {
+        !NOT_ASKED.contains(number) && (*number != SENDTO || error(answer) != Some(libc::EPERM))
+    });
+    assert!(open.is_empty(), "{open:?}");
+
+    say("all refused");
+}
+
+fn no_call_is_open_that_is_not_listed_here() {
+    run("every_call", &[]).assert_ok("all refused\n");
+}
+
+/// The same for the Mach part of the kernel, whose calls have negative numbers.
+const OPEN_MACH: &[u64] = &[
+    10, // _kernelrpc_mach_vm_allocate_trap
+    12, // _kernelrpc_mach_vm_deallocate_trap
+    14, // _kernelrpc_mach_vm_protect_trap
+    15, // _kernelrpc_mach_vm_map_trap
+    16, // _kernelrpc_mach_port_allocate_trap
+    18, // _kernelrpc_mach_port_deallocate_trap
+    19, // _kernelrpc_mach_port_mod_refs_trap
+    24, // _kernelrpc_mach_port_construct_trap
+    25, // _kernelrpc_mach_port_destruct_trap
+    26, // mach_reply_port
+    27, // thread_self_trap
+    28, // task_self_trap
+    29, // host_self_trap
+    33, // semaphore_signal_trap
+    36, // semaphore_wait_trap
+    38, // semaphore_timedwait_trap
+    47, // mach_msg2_trap
+    50, // thread_get_special_reply_port
+    59, // swtch_pri
+    61, // syscall_thread_switch
+    63, // mach_vm_reclaim_update_kernel_accounting_trap
+];
+
+/// The sandbox does not ask its list about these.
+const MACH_NOT_ASKED: &[u64] = &[
+    3,  // the time since the machine was started
+    4,  // the same, with the time it slept
+    5,  // not in the published sources: the same number for everyone, whatever the arguments
+    49, // macx_swapoff: macOS refuses it to every process
+];
+
+/// Routines of the kernel that would bring a right to talk to others, or more than a fair share of the
+/// processors. They are called by message and have no short list of numbers to try.
+fn forbidden_routines() -> [(&'static str, c_int); 6] {
+    const BOOTSTRAP: c_int = 4;
+    const TIME_CONSTRAINT: u32 = 2;
+    let mut port = 0;
+    let (mut ports, mut ports_len) = (ptr::null_mut(), 0);
+    let real_time = [0_u32, 240_000, 480_000, 1];
+    // SAFETY: all places are alive during the calls, with room for what the kernel writes.
+    unsafe {
+        let this = mach_task_self_;
+        [
+            (
+                "task_get_special_port",
+                task::task_get_special_port(this, BOOTSTRAP, &mut port),
+            ),
+            (
+                "task_set_special_port",
+                task::task_set_special_port(this, BOOTSTRAP, 0),
+            ),
+            (
+                "mach_ports_lookup",
+                task::mach_ports_lookup(this, &mut ports, &mut ports_len),
+            ),
+            (
+                "task_set_exception_ports",
+                task::task_set_exception_ports(this, EXC_MASK_BREAKPOINT, 0, 1, 0),
+            ),
+            (
+                "host_get_special_port",
+                host_get_special_port(mach_host_self(), -1, BOOTSTRAP, &mut port),
+            ),
+            (
+                "thread_policy_set",
+                thread_policy_set(mach_thread_self(), TIME_CONSTRAINT, real_time.as_ptr(), 4),
+            ),
+        ]
+    }
+}
+
+fn every_mach_call(args: &[String]) {
+    const NONSENSE: u64 = !0x24;
+    let locked = args[0] == "locked";
+    if locked {
+        lock(&[]);
+    }
+    go_on_after_refusals();
+    if locked {
+        let open: Vec<_> = (1..128)
+            .filter(|number| !OPEN_MACH.contains(number) && !MACH_NOT_ASKED.contains(number))
+            .filter_map(|number: u64| {
+                let answer = went_through(number.wrapping_neg(), [NONSENSE; 6])?;
+                Some((number, answer))
+            })
+            .collect();
+        assert!(open.is_empty(), "{open:?}");
+    }
+    let before = REFUSED.load(Ordering::Relaxed);
+    let answers = forbidden_routines();
+    let refused = REFUSED.load(Ordering::Relaxed) - before;
+    if locked {
+        assert!(answers.iter().all(|(_, code)| *code != 0), "{answers:?}");
+    }
+    say(&format!("{refused} of {} refused", answers.len()));
+}
+
+fn no_mach_call_is_open_that_is_not_listed_here() {
+    run("every_mach_call", &["free"]).assert_ok("0 of 6 refused\n");
+    run("every_mach_call", &["locked"]).assert_ok("6 of 6 refused\n");
+}
+
+// What still works.
+
+fn libraries(_: &[String]) {
+    lock(&[]);
+    // SAFETY: `time` and `now` are alive during the calls.
+    unsafe {
+        // The time of day, twice: the C library looks for changes of the zone.
+        for _ in 0..2 {
+            let mut time: libc::tm = std::mem::zeroed();
+            assert!(!libc::localtime_r(&0, &mut time).is_null());
+            assert_eq!((time.tm_hour, time.tm_gmtoff), (0, 0));
+        }
+        for clock in [
+            libc::CLOCK_REALTIME,
+            libc::CLOCK_MONOTONIC,
+            libc::CLOCK_THREAD_CPUTIME_ID,
+            libc::CLOCK_PROCESS_CPUTIME_ID,
+        ] {
+            let mut now: libc::timespec = std::mem::zeroed();
+            assert_eq!(libc::clock_gettime(clock, &mut now), 0, "{clock}");
+        }
+    }
+    // The C library complains to the system's log.
+    // SAFETY: both texts end in zero.
+    unsafe { _simple_asl_log(3, c"isotape".as_ptr(), c"test".as_ptr()) };
+    // Large and small blocks, on threads that end.
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            thread::spawn(|| {
+                let mut blocks: Vec<Vec<u8>> = (0..2000).map(|size| vec![1; size * 100]).collect();
+                while blocks.pop().is_some() {}
+                // Grows to 64 MB and shrinks again: macOS moves large blocks in ways of their own.
+                let mut block = vec![1_u8; 1000];
+                for size in (10..=26).chain((10..=25).rev()).map(|power| 1 << power) {
+                    block.resize(size, 1);
+                    block.shrink_to_fit();
+                }
+                assert!(block.iter().all(|byte| *byte == 1));
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    say("went on");
+}
+
+fn what_libraries_do_is_allowed() {
+    run("libraries", &[]).assert_ok("went on\n");
+}
+
+// Failing loudly.
+
+fn cannot_lock(args: &[String]) {
+    if args.get(1).is_some_and(|what| what == "post") {
+        if args[0] == "locked" {
+            lock(&[]);
+        }
+        return post(&args[2]);
+    }
+    if args.get(1).is_some_and(|what| what == "look-up") {
+        lock(&[]);
+        return look_up();
+    }
+    let closed = try_close(&[]);
+    if args.get(1).is_some_and(|what| what == "a right") {
+        let mut name = 0;
+        // SAFETY: `name` is alive, and asking for the parent has no requirement.
+        let code = unsafe { task_name_for_pid(mach_task_self_, libc::getppid(), &mut name) };
+        assert_eq!(code, 0);
+    }
+    let error = closed.and_then(lock_down).unwrap_err();
+    say(&format!("{error:?}\n{error}"));
+}
+
+fn lock_down(closed: Closed) -> Result<(), Unavailable> {
+    // SAFETY: nothing here uses the environment.
+    unsafe { isotape_sandbox::lock_down(closed) }
+}
+
+fn wrong_thread(_: &[String]) {
+    // First: a thread that has ended still counts for a moment.
+    let closed = close(&[]);
+    let result = thread::spawn(|| try_close(&[])).join().unwrap();
+    assert!(matches!(result, Err(Unavailable::NotAlone)));
+    let result = thread::spawn(|| lock_down(closed)).join().unwrap();
+    assert!(matches!(result, Err(Unavailable::NotMainThread)));
+    say("refused");
+}
+
+fn what_the_system_lacks_is_said() {
+    // It cannot lock itself a second time, even if the first sandbox forbids nothing.
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command
+        .args(["-p", "(version 1)(allow default)"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--inside", "cannot_lock"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let end = end(command.spawn().unwrap());
+    assert_eq!(end.code, Some(0), "{end:?}");
+    assert!(end.stdout.starts_with("Profile("), "{end:?}");
+    assert!(end.stdout.contains("in a sandbox already"), "{end:?}");
+    run("wrong_thread", &[]).assert_ok("refused\n");
+}
+
+fn fault(args: &[String]) {
+    if args[0] != "free" {
+        lock(&[]);
+    }
+    if args[0] == "open" {
+        File::open("/dev/urandom").unwrap();
+    }
+    // SAFETY: ends the process, as V8 does when it finds itself broken.
+    thread::spawn(|| unsafe { asm!("brk #0") }).join().unwrap();
+}
+
+/// Starts `fault`. A program inherits which signals are blocked, and which are ignored.
+fn with_all_signals(ignored: bool, what: &str) -> End {
+    let mut command = command("fault", &[what]);
+    // SAFETY: these functions may be called between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            if ignored {
+                for signal in (1..32).filter(|signal| libc::sigismember(&all, *signal) == 1) {
+                    libc::signal(signal, libc::SIG_IGN);
+                }
+            } else {
+                libc::sigprocmask(libc::SIG_SETMASK, &all, ptr::null_mut());
+            }
+            Ok(())
+        })
+    };
+    end(command.spawn().unwrap())
+}
+
+/// Otherwise the thread would repeat the instruction for ever.
+fn a_fault_ends_it_even_if_signals_were_blocked() {
+    let end = with_all_signals(false, "fault");
+    assert_eq!(end.signal, Some(libc::SIGTRAP), "{end:?}");
+}
+
+fn a_fault_ends_it_even_if_signals_were_ignored() {
+    let end = with_all_signals(true, "fault");
+    assert_eq!(end.signal, Some(libc::SIGTRAP), "{end:?}");
+}
+
+/// A service with a crash reporter of its own: the kernel tells it of the faults of the programs it starts.
+/// Says how such a program ended.
+fn catches_faults(args: &[String]) {
+    let mut port = 0;
+    // SAFETY: `port` is alive, and the port is this process's own.
+    unsafe {
+        let this = mach_task_self_;
+        for code in [
+            mach_port::mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut port),
+            mach_port::mach_port_insert_right(this, port, port, MACH_MSG_TYPE_MAKE_SEND),
+            // 1 is the plain form of the message.
+            task::task_set_exception_ports(this, EXC_MASK_BREAKPOINT, port, 1, 0),
+        ] {
+            assert_eq!(code, 0);
+        }
+    }
+    let child = command("fault", &[&args[0]]).spawn().unwrap();
+    let process = child.id() as c_int;
+    thread::spawn(move || {
+        let mut message = [0_u32; 256];
+        // SAFETY: there is room for the message. The child waits for the answer, so it has not ended and the
+        // number is still its own.
+        unsafe {
+            let into = message.as_mut_ptr().cast();
+            assert_eq!(mach_msg(into, MACH_RCV_MSG, 0, 1024, port, 0, 0), 0);
+            libc::kill(process, libc::SIGKILL);
+        }
+    });
+    say(&format!("{:?}", end(child).signal));
+}
+
+/// The message carries the right to control the worker, and the thread would wait for the answer.
+fn a_fault_is_not_told_to_another_process() {
+    run("catches_faults", &["free"]).assert_ok(&format!("{:?}\n", Some(libc::SIGKILL)));
+    run("catches_faults", &["fault"]).assert_ok(&format!("{:?}\n", Some(libc::SIGTRAP)));
+}
+
+fn silent(_: &[String]) {
+    // SAFETY: the inside uses no other descriptor.
+    let stdout = unsafe { BorrowedFd::borrow_raw(1) };
+    // SAFETY: nothing else in this process uses a descriptor or the environment.
+    unsafe {
+        let closed = isotape_sandbox::close_inherited(&[stdout]).unwrap();
+        isotape_sandbox::lock_down(closed).unwrap();
+    }
+    // SAFETY: has no requirement.
+    unsafe { libc::getppid() };
+}
+
+fn a_forbidden_call_is_named() {
+    let said = with_all_signals(false, "open");
+    said.assert_forbidden("open");
+    assert_eq!(said.stderr.lines().count(), 1, "{said:?}");
+
+    // Without stderr there is still the signal.
+    let End { signal, stderr, .. } = run("silent", &[]);
+    assert_eq!((signal, &stderr[..]), (Some(libc::SIGSYS), ""));
+}

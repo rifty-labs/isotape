@@ -759,8 +759,9 @@ next `input`.
 
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
-  needs no root and no user namespaces: on Linux it is a filter on system calls (seccomp) that a process
-  puts on itself, which ordinary containers allow. On Linux the [starter](#life-cycle) locks itself too, as far as
+  needs no root and no user namespaces. On Linux it is a filter on system calls (seccomp) that a process
+  puts on itself, which ordinary containers allow. On macOS it is the one browsers use there, and
+  [weaker](#macos) than on Linux. On Linux the [starter](#life-cycle) locks itself too, as far as
   its work allows. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
@@ -775,6 +776,27 @@ next `input`.
 - On Linux one small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
   Should it be killed, all of them end with it. No program runs in it and no worker can reach it. Two `Isotape`s have
   one each.
+
+### macOS
+
+macOS is the weaker one of the two platforms. The sandbox refuses the same things as on Linux: files,
+network, new programs, reading or signalling other processes. It is weaker in these points:
+
+- Apple calls the interface deprecated and does not document it. A new version of macOS may break it.
+  At each start of a worker process isotape tries out that files and sockets are refused, and does not run
+  if they are not. It does not try every rule. macOS 15 is the oldest version it accepts.
+- It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
+  rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
+- If a program has broken out of V8 *and* your service dies, the worker process may live on. It still
+  cannot open files or connections, but it can use processor time and memory until you end it. On Linux the
+  kernel ends it.
+- Such a program can learn how many groups of processes the system runs and how many processes are in each,
+  by number and without names.
+- When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
+  and stacks, on the machine.
+
+As on Linux, a program that has broken out of V8 can run machine code of its own, use processor time and
+memory, and learn whether a process with a given number exists.
 
 ## Life cycle
 

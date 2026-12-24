@@ -782,7 +782,7 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
 
 /// The system refuses the filter: here another filter does, in a container it may be its rules.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn without_the_lock_nothing_runs() {
     use std::os::unix::process::CommandExt;
 
@@ -800,12 +800,48 @@ fn without_the_lock_nothing_runs() {
     }
 }
 
+/// macOS takes no second sandbox: here the first one allows everything, in an app it has rules.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn without_the_lock_nothing_runs() {
+    let workers: &[&str] = &[
+        env!("CARGO_BIN_EXE_isotape-worker"),
+        // It goes on only where isotape has no sandbox at all.
+        #[cfg(feature = "unlocked-for-tests")]
+        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
+    ];
+    for worker in workers {
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.args(["-p", "(version 1)(allow default)", worker, "serve"]);
+        assert_refuses(command);
+    }
+}
+
 /// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in
 /// `isotape-worker-unlocked`.
 #[test]
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 fn without_the_lock_nothing_runs() {
     assert_refuses(service::command_for(env!("CARGO_BIN_EXE_isotape-worker")));
+}
+
+/// The zone of the machine is none of a program's business, and the lock hides its file.
+#[test]
+fn programs_see_utc() {
+    let mut command = service::command();
+    command.env("TZ", "America/New_York");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let zone = "export default [new Date(0).getTimezoneOffset(), new Date(0).getHours(),
+         Intl.DateTimeFormat().resolvedOptions().timeZone].join(' ')";
+    // The second one asks a process that has looked for the zone already.
+    for _ in 0..2 {
+        service.run(&Job::new(zone)).assert_value("\"0 0 UTC\"");
+    }
+    service.close().assert_quiet();
 }
 
 fn assert_refuses(command: Command) {
@@ -817,7 +853,13 @@ fn assert_refuses(command: Command) {
         panic!("it went on without the lock");
     };
     assert!(why.starts_with("the sandbox for the worker process is not available"));
-    service.end().assert_said(1, &why);
+    let mut end = service.end();
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // The library of macOS that sets the sandbox up has a line of its own.
+        let theirs = "sandbox initialization failed: Operation not permitted\n";
+        end.said = end.said.strip_prefix(theirs).unwrap().into();
+    }
+    end.assert_said(1, &why);
 }
 
 /// The lock reports a forbidden call by SIGSYS. Whoever starts the service may have blocked it.
@@ -886,7 +928,7 @@ fn assert_unblocks_sigsys(status: &std::path::Path) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn refuse_seccomp() -> std::io::Result<()> {
     const fn step(code: u32, jump: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter {
