@@ -29,7 +29,8 @@ pub struct Counts {
     /// [`BytesFile`](crate::BytesFile). One that is nearly all of its message is not: see
     /// [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
-    /// Full collections of garbage that isotape asked programs for, because those of the process held much together.
+    /// How often a program collected its garbage because isotape asked it to, since those of its tenant held much together.
+    /// V8 may go through the heap twice for that.
     pub collected_when_asked: u32,
 }
 

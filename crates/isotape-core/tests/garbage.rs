@@ -1,5 +1,5 @@
-//! Programs that hold much are asked to collect their garbage. What the process holds counts, and so do the collections, so the
-//! tests take turns.
+//! Programs of a tenant that hold much are asked to collect their garbage. The collections are counted for the whole process, so
+//! the tests take turns.
 
 mod common;
 
@@ -53,15 +53,21 @@ struct Actor {
 
 impl Actor {
     fn start(tenant: u32, body: &str) -> Self {
+        Self::with_heap(1024 * MIB, tenant, body)
+    }
+
+    fn with_heap(heap_bytes: usize, tenant: u32, body: &str) -> Self {
         let long = Duration::from_secs(120);
         let program = Program::new(format!("export default async (_, host) => {{ {body} }}"))
             .tenant(tenant)
             .host_function("go")
             .limits(Limits {
-                heap_bytes: 1024 * MIB,
+                heap_bytes,
                 array_buffer_bytes: 1024 * MIB,
                 wall_time: long,
-                cpu_time: long,
+                // Beyond the other: the watchdog looks at everybody when either may be over, and nobody is to be asked
+                // for that alone. Whoever waits for something that does not come ends with `wall` then.
+                cpu_time: 2 * long,
                 ..Limits::default()
             });
         let (line, says) = mpsc::channel();
@@ -84,16 +90,21 @@ impl Actor {
 
     #[track_caller]
     fn assert_ends_with(self, expected: &str) {
+        assert_eq!(self.result(), expected);
+    }
+
+    #[track_caller]
+    fn result(self) -> String {
         let Said::Ended(ended) = self.says.recv().unwrap() else {
             panic!("it waits for the test")
         };
         let Outcome::Ok(value) = &ended.outcome else {
             panic!("{:?}", ended.outcome)
         };
-        assert_eq!(show(value), expected);
         // Until its isolate is gone too.
         drop(self.run);
         while self.says.recv().is_ok() {}
+        show(value)
     }
 
     fn has_ended(&self) -> bool {
@@ -104,11 +115,6 @@ impl Actor {
 fn collected() -> u32 {
     counts().collected_when_asked
 }
-
-/// Holds the last 250 MB of what it makes, and makes five times that.
-const CHURNS: &str = "const last = [];
-    for (let i = 0; i < 12_500; i++) last[i % 2500] = new Array(12_500).fill(1.5);
-    return last.length";
 
 /// One long loop, with no `await` in it. From <https://github.com/rifty-labs/isotape/issues/56>.
 #[test]
@@ -122,41 +128,38 @@ fn a_loop_that_never_waits_is_reached() {
     assert!(collected() > before);
 }
 
-/// So is one that waits for its host. It does not even wake up for it.
+/// So is one that waits for its host. It does not even wake up for it. Neither of the two has collected anything before, so
+/// they say what they hold because they wait.
 #[test]
 fn a_program_that_waits_is_reached() {
     let _alone = alone();
     let before = collected();
-    // Less than what makes the process look for garbage.
-    let waits = Actor::start(
-        1,
-        "let all = Array.from({ length: 50 }, () => new ArrayBuffer(1e6));
-        const dropped = new WeakRef(all);
-        all = null;
-        await host.go();
-        return dropped.deref() === undefined",
-    );
-    let call = waits.waits();
+    // Less than what makes isotape look for garbage.
+    let start = || {
+        let program = Actor::start(
+            1,
+            "let all = Array.from({ length: 50 }, () => new ArrayBuffer(1e6));
+            const dropped = new WeakRef(all);
+            all = null;
+            await host.go();
+            return dropped.deref() === undefined",
+        );
+        let call = program.waits();
+        (program, call)
+    };
+    let first = start();
     assert_eq!(collected(), before);
-    // Now it is more, and nearly all of that can be garbage of the first.
-    let other = Actor::start(
-        1,
-        "const all = Array.from({ length: 24 }, () => new ArrayBuffer(1e6));
-        // It says what it holds when V8 has collected, if only a little.
-        let last;
-        for (let i = 0; i < 5e6; i++) last = { i };
-        await host.go();
-        return all.length",
-    );
-    let other_call = other.waits();
+    // Now it is more. The first one to collect leaves less than that.
+    let second = start();
     while collected() == before {
-        assert!(!waits.has_ended());
+        assert!(!first.0.has_ended() && !second.0.has_ended());
         std::thread::yield_now();
     }
-    waits.go(call);
-    waits.assert_ends_with("true");
-    other.go(other_call);
-    other.assert_ends_with("24");
+    let ended = [first, second].map(|(program, call)| {
+        program.go(call);
+        program.result()
+    });
+    assert!(ended.contains(&"true".to_owned()), "{ended:?}");
 }
 
 #[test]
@@ -170,26 +173,28 @@ fn dropped_buffers_count_too() {
     assert!(collected() > before);
 }
 
-/// The other one is asked again and again. This one took nothing since it was asked.
+/// Its neighbour holds more than that all the time, and has nothing to collect.
 #[test]
-fn a_tenant_that_keeps_the_process_full_does_not_make_a_neighbour_collect_again() {
+fn a_tenant_that_holds_much_does_not_make_a_neighbour_collect() {
     let _alone = alone();
-    let honest = Actor::start(
-        2,
-        "const kept = Array.from({ length: 400 }, () => new Array(12_500).fill(1.5));
-        const isCollected = async () => {
-            const it = new WeakRef({});
-            await host.go();
-            return it.deref() === undefined;
-        };
-        return [await isCollected(), await isCollected(), kept.length]",
+    let before = collected();
+    let holds = Actor::start(
+        1,
+        "const all = Array.from({ length: 100 }, () => new ArrayBuffer(1e6));
+        await host.go();
+        return all.length",
     );
-    for _ in 0..2 {
-        let call = honest.waits();
-        let before = collected();
-        Actor::start(1, CHURNS).assert_ends_with("2500");
-        assert!(collected() > before);
-        honest.go(call);
+    let call = holds.waits();
+    while collected() == before {
+        std::thread::yield_now();
     }
-    honest.assert_ends_with("[true,false,400]");
+    let before = collected();
+    // Nearly all it makes lives long enough to stay until a full collection. It has room for less than isotape looks at.
+    let churns = "const N = 100_000, last = new Array(N);
+        for (let i = 0; i < 5e6; i++) last[i % N] = { a: i, b: [i, i + 1] };
+        return last.length";
+    Actor::with_heap(48 * MIB, 2, churns).assert_ends_with("100000");
+    assert_eq!(collected(), before);
+    holds.go(call);
+    holds.assert_ends_with("100");
 }

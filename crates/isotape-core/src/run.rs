@@ -763,6 +763,7 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         // Under a lock that others wait for.
         malloc::uncounted(|| state.borrow().running.outlet.waits());
     }
+    control.garbage.tell();
     loop {
         match control.wait(due) {
             News::Stopped => return Err(End::Stopped),
@@ -882,11 +883,11 @@ pub(crate) mod tests {
         black_box(());
     }
 
-    pub(crate) fn running() -> (Arc<Running>, mpsc::Receiver<&'static str>) {
+    pub(crate) fn running(tenant: u32) -> (Arc<Running>, mpsc::Receiver<&'static str>) {
         let (said, hears) = mpsc::channel();
         let limits = Limits::default();
         let running = Arc::new(Running {
-            control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
+            control: Control::new(limits.wall_time, limits.cpu_time, Account::of(tenant)),
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
@@ -1080,7 +1081,7 @@ pub(crate) mod tests {
         });
         // A setup looks only at whether its end was early: it must not store what has not run.
         assert!(!began && finish.is_early());
-        let (run, _) = running();
+        let (run, _) = running(0);
         assert!(matches!(run.no_result(&finish), Outcome::InputTooLarge));
         let (began, finish) = with_6_mib_left(|scope, control| {
             let began = control.attach(scope.thread_safe_handle()).is_some();
@@ -1391,7 +1392,7 @@ pub(crate) mod tests {
     pub(crate) fn on_a_thread(
         body: impl FnOnce(&Arc<Running>) + Send + 'static,
     ) -> mpsc::Receiver<&'static str> {
-        let (running, hears) = running();
+        let (running, hears) = running(0);
         threads::run(Box::new(move || {
             isolate::guarded(&running, || body(&running));
         }))
@@ -1416,7 +1417,7 @@ pub(crate) mod tests {
         ) {
             return;
         }
-        let (running, hears) = running();
+        let (running, hears) = running(0);
         let ours = running.clone();
         threads::run(Box::new(move || {
             isolate::guarded(&running, || {
@@ -1689,7 +1690,7 @@ pub(crate) mod tests {
             return;
         }
         let process = Process::new();
-        let (late, hears) = running();
+        let (late, hears) = running(0);
         late.control.stop(Stop::Cancelled);
         late.say_overdue();
         assert_eq!(hears.recv(), Ok("ended"));
@@ -1934,7 +1935,7 @@ pub(crate) mod tests {
     #[test]
     fn v8_says_when_it_makes_a_full_collection() {
         engine::start(engine::abort);
-        let (running, _hears) = running();
+        let (running, _hears) = running(0);
         let program = Program::new("");
         let share = running.share().unwrap();
         let mut isolate = RunIsolate::new(&program, running.clone(), share);

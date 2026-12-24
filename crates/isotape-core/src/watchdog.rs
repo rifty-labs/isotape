@@ -6,7 +6,7 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use crate::control::Look;
-use crate::garbage::{self, Asked};
+use crate::garbage;
 use crate::malloc::{self, Account};
 use crate::run::Running;
 
@@ -94,7 +94,7 @@ fn watch() {
         }
         // Without our lock: V8 allocates for an interrupt.
         if let Some(runs) = runs
-            && let Asked::One(until) = garbage::ask_one(&runs, Instant::now())
+            && let Some(until) = garbage::ask(runs, Instant::now())
         {
             next = Some(next.map_or(until, |next| until.min(next)));
         }

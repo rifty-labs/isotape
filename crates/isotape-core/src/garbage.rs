@@ -1,4 +1,4 @@
-//! Asks programs to collect their garbage when those of the process hold much together.
+//! Asks programs to collect their garbage when those of their tenant hold much together.
 //!
 //! V8 begins a full collection only when a program is near a limit of its own: see `--no-incremental-marking` in
 //! [`V8_FLAGS`](crate::V8_FLAGS). What survived a small collection and was dropped later stays until then. That is no fault of the
@@ -6,15 +6,19 @@
 //!
 //! | | |
 //! |---|---|
-//! | A program grows | At the end of each of its collections, small ones too, it says what it holds: [`Garbage::collected`]. When that is [`STEP`] more, it wakes the watchdog. |
-//! | All programs hold more than [`MARK`] | The watchdog asks one program, the one that can have the most garbage: [`ask_one`]. |
+//! | A program grows | At the end of each of its collections, small ones too, and before it waits, it says what it holds: [`Garbage::collected`], [`Garbage::tell`]. When that is [`STEP`] more, it wakes the watchdog. |
+//! | The programs of a tenant hold more than [`MARK`] | The watchdog asks one of them, the one that can have the most garbage: [`ask`]. |
 //! | It collects | Between two of its steps or while it waits, never while V8 asks us for memory or calls us. Then the watchdog looks again. |
-//! | It sits in one long call of V8's own code | It does not hear us. After [`PATIENCE`] the next one is asked. |
+//! | It sits in one long call of V8's own code | It does not hear us. After [`PATIENCE`] the next one of the tenant is asked. |
 //!
-//! **Who can have garbage:** whoever holds more than was left after its last full collection. The difference is the most
-//! that can be garbage; the program may need all of it. It is asked if that is at least [`WORTH`], and at least as much
-//! as was left. So before a program is asked again it has taken that much itself. **Nobody can make a neighbour collect
-//! again and again** by keeping the process full, and what this costs a program stays in proportion to what it takes.
+//! **Who can have garbage:** whoever holds more than was left after its last full collection, or later if it was less
+//! then. The difference is the most that can be garbage; the program may need all of it. It is asked if that is at least
+//! [`WORTH`], and at least as much as was left. So before a program is asked again it has taken that much itself, and
+//! what this costs it stays in proportion to what it takes.
+//!
+//! **Each tenant by itself:** with one [`MARK`] for the process, a tenant that holds much and only waits would make every
+//! neighbour collect for as long as that works. One thing neighbours do feel: V8 also gives back the empty pages it kept
+//! for the next programs of the process, so those open a few anew.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -26,7 +30,7 @@ use crate::watchdog;
 
 const MIB: usize = 1024 * 1024;
 
-/// What all programs of the process may hold together, heaps and buffers, before one is asked.
+/// What the programs of a tenant may hold together, heaps and buffers, before one is asked.
 const MARK: usize = 64 * MIB;
 
 /// A full collection looks at everything that is left, so it has to be worth it.
@@ -35,7 +39,7 @@ const WORTH: usize = 16 * MIB;
 /// How much a program grows before the watchdog looks again.
 const STEP: usize = 8 * MIB;
 
-/// How long the others wait for one that was asked.
+/// How long the others of the tenant wait for one that was asked.
 const PATIENCE: Duration = Duration::from_secs(1);
 
 /// What a program holds, and what of that can be garbage. Its thread writes, the watchdog reads. The numbers guard
@@ -81,6 +85,12 @@ impl Garbage {
             return;
         }
         self.heap.store(heap, Ordering::Relaxed);
+        self.tell();
+    }
+
+    /// Wakes the watchdog if the program holds much more than when it last did. Also for before it waits: it may hold
+    /// buffers for which V8 has collected nothing yet. On its thread.
+    pub(crate) fn tell(&self) {
         let holds = self.holds();
         let told = self.told.load(Ordering::Relaxed);
         if holds >= told + STEP {
@@ -112,22 +122,25 @@ impl Garbage {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Asked {
-    /// One was asked, or one that was asked before is still at it. Until then nobody else is.
-    One(Instant),
-    /// What the programs hold is not worth a collection.
-    Nobody,
-}
-
-/// Whether the programs hold so much that some of it should go if it is garbage.
+/// Whether `runs` hold so much that some of it should go if it is garbage. If those of all tenants together do not, those
+/// of none do.
 pub(crate) fn is_too_much(runs: &[Arc<Running>]) -> bool {
     let holds = |run: &Arc<Running>| run.control.garbage.holds();
     runs.iter().map(holds).sum::<usize>() > MARK
 }
 
-/// Asks the program that can have the most garbage to collect it. Returns at once. With no lock of V8 held.
-pub(crate) fn ask_one(runs: &[Arc<Running>], now: Instant) -> Asked {
+/// Of each tenant whose programs hold too much, asks the one that can have the most garbage to collect it. Returns at
+/// once, with when to look again. With no lock of V8 held.
+pub(crate) fn ask(mut runs: Vec<Arc<Running>>, now: Instant) -> Option<Instant> {
+    runs.sort_by_key(|run| run.tenant());
+    runs.chunk_by(|one, next| one.tenant() == next.tenant())
+        .filter(|runs| is_too_much(runs))
+        .filter_map(|runs| ask_one(runs, now))
+        .min()
+}
+
+/// Until when nobody else of the tenant is asked. `None` if what the programs hold is not worth a collection.
+fn ask_one(runs: &[Arc<Running>], now: Instant) -> Option<Instant> {
     let mut most = None;
     for run in runs {
         if run.control.is_stopped() {
@@ -135,7 +148,7 @@ pub(crate) fn ask_one(runs: &[Arc<Running>], now: Instant) -> Asked {
         }
         if let Some(at) = run.control.asked_at() {
             if now < at + PATIENCE {
-                return Asked::One(at + PATIENCE);
+                return Some(at + PATIENCE);
             }
             continue;
         }
@@ -144,13 +157,9 @@ pub(crate) fn ask_one(runs: &[Arc<Running>], now: Instant) -> Asked {
             most = Some((worth, run));
         }
     }
-    match most {
-        Some((_, run)) => {
-            run.control.ask_to_collect(now);
-            Asked::One(now + PATIENCE)
-        }
-        None => Asked::Nobody,
-    }
+    let (_, run) = most?;
+    run.control.ask_to_collect(now);
+    Some(now + PATIENCE)
 }
 
 #[cfg(test)]
@@ -163,6 +172,14 @@ mod tests {
         let (garbage, buffers) = (Garbage::default(), Budget::new(usize::MAX));
         garbage.begin(heap, &buffers);
         (garbage, buffers)
+    }
+
+    fn holding(tenant: u32, mib: usize) -> Arc<Running> {
+        let (run, _) = running(tenant);
+        let garbage = &run.control.garbage;
+        garbage.begin(0, &Budget::new(usize::MAX));
+        garbage.collected(mib * MIB, false);
+        run
     }
 
     #[test]
@@ -184,29 +201,30 @@ mod tests {
     /// A program in one long call of V8's own code hears nothing before its end.
     #[test]
     fn whoever_does_not_hear_is_passed_over() {
-        let runs = [100, 50, 20].map(|mib| {
-            let (run, _) = running();
-            let garbage = &run.control.garbage;
-            garbage.begin(0, &Budget::new(usize::MAX));
-            garbage.collected(mib * MIB, false);
-            run
-        });
+        let runs = [100, 50, 20].map(|mib| holding(1, mib));
         let asked = || runs.each_ref().map(|run| run.control.asked_at().is_some());
         let now = Instant::now();
-        assert_eq!(ask_one(&runs, now), Asked::One(now + PATIENCE));
+        assert_eq!(ask_one(&runs, now), Some(now + PATIENCE));
         assert_eq!(asked(), [true, false, false]);
-        assert_eq!(
-            ask_one(&runs, now + PATIENCE / 2),
-            Asked::One(now + PATIENCE)
-        );
+        assert_eq!(ask_one(&runs, now + PATIENCE / 2), Some(now + PATIENCE));
         assert_eq!(asked(), [true, false, false]);
         let later = now + PATIENCE;
-        assert_eq!(ask_one(&runs, later), Asked::One(later + PATIENCE));
+        assert_eq!(ask_one(&runs, later), Some(later + PATIENCE));
         assert_eq!(asked(), [true, true, false]);
         // Whoever has to stop needs no collection.
         runs[2].control.stop(Stop::Cancelled);
-        assert_eq!(ask_one(&runs, later + PATIENCE), Asked::Nobody);
+        assert_eq!(ask_one(&runs, later + PATIENCE), None);
         assert_eq!(asked(), [true, true, false]);
+    }
+
+    /// Neither what a tenant holds nor how long it does not hear is a matter of its neighbours.
+    #[test]
+    fn each_tenant_is_looked_at_by_itself() {
+        let runs = [(1, 100), (2, 60), (1, 90), (3, 70)].map(|(tenant, mib)| holding(tenant, mib));
+        let asked = || runs.each_ref().map(|run| run.control.asked_at().is_some());
+        let now = Instant::now();
+        assert_eq!(ask(runs.to_vec(), now), Some(now + PATIENCE));
+        assert_eq!(asked(), [true, false, false, true]);
     }
 
     #[test]
