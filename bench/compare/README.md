@@ -30,6 +30,12 @@ machine is quiet. The newest ones come from a shared GitHub runner:
 [`results/`](results/20261224T062432Z-linux-x64-7f06d2d.md). Do not quote them. They are a picture of one commit, 7f06d2d;
 other commits of isotape give others. `.github/workflows/compare.yml` takes new ones by hand.
 
+**These hints were taken too early, and are to be taken again:** on the lines where one tenant's programs run one after
+another (the small program, the prepared environment, the program that computes, host calls, bytes) the clock started
+after 3 to 20 programs, while the engines were still getting faster. With the small program that shows quickjs-wasi
+slower than it is, in favour of isotape and isolated-vm, because V8 takes a few seconds to compile QuickJS's WebAssembly
+for speed. On the other lines everybody was timed too early, and whom it favours has not been looked at.
+
 ## Who takes part
 
 | Column | Version | How it is used, and where its documentation says so | Licence |
@@ -115,9 +121,10 @@ and the most; of an even number, the middle is the lower one of the two.
 
 ### Where isotape loses, and why
 
-In the newest hints isotape, in one of its two columns or in both, is behind at least one other candidate on these lines.
-Differences within the spread of the starts are not named. The reasons come from how isotape is built; this harness does
-not take them apart.
+In the newest hints isotape, in one of its two columns or in both, is behind at least one other candidate on these
+lines. Differences within the spread of the starts are not named. The reasons come from how isotape is built; this
+harness does not take them apart. They were taken too early (see the top), so next to quickjs-wasi isotape may lose by
+more than they show, and on more lines.
 
 | Line | Why |
 |---|---|
