@@ -152,6 +152,9 @@ export interface IsotapeOptions {
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
+  The heaps of programs that have ended stay in their process for the next ones, together at most 4 GiB. Once no run
+  has ended there and none has collected garbage for 15 to 30 seconds, they go back to the system, but for 16 MiB at
+  most, also while a long run goes on beside them. Where runs go on ending, they go back after about a minute at the latest.
 - **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
   wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
   it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare

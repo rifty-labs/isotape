@@ -47,7 +47,7 @@ use crate::allocator::Refusal;
 use crate::limits::HEAP_CUSHION;
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
-use crate::{Error, Limits, counts};
+use crate::{Error, Limits, counts, quiet};
 
 const MIB: usize = 1024 * 1024;
 
@@ -711,6 +711,7 @@ impl Share {
             // Less may be nobody's than before.
             CHANGED.notify_all();
         }
+        quiet::pages_were_left();
         is_held && !is_past
     }
 }
@@ -731,6 +732,7 @@ impl Drop for Share {
         heap.slots &= !(1 << self.slot);
         drop(heap);
         CHANGED.notify_all();
+        quiet::pages_were_left();
     }
 }
 
@@ -801,9 +803,9 @@ static STEPS: AtomicU64 = AtomicU64::new(0);
 static CHARGED: AtomicUsize = AtomicUsize::new(0);
 
 /// What is open, or promised to an isolate that is being made, and charged to no share. Mostly pages that V8 keeps when a program ends or has collected its
-/// garbage: up to 16 s, for whoever needs one next. If a share is charged for more than is still open, this is
+/// garbage, for whoever needs one next. For how long: [`quiet`]. If a share is charged for more than is still open, this is
 /// too little by as much, and the share has that much less to come.
-fn nobodys() -> usize {
+pub(crate) fn nobodys() -> usize {
     let charged = CHARGED.load(Ordering::Acquire);
     open_or_promised(STEPS.load(Ordering::Relaxed)).saturating_sub(charged)
 }
