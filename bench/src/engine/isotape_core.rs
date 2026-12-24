@@ -4,7 +4,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use isotape_core::{
-    Input, KeptText, Limits, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot, Text,
+    Input, KeptText, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
+    Text,
 };
 use isotape_protocol::Violation;
 
@@ -24,9 +25,9 @@ impl Outlet for End {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no scenario has host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, why: Lost) {
         // A panic would end only the thread that reports, and `run` would wait for ever.
-        eprintln!("a program did not stop, or V8 could not go on with it");
+        eprintln!("{}", why.reason());
         std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
@@ -44,6 +45,9 @@ impl Side for IsotapeCore {
     type Program = Box<dyn Fn() -> Program>;
 
     fn start(scenario: &Scenario) -> Self {
+        // One of the builds has nothing to count with. The report says so.
+        #[cfg(not(feature = "ptrcomp"))]
+        isotape_core::allow_uncounted_malloc();
         let snapshot = scenario.snapshot.as_ref().map(|source| prepare(source));
         let shared =
             scenario.each_shared(|bytes| SharedBytes::new(bytes).expect("the bytes can be shared"));

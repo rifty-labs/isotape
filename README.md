@@ -237,7 +237,7 @@ What a serious bug in V8 could still do depends on the placement:
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs by crashing | no | yes; one huge allocation, one long built-in operation, or memory no limit counts can be enough without any bug |
+| End other tenants' runs | no | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
@@ -265,7 +265,7 @@ pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler bui
 hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
 Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside
 another one, such as that of a coding agent. On a Mac, one test needs core dumps, and writes one of several GB
-for a moment: run `sudo chmod 1777 /cores` first.
+for a moment: run `sudo chmod 1777 /cores` first. Another reads the log of the system, which only an administrator can.
 
 ```sh
 cargo test                    # the Rust crates, against real V8

@@ -36,11 +36,29 @@ function look(id: string): Process[] {
   return state === "Z" ? [] : [{ id: Number(id), program: program!, parent: Number(parent), group: Number(group) }];
 }
 
-/** The ids of the worker processes this process has started and that have not ended. */
+/**
+ * The ids of the worker processes this process has started and that have not ended. One of them may be the spare one, which
+ * starts by itself while a tenant has a process and there is a place for another. To be rid of all, see `endAll`.
+ */
 export function workers(): number[] {
   return processes()
     .filter(({ program, parent }) => program === "isotape-worker" && parent === process.pid)
     .map(({ id }) => id);
+}
+
+/**
+ * Kills all worker processes, and resolves when this process has heard of the end of each. It looks for more until then:
+ * when one is gone and another not yet, a spare one may start. And one whose end was not heard of may still be given a run.
+ */
+export async function endAll(): Promise<void> {
+  const killed = new Set<number>();
+  await until(() => {
+    for (const worker of workers()) {
+      process.kill(worker, "SIGKILL");
+      killed.add(worker);
+    }
+    return ![...killed].some(isKnown);
+  });
 }
 
 /** The group a process is in. */

@@ -7,6 +7,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
+import { ObjectIds } from "../src/process.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
@@ -236,16 +237,45 @@ test("a tenant with many texts pushes out only its own", time, async (t) => {
 
 test("texts on their way push out nobody's", time, async (t) => {
   const { run } = open(t, { placement: "shared-process" });
-  const others = ["a", "b", "c", "d", "e", "f"];
+  // With them the store is so full that not one text of 20 MiB fits in: it has to leave before any of theirs.
+  const others = ["a", "b", "c", "d", "e", "f", "g", "h"];
   const code = `export default 1; //${"x".repeat(7 << 20)}`;
   for (const tenant of others) await run(tenant, { code });
   const large = (i: number) => run("many", { code: `export default ${i}; //${"x".repeat(20 << 20)}` });
   // The first `start` goes out while the texts of the other runs are still named: by a run of the same tenant, or of another.
   await Promise.all([large(1), large(2), large(3), large(4)]);
-  await Promise.all([large(5), large(6), large(7), large(8), run("g")]);
+  await Promise.all([large(5), large(6), large(7), large(8), run("i")]);
   const take = watch(t);
   for (const tenant of others) await run(tenant, { code });
   assert.deepEqual(take().sent, others.map(() => "start"));
+});
+
+test("a tenant with a run in the process keeps its number, however many others come and go", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  const take = watch(t);
+  const { end, result } = await held("a");
+  // None of them is sent, but each is given a number. Their texts have no room together: each counts more than 4 KiB.
+  const others = Array.from({ length: 17_000 }, (_, i) => {
+    const controller = new AbortController();
+    const other = run(`other ${i}`, { signal: controller.signal });
+    controller.abort();
+    return other;
+  });
+  for (const other of await Promise.all(others)) assert.equal(other.status, "cancelled");
+  // The worker adds up what the programs of one tenant hold by this number.
+  await run("a");
+  // The oldest of the others was forgotten with its text.
+  await run("other 0");
+  end();
+  await result;
+  assert.deepEqual(take().tenants, [1, 1, 17_002]);
+});
+
+test("a number in use is not given again when the numbers start anew", () => {
+  const ids = new ObjectIds(3);
+  assert.deepEqual([ids.take(), ids.take(), ids.take()], [1, 2, 3]);
+  ids.free(2);
+  assert.equal(ids.take(), 2);
 });
 
 test("a tenant has one number for as long as it has a run, also if all its texts leave", time, async (t) => {
@@ -271,7 +301,7 @@ test("a tenant has one number for as long as it has a run, also if all its texts
 });
 
 test("very many tenants with tiny texts do not stay, nor do those with long names", { timeout: 120_000 }, async (t) => {
-  // The least one counts: 4 KiB, and its name, two bytes a letter.
+  // The least one counts: 4 KiB, or its name, two bytes a letter, if that is more.
   for (const [name, least] of [["", 4096], ["x".repeat(1 << 20), 2 << 20]] as const) {
     const { run } = open(t, { placement: "shared-process" });
     const most = (64 << 20) / least;
@@ -328,6 +358,21 @@ test("a process keeps 8 MiB of texts of a tenant; the one not used for longest l
   assert.deepEqual(take().sent, ["start"]);
   assert.equal(await value(1), 1);
   assert.deepEqual(take().sent.sort(), ["release", "start", "text"]);
+});
+
+test("the name of a tenant takes nothing from its 8 MiB", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const program = (letters: number) => `export default 1; //${"x".repeat(letters)}`;
+  const sizeOf = (code: string) => new Session(() => undefined).loadText(1, code).flat().reduce((size, piece) => size + piece.length, 0);
+  const most = 8 << 20;
+  // As large as fits in with the 4 KiB on top.
+  const code = program(most - 4096 - (sizeOf(program(most - 8192)) - (most - 8192)));
+  assert.equal(sizeOf(code), most - 4096);
+  const tenant = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  await run(tenant, { code });
+  const take = watch(t);
+  await run(tenant, { code });
+  assert.deepEqual(take().sent, ["start"]);
 });
 
 test("a run cancelled before it was sent is never sent, and its text stays no longer than others", time, async (t) => {
@@ -463,8 +508,9 @@ test("a program cut out of a larger text does not keep that", time, async (t) =>
 });
 
 test("a text that has left the store is not kept for its tenant", time, async (t) => {
-  const { run } = open(t, { placement: "shared-process" });
-  await run("a");
+  const { run, held } = open(t, { placement: "shared-process" });
+  // They are known for as long as these go on.
+  const goOn = await Promise.all(Array.from({ length: 6 }, (_, i) => held(`tenant ${i}`)));
   await left([]);
   const before = process.memoryUsage().heapUsed;
   // Too large to stay.
@@ -474,6 +520,7 @@ test("a text that has left the store is not kept for its tenant", time, async (t
   // All six would be 54 MiB.
   const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
   assert.ok(grown < 24, `${grown} MiB`);
+  for (const { end } of goOn) end();
 });
 
 test("the name of a tenant cut out of a larger text does not keep that", time, async (t) => {

@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use crate::malloc;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 
@@ -102,7 +103,9 @@ impl KeptText {
     /// `None` if V8 could not make it.
     pub(crate) fn keep(&self, base: &Base, bytes: Option<&[u8]>) {
         let most = self.text.bytes().len() * MOST_TIMES + SMALL_FORM;
-        let bytes = bytes.filter(|bytes| bytes.len() <= most).map(Arc::from);
+        let bytes = bytes.filter(|bytes| bytes.len() <= most);
+        // It stays longer than the program does.
+        let bytes = malloc::uncounted(|| bytes.map(Arc::from));
         let mut form = self.lock();
         form.is_being_made = false;
         match bytes {

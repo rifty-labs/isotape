@@ -15,11 +15,11 @@ use crate::text::Text;
 pub struct Program {
     pub(crate) code: KeptText,
     pub(crate) modules: Vec<(Text, KeptText)>,
-    pub(crate) tenant: u32,
     pub(crate) host: Vec<Text>,
     /// `None`: `undefined`.
     pub(crate) input: Option<Input>,
     pub(crate) limits: Limits,
+    pub(crate) tenant: u32,
     pub(crate) snapshot: Option<Snapshot>,
     pub(crate) among_strangers: bool,
 }
@@ -50,7 +50,7 @@ impl Input {
 
     pub(crate) fn read<'s>(
         &self,
-        scope: &v8::PinScope<'s, '_>,
+        scope: &mut v8::PinScope<'s, '_>,
         control: &Control,
     ) -> Result<v8::Local<'s, v8::Value>, DecodeError<NoRoom>> {
         EncodedValue::at(&self.message, self.at).read(&mut Maker {
@@ -78,10 +78,10 @@ impl Program {
         Self {
             code: code.into(),
             modules: Vec::new(),
-            tenant: 0,
             host: Vec::new(),
             input: None,
             limits: Limits::default(),
+            tenant: 0,
             snapshot: None,
             among_strangers: false,
         }
@@ -90,21 +90,6 @@ impl Program {
     /// Let the program import `text` by this name.
     pub fn module(mut self, name: impl Into<Text>, text: impl Into<KeptText>) -> Self {
         self.modules.push((name.into(), text.into()));
-        self
-    }
-
-    /// Who the program belongs to: any number, the same for two programs of one tenant. Without it, 0.
-    ///
-    /// What V8 compiled is kept for one program of a tenant at a time, see [`KeptText`]. So nobody can put
-    /// off that of others.
-    ///
-    /// ```
-    /// use isotape_core::Program;
-    /// let program = Program::new("export default 6 * 7").tenant(42);
-    /// # let _ = program;
-    /// ```
-    pub fn tenant(mut self, tenant: u32) -> Self {
-        self.tenant = tenant;
         self
     }
 
@@ -123,6 +108,23 @@ impl Program {
 
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Who the program belongs to: any number, the same for two programs of one tenant. Without it, 0.
+    ///
+    /// When the programs of a process hold too much memory [together](Limits::heap_bytes), one of the
+    /// tenant who holds the most is stopped. And what V8 compiled is kept for one program of a tenant at a
+    /// time, see [`KeptText`], so nobody can put off that of others. It changes nothing else.
+    ///
+    /// ```
+    /// use isotape_core::Program;
+    ///
+    /// let program = Program::new("export default 6 * 7").tenant(42);
+    /// # let _ = program;
+    /// ```
+    pub fn tenant(mut self, tenant: u32) -> Self {
+        self.tenant = tenant;
         self
     }
 

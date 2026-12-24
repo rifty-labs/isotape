@@ -1,10 +1,12 @@
 //! V8 itself: started once per process, never shut down.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
+use crate::lost::Lost;
 use crate::sys;
-use crate::{counts, isolate};
+use crate::{counts, isolate, malloc};
 
 /// The flags isotape starts V8 with. They hold for the whole process.
 ///
@@ -49,6 +51,22 @@ pub const V8_FLAGS: &[&str] = &[
 
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
+static UNCOUNTED_MALLOC: AtomicBool = AtomicBool::new(false);
+
+/// For measurements only: lets programs run also where what V8 takes from `malloc` cannot be counted,
+/// which is without the feature `ptrcomp`. A small program can fill the memory of the machine there.
+/// Where it can be counted, this changes nothing.
+///
+/// Call it before [`start`]. Without it, that ends the process there.
+///
+/// ```
+/// isotape_core::allow_uncounted_malloc();
+/// isotape_core::start_v8(|why| panic!("{why}"));
+/// ```
+pub fn allow_uncounted_malloc() {
+    UNCOUNTED_MALLOC.store(true, Ordering::Relaxed);
+}
+
 /// How V8 is configured, once per process, and nothing that isotape adds to V8: that belongs into
 /// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
 #[doc(hidden)]
@@ -82,6 +100,13 @@ pub fn start(die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
         DIE.set(die).expect("only this sets it");
+        // Before V8 allocates anything.
+        if !malloc::install() && !UNCOUNTED_MALLOC.load(Ordering::Relaxed) {
+            die(
+                "what V8 takes from `malloc` cannot be counted with this build of V8, so no \
+                 program could be kept within its limits; build isotape with the feature `ptrcomp`",
+            );
+        }
         set_up(V8_FLAGS);
         v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
@@ -90,25 +115,24 @@ pub fn start(die: fn(&str) -> !) {
             ));
         }
         // SAFETY: V8's threads have only just started and print nothing.
-        unsafe {
-            sys::take_c_output(printed, || {
-                isolate::lose_this_thread("V8 was asked for an array that is too long")
-            })
-        };
+        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
     });
 }
 
 /// The process cannot go on.
 pub(crate) fn die(why: &str) -> ! {
-    let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
-    let why = match *doing {
-        Some(doing) => format!("{doing}: {why}"),
-        None => why.into(),
-    };
-    match DIE.get() {
-        Some(die) => die(&why),
-        None => abort(&why),
-    }
+    // A program without room must not be lost here: others would wait for the locks, and nobody would hear why.
+    malloc::uncounted(|| {
+        let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
+        let why = match *doing {
+            Some(doing) => format!("{doing}: {why}"),
+            None => why.into(),
+        };
+        match DIE.get() {
+            Some(die) => die(&why),
+            None => abort(&why),
+        }
+    })
 }
 
 /// For the whole process, since V8 has threads of its own that may be the ones to fail.
@@ -132,7 +156,7 @@ pub(crate) fn abort(why: &str) -> ! {
 /// V8 found itself broken: one of its own checks failed. Its memory may be corrupt, so nothing of it
 /// may run any more.
 fn broken(_: &str, _: i32, message: &str) {
-    die(&format!("V8 failed a check of its own: {message}"));
+    malloc::uncounted(|| die(&format!("V8 failed a check of its own: {message}")));
 }
 
 /// V8 ends the process when a program asks for an array longer than V8 can make, such as
@@ -160,7 +184,9 @@ fn printed(text: &[u8]) -> sys::Printer {
     match meaning(text, after_header) {
         Meaning::None => sys::Printer::GoesOn,
         Meaning::TooLong => sys::Printer::IsLost,
-        Meaning::Fatal => die(&format!("V8 says: {}", String::from_utf8_lossy(text))),
+        Meaning::Fatal => {
+            malloc::uncounted(|| die(&format!("V8 says: {}", String::from_utf8_lossy(text))))
+        }
     }
 }
 

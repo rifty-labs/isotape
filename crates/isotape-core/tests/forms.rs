@@ -5,7 +5,7 @@ mod common;
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 
 use common::{Ended, model::Model, small, string};
-use isotape_core::{KeptText, Limits, Outlet, Program, counts};
+use isotape_core::{KeptText, Limits, Lost, Outlet, Program, counts};
 use isotape_protocol::Violation;
 
 /// The counts are of the whole process, so these tests take turns.
@@ -98,7 +98,7 @@ impl Outlet for MadeAtTheEnd {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("the program has no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         panic!("the program stops");
     }
     fn ended(&self, _: Vec<u8>) {

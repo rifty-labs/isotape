@@ -12,7 +12,7 @@ import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
-import { groupOf, isKnown, until, workers } from "./processes.ts";
+import { endAll, groupOf, isKnown, until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
@@ -502,8 +502,7 @@ test("a run cancelled before its new process starts leaves one place, not two", 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 2 });
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
-  for (const worker of workers()) process.kill(worker, "SIGKILL");
-  await until(() => workers().length === 0);
+  await endAll();
   const both = [await held("f"), await held("g")];
   assert.equal(workers().length, 2);
   for (const { end } of both) end();
@@ -799,6 +798,24 @@ test("a run that waits for a process keeps the service alive until it is done", 
     timeout: 10_000,
   });
   assert.deepEqual({ stdout, status }, { stdout: "8\nclosed\n", status: 0 });
+});
+
+test("texts of cancelled runs that others push out while they are being read are no more than the store", time, async (t) => {
+  const seen = watchSteps(t);
+  const { run } = open(t, { placement: "shared-process" });
+  await run("a");
+  const tenants = Array.from({ length: 8 }, (_, i) => `tenant ${i}`);
+  const large = tenants.map((tenant) => {
+    const controller = new AbortController();
+    const result = run(tenant, { code: `export default 1; //${"x".repeat(7.9 * 2 ** 20)}`, signal: controller.signal });
+    controller.abort();
+    return result;
+  });
+  for (const { status } of await Promise.all(large)) assert.equal(status, "cancelled");
+  // These overtake the large ones, and leave no room for them.
+  const small = tenants.map((tenant) => run(tenant, { code: `export default 2; //${"x".repeat(0.4 * 2 ** 20)}` }));
+  for (const { status } of await Promise.all(small)) assert.equal(status, "ok");
+  assert.deepEqual(seen.wrong, []);
 });
 
 test("a worker that cannot start rejects the runs, each once, and `close` still ends", time, async () => {

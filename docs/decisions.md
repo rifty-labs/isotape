@@ -28,6 +28,15 @@ it belongs to one tenant, and is never sent, stored or shared. It does come from
 guest code, but whoever could forge it has broken V8 there already and has every later run in that
 process anyway. Cost: each process compiles for itself, twice, and a form is lost with its process.
 
+## 2026-12-23 What V8 takes from `malloc` is counted, through a hook in V8's own archive
+
+Manager. One function of 20 KB can make V8's compilers take gigabytes that no limit of V8 counts, so
+isotape counts every program's share where the memory is asked for. The prebuilt V8 with pointer
+compression brings its own `malloc`, PartitionAlloc, with a hook. Cost: each allocation on a program's
+thread passes through isotape; a program far past the bound takes its process with it, because V8 cannot
+be refused memory; and with a V8 that has no hook no program runs, so linux-arm64 and Alpine need another
+way to count first.
+
 ## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
 
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not

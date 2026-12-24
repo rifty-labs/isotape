@@ -4,6 +4,7 @@ mod service;
 
 use std::process::Command;
 
+use isotape_protocol::Kind;
 use service::{Job, LONG, Message, Model, Outcome, START, Service, command, string};
 
 fn number(number: u32) -> Model {
@@ -790,6 +791,21 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
     service.close().assert_said(1, "truncated");
 }
 
+/// `malloc` ends the process without a word when it is asked for 2 GiB at once.
+#[test]
+fn a_message_too_large_for_malloc_is_refused_by_name() {
+    let total: u32 = (2032 << 20) + 1;
+    for kind in [Kind::Text, Kind::Bytes] {
+        let mut service = Service::new();
+        // The first of many frames: kind, length, id, total.
+        let mut frame = [kind as u8, 0, 1, 0, 1, 0, 0, 0].to_vec();
+        frame.extend(total.to_le_bytes());
+        frame.push(0);
+        service.write(&frame);
+        service.close().assert_said(1, "too-large");
+    }
+}
+
 /// The system refuses the filter: here another filter does, in a container it may be its rules.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -874,6 +890,33 @@ fn assert_refuses(command: Command) {
         end.said = end.said.strip_prefix(theirs).unwrap().into();
     }
     end.assert_said(1, &why);
+}
+
+/// V8 asks for the number of processors when two of its threads first want the same mutex, and the C library
+/// looks for it in files, which the lock forbids. That is likely when V8's threads wake up after a while with
+/// nothing to do, but not certain: on glibc 2.28 about half of the workers here asked.
+#[test]
+fn a_worker_that_looks_for_the_number_of_processors_goes_on() {
+    std::thread::scope(|threads| {
+        for _ in 0..16 {
+            threads.spawn(|| {
+                let mut service = Service::new();
+                let waits = Job {
+                    wall_ms: 1000,
+                    ..Job::new("setTimeout(() => {}, 1e6); await new Promise(() => {})")
+                };
+                service.run(&waits).assert_limit("wall");
+                service
+                    .run(&Job::new(
+                        "const kept = [];
+                         for (let i = 0; i < 1000; i++) kept.push({ text: 'x'.repeat(100) });
+                         export default new Uint8Array(1 << 20).length",
+                    ))
+                    .assert_value("1048576");
+                service.close().assert_quiet();
+            });
+        }
+    });
 }
 
 /// The lock reports a forbidden call by SIGSYS. Whoever starts the service may have blocked it.

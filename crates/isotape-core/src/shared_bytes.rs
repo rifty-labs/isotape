@@ -25,7 +25,7 @@ use crate::{Error, isolate};
 /// # struct End(mpsc::Sender<Vec<u8>>);
 /// # impl isotape_core::Outlet for End {
 /// #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
-/// #     fn leaving(&self) {}
+/// #     fn leaving(&self, _: isotape_core::Lost) {}
 /// #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
 /// #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
 /// # }
@@ -253,14 +253,15 @@ mod tests {
     use super::*;
     use crate::control::Grace;
     use crate::isolate::RunIsolate;
+    use crate::malloc::Account;
     use crate::run::Running;
-    use crate::{Outlet, Program, engine};
+    use crate::{Lost, Outlet, Program, engine};
 
     struct Nobody;
 
     impl Outlet for Nobody {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
-        fn leaving(&self) {}
+        fn leaving(&self, _: Lost) {}
         fn ended(&self, _: Vec<u8>) {}
         fn broken(&self, violation: Violation) -> ! {
             panic!("{violation}")
@@ -286,7 +287,9 @@ mod tests {
         let counter = AtomicU32::new(0);
         engine::start(engine::abort);
         let program = Program::new("");
-        let running = Running::accept(&program.limits, Nobody, Grace::USUAL).unwrap();
+        let account = Account::default();
+        let running =
+            Running::accept(&program.limits, account, false, Nobody, Grace::USUAL).unwrap();
         let mut run = RunIsolate::new(&program, running);
         run.isolate.add_gc_prologue_callback(
             count,

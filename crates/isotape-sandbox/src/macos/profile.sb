@@ -11,6 +11,19 @@
 ;
 ; Found by running V8 and the worker's tests under a profile that allows nothing, on macOS 15, 26
 ; and 27, and adding what they cannot do without.
+;
+; When an honest worker ends for a call that is not here:
+; 1. Find it in the log of macOS: the line on stderr has the command, and can itself name the wrong call. In CI
+;    the step "What the sandbox refused" shows the log. It has the number, as in `deny(1) syscall-unix 39`, and
+;    behind `target` the name, unless many processes were refused something at that moment. The number behind
+;    `syscall-mig` is in no list: run what ended alone, until the log has the name. Not meant are `syscall-unix 5`
+;    from the start, by which `check.rs` tries the lock, `97` and `133`, which end nothing, and what has another
+;    word than `syscall-unix`, `syscall-mach` or `syscall-mig`.
+; 2. Look what an owned process could do with it. Add it with a reason, or refuse it without the signal as
+;    `sendto` is, if the library does well with an error.
+; 3. A name that older versions do not know goes into `(when (defined? 'name) ...)`.
+; 4. Add a test that makes the call to `tests/promises/macos.rs`. The tests there that try each number turn red if
+;    one is open that is in none of their lists.
 
 (version 1)
 (deny default)
@@ -29,9 +42,6 @@
 
 ; A thread gives itself a name.
 (allow process-info-setcontrol (target self))
-; `lock_down` looks which connections the system's library has opened during the lock. The list needs
-; both.
-(allow process-info-pidinfo process-info-pidfdinfo (target self))
 ; V8 asks how many processors there are, and how fast the clock that counts for it is.
 (allow sysctl-read (sysctl-name "hw.ncpu" "hw.cpufrequency_compat"))
 
@@ -56,8 +66,8 @@
   ; Who am I, and what is allowed above.
   SYS_getpid SYS_issetugid SYS_sysctl SYS_sysctlbyname SYS_proc_info
   SYS_exit))
-; The C library complains to the system's log by these calls, for example about memory, and does well with an
-; error. The signal would end an honest worker for the complaint.
+; Only an error for these two. The C library complains to the system's log by `sendto`, for example about
+; memory: the signal would end an honest worker for the complaint. `check.rs` tries the lock out by `socket`.
 (deny syscall-unix (syscall-number SYS_socket SYS_sendto))
 
 ; Calls into the Mach part of the kernel, all about this process.

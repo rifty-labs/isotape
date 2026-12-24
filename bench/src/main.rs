@@ -259,6 +259,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             v8_crate: v8.archive(&platform)?.version.into(),
             v8_archive_sha256: v8.archive(&platform)?.sha256.into(),
             v8: identities.ok_or("nothing was measured")?,
+            uncounted_malloc: !v8.features.contains(&"ptrcomp"),
             scenarios: measured,
         });
     }
@@ -402,11 +403,16 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
     if !cleaned.is_ok_and(|status| status.success()) {
         return Err("cargo cannot remove the V8 it built before".into());
     }
+    let mut features = v8.features.to_vec();
+    // The worker does not start this V8 by itself: it cannot count what it takes from malloc.
+    if !v8.features.contains(&"ptrcomp") {
+        features.push("isotape-worker/uncounted-for-bench");
+    }
     let output = cargo()
         .args(["build", "--locked", "--release", "--no-default-features"])
         // The worker is the part of isotape that a service starts. Both have a feature of each name.
         .args(["-p", env!("CARGO_PKG_NAME"), "-p", "isotape-worker"])
-        .args(["--features", &v8.features.join(",")])
+        .args(["--features", &features.join(",")])
         // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
         .arg("--message-format=json-render-diagnostics")
         .output()
@@ -563,8 +569,8 @@ mod tests {
     }
 
     /// Goes red when the version changes and an entry does not. Whether the hash in it is right
-    /// shows when something is built with it: in CI those with pointer compression, in a run of
-    /// the harness the others, too.
+    /// shows when something is built with it: in CI all but the one without pointer compression for
+    /// macOS, and in a run of the harness that one, too.
     #[test]
     fn a_new_v8_needs_every_entry_to_change() {
         let lock = include_str!("../../Cargo.lock");
@@ -582,10 +588,18 @@ mod tests {
 
         let ci = include_str!("../../.github/workflows/ci.yml");
         let macos = include_str!("../../.github/workflows/macos.yml");
-        for (file, platform) in [(ci, "linux-x86_64"), (macos, "macos-aarch64")] {
-            let hash = BUILDS[0].archive(platform).unwrap().sha256;
+        for (file, v8, platform) in [
+            (ci, &BUILDS[0], "linux-x86_64"),
+            (ci, &BUILDS[1], "linux-x86_64"),
+            (macos, &BUILDS[0], "macos-aarch64"),
+        ] {
+            let hash = v8.archive(platform).unwrap().sha256;
             let line = format!("RUSTY_V8_ARCHIVE_SHA256: {hash}\n");
-            assert!(file.contains(&line), "CI and BUILDS differ for {platform}");
+            assert!(
+                file.contains(&line),
+                "CI and BUILDS differ: {} for {platform}",
+                v8.name
+            );
         }
     }
 

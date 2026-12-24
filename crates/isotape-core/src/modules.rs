@@ -11,9 +11,10 @@ use crate::counts;
 use crate::guest_error;
 use crate::heap;
 use crate::kept_text::{Base, KeptText};
+use crate::malloc;
 use crate::ops::Handler;
 use crate::outcome::GuestError;
-use crate::run::{End, why};
+use crate::run::{End, RunState, why};
 use crate::text::Text;
 
 /// Lives in a slot of the isolate.
@@ -47,10 +48,13 @@ fn name_of(text: Str<'_>) -> Name {
 
 impl Modules {
     pub(crate) fn new(texts: &[(Text, KeptText)], base: Option<Base>) -> Self {
-        let texts: HashMap<Name, KeptText> = texts
-            .iter()
-            .map(|(name, text)| (name_of(name.as_str()), text.clone()))
-            .collect();
+        // Like the message they came in: no work of the program.
+        let texts: HashMap<Name, KeptText> = malloc::uncounted(|| {
+            texts
+                .iter()
+                .map(|(name, text)| (name_of(name.as_str()), text.clone()))
+                .collect()
+        });
         Self {
             longest: texts.keys().map(|name| name.len()).max().unwrap_or(0),
             texts,
@@ -186,11 +190,19 @@ fn load_imports(
     name: Text,
 ) -> Result<(), Failure> {
     v8::scope!(let scope, scope);
+    let running = scope
+        .get_slot::<RefCell<RunState>>()
+        .map(|state| state.borrow().running.clone())
+        .expect("set before the program is compiled");
     let mut seen = HashSet::new();
     let mut waiting = vec![(v8::Local::new(scope, module), name)];
     while let Some((module, name)) = waiting.pop() {
         let requests = module.get_module_requests();
         for index in 0..requests.length() {
+            // V8 does not look while it compiles, and there can be very many modules.
+            if running.control.is_stopped() {
+                return Err(End::Stopped.into());
+            }
             let request = requests
                 .get(scope, index)
                 .expect("the index is below the length")
@@ -246,7 +258,8 @@ const MOST_CPU_MS: f64 = 100.0;
 
 /// The program of this isolate came to its result after `cpu_ms`, and that was said. Makes the forms that its next
 /// runs start from, on the processor time of nobody's limit. So there is at most one such work for a tenant at a time,
-/// and none while a run could be waiting for the heap of this one. What is not done now, the next run does.
+/// and none while a run could be waiting for the heap of this one. What V8 takes from `malloc` for it counts as the
+/// program's. What is not done now, the next run does.
 pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32, cpu_ms: f64) {
     let compiled = modules(scope).without_form.take();
     let Some(base) = modules(scope).base.clone() else {
@@ -261,7 +274,8 @@ pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32, cpu_ms: 
         if making.contains(&tenant) {
             return;
         }
-        making.push(tenant);
+        // Under a lock that all runs share.
+        malloc::uncounted(|| making.push(tenant));
     }
     for (text, module) in compiled {
         if !text.wants_form(&base) {
@@ -388,8 +402,15 @@ pub(crate) fn import<'s>(
             }
             resolver.reject(scope, thrown)?;
         }
-        // V8 goes on with the termination.
-        Err(_) => return None,
+        // V8 goes on with the termination. If it has not seen the order to stop yet, it needs an
+        // exception until then: it takes one for granted when we return nothing.
+        Err(_) => {
+            if !scope.is_execution_terminating() {
+                let nothing = v8::undefined(scope).into();
+                scope.throw_exception(nothing);
+            }
+            return None;
+        }
     }
     Some(resolver.get_promise(scope))
 }
@@ -537,13 +558,14 @@ mod tests {
     use isotape_protocol::Violation;
 
     use super::*;
+    use crate::lost::Lost;
     use crate::{Outlet, Program};
 
     struct End(mpsc::Sender<Vec<u8>>);
 
     impl Outlet for End {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
-        fn leaving(&self) {}
+        fn leaving(&self, _: Lost) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
         }
