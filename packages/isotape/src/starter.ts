@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
@@ -20,6 +21,9 @@ const NAME = "process that starts the workers";
 /** The pipes of a worker. The service has the other ends. */
 export type PipeName = "stdin" | "stdout" | "stderr";
 const PIPES = 3;
+const NO_ROOM = "The service could not open its pipes. It may have too many files open (`ulimit -n`).";
+/** What the rest of the service may open between the order for a worker and its pipes. */
+const ROOM_FOR_OTHERS = 8;
 
 /** Who asked for a worker. Hears nothing before `start` has returned, and nothing after `ended` or `failed`. */
 export interface Asker {
@@ -68,7 +72,7 @@ export class Starter {
     this.#program = program;
   }
 
-  /** Costs one write. Only the first one starts a process here, and that may throw. */
+  /** Costs one write, and on macOS a look whether there is room for its pipes. Only the first one starts a process here. May throw. */
   start(whom: Whom, asker: Asker): Asked {
     if (this.#process?.takesOrders !== true) this.#process = new StarterProcess(this.#binary, this.#program);
     return this.#process.start(whom, asker);
@@ -142,6 +146,12 @@ class StarterProcess {
   }
 
   start(whom: Whom, asker: Asker): Asked {
+    // On Linux Node says so if it cannot take a pipe, and only that worker is lost. On macOS it closes the socket, which
+    // ends the starter and all its workers. So there nothing is asked for that would not fit.
+    if (process.platform === "darwin") {
+      const missing = [...this.#askers.values()].reduce((sum, { pipes }) => sum + PIPES - pipes, PIPES);
+      assertRoom(missing + ROOM_FOR_OTHERS);
+    }
     const number = ++this.#last;
     const entry: Entry = { asker, pid: undefined, pipes: 0 };
     this.#askers.set(number, entry);
@@ -189,7 +199,7 @@ class StarterProcess {
       const { ended, code, signal, memory } = message;
       const { asker, pipes } = this.#take(ended);
       if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : outOfControl(memory));
-      asker.failed("The service could not open its pipes. It may have too many files open (`ulimit -n`).", undefined);
+      asker.failed(NO_ROOM, undefined);
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
@@ -239,6 +249,19 @@ class StarterProcess {
     this.#gone.resolve();
     // Each by itself: one may call a hook of the service that throws.
     for (const { asker } of askers) process.nextTick(() => asker.failed(reason, this.#unavailable));
+  }
+}
+
+/** Throws if this process cannot have so many files more. Nothing but trying says so. */
+function assertRoom(files: number): void {
+  const open: number[] = [];
+  try {
+    while (open.length < files) open.push(openSync("/dev/null", "r"));
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    throw code === "EMFILE" || code === "ENFILE" ? new Error(NO_ROOM) : error;
+  } finally {
+    for (const file of open) closeSync(file);
   }
 }
 

@@ -252,6 +252,37 @@ test("the worker processes end with the service, also one with a program in a lo
   await until(() => !ids.some(isKnown));
 });
 
+test("the workers end with the service, not later with programs it has started at the same time", time, async () => {
+  // Such a program would keep the service's end of a pipe open if it got a copy.
+  const script = `
+    import { spawn } from "node:child_process";
+    import { Isotape } from "isotape";
+    import { starters, workers } from "./processes.ts";
+    const other = () => spawn("/bin/sleep", ["40"], { stdio: "ignore", detached: true });
+    const isotape = new Isotape();
+    other();
+    const runs = ["a", "b", "c"].map((tenant) => (other(), isotape.run({ tenant, code: "export default 1" })));
+    other();
+    await Promise.all(runs);
+    void isotape.run({ tenant: "a", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
+    other();
+    setTimeout(() => console.log([...starters(), ...workers()].join()), 200);
+  `;
+  const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: import.meta.dirname,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const [line] = (await once(service.stdout, "data")) as [Buffer];
+  const ids = line.toString().trim().split(",").map(Number);
+  // One may have been started ahead.
+  assert.ok(ids.length >= 4);
+  const at = performance.now();
+  service.kill("SIGKILL");
+  await until(() => !ids.some(isKnown));
+  // The others still run.
+  assert.ok(performance.now() - at < 20_000);
+});
+
 const lost = "The process that starts the workers ended with signal SIGKILL.";
 
 test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", time, async (t) => {

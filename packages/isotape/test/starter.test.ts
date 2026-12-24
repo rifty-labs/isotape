@@ -231,26 +231,35 @@ test("a service with too many files open is told so, and goes on when it has clo
     import { Isotape } from "isotape";
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
+    // One that is there goes on.
+    const begun = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const code = "export default (_, host) => host.wait()";
+    const beside = isotape.run({ tenant: "a", code, host: { wait: () => (begun.resolve(), answer.promise) } });
+    await begun.promise;
     const open = [];
     try {
       for (;;) open.push(openSync("/dev/null"));
     } catch {}
-    const error = await isotape.run({ tenant: "b", code: "export default 1" }).catch((error) => error);
+    // One tenant may get the process that was started ahead.
+    let error;
+    for (let i = 0; i < 3 && error?.code === undefined; i++) {
+      error = await isotape.run({ tenant: \`new \${i}\`, code: "export default 1" }).catch((error) => error);
+    }
     open.forEach((file) => closeSync(file));
     const { status } = await isotape.run({ tenant: "b", code: "export default 1" });
+    answer.resolve();
+    const there = await beside;
     await isotape.close();
-    console.log(JSON.stringify([error.code, error.message, status]));
+    console.log(JSON.stringify([error.code, error.message, status, there.status]));
   `;
   const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
   const { stdout, stderr } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
   assert.equal(stderr, "");
   assert.deepEqual(JSON.parse(stdout), [
     "ISOTAPE_WORKER_START_FAILED",
-    // On macOS Node closes the socket to the starter then, and that ends it.
-    process.platform === "darwin"
-      ? "A worker process could not start. The process that starts the workers ended with exit code 1. Its last line: " +
-        "isotape: the worker process ends: the service closed its socket. It may have too many files open (`ulimit -n`)"
-      : "A worker process could not start. The service could not open its pipes. It may have too many files open (`ulimit -n`).",
+    "A worker process could not start. The service could not open its pipes. It may have too many files open (`ulimit -n`).",
+    "ok",
     "ok",
   ]);
 });

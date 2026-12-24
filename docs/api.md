@@ -802,9 +802,10 @@ network, new programs, reading or signalling other processes. It is weaker in th
   [`limits`](#limits) for that, and let them stay well below half of the machine. A process can have more for a
   moment, and many processes together can have more than the machine has. On Linux nobody looks yet:
   there only a limit of the container holds, if you set one.
-- **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), Node closes
-  its connection to the starter. All worker processes of that `Isotape` end then, and their runs resolve `'lost'`; the
-  reason names the limit. On Linux only the new one fails.
+- **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
+  process fails to start, as on Linux. isotape has to try that ahead here, because Node would close its connection to the
+  starter otherwise. If other code of yours takes the last files in the milliseconds after that, it does, and all worker
+  processes of that `Isotape` end: their runs resolve `'lost'`, and the reason names the limit.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
@@ -974,7 +975,8 @@ also compiles one short script of isotape's.
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
 
-A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. Only
+A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
+macOS it also opens and closes `/dev/null` 11 times or a little more before each start, see [macOS](#macos). Only
 the starter itself is a process your service starts. For the three pipes of a worker, Node reads three times and
 writes a short answer to each. A run in a process that is
 there costs none of this.

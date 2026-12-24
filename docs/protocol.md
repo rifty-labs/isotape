@@ -212,7 +212,7 @@ the service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket",
 way one Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are
 Node's own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could
 not take one, for want of descriptors, the worker is killed. On macOS Node closes the whole socket then, and the starter
-ends, with all workers.
+ends, with all workers. So the service tries there before each start whether it can open as many files, and 8 more.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
 `"memory":bytes` too if the starter killed the worker for having that much.
