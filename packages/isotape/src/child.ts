@@ -223,8 +223,8 @@ export class Child {
     if (this.#unavailable?.what === "sandbox") {
       return new IsotapeError(
         "ISOTAPE_SANDBOX_UNAVAILABLE",
-        `The operating system refused the sandbox: ${printable(this.#unavailable.message)}. ` +
-          "Allow this for your service. isotape runs no program without the sandbox.",
+        // Whole: what to do comes last in it, and is not the same on every system.
+        `isotape runs no program without its sandbox. The worker process said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
       );
     }
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);
