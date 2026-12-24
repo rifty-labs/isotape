@@ -523,7 +523,8 @@ On top of that:
   the core may close it.
 
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
-all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
+all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
+each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
