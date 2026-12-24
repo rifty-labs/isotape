@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::Identity;
 use crate::machine::{ask, command};
 use crate::programs::Programs;
-use crate::scenarios::{Measure, Scenario};
+use crate::scenarios::{Measure, PAUSE, Scenario};
 use crate::stats::median;
 use crate::sys;
 
@@ -152,7 +153,12 @@ pub fn launch(
         }
         let mut engines: Vec<Engine> = engines.into_iter().flatten().collect();
         for side in turns {
-            let taken = engines[side].samples(plan.per_turn + 1)?;
+            let engine = &mut engines[side];
+            let taken = if let Measure::RunAfterPause = scenario.measure {
+                engine.samples_after_pauses(plan.per_turn + 1)?
+            } else {
+                engine.samples(plan.per_turn + 1)?
+            };
             samples[side].extend_from_slice(&taken[1..]);
         }
         for (mut engine, identity) in engines.into_iter().zip(&mut identities) {
@@ -285,6 +291,16 @@ impl Engine {
         } else {
             Err(format!("{} gave a wrong number of samples", self.name))
         }
+    }
+
+    /// Its process has nothing to do in the pauses, whatever engine it is.
+    fn samples_after_pauses(&mut self, count: usize) -> Result<Vec<f64>, String> {
+        let mut samples = Vec::with_capacity(count);
+        for _ in 0..count {
+            thread::sleep(PAUSE);
+            samples.extend(self.samples(1)?);
+        }
+        Ok(samples)
     }
 
     /// The nanoseconds up to the end of the first run, since `started` of [`sys::now`]: just before this engine

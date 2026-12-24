@@ -14,7 +14,7 @@ import type { RunOptions } from "../../../packages/isotape/src/types.ts";
 
 /** What this needs of `Scenario` in `scenarios.rs`. */
 interface Scenario {
-  readonly measure: "run" | "new_process" | { readonly per_operation: { readonly count: number; readonly without: Program } };
+  readonly measure: "run" | "run_after_pause" | "new_process" | { readonly per_operation: { readonly count: number; readonly without: Program } };
   readonly snapshot: string | null;
   readonly is_known: boolean;
   readonly shared_bytes: { readonly len: number } | null;
@@ -79,7 +79,7 @@ async function timeFirst(): Promise<number> {
 let withoutFirst = false;
 
 async function sample(): Promise<number> {
-  if (measure === "run") return time(pool, scenario.program);
+  if (measure === "run" || measure === "run_after_pause") return time(pool, scenario.program);
   if (measure === "new_process") return timeFirst();
   const { count, without } = measure.per_operation;
   withoutFirst = !withoutFirst;
