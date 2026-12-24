@@ -578,7 +578,8 @@ scenes! {
             panic!("it was taken");
         };
         assert_eq!(left, 168 * MIB);
-        assert!((250 * MIB..270 * MIB).contains(&asked), "{asked}");
+        // Less where the pages of the system are larger: 16 KiB on a Mac, and each array fills its last one.
+        assert!((240 * MIB..270 * MIB).contains(&asked), "{asked}");
         let [large, small] = others;
         small.go(calls[1]);
         assert_eq!(small.end(), ended("1"));

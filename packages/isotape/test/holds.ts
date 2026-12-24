@@ -281,7 +281,11 @@ export function broken(pool: Pool): string[] {
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
-  const isAsked = [...turns.tenants.values()].some(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
+  // One whose runs have half of what all processes may have waits for its own, also for those in processes that take no more.
+  const mostOfOne = state.options.shared && maxProcesses < maxRuns ? (maxProcesses * HEAP_MIB) / 2 : Infinity;
+  const isAsked = [...turns.tenants.values()].some(({ next, running, heapMiB }) => {
+    return next !== undefined && running < maxRunsPerTenant && (heapMiB === 0 || heapMiB + shareOf(next) <= mostOfOne);
+  });
   must(taking + spares > 0 || placed.size >= maxRuns || !isAsked, "all processes take no more runs, and one waits for them");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
