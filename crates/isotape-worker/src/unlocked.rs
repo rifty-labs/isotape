@@ -11,9 +11,7 @@ mod outbox;
 mod serve;
 mod starter;
 
-use std::os::fd::BorrowedFd;
-
-use isotape_sandbox::Unavailable;
+use isotape_sandbox::{Closed, Unavailable};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,9 +29,9 @@ fn main() {
 /// # Safety
 ///
 /// That of [`isotape_sandbox::lock_down`].
-unsafe fn lock_if_there_is_one(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+unsafe fn lock_if_there_is_one(closed: Closed) -> Result<(), Unavailable> {
     // SAFETY: the caller promises the same.
-    match unsafe { isotape_sandbox::lock_down(keep) } {
+    match unsafe { isotape_sandbox::lock_down(closed) } {
         Err(Unavailable::Platform) => {
             eprintln!(
                 "isotape: THIS WORKER HAS NO SANDBOX. It is only for isotape's own tests: never give \
@@ -50,9 +48,9 @@ unsafe fn lock_if_there_is_one(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailabl
 /// # Safety
 ///
 /// That of [`isotape_sandbox::lock_starter`].
-unsafe fn starter_lock_if_there_is_one(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+unsafe fn starter_lock_if_there_is_one(closed: Closed) -> Result<(), Unavailable> {
     // SAFETY: the caller promises the same.
-    match unsafe { isotape_sandbox::lock_starter(keep) } {
+    match unsafe { isotape_sandbox::lock_starter(closed) } {
         Err(Unavailable::Platform) => Ok(()),
         done => done,
     }

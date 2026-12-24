@@ -941,6 +941,8 @@ test("a setup is refused if a listener to its promise closes the pool", time, as
 test("a run refused because its environment was released in the middle of the call does not listen any more", time, async (t) => {
   const { isotape, run } = open(t);
   const environment = await isotape.prepare({ trustedCode: "" });
+  // Not `workers()`: the process of the setup may still be ending.
+  const started = spawns(t);
   const { signal } = new AbortController();
   const listen = signal.addEventListener.bind(signal);
   signal.addEventListener = (...args: Parameters<typeof listen>) => {
@@ -949,6 +951,6 @@ test("a run refused because its environment was released in the middle of the ca
   };
   await assert.rejects(run("a", { environment, signal }), { code: "ISOTAPE_RELEASED" });
   assert.equal(getEventListeners(signal, "abort").length, 0);
-  assert.deepEqual(workers(), []);
+  assert.equal(started.count, 0);
   await isotape.close();
 });

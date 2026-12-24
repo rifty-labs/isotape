@@ -179,7 +179,11 @@ export function copyOf(text: string): string {
 /** Not only of a `ValueError`: a getter of the service at an array index can throw what it likes. */
 export function cannotCross(what: string, error: unknown): IsotapeError {
   const code = "ISOTAPE_VALUE_CANNOT_CROSS";
-  if (error instanceof ValueError || error instanceof IsotapeError) return new IsotapeError(code, `${what} ${error.message}`);
+  try {
+    if (error instanceof ValueError || error instanceof IsotapeError) return new IsotapeError(code, `${what} ${error.message}`);
+  } catch {
+    // Not even that can be read. Nobody waits for an error from here, so it would end the service.
+  }
   return new IsotapeError(code, `${what} Reading it failed; \`cause\` has the error.`, { cause: error });
 }
 

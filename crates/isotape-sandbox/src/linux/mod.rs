@@ -5,29 +5,63 @@ mod names;
 mod report;
 
 use std::ffi::{c_char, c_int, c_long};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
 use crate::Unavailable;
 
+/// See [`crate::close_inherited`].
+pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+    let status = fs::read("/proc/self/status").map_err(Unavailable::Proc)?;
+    // Not all of it is UTF-8: the kernel cuts the name of the process anywhere.
+    let number = |name: &str| -> Result<RawFd, Unavailable> {
+        status
+            .split(|byte| *byte == b'\n')
+            .find_map(|line| line.strip_prefix(name.as_bytes())?.strip_prefix(b":"))
+            .and_then(|number| str::from_utf8(number).ok()?.trim().parse().ok())
+            .ok_or_else(|| {
+                let error = format!("/proc/self/status does not say {name}");
+                Unavailable::Proc(io::Error::new(io::ErrorKind::InvalidData, error))
+            })
+    };
+    // Another one may have a file open right now, and closes that number later, whoever has it then.
+    if number("Threads")? != 1 {
+        return Err(Unavailable::NotAlone);
+    }
+    // The size of the table is above every number in use.
+    let size = number("FDSize")?;
+
+    let mut kept: Vec<RawFd> = keep.iter().map(AsRawFd::as_raw_fd).collect();
+    kept.sort_unstable();
+    let mut first = 0;
+    for next in kept.into_iter().chain([size]) {
+        if first < next {
+            // SAFETY: the caller promises that nobody needs these descriptors.
+            unsafe { close_range(first..next) };
+        }
+        first = next + 1;
+    }
+    Ok(())
+}
+
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
     // SAFETY: the contract is the same.
-    unsafe { lock(keep, false) }
+    unsafe { lock(false) }
 }
 
 /// See [`crate::lock_starter`].
-pub(crate) unsafe fn lock_starter(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
     // SAFETY: the contract is the same.
-    unsafe { lock(keep, true) }
+    unsafe { lock(true) }
 }
 
 /// # Safety
 ///
 /// See [`crate::lock_down`].
-unsafe fn lock(keep: &[BorrowedFd<'_>], is_starter: bool) -> Result<(), Unavailable> {
+unsafe fn lock(is_starter: bool) -> Result<(), Unavailable> {
     let failed = |what| move |error| Unavailable::Setting { what, error };
 
     // Through the thread that asks for it the kernel ties the process to its parent, below.
@@ -45,9 +79,8 @@ unsafe fn lock(keep: &[BorrowedFd<'_>], is_starter: bool) -> Result<(), Unavaila
         set(libc::PR_SET_PDEATHSIG, libc::SIGKILL).map_err(failed("PR_SET_PDEATHSIG"))?;
     }
 
-    // What needs files is read before the filter, and used after it.
+    // Needs a file, so it comes before the filter.
     let environment = environment().map_err(Unavailable::Proc)?;
-    let status = File::open("/proc/self/status").map_err(Unavailable::Proc)?;
 
     // The filter of the starter answers with errors, and sends no signal.
     if !is_starter {
@@ -62,8 +95,7 @@ unsafe fn lock(keep: &[BorrowedFd<'_>], is_starter: bool) -> Result<(), Unavaila
 
     // SAFETY: the caller promises that nobody else uses the environment.
     unsafe { erase(environment) };
-    // SAFETY: the caller promises that nobody else uses the other descriptors.
-    unsafe { close_all_but(keep, status) }.map_err(Unavailable::Proc)
+    Ok(())
 }
 
 fn set(option: c_int, value: c_int) -> io::Result<()> {
@@ -81,39 +113,6 @@ fn set(option: c_int, value: c_int) -> io::Result<()> {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
-}
-
-/// Has to run under the filter. V8's threads look into a few files when they start, which may
-/// be now. Under the filter none of them can get the number of a descriptor we just closed. One
-/// that is in the middle of opening a file gets it after we looked, and closes it itself.
-///
-/// # Safety
-///
-/// Nobody else needs a descriptor that is not in `keep`.
-unsafe fn close_all_but(keep: &[BorrowedFd<'_>], mut status: File) -> io::Result<()> {
-    // The size of the table is above every number in use. The kernel writes it when it is
-    // read, not when the file is opened.
-    let mut text = [0; 4096];
-    let len = status.read(&mut text)?;
-    // Not all of it is UTF-8: the kernel cuts the name of the process anywhere.
-    let size: RawFd = text[..len]
-        .split(|byte| *byte == b'\n')
-        .find_map(|line| line.strip_prefix(b"FDSize:"))
-        .and_then(|size| str::from_utf8(size).ok()?.trim().parse().ok())
-        .ok_or_else(|| invalid("/proc/self/status does not say how many descriptors there are"))?;
-    drop(status);
-
-    let mut kept: Vec<RawFd> = keep.iter().map(AsRawFd::as_raw_fd).collect();
-    kept.sort_unstable();
-    let mut first = 0;
-    for next in kept.into_iter().chain([size]) {
-        if first < next {
-            // SAFETY: by the contract of this function nobody needs these descriptors.
-            unsafe { close_range(first..next) };
-        }
-        first = next + 1;
-    }
-    Ok(())
 }
 
 /// # Safety
