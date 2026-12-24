@@ -11,7 +11,29 @@ Use it when your customers write functions for your product, or when an AI agent
 run. Such code may loop forever, eat all memory, or try to read what is not its own. Your service has to
 survive that and still answer quickly.
 
+## Install
+
+```sh
+npm install isotape
+```
+
+(Not yet: nothing is published.) It needs one of
+
+- **Linux on x64** with glibc 2.28 and kernel 4.18 or newer: Debian 10, Ubuntu 20.04, RHEL 8 and what came after them.
+  Alpine has another C library and does not work, with `gcompat` neither. Docker's default settings are enough;
+- **macOS 15.8** or newer on Apple silicon;
+
+and Node 24 from 24.14.1 on, or 25.8.2 or newer. With an older Node a program can choose strings that make your
+service slow (CVE-2025-27209, CVE-2026-21717).
+
+There is no compiler, no install script and no download but from your registry. The worker comes in a package of its own
+for each system. It takes about 50 MB: 40 for V8, the JavaScript engine of Chrome and Node, 11 for its tables of languages
+and time zones, and 1 for isotape itself. These are optional packages, so do not install with `--omit=optional`; and if
+you bundle your service, leave `isotape` out of the bundle.
+
 ## A first program
+
+Save this as `first-program.mjs` and run `node first-program.mjs`:
 
 ```ts
 import { Isotape } from 'isotape';

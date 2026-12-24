@@ -201,6 +201,12 @@ impl Outbox {
         }
     }
 
+    /// Whether all that was sent is in the pipe.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     fn wait_for_room(&self) {
         let mut pipe = libc::pollfd {
             fd: self.pipe.as_raw_fd(),

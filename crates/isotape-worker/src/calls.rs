@@ -208,6 +208,7 @@ impl Late {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::collections::HashMap;
     use std::fs::File;
     use std::io::Read;
     use std::os::fd::FromRawFd;
@@ -297,7 +298,7 @@ mod tests {
         let end = vec![(CALL, 102), (CALL, 103), (ENDED, 9)];
         assert_eq!(writes(&mut pipe), [vec![(CALL, 101)], end]);
 
-        // A thread that was given up may still get here.
+        // A thread that is late may still get here.
         (104..=106).for_each(call);
         line.waits();
         assert!(writes(&mut pipe).is_empty(), "nothing comes after the end");
@@ -320,7 +321,7 @@ mod tests {
         assert_eq!(writes(&mut pipe), [together]);
     }
 
-    /// The thread of a run that was given up may still call, and what went along with the end is not
+    /// The thread of a run whose end was said may still call, and what went along with the end is not
     /// sent again then.
     #[test]
     fn a_call_after_the_end_sends_nothing() {
@@ -370,37 +371,42 @@ mod tests {
             lost.0.late();
             call(&lost, 7);
             lost.waits();
-            call(&other, 4);
-            other.0.late();
-            other.ended(vec![9]);
-            // Messages with one id keep their order, so a call after the end would come before this.
-            Line(Arc::new(Calls::new(worker, RUN))).ended(vec![10]);
             // The message that it is leaving is never written by who sends it.
             thread::spawn(|| worker.outbox.write_out());
 
-            let mut room = [0; 4096];
-            let mut seen = Vec::new();
-            while !(seen.contains(&(ENDED, RUN, 10)) && seen.contains(&(ENDED, OTHER, 9))) {
-                let Ok(length) = pipe.read(&mut room) else {
-                    thread::yield_now();
-                    continue;
-                };
-                let mut reader = FrameReader::new(&room[..length]);
-                while let Some(header) = reader.next_frame().unwrap() {
-                    let body = reader.body(header, u32::MAX).unwrap().unwrap();
-                    seen.push((header.kind, header.id, body.first().copied().unwrap_or(0)));
+            // For each id the kinds and first bytes of its messages so far.
+            let mut seen: HashMap<u32, Vec<(u16, u8)>> = HashMap::new();
+            let mut read = || loop {
+                // Never waits for the writer without reading: a pipe can be as small as two writes.
+                let is_all = worker.outbox.is_empty();
+                let mut room = [0; 4096];
+                while let Ok(length) = pipe.read(&mut room) {
+                    let mut reader = FrameReader::new(&room[..length]);
+                    while let Some(header) = reader.next_frame().unwrap() {
+                        let body = reader.body(header, u32::MAX).unwrap().unwrap();
+                        let message = (header.kind, body.first().copied().unwrap_or(0));
+                        seen.entry(header.id).or_default().push(message);
+                    }
                 }
-            }
-            let of = |run| {
-                let of_run = seen.iter().filter(|(_, id, _)| *id == run);
-                of_run.map(|&(kind, _, first)| (kind, first)).collect()
+                if is_all {
+                    return seen.clone();
+                }
+                thread::yield_now();
             };
-            let lost: Vec<_> = of(RUN);
             let calls = [(CALL, 1), (CALL, 2), (CALL, 3)];
-            assert_eq!(lost, [&calls[..], &[(ENDED, 9), (ENDED, 10)]].concat());
-            let other: Vec<_> = of(OTHER);
-            assert_eq!(other, [&calls[..], &[(CALL, 4), (ENDED, 9)]].concat());
-            assert_eq!(of(0), [(LEAVING, 0)]);
+            call(&other, 4);
+            other.0.late();
+            let before_the_end = [&calls[..], &[(CALL, 4)]].concat();
+            assert_eq!(read()[&OTHER], before_the_end, "without waiting for more");
+
+            other.ended(vec![9]);
+            // Messages with one id keep their order, so a call after the end would come before this.
+            Line(Arc::new(Calls::new(worker, RUN))).ended(vec![10]);
+            let seen = read();
+            let ends = [(ENDED, 9), (ENDED, 10)];
+            assert_eq!(seen[&RUN], [&calls[..], &ends].concat());
+            assert_eq!(seen[&OTHER], [&before_the_end[..], &ends[..1]].concat());
+            assert_eq!(seen[&0], [(LEAVING, 0)]);
         }
     }
 }
