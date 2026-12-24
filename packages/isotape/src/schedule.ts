@@ -43,8 +43,9 @@ export interface Place {
   /** What they take of its heap, as `heapOf` has it. */
   readonly heapMiB: number;
   /**
-   * Whether it had no room for a run, and none of its runs has ended since. Its programs have more than they count with
-   * here: those with many arrays of some 100 KiB can take twice their limit, and only the worker sees that.
+   * Whether the last run that left it had found no room there. Its programs have more than they count with here: those with
+   * many arrays of some 100 KiB can take twice their limit. Only the worker sees that, and nobody hears when they have it no
+   * more. So this says where to go last, and is never a reason to wait.
    */
   readonly isFull: boolean;
   /** How many it was ever given. */
@@ -312,9 +313,12 @@ export function handedBack({ handed, neverUp }: Work): number {
   return handed - neverUp;
 }
 
-/** Whether that is so often that it gets one of its own. */
-function needsOwn(run: Work): boolean {
-  return handedBack(run) >= MOST_HANDED_BACK;
+/**
+ * Whether that is so often that it gets one of its own. If a tenant has its own processes, there is no other to ask than
+ * the one that had no room. That may be so for as long as a program goes on, so once is enough then.
+ */
+function needsOwn(run: Work, { shared }: Rules): boolean {
+  return handedBack(run) >= MOST_HANDED_BACK || (run.foundNoRoom && !shared);
 }
 
 /**
@@ -338,8 +342,10 @@ function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R,
  * - A process that is leaving takes nobody's place, see `mostProcesses`. That goes for the one of a run that gets its own
  *   as well, so such a run only waits for its turn.
  * - In processes of all a run goes to the oldest that has room, so later ones become idle and end. If none has, it gets one
- *   more. If there may be no more, it waits until one has room, and those behind it go on: but see `isDue`. One that was
- *   sent away for want of room does not wait again, and gets one of its own.
+ *   more. If there may be no more, it asks in the oldest that `isFull` and has room as far as is known here. If there is
+ *   none either, it waits until one has room, and those behind it go on: but see `isDue`. One that was sent away for want of
+ *   room does neither, and gets one of its own. So a program that has more than it counts with costs each run of others
+ *   one vain way at most, and keeps none waiting.
  *
  * Or a process is to be kept from now on, and then all is to be decided again.
  *
@@ -362,8 +368,9 @@ export function nextStep<R extends Work, P extends Place>(
   for (const tenant of waiting.line) {
     if (tenant.running >= rules.maxRunsPerTenant) continue;
     const next = tenant.next!;
-    const isAlone = needsOwn(next) || (waiting.marked.size > 0 && waiting.marked.has(tenant.number));
+    const isAlone = needsOwn(next, rules) || (waiting.marked.size > 0 && waiting.marked.has(tenant.number));
     const isAmongAll = rules.shared && !isAlone;
+    let full: P | undefined;
     if (isAmongAll) {
       const heapMiB = heapOf(next);
       // Nothing to add up with the default options, or if none of its runs is at work.
@@ -372,8 +379,9 @@ export function nextStep<R extends Work, P extends Place>(
         if (has > 0 && has + heapMiB > mostHeapMiB) continue;
       }
       const process = heapMiB < tooMuch || waiting.kept?.tenant === tenant ? withRoom(waiting, tenant, heapMiB) : undefined;
-      if (process !== undefined) return { tenant, process, isAlone, instead: undefined };
-      tooMuch = Math.min(tooMuch, heapMiB);
+      if (process === undefined) tooMuch = Math.min(tooMuch, heapMiB);
+      else if (process.isFull) full = process;
+      else return { tenant, process, isAlone, instead: undefined };
     } else if (!isAlone) {
       const process = waiting.open.get(tenant.name)?.[0];
       if (process !== undefined) {
@@ -387,7 +395,9 @@ export function nextStep<R extends Work, P extends Place>(
     if (isAlone ? room.mayGrow : room.hasPlace) return { ...step, instead: undefined };
     if (room.ending !== undefined && (isAlone || room.mayTake)) return { ...step, instead: room.ending };
     if (isAmongAll) {
-      if (next.foundNoRoom && (room.mayGrow || room.ending !== undefined)) {
+      if (!next.foundNoRoom) {
+        if (full !== undefined) return { ...step, process: full, instead: undefined };
+      } else if (room.mayGrow || room.ending !== undefined) {
         return { ...step, isAlone: true, instead: room.mayGrow ? undefined : room.ending };
       }
       if (isDue(rules, waiting, tenant)) return { keep: { tenant, process: firstWithRoom(waiting, heapOf(next)) } };
@@ -414,12 +424,15 @@ function heapIn<R, P extends Place>({ open }: Waiting<R, P>, { name }: Tenant<R>
   return heapMiB;
 }
 
-/** The oldest process of all that has room for the next run of this tenant. Mostly the first. */
+/** The oldest process of all that has room for the next run of this tenant, mostly the first. One that `isFull` only if no other has. */
 function withRoom<R, P extends Place>({ open, kept }: Waiting<R, P>, tenant: Tenant<R>, heapMiB: number): P | undefined {
+  let full: P | undefined;
   for (const process of open.get(ALL) ?? []) {
-    if (hasRoom(process, heapMiB) && (kept?.process !== process || kept.tenant === tenant)) return process;
+    if (!hasRoom(process, heapMiB) || (kept?.process === process && kept.tenant !== tenant)) continue;
+    if (!process.isFull) return process;
+    full ??= process;
   }
-  return undefined;
+  return full;
 }
 
 /** The process of all that has so much room first, as far as anybody knows. There is one: an empty one has room for any run. */
@@ -427,12 +440,10 @@ function firstWithRoom<P extends Place>({ open }: { readonly open: Waiting<unkno
   let first: { readonly process: P; readonly at: number } | undefined;
   for (const process of open.get(ALL)!) {
     let has = process.heapMiB;
-    let { isFull } = process;
     let at = 0;
     for (const run of [...process.runs].sort((a, b) => overBy(a) - overBy(b))) {
-      if (!isFull && has + heapMiB <= HEAP_MIB) break;
+      if (has + heapMiB <= HEAP_MIB) break;
       has -= heapOf(run);
-      isFull = false;
       // Nobody knows yet when those end that begin when it is ready.
       at = process.isReady ? overBy(run) : Infinity;
     }
@@ -456,7 +467,7 @@ function besideFirst<R extends Work, P extends Place>(
   for (const process of promised) {
     if (!isStarting(process) || process.taken >= rules.maxRunsPerTenant) continue;
     const tenant = tenants.get(process.domain);
-    if (tenant?.next === undefined || needsOwn(tenant.next) || tenant.running >= rules.maxRunsPerTenant) continue;
+    if (tenant?.next === undefined || needsOwn(tenant.next, rules) || tenant.running >= rules.maxRunsPerTenant) continue;
     if (!hasRoom(process, heapOf(tenant.next))) continue;
     if (first === undefined || tenant.turn < first.tenant.turn) first = { tenant, process, isAlone: false, instead: undefined };
   }
@@ -464,7 +475,7 @@ function besideFirst<R extends Work, P extends Place>(
 }
 
 function hasRoom(process: Place, heapMiB: number): boolean {
-  return !process.isFull && process.heapMiB + heapMiB <= HEAP_MIB;
+  return process.heapMiB + heapMiB <= HEAP_MIB;
 }
 
 /** Whether it has runs that begin when it is ready. Nobody knows yet when they end. */
@@ -534,7 +545,7 @@ function candidate<P extends Place>(rules: Rules, process: P, owner: Tenant<Work
   const { idle, isReady } = process;
   // It is idle and its tenant ahead only if that is at its maximum, with runs elsewhere or programs that did not stop. That
   // may take long.
-  const isAwaited = owner?.next !== undefined && !needsOwn(owner.next) && !(idle && owner.running >= rules.maxRunsPerTenant);
+  const isAwaited = owner?.next !== undefined && !needsOwn(owner.next, rules) && !(idle && owner.running >= rules.maxRunsPerTenant);
   // Before it is ready it does not even give back a run that was cancelled.
   return { process, turn: isAwaited ? owner.turn : Infinity, isIdle: idle, isReady, busyUntil: busyUntil(process) };
 }

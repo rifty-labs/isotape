@@ -133,9 +133,10 @@ for that program. The worker begins each run whose share is free, whichever came
 - V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
   waits 250 ms and then ends as "no room". If no program goes on, nobody else could have the pages, and it waits for them without that bound.
 
-Once a run was read, no program there gets more than its share if that is in the way of the run. The service takes a process that
-said "no room" for full until a run there has ended, and gives the run to another one, see `docs/api.md`, "Placement".
-After the second time, with "not begun" counted as well, that is a process that is given nothing else. There, or if no other run was in the
+Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
+another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do
+not wait: only the worker knows whether they have room. After the second time, with "not begun" counted as well, a run gets a process that
+is given nothing else, and after the first "no room" if all runs of the process are of one tenant. There, or if no other run was in the
 process for as long as this one, "no room" is `out-of-order`: a worker that a program owns could send a run around without end.
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its

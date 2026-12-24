@@ -207,10 +207,10 @@ for (const attack of ["no room", "no room after a call"]) {
   });
 }
 
-// With one process for all, whoever is sent away gets one of its own at once.
-for (const [maxProcesses, most] of [[1, 2], [64, 3]] as const) {
-  test(`a process that has no room for anybody, one of ${maxProcesses}: no run is given to more than ${most}`, time, async (t) => {
-    const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses }), starterOf("no room beside"));
+// Where there may be no other one, whoever is sent away gets one of its own at once. So it does if all are of one tenant.
+for (const [placement, maxProcesses, most] of [["shared-process", 1, 2], ["shared-process", 64, 3], ["process-per-tenant", 64, 2]] as const) {
+  test(`a process that has no room for anybody, one of ${maxProcesses} in \`${placement}\`: no run is given to more than ${most}`, time, async (t) => {
+    const pool = new Pool(readPoolOptions({ placement, maxProcesses, maxRunsPerTenant: 9 }), starterOf("no room beside"));
     const all = () => [...pool.state.processes];
     t.after(async () => {
       const closed = pool.close(true);
@@ -220,7 +220,7 @@ for (const [maxProcesses, most] of [[1, 2], [64, 3]] as const) {
     });
     const seen = watchSteps(t);
     const starts = t.mock.method(WorkerProcess.prototype, "start");
-    for (let i = 0; i < 9; i++) void pool.run(request({ tenant: `t${i}`, limits: { wallMs: 100_000 } }));
+    for (let i = 0; i < 9; i++) void pool.run(request({ tenant: placement === "shared-process" ? `t${i}` : "t", limits: { wallMs: 100_000 } }));
     // In each process one stays, so all have found one.
     await until(() => all().length === 9 && all().every(({ runs }) => [...runs].length === 1));
     const given = new Map<Run, number>();
@@ -230,7 +230,7 @@ for (const [maxProcesses, most] of [[1, 2], [64, 3]] as const) {
   });
 }
 
-test("a process without room for a run gets no other until one of its runs has ended", time, async (t) => {
+test("a process that had no room for a run is the last to be asked until one of its runs has ended", time, async (t) => {
   const { worker, run: first, owner } = lone(t, "no room after an end", { limits: { wallMs: 100_000 } });
   const heard: [Run, boolean][] = [];
   owner.freed = (process, run) => heard.push([run, process.isFull]);

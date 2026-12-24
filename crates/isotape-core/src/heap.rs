@@ -352,15 +352,16 @@ impl Claim {
                     break;
                 }
                 if !heap.has_ended(|turn| turn <= self.turn) && heap.has_running() {
+                    // What programs have beyond their shares they may keep, so nothing can come of a wait.
+                    if !has_share && !heap.has_ended(|_| true) {
+                        self.is_no_longer_awaited(&mut heap);
+                        return Err(Refused::NoRoom);
+                    }
                     let now = Instant::now();
                     let until = *until.get_or_insert(now + FREED_WITHIN);
-                    // What programs have beyond their shares they may keep.
-                    let is_hopeless = !has_share && !heap.has_ended(|_| true);
-                    if is_hopeless || until <= now {
+                    if until <= now {
                         self.is_no_longer_awaited(&mut heap);
-                        if !is_hopeless {
-                            counts::waited_in_vain();
-                        }
+                        counts::waited_in_vain();
                         return Err(Refused::NoRoom);
                     }
                     at_most = Some(until - now);
@@ -1274,6 +1275,9 @@ mod tests {
         assert!(!program.hold(program.addresses + PIECE));
         drop(room);
         assert_eq!(nobodys(), others);
+        let run = accepted(64 * MIB);
+        assert!(Room::ahead(0).is_none(), "a run waits for that room");
+        drop(run);
         assert!(program.hold(program.addresses + PIECE));
         assert!(Room::ahead(0).is_none(), "a program has some of it");
     }
@@ -1393,8 +1397,10 @@ mod tests {
         run.release();
         claim.release();
         // Now the isolate of that program is on its way out, so the next one waits for it.
+        assert!(is_half_free());
         let next = accepted(SHARED_HEAP_BYTES - program.addresses);
         assert!(!lock().has_running());
+        assert!(!is_half_free(), "it needs the rest");
         drop(program);
         assert_eq!(begins(&next), Ok(()));
         drop(next);

@@ -114,8 +114,8 @@ export interface IsotapeOptions {
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
   |---|---|---|---|
-  | nobody | 1, and those that are [worn out](#placement) until their runs have ended; with `'shared-process'` also one for each run of a tenant that has left the most in one of these | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
-  | one tenant | up to 9; with `'shared-process'` up to 33, all but 10 of them for about 10 seconds unless other tenants leave more than it, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
+  | nobody | 1, those that are [worn out](#placement) until their runs have ended, and one for each run that found [no room](#placement) beside programs with large strings and arrays; with `'shared-process'` also one for each run of a tenant that has left the most in a worn-out one | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+  | one tenant | up to 9; with `'shared-process'` up to 33, because runs of the others get their own while its programs take their room, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
   The programs that do not stop are gone [about 15 seconds](#limits) later, but a tenant can bring new ones. These are the highest
@@ -1295,10 +1295,15 @@ next `input`.
 - **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
-  quarter of a second first. That process gets no other run until one in it has ended. What becomes of the run:
+  quarter of a second first. What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
-    no place in `maxProcesses`. So what other tenants hold costs it no more than the start of two processes, one after the other.
-  - In the default placement all runs there are of its own tenant, and it waits until one of them has ended.
+    no place in `maxProcesses`. After the second time it gets one of its own in any case. So what other tenants hold costs it two such
+    ways at most, each with up to a quarter of a second, and the start of two processes.
+  - In the default placement it gets a process of its own at once.
+
+  The next runs go to other processes first. Where there is no other and may be none, they are sent to that one all the same: only
+  there it is known whether they have room, and small ones often do. So a program with large strings and arrays keeps nobody waiting for
+  its end, but each run beside it may cost you one more process for as long as it goes on.
 
   Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it came, see
   [limits](#limits). `usage.waitedMs` has all of this, and the run's own time limits begin after it.

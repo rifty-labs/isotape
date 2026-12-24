@@ -128,6 +128,8 @@ stay until its thread is back or its process has ended. To give programs the fil
 Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and the
 service cannot know. Runs used to wait in the worker for such a neighbour, one after the other, each for as long as those before
 it. Only the service knows of other processes, so the worker now hands the run back, and it goes on in another one. Refusing the
-neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. Cost: the start of
-up to two processes for a run that meets such neighbours, and one more outcome in the protocol. For pages that V8 frees
-late a run still waits a quarter of a second, a guess: `waits_in_vain` in the worker's counts says how often that was not enough.
+neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. That a process
+had no room is only a hint for the service: nobody tells it when the program needs the room no more, so a run that can go
+nowhere else asks there again and never waits. Cost: for a run that meets such neighbours up to two vain ways and the start of
+up to two processes, and one more outcome in the protocol. For pages that V8 frees late a run still waits a quarter of a second, a
+guess: our tests count how often that was not enough (`waits_in_vain`), and a service does not see it.

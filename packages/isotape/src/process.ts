@@ -364,7 +364,7 @@ export class WorkerProcess implements ChildOwner, Place {
       this.#child.session.forget(run.id);
       this.#releaseTexts(run);
       run.endUnstarted();
-      this.#free(run, this.#isFull);
+      this.#free(run);
       return;
     }
     const frames = this.#child.session.cancel(run.id);
@@ -597,7 +597,7 @@ export class WorkerProcess implements ChildOwner, Place {
     if (hadNoRoom && this.#lastBeside < run.nth) throw new ProtocolError("out-of-order");
     run.foundNoRoom ||= hadNoRoom;
     if (run.cancelled) run.endUnstarted();
-    this.#free(run, hadNoRoom || this.#isFull);
+    this.#free(run, hadNoRoom);
   }
 
   /** The thread of this run has ended after all, or will with the process. */
@@ -733,7 +733,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /**
    * Gives up the run's place. One that is not settled goes back to the queue, or is rejected if its input is lost. `isFull`:
-   * whether those that are left may have no room for another one.
+   * whether it found no room beside those that are left.
    */
   #free(run: Run, isFull = false): void {
     const isOver = run.settled;

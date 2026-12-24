@@ -249,26 +249,32 @@ for (const maxProcesses of [64, 1]) {
     assert.deepEqual(result.value, input);
     // The one of the neighbours, and then a new one.
     assert.deepEqual(started.tenants, ["c", "c"]);
-    assert.deepEqual([...started.processes].map(({ isForOne }) => isForOne), [false, maxProcesses === 1]);
+    const [full, next] = [...started.processes];
+    assert.deepEqual([full!.isForOne, next!.isForOne, full!.isFull], [false, maxProcesses === 1, true]);
+    // A small one has room beside them. Where it can have another process, it does not have to ask.
+    const small = run("d");
+    assert.deepEqual([started.tenants.length, [...full!.runs].length], [3, maxProcesses === 1 ? 3 : 2]);
+    assert.equal((await small).status, "ok");
     assert.equal(await Promise.race([...neighbours.map(({ result }) => result), "goes on"]), "goes on");
     for (const { end } of neighbours) end();
     for (const { result } of neighbours) assert.equal((await result).status, "ok");
   });
 }
 
-test("a run waits for one of its own tenant that wastes the heap, and has its room then", time, async (t) => {
+test("a run does not wait for one of its own tenant that wastes the heap, nor do those after it", time, async (t) => {
   const { run } = open(t);
   const others = [await wasteful(run, "a"), await wasteful(run, "a")];
   const started = starts(t);
-  const next = run("a", { limits: { heapMiB: 500 } });
-  await until(() => [...started.processes].some(({ isFull }) => isFull));
-  // Not even a small one: nobody knows how much room there is.
+  assert.equal((await run("a", { limits: { heapMiB: 500 } })).status, "ok");
+  const [full, own] = [...started.processes];
+  assert.deepEqual([started.tenants.length, full!.isFull, own!.isForOne], [2, true, true]);
+  // Nobody here knows how much room there is, so a small one asks.
   const small = run("a");
-  assert.equal(started.tenants.length, 1);
-  others[0]!.end();
-  assert.deepEqual([(await next).status, (await small).status, started.tenants.length, started.processes.size], ["ok", "ok", 3, 1]);
-  others[1]!.end();
-  assert.equal((await others[1]!.result).status, "ok");
+  assert.equal([...full!.runs].length, 3);
+  assert.equal((await small).status, "ok");
+  assert.equal(await Promise.race([...others.map(({ result }) => result), "goes on"]), "goes on");
+  for (const { end } of others) end();
+  for (const { result } of others) assert.equal((await result).status, "ok");
 });
 
 test("with one process for all, a tenant leaves room in it, and a run without room holds back nobody", time, async (t) => {
