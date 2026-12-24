@@ -238,8 +238,9 @@ test("in a shared process, a tenant whose programs do not stop, again and again,
     const beside = await held("neighbour");
     await until(() => workers().length === 1);
     const [lost] = workers();
-    // One is busy where V8 looks for no stop. The other fills its heap, and V8 collects garbage before it stops.
-    const deaf = run("hostile", { code: DEAF, limits: { wallMs: 100 } });
+    // One is busy where V8 looks for no stop. Its limit is processor time, or on a busy machine it could be stopped before it
+    // gets there. The other fills its heap, and V8 collects garbage before it stops.
+    const deaf = run("hostile", { code: DEAF, limits: { cpuMs: 100 } });
     const full = run("hostile", { code: "let all; while (true) all = [all]", limits: { heapMiB: 256 } });
     assert.equal((await deaf).status, "limit");
     // The next run goes on in another process, while the old one is still there for the run in it.
