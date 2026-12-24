@@ -337,8 +337,8 @@ fn what_a_program_has_taken_of_its_answers_is_said_once_it_is_much() {
             let Message::Taken(id, bytes) = service.next() else {
                 panic!("nothing is said after {} answers", i + 1);
             };
-            // Before the bytes stand the call, how it ended, a tag and the length.
-            assert_eq!((id, bytes), (run, 2 * ((1 << 20) + 1 + 1 + 1 + 3)));
+            // Before the bytes stand the call, how it ended, a tag and the length, 6 bytes, and zeros up to 8.
+            assert_eq!((id, bytes), (run, 2 * ((1 << 20) + 8)));
         }
     }
     let Message::Ended(id, _) = service.next() else {
