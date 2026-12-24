@@ -221,6 +221,7 @@ scenes! {
         assert!(!has_spare());
         assert_eq!(counts().isolates_ahead, before.isolates_ahead);
         end(has_it);
+        assert!(has_spare());
         let (ended, cost, _) = cost(run());
         ended.assert_value("2");
         assert_eq!(cost, FOUND_ONE);
