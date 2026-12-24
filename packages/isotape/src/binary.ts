@@ -1,19 +1,102 @@
-import { statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IsotapeError } from "./errors.ts";
 
-/** The worker's program file: of the two builds of this repository, the newer one. */
+export interface WorkerPackage {
+  /** The npm package with the worker for this system. */
+  readonly name: string;
+  /** The system in words, with the oldest version that works. */
+  readonly system: string;
+  /** What starts a program here. Without it the system says only that the worker, which is there, is not. */
+  readonly loader?: string;
+}
+
+/** The systems there is a worker for, as Node names them. */
+export const WORKER_PACKAGES: Readonly<Record<string, WorkerPackage>> = {
+  "linux-x64": {
+    name: "@isotape/linux-x64-gnu",
+    system: "linux-x64 with glibc 2.28 or newer",
+    loader: "/lib64/ld-linux-x86-64.so.2",
+  },
+  "darwin-arm64": { name: "@isotape/darwin-arm64", system: "darwin-arm64 (macOS 15.8 or newer)" },
+};
+
+/** The worker's program file. */
 export function workerBinary(): string {
-  const { platform, arch } = process;
-  if (!["linux-x64", "darwin-arm64"].includes(`${platform}-${arch}`)) {
-    throw new IsotapeError(
-      "ISOTAPE_UNSUPPORTED_PLATFORM",
-      `There is no isotape worker for ${platform}-${arch}. Supported: linux-x64 with glibc, darwin-arm64 (macOS 15.8 or newer).`,
-    );
-  }
+  const system = `${process.platform}-${process.arch}`;
+  const worker = WORKER_PACKAGES[system];
+  if (worker === undefined) throw unsupported(`There is no isotape worker for ${system}.`, HINTS[system]);
+  // Node runs no TypeScript from node_modules. So this is a checkout of the repository, or else the package.
+  return import.meta.url.endsWith(".ts") ? builtHere() : installed(worker, import.meta.url);
+}
+
+/** Of the two builds of this repository, the newer one. */
+function builtHere(): string {
   const [debug, release] = ["debug", "release"].map((build) => {
     const file = fileURLToPath(new URL(`../../../target/${build}/isotape-worker`, import.meta.url));
     return { file, built: statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0 };
   }) as [{ file: string; built: number }, { file: string; built: number }];
   return release.built > debug.built ? release.file : debug.file;
+}
+
+/** The worker of the platform package that belongs to the isotape package in which `from`, a module, lies. */
+export function installed(worker: WorkerPackage, from: string): string {
+  const { name, loader } = worker;
+  if (loader !== undefined && !existsSync(loader)) {
+    throw unsupported(
+      `The isotape worker needs glibc, and this system has no ${loader}.`,
+      "Alpine has musl instead: take an image with Debian, such as node:24-slim.",
+    );
+  }
+  const { version } = manifest(fileURLToPath(new URL("../package.json", from)));
+  const wanted = `isotape ${version} needs the package ${name} ${version}`;
+  let found: string;
+  try {
+    found = createRequire(from).resolve(`${name}/package.json`);
+  } catch (cause) {
+    throw broken(`${wanted}, and it is not installed. ${INSTALL}`, cause);
+  }
+  const other = manifest(found).version;
+  if (other !== version) {
+    const overrides = `If your package.json overrides the version of ${name}, take that out.`;
+    throw broken(`${wanted}, and found ${other} in ${dirname(found)}. ${INSTALL} ${overrides}`);
+  }
+  const file = join(dirname(found), "isotape-worker");
+  if (!existsSync(file)) throw broken(`${wanted}. It is there, but without its program ${file}. ${INSTALL}`);
+  try {
+    accessSync(file, constants.X_OK);
+  } catch (cause) {
+    throw broken(
+      `This process may not execute ${file}. Run: chmod +x '${file}'. ` +
+        "If that does not help, the file system may be mounted with `noexec`: install on another one.",
+      cause,
+    );
+  }
+  return file;
+}
+
+const INSTALL =
+  "Optional packages were left out, or node_modules or the lockfile comes from another system or version. " +
+  "Run: npm install --include=optional. If this error stays, delete node_modules and the lockfile first. " +
+  "With pnpm or yarn, install without --no-optional or --ignore-optional.";
+
+const HINTS: Readonly<Record<string, string>> = {
+  "darwin-x64": "If this Mac has Apple silicon, its Node is the one for Intel: install the one for arm64.",
+  "win32-x64": "On Windows, run your service in WSL 2.",
+};
+
+function manifest(file: string): { readonly version: string } {
+  return JSON.parse(readFileSync(file, "utf8"));
+}
+
+function unsupported(what: string, hint?: string): IsotapeError {
+  const systems = Object.values(WORKER_PACKAGES).map(({ system }) => system);
+  const parts = [what, `Supported: ${systems.join(", ")}.`, hint];
+  return new IsotapeError("ISOTAPE_UNSUPPORTED_PLATFORM", parts.filter((part) => part !== undefined).join(" "));
+}
+
+function broken(message: string, cause?: unknown): IsotapeError {
+  return new IsotapeError("ISOTAPE_BROKEN_INSTALL", message, cause === undefined ? undefined : { cause });
 }
