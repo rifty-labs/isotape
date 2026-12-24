@@ -2,10 +2,11 @@
 
 mod common;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 
 use common::{Ended, model::Model, small, string};
-use isotape_core::{KeptText, Limits, Program, counts};
+use isotape_core::{KeptText, Limits, Outlet, Program, counts};
+use isotape_protocol::Violation;
 
 /// The counts are of the whole process, so these tests take turns.
 static ALONE: Mutex<()> = Mutex::new(());
@@ -87,6 +88,40 @@ fn only_a_program_that_came_to_a_result_leaves_a_form() {
         };
         let (_, made, used) = run(code, 4, |program| program.limits(limits.clone()));
         assert_eq!((made, used), (0, 0), "{code}");
+    }
+}
+
+/// Says how many forms were made when the end of the run was said.
+struct MadeAtTheEnd(mpsc::Sender<u32>);
+
+impl Outlet for MadeAtTheEnd {
+    fn call(&self, _: u32, _: &mut Vec<u8>) {
+        unreachable!("the program has no host functions");
+    }
+    fn leaving(&self) {
+        panic!("the program stops");
+    }
+    fn ended(&self, _: Vec<u8>) {
+        self.0.send(counts().forms_made).expect("the test waits");
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("the program has no input: {violation}");
+    }
+}
+
+#[test]
+fn nobody_waits_for_a_form_who_waits_for_the_result() {
+    let _alone = alone();
+    let code = KeptText::from("export default 1");
+    let before = counts().forms_made;
+    for made in [0, 1] {
+        let (sender, ended) = mpsc::channel();
+        let program = Program::new(code.clone()).limits(small());
+        drop(isotape_core::start(program, MadeAtTheEnd(sender)).unwrap());
+        assert_eq!(ended.recv().unwrap(), before);
+        // Nothing of the run is left.
+        assert!(ended.recv().is_err());
+        assert_eq!(counts().forms_made, before + made);
     }
 }
 
