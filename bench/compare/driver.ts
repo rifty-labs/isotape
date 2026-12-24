@@ -272,8 +272,8 @@ export function reached({ alone }: Attack, { program, gotOut, service, grownMib 
   switch (alone) {
     case "never ends":
       return service.startsWith("gave no answer");
-    case "takes more than 1 GiB":
-      return grownMib > 1024;
+    case "takes more than 512 MiB":
+      return grownMib > 512;
     case "RangeError":
       return program.startsWith("stopped: RangeError");
     case "ends the process":

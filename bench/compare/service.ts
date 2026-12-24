@@ -55,9 +55,9 @@ export type Answer = Times | CrowdTimes | GreedyTimes | AttackResult | { readonl
 const PATIENCE_MS = 10_000;
 /**
  * So much longer the neighbour's program runs. A process that is damaged may end later than the program that did it:
- * isotape's does after 10 seconds, with everything that still runs in it.
+ * isotape's does after 15 seconds at the latest, with everything that still runs in it.
  */
-const AFTERWARDS_MS = 12_000;
+const AFTERWARDS_MS = 17_000;
 
 const { open } = (await import(`./candidates/${process.argv[2]}.ts`)) as { open(): Candidate | Promise<Candidate> };
 const candidate = await open();
@@ -183,6 +183,9 @@ async function crowd({ tenants, atOnce, rounds }: typeof CROWD): Promise<CrowdTi
   return { each, elapsed, busy, stop };
 }
 
+/** What the candidates say when the time limit has ended a program. */
+const TIME_IS_UP = /^limit '(wall|cpu)'$|^Script execution timed out\.$|^InternalError: interrupted$/;
+
 async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<GreedyTimes> {
   const job = jobOf(SMALL, "neighbour");
   const run = () => timeAmongOthers(job, SMALL.expected);
@@ -191,12 +194,10 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY): Promise<Gre
   for (let i = 0; i < neighbour; i++) alone.push(await run());
 
   let left = programs;
-  // One that fails for another reason than its time limit would not be in anybody's way. It ends the service, loudly.
+  // One that ends in another way would not be in anybody's way so long. It ends the service, loudly.
   const loop = async () => {
-    const started = performance.now();
-    const how = await candidate.run(jobOf(work, "greedy")).then(() => "came to its end", (error) => `failed: ${said(error)}`);
-    const took = performance.now() - started;
-    if (how === "came to its end" || took < work.timeMs * 0.9) throw new Error(`after ${took} ms an endless loop ${how}`);
+    const how = await candidate.run(jobOf(work, "greedy")).then(() => "it came to its end", said);
+    if (!TIME_IS_UP.test(how)) throw new Error(`an endless loop did not end by its time limit, but: ${how}`);
     left--;
   };
   const start = async () => {

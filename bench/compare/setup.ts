@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,12 +38,22 @@ export async function setUp(): Promise<Tools> {
   mkdirSync(CACHE, { recursive: true });
   const node = join(await unpacked(`node-v${NODE.version}-${PLATFORM}`), "bin/node");
   installPackages(node);
+  refuseCargoSettings();
   execFileSync("cargo", ["build", "--locked", "--release", "-p", "isotape-worker", "-p", "isotape-bench"], {
     cwd: ROOT,
     env: environment({ RUSTY_V8_ARCHIVE_SHA256: V8_SHA256 }),
     stdio: "inherit",
   });
   return { node, bench: join(ROOT, "target/release/isotape-bench") };
+}
+
+/** As `bench/` does: they can change the build, or put it elsewhere, and an older one would be measured as this commit's. */
+function refuseCargoSettings(): void {
+  const above = [ROOT];
+  while (dirname(above[0]!) !== above[0]) above.unshift(dirname(above[0]!));
+  const folders = [process.env.CARGO_HOME ?? join(homedir(), ".cargo"), ...above.map((folder) => join(folder, ".cargo"))];
+  const found = folders.flatMap((folder) => [join(folder, "config.toml"), join(folder, "config")]).find(existsSync);
+  if (found) throw new Error(`${found} can change how isotape is built. Move it away and start again.`);
 }
 
 /** The folder with Node in it. It is there only if the checksum was right. */

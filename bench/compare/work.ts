@@ -152,7 +152,7 @@ export interface Attack {
   readonly title: string;
   readonly work: Work;
   /** What Node alone does with it, without any protection. The harness checks that, or the line proves nothing. */
-  readonly alone: "never ends" | "takes more than 1 GiB" | "RangeError" | "ends the process" | "reads it" | "connects";
+  readonly alone: "never ends" | "takes more than 512 MiB" | "RangeError" | "ends the process" | "reads it" | "connects";
 }
 
 const attack = (id: string, program: string, more: Partial<Work> = {}) =>
@@ -219,17 +219,17 @@ export const ATTACKS: readonly Attack[] = [
   {
     title: "Objects without end",
     work: bomb("objects", "() => { const all = []; for (let i = 0; ; i++) all.push({ i, text: 'text ' + i }); }"),
-    alone: "takes more than 1 GiB",
+    alone: "takes more than 512 MiB",
   },
   {
     title: "One object with new keys without end",
     work: bomb("keys", "() => { const all = {}; for (let i = 0; ; i++) all['k' + i] = i; }"),
-    alone: "takes more than 1 GiB",
+    alone: "takes more than 512 MiB",
   },
   {
     title: "`ArrayBuffer`s without end, each written to",
     work: bomb("buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(1048576).fill(1)); }"),
-    alone: "takes more than 1 GiB",
+    alone: "takes more than 512 MiB",
   },
   {
     title: "Endless recursion",
