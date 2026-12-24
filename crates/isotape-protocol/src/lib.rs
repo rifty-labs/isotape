@@ -22,7 +22,7 @@ pub use message::{
 };
 pub use session::Session;
 pub use value::{
-    DecodeError, EncodeError, EncodedValue, MAX_DEPTH, Problem, Refusal, Shape, Sink, Source, Step,
-    write_value,
+    DecodeError, Elements, EncodeError, EncodedValue, MAX_DEPTH, Members, Problem, Refusal, Shape,
+    Sink, Source, Step, write_value,
 };
 pub use wire::Str;

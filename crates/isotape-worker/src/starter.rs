@@ -241,10 +241,25 @@ impl Starter {
                 message.push('\n');
                 self.workers.insert(number, worker);
                 for (end, pipe) in ends.into_iter().zip(PIPES) {
+                    let before = message.len();
                     message.push_str(&format!(
                         r#"{{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{{"of":{number},"pipe":"{pipe}"}}}}"#
                     ));
-                    self.tell(&message, Some(end.as_fd()))?;
+                    match send(&self.service, &message, Some(end.as_fd())) {
+                        Ok(()) => {}
+                        // The processes of this user together have too many on the way. Nothing was sent, and
+                        // that is no reason to end the others. As in `hear`, the service sees that a pipe is missing.
+                        Err(error) if error.raw_os_error() == Some(libc::ETOOMANYREFS) => {
+                            self.workers.get_mut(&number).map(kill);
+                            let started = message[..before].trim_end();
+                            return if started.is_empty() {
+                                Ok(())
+                            } else {
+                                self.tell(started)
+                            };
+                        }
+                        Err(error) => return Err(cannot_tell(&error)),
+                    }
                     self.under_way.push_back((number, end));
                     message.clear();
                 }
@@ -252,7 +267,7 @@ impl Starter {
             }
             Err(error) => {
                 let code = error.raw_os_error().unwrap_or(0);
-                self.tell(&format!(r#"{{"refused":{number},"error":{code}}}"#), None)
+                self.tell(&format!(r#"{{"refused":{number},"error":{code}}}"#))
             }
         }
     }
@@ -311,10 +326,9 @@ impl Starter {
                 Some(bytes) if was_killed => format!(r#","memory":{bytes}"#),
                 _ => String::new(),
             };
-            self.tell(
-                &format!(r#"{{"ended":{number},"code":{code},"signal":{signal}{memory}}}"#),
-                None,
-            )?;
+            self.tell(&format!(
+                r#"{{"ended":{number},"code":{code},"signal":{signal}{memory}}}"#
+            ))?;
         }
         Ok(())
     }
@@ -325,7 +339,7 @@ impl Starter {
         let is_over = |number: &mut u32| under_way.iter().all(|(other, _)| other != number);
         let killed: Vec<u32> = self.killed.extract_if(.., is_over).collect();
         for number in killed {
-            self.tell(&format!(r#"{{"killed":{number}}}"#), None)?;
+            self.tell(&format!(r#"{{"killed":{number}}}"#))?;
         }
         Ok(())
     }
@@ -364,19 +378,20 @@ impl Starter {
         Ok(true)
     }
 
-    fn tell(&self, message: &str, descriptor: Option<BorrowedFd<'_>>) -> Result<(), String> {
-        send(&self.service, message, descriptor).map_err(|error| {
-            if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::BrokenPipe {
-                CLOSED.into()
-            } else {
-                format!("the service cannot be told: {error}")
-            }
-        })
+    fn tell(&self, message: &str) -> Result<(), String> {
+        send(&self.service, message, None).map_err(|error| cannot_tell(&error))
     }
 
     fn kill_all(&mut self) {
         self.workers.values_mut().for_each(kill);
     }
+}
+
+fn cannot_tell(error: &io::Error) -> String {
+    if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::BrokenPipe {
+        return CLOSED.into();
+    }
+    format!("the service cannot be told: {error}")
 }
 
 /// For a worker that is not a program yet: from here on the system ends it when the starter ends, even if that is

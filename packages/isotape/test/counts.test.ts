@@ -9,6 +9,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
+import { ObjectIds } from "../src/process.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { until, workers } from "./processes.ts";
@@ -255,6 +256,38 @@ test("each text goes to a process once, also when several runs share it", time, 
   assert.deepEqual(sent, ["hello", "text", "text", "text", "start", "start", "start"]);
   // What is compiled for one tenant is not used for another.
   assert.deepEqual(tenants, [1, 2, 1]);
+});
+
+test("a tenant with a run in the process keeps its number, however many others come and go", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  const take = watch(t);
+  const { end, result } = await held("a");
+  // None of them is sent, but each is given a number.
+  const others = Array.from({ length: 10_001 }, (_, i) => {
+    const controller = new AbortController();
+    const other = run(`other ${i}`, { signal: controller.signal });
+    controller.abort();
+    return other;
+  });
+  for (const other of await Promise.all(others)) assert.equal(other.status, "cancelled");
+  // The worker adds up what the programs of one tenant hold by this number.
+  await run("a");
+  // The oldest of the others was forgotten in its place.
+  await run("other 0");
+  end();
+  await result;
+  assert.deepEqual(take().tenants, [1, 1, 10_003]);
+  // Nothing runs, so it can go too.
+  await run("one more");
+  await run("a");
+  assert.deepEqual(take().tenants, [10_004, 10_005]);
+});
+
+test("a number in use is not given again when the numbers start anew", () => {
+  const ids = new ObjectIds(3);
+  assert.deepEqual([ids.take(), ids.take(), ids.take()], [1, 2, 3]);
+  ids.free(2);
+  assert.equal(ids.take(), 2);
 });
 
 test("a process keeps 8 MiB of texts; the one not used for longest leaves first and comes back", time, async (t) => {

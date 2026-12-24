@@ -101,6 +101,25 @@ impl Starter {
         }
     }
 
+    /// How many it may have open from now on.
+    fn allow_descriptors(&self, most: u64) {
+        let limit = libc::rlimit {
+            rlim_cur: most,
+            rlim_max: most,
+        };
+        let id = self.process.id() as i32;
+        // SAFETY: the process was not waited for, so the number is its own, and `limit` lives until the call has returned.
+        let done = unsafe {
+            libc::prlimit(
+                id,
+                libc::RLIMIT_NOFILE,
+                &raw const limit,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    }
+
     fn order(&mut self, what: u32, number: u32) {
         let order = [what.to_le_bytes(), number.to_le_bytes()].concat();
         self.orders.as_mut().unwrap().write_all(&order).unwrap();
@@ -561,6 +580,54 @@ fn a_worker_whose_pipe_did_not_arrive_is_ended() {
         starter.answer(answer);
     }
     assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
+}
+
+/// The system counts the descriptors that wait in sockets for all processes of a user together, and refuses one more to a
+/// process that may have fewer open.
+#[test]
+fn a_worker_whose_pipes_cannot_be_sent_is_ended_and_no_other() {
+    let mut starter = Starter::new(YES);
+    let stays = starter.start(1);
+    let (_waits, full) = UnixStream::pair().unwrap();
+    fill(&full);
+    starter.allow_descriptors(64);
+    starter.order(START, 2);
+    starter.id(2);
+    assert_eq!(starter.line(), r#"{"ended":2,"code":null,"signal":9}"#);
+    assert!(starter.descriptors.is_empty());
+    assert!(!matches!(stays.state(), None | Some('Z')));
+    drop((_waits, full));
+    starter.start(3);
+}
+
+/// Sends 100 descriptors that nobody takes.
+fn fill(socket: &UnixStream) {
+    let numbers = [socket.as_raw_fd(); 100];
+    let mut room = [0_u64; 64];
+    let mut piece = libc::iovec {
+        iov_base: c"x".as_ptr().cast_mut().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: `message` points to `piece` and `room`, which live to the end of the block, and `room` has space for the
+    // header and all numbers, as the assertion says. The kernel only reads them.
+    let sent = unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        let bytes = size_of_val(&numbers) as u32;
+        assert!(libc::CMSG_SPACE(bytes) as usize <= size_of_val(&room));
+        message.msg_iov = &raw mut piece;
+        message.msg_iovlen = 1;
+        message.msg_control = room.as_mut_ptr().cast();
+        message.msg_controllen = libc::CMSG_SPACE(bytes) as usize;
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(bytes) as usize;
+        libc::CMSG_DATA(header)
+            .cast::<[i32; 100]>()
+            .write_unaligned(numbers);
+        libc::sendmsg(socket.as_raw_fd(), &raw const message, 0)
+    };
+    assert_eq!(sent, 1, "{}", io::Error::last_os_error());
 }
 
 #[test]

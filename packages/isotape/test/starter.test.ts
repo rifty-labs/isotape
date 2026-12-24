@@ -280,8 +280,7 @@ test("a worker that was told to end for a reason keeps it when the starter dies 
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /^A worker process could not start\. isotape ended the worker process\. /,
   });
-  // All it has to say of the start must be here.
-  await until(() => starts[0]?.pid !== undefined && starts[0].pipes === 3);
+  await until(() => starts[0]?.pipes === 3);
   const [starter] = starters();
   // It will not follow the order.
   stop(t, starter!);
@@ -403,13 +402,18 @@ test("an order for a worker that has ended is not even given", time, async (t) =
   await starter.close();
 });
 
-test("`close` ends one that somebody has stopped, and its timer does not hold what its caller has", time, async (t) => {
+test("`close` ends one that somebody has stopped, by a timer that goes with it and does not hold what its caller has", time, async (t) => {
   const caller = new AsyncLocalStorage<string>();
-  const timers: { readonly holds: string | undefined; readonly then: () => void }[] = [];
-  const { setTimeout } = globalThis;
+  const timers = new Map<unknown, { readonly holds: string | undefined; readonly then: () => void }>();
+  const { setTimeout, clearTimeout } = globalThis;
   t.mock.method(globalThis, "setTimeout", (then: () => void, ms: number) => {
-    if (ms === 30_000) timers.push({ holds: caller.getStore(), then });
-    return setTimeout(then, ms);
+    const timer = setTimeout(then, ms);
+    if (ms === 30_000) timers.set(timer, { holds: caller.getStore(), then });
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", (timer: NodeJS.Timeout) => {
+    timers.delete(timer);
+    clearTimeout(timer);
   });
   const starter = new Starter(workerBinary());
   const { asker, ended } = note();
@@ -417,10 +421,12 @@ test("`close` ends one that somebody has stopped, and its timer does not hold wh
   await ended;
   stop(t, starter.pid!);
   const closed = caller.run("caller", () => starter.close());
-  assert.deepEqual(timers.map(({ holds }) => holds), [undefined]);
+  const [timer, ...more] = timers.values();
+  assert.ok(timer !== undefined && timer.holds === undefined && more.length === 0);
   // Now, and not in 30 seconds.
-  timers[0]!.then();
+  timer.then();
   await closed;
+  assert.equal(timers.size, 0);
   assert.deepEqual(starters(), []);
 });
 
@@ -594,6 +600,36 @@ test("what comes from it is not in the context of the caller that started it", t
   });
   await ended.promise;
   assert.deepEqual(seen, [undefined, undefined]);
+});
+
+test("what the caller that started it has in its context is not kept, in both ways Node has for that", time, () => {
+  const script = `
+    import { AsyncLocalStorage } from "node:async_hooks";
+    import { workerBinary } from "../src/binary.ts";
+    import { Starter } from "../src/starter.ts";
+    import { left } from "./garbage.ts";
+    const storage = new AsyncLocalStorage();
+    const starter = new Starter(workerBinary());
+    const start = async () => {
+      const store = {};
+      await storage.run(store, () => {
+        const { promise, resolve } = Promise.withResolvers();
+        starter.start("one", { piped() {}, ended: resolve, failed: resolve }).kill();
+        return promise;
+      });
+      return new WeakRef(store);
+    };
+    console.log(await left([await start()]));
+    await starter.close();
+  `;
+  for (const way of ["--async-context-frame", "--no-async-context-frame"]) {
+    const { stdout, stderr } = spawnSync(process.execPath, [way, "--input-type=module", "-e", script], {
+      cwd: import.meta.dirname,
+      timeout: 20_000,
+      encoding: "utf8",
+    });
+    assert.deepEqual([stdout, stderr], ["0\n", ""], way);
+  }
 });
 
 test("one who throws when the starter has died does not keep the others from hearing of it", time, async () => {

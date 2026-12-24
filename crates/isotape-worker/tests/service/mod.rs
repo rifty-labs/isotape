@@ -57,6 +57,7 @@ pub struct Call {
 
 /// What a run gets. The defaults suit a small program that must not reach a limit.
 pub struct Job<'a> {
+    pub tenant: u32,
     pub code: &'a str,
     pub modules: &'a [(&'a str, &'a str)],
     /// 0 is none.
@@ -77,6 +78,7 @@ pub struct Job<'a> {
 impl Default for Job<'_> {
     fn default() -> Self {
         Self {
+            tenant: 1,
             code: "",
             modules: &[],
             environment: 0,
@@ -401,7 +403,7 @@ impl Service {
             .collect();
         let mut body = Vec::new();
         for number in [
-            1, // tenant
+            job.tenant,
             job.environment,
             job.heap_mib,
             job.buffers_mib,
@@ -479,9 +481,16 @@ impl Service {
 
     #[track_caller]
     fn receive(&mut self) -> Message {
-        self.messages
-            .recv()
-            .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
+        if let Ok(message) = self.messages.recv() {
+            return message;
+        }
+        let status = self.child.wait();
+        let errors = std::mem::replace(&mut self.errors, thread::spawn(String::new));
+        let said = errors.join().unwrap();
+        panic!(
+            "the worker ended: {status:?}, {said:?}, after {:?}",
+            self.kept
+        )
     }
 
     /// The first message that `wanted` takes. The others are kept, in their order.

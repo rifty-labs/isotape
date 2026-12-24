@@ -51,6 +51,71 @@ fn assert_cannot_be_kept(source: &str, expected: &str) {
     }
 }
 
+/// A setup is trusted, but it can go wrong like a program: it has the same bound outside the heap.
+#[test]
+fn a_setup_that_holds_too_much_outside_the_heap_is_stopped() {
+    let ended = prepare(&Job {
+        heap_mib: 1024,
+        ..Job::new(
+            "const kept = [], text = 'a b '.repeat(1 << 20), words = new Intl.Segmenter('en');
+             while (true) kept.push(words.segment(text))",
+        )
+    });
+    ended.assert_limit("memory");
+}
+
+/// V8 writes this state into a buffer that doubles, to 512 MiB, and needs about as much again as the
+/// objects to load them. Neither is an act of the setup or of a program.
+#[test]
+fn what_storing_and_loading_a_state_takes_counts_for_nobody() {
+    let large = |code, environment| Job {
+        environment,
+        heap_mib: 1024,
+        buffers_mib: 1000,
+        ..Job::new(code)
+    };
+    for (code, left) in [
+        ("globalThis.left = new Uint8Array(300 << 20)", "314572800"),
+        (
+            "globalThis.left = []; for (let i = 0; i < 6e6; i++) left.push({ a: i, b: { c: i } })",
+            "6000000",
+        ),
+    ] {
+        let state = state_of(&large(code, 0));
+        let mut service = Service::new();
+        let environment = service.environment(&state);
+        drop(state);
+        let ended = service.run(&large("export default left.length", environment));
+        ended.assert_value(left);
+        service.close().assert_quiet();
+    }
+}
+
+/// Not counting ends with the loading, before the first line of the program: what it makes V8 take then is
+/// its own, also through a function and into an array that the setup left.
+#[test]
+fn a_program_pays_for_what_it_does_with_a_state() {
+    let state = state(
+        "globalThis.kept = []
+         globalThis.hold = (text, words) => { while (true) kept.push(words.segment(text)) }",
+    );
+    let mut service = Service::new();
+    let environment = service.environment(&state);
+    let ended = service.run(&Job {
+        environment,
+        heap_mib: 1024,
+        ..Job::new("hold('a b '.repeat(1 << 20), new Intl.Segmenter('en'))")
+    });
+    ended.assert_limit("memory");
+    // It was stopped, not lost: the process goes on.
+    let next = service.run(&Job {
+        environment,
+        ..Job::new("export default kept.length")
+    });
+    next.assert_value("0");
+    service.close().assert_quiet();
+}
+
 #[test]
 fn programs_in_other_processes_start_from_a_state() {
     let state = state_of(&Job {

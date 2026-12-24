@@ -298,6 +298,29 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// **On macOS none of this list is refused.** What a process starts there inherits its sandbox and cannot put on
 /// another one, so a worker could not lock itself any more. Only the environment is erased, and there is no core dump.
 ///
+/// ```standalone_crate,ignore-darwin,ignore-aarch64-unknown-linux
+/// use std::io::{stderr, stdin, stdout};
+/// use std::os::fd::AsFd;
+/// use std::process::Command;
+///
+/// let (input, output, errors) = (stdin(), stdout(), stderr());
+/// // SAFETY: this program uses no other descriptor that it was started with, and nothing has looked
+/// // at the environment.
+/// let closed = unsafe {
+///     isotape_sandbox::close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()])
+/// };
+/// // SAFETY: this program uses no environment from here on.
+/// let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_starter(closed) });
+/// if let Err(unavailable) = locked {
+///     eprintln!("{unavailable}");
+///     std::process::exit(1);
+/// }
+/// // It can start programs, but neither it nor they can listen on the network.
+/// assert!(Command::new("/bin/true").status()?.success());
+/// assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// As [`lock_down`].

@@ -7,7 +7,10 @@ mod vectors;
 use common::{
     Model, cases, check_value, decode, encode, encode_into, error_name, object, size, units,
 };
-use isotape_protocol::{EncodeError, MAX_DEPTH, Problem, Shape, Source, write_value};
+use isotape_protocol::{
+    DecodeError, Elements, EncodeError, EncodedValue, MAX_DEPTH, Members, Problem, Shape, Sink,
+    Source, Str, write_value,
+};
 use vectors::{hex, list, model, vectors};
 
 #[test]
@@ -128,12 +131,36 @@ fn a_refusal_names_the_place() {
         text(object(vec![("a b", Model::Bad(Problem::Accessor))])),
         "`[\"a b\"]` is a getter or setter. Pass its value instead."
     );
+    // The same texts as in the test of the service's writer.
+    for (key, shown) in [
+        (vec![0x78, 0xd800], r#"["x\ud800"]"#.to_owned()),
+        (
+            vec![0xdc00, 0xd83d, 0xde00],
+            "[\"\\udc00\u{1f600}\"]".into(),
+        ),
+        (
+            units("\"\\\n\u{1}\u{feff}"),
+            "[\"\\\"\\\\\\n\\u0001\u{feff}\"]".into(),
+        ),
+    ] {
+        assert_eq!(
+            text(Model::Object(vec![(key, map())])),
+            format!("`{shown}` is a Map. Only plain values cross; convert it first.")
+        );
+    }
     let long = "Ω".repeat(1000);
     let cut = text(object(vec![(long.as_str(), map())]));
     assert!(
         cut.starts_with(&format!("`{}…` is a Map", "Ω".repeat(200))),
         "{cut}"
     );
+    // Two units a character: the cut falls between characters, and says so.
+    for first in ["", "a"] {
+        let long = format!("{first}{}", "\u{20000}".repeat(300));
+        let cut = text(object(vec![(long.as_str(), map())]));
+        let shown: String = long.chars().take(200).collect();
+        assert!(cut.starts_with(&format!("`{shown}…` is a Map")), "{cut}");
+    }
 }
 
 /// The limit is on the size, to the byte, and a value that fails leaves nothing behind.
@@ -235,4 +262,72 @@ fn nothing_over_the_limit_is_copied() {
             "{value:?}"
         );
     }
+}
+
+/// Counts what it reads, and makes mistakes with arrays.
+struct Careless {
+    /// Asks again after an error. Otherwise it is content with the first element.
+    retries: bool,
+}
+
+impl Sink for Careless {
+    type Value = u32;
+    type Error = ();
+
+    fn undefined(&mut self) -> u32 {
+        1
+    }
+    fn null(&mut self) -> u32 {
+        1
+    }
+    fn bool(&mut self, _: bool) -> u32 {
+        1
+    }
+    fn int(&mut self, _: i32) -> u32 {
+        1
+    }
+    fn number(&mut self, _: f64) -> u32 {
+        1
+    }
+    fn bigint(&mut self, _: bool, _: &[u64]) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn string(&mut self, _: Str<'_>) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn date(&mut self, _: f64) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn bytes(&mut self, _: &[u8]) -> Result<u32, ()> {
+        Ok(1)
+    }
+    fn shared_bytes(&mut self, _: u32) -> Result<u32, ()> {
+        Err(())
+    }
+    fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<u32, DecodeError<()>> {
+        let first = elements.next(self);
+        if self.retries && first.is_err() && elements.left() == 1 {
+            return Ok(elements.next(self)?.unwrap_or(0));
+        }
+        Ok(first?.unwrap_or(0))
+    }
+    fn object(&mut self, members: &mut Members<'_, '_>) -> Result<u32, DecodeError<()>> {
+        Ok(members.next(self)?.map_or(0, |(_, value)| value))
+    }
+}
+
+/// What follows would be read as the rest of the array.
+#[test]
+#[should_panic = "half an array"]
+fn a_sink_cannot_stop_halfway() {
+    // [[null, null]]
+    _ = EncodedValue::at(&[10, 1, 10, 2, 1, 1], 0).read(&mut Careless { retries: false });
+}
+
+/// `true` would be taken for the inner array.
+#[test]
+#[should_panic = "went on after an error"]
+fn a_sink_cannot_go_on_after_an_error() {
+    // [[shared bytes 7, true]]
+    _ = EncodedValue::at(&[10, 1, 10, 2, 12, 7, 3], 0).read(&mut Careless { retries: true });
 }

@@ -1,6 +1,6 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -24,6 +24,8 @@ after(() => rmSync(folder, { recursive: true }));
 
 function attacker(name: string): string {
   const file = join(folder, name.replace(" ", "-"));
+  // Once: the starter may be starting it for the test before this one, and then the system lets nobody write to it.
+  if (existsSync(file)) return file;
   // The process starts with an empty environment, so nothing can look for `node`.
   writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}'\n`);
   chmodSync(file, 0o755);
@@ -83,6 +85,13 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.match(result.reason, /\(too-many-calls\)/);
   // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
   assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("a process that closes its input is ended at once", time, async (t) => {
+  const result = await open(t, "closes its input")();
+  assert.ok(result.status === "lost" && result.alone);
+  // And not for being late.
+  assert.match(result.reason, /^The worker process ended with signal SIGKILL\./);
 });
 
 test("endless text on the error output", time, async (t) => {

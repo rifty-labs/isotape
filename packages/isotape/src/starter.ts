@@ -75,7 +75,8 @@ export class Starter {
 
   /** Costs one write, and on macOS a look whether there is room for its pipes. Only the first one starts a process here. May throw. */
   start(whom: Whom, asker: Asker): Asked {
-    if (this.#process?.takesOrders !== true) this.#process = new StarterProcess(this.#binary, this.#program);
+    // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
+    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program));
     return this.#process.start(whom, asker);
   }
 
@@ -244,7 +245,8 @@ class StarterProcess {
       this.#keepService(true);
       this.#process.stdin!.end();
       // It does nothing else then, so this is for one that somebody has stopped.
-      inNoContext(() => setTimeout(() => this.#kill(), STALL_MS).unref());
+      const late = inNoContext(() => setTimeout(() => this.#kill(), STALL_MS).unref());
+      void this.#gone.promise.then(() => clearTimeout(late));
     }
     return this.#gone.promise;
   }

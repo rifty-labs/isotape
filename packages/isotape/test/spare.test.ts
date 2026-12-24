@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -63,6 +63,8 @@ const attacker = (does: string) => `'${process.execPath}' '${import.meta.dirname
 
 function program(name: string, script: string): string {
   const file = join(folder, name.replaceAll(" ", "-"));
+  // Once: the starter may be starting it for the test before this one, and then the system lets nobody write to it.
+  if (existsSync(file)) return file;
   writeFileSync(file, `#!/bin/sh\n${script}\n`);
   chmodSync(file, 0o755);
   return file;

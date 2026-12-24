@@ -2,7 +2,7 @@
  * Not a worker but an attacker in its place: what a program can do that broke V8 and owns the process. Started
  * by hostile.test.ts with the name of what it does. Runs no program.
  */
-import { writeSync } from "node:fs";
+import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
 import { Kind, writeHello } from "../src/protocol/messages.ts";
@@ -49,6 +49,15 @@ const attacks: Record<string, () => void> = {
   "silent": () => {},
   /** Takes runs and never ends them. */
   "endless": () => (send(Kind.hello, 0, writeHello), onStart(() => {})),
+  /** Takes a run, and closes the pipe that more would come from. */
+  "closes its input": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => {
+      input.destroy();
+      // Node keeps descriptor 0 open.
+      setImmediate(() => closeSync(0));
+    });
+  },
   /** Reads nothing, or no more than it has to. */
   "deaf": () => send(Kind.hello, 0, writeHello),
   /** Calls, and ends its run once the answer begins to come. Reads no more of that. */

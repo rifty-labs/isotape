@@ -1,5 +1,5 @@
 {
-  "format": 2,
+  "format": 3,
   "not_valid_because": [
     "an example with invented numbers"
   ],
@@ -76,6 +76,7 @@
           "heap_ceiling_bytes": 17179869184
         }
       ],
+      "uncounted_malloc": false,
       "scenarios": [
         {
           "id": "empty",

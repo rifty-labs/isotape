@@ -27,7 +27,7 @@ It travels in one or more **frames**:
 | 0–1 | kind | |
 | 2–3 | length | payload in this frame, up to 65,535 |
 | 4–7 | id | |
-| 8–11 | total | length of the whole body, up to 2032 MiB |
+| 8–11 | total | length of the whole body, up to 2032 MiB; to the worker more is `too-large` |
 | 12… | payload | |
 
 - `length = total`: the message is whole.
@@ -122,9 +122,7 @@ it is lost when its `ended` comes: else a tenant could make all others wait agai
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
 it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service
 ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
-way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost. A program whose
-stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not come, nor
-anything else but the line on descriptor 2, and the process ends after the same 10 seconds.
+way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
@@ -132,7 +130,7 @@ moment, for either.
 
 | Name | What the program did |
 |---|---|
-| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more |
+| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it took more working memory there than a program may hold, see `docs/api.md` |
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
 | `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
@@ -234,7 +232,8 @@ each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connec
 service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the way one
 Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are Node's
 own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could not take
-one, for want of descriptors, the worker is killed. On macOS Node closes the whole socket then, and the starter ends,
+one, for want of descriptors, the worker is killed; also if the system refuses to send one, because the processes of the
+user have too many on the way. The service sees that a pipe is missing. On macOS Node closes the whole socket if it has no descriptor left, and the starter ends,
 with all workers. So the service opens a file there for each of the three pipes before a start, to keep their place, and
 tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
@@ -412,8 +411,9 @@ On top of that:
 
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
-writing a value, a `call` or an `ended` into a buffer with room allocates nothing, and neither does
-reading a value, except for bigints. Reading `start` and `prepare` makes their lists.
+writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
+32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
+Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.
@@ -429,8 +429,9 @@ reads together wake their program once.
 
 `isotape-protocol` does not know V8. The core gives it two traits. `Source` tells the shape of a
 handle, fills byte slices inside the message, and hands out elements and properties. `Sink` makes
-handles from slices of the message. The codec does the walking, depth, limits and the place in a
-refusal. No tree is built in between. The tests implement both over a plain Rust enum.
+handles from slices of the message. It asks for the parts of an array or object one by one, so that their
+handles can go with it: they are memory of the program. The codec does the walking, depth, limits and the
+place in a refusal. No tree is built in between. The tests implement both over a plain Rust enum.
 
 ## Testing
 
