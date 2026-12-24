@@ -80,18 +80,30 @@ What none of them sees: a file `isotape-worker` that somebody replaced by hand, 
 Each platform package has two files: `THIRD-PARTY-NOTICES.txt`, with V8, its libraries and every crate in the worker, and
 `rust-standard-library.html`, which comes with the compiler. The crates bring their own texts. Those of V8 and its
 libraries are missing in the `v8` crate, so they are in `packages/packaging/notices`; packing fails if they are about
-another version, or if V8 has a library that is not named. The main package has no dependencies, and
-`release-files.ts` fails if it gets one.
+another version, or if V8 has a library that is not named.
+
+V8 also has code of others in the middle of its own files, such as Go's in its BigInt. No folder shows it and **nothing
+fails if one is missing**: the texts `by-hand__*.txt` were found by reading, and each new V8 needs that again
+([v8-bump.md](v8-bump.md)).
+
+No package has a dependency that is not named here: `release-files.ts` fails if one gets any, or if a platform package
+has other notices than these.
 
 ## A release
 
-1. The version in `Cargo.toml`, then `cargo update --workspace`, in a PR.
+1. In a PR, the version in `Cargo.toml`, then both lock files:
+   `cargo update --workspace` and `cargo update --workspace --manifest-path crates/isotape-protocol/fuzz/Cargo.toml`.
 2. After the merge, start the workflow `Release` on `main` by hand. It builds and tries the packages like any other
    change, writes checksums (`SHA256SUMS`) and a list of what is in each worker (`*.cdx.json`, CycloneDX), and lets npm
    say what it would publish. All of it is in the artifact `release`. **Here it ends today.**
 3. The job `hand-in` gives the packages to npm with `npm stage publish`: they wait there, and nobody can install them.
 4. A maintainer looks at them on npm and approves each with a second factor: **the two platform packages first**, then
    `isotape`. Yarn cannot install the main package while one of the others is missing.
+5. Download the artifacts `release`, `symbols-linux-x64` and `symbols-darwin-arm64` of that run and keep them. GitHub
+   deletes them after 90 days, and without the symbols nobody can read a crash report of this release.
+
+If `hand-in` stops halfway, npm refuses to take the same version again from a second run. Reject on npm what it has handed
+in (`npm stage reject`), then start again.
 
 ### Switching on the last step
 
@@ -102,9 +114,14 @@ order matters.
    [no provenance](https://docs.npmjs.com/trusted-publishers), the proof of which commit a package was built from.
    `hand-in` asks for it and stops if the repository is not public.
 2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`.
-3. In the settings of the repository an environment `npm`, with a required reviewer, and only the branch `main` allowed.
-4. The note "Not yet: nothing is published" goes out of the README, which is in the package, and the version in `Cargo.toml`
-   becomes the first one.
+3. In the settings of the repository:
+   - `main` is protected: changes only by a pull request that somebody has approved. **Today it is not.**
+   - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
+     bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
+     self-review; a single one approves their own start.
+4. What says that there is no package goes out: the first paragraph of `README.md` and of `docs/api.md`, and "Not yet:
+   nothing is published" under "Install". Both files are in the package. The version becomes the first one, as in step 1 of
+   "A release".
 5. The three names on npm. The workflow cannot do this: it needs a trusted publisher, and
    [the package has to exist](https://docs.npmjs.com/cli/v11/commands/npm-trust) before it can have one. So start `Release`
    on `main`, take the artifact `release`, and on your own machine, with npm 11.15 or newer, run
@@ -114,15 +131,19 @@ order matters.
    environment `npm`, and the right to stage only. Go on at once: one that has published nothing within 2 days expires. npm
    does not say whether handing in counts as that.
 7. Reject the three versions from step 5 (`npm stage reject`). The same version can then be handed in again.
-8. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
+8. On npm, for each of the three packages, under "Publishing access": "Require two-factor authentication and disallow
+   tokens". At first npm also takes a token that needs no second factor. The trusted publisher goes on working.
+9. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
    first version to npm, with provenance, and you approve it.
 
 ### Who could publish without that
 
 | Who | What stops them |
 |---|---|
-| A pull request, also one that changes the workflows | its jobs may only read; the environment `npm` takes `main` only and waits for a person; npm knows no workflow without that environment |
-| Whoever can push to `main` | the person who approves, and the second factor on npm |
+| A pull request from a fork, also one that changes the workflows | GitHub lets its jobs only read; the environment `npm` takes `main` only and waits for a person; npm knows no workflow without that environment |
+| Whoever can push a branch here | a workflow on it can ask for the right to write, so the protection of `main` has to hold it; then the same as above |
+| Whoever can push to `main`, or is an administrator | the person who approves, and the second factor on npm |
+| Whoever has the npm account or a token of a maintainer | the second factor, and that npm takes no tokens: step 8 |
 | A foreign action | each is named by its commit; the job that may talk to npm uses two of GitHub's own and checks out no code |
 | Something planted in a cache | `packaging.yml` and `release.yml` use none |
 

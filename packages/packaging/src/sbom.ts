@@ -1,16 +1,31 @@
 // A list of what is in a worker, for programs that look for known holes in it (CycloneDX 1.6).
-import { cratesInside, readV8Notices } from "./licences.ts";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
+import { cratesInside, readV8Notices } from "./licences.ts";
+
+/** From V8's own `v8-version.h`. The number of the crate is another one. */
+export function versionOfV8(header: string): string {
+  const parts = ["V8_MAJOR_VERSION", "V8_MINOR_VERSION", "V8_BUILD_NUMBER", "V8_PATCH_LEVEL"].map((name) => {
+    const part = new RegExp(`#define ${name} (\\d+)`).exec(header)?.[1];
+    if (part === undefined) throw new Error(`v8-version.h has no ${name}`);
+    return part;
+  });
+  return parts.join(".");
+}
 
 export function sbom(system: string, version: string): object {
   const crates = cratesInside(system);
   const v8 = crates.find(({ name }) => name === "v8")!;
+  const number = versionOfV8(readFileSync(join(dirname(v8.manifest_path), "v8/include/v8-version.h"), "utf8"));
   const libraries = readV8Notices().inside.map(({ name, licence }) => ({
     type: "library",
     "bom-ref": `v8@${v8.version}/${name}`,
     name,
-    // They have no release of their own in there. What tells which source it is, is the version of the crate.
-    version: `as in the v8 crate ${v8.version}`,
+    // The others are copies without a number. What tells which source they are, is the version of the crate.
+    ...(name === "V8"
+      ? { version: number, purl: `pkg:github/v8/v8@${number}` }
+      : { description: `As in the v8 crate ${v8.version}` }),
     licenses: [{ license: { name: licence } }],
   }));
   return {

@@ -1,7 +1,7 @@
 # Makes a release up to the last step and stops there: the packages, tried on clean machines, with checksums and a list
 # of what is in them, and `npm publish --dry-run`. docs/releasing.md says how the last step is switched on.
 #
-# On a pull request that changes the release itself it runs too, without the last step.
+# On a pull request that changes the release itself it runs too, but does not ask npm.
 name: Release
 
 on:
@@ -47,7 +47,9 @@ jobs:
       - run: rustup toolchain install
       - name: Checksums, contents, and whether the tarballs fit together
         run: node packages/packaging/src/release-files.ts | tee packages/packaging/dist/ORDER
+      # Not on a pull request: npm refuses a version that is out already, and most changes come after a release.
       - name: What npm would publish
+        if: github.event_name != 'pull_request'
         run: while read -r file; do npm publish --dry-run --access public "./packages/packaging/dist/$file"; done < packages/packaging/dist/ORDER
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

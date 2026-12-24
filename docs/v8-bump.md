@@ -3,8 +3,9 @@
 Programs attack V8, and its fixes of holes are why isotape follows the newest `v8` crate ([GOAL.md](../GOAL.md), I7). So a
 bump goes before other work.
 
-**Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day and opens one issue for each new version. It
-does not see a hole that Chrome has fixed and the crate has not: for that, read the
+**Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day and opens an issue for the newest
+version, one for each. In a public repository GitHub switches such a schedule off after 60 days without activity. It does
+not see a hole that Chrome has fixed and the crate has not: for that, read the
 [releases of Chrome](https://chromereleases.googleblog.com) when they speak of a hole in V8 that is being used, compare its
 version with `isotape-worker --version`, and ask at [rusty_v8](https://github.com/denoland/rusty_v8).
 
@@ -43,6 +44,10 @@ Nothing to do if they are green. If one is red, begin here.
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
+- [ ] **Code of others inside V8's own files.** Run
+      `grep -rIhoE "Copyright.*" v8/src v8/include third_party | sort -u` in the folder of the old crate and in that of
+      the new one, under `~/.cargo/registry/src`, and compare. A new holder whose code is in the worker, and whose licence
+      is in no text yet, needs a text `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.

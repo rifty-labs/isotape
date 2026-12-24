@@ -13,7 +13,7 @@ const [version] = process.argv.slice(2);
 if (version === undefined || !/^[\d.]+$/.test(version)) throw new Error("usage: take-notices.ts <version of the v8 crate>");
 const folder = join(REPOSITORY, "packages/packaging/notices");
 const notices = readV8Notices();
-const texts = notices.inside.flatMap((one) => one.texts);
+const texts = notices.inside.flatMap((one) => one.texts).filter((text) => !text.startsWith("by-hand/"));
 
 const sources = mkdtempSync(join(tmpdir(), "rusty_v8-"));
 const git = (...args: string[]): string => execFileSync("git", args, { cwd: sources, encoding: "utf8" });
@@ -22,7 +22,8 @@ try {
   const modules = [...readFileSync(join(sources, ".gitmodules"), "utf8").matchAll(/^\s*path = (.+)$/gm)].map(([, path]) => path!);
   const needed = modules.filter((module) => texts.some((text) => text.startsWith(`${module}/`)));
   git("submodule", "update", "--quiet", "--init", "--depth", "1", "--filter=blob:none", "--jobs", "4", ...needed);
-  for (const file of readdirSync(folder)) if (file.endsWith(".txt")) rmSync(join(folder, file));
+  const old = readdirSync(folder).filter((file) => file.endsWith(".txt") && !file.startsWith("by-hand__"));
+  for (const file of old) rmSync(join(folder, file));
   for (const text of texts) copyFileSync(join(sources, text), join(folder, noticeFile(text)));
 } finally {
   rmSync(sources, { recursive: true, force: true });

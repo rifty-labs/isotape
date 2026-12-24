@@ -3,6 +3,9 @@
 // Three sources: the crates, which bring theirs; the standard library of Rust, whose notices come with the compiler; and
 // V8 with its libraries, whose texts the `v8` crate leaves out. Those are in `notices/`, taken by `take-notices.ts` from
 // the sources of one version of the crate. Another version, or a library nobody has looked at, is an error.
+//
+// V8 also has code of others in the middle of its own files, which no folder shows. Those texts, `by-hand/…`, are found
+// and written by hand: docs/v8-bump.md.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -23,7 +26,7 @@ export interface V8Notices {
     /** Folders of the crate, from its root. */
     readonly folders: readonly string[];
     readonly licence: string;
-    /** Where the texts are in the sources. */
+    /** Where the texts are in the sources, or `by-hand/…`. */
     readonly texts: readonly string[];
   }[];
   /** Folder: why nothing of it is in the worker. */

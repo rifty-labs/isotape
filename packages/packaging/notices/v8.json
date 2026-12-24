@@ -5,7 +5,7 @@
     {
       "name": "V8",
       "folders": ["v8", "v8/third_party/v8"],
-      "licence": "BSD-3-Clause; parts of it: SunPro (fdlibm), BSD-3-Clause (Strongtalk), PSF-2.0 (the sort of Python), MIT (tables of Facebook and Georgia Tech)",
+      "licence": "BSD-3-Clause; parts of it: SunPro (fdlibm), BSD-3-Clause (Strongtalk), PSF-2.0 (the sort of Python), MIT (tables of Facebook and Georgia Tech), Apache-2.0 (SHA-256 of Google; the text is with Abseil)",
       "texts": [
         "v8/LICENSE",
         "v8/LICENSE.v8",
@@ -78,13 +78,23 @@
       "licence": "BSD-3-Clause",
       "texts": ["v8/third_party/inspector_protocol/LICENSE"]
     },
-    { "name": "Valgrind's header for its clients", "folders": ["v8/third_party/valgrind"], "licence": "BSD-4-Clause", "texts": ["v8/third_party/valgrind/LICENSE"] },
-    { "name": "Fadec", "folders": ["v8/third_party/fadec"], "licence": "BSD-3-Clause", "texts": ["v8/third_party/fadec/LICENSE"] },
-    { "name": "Disarm", "folders": ["v8/third_party/disarm"], "licence": "BSD-3-Clause", "texts": ["v8/third_party/disarm/LICENSE"] },
+    { "name": "Valgrind's header for its clients", "folders": ["v8/third_party/valgrind"], "licence": "BSD-style, of Valgrind", "texts": ["v8/third_party/valgrind/LICENSE"] },
     { "name": "RE2", "folders": ["v8/third_party/re2"], "licence": "BSD-3-Clause", "texts": ["v8/third_party/re2/LICENSE"] },
-    { "name": "The JIT interface of VTune", "folders": ["v8/third_party/vtune"], "licence": "BSD-3-Clause OR GPL-2.0-only; isotape takes the first", "texts": ["v8/third_party/vtune/LICENSE"] }
+    { "name": "The JIT interface of VTune", "folders": ["v8/third_party/vtune"], "licence": "BSD-3-Clause OR GPL-2.0-only; isotape takes the first", "texts": ["v8/third_party/vtune/LICENSE"] },
+    { "name": "Xsum by Radford M. Neal, in V8's Math.sumPrecise", "folders": [], "licence": "MIT", "texts": ["by-hand/xsum"] },
+    { "name": "Parts of Go, in V8's BigInt", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/go"] },
+    { "name": "Parts of Dart, in V8's BigInt", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/dart"] },
+    { "name": "Parts of PyTorch, in simdutf", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/simdutf-isadetection"] },
+    {
+      "name": "Parts of WebKit and Blink, in V8's inspector",
+      "folders": [],
+      "licence": "BSD-3-Clause",
+      "texts": ["by-hand/inspector-google", "by-hand/inspector-apple"]
+    }
   ],
   "outside": {
+    "v8/third_party/fadec": "only in builds with the V8 Sandbox, which the prebuilt V8 is not",
+    "v8/third_party/disarm": "only in builds with the V8 Sandbox, which the prebuilt V8 is not",
     "third_party/googletest": "V8's own tests",
     "v8/third_party/googletest": "V8's own tests",
     "third_party/jinja2": "writes sources while V8 is built",
