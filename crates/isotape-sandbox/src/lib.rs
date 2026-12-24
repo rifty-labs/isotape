@@ -281,6 +281,9 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// further with [`lock_down`]. The environment and the memory of this process are treated as there.
 /// The end of its parent does not end it: its orders say when it has to.
 ///
+/// **On macOS none of this list is refused.** What a process starts there inherits its sandbox and cannot put on
+/// another one, so a worker could not lock itself any more. Only the environment is erased, and there is no core dump.
+///
 /// # Errors
 ///
 /// As [`lock_down`].
@@ -290,11 +293,8 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// As [`lock_down`].
 pub unsafe fn lock_starter(closed: Closed) -> Result<(), Unavailable> {
     let Closed(()) = closed;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     // SAFETY: the contract is the same.
-    return unsafe { system::lock_starter() };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    Err(Unavailable::Platform)
+    unsafe { system::lock_starter() }
 }
 
 /// Why the process could not be locked down. The text says what the system lacks and what to

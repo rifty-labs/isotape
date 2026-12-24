@@ -25,8 +25,8 @@ const PIPES = 3;
 export interface Asker {
   /** Three times. Each one can close at any time from now on, also before the next one comes. */
   piped(name: PipeName, pipe: Socket): void;
-  /** Its pipes may still hold something. */
-  ended(code: number | null, signal: NodeJS.Signals | null): void;
+  /** Its pipes may still hold something. `why` if the starter has ended it by itself. */
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void;
   /**
    * It could not be started, or lacks a pipe and was killed, or the starter has ended, and the system ends all its
    * workers then. `unavailable` is what the system lacks for the sandbox, if it is that.
@@ -49,7 +49,7 @@ type Message =
   | { readonly of: number; readonly pipe: PipeName }
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number }
   | { readonly unavailable: string };
 
 /**
@@ -186,9 +186,9 @@ class StarterProcess {
       entry.pipes++;
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
-      const { ended, code, signal } = message;
+      const { ended, code, signal, memory } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal));
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : outOfControl(memory));
       asker.failed("The service could not open its pipes. It may have too many files open (`ulimit -n`).", undefined);
     } else if ("unavailable" in message) {
       // Its end follows.
@@ -240,6 +240,11 @@ class StarterProcess {
     // Each by itself: one may call a hook of the service that throws.
     for (const { asker } of askers) process.nextTick(() => asker.failed(reason, this.#unavailable));
   }
+}
+
+/** No limit of a program: those hold in the worker, and end it before. */
+function outOfControl(bytes: number): string {
+  return `It was out of control: it took ${Math.round(bytes / 2 ** 20)} MiB of memory, more than any worker process may have on this machine.`;
 }
 
 function nameOf(signal: number | null): NodeJS.Signals | null {

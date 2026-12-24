@@ -104,7 +104,8 @@ export class Child implements Asker {
     if (name === "stdin") this.outbox.open(pipe);
   }
 
-  ended(code: number | null, signal: NodeJS.Signals | null): void {
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void {
+    this.#why ??= why;
     this.#exit = { code, signal };
     this.#owner.ending();
     this.#finishIfOver();

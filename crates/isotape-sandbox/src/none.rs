@@ -13,3 +13,8 @@ pub(crate) unsafe fn close_inherited(_: &[BorrowedFd<'_>]) -> Result<(), Unavail
 pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
     Err(Unavailable::Platform)
 }
+
+/// See [`crate::lock_starter`].
+pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
+    Err(Unavailable::Platform)
+}

@@ -35,7 +35,7 @@ function script(name: string, text: string): string {
 /** Notes what becomes of a worker. */
 function note() {
   const failed = Promise.withResolvers<[reason: string, unavailable: string | undefined]>();
-  const ended = Promise.withResolvers<[code: number | null, signal: string | null]>();
+  const ended = Promise.withResolvers<[code: number | null, signal: string | null, why?: string]>();
   const stdin = Promise.withResolvers<Socket>();
   const asker: Asker = {
     piped: (name, pipe) => void (name === "stdin" && stdin.resolve(pipe)),

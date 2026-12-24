@@ -34,9 +34,9 @@ Starter.prototype.start = function (whom, asker) {
   for (const listener of [...listeners]) listener(seen);
   const heard: Asker = {
     piped: (name, pipe) => asker.piped(name, pipe),
-    ended: (code, signal) => {
+    ended: (code, signal, why) => {
       seen.exit = { code, signal };
-      asker.ended(code, signal);
+      asker.ended(code, signal, why);
     },
     failed: (reason, unavailable) => {
       seen.failure = reason;

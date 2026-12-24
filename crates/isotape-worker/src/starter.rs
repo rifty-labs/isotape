@@ -2,6 +2,10 @@
 //! tables of its whole memory for each start. This process is small, so it is quick. It runs no program of a
 //! guest, does not start V8, and is given nothing to read but the orders below. docs/protocol.md, "The starter".
 
+#[cfg_attr(target_os = "macos", path = "starter/macos.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "starter/linux.rs")]
+mod system;
+
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
@@ -11,6 +15,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use isotape_sandbox::close_inherited;
 
@@ -31,8 +36,18 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then.
-pub fn start(lock_down: Lock, program: OsString) -> ! {
+/// Ends all workers then. `most_mib` is the most memory a worker may have, if not what is right for this machine.
+pub fn start(lock_down: Lock, program: OsString, most_mib: Option<&str>) -> ! {
+    let most_memory = match most_mib {
+        None => system::most_memory(),
+        Some(_) if system::most_memory().is_none() => {
+            end("nobody looks at the memory of workers on this system yet")
+        }
+        Some(text) => match text.parse::<u32>() {
+            Ok(mib) => Some(u64::from(mib) << 20),
+            Err(_) => end(&format!("{} is no number of MiB", plain(text))),
+        },
+    };
     // SAFETY: the service gives descriptors 0 and 3 to this process for this, and nothing else here uses them.
     let (orders, service) = unsafe { (File::from_raw_fd(0), UnixStream::from_raw_fd(3)) };
     // No worker gets it: only the ends of its own pipes stay open where it starts.
@@ -72,6 +87,9 @@ pub fn start(lock_down: Lock, program: OsString) -> ! {
         program,
         service,
         workers: HashMap::new(),
+        most_memory,
+        looked: Instant::now(),
+        out_of_control: HashMap::new(),
         under_way: VecDeque::new(),
         answers: Vec::new(),
     };
@@ -92,6 +110,12 @@ struct Starter {
     service: UnixStream,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
     workers: HashMap<u32, Child>,
+    /// The bytes no worker of ours comes near: one that has more was taken over. None if nobody looks.
+    most_memory: Option<u64>,
+    /// When it last looked how much they have.
+    looked: Instant,
+    /// Those killed for that, and the bytes they had.
+    out_of_control: HashMap<u32, u64>,
     /// Ends of pipes, and whose, until the service says that it has them. macOS has lost some that were closed on
     /// their way (<https://crbug.com/298276>).
     under_way: VecDeque<(u32, OwnedFd)>,
@@ -105,8 +129,11 @@ impl Starter {
         let mut buffer = [0; 4096];
         let mut length = 0;
         loop {
-            let ready = wait([orders.as_fd(), self.service.as_fd(), ended.as_fd()])
-                .map_err(|error| format!("it could not wait for orders: {error}"))?;
+            let ready = wait(
+                [orders.as_fd(), self.service.as_fd(), ended.as_fd()],
+                self.looks_again_in(),
+            )
+            .map_err(|error| format!("it could not wait for orders: {error}"))?;
             // First: a service that has ended closed everything, and only this one says so.
             if ready[0] {
                 match orders.read(&mut buffer[length..]) {
@@ -132,6 +159,30 @@ impl Starter {
             if ready[1] {
                 self.hear()?;
                 self.look()?;
+            }
+            if self.looks_again_in() == Some(Duration::ZERO) {
+                self.look_at_memory();
+            }
+        }
+    }
+
+    /// When the memory of the workers is looked at next. None if there is nothing to look at.
+    fn looks_again_in(&self) -> Option<Duration> {
+        let looks = self.most_memory.is_some() && !self.workers.is_empty();
+        looks.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
+    }
+
+    /// Kills those that have too much. The limits of programs hold in the worker itself, and end them long before: this is
+    /// for one that a program has taken over, so that it cannot take the machine down.
+    fn look_at_memory(&mut self) {
+        self.looked = Instant::now();
+        for (&number, worker) in &mut self.workers {
+            let Some(bytes) = system::memory_of(worker.id()) else {
+                continue;
+            };
+            if self.most_memory.is_some_and(|most| bytes > most) {
+                kill(worker);
+                self.out_of_control.entry(number).or_insert(bytes);
             }
         }
     }
@@ -221,8 +272,12 @@ impl Starter {
             self.workers.remove(&number);
             let or_null = |code: Option<i32>| code.map_or("null".into(), |code| code.to_string());
             let (code, signal) = (or_null(status.code()), or_null(status.signal()));
+            let memory = match self.out_of_control.remove(&number) {
+                Some(bytes) => format!(r#","memory":{bytes}"#),
+                None => String::new(),
+            };
             self.tell(
-                &format!(r#"{{"ended":{number},"code":{code},"signal":{signal}}}"#),
+                &format!(r#"{{"ended":{number},"code":{code},"signal":{signal}{memory}}}"#),
                 None,
             )?;
         }
@@ -352,8 +407,13 @@ fn send_with(service: &UnixStream, bytes: &[u8], descriptor: BorrowedFd<'_>) -> 
     }
 }
 
-/// Which of them have something to read, or were closed. Waits until there is one.
-fn wait<const N: usize>(descriptors: [BorrowedFd<'_>; N]) -> io::Result<[bool; N]> {
+/// Which of them have something to read, or were closed. Waits until there is one, or for `most`.
+fn wait<const N: usize>(
+    descriptors: [BorrowedFd<'_>; N],
+    most: Option<Duration>,
+) -> io::Result<[bool; N]> {
+    // Rounded up, or it would come back too early again and again.
+    let most = most.map_or(-1, |most| most.as_micros().div_ceil(1000) as libc::c_int);
     let mut asked = descriptors.map(|descriptor| libc::pollfd {
         fd: descriptor.as_raw_fd(),
         events: libc::POLLIN,
@@ -361,7 +421,7 @@ fn wait<const N: usize>(descriptors: [BorrowedFd<'_>; N]) -> io::Result<[bool; N
     });
     loop {
         // SAFETY: `asked` has `N` places.
-        if unsafe { libc::poll(asked.as_mut_ptr(), N as _, -1) } >= 0 {
+        if unsafe { libc::poll(asked.as_mut_ptr(), N as _, most) } >= 0 {
             return Ok(asked.map(|one| one.revents != 0));
         }
         let error = io::Error::last_os_error();
