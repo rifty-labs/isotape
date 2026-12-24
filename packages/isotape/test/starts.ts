@@ -8,6 +8,8 @@ export class Start {
   asked: Asked | undefined;
   /** How often the service gave the order to kill it. */
   kills = 0;
+  /** How many of its three pipes have come. */
+  pipes = 0;
   exit: { readonly code: number | null; readonly signal: string | null } | undefined;
   /** Why there is none, or no longer. */
   failure: string | undefined;
@@ -33,7 +35,10 @@ Starter.prototype.start = function (whom, asker) {
   const seen = new Start();
   for (const listener of [...listeners]) listener(seen);
   const heard: Asker = {
-    piped: (name, pipe) => asker.piped(name, pipe),
+    piped: (name, pipe) => {
+      seen.pipes++;
+      asker.piped(name, pipe);
+    },
     ended: (code, signal, why) => {
       seen.exit = { code, signal };
       asker.ended(code, signal, why);

@@ -804,7 +804,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
   there only a limit of the container holds, if you set one.
 - **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
   process fails to start, as on Linux. isotape has to try that ahead here, because Node would close its connection to the
-  starter otherwise. If other code of yours takes the last files in the milliseconds after that, it does, and all worker
+  starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it, and all worker
   processes of that `Isotape` end: their runs resolve `'lost'`, and the reason names the limit.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.

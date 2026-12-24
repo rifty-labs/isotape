@@ -229,8 +229,14 @@ test("a service with too many files open is told so, and goes on when it has clo
   const script = `
     import { closeSync, openSync } from "node:fs";
     import { Isotape } from "isotape";
+    import { until } from "./processes.ts";
+    import { onStart } from "./starts.ts";
+    const starts = [];
+    onStart((start) => starts.push(start));
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
+    // One is started ahead. If the files ran out while its pipes are on their way, macOS would end the starter.
+    await until(() => starts.length >= 2 && starts.every(({ pipes }) => pipes === 3));
     // One that is there goes on.
     const begun = Promise.withResolvers();
     const answer = Promise.withResolvers();
