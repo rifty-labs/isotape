@@ -604,7 +604,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         let len = len as usize;
         // V8 asks our allocator, which counts them, and collects garbage if there is no room, as for any array of the
         // program. Only the zeros are left out.
-        // SAFETY: nobody reads the memory before `copy` has written all of it. If that fails, it goes back unread.
+        // SAFETY: nobody reads the memory before `copy` has written all of it. If that refuses, it goes back unread.
         let store = unsafe {
             v8::ArrayBuffer::new_backing_store_uninitialized(
                 self.scope,
@@ -617,8 +617,8 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         // SAFETY: `store` has `len` bytes there, and nobody else knows them. Any byte is a `MaybeUninit`.
         let room = unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), len) };
         counts::long_copy();
-        file.copy(at as usize, room, || self.go_on())?;
-        // Only now is there an array: until the last look of `copy` the bytes could have been those of another run.
+        // SAFETY: the caller of `Input::file` has promised both for each place in the value, until this thread is done.
+        unsafe { file.copy(at as usize, room)? };
         let buffer = v8::ArrayBuffer::with_backing_store(self.scope, &store.make_shared());
         let array = v8::Uint8Array::new(self.scope, buffer, 0, len);
         Ok(array.ok_or(NoRoom::Buffers)?.into())

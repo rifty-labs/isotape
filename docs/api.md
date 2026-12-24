@@ -788,7 +788,8 @@ const result = await isotape.run({
   process, also if a program that broke V8 stops its process from reading. At a time there are
   at most as many processes as the larger of `maxProcesses` and `maxRuns + 1` ([Processes](#isotape)), and up to
   `maxProcesses` more while setups run.
-- **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends.
+- **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends, or for a
+  [program that does not stop](#placement) until its thread is back or its process has ended.
   They do not count toward the 4 MiB. Your service counts their calls as in flight only until the process was sent where the bytes are;
   calls that wait in the program still wait until it takes these answers. What finds no room there is an answer like any other.
 - **Answers of 4 MiB and more that go through the pipe go to the program one at a time,** also those of calls it made together: the next is sent
@@ -1239,6 +1240,10 @@ next `input`.
   that room, and a process keeps what it once had. Large inputs take it, and so do large answers of your host functions, which a
   program can ask for again and again. A process stays as long as a run comes now and then. The others lose
   only speed: their large bytes go through the pipe, and arrive the same.
+- **A [program that does not stop](#limits) keeps the large bytes it was given in that file** until its thread is back or its
+  process has ended, so for about 15 seconds at most, or 17 if it has broken out of V8 and owns the process. Until then nobody else's bytes are written there. That counts for its own
+  tenant, whose next runs may find less room. It can also cost the others, for as long, because all files share one bound: their large
+  inputs may go through the pipe, and so may what your host functions return to them. That is slower, and never fails or waits for it.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue. A tenant
@@ -1257,7 +1262,7 @@ next `input`.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
-  those that wait may begin one after another. Once a run waits, those that are there get no more, and no later run gets
+  those that wait may begin one after another. Reading the `input` of each comes on top, see [large bytes](#large-bytes). Once a run waits, those that are there get no more, and no later run gets
   its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
   The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
   one tenant must not delay another, use `'process-per-tenant'`.
@@ -1584,7 +1589,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
-| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
+| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run, or your service had no memory to read a [large](#large-bytes) `input` again for the next process | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
 | `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
 | `ISOTAPE_UNSUPPORTED_NODE` | this version of Node is too old | the message names it and the versions that work: install one of them |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
@@ -1669,7 +1674,7 @@ for that, and a program cannot tell.
   the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of modules and
   host functions are in that message too. So give large bytes alone, or with little beside them.
 - **The copy of an answer from the file to the program counts toward `cpuMs`,** as the copy of any other answer does. Through the pipe large bytes that come
-  alone cost none. The copy of an `input` never counts: it comes before the time of the run begins.
+  alone cost none. The copy of an `input` counts toward no limit: it comes before the time of the run begins, and is in `usage.waitedMs`.
 - A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## Not in the API

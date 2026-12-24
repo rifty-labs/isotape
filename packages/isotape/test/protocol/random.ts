@@ -81,11 +81,17 @@ export class Random {
   }
 }
 
-const bytes = Uint8Array.from({ length: 1 << 20 }, (_, i) => i % 251);
+const bytes = Uint8Array.from({ length: (1 << 20) + 251 }, (_, i) => i % 251);
 
 /** So many bytes, up to 1 MiB, that show when some are missing, doubled or in another place. */
 export function pattern(length: number): Uint8Array<ArrayBuffer> {
   return bytes.subarray(0, length);
+}
+
+/** The same, and other bytes for each of 251 runs in a row. `token` ends with the number of the run. */
+export function patternOf(token: string, length: number): Uint8Array<ArrayBuffer> {
+  const first = Number(/\d+$/.exec(token)) % 251;
+  return bytes.subarray(first, first + length);
 }
 
 /** The time limit of a randomized test: longer for a long run. */
