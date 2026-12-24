@@ -139,6 +139,11 @@ export class Setup implements ChildOwner {
                 "Raise the one it needs. If that does not help, it reached a bound that is fixed, such as the 256 MiB " +
                 "V8 may use to work: let the setup do less at once.",
             ];
+          case "process-memory":
+            return [
+              "The process of the setup held too much memory as a whole, and none of its `limits` is the reason. " +
+                "Let the setup do less at once.",
+            ];
           case "cpu":
             return [`The setup reached \`limits.cpuMs\`, which is ${cpuMs}. Raise it, or let the setup do less.`];
           default:

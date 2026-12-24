@@ -433,7 +433,7 @@ pub(crate) fn is_in_atomics_wait() -> bool {
 
 /// No program is at fault, so there is nobody to report to.
 fn die_outside(why: Lost) -> ! {
-    engine::die(&format!("{}: outside any program", why.name()))
+    engine::die(format_args!("{}: outside any program", why.name()))
 }
 
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end
