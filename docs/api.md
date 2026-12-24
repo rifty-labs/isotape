@@ -3,7 +3,7 @@
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
 does not work yet; an error says so. Also not there yet: isotape has no limit for the memory of a whole worker
-process, only a last resort [on macOS](#macos); and it keeps the source texts of programs, but not their compiled
+process, only a [last resort](#when-memory-runs-out); and it keeps the source texts of programs, but not their compiled
 form, so each run compiles its own. For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
@@ -411,8 +411,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   the default placement.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
-  system ended it. Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
-  ended it because a [Mac was short of memory](#macos): then `reason` says that too, something else may have filled the
+  system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
+  ended it because [memory was short](#when-memory-runs-out): then `reason` says that too, something else may have filled the
   machine, and a repeat may succeed. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
   `alone: true` says that it was no other program in that process.
@@ -540,8 +540,8 @@ Whole numbers:
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
-  isotape does not bound this yet. If you run hostile code, give the service a memory limit of its own, such
-  as that of a container.
+  isotape does not bound this yet, but for a [last resort](#when-memory-runs-out). If you run hostile code, give the
+  service a memory limit of its own, such as that of a container.
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`.
@@ -554,10 +554,8 @@ Whole numbers:
   256 MiB, isotape replaces the process; for the runs in it
   see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
   576 inside one of V8's functions.
-- V8 also holds memory that is not counted. A process that grows far
-  past the limits of its runs is ended. If it had only one run since it started, that run reports
-  `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
-  `'lost'`.
+- V8 also holds memory that is not counted. isotape does not see when a process grows past the limits of its runs that
+  way. Only when memory is short is [one with too much](#when-memory-runs-out) ended, and all runs in it are `'lost'`.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
@@ -879,7 +877,8 @@ next `input`.
   puts on itself, which ordinary containers allow, and the [starter](#life-cycle) locks itself too, as far as
   its work allows. On macOS it is the one browsers use there, and
   [weaker](#macos) than on Linux. Also, code that has broken out of V8 can use up the memory of a Mac: it can hide it from
-  the [last resort](#macos) there. On Linux a memory limit of your container stops that. Where a lock cannot be set up, `run` rejects
+  the [last resort](#macos) there. On Linux the system ends worker processes first [when memory runs out](#when-memory-runs-out),
+  and a memory limit of your container keeps the rest of the machine out of it. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
@@ -937,6 +936,8 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
+- **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
+  [there](#when-memory-runs-out).
 - **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
   Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
   counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
@@ -957,6 +958,36 @@ next `input`.
   the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
   process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
   it the workers of all tenants, with the same exception on macOS.
+
+### When memory runs out
+
+The [limits](#limits) hold in the worker process, and a program that has broken out of V8 can pass them. Honest runs can
+also need more together than there is. Two things outside the worker process are a last resort then, and no limit to plan
+with. This is how they work on Linux; for a Mac see [there](#macos).
+
+- **Linux ends worker processes before every other program,** the largest first. When no memory is left, of the machine
+  or of a container with a limit, the system ends some program. isotape marks its worker processes to be the first
+  (`oom_score_adj` 1000), so your service and other programs of the machine stay. The runs in the process resolve
+  `'lost'`, a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker process
+  cannot take the mark back, also not with a program in it that has broken out of V8.
+- **isotape ends a worker process that has too much before that.** Four times a second the [starter](#life-cycle) looks how much
+  memory each worker process has. It ends one that has more than half of all there is, if less than an eighth is left, and the
+  reason says "short of memory". "All there is" means the machine, or the smallest memory limit of the groups (cgroups v2)
+  your service was in when the starter began, such as that of its container. Of the older cgroups v1 it does not see the limit.
+- **Which runs are lost may not be fair.** If another program of the machine takes more and more memory, your worker
+  processes end before it, one after the other, maybe all. A program that has broken out of V8 can also hold memory
+  where no process shows it, and then those of other tenants may end before its own. If you want neither, give
+  the service a container of its own with a memory limit: then only what is in the container counts, and the rest of the
+  machine is safe from it.
+- **What the starter does not see:** memory that a worker process shares or could share. Shared bytes are such, and Linux
+  would count them once for each run that reads them. A program that has broken out of V8 can hide memory
+  there, and then only the first point helps. Also what a process takes within a quarter of a second.
+- **If your service ends as a whole when the system ends one of its processes,** the first point does not help it, only
+  the second. systemd does that by default: write `OOMPolicy=continue` into the unit of your service. Some systems for containers
+  do it too, by `memory.oom.group`.
+- **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** (`process.on('warning')`, by default on your service's error output)
+  says that one of the two cannot be on this system, which one, and why. For example `/proc` may be read-only, or hide
+  processes (`hidepid`). It comes once for each of the two. Programs run all the same.
 
 ### macOS
 
@@ -980,8 +1011,8 @@ network, new programs, reading or signalling other processes. It is weaker in th
   `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says "The machine is short of memory". It is no
   limit to plan with: use [`limits`](#limits) for that, and see [Placement](#placement) for honest runs that have much
   together. Until macOS reports it, a process can have more, and
-  many processes together can have more than the machine has. On Linux nobody looks yet: there only a limit of the
-  container holds, if you set one.
+  many processes together can have more than the machine has. [On Linux](#when-memory-runs-out) the system helps too,
+  here it does not.
 - **Code that has broken out of V8 can hide memory from this,** with one call. So this helps against code that takes much
   without care, not against code that knows of it. No program inside V8 can. But code that runs natively in
   the worker process can put memory where neither of the two numbers isotape asks for shows it, and so fill the memory of the machine

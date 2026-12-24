@@ -50,6 +50,7 @@ pub fn main() -> ExitCode {
         ],
         named![
             it_cannot_open_files,
+            it_cannot_make_the_kernel_end_others_first,
             it_cannot_use_the_network,
             it_cannot_start_programs,
             it_cannot_signal_others,
@@ -128,6 +129,10 @@ const ACTS: &[(&str, &str, Act)] = &[
     }),
     ("create", "openat", |_, args| {
         File::create(&args[0]).map(drop)
+    }),
+    // The same call, and the same file, as for another number.
+    ("end-later", "openat", |_, _| {
+        std::fs::write("/proc/self/oom_score_adj", "1000")
     }),
     ("list", "openat", |_, _| std::fs::read_dir("/").map(drop)),
     ("look-old", "newfstatat", |_, _| {
@@ -329,6 +334,11 @@ fn it_cannot_open_files() {
     assert!(!std::fs::exists(&file).unwrap());
     check_act("create", &[&file]);
     std::fs::remove_file(&file).unwrap();
+}
+
+/// The starter has made it the first process the kernel ends when no memory is left.
+fn it_cannot_make_the_kernel_end_others_first() {
+    check_act("end-later", &[]);
 }
 
 fn it_cannot_use_the_network() {

@@ -233,8 +233,8 @@ The service does not start workers itself. `isotape-worker start <program>` does
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
 give another one. They alone also say `start <program> <MiB> <file>`, which stands in for half of the machine's memory
-and for the system's level, see "Memory" below; the file may be left out. MiB that are no number end the starter with a
-line that says so, and so do any on Linux.
+and for the system's level, see "Memory on Linux" and "on macOS" below; the file may be left out. MiB that are no number end the starter with a
+line that says so.
 
 **Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
 service counts the numbers up and uses none again.
@@ -262,10 +262,35 @@ with all workers. So the service opens a file there for each of the three pipes 
 tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
-`"memory":bytes` too if the starter killed the worker for having that much. If macOS does not say what a worker has, the
-starter ends with an error, and its workers with it.
+`"memory":bytes` too if the starter killed the worker for having that much, and on Linux `"unasked":true` if the worker was
+killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
+order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
+whether the worker is ending already (`PF_EXITING` in `/proc/<pid>/stat`), and does not take that for its own doing.
 
-**Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
+`{"gap":"end-first","why":"…"}` and `{"gap":"look","why":"…"}` say that one of the two bounds for memory below cannot be, with
+the error of the system. They can come at any time, and each at most once from one starter. Workers run on, and the service emits a warning.
+Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
+
+**Memory on Linux.** Two things, because each has gaps that the other covers:
+
+- *The kernel ends workers first.* It ends some process when no memory is left, and adds `oom_score_adj` to what each has:
+  with 1000 a worker comes before all that have less, and the largest worker before the others. A worker cannot write that
+  itself, because the filter of the starter, which it inherits, refuses to open a file for writing. So the starter opens its own
+  `/proc/self/oom_score_adj` before it locks itself, writes 1000 there before each start, and what it had before when the worker
+  is a program. The worker inherits the number. To change it takes a file opened for writing, which its lock refuses. The
+  kernel counts here also what no number of a process shows in full: in a container with 256 MiB a child filled a file in
+  memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
+- *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. It adds `RssAnon`,
+  `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
+  is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files
+  it keeps at hand, is less than an eighth. It asks for that only if it has found one with so much. This helps where the kernel ends a
+  whole container (`memory.oom.group`) or first moves everything to swap. `VmPTE` counts because one byte read in each 2 MiB fills the
+  tables and no other number. `RssShmem` does not: 8 runs that read the same 64 MiB of shared bytes have 512 MiB there.
+
+A limit set ahead does not do: a worker has 74 GiB of addresses before its first run, so `RLIMIT_AS` would bound
+nothing, and `RLIMIT_DATA` counts neither shared memory nor what was made inaccessible.
+
+**Memory on macOS.** The starter asks the system every 250 ms while there are workers what each one holds
 (`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
 system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
 one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
@@ -278,7 +303,6 @@ the moment: one it made inaccessible (`mprotect`), mapped again and did not touc
 All of them come back whole, so code that has broken out of V8 can hide memory in this way (#101). While the service
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
-On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
 parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.

@@ -6,32 +6,21 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::end::end;
-
 /// How often it looks how much memory each worker has.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 const LEVEL: &CStr = c"kern.memorystatus_vm_pressure_level";
 
-/// The bytes a worker may have while the machine is short of memory: half of what it has. None if nobody looks.
-pub fn most_memory() -> Option<u64> {
-    let bytes: u64 = number(c"hw.memsize").unwrap_or_else(|error| {
-        end(&format!(
-            "macOS does not say how much memory the machine has: {error}"
-        ))
-    });
-    // Or no worker would have a bound, and nobody would hear of it.
-    if let Err(error) = memory_of(std::process::id()) {
-        end(&format!(
-            "macOS does not say how much memory a process has: {error}"
-        ));
-    }
-    if let Err(error) = is_short_of_memory(None) {
-        end(&format!(
-            "macOS does not say whether it is short of memory: {error}"
-        ));
-    }
-    Some(bytes / 2)
+/// Whether something else ends a worker that takes all memory. Nothing does, so no worker may run if nobody can look.
+pub const HAS_ANOTHER_BOUND: bool = false;
+
+/// The bytes a worker may have while the machine is short of memory: half of what it has.
+pub fn most_memory() -> io::Result<u64> {
+    let of = |what| move |error| io::Error::other(format!("{what}: {error}"));
+    let bytes: u64 = number(c"hw.memsize").map_err(of("how much memory the machine has"))?;
+    memory_of(std::process::id()).map_err(of("how much memory a process has"))?;
+    is_short_of_memory(None).map_err(of("whether it is short of memory"))?;
+    Ok(bytes / 2)
 }
 
 /// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.
@@ -94,6 +83,28 @@ pub fn memory_of(process: u32) -> io::Result<u64> {
     }
 }
 
+/// Nobody asks: there is nothing to say here about one that somebody else killed.
+pub fn is_ending(_: u32) -> bool {
+    false
+}
+
+/// There is no such number here. See `linux.rs`.
+pub struct FirstToEnd;
+
+impl FirstToEnd {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn begin(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn end(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
@@ -109,7 +120,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        assert_eq!(super::most_memory(), Some(bytes / 2));
+        assert_eq!(super::most_memory().unwrap(), bytes / 2);
     }
 
     /// The starter takes that answer for "it is about to end". Any other would end the starter.

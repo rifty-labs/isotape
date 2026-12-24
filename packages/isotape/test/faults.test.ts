@@ -12,7 +12,11 @@ import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
-const killed = "The worker process ended with signal SIGKILL.";
+const killed =
+  process.platform === "darwin"
+    ? "The worker process ended with signal SIGKILL."
+    : "The worker process ended with signal SIGKILL. Often the system does that because no memory is left, and it takes worker processes first. " +
+      'Lower the limits, or for runs `maxRuns`, or give the machine or its container more memory: docs/api.md, "Placement".';
 const statuses = (results: RunResult[]) => results.map(({ status }) => status);
 const CALL = "export default (x, host) => host.call(x)";
 

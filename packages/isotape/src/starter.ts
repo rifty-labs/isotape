@@ -3,7 +3,7 @@ import { closeSync, openSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
-import { NOTE_SHOWN, Note, Patience, reasonOf, STALL_MS } from "./end.ts";
+import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { inNoContext, launch } from "./launch.ts";
 
 /**
@@ -31,7 +31,7 @@ export interface Asker {
   /** Three times. Each one can close at any time from now on, also before the next one comes. */
   piped(name: PipeName, pipe: Socket): void;
   /** Its pipes may still hold something. `why` if the starter has ended it by itself. */
-  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void;
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string, isUnasked?: boolean): void;
   /**
    * It could not be started, or lacks a pipe and was killed, or the starter has ended. Linux ends all its workers then.
    * On macOS one ends when its pipes close, unless a program has taken it over.
@@ -55,7 +55,8 @@ type Message =
   | { readonly of: number; readonly pipe: PipeName }
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number }
+  | { readonly gap: "end-first" | "look"; readonly why: string }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly unasked?: true }
   | { readonly unavailable: string };
 
 /**
@@ -203,10 +204,12 @@ class StarterProcess {
       closeAll(entry.places.splice(0, 1));
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
-      const { ended, code, signal, memory } = message;
+      const { ended, code, signal, memory, unasked } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory));
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory), unasked);
       asker.failed(NO_ROOM, undefined);
+    } else if ("gap" in message) {
+      warn(message.gap, printable(message.why));
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
@@ -283,11 +286,27 @@ function closeAll(files: readonly number[]): void {
   for (const file of files) closeSync(file);
 }
 
+const gaps = {
+  "end-first": "Linux cannot be told to end worker processes first when no memory is left, so it may end your service instead",
+  look: "isotape cannot see how much memory its worker processes take, so it ends none that takes too much, and leaves that to Linux",
+};
+const warned = new Set<string>();
+
+/** Once for each process of the service, however many starters say it: nothing is wrong with a run, and an operator has to know. */
+function warn(gap: keyof typeof gaps, why: string): void {
+  if (warned.has(gap)) return;
+  warned.add(gap);
+  const what = `isotape: ${gaps[gap]}. The system said: ${why}. Give the service a memory limit of its own: docs/api.md, "Placement".`;
+  process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
+}
+
 /** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
 function shortOfMemory(bytes: number): string {
+  const isMac = process.platform === "darwin";
   return (
-    `The machine is short of memory, and macOS counts ${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
-    "That need not be the fault of its programs: something else may have filled the machine, and shared bytes count once for each run. " +
+    `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
+    `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"Placement\"."
   );
 }

@@ -10,6 +10,11 @@ const START_MS = 30_000;
 /** How long one that nobody can kill any more has to end by itself. */
 const LEFT_MS = 1_000;
 
+/** Who killed it and why is not to be found out. */
+const OUT_OF_MEMORY =
+  "Often the system does that because no memory is left, and it takes worker processes first. Lower the limits, or for runs " +
+  '`maxRuns`, or give the machine or its container more memory: docs/api.md, "Placement".';
+
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
 
 /** Who started the process. */
@@ -41,6 +46,8 @@ export class Child implements Asker {
   #open = 0;
   /** How it ended. What it had said may still come. */
   #exit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
+  /** On Linux: it was killed, and not by isotape. */
+  #isUnasked = false;
   #startedAt = Infinity;
   #launched = false;
   #ready = false;
@@ -110,8 +117,9 @@ export class Child implements Asker {
     if (name === "stdin") this.outbox.open(pipe);
   }
 
-  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void {
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string, isUnasked = false): void {
     this.#why ??= why;
+    this.#isUnasked = isUnasked;
     this.#exit = { code, signal };
     // Nothing that comes late is a reason any more. And whoever waits for the end may have nothing else that keeps the service.
     this.#ending = true;
@@ -254,7 +262,8 @@ export class Child implements Asker {
     const why = this.#why;
     // Not even started.
     if (this.#worker === undefined && why !== undefined) return `isotape ended the worker process. ${why}`;
-    return reasonOf("worker process", code, signal, why) + this.#note.lastLine(this.#noteShown);
+    const maybe = this.#isUnasked && why === undefined ? ` ${OUT_OF_MEMORY}` : "";
+    return reasonOf("worker process", code, signal, why) + maybe + this.#note.lastLine(this.#noteShown);
   }
 
   /** The error for what was given to a process that is gone and never `began`. */

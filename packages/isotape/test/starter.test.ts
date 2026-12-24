@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawnSync } from "node:child_process";
-import fs, { chmodSync, closeSync, constants, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, closeSync, constants, copyFileSync, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import type { Socket } from "node:net";
@@ -292,12 +292,13 @@ test("a worker that was told to end for a reason keeps it when the starter dies 
   await rejected;
 });
 
-const onMac = { ...time, skip: process.platform !== "darwin" && "nobody looks at the memory of workers here yet" };
+const isMac = process.platform === "darwin";
+const onMac = { ...time, skip: !isMac && "Linux tells shared bytes from others: see linux.rs of the starter" };
 
 /** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
 const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400 '${level}'`), workerBinary());
 
-test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", onMac, async (t) => {
+test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", time, async (t) => {
   const level = join(folder, "short");
   writeFileSync(level, "2");
   const starter = withLevel(level);
@@ -319,10 +320,30 @@ test("a worker with too much for a machine short of memory is ended with the run
     assert.ok(result.status === "lost", JSON.stringify(result));
     assert.match(
       result.reason,
-      /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
+      isMac
+        ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
+        : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
     );
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+});
+
+test("workers run on if the kernel cannot be told to end them first, and a warning says so once", { ...time, skip: isMac && "macOS has no such order" }, async (t) => {
+  // Of a program that nobody may read the system gives the files in `/proc` to root, so the starter cannot write there.
+  const binary = join(folder, "unreadable");
+  copyFileSync(workerBinary(), binary, constants.COPYFILE_FICLONE);
+  chmodSync(binary, 0o111);
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  for (let i = 0; i < 2; i++) {
+    const pool = new Pool(readPoolOptions({}), new Starter(binary, workerBinary()));
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+    await pool.close(true);
+  }
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_MEMORY_NOT_WATCHED"]);
+  assert.match(warnings[0]!.message, /^isotape: Linux cannot be told to end worker processes first .* may end your service instead\. The system said: Permission denied /);
 });
 
 test("many runs that read the same shared bytes do not end their worker, though the system counts them for each", onMac, async (t) => {

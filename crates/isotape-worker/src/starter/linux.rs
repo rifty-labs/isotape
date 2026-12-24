@@ -1,23 +1,337 @@
-//! What the starter asks this system about a worker, and about its memory. On Linux nothing yet.
+//! What the starter asks this system about the memory of a worker, and what it says to it about that.
 
-use std::io;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// How often it looks how much memory each worker has.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 
-/// The bytes a worker may have while the machine is short of memory. None if nobody looks.
-pub fn most_memory() -> Option<u64> {
-    None
+/// Whether something else ends a worker that takes all memory, so that workers may run if nobody can look: the kernel
+/// does, see [`FirstToEnd`].
+pub const HAS_ANOTHER_BOUND: bool = true;
+
+/// Less than one part of so many is left: then memory is short.
+const SHORT_PART: u64 = 8;
+
+const GROUPS: &str = "/sys/fs/cgroup";
+
+/// The bytes a worker may have while memory is short: half of what there is for this process.
+pub fn most_memory() -> io::Result<u64> {
+    // Later a number that is missing means that the worker is about to end.
+    memory_of(std::process::id())
+        .map_err(|error| io::Error::other(format!("how much memory a process has: {error}")))?;
+    let all =
+        memory().map_err(|error| io::Error::other(format!("how much memory there is: {error}")))?;
+    Ok(all.iter().map(|one| one.size).min().unwrap_or(u64::MAX) / 2)
 }
 
-/// Whether the system has less memory than it would like.
-pub fn is_short_of_memory(_: Option<&Path>) -> io::Result<bool> {
-    Err(io::ErrorKind::Unsupported.into())
+/// Whether little is left, of the machine or of a group this process is in, such as its container. `stand_in` is a file
+/// with a level, for tests: 1 as long as all is well.
+pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
+    match stand_in {
+        None => Ok(memory()?.iter().any(Memory::is_short)),
+        Some(file) => Ok(fs::read_to_string(file)?.trim() != "1"),
+    }
 }
 
-/// The bytes a process has.
-pub fn memory_of(_: u32) -> io::Result<u64> {
-    Err(io::ErrorKind::Unsupported.into())
+/// The bytes a process has. ESRCH if it is about to end, or has ended and was not looked at.
+///
+/// Of what it has written, those in memory and those in swap, and the tables for its addresses: one byte read in each
+/// 2 MiB fills them, and counts nowhere else. Not what it shares, because the kernel counts that once for each place it
+/// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
+/// here, as it can in a file in memory that it does not map. For the kernel both count when it has none left.
+pub fn memory_of(process: u32) -> io::Result<u64> {
+    // The kernel gives as much as there is room for, and what is behind that is not asked for.
+    let mut room = [0; 4096];
+    let length = File::open(format!("/proc/{process}/status"))?.read(&mut room)?;
+    let mut sum = 0;
+    for name in ["RssAnon", "VmSwap", "VmPTE"] {
+        sum += number(&room[..length], name).ok_or(io::Error::from_raw_os_error(libc::ESRCH))?;
+    }
+    Ok(sum)
+}
+
+/// Whether it is on its way out or has ended: for whatever reason, not one that comes now. A process closes its pipes
+/// after that has begun, and can be waited for only a moment later.
+pub fn is_ending(process: u32) -> bool {
+    const PF_EXITING: u32 = 4;
+    let flags = || {
+        let stat = fs::read(format!("/proc/{process}/stat")).ok()?;
+        // "number (name) state ...", and the name may hold anything. The flags are field 9, the state is field 3.
+        let after_name = stat.iter().rposition(|byte| *byte == b')')? + 2;
+        let rest = str::from_utf8(stat.get(after_name..)?).ok()?;
+        rest.split_whitespace().nth(9 - 3)?.parse::<u32>().ok()
+    };
+    flags().is_some_and(|flags| flags & PF_EXITING != 0)
+}
+
+/// The memory of the machine, or what a group may have of it.
+#[derive(Debug, PartialEq)]
+struct Memory {
+    size: u64,
+    /// Also what the kernel would take back from files it keeps at hand.
+    left: u64,
+}
+
+impl Memory {
+    fn is_short(&self) -> bool {
+        self.left < self.size / SHORT_PART
+    }
+}
+
+/// Of the machine, and of each group with a limit.
+fn memory() -> io::Result<Vec<Memory>> {
+    let about = fs::read("/proc/meminfo")?;
+    let of_machine = |name| {
+        number(&about, name)
+            .ok_or_else(|| io::Error::other(format!("/proc/meminfo does not say {name}")))
+    };
+    let mut all = vec![Memory {
+        size: of_machine("MemTotal")?,
+        left: of_machine("MemAvailable")?,
+    }];
+    let own = fs::read_to_string("/proc/self/cgroup")?;
+    for group in groups(&own, Path::new(GROUPS)) {
+        all.extend(of_group(&group)?);
+    }
+    Ok(all)
+}
+
+/// The group in `own`, which is what `/proc/self/cgroup` says, and all it lies in: each of them may have a limit. None if
+/// the system has only groups of the old kind (v1).
+fn groups(own: &str, root: &Path) -> Vec<PathBuf> {
+    let Some(path) = own.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return Vec::new();
+    };
+    let mut group = root.to_path_buf();
+    let mut groups = vec![group.clone()];
+    for part in Path::new(path).components() {
+        // Nothing but names: a group outside of what this process can see begins with `/..`.
+        if let Component::Normal(name) = part {
+            group.push(name);
+            groups.push(group.clone());
+        }
+    }
+    groups
+}
+
+/// None if it has no limit, or is not to be seen from here.
+fn of_group(group: &Path) -> io::Result<Option<Memory>> {
+    let read = |name| match fs::read_to_string(group.join(name)) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let (Some(most), Some(used), Some(kinds)) = (
+        read("memory.max")?,
+        read("memory.current")?,
+        read("memory.stat")?,
+    ) else {
+        return Ok(None);
+    };
+    // Else it is the word `max`.
+    let Ok(size) = most.trim().parse::<u64>() else {
+        return Ok(None);
+    };
+    let used: u64 = used.trim().parse().map_err(io::Error::other)?;
+    let files: u64 = kinds
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(kind, _)| ["active_file", "inactive_file"].contains(kind))
+        .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
+        .sum();
+    let left = size.saturating_sub(used.saturating_sub(files));
+    Ok(Some(Memory { size, left }))
+}
+
+/// In bytes. The kernel writes `Name:   123 kB`. Not all of it is UTF-8: the name of a process can be anything.
+fn number(about: &[u8], name: &str) -> Option<u64> {
+    let line = about
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(name.as_bytes())?.strip_prefix(b":"))?;
+    let line = str::from_utf8(line).ok()?;
+    Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? << 10)
+}
+
+/// Makes workers the first processes that the kernel ends when there is no memory left, the largest of them before the
+/// others. Else it takes whichever is largest, such as the service. It counts also what [`memory_of`] cannot see.
+///
+/// A worker cannot say that about itself: the lock of the starter, which it inherits, lets nobody open a file for
+/// writing. But it also inherits the number itself. So the starter, which opened its own file before the lock, takes the
+/// number for as long as a start lasts.
+pub struct FirstToEnd {
+    file: File,
+    /// What the starter has when it starts nothing.
+    own: Vec<u8>,
+}
+
+impl FirstToEnd {
+    const MOST: &[u8] = b"1000";
+
+    /// Before the lock.
+    pub fn new() -> io::Result<Self> {
+        let path = "/proc/self/oom_score_adj";
+        let file = File::options().read(true).write(true).open(path)?;
+        let own = fs::read(path)?;
+        Ok(Self { file, own })
+    }
+
+    /// Before a start. A worker that is started from now on ends first.
+    pub fn begin(&self) -> io::Result<()> {
+        self.file.write_all_at(Self::MOST, 0)
+    }
+
+    /// After it, or the starter would be among the first too.
+    pub fn end(&self) -> io::Result<()> {
+        self.file.write_all_at(&self.own, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// A group as the kernel shows it, in a folder of the test's own.
+    fn group(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("isotape-group-{name}-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        for (file, text) in files {
+            fs::write(folder.join(file), text).unwrap();
+        }
+        folder
+    }
+
+    #[test]
+    fn a_worker_may_have_half_of_the_machine_or_less_if_its_group_has_less() {
+        let machine = memory().unwrap()[0].size;
+        let most = most_memory().unwrap();
+        assert!(most > 0 && most <= machine / 2, "{most} of {machine}");
+    }
+
+    #[test]
+    fn a_group_and_all_it_lies_in_may_have_a_limit() {
+        let root = Path::new("/r");
+        let of = |own| {
+            let groups = groups(own, root);
+            groups
+                .iter()
+                .map(|one| one.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of("0::/\n"), ["/r"]);
+        assert_eq!(
+            of("0::/a.slice/b c\n"),
+            ["/r", "/r/a.slice", "/r/a.slice/b c"]
+        );
+        assert_eq!(
+            of("1:cpu:/x\n0::/a\n"),
+            ["/r", "/r/a"],
+            "both kinds at once"
+        );
+        assert_eq!(of("0::/../b\n"), ["/r", "/r/b"], "never above the root");
+        assert!(of("4:memory:/docker/x\n").is_empty(), "only the old kind");
+    }
+
+    #[test]
+    fn what_a_group_keeps_of_files_is_not_taken() {
+        let max = (512 * MIB).to_string();
+        let used = (500 * MIB).to_string();
+        let kinds = |files: u64| {
+            let files = files * MIB / 2;
+            format!("anon 1\nfile 99999999\nactive_file {files}\ninactive_file {files}\n")
+        };
+        for (name, files, left) in [("full", 0, 12), ("files", 300, 312)] {
+            let folder = group(
+                name,
+                &[
+                    ("memory.max", &max),
+                    ("memory.current", &used),
+                    ("memory.stat", &kinds(files)),
+                ],
+            );
+            let memory = of_group(&folder).unwrap().unwrap();
+            let expected = Memory {
+                size: 512 * MIB,
+                left: left * MIB,
+            };
+            assert_eq!(memory, expected, "{name}");
+            assert_eq!(memory.is_short(), files == 0, "{name}");
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_group_without_a_limit_or_out_of_sight_says_nothing() {
+        let files = [
+            ("memory.max", "max\n"),
+            ("memory.current", "1\n"),
+            ("memory.stat", ""),
+        ];
+        let folder = group("free", &files);
+        assert_eq!(of_group(&folder).unwrap(), None);
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(of_group(&folder).unwrap(), None);
+    }
+
+    /// Honest runs read the same shared bytes, each at a place of its own. The kernel counts them for each.
+    #[test]
+    fn what_is_mapped_and_shared_is_not_counted_and_what_was_written_is() {
+        const SIZE: usize = 256 << 20;
+        let own = std::process::id();
+        let map = |flags, file| {
+            // SAFETY: a new place that the kernel chooses, and it is never given back.
+            let at = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    flags,
+                    file,
+                    0,
+                )
+            };
+            assert_ne!(at, libc::MAP_FAILED);
+            // SAFETY: it was just mapped, with this size, and is no one else's.
+            unsafe { at.write_bytes(1, SIZE) };
+        };
+        // Other tests of this process take a little too.
+        let half = SIZE as u64 / 2;
+        let before = memory_of(own).unwrap();
+        map(libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1);
+        let shared = memory_of(own).unwrap();
+        assert!(shared < before + half, "{before} {shared}");
+        map(libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1);
+        let written = memory_of(own).unwrap();
+        assert!(written > before + half, "{before} {written}");
+    }
+
+    /// The starter takes that answer for "it is about to end".
+    #[test]
+    fn a_process_that_has_ended_has_no_memory_to_tell_of() {
+        let mut child = Command::new("/bin/true")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its end is there to be looked at, and nobody has.
+        // SAFETY: all zeros is a valid value, and the call writes nothing else.
+        let result = unsafe {
+            let mut about: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, child.id(), &raw mut about, options)
+        };
+        assert_eq!(result, 0);
+        let error = memory_of(child.id()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+        assert!(is_ending(child.id()));
+        assert!(!is_ending(std::process::id()));
+        child.wait().unwrap();
+    }
 }
