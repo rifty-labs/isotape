@@ -154,6 +154,8 @@ test("a long first run puts it off for a second, not for ever", time, async (t) 
   await spare();
   const b = await held("b");
   pass(999);
+  // The pool looks again after each run.
+  await run("a");
   await quiet();
   assert.ok(!hasSpare());
   pass(1);
@@ -348,10 +350,10 @@ test("one that is never up is ended", time, async (t) => {
 });
 
 test("a tenant may come before it is up", time, async (t) => {
-  const { run, started, spare } = open(t);
+  const { run, started, hasSpare } = open(t);
   await run("a");
-  await spare();
-  // In the same turn, so nothing of it was read yet.
+  // Not `spare`, which sleeps: nothing of it was read yet.
+  while (!hasSpare()) await turn();
   const [b, c] = await Promise.all([run("b"), run("b", { code: "export default 2" })]);
   assert.ok(b.status === "ok" && c.status === "ok" && c.value === 2);
   assert.ok(started.length >= 2);
