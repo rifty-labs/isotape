@@ -3,9 +3,9 @@
 Programs attack V8, and its fixes of holes are why isotape follows the newest `v8` crate ([GOAL.md](../GOAL.md), I7). So a
 bump goes before other work.
 
-**Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day and opens an issue for the newest
-version, one for each. In a public repository GitHub switches such a schedule off after 60 days without activity. It does
-not see a hole that Chrome has fixed and the crate has not, and months can go by between two crates. For that, read the
+**Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day. It opens an issue for the newest version, one for
+each, and another one when crates.io has had no newer V8 for 30 days, one for each V8. In a public repository GitHub switches such a schedule off after 60 days without activity. It does
+not see a hole that Chrome has fixed and the crate has not: for that, read the
 [releases of Chrome](https://chromereleases.googleblog.com) when they speak of a hole in V8 that is being used. They name
 the version of Chrome, which is another number: `https://chromiumdash.appspot.com/fetch_version?version=<Chrome's>` has
 V8's as `v8_version`. Compare that with `isotape-worker --version`. If the first two parts differ, the numbers do not say
@@ -27,6 +27,46 @@ whether the fix is in ours. Ask at [rusty_v8](https://github.com/denoland/rusty_
 6. Measure on a quiet machine, before and after: [bench/README.md](../bench/README.md).
 
 A red test is not made to fit. It says that V8 behaves differently, and the comment beside the code says why that matters.
+
+## No new crate for a long time
+
+A new crate often has the V8 of the one before, and a new V8 can take months: V8 15.2 was the newest on crates.io from
+1 August to 2 December 2026. Fixes for the same version of V8 do not come by themselves either: the crates of 2 and 8 December
+have V8 as it was on 7 November.
+
+**Nobody has tried any of what follows.** It is what one can read in rusty_v8, and no promise that it works or how long it
+takes. [GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of
+our own is one.
+
+The cheapest is to ask [rusty_v8](https://github.com/denoland/rusty_v8/issues) for a release. If that is not enough, isotape
+can use a V8 that we have built. There are three places to take the fix from:
+
+| From | Good | Bad |
+|---|---|---|
+| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same version of V8 with the fixes made for it since | it ends when Chrome stops mending that version |
+| `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
+| one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
+
+Then:
+
+1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit, and in our `Cargo.toml` a
+   `[patch.crates-io]` that points to it. The notices, the list of what is in the worker and its number of V8 are read from
+   the sources of the crate, so another archive alone would make them wrong.
+2. `V8_FROM_SOURCE=1` builds V8 there, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
+   it needs is under "Build V8 from Source" in the README of rusty_v8.
+3. The archive and the file `src_binding_….rs` of each build go to a place that CI can read. `RUSTY_V8_ARCHIVE` names the
+   folder with both, in each workflow and in `packages/packaging/linux/build.sh`, which hands on only the variables it
+   names. **Without it the build takes the old V8 from GitHub.** The new hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an
+   error.
+4. All steps above, from the notices on. `take-notices.ts` takes them from rusty_v8 itself and has to learn about the fork.
+
+What it costs:
+
+- **Time to build.** The README of rusty_v8 says more than 30 minutes. In its CI of 8 December 2026 the jobs for Linux on x64
+  took up to 70 minutes and those for Macs with Apple silicon about 15; we do not know what they had in a cache.
+- **The proof.** Whoever builds V8 has to show what from. Today that is rusty_v8. Then it is us: the build has to run in CI,
+  from a commit that is named, and all tests on both systems have to pass with it.
+- **Every fix after that.** Until a crate has caught up, each new hole is this work once more. Then the patch goes out again.
 
 ## What a test watches
 
