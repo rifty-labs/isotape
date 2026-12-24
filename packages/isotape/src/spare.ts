@@ -1,5 +1,4 @@
-import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
-import { ProtocolError } from "./protocol/index.ts";
+import { Child, type ChildOwner } from "./child.ts";
 
 /**
  * A worker process that stands ready and belongs to nobody. No code of any guest has run in it, and it has been sent
@@ -7,14 +6,12 @@ import { ProtocolError } from "./protocol/index.ts";
  */
 export class Spare implements ChildOwner {
   readonly #child: Child;
-  readonly #onGone: (hasFailed: boolean) => void;
+  readonly #onGone: () => void;
   #given = false;
-  /** It was told to end because nobody needs it. */
-  #retired = false;
   #ending = false;
 
-  /** `onGone` is called when it has ended, unless it was given away: `hasFailed` if nobody asked for that. */
-  constructor(binary: string, onGone: (hasFailed: boolean) => void) {
+  /** `onGone` is called when it has ended, unless it was given away. */
+  constructor(binary: string, onGone: () => void) {
     this.#onGone = onGone;
     this.#child = new Child(binary, "later", this);
   }
@@ -41,9 +38,7 @@ export class Spare implements ChildOwner {
 
   /** Ends it, because nobody needs it. */
   retire(): void {
-    if (!this.isFree) return;
-    this.#retired = true;
-    this.#child.end();
+    if (this.isFree) this.#child.end();
   }
 
   /** Ends it if it is late. Called from time to time. */
@@ -58,8 +53,8 @@ export class Spare implements ChildOwner {
 
   ready(): void {}
 
-  message(message: WorkMessage): void {
-    if (message.type !== "leaving") throw new ProtocolError("unknown-run");
+  /** That can only be `leaving`: the session refuses all that is about a run. */
+  message(): void {
     this.#child.end();
   }
 
@@ -71,6 +66,6 @@ export class Spare implements ChildOwner {
   }
 
   gone(): void {
-    this.#onGone(!this.#retired);
+    this.#onGone();
   }
 }

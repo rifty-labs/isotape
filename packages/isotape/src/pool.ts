@@ -18,7 +18,7 @@ const LOOK_MS = 1000;
 const LOOK_LEAST_MS = 10;
 /** After so many processes that ended before they began it, a run is given up. */
 const MOST_HANDED = 3;
-/** After so many spare processes in a row that ended by themselves, there are none until a run has started one that works. */
+/** After so many spare processes in a row that ended before a tenant came, a process that works has to be started for a run before the next. */
 const MOST_SPARES_LOST = 3;
 
 /** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
@@ -296,9 +296,9 @@ export class Pool implements Owner, HeldOwner {
     // `spawn` calls hooks of the service.
     if (this.#wantsSpare(isLate)) {
       this.step(() => {
-        const spare = new Spare(this.#binary, (hasFailed) => {
+        const spare = new Spare(this.#binary, () => {
           this.#spare = undefined;
-          if (hasFailed) this.#sparesLost++;
+          this.#sparesLost++;
           this.update();
         });
         this.#spare = spare;
@@ -327,7 +327,8 @@ export class Pool implements Owner, HeldOwner {
   #next(): Step<Run, WorkerProcess> | undefined {
     const step = nextStep(this.#options, this.#turns, this.#processes);
     if (step === undefined || this.#spare === undefined || this.#spare.isFree) return step;
-    // One that ends has its place until it is gone, in a moment. It is there only if `nextStep` finds a place free.
+    // One that ends has its place until it is gone, in a moment, and those behind in line wait with the first for that.
+    // It is there only if `nextStep` finds a place free.
     const needsPlace = !this.#turns.open.has(domainOf(step.tenant.name, this.#options));
     return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses ? undefined : step;
   }

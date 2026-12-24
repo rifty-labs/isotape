@@ -58,6 +58,18 @@ function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinar
   return { pool, run, held, started, hasSpare, spare, lose };
 }
 
+/** A worker's program where each process does this instead, or only the spare ones, while the others are real. */
+const only = (does: string) => program(does, `exec ${attacker(does)}`);
+const ahead = (does: string) => program(`ahead ${does}`, `[ "$2" = --ahead ] && exec ${attacker(does)}\nexec '${workerBinary()}' "$@"`);
+const attacker = (does: string) => `'${process.execPath}' '${import.meta.dirname}/attacker.ts' '${does}' ${process.pid}`;
+
+function program(name: string, script: string): string {
+  const file = join(folder, name.replaceAll(" ", "-"));
+  writeFileSync(file, `#!/bin/sh\n${script}\n`);
+  chmodSync(file, 0o755);
+  return file;
+}
+
 /** Time enough for what must not happen. */
 const quiet = async () => {
   for (let i = 0; i < 20; i++) await turn();
@@ -120,14 +132,31 @@ test("the next one is not started before the first runs in the last one have end
   assert.equal(started.length, 3);
 });
 
+test("while a run waits, none is started", time, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { run, held, started, spare } = open(t, { maxRunsPerTenant: 1 });
+  await run("a");
+  // Before the pool gets to it.
+  const first = held("a");
+  const waits = run("a");
+  const { end, result } = await first;
+  await quiet();
+  assert.equal(started.length, 1);
+  end();
+  await Promise.all([result, waits]);
+  await spare();
+});
+
 test("a long first run does not put it off for ever", time, async (t) => {
   const { run, held, started, spare, hasSpare } = open(t);
   await run("a");
   await spare();
   const b = await held("b");
   assert.ok(!hasSpare());
+  let isOver = false;
+  void b.result.then(() => (isOver = true));
   await spare();
-  assert.equal(started.length, 3);
+  assert.ok(started.length === 3 && !isOver);
   b.end();
   await b.result;
 });
@@ -171,12 +200,23 @@ test("one that ends has its place until it is gone", time, async (t) => {
   const ready = await spare();
   pool.state.spare!.retire();
   assert.ok(pool.state.spare !== undefined && !pool.state.spare.isFree);
-  const [b, a] = [run("b"), run("a")];
+  const [a, b] = [run("a"), run("b")];
   assert.equal(started.length, 2, "b waits for the end of it");
+  assert.ok([...pool.state.processes].some(({ domain, idle }) => domain === "a" && !idle), "a does not");
   assert.equal((await a).status, "ok");
   assert.equal((await b).status, "ok");
   assert.equal(ready.signalCode, "SIGKILL");
   assert.equal(workers().length, 2);
+});
+
+test("one that ends is given to nobody", time, async (t) => {
+  const { pool, run, started, spare } = open(t);
+  await run("a");
+  await spare();
+  pool.state.spare!.retire();
+  const b = run("b");
+  assert.equal(started.length, 3, "there is room for one more");
+  assert.equal((await b).status, "ok");
 });
 
 test("one that dies is replaced a few times, and no run hears of it", time, async (t) => {
@@ -193,6 +233,9 @@ test("one that dies is replaced a few times, and no run hears of it", time, asyn
   assert.equal((await run("c")).status, "ok");
   await spare();
   assert.equal(started.length, 7);
+  for (let i = 0; i < 2; i++) await lose();
+  await spare();
+  assert.equal(started.length, 9);
 });
 
 test("one that was given up is tried once for each process that is started, not three times", time, async (t) => {
@@ -208,12 +251,7 @@ test("one that was given up is tried once for each process that is started, not 
 
 test("one that says it leaves, or says what it cannot know, is not used", time, async (t) => {
   for (const does of ["leaves at once", "ends a run at once"]) {
-    // The first process is a real one.
-    const file = join(folder, does.replaceAll(" ", "-"));
-    const attacker = `'${process.execPath}' '${import.meta.dirname}/attacker.ts' '${does}' ${process.pid}`;
-    writeFileSync(file, `#!/bin/sh\n[ "$2" = --ahead ] && exec ${attacker}\nexec '${workerBinary()}' "$@"\n`);
-    chmodSync(file, 0o755);
-    const { run, started, hasSpare } = open(t, {}, file);
+    const { run, started, hasSpare } = open(t, {}, ahead(does));
     assert.equal((await run("a")).status, "ok");
     await until(() => started.length === 4 && !hasSpare());
     assert.equal((await run("b")).status, "ok");
@@ -222,10 +260,35 @@ test("one that says it leaves, or says what it cannot know, is not used", time, 
 });
 
 test("where no process works, none is started ahead, and the error is that of the run", time, async (t) => {
-  const { run, hasSpare, pool } = open(t, {}, join(folder, "nothing"));
+  const { run, started, hasSpare, pool } = open(t, {}, join(folder, "nothing"));
   for (let i = 0; i < 3; i++) await assert.rejects(run("a"), { code: "ISOTAPE_WORKER_START_FAILED", message: /ENOENT/ });
   await quiet();
   assert.ok(!hasSpare() && pool.state.processes.size === 0);
+  assert.equal(started.length, 3);
+});
+
+test("while nobody knows whether processes work, none is started ahead", time, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { run, started } = open(t, {}, only("silent"));
+  const result = run("a");
+  // Now the pool looks for what takes too long.
+  t.mock.timers.tick(1000);
+  await quiet();
+  assert.equal(started.length, 1);
+  started[0]!.kill("SIGKILL");
+  await assert.rejects(result, { code: "ISOTAPE_WORKER_START_FAILED" });
+});
+
+test("one that is never up is ended", time, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { pool, run, started } = open(t, { idleProcessMs: 2 ** 31 - 1 }, ahead("silent"));
+  await run("a");
+  await until(() => pool.state.spare !== undefined);
+  // Each look at the clock is a minute later.
+  let now = performance.now();
+  t.mock.method(performance, "now", () => (now += 60_000));
+  for (let i = 0; i < 2; i++) t.mock.timers.tick(1000);
+  await until(() => started[1]!.signalCode === "SIGKILL");
 });
 
 test("a tenant may come before it is up", time, async (t) => {
@@ -257,6 +320,10 @@ test("it ends when no run has begun for as long as a process may be idle", time,
   await sleep(50);
   assert.equal(started.length, 2, "and no other takes its place");
   assert.equal((await run("b")).status, "ok");
+  // Also if it is the only process left.
+  await spare();
+  started[2]!.kill("SIGKILL");
+  await until(() => workers().length === 0);
 });
 
 test("`close` ends it, and starts none after the last run", time, async (t) => {
@@ -304,6 +371,9 @@ test("it does not keep the service from ending, and ends with it", time, async (
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
     await until(() => workers().length === 2);
+    // Nothing but this run keeps the service, and it is in the process that did not.
+    await isotape.run({ tenant: "b", code: "export default new Promise((done) => setTimeout(done, 200))" });
+    await until(() => workers().length === 3);
     console.log(workers().join());
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
