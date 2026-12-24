@@ -193,6 +193,7 @@ test("a cancel is not held up by a large answer", time, async (t) => {
     },
   });
   assert.equal(result.status, "cancelled");
+  assert.ok(starts[0]!.stdin!.bytesWritten < answer.length, "the worker had all of the answer before the cancel");
   assert.equal((await run("a")).status, "ok");
 });
 
