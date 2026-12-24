@@ -116,6 +116,7 @@ mod text;
 mod threads;
 mod timers;
 mod uncounted;
+mod views;
 mod watchdog;
 
 pub use control::{LOST_AFTER, STOP_GRACE};
