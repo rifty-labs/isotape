@@ -161,7 +161,8 @@ export interface IsotapeOptions {
   if that one does not start either do they reject. They leave the old one when isotape ends it and do not wait until it is
   gone, which can take long if it hangs in the system. It keeps its place until then, and there is no new spare process.
   If all places are taken, the runs wait for the next turn of their
-  tenant, and there is no new spare process before they have one of their own. If the sandbox is missing, starting
+  tenant, and there is no new spare process before they have one of their own. The place they get then can be that of the old
+  one, and in that case they do wait until it is gone ([Placement](#placement)). If the sandbox is missing, starting
   again would not help: the runs reject with `ISOTAPE_SANDBOX_UNAVAILABLE`, as in any other process.
   Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
   being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if

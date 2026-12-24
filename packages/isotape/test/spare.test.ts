@@ -535,6 +535,11 @@ test("one that the system does not end keeps no run waiting, of its tenant or of
   assert.ok((await Promise.all(results)).every(({ status }) => status === "ok"));
   assert.equal(started.length, 4, "one more for each of the two tenants");
   assert.ok(!hangs.hasEnded && pool.state.runs.size === 0);
+  const old = [...pool.state.processes].find(({ isEnding }) => isEnding)!;
+  const kept = [...old.state.tenants.values()].flatMap(({ texts }) => [...texts.values()].map(({ message }) => message));
+  const starts = kept.flatMap((message) => (message as { followers?: { frames: unknown[]; onSent: unknown }[] }).followers ?? []);
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every(({ frames, onSent }) => frames.length === 0 && onSent === undefined), "it keeps no run and no input");
   // It still has its place, and nobody knows whether the next one would hang as well.
   pass(11_000);
   await quiet();
@@ -830,7 +835,8 @@ test("one that says it is up when its end is decided costs no run", time, async 
   execFileSync("mkfifo", [pipe]);
   writeFileSync(hello, Buffer.concat(new Session(() => undefined).hello().flat()));
   const { binary, goOn } = heldBack("speaks late", `(read -r _ < '${pipe}'; cat '${hello}') & exit 3`);
-  const { run, started, spare } = open(t, {}, binary);
+  const { pass } = clock(t);
+  const { pool, run, started, spare, hasSpare } = open(t, {}, binary);
   await run("a");
   const late = await spare();
   const result = run("b");
@@ -838,7 +844,13 @@ test("one that says it is up when its end is decided costs no run", time, async 
   await until(() => late.hasEnded);
   await writeFile(pipe, "now\n");
   assert.equal((await result).status, "ok");
-  assert.equal(started.length, 3);
+  // Nor is it one that was up: the next one waits as after any that broke.
+  await cleared(pool);
+  pass(9000);
+  await quiet();
+  assert.ok(!hasSpare() && started.length === 3);
+  pass(1000);
+  await spare();
 });
 
 test("with a shared process, or if nothing may be idle, there is none", time, async (t) => {

@@ -518,9 +518,9 @@ export class WorkerProcess implements ChildOwner, Place {
       return;
     }
     if (message.type === "back") return this.#back(message.run);
-    const run = this.#runs.get(message.run)!;
+    const run = this.#runs.get(message.run);
     // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
-    if (run.start?.sent !== true) throw new ProtocolError("unknown-run");
+    if (run?.start?.sent !== true) throw new ProtocolError("unknown-run");
     if (message.type === "call") {
       run.called(message);
       // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.
@@ -665,7 +665,8 @@ export class WorkerProcess implements ChildOwner, Place {
       this.isNew = false;
     }
     if (!run.settled) {
-      // It may wait for long, and would keep all that waited here with it.
+      // It may wait for long, and would keep all that waited here with it. Nor does this process keep the run and its input.
+      this.#child.outbox.withdraw(run.start!);
       run.start = undefined;
       run.texts = [];
       this.#owner.handBack(run, !this.isSpareStart);
