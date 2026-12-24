@@ -789,6 +789,38 @@ mod tests {
         assert_eq!((heap.awaited, heap.taken), (0, 0));
     }
 
+    /// V8 keeps its limit for pages until the stop, and has none from then on.
+    #[test]
+    fn a_stopped_program_gets_a_few_more_pages() {
+        if !is_alone("heap::tests::a_stopped_program_gets_a_few_more_pages") {
+            return;
+        }
+        let program = program();
+        let opens = |pages| (0..pages).all(|_| program.may_open(PIECE));
+        assert!(opens(1000));
+        program.stopped();
+        assert!(opens(AFTER_STOP / PIECE));
+        assert!(!opens(1));
+    }
+
+    /// It can be over its share at the stop, which is why it is stopped.
+    #[test]
+    fn a_stopped_program_is_lost_for_what_it_takes_after_the_stop() {
+        if !is_alone("heap::tests::a_stopped_program_is_lost_for_what_it_takes_after_the_stop") {
+            return;
+        }
+        let program = program();
+        let grown_to = |addresses| {
+            program.known_addresses.set(addresses);
+            program.has_grown_since_the_stop()
+        };
+        program.stopped();
+        let at_stop = 2 * program.addresses;
+        assert!(!grown_to(at_stop));
+        assert!(!grown_to(at_stop + AFTER_STOP));
+        assert!(grown_to(at_stop + AFTER_STOP + PIECE));
+    }
+
     /// V8 can be refused more room in place, and then find by itself that a new piece does not fit either.
     /// What it announces after that is about the heap.
     #[test]
