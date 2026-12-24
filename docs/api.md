@@ -1000,7 +1000,7 @@ export interface CloseOptions {
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one, Linux copies
   the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this
-  once and not for each worker. On macOS a start costs little of that anyway; there the starter is needed to end
+  once and not for each worker. On macOS the starter is needed to end
   the workers. The starter never sees a program, an input or a result, stays until
   `close()`, and does not keep your service alive. If it ends, all its workers end ([on macOS](#macos) with one exception): their runs
   resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next

@@ -358,7 +358,7 @@ test("if the process that starts the workers dies, they all end with it, and the
     // No program is to blame, also not one that was alone.
     assert.deepEqual([result.alone, result.reason], [false, lost]);
   }
-  // Nothing says so but the system: they were killed, and are not our children.
+  // Only the system says so: they are not our children. On Linux it has killed them, on macOS their input was closed.
   await until(() => !before.some(isKnown));
   assert.equal((await run("a")).status, "ok");
   assert.equal(starters().length, 1);

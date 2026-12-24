@@ -207,6 +207,19 @@ impl Starter {
         }
     }
 
+    /// As long as nobody says that the pipes have arrived, the starter does not look how the worker ended.
+    #[cfg(target_os = "macos")]
+    fn start_without_answers(&mut self, number: u32) -> Worker {
+        self.order(START, number);
+        let id = self.id(number);
+        let pipes =
+            ["stdin", "stdout", "stderr"].map(|name| (name.into(), self.pipe(number, name)));
+        Worker {
+            id,
+            pipes: pipes.into(),
+        }
+    }
+
     fn start(&mut self, number: u32) -> Worker {
         self.order(START, number);
         self.started(number)
@@ -789,14 +802,7 @@ fn a_worker_that_had_ended_by_itself_did_not_end_for_its_memory() {
     let script = script("ends-by-itself", "read line\nexit 7");
     // Any memory is too much.
     let mut starter = Starter::with(&script, &["0", level.file()]);
-    starter.order(START, 1);
-    let id = starter.id(1);
-    // As long as nobody says that they have arrived, the starter does not look how it ended.
-    let pipes = ["stdin", "stdout", "stderr"].map(|name| (name.into(), starter.pipe(1, name)));
-    let mut worker = Worker {
-        id,
-        pipes: pipes.into(),
-    };
+    let mut worker = starter.start_without_answers(1);
     level.says("1");
     worker.waiting("stdin").write_all(b"now\n").unwrap();
     worker.wait_for_end();
@@ -814,7 +820,8 @@ fn a_worker_that_had_ended_by_itself_did_not_end_for_its_memory() {
 #[test]
 fn a_level_that_nobody_says_ends_it() {
     let mut starter = Starter::with(YES, &["0", "/nowhere/level"]);
-    let worker = starter.start(1);
+    // An answer could come after the end of the starter.
+    let worker = starter.start_without_answers(1);
     worker.wait_for_end();
     starter.assert_refuses("does not say whether it is short of memory: No such file");
 }
