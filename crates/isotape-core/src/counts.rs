@@ -68,7 +68,7 @@ pub(crate) fn answers_are_handed() {
 
 pub(crate) fn isolate(params: v8::CreateParams) -> v8::OwnedIsolate {
     ISOLATES.fetch_add(1, Relaxed);
-    v8::Isolate::new(params)
+    v8::Isolate::new(with_all_room_for_code(params))
 }
 
 /// `params` have the state in them.
@@ -83,7 +83,14 @@ pub(crate) fn snapshot_creator(
     params: v8::CreateParams,
 ) -> v8::OwnedIsolate {
     ISOLATES.fetch_add(1, Relaxed);
-    v8::Isolate::snapshot_creator(Some(references), Some(params))
+    v8::Isolate::snapshot_creator(Some(references), Some(with_all_room_for_code(params)))
+}
+
+/// V8 reserves the room for the machine code of all programs with the first isolate of the process, as much as that one
+/// asks for, and never more. So each asks for all there can be, however small its heap is: `heap_limits` asks for as much as
+/// the heap has. 0 is V8's word for all.
+fn with_all_room_for_code(params: v8::CreateParams) -> v8::CreateParams {
+    params.set_code_range_size_in_bytes(0)
 }
 
 pub(crate) fn context<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Context> {
