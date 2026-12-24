@@ -20,7 +20,8 @@ the same processor, a commit without local changes, no `config.toml` for cargo (
 `.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first, plug a
 laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
 agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
-scenarios for some minutes, prints the table and writes it to `results/`.
+scenarios, prints the table and writes it to `results/`. That takes well over 20 minutes; about 19 of them are the
+[pauses](#after-a-pause).
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
@@ -133,8 +134,8 @@ How long a run takes from Node depends on what came just before it. A worker pro
 - **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
   for it.
 
-`native-call` and `shared-bytes` subtract one run from another. There is a pause before each of the two, so that both find an
-isolate ready and it drops out of the difference.
+`native-call` and `shared-bytes` subtract one run from another. There is a pause before each of the two, so that either
+both find an isolate ready or both make one, and it drops out of the difference.
 
 **This makes no program run faster than in bare V8.** The work is the same, a part of it is only done earlier, and whoever uses V8
 directly can do that, too. So in all scenarios with a pause `bare V8 to its result` also makes its isolate in the pause, and the overhead
