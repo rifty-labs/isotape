@@ -859,8 +859,9 @@ next `input`.
   its work allows. On macOS it is the one browsers use there, and
   [weaker](#macos) than on Linux. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
-- `'shared-process'` suits programs you would also run side by side in one process of your own: your
-  own team's rules, or one customer per service instance.
+- **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** V8 always has
+  holes, also published ones that [isotape does not have the fix for yet](../README.md#when-v8-has-a-hole). It suits programs
+  you would also run side by side in one process of your own: your own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
