@@ -112,7 +112,9 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
     await Promise.all([run("b", options), run("b", options)]);
     const isShared = placement === "shared-process";
-    assert.deepEqual(take().sent.sort(), isShared ? ["start", "start"] : ["bytes", "hello", "start", "start", "text"]);
+    // Each tenant has a text of its own, also in one process.
+    const own = ["start", "start", "text"];
+    assert.deepEqual(take().sent.sort(), isShared ? own : ["bytes", "hello", ...own]);
     // An answer brings those that the process does not have, once.
     const more = await isotape.shareBytes(new Uint8Array(1 << 20));
     const get = { code: "export default (_, host) => Promise.all([host.get(), host.get()])", host: { get: () => [bytes, more, more] } };
@@ -129,7 +131,7 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     await run("a");
     await run("b");
     const releases = isShared ? ["release", "release"] : ["release", "release", "release"];
-    assert.deepEqual(take().sent.sort(), [...releases, "start", "start", ...(isShared ? ["text"] : ["text", "text"])]);
+    assert.deepEqual(take().sent.sort(), [...releases, "start", "start", "text", "text"]);
     t.mock.restoreAll();
   }
 });
@@ -186,8 +188,8 @@ test("each text goes to a process once for each tenant, also when several runs s
   assert.ok(results.every((result) => result.status === "ok" && result.value === 3));
   const { sent, tenants } = take();
   assert.deepEqual(sent.sort(), ["hello", "start", "start", "start", ...Array(6).fill("text")]);
-  // What is compiled for one tenant is not used for another.
-  assert.deepEqual(tenants, [1, 2, 1]);
+  // A run waits for the texts of its own tenant only, so the second one of `x` may go before that of `y`.
+  assert.deepEqual(tenants.sort(), [1, 1, 2]);
 });
 
 test("a tenant's first run of a program is the same whether another tenant has run it or not", time, async (t) => {
