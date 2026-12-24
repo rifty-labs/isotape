@@ -9,7 +9,7 @@ import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
-import { pattern, Random } from "./protocol/random.ts";
+import { pattern, patternOf, Random } from "./protocol/random.ts";
 
 const [, , seed] = process.argv;
 const { ppid } = process;
@@ -364,7 +364,7 @@ function onStart(id: number, message: Reader): void {
   for (let i = 0; i < functions; i++) message.string(0);
   while (message.position % 8 !== 0) message.u8();
   const { token, begins, large } = readValue(message, Infinity).value as { token: string; begins: string; large?: Uint8Array };
-  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
+  if (large !== undefined && Buffer.compare(large, patternOf(token, large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
   const of = token.split(",")[0]!;
   if (tenant === undefined) [tenant, number] = [of, calledSo];
@@ -395,7 +395,7 @@ function onAnswer(id: number, message: Reader, bytes: number): void {
   if (answer.token !== run.token) wrong(`${run.token} gets an answer for ${answer.token}`);
   else if (answer.seed !== seed) wrong(`${run.token} gets the answer to another call`);
   const { large } = answer as { large?: Uint8Array };
-  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
+  if (large !== undefined && Buffer.compare(large, patternOf(run.token, large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
   if (runs.has(id)) act(run);
 }
 
