@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 
-use crate::control::{Control, Finish};
+use crate::control::{Control, Finish, Grace};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
 use crate::modules::{self, Modules};
@@ -13,7 +13,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, engine, ops, threads, uncounted, watchdog};
+use crate::{Error, counts, engine, ops, threads, uncounted, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -66,7 +66,7 @@ impl Setup {
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
-    let running = Running::accept(&setup.limits, outlet)?;
+    let running = Running::accept(&setup.limits, outlet, Grace::USUAL)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(&setup, &running)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -91,7 +91,7 @@ enum Left {
 }
 
 fn on_thread(setup: &Setup, running: &Arc<Running>) {
-    let Some(share) = running.share(&setup.limits) else {
+    let Some(share) = running.share() else {
         return;
     };
     let ended = isolate::guarded(running, || {
@@ -181,9 +181,9 @@ fn evaluate(
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
-    let default = v8::Context::new(scope, Default::default());
+    let default = counts::context(scope);
     scope.set_default_context(default);
-    let context = v8::Context::new(scope, Default::default());
+    let context = counts::context(scope);
     // Programs find it at index 0.
     scope.add_context(context);
     let scope = &mut v8::ContextScope::new(scope, context);
@@ -208,9 +208,7 @@ fn evaluate(
         // `finish` says why.
         Err(End::Stopped | End::TooLarge) => nothing,
     };
-    let finish = control.finish();
-    watchdog::forget(running);
-    Some((finish?, left))
+    Some((running.finish()?, left))
 }
 
 fn run_code(scope: &mut v8::PinScope<'_, '_>, setup: &Setup, control: &Control) -> Result<(), End> {

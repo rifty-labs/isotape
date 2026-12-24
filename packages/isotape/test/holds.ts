@@ -3,7 +3,8 @@
  * break without any run showing it at once: more processes than allowed, a place given out twice, a run that is lost.
  */
 import type { TestContext } from "node:test";
-import type { State } from "../src/environment.ts";
+import type { Child } from "../src/child.ts";
+import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
@@ -27,8 +28,22 @@ export function broken(pool: Pool): string[] {
 
   // Places. Each has one process, and at most one that waits for it.
   const first = processes.filter(({ predecessor }) => predecessor === undefined);
-  must(first.length <= maxProcesses, `${first.length} places are taken, of ${maxProcesses}`);
-  must(processes.filter(({ isLaunched }) => isLaunched).length <= maxProcesses, "more processes live than may");
+  const { spare } = state;
+  const spares = spare === undefined ? 0 : 1;
+  must(first.length + spares <= maxProcesses, `${first.length + spares} places are taken, of ${maxProcesses}`);
+  const live = processes.filter(({ isLaunched }) => isLaunched).length;
+  must(live + spares <= maxProcesses, "more processes live than may");
+  if (spare !== undefined) {
+    const { child, wasGiven } = spare.state;
+    must(!wasGiven, "a process that was given to a tenant is the spare one");
+    must(processes.every((process) => process.state.child !== child), "the spare process is also a tenant's");
+    must(child.isLaunched, "a spare process is kept that was not started");
+    must(child.session.state.runs.length === 0, "the spare process has a run");
+    // The greeting may still wait for the pipe.
+    must(child.outbox.waiting.length <= 1, "the spare process is sent something");
+    must(!state.options.shared && state.options.idleProcessMs > 0, "there is a spare process where there may be none");
+    must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
+  }
   for (const process of processes) {
     const { predecessor, successor, isLaunched, isLeaving, idle } = process;
     must(isLaunched === (predecessor === undefined), "a process waits to be launched and for nothing, or the reverse");
@@ -89,19 +104,17 @@ export function broken(pool: Pool): string[] {
     must(isStarted === place < maxProcesses, "a setup has a process before its turn, or none though it is its turn");
   });
 
-  // States. One is kept for as long as it is not released or a run needs it, and then nowhere.
-  const users = new Map<State, number>();
-  for (const { request: { environment } } of state.runs) {
-    if (environment !== undefined) users.set(environment, (users.get(environment) ?? 0) + 1);
-  }
-  for (const environment of new Set([...users.keys(), ...processes.flatMap((process) => [...process.state.states.keys()])])) {
-    const own = users.get(environment) ?? 0;
-    must(environment.state.users === own, `${own} runs use a state, and ${environment.state.users} are counted`);
-    must(environment.state.isHeld, "a run or a process has a state that is let go");
-    must(!isLeftOver(environment), "a state is kept that is released and that no run needs");
-    for (const holder of environment.holders) {
-      must(state.processes.has(holder), "a state is counted for a process that is gone");
-      must(holder.state.states.has(environment), "a state is counted for a process that does not have it");
+  // States and shared bytes. One is kept for as long as it is not released or a run needs it, and then nowhere.
+  const users = new Map<Held, number>();
+  for (const run of state.runs) for (const held of neededBy(run)) users.set(held, (users.get(held) ?? 0) + 1);
+  for (const held of new Set([...users.keys(), ...processes.flatMap((process) => [...process.state.held.keys()])])) {
+    const own = users.get(held) ?? 0;
+    must(held.state.users === own, `${own} runs use a state or shared bytes, and ${held.state.users} are counted`);
+    must(held.state.isHeld, "a run or a process has a state or shared bytes that are let go");
+    must(!isLeftOver(held), "a state or shared bytes are kept that are released and that no run needs");
+    for (const holder of held.holders) {
+      must(state.processes.has(holder), "a state or shared bytes are counted for a process that is gone");
+      must(holder.state.held.has(held), "a state or shared bytes are counted for a process that does not have them");
     }
   }
 
@@ -109,7 +122,7 @@ export function broken(pool: Pool): string[] {
   const now = performance.now();
   for (const process of processes) {
     const { heapMiB, isReady, leavingSince } = process;
-    const { runs, texts, textBytes, states, wasEnded, session, outbox } = process.state;
+    const { runs, texts, textBytes, held, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
     const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
     must(heap === heapMiB && heap <= HEAP_MIB, `the runs of a process have ${heap} MiB, and ${heapMiB} are counted`);
@@ -119,14 +132,13 @@ export function broken(pool: Pool): string[] {
       return Math.max(max, Math.min(startedAt + request.limits.wallMs, stoppedAt));
     }, 0);
     must(process.busyUntil === Math.min(until, leavingSince + LATE_MS), "`busyUntil` is not that of its runs");
-    for (const environment of states.keys()) must(environment.holders.has(process), "a process has a state nobody knows of");
+    for (const one of held.keys()) must(one.holders.has(process), "a process has a state or shared bytes nobody knows of");
     if (wasEnded) continue;
     // From here on for those that go on.
     for (const run of own) {
       // One that is settled and stays has an answer that the worker has not taken.
       must(!run.settled || run.unsent > 0, "a settled run keeps its place for nothing");
-      const { environment } = run.request;
-      must(environment === undefined || states.has(environment), "a run is in a process that does not have its state");
+      must(neededBy(run).every((one) => held.has(one)), "a run is in a process that does not have what it needs");
       if (!isReady) continue;
       const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
       must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
@@ -170,7 +182,7 @@ export function broken(pool: Pool): string[] {
     // A run that waits to be sent brings what it needs, and makes room when it goes out.
     must(bytes <= TEXT_BYTES || own.some(({ texts }) => texts.length > 0), "texts stay beyond the store");
     const ids = new Set([...texts.values()].map(({ id }) => id));
-    const stateIds = new Set([...states.keys()].map(({ id }) => id));
+    const heldIds = new Set([...held.keys()].map(({ id }) => id));
     let left = 0;
     const answers = new Map<number, number>();
     for (const { frames, next } of outbox) {
@@ -180,7 +192,9 @@ export function broken(pool: Pool): string[] {
         must(next > 0, "a text waits to be sent that is not in the store, and the pipe has none of it");
         left += header.readUInt32LE(8);
       }
-      if (kind === Kind.environment) must(next > 0 || stateIds.has(id), "a state waits to be sent that no run needs");
+      if (kind === Kind.environment || kind === Kind.bytes) {
+        must(next > 0 || heldIds.has(id), "a state or shared bytes wait to be sent that no run needs");
+      }
       // A `cancel` may cross the end of its run on the way. It is 12 bytes, and the worker drops it.
       if (kind === Kind.start || kind === Kind.answer) {
         must(runs.has(id), "a message of a run waits to be sent, and the run has no place");
@@ -199,11 +213,15 @@ export function broken(pool: Pool): string[] {
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
-  must(processes.length + state.setups.size === 0 || state.isLooking, "nothing looks for processes that are late");
+  must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
 }
 
-function isLeftOver({ state: { users, isReleased, isHeld }, holders }: State): boolean {
+function neededBy({ request: { environment }, sharedBytes = new Set() }: Run): Held[] {
+  return environment === undefined ? [...sharedBytes] : [environment, ...sharedBytes];
+}
+
+function isLeftOver({ state: { users, isReleased, isHeld }, holders }: Held): boolean {
   return isReleased && users === 0 && (isHeld || holders.size > 0);
 }
 
@@ -223,8 +241,10 @@ interface Seen {
 /** Looks at every pool after each of its steps, for as long as the test goes on. What is wrong is in the list. */
 export function watchSteps(t: TestContext): Seen {
   const pools = new Set<Pool>();
-  const released = new Map<State, Pool>();
+  const released = new Map<Held, Pool>();
   const stuck = new WeakMap<WorkerProcess, Stuck>();
+  /** Whose each process of the system is, from when it was given to a tenant. */
+  const owners = new WeakMap<Child, WorkerProcess>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
   /** Of each run, in the process it is in. */
@@ -245,15 +265,23 @@ export function watchSteps(t: TestContext): Seen {
   const tell = (rule: string) => void (seen.wrong.length < 5 && !seen.wrong.includes(rule) && seen.wrong.push(rule));
   const note = (pool: Pool) => {
     if (pool.state.isUpdating) return;
-    const { isClosing, processes, setups } = pool.state;
-    if (isClosing && processes.size + setups.size === 0) pools.delete(pool);
+    const { isClosing, processes, setups, spare } = pool.state;
+    for (const process of processes) {
+      const { child } = process.state;
+      if ((owners.get(child) ?? process) !== process) tell("a process of one tenant is given to another");
+      owners.set(child, process);
+    }
+    if (spare !== undefined && owners.has(spare.state.child)) tell("a process of a tenant is the spare one again");
+    if (isClosing && processes.size + setups.size === 0 && spare === undefined) pools.delete(pool);
     else pools.add(pool);
     seen.steps++;
     broken(pool).forEach(tell);
-    for (const [environment, owner] of released) {
+    for (const [held, owner] of released) {
       if (owner !== pool || pool.state.isUpdatingSoon) continue;
-      if (isLeftOver(environment)) tell("a released state is kept that no run needs");
-      if (!environment.state.isHeld) released.delete(environment);
+      if (isLeftOver(held)) tell("a released state or shared bytes are kept that no run needs");
+      if (held.state.isHeld) continue;
+      released.delete(held);
+      if (pool.ids.isUsed(held.id)) tell("a state or shared bytes are let go, and their id is not free");
     }
     for (const process of pool.state.processes) {
       const { fullSince, runs, wasEnded } = process.state;
@@ -288,14 +316,14 @@ export function watchSteps(t: TestContext): Seen {
     note(this);
     if (!this.state.isUpdating) for (const process of this.state.processes) busyUntil.set(process, process.busyUntil);
   };
-  Pool.prototype.released = function (environment) {
-    released.set(environment, this);
-    release.call(this, environment);
+  Pool.prototype.released = function (held) {
+    released.set(held, this);
+    release.call(this, held);
   };
   Pool.prototype.close = async function (cancelRuns) {
     await close.call(this, cancelRuns);
-    const { runs, setups, processes } = this.state;
-    if (runs.size + setups.size + processes.size > 0) tell("the pool says it is closed, and something of it goes on");
+    const { runs, setups, processes, spare } = this.state;
+    if (runs.size + setups.size + processes.size > 0 || spare !== undefined) tell("the pool says it is closed, and something of it goes on");
   };
   Pool.prototype.run = function (request) {
     const result = (() => {

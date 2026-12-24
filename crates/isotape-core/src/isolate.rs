@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
+use crate::counts;
 use crate::engine;
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::modules::{self, Modules};
@@ -20,17 +21,26 @@ use crate::ops;
 use crate::outcome::Limit;
 use crate::program::Program;
 use crate::run::{RunState, Running};
+use crate::shared_bytes::Views;
 use crate::snapshot::Snapshot;
 use crate::sys::{self, Semaphore};
 
 /// What the callbacks below need. They get a raw pointer to it.
-struct Watched {
+pub(crate) struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
+    /// Memory that V8 points into and never frees.
+    pub(crate) views: Views,
+}
+
+/// Of the run whose isolate this is.
+pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
+    let watched = isolate.get_slot::<Rc<Watched>>();
+    watched.expect("every isolate of ours has it").clone()
 }
 
 /// Fields drop in this order: the isolate goes first, while everything it points into is
-/// still there.
+/// still there. The memory of shared bytes is given back with `watched`, and counts on that.
 pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     watched: Rc<Watched>,
@@ -40,14 +50,18 @@ pub(crate) struct RunIsolate {
 impl RunIsolate {
     pub(crate) fn new(program: &Program, running: Arc<Running>) -> Self {
         let snapshot = program.snapshot.clone();
-        Self::make(&program.limits, running, snapshot, v8::Isolate::new)
+        let make = match &snapshot {
+            Some(_) => counts::isolate_from_a_state,
+            None => counts::isolate,
+        };
+        Self::make(&program.limits, running, snapshot, make)
     }
 
     /// One whose state can be stored. Only [`into_blob`](Self::into_blob) may end it: V8 has no other
     /// way. Whoever cannot call that has to forget it.
     pub(crate) fn for_setup(limits: &Limits, running: Arc<Running>) -> Self {
         Self::make(limits, running, None, |params| {
-            v8::Isolate::snapshot_creator(Some(ops::external_references()), Some(params))
+            counts::snapshot_creator(ops::external_references(), params)
         })
     }
 
@@ -73,11 +87,16 @@ impl RunIsolate {
         let watched = Rc::new(Watched {
             running,
             array_buffers,
+            views: Views::default(),
         });
         // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes
         // pointers into it invalid.
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        // From the start: the order to stop may come from another thread in the middle of a collection,
+        // and only this thread can add them.
+        isolate.add_gc_prologue_callback(collection_begins, data, FULL_COLLECTION);
+        isolate.add_gc_epilogue_callback(collection_ends, data, FULL_COLLECTION);
         configure(&mut isolate);
         if snapshot.is_none() {
             // A state brings it along: V8 keeps it on the heap.
@@ -85,6 +104,7 @@ impl RunIsolate {
         }
         isolate.set_slot(ops::Rejected::default());
         isolate.set_slot(Walking::default());
+        isolate.set_slot(watched.clone());
         isolate.set_host_import_module_dynamically_callback(modules::import);
         Self {
             isolate,
@@ -141,6 +161,32 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // Always the same number: the first call makes room to stop the program in, later calls
     // give nothing more, so a program cannot grow through repeated calls.
     initial + HEAP_CUSHION
+}
+
+const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
+
+/// V8 calls this on the isolate's own thread before each full collection.
+unsafe extern "C" fn collection_begins(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is the `Watched` of this isolate, which outlives it.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    watched.running.control.collection_begins();
+}
+
+/// And this after it.
+unsafe extern "C" fn collection_ends(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as above.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    watched.running.control.collection_ends();
 }
 
 thread_local! {
@@ -285,19 +331,22 @@ mod tests {
         engine::start(engine::abort);
         let collections = Collections::default();
         let params = v8::CreateParams::default().heap_limits(0, 64 << 20);
-        let mut isolate = v8::Isolate::new(params);
+        let mut isolate = counts::isolate(params);
         let data = ptr::from_ref(&collections).cast_mut().cast();
         isolate.add_gc_prologue_callback(begins, data, v8::GCType::kGCTypeAll);
         {
             v8::scope!(let scope, &mut isolate);
-            let context = v8::Context::new(scope, Default::default());
+            let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
             let source = "for (let round = 0; round < 20; round++) {
                  const kept = [];
                  for (let i = 0; i < 500000; i++) kept.push({ i });
                }";
             let source = v8::String::new(scope, source).unwrap();
-            let script = v8::Script::compile(scope, source, None).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = counts::script(scope, source, &origin).unwrap();
             script.run(scope).unwrap();
         }
         drop(isolate);

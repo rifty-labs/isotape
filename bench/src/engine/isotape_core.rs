@@ -1,9 +1,9 @@
 //! isotape's core, called from Rust as a consumer would.
 
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use isotape_core::{Input, Limits, Outlet, Program, Setup, SharedBytes, Snapshot};
+use isotape_core::{Input, Limits, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot};
 use isotape_protocol::Violation;
 
 use super::Side;
@@ -11,7 +11,8 @@ use crate::scenarios::{self, Scenario};
 
 pub struct IsotapeCore {
     snapshot: Option<Snapshot>,
-    shared: Option<SharedBytes>,
+    /// None if the scenario has no shared bytes.
+    shared: Vec<SharedBytes>,
 }
 
 /// Gone when nothing of the run is left, its isolate included.
@@ -41,10 +42,8 @@ impl Side for IsotapeCore {
 
     fn start(scenario: &Scenario) -> Self {
         let snapshot = scenario.snapshot.as_ref().map(|source| prepare(source));
-        let shared = scenario
-            .shared_bytes
-            .as_ref()
-            .map(|shared| SharedBytes::new(&vec![1; shared.len]).expect("the bytes can be shared"));
+        let shared =
+            scenario.each_shared(|bytes| SharedBytes::new(bytes).expect("the bytes can be shared"));
         Self { snapshot, shared }
     }
 
@@ -61,22 +60,23 @@ impl Side for IsotapeCore {
         if let Some(snapshot) = &self.snapshot {
             program = program.snapshot(snapshot);
         }
-        if let Some(bytes) = &self.shared {
-            program = program.input(array_of_shared(shared));
-            for id in 0..shared {
-                program = program.shared_bytes(id, bytes);
+        if !self.shared.is_empty() {
+            let mut by_id = SharedBytesById::default();
+            for (id, bytes) in (0..shared).zip(&self.shared) {
+                by_id.insert(id, bytes.clone());
             }
+            program = program.input(array_of_shared(shared).shared_bytes(&by_id));
         }
         program
     }
 
-    fn run(&mut self, program: &Program) -> Option<String> {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
         let (end, ended) = mpsc::channel();
         drop(isotape_core::start(program.clone(), End(end)).expect("the program can start"));
         let body = ended.recv().expect("every run has an end");
         // The end comes before the isolate goes, and that counts too.
         ended.recv().expect_err("a run has one end");
-        json(&body)
+        (json(&body), None)
     }
 }
 

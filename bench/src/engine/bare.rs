@@ -18,7 +18,7 @@ pub struct Bare {
 
 /// For [`now`], which V8 calls without a pointer to `Bare`.
 static STARTED: OnceLock<Instant> = OnceLock::new();
-static SHARED: OnceLock<SharedBytes> = OnceLock::new();
+static SHARED: OnceLock<Vec<SharedBytes>> = OnceLock::new();
 
 impl Side for Bare {
     const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
@@ -37,7 +37,14 @@ impl Side for Bare {
         program.clone()
     }
 
-    fn run(&mut self, program: &Program) -> Option<String> {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+        (self.run_to_its_end(program).0, None)
+    }
+}
+
+impl Bare {
+    /// The result, and the moment it was there. The isolate went after that.
+    fn run_to_its_end(&self, program: &Program) -> (Option<String>, Instant) {
         let mut params = v8::CreateParams::default()
             .set_max_young_generation_size_in_bytes(self.limits.young_heap_bytes())
             .set_max_old_generation_size_in_bytes(self.limits.old_heap_bytes());
@@ -87,16 +94,40 @@ impl Side for Bare {
             .get(scope, key.into())
             .expect("reading an export runs no code");
         if let Some(shared) = SHARED.get() {
-            let arrays = map_all(scope, shared, program.shared);
+            let arrays = map_all(scope, &shared[..program.shared as usize]);
             let function = result.cast::<v8::Function>();
             let this = v8::undefined(scope).into();
             result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
         }
         if result.is_undefined() {
-            return None;
+            return (None, Instant::now());
         }
         assert!(result.is_string(), "a program gives JSON or nothing");
-        Some(result.to_rust_string_lossy(scope))
+        let result = result.to_rust_string_lossy(scope);
+        (Some(result), Instant::now())
+    }
+}
+
+/// The baseline for isotape as a service sees it. The service has its result before the isolate is taken
+/// down, so here the time ends there, too.
+pub struct UntilResult(Bare);
+
+impl Side for UntilResult {
+    const FLAGS: &'static [&'static str] = Bare::FLAGS;
+
+    type Program = Program;
+
+    fn start(scenario: &Scenario) -> Self {
+        Self(Bare::start(scenario))
+    }
+
+    fn program(&self, scenario: &Scenario, program: &Program) -> Program {
+        self.0.program(scenario, program)
+    }
+
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+        let (result, ended) = self.0.run_to_its_end(program);
+        (result, Some(ended))
     }
 }
 
@@ -119,7 +150,7 @@ impl Side for DefaultFlags {
         self.0.program(scenario, program)
     }
 
-    fn run(&mut self, program: &Program) -> Option<String> {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
         self.0.run(program)
     }
 }
@@ -128,8 +159,8 @@ impl Bare {
     fn with_flags(scenario: &Scenario, flags: &[&str]) -> Self {
         isotape_core::set_up_v8(flags);
         STARTED.get_or_init(Instant::now);
-        if let Some(shared) = &scenario.shared_bytes {
-            SHARED.get_or_init(|| SharedBytes::new(&vec![1; shared.len]));
+        if scenario.shared_bytes.is_some() {
+            SHARED.get_or_init(|| scenario.each_shared(SharedBytes::new));
         }
         assert!(
             scenario.snapshot.is_none() || !scenario.has_clock,
@@ -185,13 +216,12 @@ fn now(
 
 fn map_all<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    shared: &SharedBytes,
-    count: u32,
+    shared: &[SharedBytes],
 ) -> v8::Local<'s, v8::Array> {
     let arrays = v8::Array::new(scope, 0);
-    for index in 0..count {
-        let array = map(scope, shared);
-        arrays.set_index(scope, index, array.into());
+    for (index, bytes) in shared.iter().enumerate() {
+        let array = map(scope, bytes);
+        arrays.set_index(scope, index as u32, array.into());
     }
     arrays
 }
@@ -226,12 +256,12 @@ mod tests {
     static SIDE: LazyLock<Mutex<Bare>> =
         LazyLock::new(|| Mutex::new(Bare::start(&crate::scenarios::all()[0])));
 
-    fn run(source: &str) -> Option<String> {
+    fn run(source: &str) {
         let mut side = SIDE.lock().unwrap_or_else(PoisonError::into_inner);
         side.run(&Program {
             source: source.into(),
             ..crate::scenarios::all()[0].program.clone()
-        })
+        });
     }
 
     #[test]

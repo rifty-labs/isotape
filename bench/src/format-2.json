@@ -1,5 +1,5 @@
 {
-  "format": 1,
+  "format": 2,
   "not_valid_because": [
     "an example with invented numbers"
   ],
@@ -7,6 +7,7 @@
   "commit": "0000000000000000000000000000000000000000",
   "platform": "linux-x86_64",
   "rustc": "rustc 1.0.0",
+  "node": "v1.0.0",
   "machine": {
     "processor": "A Processor",
     "processors_to_use": 8,
@@ -83,6 +84,7 @@
           "sides": [
             {
               "name": "bare V8",
+              "base": null,
               "launch_medians_ns": [
                 5000000.0,
                 5010000.0,
@@ -91,6 +93,7 @@
             },
             {
               "name": "bare V8 again",
+              "base": 0,
               "launch_medians_ns": [
                 5010000.0,
                 5000000.0,
@@ -99,6 +102,7 @@
             },
             {
               "name": "isotape-core",
+              "base": 0,
               "launch_medians_ns": [
                 6000000.0,
                 6010000.0,
@@ -107,6 +111,7 @@
             },
             {
               "name": "bare V8, default flags",
+              "base": 0,
               "launch_medians_ns": [
                 4500000.0,
                 4510000.0,

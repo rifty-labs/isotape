@@ -1,14 +1,15 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
+use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
 
 use crate::clock::{self, Clock};
-use crate::codec::{self, Maker, NoRoom};
-use crate::control::{Control, Finish, News, Stop};
+use crate::codec::{self, NoRoom};
+use crate::control::{Control, Finish, GivenUp, Grace, News, Stop};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
 use crate::modules::{self, Modules};
@@ -16,11 +17,10 @@ use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
-use crate::shared_bytes::Shared;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 use crate::timers::{Callback, Timers};
-use crate::{Error, engine, guest_error, heap, host, threads, uncounted, watchdog};
+use crate::{Error, counts, engine, guest_error, heap, host, threads, uncounted, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -57,18 +57,26 @@ impl RunState {
 pub trait Outlet: Send + Sync + 'static {
     /// The program calls a host function. `body` is a complete message `call`, and `call` the id in
     /// it. Give the answer with [`Run::answer`]. What is left in `body` is of no use to anybody,
-    /// but its memory is used again.
+    /// but its memory is used again. The message may be held back until [`Self::waits`] or
+    /// [`Self::ended`], so that calls made together go out together.
     fn call(&self, call: u32, body: &mut Vec<u8>);
+
+    /// The program can do nothing more until an answer comes or a timer is due. What [`Self::call`]
+    /// held back has to go out now: the program may wait for its answer.
+    fn waits(&self) {}
 
     /// The program does not stop, or V8 cannot go on with it. Its thread and its memory are lost
     /// until the process ends, so **the process has to end soon**. Until then the other runs go
-    /// on, and those that start end as "not begun". Comes before the `ended` of such a program. Can
-    /// come more than once, and after `ended` if the thread is lost while the isolate is taken down.
+    /// on, and those that start end as "not begun". Comes before the `ended` of such a program or
+    /// after it, and can come more than once.
     ///
     /// Three kinds of program do this. One fills the heap or the stack inside a single call of V8's
     /// own code, such as `JSON.parse` of a very long text. One asks for an array that is too long
-    /// for V8. And one is busy in such calls for longer than [`STOP_GRACE`](crate::STOP_GRACE): a
-    /// long one, such as `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
+    /// for V8. And one is busy in such calls after it was told to stop, for 0.9 seconds of
+    /// processor time without full collections of garbage, or for
+    /// [`LOST_AFTER`](crate::LOST_AFTER), or [`STOP_GRACE`](crate::STOP_GRACE) if it runs
+    /// [`among_strangers`](Program::among_strangers): a long one, such as
+    /// `[].indexOf.call({ length: 2 ** 53 }, 1)`, or a loop of short ones, such as
     /// `while (true) bytes.fill(1)`, since V8 looks for the stop only after many turns of a loop.
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
@@ -78,8 +86,10 @@ pub trait Outlet: Send + Sync + 'static {
     /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
     fn leaving(&self);
 
-    /// The last call. `body` is a complete message `ended`. None of the program runs any more, or it
-    /// is [lost](Self::leaving). Its share of the heap may be given to the next run.
+    /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
+    /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
+    /// and [`call`](Self::call) and [`waits`](Self::waits) from its thread: ignore these two. Its share
+    /// of the heap may be given to the next run.
     fn ended(&self, body: Vec<u8>);
 
     /// The input or an answer is not what the protocol says. That is a bug in the service, not of
@@ -93,27 +103,63 @@ pub struct Run(pub(crate) Arc<Running>);
 impl Run {
     /// Answers the host call `call`, once. Goes nowhere if the run is over.
     pub fn answer(&self, call: u32, answer: Answer) {
-        self.0.control.answer(call, answer);
+        self.answer_all([(call, answer)]);
+    }
+
+    /// Answers several host calls, and wakes the program once for all of them.
+    pub fn answer_all(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
+        self.0.control.answer(answers);
     }
 
     /// Stops the program. Its outcome is "cancelled", unless it had another one before.
     pub fn cancel(&self) {
         self.0.control.stop(Stop::Cancelled);
+        heap::wake();
     }
 }
 
 /// Starts `program` in a fresh isolate, on a thread that runs nothing else meanwhile, and returns.
 /// What comes of it goes to `outlet`, maybe before this returns.
 ///
-/// If the heap of the process is still taken by runs that have ended, the new one waits for it.
+/// If the heap of the process is still taken by runs that have ended, the new one waits for it, and
+/// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
+/// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
+/// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
-    let running = Running::accept(&program.limits, outlet)?;
+    let grace = Grace::of(&program);
+    start_with(program, outlet, grace)
+}
+
+fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run, Error> {
+    let running = Running::accept(&program.limits, outlet, grace)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(running, program)))
         .map_err(|error| Error::System("a thread", error))?;
     Ok(run)
+}
+
+/// Does now what is done once in a process, so that the first run need not: starts V8 and a thread for
+/// runs, and makes an isolate, which is gone when this is done. Returns at once.
+///
+/// For a process that is started before anybody needs it. No code runs in that isolate, and the next
+/// run gets one of its own as always. It is small and has no share of the heap, so runs that start
+/// meanwhile wait for nothing.
+///
+/// ```
+/// isotape_core::warm_up()?;
+/// # Ok::<(), isotape_core::Error>(())
+/// ```
+pub fn warm_up() -> Result<(), Error> {
+    engine::start(engine::abort);
+    threads::run(Box::new(|| {
+        let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
+        let mut isolate = counts::isolate(params);
+        v8::scope!(let scope, &mut isolate);
+        counts::context(scope);
+    }))
+    .map_err(|error| Error::System("a thread", error))
 }
 
 /// What others than the run's own thread know of it.
@@ -125,22 +171,26 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    pub(crate) fn accept(limits: &Limits, outlet: impl Outlet) -> Result<Arc<Self>, Error> {
+    pub(crate) fn accept(
+        limits: &Limits,
+        outlet: impl Outlet,
+        grace: Grace,
+    ) -> Result<Arc<Self>, Error> {
         limits.check()?;
         engine::start(engine::abort);
         watchdog::start().map_err(|error| Error::System("a thread", error))?;
         Ok(Arc::new(Self {
-            control: Control::new(limits.wall_time, limits.cpu_time),
+            control: Control::new(limits.wall_time, limits.cpu_time).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes)?,
             outlet: Box::new(outlet),
         }))
     }
 
-    /// Waits for its share of the heap. If the process is about to end, nothing may begin: that is
-    /// reported then.
-    pub(crate) fn share(&self, limits: &Limits) -> Option<heap::Share> {
-        let share = heap::Share::take(limits.heap_bytes);
+    /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
+    /// need begin that was cancelled: that is reported then.
+    pub(crate) fn share(&self) -> Option<heap::Share> {
+        let share = self.claim.take(|| self.control.is_stopped());
         if share.is_none() {
             self.end_unstarted(Outcome::NotBegun);
         }
@@ -160,11 +210,30 @@ impl Running {
         }
     }
 
-    /// Reports for a program that did not stop.
-    pub(crate) fn give_up(&self) {
-        if let Some(finish) = self.control.give_up() {
-            self.leave();
+    /// Says the end for a program that was told to stop, though its thread may come back.
+    pub(crate) fn say_overdue(&self) {
+        // The hold first: whoever hears of the end may start the next run at once.
+        if let Some(finish) = self.control.overdue(heap::Hold::new()) {
             self.end(&finish);
+        }
+    }
+
+    /// The program has come to its end, on its own thread. `None` if that has been said.
+    pub(crate) fn finish(self: &Arc<Self>) -> Option<Finish> {
+        let finish = self.control.finish();
+        watchdog::forget(self);
+        finish
+    }
+
+    /// The program did not stop, and its thread is not waited for any more.
+    pub(crate) fn give_up(&self) {
+        match self.control.give_up() {
+            GivenUp::Finished => {}
+            GivenUp::Overdue(_hold) => self.leave(),
+            GivenUp::Now(finish) => {
+                self.leave();
+                self.end(&finish);
+            }
         }
     }
 
@@ -173,7 +242,7 @@ impl Running {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
         self.leave();
-        if let Some(finish) = self.control.give_up() {
+        if let GivenUp::Now(finish) = self.control.give_up() {
             self.end(&finish);
         }
     }
@@ -229,7 +298,7 @@ pub(crate) const SMALL: usize = 512;
 
 /// The whole life of a run. `program` goes before `running`, and with that the outlet: whoever sees the
 /// outlet go knows that nothing of the program is left.
-fn on_thread(running: Arc<Running>, program: Program) {
+fn on_thread(running: Arc<Running>, mut program: Program) {
     let least = program.snapshot.as_ref().map(Snapshot::least_limits);
     if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
         // V8 ends the process if there is no room for a state, so that must not be tried.
@@ -238,12 +307,12 @@ fn on_thread(running: Arc<Running>, program: Program) {
             buffers_mib: least.buffers_mib,
         });
     }
-    let Some(share) = running.share(&program.limits) else {
+    let Some(share) = running.share() else {
         return;
     };
     isolate::guarded(&running, || {
         let mut isolate = RunIsolate::new(&program, running.clone());
-        let ended = in_isolate(&mut isolate.isolate, &program, &running);
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -255,16 +324,17 @@ fn on_thread(running: Arc<Running>, program: Program) {
 /// The message `ended`. `None` if the run was given up meanwhile.
 fn in_isolate(
     isolate: &mut v8::Isolate,
-    program: &Program,
+    program: &mut Program,
     running: &Arc<Running>,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
     let context = match program.snapshot {
-        Some(_) => v8::Context::from_snapshot(scope, 0, Default::default())
-            .expect("a snapshot has a context at index 0"),
-        None => v8::Context::new(scope, Default::default()),
+        Some(_) => {
+            counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
+        }
+        None => counts::context(scope),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
     match program.snapshot {
@@ -273,17 +343,21 @@ fn in_isolate(
     }
     .expect("no program has run in this context yet that could make this fail");
 
-    if program.coarse_clock {
+    if program.among_strangers {
         // Not part of a snapshot: V8 adds `Temporal` only now.
         let clock = clock::coarse_nanoseconds;
         scope
             .get_current_context()
             .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
     }
-    scope.set_slot(Shared::new(&program.shared_bytes));
     scope.set_slot(Modules::new(&program.modules));
     let mut body = Vec::with_capacity(SMALL);
-    let input = program.input.value().read(&mut Maker { scope, control });
+    // Let go of here: it holds all shared bytes there were when it came.
+    let input = program.input.take();
+    let input = match input {
+        Some(input) => input.read(scope, control),
+        None => Ok(v8::undefined(scope).into()),
+    };
     let input = match input {
         Ok(input) => Some(input),
         Err(DecodeError::Violation(violation)) => running.outlet.broken(violation),
@@ -291,6 +365,16 @@ fn in_isolate(
             running.outlet.broken(Violation::UnknownObject)
         }
         Err(DecodeError::Sink(NoRoom::Heap | NoRoom::Buffers)) => None,
+        Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
+            let finish = control.finish()?;
+            let why = GuestError::ours("Error", unmappable("the input", &error));
+            let outcome = match finish.stopped {
+                Some(_) => no_result(&finish),
+                None => Outcome::Error(why.as_text()),
+            };
+            running.complete(Ended::other(&mut body, outcome), &finish);
+            return Some(body);
+        }
     };
     let arguments = input.and_then(|input| Some((input, host::install(scope, program, running)?)));
     let started = arguments.and_then(|arguments| Some((arguments, control.attach(handle)?)));
@@ -303,7 +387,7 @@ fn in_isolate(
     watchdog::add(running, started);
     scope.set_slot(RefCell::new(RunState::new(
         &program.limits,
-        program.coarse_clock,
+        program.among_strangers,
         running.clone(),
         started,
     )));
@@ -321,9 +405,7 @@ fn in_isolate(
         })
     });
     // Whatever guest code returned, a limit it reached on the way is the outcome.
-    let finish = control.finish();
-    watchdog::forget(running);
-    let finish = finish?;
+    let finish = running.finish()?;
     let ended = match written {
         _ if finish.is_early() => Ended::other(&mut body, no_result(&finish)),
         Ok(ended) => ended,
@@ -337,6 +419,14 @@ fn in_isolate(
     };
     running.complete(ended, &finish);
     Some(body)
+}
+
+/// `place` is where the program would have found them.
+pub(crate) fn unmappable(place: &str, error: &io::Error) -> String {
+    format!(
+        "The system could not give the program the shared bytes in {place}: {error}. Too many of them \
+         may be in use at once."
+    )
 }
 
 /// Why there is no value.
@@ -524,6 +614,9 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
              is pending. (Atomics.waitAsync does not work yet.)",
         ));
     }
+    if let Some(state) = state(scope) {
+        state.borrow().running.outlet.waits();
+    }
     match control.wait(due) {
         News::Stopped => Err(End::Stopped),
         News::Due => Ok(()),
@@ -595,9 +688,11 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 #[cfg(test)]
 mod tests {
     use std::hint::black_box;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
 
     use super::*;
+    use crate::sys::ThreadClock;
     use crate::{Limits, sys};
 
     struct Line(mpsc::Sender<&'static str>);
@@ -704,5 +799,315 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// So long that no test gets there.
+    const HOURS: Duration = Duration::from_secs(10_000);
+
+    #[derive(Debug, PartialEq)]
+    enum Said {
+        Called(&'static str, u32),
+        Leaving(&'static str),
+        /// The number of its outcome in docs/protocol.md.
+        Ended(&'static str, u8),
+    }
+
+    /// Does `when_called` on the thread of the program: V8 cannot stop it there.
+    struct Named<F> {
+        name: &'static str,
+        said: mpsc::Sender<Said>,
+        when_called: F,
+        wall_ms: mpsc::Sender<f64>,
+    }
+
+    impl<F: Fn() + Send + Sync + 'static> Outlet for Named<F> {
+        fn call(&self, call: u32, _: &mut Vec<u8>) {
+            self.said.send(Said::Called(self.name, call)).unwrap();
+            (self.when_called)();
+        }
+        fn leaving(&self) {
+            self.said.send(Said::Leaving(self.name)).unwrap();
+        }
+        fn ended(&self, body: Vec<u8>) {
+            let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
+            _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
+            self.said.send(Said::Ended(self.name, body[0])).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    const OK: u8 = 0;
+    const LIMIT: u8 = 2;
+    const CANCELLED: u8 = 3;
+    const NOT_BEGUN: u8 = 8;
+
+    /// A process with runs in it, and all it says.
+    struct Process(mpsc::Sender<Said>, mpsc::Receiver<Said>);
+
+    impl Process {
+        fn new() -> Self {
+            let (said, hears) = mpsc::channel();
+            Self(said, hears)
+        }
+
+        fn start(
+            &self,
+            name: &'static str,
+            program: Program,
+            grace: Grace,
+            when_called: impl Fn() + Send + Sync + 'static,
+        ) -> (Run, mpsc::Receiver<f64>) {
+            let (wall_ms, hears_wall_ms) = mpsc::channel();
+            let outlet = Named {
+                name,
+                said: self.0.clone(),
+                when_called,
+                wall_ms,
+            };
+            let run = start_with(program, outlet, grace).unwrap();
+            (run, hears_wall_ms)
+        }
+
+        /// A program that needs nothing.
+        fn start_small(&self, name: &'static str) -> (Run, mpsc::Receiver<f64>) {
+            self.start(name, Program::new("export default 1"), Grace::USUAL, || {})
+        }
+
+        #[track_caller]
+        fn says(&self, expected: Said) {
+            assert_eq!(self.1.recv().unwrap(), expected);
+        }
+
+        /// For as long as a small program would need.
+        #[track_caller]
+        fn says_nothing(&self) {
+            for _ in 0..200_000 {
+                std::thread::yield_now();
+            }
+            assert_eq!(self.1.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+    }
+
+    fn calls_host() -> Program {
+        Program::new("export default (_, host) => host.go().catch(() => 1)").host_function("go")
+    }
+
+    /// Whoever hears of the end of a run may start the next one at once, also in this process. That one
+    /// must not pay for a thread that is not back yet: not with its time, and not with its life.
+    #[test]
+    fn a_run_waits_for_a_thread_that_is_overdue() {
+        if !is_alone("a_run_waits_for_a_thread_that_is_overdue") {
+            return;
+        }
+        let process = Process::new();
+        let (come_back, waits) = mpsc::channel();
+        let waits = Mutex::new(waits);
+        let at_once = Grace {
+            end: Duration::ZERO,
+            work: HOURS,
+            wall: HOURS,
+        };
+        let (late, _) = process.start("late", calls_host(), at_once, move || {
+            waits.lock().unwrap().recv().unwrap()
+        });
+        process.says(Said::Called("late", 1));
+        late.cancel();
+        process.says(Said::Ended("late", CANCELLED));
+
+        let began = Instant::now();
+        let (_, wall_ms) = process.start_small("next");
+        let started = Instant::now();
+        process.says_nothing();
+        // One that waits need not wait for its end.
+        let (cancelled, _) = process.start_small("cancelled");
+        cancelled.cancel();
+        process.says(Said::Ended("cancelled", CANCELLED));
+        process.says_nothing();
+        let waited = started.elapsed();
+        come_back.send(()).unwrap();
+
+        process.says(Said::Ended("next", OK));
+        let ran = began.elapsed() - waited;
+        let wall_ms = wall_ms.recv().unwrap();
+        assert!(wall_ms <= ran.as_secs_f64() * 1000.0, "{wall_ms} {ran:?}");
+        process.start_small("last");
+        process.says(Said::Ended("last", OK));
+    }
+
+    /// Then the service does not start one more here.
+    #[test]
+    fn a_program_that_is_known_to_be_lost_says_so_before_its_end() {
+        if !is_alone("a_program_that_is_known_to_be_lost_says_so_before_its_end") {
+            return;
+        }
+        let process = Process::new();
+        let grace = Grace {
+            end: Duration::ZERO,
+            work: Duration::ZERO,
+            wall: HOURS,
+        };
+        let (lost, _) = process.start("lost", calls_host(), grace, || {
+            loop {
+                std::thread::park();
+            }
+        });
+        process.says(Said::Called("lost", 1));
+        lost.cancel();
+        process.says(Said::Leaving("lost"));
+        process.says(Said::Ended("lost", CANCELLED));
+        process.start_small("next");
+        process.says(Said::Ended("next", NOT_BEGUN));
+    }
+
+    #[test]
+    fn a_run_that_waited_for_a_thread_that_is_lost_does_not_begin() {
+        if !is_alone("a_run_that_waited_for_a_thread_that_is_lost_does_not_begin") {
+            return;
+        }
+        let process = Process::new();
+        let (work, waits) = mpsc::channel();
+        let waits = Mutex::new(waits);
+        let grace = Grace {
+            end: Duration::ZERO,
+            work: Duration::from_millis(20),
+            wall: HOURS,
+        };
+        let (lost, _) = process.start("lost", calls_host(), grace, move || {
+            waits.lock().unwrap().recv().unwrap();
+            loop {
+                std::hint::spin_loop();
+            }
+        });
+        process.says(Said::Called("lost", 1));
+        lost.cancel();
+        process.says(Said::Ended("lost", CANCELLED));
+        process.start_small("next");
+        process.says_nothing();
+        work.send(()).unwrap();
+        process.says(Said::Leaving("lost"));
+        process.says(Said::Ended("next", NOT_BEGUN));
+        process.says_nothing();
+    }
+
+    /// The thread can come back between the decision that it is lost and the word that the process leaves.
+    #[test]
+    fn a_thread_that_comes_back_too_late_lets_no_run_begin() {
+        if !is_alone("a_thread_that_comes_back_too_late_lets_no_run_begin") {
+            return;
+        }
+        let process = Process::new();
+        let (late, hears) = running();
+        late.control.stop(Stop::Cancelled);
+        late.say_overdue();
+        assert_eq!(hears.recv(), Ok("ended"));
+        process.start_small("next");
+        let given_up = late.control.give_up();
+        assert!(late.finish().is_none());
+        process.says_nothing();
+        late.leave();
+        drop(given_up);
+        process.says(Said::Ended("next", NOT_BEGUN));
+    }
+
+    /// The worst a program can do to the others: it does not work, so only the time that passes tells that
+    /// it is late. Among strangers its thread is lost then, at once. Else a tenant could do this again and
+    /// again, and each time all others would wait.
+    #[test]
+    fn nobody_waits_for_the_thread_of_a_stranger() {
+        if !is_alone("nobody_waits_for_the_thread_of_a_stranger") {
+            return;
+        }
+        let process = Process::new();
+        let outlet = Named {
+            name: "hostile",
+            said: process.0.clone(),
+            when_called: || {
+                loop {
+                    std::thread::park();
+                }
+            },
+            wall_ms: mpsc::channel().0,
+        };
+        let hostile = start(calls_host().among_strangers(), outlet).unwrap();
+        process.says(Said::Called("hostile", 1));
+        hostile.cancel();
+        // In this order the service hears that it needs a new process before it could send one more here.
+        process.says(Said::Leaving("hostile"));
+        process.says(Said::Ended("hostile", CANCELLED));
+        process.start_small("neighbour");
+        process.says(Said::Ended("neighbour", NOT_BEGUN));
+    }
+
+    /// V8 collects garbage a few times more after the stop, and nothing can interrupt it. With 1 GiB
+    /// that takes seconds. Here the end is said at once, and there is no bound but that for work, so that
+    /// neither a small heap nor a slow machine changes what happens.
+    #[test]
+    fn a_program_whose_heap_is_full_is_overdue_and_not_lost() {
+        if !is_alone("a_program_whose_heap_is_full_is_overdue_and_not_lost") {
+            return;
+        }
+        let process = Process::new();
+        let limits = |heap_bytes| Limits {
+            heap_bytes,
+            wall_time: HOURS,
+            cpu_time: HOURS,
+            ..Limits::default()
+        };
+        let grace = Grace {
+            end: Duration::ZERO,
+            wall: HOURS,
+            ..Grace::USUAL
+        };
+        let beside = calls_host().limits(limits(16 << 20));
+        let (beside, _) = process.start("beside", beside, grace, || {});
+        process.says(Said::Called("beside", 1));
+        // Many small things. The copy of one that grows may be more than V8 has room for at the end, and
+        // then the program is lost.
+        let fills = Program::new("let all; while (true) all = [all]");
+        process.start("fills", fills.limits(limits(256 << 20)), grace, || {});
+        process.says(Said::Ended("fills", LIMIT));
+        process.start_small("next");
+        process.says(Said::Ended("next", OK));
+        beside.answer(1, Answer::Failed);
+        process.says(Said::Ended("beside", OK));
+    }
+
+    #[test]
+    fn v8_says_when_it_makes_a_full_collection() {
+        engine::start(engine::abort);
+        let (running, _hears) = running();
+        let program = Program::new("");
+        let mut isolate = RunIsolate::new(&program, running.clone());
+        let isolate = &mut isolate.isolate;
+        {
+            v8::scope!(let scope, isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let code = "globalThis.all = Array.from({ length: 1e5 }, () => [])";
+            let code = v8::String::new(scope, code).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = counts::script(scope, code, &origin).unwrap();
+            script.run(scope).unwrap();
+        }
+        let clock = ThreadClock::of_this_thread();
+        let (began, worked) = (clock.now(), running.control.worked(clock));
+        while clock.now() - began < Duration::from_millis(100) {
+            isolate.low_memory_notification();
+        }
+        let (all, worked) = (clock.now() - began, running.control.worked(clock) - worked);
+        assert!(worked < all / 2, "{worked:?} of {all:?}");
+
+        // And when it is over.
+        const WORK: Duration = Duration::from_millis(20);
+        // In this order: the time between the two readings must not be missing in what is compared.
+        let (worked, began) = (running.control.worked(clock), clock.now());
+        while clock.now() - began < WORK {
+            std::hint::spin_loop();
+        }
+        assert!(running.control.worked(clock) - worked >= WORK);
     }
 }

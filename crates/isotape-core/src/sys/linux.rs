@@ -16,9 +16,16 @@ pub(crate) struct SharedMemory {
     len: usize,
 }
 
-impl SharedMemory {
-    /// `bytes` must not be empty: the system has no empty mappings.
-    pub(crate) fn new(bytes: &[u8]) -> io::Result<Self> {
+/// [`SharedMemory`] whose bytes are still to come.
+pub(crate) struct Filling {
+    file: File,
+    written: usize,
+    len: usize,
+}
+
+impl Filling {
+    /// Room for `len` bytes. Not 0: the system has no empty mappings.
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
         // SAFETY: the name is a valid C string; the call has no other requirement.
         let fd = unsafe {
             libc::memfd_create(
@@ -30,23 +37,43 @@ impl SharedMemory {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `fd` was just opened and nothing else owns it.
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        file.write_all(bytes)?;
+        let file = unsafe { File::from_raw_fd(fd) };
+        Ok(Self {
+            file,
+            written: 0,
+            len,
+        })
+    }
 
+    /// The next bytes.
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.written += bytes.len();
+        assert!(
+            self.written <= self.len,
+            "more bytes than there is room for"
+        );
+        self.file.write_all(bytes)
+    }
+
+    /// All bytes are there.
+    pub(crate) fn finish(self) -> io::Result<SharedMemory> {
+        assert_eq!(self.written, self.len, "bytes are missing");
         // A file that shrinks under a mapping kills the process on the next read, and one
         // that is written to changes under every guest. Sealed, it can do neither.
         let seals =
             libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
         // SAFETY: `file` is an open memfd created with sealing allowed.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
-            file,
-            len: bytes.len(),
+        Ok(SharedMemory {
+            file: self.file,
+            len: self.len,
         })
     }
+}
 
+impl SharedMemory {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -232,4 +259,25 @@ pub(super) fn own_stack() -> io::Result<(*mut c_void, usize)> {
         check(got)?;
     }
     Ok((low, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::FileExt;
+
+    use super::*;
+
+    #[test]
+    fn nobody_can_change_shared_memory_once_it_is_filled() {
+        let mut filling = Filling::new(3).unwrap();
+        filling.append(b"abc").unwrap();
+        let memory = filling.finish().unwrap();
+        let refused = |result: io::Result<()>| {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        };
+        // Over what is there: at the end it would be refused because the file grows.
+        refused(memory.file.write_all_at(b"d", 0));
+        refused(memory.file.set_len(2));
+        refused(memory.file.set_len(4));
+    }
 }

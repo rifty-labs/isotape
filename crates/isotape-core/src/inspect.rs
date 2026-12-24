@@ -746,9 +746,9 @@ mod tests {
         /// V8 counts whole pieces of its heap. Each list here takes more.
         const LITTLE: u64 = 1 << 20;
         crate::engine::start(crate::engine::abort);
-        let isolate = &mut v8::Isolate::new(Default::default());
+        let isolate = &mut crate::counts::isolate(Default::default());
         v8::scope!(let scope, isolate);
-        let context = v8::Context::new(scope, Default::default());
+        let context = crate::counts::context(scope);
         let scope = &mut v8::ContextScope::new(scope, context);
         let control = Control::new(Duration::MAX, Duration::MAX);
         for (source, begin) in [
@@ -768,7 +768,10 @@ mod tests {
                    const map = new Map(list.entries()), many = Object.assign({{}}, list); {source} }}"
             );
             let source = v8::String::new(scope, &source).unwrap();
-            let value = v8::Script::compile(scope, source, None)
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let value = crate::counts::script(scope, source, &origin)
                 .and_then(|script| script.run(scope))
                 .unwrap();
             let mut allocated = |room| {

@@ -48,7 +48,7 @@ export class Setup implements ChildOwner {
 
   start(): void {
     // No program wrote its last line, and all of it helps.
-    const child = (this.#child = new Child(this.#binary, false, this, NOTE_KEPT));
+    const child = (this.#child = new Child(this.#binary, "one", this, NOTE_KEPT));
     try {
       this.#message = child.outbox.send(child.session.prepare(this.#request).frames, []);
     } catch (error) {
@@ -96,6 +96,9 @@ export class Setup implements ChildOwner {
     }
     this.#child!.end();
   }
+
+  /** It is given no values. */
+  sharedBytesId(): undefined {}
 
   ending(): void {}
 

@@ -90,13 +90,13 @@ fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
     };
     (0..neighbour).for_each(go);
 
-    let mut has_left = vec![false; runs.len()];
+    // In any order: the end is said after a second, and that a thread is lost once it is known.
+    let mut has_left = vec![false; neighbour];
     let mut open = vec![true; neighbour];
-    while open.contains(&true) {
+    while open.contains(&true) || has_left.contains(&false) {
         match hears.recv().unwrap() {
             Said::Leaving(program) => has_left[program] = true,
             Said::Ended(program, ended) => {
-                assert!(has_left[program], "nobody heard of {:?}", ways[program]);
                 ended.assert_limit(ways[program].1);
                 assert!(std::mem::take(&mut open[program]), "{:?}", ways[program]);
             }

@@ -4,6 +4,7 @@ import { cannotCross, type RunRequest } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
 import type { Answer, Call, Ended } from "./protocol/index.ts";
+import type { Shared } from "./shared-bytes.ts";
 import type { HostContext, HostError, Output, RunResult } from "./types.ts";
 
 const MAX_HOST_ERRORS = 16;
@@ -75,9 +76,13 @@ export class Run {
   start: Outgoing | undefined;
   /** Those `start` names, until it has gone out. */
   texts: readonly Text[] = [];
+  /** Those the input names, and those its host functions have returned. Its process may name them until it leaves. */
+  sharedBytes: Set<Shared> | undefined;
   /** Messages after `start` that the pipe has not been given whole. */
   unsent = 0;
   lastAnswer: Outgoing | undefined;
+  /** Host calls that have come and whose functions were not called yet. */
+  readonly unstarted: Call[] = [];
   /** How many processes it has been given to. */
   handed = 0;
   startedAt = 0;
@@ -98,6 +103,7 @@ export class Run {
   constructor(request: RunRequest, order: number) {
     this.request = request;
     this.order = order;
+    this.sharedBytes = request.sharedBytes;
     this.result = new Promise((resolve, reject) => {
       this.#resolve = resolve;
       this.#reject = reject;
