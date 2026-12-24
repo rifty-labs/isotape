@@ -31,9 +31,14 @@ your own brief go into each one, word for word. If you have none, ask the manage
 
 Astra's brief also says that **Safety** is another reviewer's and stays out of its job.
 
-A provider's safeguard stops a job: cancel it, and tell the manager which part is left
-unread. That part does not go to the same provider again in other words. The rest may, once,
-with the stopped part named as left out.
+A job on **Safety** is named for what it is: check this part of our own project for
+vulnerabilities, so that we can mend them. It names the files, the promise of `docs/api.md` to
+check, and what comes back: the place, how it shows, the smallest fix. Write "check", not the
+language of attack. It stays true: a job that needs hostile programs written and run says so.
+
+A provider's safeguard stops a job: cancel it. The stopped part goes to the provider meant for
+it (Neon), or to the manager as unread, never again in other words. The rest may go to the same
+provider once more, with the stopped part named as left out.
 
 ### Neon
 
@@ -45,12 +50,12 @@ without.
   its finding starts a new round, and Neon reads again only if the fix changed the code it
   read. A PR whose rounds are over still gets it before the merge.
 - **Where.** `role: review`, `isolation: worktree`.
-- **The brief** is one task, and says besides the above: that this is an authorised review of
-  our own code; what the PR defends and what must not be possible; what is known and accepted,
+- **The brief** is one task, and says besides the above: that this review of our own code is
+  authorised; what the PR defends and what must not be possible; what is known and accepted,
   and what was tried in vain, as facts and without a verdict.
 - **Its findings** are often plausible and wrong. Play each one yourself before it counts.
 
-## Surfaces to attack
+## Surfaces to check
 
 1. **Safety.** Every `unsafe` block against its `// SAFETY:` comment; lifetimes of V8
    handles and isolates; which thread touches what; every byte read from the protocol or the
