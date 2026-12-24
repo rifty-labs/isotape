@@ -2,13 +2,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunResult } from "isotape";
-import { HAS_STARTER } from "../src/starter.ts";
 import { open } from "./open.ts";
-import { needsStarter, starters, until, workers } from "./processes.ts";
+import { isKnown, starters, until, workers } from "./processes.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
@@ -50,7 +48,7 @@ test("a process killed while idle is not noticed", time, async (t) => {
   await run("a");
   const worker = kill();
   // Until this process, its parent, has looked.
-  await until(() => !existsSync(`/proc/${worker}`));
+  await until(() => !isKnown(worker));
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -247,21 +245,14 @@ test("the worker processes end with the service, also one with a program in a lo
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const ids = line.toString().trim().split(",").map(Number);
-  assert.equal(ids.length, HAS_STARTER ? 3 : 2);
+  assert.equal(ids.length, 3);
   service.kill("SIGKILL");
-  const lives = (id: number) => {
-    try {
-      return process.kill(id, 0);
-    } catch {
-      return false;
-    }
-  };
-  await until(() => !ids.some(lives));
+  await until(() => !ids.some(isKnown));
 });
 
 const lost = "The process that starts the workers ended with signal SIGKILL.";
 
-test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", { ...time, ...needsStarter }, async (t) => {
+test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", time, async (t) => {
   const { run, held, busy } = open(t);
   const waits = await held("a");
   const loops = busy("b", 50_000);
@@ -275,25 +266,25 @@ test("if the process that starts the workers dies, they all end with it, and the
     assert.deepEqual([result.alone, result.reason], [false, lost]);
   }
   // Nothing says so but the system: they were killed, and are not our children.
-  await until(() => !before.some((id) => existsSync(`/proc/${id}`)));
+  await until(() => !before.some((id) => isKnown(id)));
   assert.equal((await run("a")).status, "ok");
   assert.equal(starters().length, 1);
   assert.notEqual(starters()[0], starter);
 });
 
-test("the starter dies while nothing runs: no run hears of it", { ...time, ...needsStarter }, async (t) => {
+test("the starter dies while nothing runs: no run hears of it", time, async (t) => {
   const { run } = open(t);
   await run("a");
   const [starter] = starters();
   process.kill(starter!, "SIGKILL");
-  await until(() => !existsSync(`/proc/${starter}`));
+  await until(() => !isKnown(starter!));
   assert.equal((await run("a")).status, "ok");
 });
 
 test("`close` leaves no process, also none that starts workers", time, async (t) => {
   const { isotape, run } = open(t);
   await run("a");
-  assert.equal(starters().length, HAS_STARTER ? 1 : 0);
+  assert.equal(starters().length, 1);
   await isotape.close();
   assert.deepEqual([starters(), workers()], [[], []]);
 });

@@ -3,7 +3,7 @@ import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
 import { NOTE_SHOWN, Note, Patience, reasonOf, STALL_MS } from "./end.ts";
-import { launch, launchWorker } from "./launch.ts";
+import { launch } from "./launch.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
@@ -16,9 +16,6 @@ const KILL = 0;
 const START = { one: 1, later: 2, all: 3 } as const satisfies Record<Whom, number>;
 
 const NAME = "process that starts the workers";
-
-/** On macOS the service starts its workers itself. docs/protocol.md, "The starter". */
-export const HAS_STARTER = process.platform !== "darwin";
 
 /** The pipes of a worker. The service has the other ends. */
 export type PipeName = "stdin" | "stdout" | "stderr";
@@ -58,7 +55,7 @@ type Message =
 /**
  * Starts workers by way of a small process, because the event loop would stand still while the system copies the tables
  * of the service's memory: the longer, the larger the service is. That process comes with the first worker, stays until
- * `close`, and is replaced if it ends. All its workers end with it. On macOS there is none, and `spawn` does it.
+ * `close`, and is replaced if it ends. All its workers end with it.
  */
 export class Starter {
   readonly #binary: string;
@@ -71,9 +68,8 @@ export class Starter {
     this.#program = program;
   }
 
-  /** Costs one write. Only the first one starts a process here, and that may throw. Without a starter each does. */
+  /** Costs one write. Only the first one starts a process here, and that may throw. */
   start(whom: Whom, asker: Asker): Asked {
-    if (!HAS_STARTER) return launchWorker(this.#program, whom, asker);
     if (this.#process?.takesOrders !== true) this.#process = new StarterProcess(this.#binary, this.#program);
     return this.#process.start(whom, asker);
   }

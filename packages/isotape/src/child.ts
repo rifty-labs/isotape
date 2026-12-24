@@ -1,5 +1,5 @@
 import type { Socket } from "node:net";
-import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
+import { NOTE_KEPT, NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
 import { type FromWorker, ProtocolError, Session } from "./protocol/index.ts";
@@ -241,8 +241,8 @@ export class Child implements Asker {
     if (this.#unavailable?.what === "sandbox") {
       return new IsotapeError(
         "ISOTAPE_SANDBOX_UNAVAILABLE",
-        `The operating system refused the sandbox: ${printable(this.#unavailable.message)}. ` +
-          "Allow this for your service. isotape runs no program without the sandbox.",
+        // Whole: what to do comes last in it, and is not the same on every system.
+        `isotape runs no program without its sandbox. The worker process said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
       );
     }
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);
