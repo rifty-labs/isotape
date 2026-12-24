@@ -120,7 +120,7 @@ impl Outlet for Service {
         eprintln!("a program did not stop");
         std::process::abort();
     }
-    fn worn_out(&self) {}
+    fn worn_out(&self, _: u32) {}
     fn ended(&self, body: Vec<u8>) {
         self.0.send(Said::Ended(Ended::read(&body))).unwrap();
     }
