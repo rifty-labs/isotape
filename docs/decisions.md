@@ -42,9 +42,9 @@ socket between processes, which it documents for two Node processes only.
 Its lock names what is refused, where that of a worker names what is allowed. Whatever a process
 starts under seccomp inherits the filter, and a list of what is allowed would have to hold all that
 the kernel, the loader and the C library of any machine do while a program starts: one call more,
-and no worker starts there. Refused are the network, every change to a file by its name, tracing
-other processes and signals but SIGKILL and SIGABRT, namespaces and mounts, other users, and what
-only root can do; docs/protocol.md has the list, and what stays open. Cost: a call that a later
+and no worker starts there. Refused are the calls for the network, for changing files
+by name, for tracing and signalling other processes, for namespaces, mounts and other users, and for
+what only root can do; docs/protocol.md has the list, and what is known to stay open. Cost: a call that a later
 kernel adds is allowed until somebody adds it here, and each system call of a worker goes through
 both lists. No guest and no byte of one is ever under this list alone: a worker reads nothing before
 its own is on.

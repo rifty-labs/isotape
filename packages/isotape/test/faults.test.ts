@@ -326,7 +326,7 @@ test("if the process that starts the workers dies, they all end with it, and the
     assert.deepEqual([result.alone, result.reason], [false, lost]);
   }
   // Nothing says so but the system: they were killed, and are not our children.
-  await until(() => !before.some((id) => isKnown(id)));
+  await until(() => !before.some(isKnown));
   assert.equal((await run("a")).status, "ok");
   assert.equal(starters().length, 1);
   assert.notEqual(starters()[0], starter);

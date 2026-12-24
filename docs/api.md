@@ -820,8 +820,9 @@ next `input`.
   and no worker can reach it. Two `Isotape`s have one each.
 - The starter starts one worker after another. So the first process of a tenant may wait until those of others have
   started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
-  the system needs to start so many programs. What runs in them, and how long, is no part of it. If the starter itself
-  does not answer for 30 seconds, isotape ends it, and with it the workers of all tenants.
+  the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
+  process waits in the same line. If the starter itself does not answer for 30 seconds, isotape ends it, and with it the
+  workers of all tenants.
 
 ### macOS
 
@@ -880,7 +881,7 @@ export interface CloseOptions {
   the workers. The starter never sees a program, an input or a result, stays until
   `close()`, and does not keep your service alive. If it ends, all its workers end ([on macOS](#macos) with one exception): their runs
   resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
-  run brings a new one. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
+  run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
   you no longer need keeps its starter until you `close` it. If the starter is killed while your service is process 1 of a
   container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
@@ -991,7 +992,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in | the message has the reason and, if something helps, what: such as a setting of the container or a newer macOS |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in | the message has the reason and, if something helps, what: such as a setting of the container or a newer macOS |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system | the message lists the supported ones |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
 
