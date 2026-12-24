@@ -54,10 +54,13 @@ can use a V8 that we have built. There are three places to take the fix from:
 | `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
 | one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
 
-Then:
+What there is to do follows. It is no list of commands: those of the trial, for the build, the names of the files and the
+packing of the crate, are
+[in a comment of #151](https://github.com/rifty-labs/isotape/issues/151#issuecomment-8027690210). Begin with them.
 
-1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit. Put what `cargo package` makes of it
-   into a git repository: the fork itself has more in it, such as the libraries of V8's tests, and packing stops at those.
+1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit. Put what
+   `cargo package --no-verify` makes of it into a git repository: the fork itself has more in it, such as the libraries of
+   V8's tests, and packing stops at those.
    Then, in our `Cargo.toml`, a `[patch.crates-io]` for `v8` with the address (`git`) and the commit (`rev`) of that
    repository, and `cargo update -p v8`. A folder (`path`) will not do: packing takes it for a crate of our own and finds
    no `v8`.
