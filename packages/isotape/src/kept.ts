@@ -50,7 +50,7 @@ export class Keeper {
   readonly #mostBytes: number;
   #hashed: { readonly worker: string; readonly build: Promise<string> } | undefined;
   /** When the last one is over that was asked for, whether it was written or not. */
-  #lastWrite: Promise<void> = Promise.resolve();
+  #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   #hasWarned = false;
 
   /** `directory` is absolute, `worker` the program file that makes and loads the states. */
@@ -128,34 +128,23 @@ export class Keeper {
     return this.#hashed.build;
   }
 
-  /** One at a time, so that each sees what those before it take on the disk, and none takes away what another is writing. */
+  /** One at a time, so that each sees what those before it take, and none takes away what another is writing. */
   #write(directory: string, file: string, head: Head, state: Uint8Array): Promise<void> {
-    // The state, and enough for a usual head and what the system rounds up to.
-    const more = state.length + PIECE;
     // `#lastWrite` stays, and the caller's context must not.
     return inNoContext(() => {
       const written = this.#lastWrite.then(async () => {
-        // Before, so that services which are killed while they write do not fill the disk with what they leave.
-        await this.#makeRoom(directory, more, this.#mostBytes);
-        try {
-          await write(file, head, state);
-        } catch (error) {
-          if (!isFull(error)) throw error;
-          await this.#makeRoom(directory, more);
-          await write(file, head, state);
-        }
+        const text = Buffer.from(JSON.stringify(head));
+        // Before, so that services which are killed while they write do not leave more and more.
+        await this.#makeRoom(directory, HEAD + text.length + state.length);
+        await write(file, text, state);
       });
       this.#lastWrite = written.catch(() => {});
       return written;
     });
   }
 
-  /**
-   * Takes away those that were not used for the longest time, until there are at most `most` bytes with `more` that will
-   * come. Without `most` the disk is full: then as many go as will come. If all together are fewer, that may not be
-   * enough, and they stay.
-   */
-  async #makeRoom(directory: string, more: number, most?: number): Promise<void> {
+  /** Takes away those that were not used for the longest time, until `coming` bytes fit. */
+  async #makeRoom(directory: string, coming: number): Promise<void> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
@@ -164,13 +153,11 @@ export class Keeper {
       const info = await lstat(path).catch(unlessGone);
       if (info?.isFile()) files.push({ path, size: info.size, used: info.mtimeMs });
     }
-    const all = files.reduce((sum, { size }) => sum + size, 0);
-    if (most === undefined && more > all) return;
     files.sort((one, other) => other.used - one.used);
-    let bytes = more;
+    let bytes = coming;
     for (const { path, size } of files) {
       bytes += size;
-      if (bytes > (most ?? all)) await unlink(path).catch(unlessGone);
+      if (bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
     }
   }
 
@@ -217,8 +204,7 @@ async function read(path: string): Promise<{ readonly head: Head; readonly state
 }
 
 /** Under another name until it is whole. Whether it reaches the disk before a power cut is not waited for: `read` sees it. */
-async function write(path: string, head: Head, state: Uint8Array): Promise<void> {
-  const text = Buffer.from(JSON.stringify(head));
+async function write(path: string, text: Buffer, state: Uint8Array): Promise<void> {
   const start = Buffer.alloc(HEAD);
   MARK.copy(start);
   start.writeUInt32LE(text.length, HASHED);

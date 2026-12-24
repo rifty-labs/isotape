@@ -533,47 +533,39 @@ test("those not used for the longest time go when there are too many bytes", asy
   assert.equal(ahead.filter(existsSync).length, 1);
 });
 
-test("on a disk that is full of older files those not used for the longest time make room", async (t) => {
+test("on a full disk the environment works, a warning says so, and what is there stays", async (t) => {
   const { directory, get } = keeper(t);
+  assert.equal(await get(), "set up");
   const { open } = files;
-  // Room for two.
+  // The disk is full after the first writes of a file.
   replaceInFiles(t, "open", async (path, ...more) => {
     const handle = await open(path, ...more);
     const writeFile = handle.writeFile.bind(handle);
-    const taken = () => readdirSync(directory).reduce((sum, name) => sum + statSync(join(directory, name)).size, 0);
-    const bounded: typeof writeFile = async (data) => {
-      if (taken() + (data as Uint8Array).length > bytes.length * 2.5) throw Object.assign(new Error("ENOSPC: no room, write"), { code: "ENOSPC" });
+    let writes = 0;
+    const full: typeof writeFile = async (data) => {
+      if (++writes > 3) throw Object.assign(new Error("ENOSPC: no room, write"), { code: "ENOSPC" });
       return writeFile(data);
     };
-    return Object.assign(handle, { writeFile: bounded });
-  });
-  const warnings = await warningsOf(async () => {
-    for (const [i, trustedCode] of ["one", "two", "three", "four"].entries()) {
-      const before = existsSync(directory) ? readdirSync(directory) : [];
-      assert.equal(await get({ trustedCode }), "set up");
-      const written = readdirSync(directory).filter((name) => !before.includes(name));
-      assert.equal(written.length, 1);
-      utimesSync(join(directory, written[0]!), i + 1, i + 1);
-    }
-  });
-  assert.deepEqual(warnings, []);
-  for (const trustedCode of ["three", "four"]) assert.equal(await get({ trustedCode }), "kept");
-  assert.equal(readdirSync(directory).length, 2);
-});
-
-test("a state that a full disk has no room for takes the place of nothing", async (t) => {
-  const { directory, get } = keeper(t);
-  assert.equal(await get(), "set up");
-  truncateSync(fileIn(directory), 1000);
-  const { open } = files;
-  replaceInFiles(t, "open", async (path, ...more) => {
-    const handle = await open(path, ...more);
-    const full = () => Promise.reject(Object.assign(new Error("ENOSPC: no room, write"), { code: "ENOSPC" }));
     return Object.assign(handle, { writeFile: full });
   });
   const warnings = await warningsOf(async () => assert.equal(await get({ trustedCode: "two" }), "set up"));
   assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+  assert.match(warnings[0]!.message, /ENOSPC: no room, write/);
+  // Nothing of the second one.
   fileIn(directory);
+  assert.equal(await get(), "kept");
+});
+
+test("what a setup printed counts with its state", async (t) => {
+  const mostBytes = 11_000_000;
+  const { directory, start, get } = keeper(t, { mostBytes });
+  await get();
+  const before = fileIn(directory);
+  // Six bytes for each in the file.
+  const printed = { stdout: "\0".repeat(1024 * 1024), stderr: "", truncated: false };
+  await start().get(readPrepareOptions({ trustedCode: "two" }), async () => ({ bytes, output: printed }));
+  assert.ok(statSync(fileIn(directory)).size + bytes.length > mostBytes);
+  assert.ok(!existsSync(before));
 });
 
 test("what killed services have left goes also if nothing can be written", async (t) => {
@@ -601,16 +593,21 @@ test("what the caller of a prepare has in its context is not kept, in both ways 
     import { readPrepareOptions } from "../src/options.ts";
     import { left } from "./garbage.ts";
     const storage = new AsyncLocalStorage();
-    const keeper = new Keeper(...process.argv.slice(1));
+    const keepers = [];
+    // Made for the first prepare: once with a setup, and once with its file.
     const get = async () => {
       const store = {};
       const setUp = async () => ({ bytes: new Uint8Array(1), output: { stdout: "", stderr: "", truncated: false } });
-      await storage.run(store, () => keeper.get(readPrepareOptions({ trustedCode: "" }), setUp));
+      await storage.run(store, () => {
+        const keeper = new Keeper(...process.argv.slice(1));
+        keepers.push(keeper);
+        return keeper.get(readPrepareOptions({ trustedCode: "" }), setUp);
+      });
       return new WeakRef(store);
     };
-    console.log(await left([await get()]));
-    // It is still there.
-    await get();
+    console.log(await left([await get()]), await left([await get()]));
+    // They are still there.
+    for (const keeper of keepers) await keeper.get(readPrepareOptions({ trustedCode: "" }));
   `;
   for (const way of ["--async-context-frame", "--no-async-context-frame"]) {
     rmSync(directory, { recursive: true, force: true });
@@ -619,7 +616,7 @@ test("what the caller of a prepare has in its context is not kept, in both ways 
       timeout: 20_000,
       encoding: "utf8",
     });
-    assert.deepEqual([stdout, stderr], ["0\n", ""], way);
+    assert.deepEqual([stdout, stderr], ["0 0\n", ""], way);
   }
 });
 
