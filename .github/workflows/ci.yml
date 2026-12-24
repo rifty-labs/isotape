@@ -53,6 +53,7 @@ jobs:
         run: |
           cargo clippy --locked -p isotape-bench --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
           cargo test --locked -p isotape-bench
+          cargo build --locked -p isotape-worker
           cargo run --locked -p isotape-bench -- check
 
   typescript:

@@ -10,7 +10,7 @@ use crate::limits::Limits;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, uncounted};
+use crate::{Error, counts, uncounted};
 
 const MIB: usize = 1024 * 1024;
 
@@ -180,10 +180,10 @@ impl Snapshot {
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
             // SAFETY: the isolate is gone when this function returns, `self` is not.
             .snapshot_blob(unsafe { self.startup_data() });
-        let mut isolate = v8::Isolate::new(params);
+        let mut isolate = counts::isolate_from_a_state(params);
         v8::scope!(let scope, &mut isolate);
-        let context = v8::Context::from_snapshot(scope, 0, Default::default())
-            .ok_or("V8 cannot load what it stored.")?;
+        let context =
+            counts::context_from_a_state(scope).ok_or("V8 cannot load what it stored.")?;
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let caught, scope);
         uncounted::close_rest(caught).ok_or("V8 cannot finish what it loaded.")?;

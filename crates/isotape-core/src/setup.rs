@@ -13,7 +13,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, engine, ops, threads, uncounted, watchdog};
+use crate::{Error, counts, engine, ops, threads, uncounted, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -181,9 +181,9 @@ fn evaluate(
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
-    let default = v8::Context::new(scope, Default::default());
+    let default = counts::context(scope);
     scope.set_default_context(default);
-    let context = v8::Context::new(scope, Default::default());
+    let context = counts::context(scope);
     // Programs find it at index 0.
     scope.add_context(context);
     let scope = &mut v8::ContextScope::new(scope, context);

@@ -768,7 +768,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
 
 - Apple calls the interface deprecated and does not document it. A new version of macOS may break it.
   At each start of a worker process isotape tries out that files and sockets are refused, and does not run
-  if they are not. It does not try every rule. macOS 15 is the oldest version it accepts.
+  if they are not. It does not try every rule. macOS 15.8 is the oldest version it accepts.
 - It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
   rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
 - If a program has broken out of V8 *and* your service dies, or the thread of Node its `Isotape` is in ends, the
@@ -912,7 +912,12 @@ Errors a program sees when a host call fails:
 
 ## What a run costs
 
-Counts, not times. They are the design; tests will assert them once the code exists.
+Counts, not times. Tests hold the steps in V8, the messages and most of the copies as exact numbers, so a change that
+raises one has to say why.
+
+In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
+nothing of them is used again. It compiles the program and each module it imports. A run without a prepared environment
+also compiles one short script of isotape's.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|

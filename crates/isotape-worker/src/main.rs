@@ -12,10 +12,28 @@ Runs JavaScript for the npm package `isotape`, which starts this program by itse
 
 usage: isotape-worker serve [--shared-process]
        isotape-worker --version
+       isotape-worker --v8
 
 `serve` reads the protocol of docs/protocol.md from descriptor 0 and writes it to
 descriptor 1. When it has to end, one line on descriptor 2 says why. With --shared-process
-it runs programs of several tenants, and their clocks go in steps of 0.1 ms.";
+it runs programs of several tenants, and their clocks go in steps of 0.1 ms.
+`--v8` says as JSON which V8 it is linked with, and how it starts it. The bench asks that.";
+
+fn v8() -> String {
+    isotape_core::start_v8(|why| {
+        eprintln!("isotape: {why}");
+        std::process::abort()
+    });
+    let v8 = isotape_core::v8_identity();
+    // Neither flags nor a version have anything in them that JSON writes in another way.
+    format!(
+        r#"{{"version":{:?},"flags":{:?},"cache_tag":{},"heap_ceiling_bytes":{}}}"#,
+        v8.version,
+        isotape_core::V8_FLAGS,
+        v8.cache_tag,
+        v8.heap_ceiling_bytes
+    )
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,6 +46,7 @@ fn main() -> ExitCode {
             env!("CARGO_PKG_VERSION"),
             isotape_core::v8_version()
         ),
+        ["--v8"] => println!("{}", v8()),
         ["--help"] => println!("{USAGE}"),
         _ => {
             eprintln!("{USAGE}");

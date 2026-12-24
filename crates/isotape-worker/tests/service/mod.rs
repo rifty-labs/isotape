@@ -12,7 +12,9 @@ pub mod run_end;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
 
@@ -158,6 +160,17 @@ pub struct Service {
     last_object: u32,
 }
 
+/// Counts the reads that brought something.
+struct CountingReads<R>(R, Arc<AtomicU32>);
+
+impl<R: Read> Read for CountingReads<R> {
+    fn read(&mut self, room: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(room)?;
+        self.1.fetch_add(u32::from(read > 0), Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct End {
     pub code: Option<i32>,
@@ -215,15 +228,48 @@ impl Service {
     }
 
     /// Has said nothing yet.
-    pub fn silent(mut command: Command) -> Self {
+    pub fn silent(command: Command) -> Self {
+        Self::over(command, Stdio::piped(), |output| output.unwrap())
+    }
+
+    /// A worker that has said hello, and how often it has written to its pipe since it started. The
+    /// pipe keeps every write of up to 4096 bytes apart, and gives one at a time.
+    #[cfg(target_os = "linux")]
+    pub fn counting_writes() -> (Self, Arc<AtomicU32>) {
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+
+        let mut ends = [0; 2];
+        // SAFETY: `ends` has room for the two descriptors.
+        let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_DIRECT | libc::O_CLOEXEC) };
+        assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the system has just made them, and nobody else has them.
+        let [reader, writer] = ends.map(|end| unsafe { File::from_raw_fd(end) });
+        let writes = Arc::new(AtomicU32::new(0));
+        let count = writes.clone();
+        let mut service = Self::over(command(), writer.into(), |_| CountingReads(reader, count));
+        service.send(HELLO, 0, &write_hello());
+        let first = service.next();
+        assert!(matches!(first, Message::Hello), "{first:?}");
+        (service, writes)
+    }
+
+    /// `output` gives the end of the pipe that the worker's messages come out of.
+    fn over<R: Read + Send + 'static>(
+        mut command: Command,
+        stdout: Stdio,
+        output: impl FnOnce(Option<ChildStdout>) -> R,
+    ) -> Self {
         let is_unlocked = !HAS_SANDBOX && command.get_program() == WORKER;
         let mut child = command
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let output = child.stdout.take().unwrap();
+        // It holds an end of the pipe, which would then never close.
+        drop(command);
+        let output = output(child.stdout.take());
         let mut errors = child.stderr.take().unwrap();
         let (sender, messages) = channel();
         thread::spawn(move || {

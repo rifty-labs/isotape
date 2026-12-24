@@ -172,7 +172,7 @@ fn evaluate<'s>(
     let name = v8::String::new(scope, "isotape")?.into();
     let origin =
         v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-    let result = v8::Script::compile(scope, source, Some(&origin))?.run(scope)?;
+    let result = crate::counts::script(scope, source, &origin)?.run(scope)?;
     result.try_cast().ok()
 }
 
