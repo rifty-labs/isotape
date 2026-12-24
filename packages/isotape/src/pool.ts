@@ -394,8 +394,8 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#turns.started(run);
     } catch (error) {
-      // Such as a message that is too large. The process has been sent nothing of the run but texts,
-      // its state and shared bytes, which stay for the next one. It costs the tenant no turn.
+      // Such as a message that is too large. The process has been sent nothing of the run but its
+      // state and shared bytes, which stay for the next one. It costs the tenant no turn.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#drop(run);
       this.#endIfNeverUsed(process);

@@ -225,9 +225,9 @@ export function broken(pool: Pool): string[] {
       if (kind === Kind.start) must(runs.get(id)?.settled !== true, "a settled run waits to be sent");
     }
     must(own.every(({ id, unsent }) => unsent === (answers.get(id) ?? 0)), "a run has other answers on their way");
-    // The store let go of them when the pipe had a part. Few runs do that: a cancelled one, whose text began to go
-    // out later, and one that is refused. Those keep no place, so many refused in a row could leave more than this for
-    // a moment; it takes messages of 2 GiB, and the rounds do not refuse so many.
+    // The store let go of them when the pipe had a part. Only runs that were cancelled while the pipe had no message in
+    // part leave such texts: later a cancelled run keeps its place, and its texts. All of them were in the store at that
+    // moment, so they are no more than fits there. Before the next such moment, the pipe has been given all of them.
     const store = state.options.shared ? TEXT_BYTES : TENANT_TEXT_BYTES;
     must(left <= store, "texts that nothing names wait for the pipe, and more and more of them");
   }

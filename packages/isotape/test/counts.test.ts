@@ -425,7 +425,7 @@ test("a text that has to go is released after all of it was sent, not before", t
   assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "start", "text", "text", "text"]);
 });
 
-test("a run that cannot be sent leaves no text beyond the size of the store", time, async (t) => {
+test("a run that cannot be sent leaves no text, and none has to leave for it", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1 });
   await run("a");
   const take = watch(t);
@@ -434,8 +434,7 @@ test("a run that cannot be sent leaves no text beyond the size of the store", ti
   }, { times: 1 });
   await assert.rejects(run("a", { code: `export default 1; //${"x".repeat(9 << 20)}` }), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
   await run("a");
-  // The one before it had to leave first. The large one was never sent.
-  assert.deepEqual(take().sent, ["release", "text", "start"]);
+  assert.deepEqual(take().sent, ["start"]);
 });
 
 test("a text larger than the store does not stay in it", time, async (t) => {
