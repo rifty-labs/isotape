@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { RunResult } from "isotape";
+import type { RunOptions, RunResult } from "isotape";
 import { open } from "./open.ts";
 import { isKnown, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
@@ -259,14 +259,36 @@ test("in a shared process, a tenant whose programs do not stop, again and again,
   }
 });
 
+test("a run that is lost with its process says what the process was lost to", time, async (t) => {
+  const { held, run } = open(t);
+  const names = Array.from({ length: 26_000 }, (_, i) => `export { x${i + 1} as x${i} } from 'names';`);
+  const ways: Record<string, Partial<RunOptions>> = {
+    "out-of-memory": { code: "export default () => 'a'.repeat(2 ** 28).replace(/a/g, 'bb')" },
+    "array-too-long": { code: "export default () => 'a'.repeat(2 ** 28).split('')" },
+    "stack-full": { code: "import { x0 } from 'names'", modules: { names: `${names.join("")}export let x26000` } },
+    // Processor time, or on a busy machine it could be stopped before it gets there.
+    "did-not-stop": { code: DEAF, limits: { cpuMs: 100 } },
+  };
+  await Promise.all(
+    Object.entries(ways).map(async ([name, way]) => {
+      const beside = await held(name, { wallMs: 50_000 });
+      await run(name, way);
+      const result = await beside.result;
+      assert.ok(result.status === "lost", `${name}: ${result.status}`);
+      assert.match(result.reason, new RegExp(`Its last line: isotape: the worker process ends: ${name}: [ -~]+$`));
+    }),
+  );
+});
+
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
   const script = `
     import { Isotape } from "isotape";
     import { starters, workers } from "./processes.ts";
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
-    void isotape.run({ tenant: "b", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
-    setTimeout(() => console.log([...starters(), ...workers()].join()), 200);
+    const code = "export default (_, host) => { host.begins(); for (;;); }";
+    const host = { begins: () => console.log([...starters(), ...workers()].join()) };
+    void isotape.run({ tenant: "b", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
@@ -274,7 +296,8 @@ test("the worker processes end with the service, also one with a program in a lo
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const ids = line.toString().trim().split(",").map(Number);
-  assert.equal(ids.length, 3);
+  // There may be one more, that stands ready.
+  assert.ok(ids.length >= 3);
   service.kill("SIGKILL");
   await until(() => !ids.some(isKnown));
 });
@@ -333,6 +356,20 @@ test("if the process that starts the workers dies, they all end with it, and the
   assert.equal((await run("a")).status, "ok");
   assert.equal(starters().length, 1);
   assert.notEqual(starters()[0], starter);
+});
+
+test("if the starter dies with many workers, Node does not warn the service of a leak", time, async (t) => {
+  const warnings: Error[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const { held, run } = open(t);
+  // One more than Node allows to listen for the same.
+  const runs = await Promise.all(Array.from({ length: 11 }, (_, i) => held(`${i}`)));
+  process.kill(starters()[0]!, "SIGKILL");
+  for (const { result } of runs) assert.equal((await result).status, "lost");
+  assert.equal((await run("a")).status, "ok");
+  assert.deepEqual(warnings, []);
 });
 
 test("the starter dies while nothing runs: no run hears of it", time, async (t) => {

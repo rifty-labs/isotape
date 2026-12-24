@@ -47,7 +47,7 @@ pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unav
 }
 
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<(), Unavailable> {
     // SAFETY: the contract is the same.
     unsafe { lock(false) }
 }
@@ -66,8 +66,11 @@ unsafe fn lock(is_starter: bool) -> Result<(), Unavailable> {
 
     // Through the thread that asks for it the kernel ties the process to its parent, below.
     // Only the main thread stays until the process ends, even if it is made to stop running.
-    // SAFETY: neither call has a requirement.
-    let (process, thread) = unsafe { (libc::getpid(), libc::gettid()) };
+    // SAFETY: the call has no requirement.
+    let process = unsafe { libc::getpid() };
+    // Not `libc::gettid`: the C library has it only since glibc 2.30, and the worker would not start on older ones.
+    // SAFETY: as above.
+    let thread = unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t };
     if process != thread {
         return Err(Unavailable::NotMainThread);
     }

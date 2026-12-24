@@ -403,32 +403,25 @@ test("an order for a worker that has ended is not even given", time, async (t) =
   await starter.close();
 });
 
-test("`close` ends one that somebody has stopped, and leaves no timer, which would hold what its caller has", time, async (t) => {
-  const timers = new Map<unknown, () => void>();
-  const { setTimeout, clearTimeout } = globalThis;
+test("`close` ends one that somebody has stopped, and its timer does not hold what its caller has", time, async (t) => {
+  const caller = new AsyncLocalStorage<string>();
+  const timers: { readonly holds: string | undefined; readonly then: () => void }[] = [];
+  const { setTimeout } = globalThis;
   t.mock.method(globalThis, "setTimeout", (then: () => void, ms: number) => {
-    const timer = setTimeout(then, ms);
-    if (ms === 30_000) timers.set(timer, then);
-    return timer;
+    if (ms === 30_000) timers.push({ holds: caller.getStore(), then });
+    return setTimeout(then, ms);
   });
-  t.mock.method(globalThis, "clearTimeout", (timer: NodeJS.Timeout) => {
-    timers.delete(timer);
-    clearTimeout(timer);
-  });
-  for (const isStopped of [false, true]) {
-    const starter = new Starter(workerBinary());
-    const { asker, ended } = note();
-    starter.start("one", asker).kill();
-    await ended;
-    if (isStopped) stop(t, starter.pid!);
-    const closed = starter.close();
-    assert.equal(timers.size, 1);
-    // Now, and not in 30 seconds.
-    if (isStopped) for (const then of timers.values()) then();
-    await closed;
-    assert.equal(timers.size, 0);
-    assert.deepEqual(starters(), []);
-  }
+  const starter = new Starter(workerBinary());
+  const { asker, ended } = note();
+  starter.start("one", asker).kill();
+  await ended;
+  stop(t, starter.pid!);
+  const closed = caller.run("caller", () => starter.close());
+  assert.deepEqual(timers.map(({ holds }) => holds), [undefined]);
+  // Now, and not in 30 seconds.
+  timers[0]!.then();
+  await closed;
+  assert.deepEqual(starters(), []);
 });
 
 test("a worker told to end before it has started ends", time, async () => {

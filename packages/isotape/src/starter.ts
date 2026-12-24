@@ -4,7 +4,7 @@ import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
 import { NOTE_SHOWN, Note, Patience, reasonOf, STALL_MS } from "./end.ts";
-import { launch } from "./launch.ts";
+import { inNoContext, launch } from "./launch.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
@@ -119,8 +119,6 @@ class StarterProcess {
   /** Why it was ended. */
   #why: string | undefined;
   readonly #gone = Promise.withResolvers<void>();
-  /** For one that does not end when it should. */
-  #deadline: NodeJS.Timeout | undefined;
   isGone = false;
 
   constructor(binary: string, program: string) {
@@ -178,8 +176,10 @@ class StarterProcess {
   /** Until the end of the process is told: that is when its last pipe has closed. */
   #keepService(keeps: boolean): void {
     // There are no pipes if the process could not be started, and no channel any more once it has ended.
-    const { channel, stderr } = this.#process;
-    for (const part of [this.#process, channel, stderr as Socket | null]) {
+    const { channel } = this.#process;
+    const stderr = this.#process.stderr as Socket | null;
+    // Of a closed one Node would remember each call for the time when it is open.
+    for (const part of [this.#process, channel, stderr?.destroyed ? null : stderr]) {
       if (keeps) part?.ref();
       else part?.unref();
     }
@@ -244,7 +244,7 @@ class StarterProcess {
       this.#keepService(true);
       this.#process.stdin!.end();
       // It does nothing else then, so this is for one that somebody has stopped.
-      this.#deadline = setTimeout(() => this.#kill(), STALL_MS).unref();
+      inNoContext(() => setTimeout(() => this.#kill(), STALL_MS).unref());
     }
     return this.#gone.promise;
   }
@@ -252,8 +252,6 @@ class StarterProcess {
   #end(reason: string): void {
     if (this.isGone) return;
     this.isGone = true;
-    // It holds what the caller of `close` has in its `AsyncLocalStorage`.
-    clearTimeout(this.#deadline);
     const askers = [...this.#askers.values()];
     this.#askers.clear();
     for (const { places } of askers) closeAll(places);
