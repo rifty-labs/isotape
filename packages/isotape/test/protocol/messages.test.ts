@@ -105,7 +105,7 @@ test("no text of an error is longer than 8192 units", () => {
     body((writer) => {
       writer.u8(1);
       for (const text of ["", "x".repeat(units), ""]) writer.string(text);
-      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 16));
+      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 24));
     });
   assert.equal(readEnded(ended(8192), Infinity).outcome.type, "error");
   assert.throws(() => readEnded(ended(8193), Infinity), { reason: "too-large" });

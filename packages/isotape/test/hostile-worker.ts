@@ -3,7 +3,7 @@
  * puts into every message what came in with the run that message is about. So the service can tell when it takes one
  * for another run's. Then, at random, it breaks the protocol, stops or dies. It runs no program.
  */
-import { appendFileSync, closeSync, writeSync } from "node:fs";
+import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
 import { Kind, writeHello } from "../src/protocol/messages.ts";
@@ -11,7 +11,8 @@ import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 import { pattern, Random } from "./protocol/random.ts";
 
-const [, , service, seed, notes] = process.argv;
+const [, , seed] = process.argv;
+const { ppid } = process;
 const random = new Random(Number(seed) + process.pid);
 const input = new Socket({ fd: 0, readable: true, writable: false });
 const output = new Socket({ fd: 1, readable: false, writable: true });
@@ -43,9 +44,9 @@ const loose = new Set<number>();
 let deaf = false;
 const ignoresCancel = random.below(8) === 0;
 
-/** The service did something wrong. Nobody may read what this process says any more, so it goes to a file. */
+/** The service did something wrong. It reads descriptor 2 to the end, whatever becomes of the process, and the test looks there. */
 function wrong(what: string): void {
-  appendFileSync(notes!, `${what}\n`);
+  writeSync(2, `WRONG: ${what}\n`);
 }
 
 process.on("uncaughtException", (error: NodeJS.ErrnoException) => {
@@ -141,6 +142,7 @@ function end(run: Run, outcome: (writer: Writer) => void, more = ""): void {
     writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
     writer.u8(random.below(2));
+    writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
   });
@@ -304,7 +306,7 @@ function onStart(id: number, message: Reader): void {
   for (let left = message.varint(); left > 0; left--) (message.string(0), message.varint());
   const functions = message.varint();
   for (let i = 0; i < functions; i++) message.string(0);
-  if (message.position % 2 === 1) message.u8();
+  while (message.position % 8 !== 0) message.u8();
   const { token, begins, large } = readValue(message, Infinity).value as { token: string; begins: string; large?: Uint8Array };
   if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
@@ -345,5 +347,5 @@ setTimeout(() => {
     pump();
   }, 1);
 }, random.below(10));
-// A real one would live on. This one ends with its test, also when that is killed, unless it is stopped then.
-setInterval(() => process.ppid === Number(service) || process.exit(), 200);
+// A real one would live on. This one ends with whoever started it, unless it is stopped then.
+setInterval(() => process.ppid === ppid || process.exit(), 200);

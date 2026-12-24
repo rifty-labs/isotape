@@ -265,14 +265,17 @@ const WILD: &str = "let all = [];
         () => 'ab'.repeat(1 << (8 + r(10))).match(/ab/g),
         () => Array.from({ length: 1 << r(8) }, () => JSON.parse(text)),
         () => Array.from({ length: 1 << r(18) }, (_, i) => ({ i, some: [i, i + 0.5] })),
+        () => Array.from({ length: 1 << r(11) }, () => { const it = new Array(16_800 + r(60_000)).fill(1.5); it.length = 1 + r(400); return it }),
         () => { all = all.filter(() => r(3)); return 0 },
         () => { for (let i = 0; i < 50; i++) new Array(1 << (10 + r(9))).fill(1.5); return 0 },
         () => { for (const it of all) if (it instanceof WebAssembly.Table && r(3) === 0) it.grow(1 << r(16)); return 0 },
     ];
+    // Mostly one shape: a mistake about one would drown among the others.
+    const favourite = shapes[r(shapes.length)];
     for (;;) {
         await host.go();
         for (let i = 1 + r(6); i > 0; i--) {
-            try { all.push(shapes[r(shapes.length)]()) } catch {}
+            try { all.push((r(3) ? favourite : shapes[r(shapes.length)])()) } catch {}
         }
         if (r(12) === 0) all = [];
     }";
@@ -341,6 +344,145 @@ scenes! {
         }
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("110"));
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// V8 gives back the memory of an array that is cut short, and keeps its 256 KiB of addresses. Then 4 KiB count
+    /// against the limit.
+    fn who_keeps_the_addresses_of_short_arrays_leaves_the_others_theirs() {
+        let neighbour = Actor::start(THIRD, &format!("await host.go(); {IN_PIECES} return all.length"));
+        let call = neighbour.waits().unwrap();
+        let wasteful = "const all = [];
+            for (let i = 0; i < 12_000; i++) {
+                const array = new Array(16_800).fill(1.5);
+                array.length = 1;
+                all.push(array);
+            }
+            await host.go(); return all.length";
+        let wasteful: Vec<_> = (0..2).map(|_| Actor::start(THIRD, wasteful)).collect();
+        for program in &wasteful {
+            if let Err(end) = program.waits() {
+                assert_eq!(end, ended("memory"));
+            }
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("110"));
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// They take the addresses they have bytes, or little more. Shares take the whole range, and each program may use
+    /// all its limit has room for.
+    fn large_arrays_count_once() {
+        let others = [2048, 1136].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        // 220 MiB each time, in pieces of 1 MiB, 512 KiB and 256 KiB that are nearly full.
+        for (count, length) in [(220, 130_000), (440, 64_500), (880, 32_000)] {
+            let run = Actor::start(256 * MIB, &format!("const all = [];
+                const large = new Array({length}).fill(1.5);
+                for (let i = 0; i < {count}; i++) all.push(large.slice());
+                return all.length"));
+            assert_eq!(run.end(), ended(&count.to_string()), "{length}");
+            run.gone();
+        }
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
+    /// V8 could give the place of a large array that is garbage to another program, without a question to us. Then it
+    /// still counted for the one that had dropped it, and the more the other one kept, the less was left for that.
+    fn whoever_drops_large_arrays_does_not_pay_for_a_neighbour() {
+        // With these and the two below no address is left beyond the shares.
+        let others = [2048, 1056].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        // A copy makes one large object. `fill` would make a second one that is dropped.
+        let large = "const large = new Array(130_000).fill(1.5);";
+        // V8 collects garbage after enough small objects. Then the large ones are gone.
+        let drops = Actor::start(32 * MIB, &format!("{large} for (let round = 0; round < 44; round++) {{
+                await host.go();
+                for (let i = 0; i < 12; i++) large.slice();
+                for (let i = 0; i < 200; i++) Array.from({{ length: 10_000 }}, (_, i) => ({{ i }}));
+            }}
+            // About half of its limit.
+            return Array.from({{ length: 800_000 }}, (_, i) => ({{ i }})).length"));
+        let keeps = Actor::start(256 * MIB, &format!("{large} const all = [];
+            for (let round = 0; round < 44; round++) {{
+                await host.go();
+                for (let i = 0; i < 5; i++) all.push(large.slice());
+            }}
+            await host.go();
+            return all.length"));
+        let mut call = drops.waits().unwrap();
+        for round in 0..44 {
+            drops.go(call);
+            match drops.waits() {
+                Ok(next) => call = next,
+                Err(end) => assert_eq!((round, end), (43, ended("800000"))),
+            }
+            keeps.go(keeps.waits().unwrap());
+        }
+        keeps.go(keeps.waits().unwrap());
+        assert_eq!(keeps.end(), ended("220"));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
+    /// V8 counts the machine code of regular expressions against the limit, though it is not in the range. Whoever
+    /// fills the rest is stopped, and does not lose the thread.
+    fn machine_code_counts_against_the_limit() {
+        let neighbour = Actor::start(16 * MIB, "await host.go(); return 'still here'");
+        let call = neighbour.waits().unwrap();
+        let run = Actor::start(128 * MIB, "const expressions = [];
+            const word = n => {
+                let word = '';
+                for (let k = 0; k < 6; k++) {
+                    word += String.fromCharCode(97 + n % 26);
+                    n = (n * 31 + 17) >>> 0;
+                }
+                return word;
+            };
+            for (let i = 0; i < 1000; i++) {
+                const words = Array.from({ length: 400 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
+                const expression = new RegExp(words.join('|'));
+                // The second time V8 makes machine code.
+                expression.test('zzzz qqqq xxxx');
+                expression.test('zzzz qqqq xxxy');
+                expressions.push(expression);
+            }
+            const all = [];
+            for (;;) {
+                for (let i = 0; i < 20_000; i++) all.push({ i, some: [i, i + 0.5] });
+                for (const expression of expressions) expression.test('zzzz qqqq xxxx');
+            }");
+        assert_eq!(run.end(), ended("memory"));
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("\"still here\""));
+    }
+
+    /// The same after V8 came to its limit once, for a copy of 34 MiB. From then on V8 has no limit for it.
+    fn machine_code_counts_after_the_limit_too() {
+        let end = Actor::start(64 * MIB, "let one = new Array(4_500_000).fill(1.5); one = one.concat(); one = null;
+            const word = n => {
+                let word = '';
+                for (let k = 0; k < 6; k++) {
+                    word += String.fromCharCode(97 + n % 26);
+                    n = (n * 31 + 17) >>> 0;
+                }
+                return word;
+            };
+            const expressions = [];
+            for (let i = 0; i < 3000; i++) {
+                const words = Array.from({ length: 400 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
+                const expression = new RegExp(words.join('|'));
+                expression.test('zzzz qqqq xxxx');
+                expression.test('zzzz qqqq xxxy');
+                expressions.push(expression);
+            }
+            return expressions.length").end();
+        assert_eq!(end, ended("memory"));
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
 
@@ -462,7 +604,7 @@ scenes! {
     }
 
     /// 91 MiB in 182 MiB of addresses. The program waits until the range has room for what its state wastes, on
-    /// top of its share. It can be cancelled meanwhile.
+    /// top of its share. One that was cancelled does not keep it waiting.
     fn what_a_state_wastes_is_there_before_the_program_begins() {
         let state = "globalThis.all = [];
             for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));";
@@ -782,9 +924,9 @@ scenes! {
     /// Programs make and drop objects of every shape, one program at a time, and after each step the sums are right.
     /// Shares take the whole range. Nothing the others do may cost the two that keep to small objects.
     ///
-    /// `ISOTAPE_SEED` takes another way through it.
+    /// `ISOTAPE_SEED` takes another way through it. The one we take sees it if what large objects waste is not counted.
     fn random_programs_keep_to_their_shares() {
-        let seed = std::env::var("ISOTAPE_SEED").map_or(1, |it| it.parse().unwrap());
+        let seed = std::env::var("ISOTAPE_SEED").map_or(2, |it| it.parse().unwrap());
         let mut random = Random(seed);
         // Its state wastes 91 MiB.
         let state = "globalThis.kept = [];
@@ -817,7 +959,7 @@ scenes! {
         programs.extend(HEAPS.map(|heap| wild(heap, random.below(1000))));
         // `None`: it begins, or waits for its share. The others may have more than theirs.
         let mut calls: Vec<_> = programs.iter().map(|program| program.waits().ok()).collect();
-        let mut checked = 0;
+        let (mut checked, mut is_lost) = (0, false);
         'steps: for step in 0..200 {
             let at = random.below(programs.len() as u64) as usize;
             if let Some(call) = calls[at] {
@@ -829,6 +971,7 @@ scenes! {
                         assert_eq!(end.outcome, "memory", "step {step}");
                         if end.lost.is_some() {
                             // <https://github.com/rifty-labs/isotape/issues/6>. Now nothing begins any more.
+                            is_lost = true;
                             break 'steps;
                         }
                         let next = wild(HEAPS[at - MODEST.len()], random.below(1000));
@@ -849,7 +992,8 @@ scenes! {
             assert!(isotape_core::heap_range().1 <= shares + nobodys, "step {step}");
             check_the_count(0);
         }
-        assert!(checked > 0);
+        eprintln!("checked {checked} steps, a thread was lost: {is_lost}");
+        assert!(checked >= if is_lost { 1 } else { 100 }, "{checked}");
         for (program, call) in programs.iter().zip(calls).take(MODEST.len()) {
             program.go(call.unwrap());
             program.waits().unwrap();

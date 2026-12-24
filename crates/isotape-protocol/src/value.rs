@@ -2,7 +2,7 @@ use std::{borrow::Cow, fmt};
 
 use crate::{
     Str, Violation,
-    wire::{Reader, name_charge, put_varint},
+    wire::{ALIGNED_FROM, ALIGNMENT, Reader, name_charge, put_padding, put_varint},
 };
 
 /// Arrays and objects one inside the other, at most.
@@ -328,6 +328,9 @@ impl<S: Source> Encoder<'_, S> {
             Shape::Bytes(length) => {
                 self.charge(charge::BYTES, length)?;
                 self.head(tag::BYTES, length as u32);
+                if length >= ALIGNED_FROM {
+                    put_padding(self.message, ALIGNMENT);
+                }
                 let into = self.space(length);
                 self.source.copy_bytes(value, &mut self.message[into..]);
                 Ok(())
@@ -398,8 +401,8 @@ impl<S: Source> Encoder<'_, S> {
 
     fn text(&mut self, value: &S::Value, units: usize, two_byte: bool) {
         put_varint(self.message, units as u32 * 2 + u32::from(two_byte));
-        if two_byte && self.message.len() % 2 == 1 {
-            self.message.push(0);
+        if two_byte {
+            put_padding(self.message, 2);
         }
         let into = self.space(if two_byte { units * 2 } else { units });
         self.source.copy_string(value, &mut self.message[into..]);
@@ -434,8 +437,8 @@ impl<S: Source> Encoder<'_, S> {
     /// allows, so from here on it never gets more than the rest of the value can fill.
     fn keep_room(&mut self, content: usize) {
         const LARGE: usize = 1 << 20;
-        /// More than a tag, a number, a byte to an even offset and [`ENDED_TAIL`] take.
-        const HEAD: usize = 32;
+        /// What a tag, a number, the padding and [`ENDED_TAIL`] take at most.
+        const HEAD: usize = 1 + 5 + (ALIGNMENT - 1) + ENDED_TAIL;
         /// For small values that follow a large one. Without it the first of them would double the message.
         const SPARE: usize = 1024;
         let next = content + HEAD;
@@ -448,8 +451,8 @@ impl<S: Source> Encoder<'_, S> {
 }
 
 /// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing: two lengths, a flag
-/// and two times.
-const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
+/// and three times.
+const ENDED_TAIL: usize = 1 + 1 + 1 + 24;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> Vec<u16> {

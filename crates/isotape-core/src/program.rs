@@ -4,6 +4,8 @@ use isotape_protocol::{Code, DecodeError, EncodedValue};
 
 use crate::codec::{Maker, NoRoom};
 use crate::control::Control;
+use crate::in_place::Message;
+use crate::kept_text::KeptText;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytesById;
 use crate::snapshot::Snapshot;
@@ -12,8 +14,8 @@ use crate::text::Text;
 /// A program and what it runs with. Cheap to clone.
 #[derive(Clone)]
 pub struct Program {
-    pub(crate) code: Text,
-    pub(crate) modules: Vec<(Text, Text)>,
+    pub(crate) code: KeptText,
+    pub(crate) modules: Vec<(Text, KeptText)>,
     pub(crate) host: Vec<Text>,
     /// `None`: `undefined`.
     pub(crate) input: Option<Input>,
@@ -29,6 +31,7 @@ pub struct Input {
     message: Arc<Vec<u8>>,
     at: usize,
     shared_bytes: SharedBytesById,
+    in_place: Option<Message>,
 }
 
 impl Input {
@@ -38,7 +41,26 @@ impl Input {
             message: message.clone(),
             at,
             shared_bytes: SharedBytesById::default(),
+            in_place: None,
         }
+    }
+
+    /// The program may get long bytes where they lie in the message, without a copy. It writes to them.
+    ///
+    /// Only a `Uint8Array` that is nearly all of its message is given so, since the message stays in memory as
+    /// long as the array does. It counts toward [`Limits::array_buffer_bytes`] like any other.
+    ///
+    /// # Safety
+    ///
+    /// `start` is what [`Vec::as_mut_ptr`] gave for the message before it was shared, and the message was not
+    /// changed since. This value goes to one program, once: neither it nor the [`Program`] is cloned. From
+    /// [`start`](crate::start) or [`Run::answer_all`](crate::Run::answer_all) on nobody but the program uses the
+    /// message, not even to read it. So there is no [`Text`] in it: that would also keep the whole message after the
+    /// program has let go of the array.
+    pub unsafe fn in_place(mut self, start: *mut u8) -> Self {
+        // SAFETY: the caller promises more than that.
+        self.in_place = Some(unsafe { Message::new(self.message.clone(), start) });
+        self
     }
 
     /// What the ids of shared bytes in it stand for. Without this, there may be none in it.
@@ -47,6 +69,8 @@ impl Input {
         self
     }
 
+    /// Makes the value for the program. No code of the program runs meanwhile, see [`Maker`]. After this, if the value
+    /// is [`in_place`](Self::in_place), the program may write to the message, so we must not read it again.
     pub(crate) fn read<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -56,6 +80,7 @@ impl Input {
             scope,
             control,
             shared_bytes: &self.shared_bytes,
+            in_place: self.in_place.as_ref(),
         })
     }
 }
@@ -71,8 +96,9 @@ pub enum Answer {
 }
 
 impl Program {
-    /// `code` is the source of an ES module.
-    pub fn new(code: impl Into<Text>) -> Self {
+    /// `code` is the source of an ES module. Give a clone of the same [`KeptText`] each time a program runs
+    /// again, and V8 need not compile it each time.
+    pub fn new(code: impl Into<KeptText>) -> Self {
         Self {
             code: code.into(),
             modules: Vec::new(),
@@ -86,7 +112,7 @@ impl Program {
     }
 
     /// Let the program import `text` by this name.
-    pub fn module(mut self, name: impl Into<Text>, text: impl Into<Text>) -> Self {
+    pub fn module(mut self, name: impl Into<Text>, text: impl Into<KeptText>) -> Self {
         self.modules.push((name.into(), text.into()));
         self
     }
@@ -112,7 +138,8 @@ impl Program {
     /// Who the program belongs to: any number, the same for two programs of one tenant. Without it, 0.
     ///
     /// When the programs of a process hold too much memory [together](Limits::heap_bytes), one of the
-    /// tenant who holds the most is stopped. It changes nothing else.
+    /// tenant who holds the most is stopped. And what V8 compiled is kept for one program of a tenant at a
+    /// time, see [`KeptText`], so nobody can put off that of others. It changes nothing else.
     ///
     /// ```
     /// use isotape_core::Program;

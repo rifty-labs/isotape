@@ -27,8 +27,11 @@ export const Kind = {
 export const PROTOCOL_VERSION = 1;
 const GREETING = "isotape\0";
 
-/** The longest name, message, stack or code of a program's error, in UTF-16 units. */
-const MAX_ERROR_TEXT = 8192;
+/**
+ * The longest name, message, stack or code of a program's error, in UTF-16 units. The worker cuts what the system lacks
+ * for the sandbox there too.
+ */
+export const MAX_ERROR_TEXT = 8192;
 /** The most an `Ended` holds beside value and output: the four texts of an error, and some numbers. */
 export const ENDED_ROOM = 4 * (MAX_ERROR_TEXT * 2 + 8) + 64;
 /** The most a `Call` holds beside the value. */
@@ -108,6 +111,8 @@ export interface Ended {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly truncated: boolean;
+  /** In the process, until its code began to run or was given up. */
+  readonly waitedMs: number;
   readonly wallMs: number;
   readonly cpuMs: number;
 }
@@ -154,7 +159,7 @@ export function writeStart(writer: Writer, start: Start): void {
   }
   writer.varint(start.host.length);
   for (const name of start.host) writer.string(name);
-  writer.even();
+  writer.align();
 }
 
 function writeSetupLimits(writer: Writer, limits: SetupLimits): void {
@@ -224,10 +229,11 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const stdout = reader.bytes();
   const stderr = reader.bytes();
   const truncated = reader.bool();
+  const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   reader.end();
-  return { outcome, stdout, stderr, truncated, wallMs, cpuMs };
+  return { outcome, stdout, stderr, truncated, waitedMs, wallMs, cpuMs };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

@@ -109,7 +109,7 @@ export interface HostError {
 }
 
 export interface Usage {
-  /** From the call of `run` to the start of the program: queue and process start. */
+  /** From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. */
   readonly waitedMs: number;
   /** From the start of the program to its end. Compiling its code is part of it. */
   readonly wallMs: number;

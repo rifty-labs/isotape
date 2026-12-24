@@ -161,6 +161,10 @@ fn die() -> ! {
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGSYS);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        // The filter forbids this too, and without a handler the kernel ends the process for it. Not by `raise` alone:
+        // the filter of the process that starts workers, which a worker inherits, refuses that signal.
+        libc::syscall(libc::SYS_getppid);
+        // Before the filter is on, that call goes through.
         libc::raise(libc::SIGSYS);
         libc::_exit(128 + libc::SIGSYS)
     }

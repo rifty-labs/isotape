@@ -1,0 +1,723 @@
+/** The process that starts the workers: what the service does when it does not work, or no longer. */
+import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs, { chmodSync, closeSync, constants, copyFileSync, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import type { Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test, type TestContext } from "node:test";
+import { workerBinary } from "../src/binary.ts";
+import { Child } from "../src/child.ts";
+import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
+import { Pool } from "../src/pool.ts";
+import { type Asker, Starter } from "../src/starter.ts";
+import { left } from "./garbage.ts";
+import { open as openIsotape } from "./open.ts";
+import { starters, until, workers } from "./processes.ts";
+import { watchStarts } from "./starts.ts";
+
+const time = { timeout: 30_000 };
+const folder = mkdtempSync(join(tmpdir(), "isotape-"));
+after(() => rmSync(folder, { recursive: true }));
+
+function open(t: TestContext, binary: string, program = workerBinary()) {
+  const pool = new Pool(readPoolOptions({}), new Starter(binary, program));
+  t.after(() => pool.close(true));
+  return { pool, run: () => pool.run(readRunOptions({ tenant: "a", code: "export default 1" })) };
+}
+
+/** Stands in the place of the starter. */
+function script(name: string, text: string): string {
+  const file = join(folder, name);
+  writeFileSync(file, `#!/bin/sh\n${text}\n`);
+  chmodSync(file, 0o755);
+  return file;
+}
+
+/** For a script: waits until there is a file with this name, or the tests are over. */
+const waitFor = (file: string) => `while [ -d '${folder}' ] && [ ! -e '${file}' ]; do sleep 0.05; done`;
+
+/** For a script: does not end when its input closes, as a worker would, but when the tests are over. */
+const stays = waitFor(join(folder, "never"));
+
+/** The starter follows no order from here on. It does not stay behind like this if the test fails. */
+function stop(t: TestContext, starter: number): void {
+  process.kill(starter, "SIGSTOP");
+  t.after(() => starters().includes(starter) && process.kill(starter, "SIGKILL"));
+}
+
+/** Notes what becomes of a worker. */
+function note() {
+  const failed = Promise.withResolvers<[reason: string, unavailable: string | undefined]>();
+  const ended = Promise.withResolvers<[code: number | null, signal: string | null]>();
+  const stdin = Promise.withResolvers<Socket>();
+  const pipes: Socket[] = [];
+  const asker: Asker = {
+    piped: (name, pipe) => {
+      pipes.push(pipe);
+      if (name === "stdin") stdin.resolve(pipe);
+    },
+    ended: (code, signal) => ended.resolve([code, signal]),
+    failed: (...why) => {
+      // On macOS nothing else ends the worker.
+      for (const pipe of pipes) pipe.destroy();
+      failed.resolve(why);
+    },
+  };
+  return { asker, failed: failed.promise, ended: ended.promise, stdin: stdin.promise };
+}
+
+test("one that cannot live is an error with a name each time, and nothing takes its place", time, async (t) => {
+  const cases: [string, RegExp][] = [
+    ["no\0name", /^A worker process could not start\. .*null bytes/],
+    [join(folder, "nothing"), /^A worker process could not start\. spawn .*nothing ENOENT$/],
+    [script("ends", "echo why it ends >&2; exit 3"), /^A worker process could not start\. The process that starts the workers ended with exit code 3\. Its last line: why it ends$/],
+  ];
+  for (const [binary, message] of cases) {
+    const { pool, run } = open(t, binary);
+    for (let i = 0; i < 2; i++) await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message });
+    await assert.rejects(Promise.all([run(), run()]), { code: "ISOTAPE_WORKER_START_FAILED", message });
+    assert.deepEqual(workers(), []);
+    await pool.close(false);
+  }
+});
+
+test("a start that failed keeps nothing of the run", time, async (t) => {
+  const { pool } = open(t, join(folder, "nothing"));
+  const refused = async () => {
+    const host = { wait: () => {} };
+    await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "", host })), { code: "ISOTAPE_WORKER_START_FAILED" });
+    return new WeakRef(host.wait);
+  };
+  assert.equal(await left([await refused()]), 0);
+});
+
+test("where the system refuses its lock, the error is that of the sandbox", time, async (t) => {
+  const says = script("refused", `printf '{"unavailable":"seccomp is missing"}\\n' >&3; exit 1`);
+  await assert.rejects(open(t, says).run(), {
+    code: "ISOTAPE_SANDBOX_UNAVAILABLE",
+    message: "isotape runs no program without its sandbox. The process that starts the workers said: seccomp is missing.",
+  });
+});
+
+test("one that does not answer for 30 seconds is ended, and not before", time, async (t) => {
+  const starter = new Starter(workerBinary());
+  const first = note();
+  starter.start("one", first.asker);
+  await first.stdin;
+  const { pid } = starter;
+  // It has answered, and what a worker does is not its business.
+  const later = performance.now() + 60_000;
+  for (const now of [later, later + 1000]) starter.check(now);
+  assert.equal(starter.pid, pid);
+
+  stop(t, pid!);
+  const second = note();
+  const at = performance.now();
+  starter.start("one", second.asker);
+  for (const ms of [28_000, 29_000]) starter.check(at + ms);
+  assert.equal(starter.pid, pid);
+  // Only if it still is late a moment after that was seen.
+  starter.check(at + 31_000);
+  assert.equal(starter.pid, pid);
+  starter.check(at + 32_000);
+  assert.equal(starter.pid, undefined);
+  // Another one is there at once, for who asks now.
+  const third = note();
+  const worker = starter.start("one", third.asker);
+  const reason = "isotape ended the process that starts the workers. It did not answer.";
+  assert.deepEqual([await first.failed, await second.failed], [[reason, undefined], [reason, undefined]]);
+  await third.stdin;
+  worker.kill();
+  assert.deepEqual(await third.ended, [null, "SIGKILL"]);
+  await starter.close();
+  assert.deepEqual(starters(), []);
+});
+
+test("an order without an answer is not forgotten because a later one has one", time, async (t) => {
+  // Two starts and a kill come, and only the starts get an answer. The ids are read by nobody.
+  const says = script("no-answer-to-kill", `head -c 24 >/dev/null; printf '{"started":1,"pid":1}\\n{"started":2,"pid":2}\\n' >&3; ${stays}`);
+  const at = performance.now();
+  const now = t.mock.method(performance, "now", () => at);
+  const starter = new Starter(says);
+  const [first, second] = [note(), note()];
+  starter.start("one", first.asker).kill();
+  now.mock.mockImplementation(() => at + 20_000);
+  const later = starter.start("one", second.asker);
+  await until(() => later.pid !== undefined);
+  for (const ms of [31_000, 32_000]) starter.check(at + ms);
+  assert.match((await first.failed)[0], /It did not answer\./);
+  await starter.close();
+});
+
+test("the service looks for that while it waits for a worker", time, async (t) => {
+  const { run } = open(t, script("silent-starter", stays));
+  const starts = watchStarts(t);
+  const rejected = assert.rejects(run(), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: "A worker process could not start. isotape ended the process that starts the workers. It did not answer.",
+  });
+  await until(() => starts.length === 1);
+  // For the worker too: it is not ready either, but that is not its fault.
+  const now = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => now() + 31_000);
+  await rejected;
+});
+
+test("a worker is over when all it had said has come, not when it has ended", time, async (t) => {
+  // What it leaves behind has its pipe too, and speaks later.
+  const now = join(folder, "speak");
+  const { run } = open(t, workerBinary(), script("leaves-one", `(${waitFor(now)}; echo the last words >&2) & exit 3`));
+  const starts = watchStarts(t);
+  const rejected = assert.rejects(run(), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: "A worker process could not start. The worker process ended with exit code 3. Its last line: the last words",
+  });
+  await until(() => starts[0]?.hasEnded === true);
+  writeFileSync(now, "");
+  await rejected;
+});
+
+test("the end of a worker is heard even if nothing else keeps the service", time, async () => {
+  // What the worker leaves behind has its input open for longer than the worker lives, and nothing else.
+  const worker = script("leaves-input", `exec 3<&0; (${waitFor(join(folder, "never"))}) <&3 >&- 2>&- & exit 3`);
+  const service = `
+    import { workerBinary } from "../src/binary.ts";
+    import { readPoolOptions, readRunOptions } from "../src/options.ts";
+    import { Pool } from "../src/pool.ts";
+    import { Starter } from "../src/starter.ts";
+    const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), ${JSON.stringify(worker)}));
+    const error = await pool.run(readRunOptions({ tenant: "a", code: "" })).catch((error) => error);
+    await pool.close(false);
+    console.log(error.code);
+  `;
+  const { status, stdout } = spawnSync(process.execPath, ["--input-type=module", "-e", service], {
+    cwd: import.meta.dirname,
+    timeout: 20_000,
+    encoding: "utf8",
+  });
+  // 13 is a promise that nobody will settle.
+  assert.deepEqual([status, stdout], [0, "ISOTAPE_WORKER_START_FAILED\n"]);
+});
+
+test("why the starter has ended a worker is said, also if the worker's output ends after that", time, async () => {
+  const starter = new Starter(workerBinary());
+  let heard!: Asker;
+  // Says it at a moment of the test's choice. By itself only the one on macOS says such a thing.
+  const says = {
+    start: (whom, asker) => {
+      heard = asker;
+      return starter.start(whom, { piped: (name, pipe) => asker.piped(name, pipe), ended() {}, failed() {} });
+    },
+  } as Starter;
+  const ready = Promise.withResolvers<void>();
+  const gone = Promise.withResolvers<string>();
+  const owner = { ready: ready.resolve, message() {}, sharedBytesId: () => undefined, ending() {}, gone: gone.resolve };
+  new Child(says, "one", owner).launch();
+  await ready.promise;
+  // The worker lives, so its output is open. It ends when its input closes, which this does.
+  heard.ended(null, "SIGKILL", "It took too much.");
+  assert.equal(await gone.promise, "isotape ended the worker process. It took too much.");
+  await starter.close();
+});
+
+test("`close` keeps the service until an idle worker is over that has ended with the starter", time, async () => {
+  // What it leaves behind has its output open until `close` was called, and nothing else keeps the service.
+  const now = join(folder, "close-output");
+  const worker = script("leaves-output", `(${waitFor(now)}) & exec '${workerBinary()}' "$@"`);
+  const service = `
+    import { writeFileSync } from "node:fs";
+    import { workerBinary } from "../src/binary.ts";
+    import { readPoolOptions, readRunOptions } from "../src/options.ts";
+    import { Pool } from "../src/pool.ts";
+    import { Starter } from "../src/starter.ts";
+    import { until } from "./processes.ts";
+    import { onStart } from "./starts.ts";
+    const starts = [];
+    onStart((start) => starts.push(start));
+    const starter = new Starter(workerBinary(), ${JSON.stringify(worker)});
+    const pool = new Pool(readPoolOptions({}), starter);
+    await pool.run(readRunOptions({ tenant: "a", code: "" }));
+    process.kill(starter.pid, "SIGKILL");
+    await until(() => starts.every(({ hasEnded }) => hasEnded));
+    const closed = pool.close(false);
+    writeFileSync(${JSON.stringify(now)}, "");
+    await closed;
+    console.log("closed");
+  `;
+  const { status, stdout } = spawnSync(process.execPath, ["--input-type=module", "-e", service], {
+    cwd: import.meta.dirname,
+    timeout: 20_000,
+    encoding: "utf8",
+  });
+  // 13 is a promise that nobody will settle.
+  assert.deepEqual([status, stdout], [0, "closed\n"]);
+});
+
+test("before a tenant's first process, at most as many of others start as there may be, and as many setups", time, async (t) => {
+  const { isotape, run } = openIsotape(t, { maxProcesses: 2 });
+  const starts = watchStarts(t);
+  const greedy = [run("a")];
+  // From here on it follows no order, so that all stand in line.
+  const [starter] = starters();
+  stop(t, starter!);
+  for (let i = 0; i < 10; i++) greedy.push(run("a"));
+  const setups = Array.from({ length: 10 }, () => isotape.prepare({ trustedCode: "" }));
+  const other = run("b");
+  assert.equal(starts.length, 4, "a process of a, two setups, and the one of b");
+  process.kill(starter!, "SIGCONT");
+  for (const { status } of await Promise.all([other, ...greedy])) assert.equal(status, "ok");
+  await Promise.all(setups);
+});
+
+test("a worker that was told to end for a reason keeps it when the starter dies first", time, async (t) => {
+  const now = join(folder, "now");
+  const speaks = script("speaks", `${waitFor(now)}; echo This is no message of the protocol; ${stays}`);
+  const { run } = open(t, workerBinary(), speaks);
+  const starts = watchStarts(t);
+  const rejected = assert.rejects(run(), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /^A worker process could not start\. isotape ended the worker process\. /,
+  });
+  await until(() => starts[0]?.pipes === 3);
+  const [starter] = starters();
+  // It will not follow the order.
+  stop(t, starter!);
+  writeFileSync(now, "");
+  await until(() => starts[0]!.kills === 1);
+  process.kill(starter!, "SIGKILL");
+  await rejected;
+});
+
+const isMac = process.platform === "darwin";
+const onMac = { ...time, skip: !isMac && "Linux tells shared bytes from others: see linux.rs of the starter" };
+
+/** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
+const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400 '${level}'`), workerBinary());
+
+/** 800 MiB, within its limits if they say so. */
+const takesMuch = `
+  export default (_, host) => {
+    const kept = [];
+    for (let i = 0; i < 80; i++) kept.push(new Uint8Array(10 << 20).fill(1));
+    return host.wait(kept.length);
+  };
+`;
+
+test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", time, async (t) => {
+  const level = join(folder, "short");
+  writeFileSync(level, "2");
+  const starter = withLevel(level);
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
+  t.after(() => pool.close(true));
+  const begun = Promise.withResolvers<void>();
+  const wait = () => (begun.resolve(), new Promise<never>(() => {}));
+  const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
+  await begun.promise;
+  const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
+  for (const result of await Promise.all([takes, beside])) {
+    assert.ok(result.status === "lost", JSON.stringify(result));
+    assert.match(
+      result.reason,
+      isMac
+        ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
+        : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
+    );
+  }
+  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+});
+
+test("in the default placement a tenant that takes too much loses its own worker, and its neighbour runs on", time, async (t) => {
+  const level = join(folder, "short-for-two");
+  writeFileSync(level, "2");
+  const pool = new Pool(readPoolOptions({}), withLevel(level));
+  t.after(() => pool.close(true));
+  const begun = Promise.withResolvers<void>();
+  const over = Promise.withResolvers<string>();
+  const wait = () => (begun.resolve(), over.promise);
+  const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
+  await begun.promise;
+  const never = () => new Promise<never>(() => {});
+  const result = await pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait: never }, limits: { buffersMiB: 1000 } }));
+  assert.ok(result.status === "lost" && result.reason.includes("short of memory"), JSON.stringify(result));
+  // The starter has looked at both, and the memory was short for both.
+  over.resolve("still here");
+  const other = await beside;
+  assert.ok(other.status === "ok" && other.value === "still here", JSON.stringify(other));
+});
+
+test("workers run on if the kernel cannot be told to end them first, and a warning says so once", { ...time, skip: isMac && "macOS has no such order" }, async (t) => {
+  // Of a program that nobody may read the system gives the files in `/proc` to root, so the starter cannot write there.
+  const binary = join(folder, "unreadable");
+  copyFileSync(workerBinary(), binary, constants.COPYFILE_FICLONE);
+  chmodSync(binary, 0o111);
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  for (let i = 0; i < 2; i++) {
+    const pool = new Pool(readPoolOptions({}), new Starter(binary, workerBinary()));
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+    await pool.close(true);
+  }
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_MEMORY_NOT_WATCHED"]);
+  assert.match(warnings[0]!.message, /^isotape could not tell Linux to end worker processes first .* Let the service write to its own files in \/proc.* The system says: Permission denied /);
+});
+
+test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
+  // A service of its own, which may raise its number, and has two starters. A warning comes once for each process.
+  const text = (name: string) => JSON.stringify(new URL(`../src/${name}.ts`, import.meta.url).href);
+  const service = `
+    import { writeFileSync } from "node:fs";
+    writeFileSync("/proc/self/oom_score_adj", "900");
+    const { Isotape } = await import(${text("index")});
+    for (let i = 0; i < 2; i++) {
+      const isotape = new Isotape();
+      console.log((await isotape.run({ tenant: "a", code: "export default 1" })).status);
+      await isotape.close();
+    }
+  `;
+  const { stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", service], { encoding: "utf8" });
+  assert.equal(stdout, "ok\nok\n", stderr);
+  assert.equal(stderr.split("ISOTAPE_MEMORY_NOT_WATCHED").length, 2, stderr);
+  assert.match(stderr, /Linux may end your service before the worker processes of isotape.* make the pod `Guaranteed`: .* its oom_score_adj is 900\./);
+  // Most services do not run in Kubernetes.
+  assert.match(stderr, /`OOMScoreAdjust=` in a systemd unit, or from `--oom-score-adj` of Docker.* let something start the service again/);
+});
+
+test("many runs that read the same shared bytes do not end their worker, though the system counts them for each", onMac, async (t) => {
+  // A pipe with a name, a new one for each time the starter asks. It asks when it has found a worker with too much.
+  const [level, next] = [join(folder, "asked"), join(folder, "asked-next")];
+  const pipeAt = (path: string) => execFileSync("/usr/bin/mkfifo", [path]);
+  pipeAt(level);
+  let asked = 0;
+  let over = false;
+  const answers = (async () => {
+    while (!over) {
+      const question = await openFile(level, "w");
+      pipeAt(next);
+      renameSync(next, level);
+      await question.write("1");
+      await question.close();
+      asked++;
+    }
+  })();
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), withLevel(level));
+  t.after(async () => {
+    await pool.close(true);
+    // One more answer waits for a question that nobody asks any more.
+    over = true;
+    const last = openSync(level, constants.O_RDONLY | constants.O_NONBLOCK);
+    await answers;
+    closeSync(last);
+  });
+  const table = pool.shareBytes(() => new Uint8Array(64 << 20).fill(1));
+  const code = `
+    export default ({ table }, host) => {
+      let sum = 0;
+      for (let i = 0; i < table.length; i += 4096) sum += table[i];
+      return host.wait(sum);
+    };
+  `;
+  const end = Promise.withResolvers<number>();
+  const host = { wait: () => end.promise };
+  const limits = { heapMiB: 16, buffersMiB: 1 };
+  let ended = 0;
+  const runs = Array.from({ length: 12 }, async (_, i) => {
+    const { status } = await pool.run(readRunOptions({ tenant: `${i % 2}`, code, input: { table }, host, limits }));
+    ended++;
+    return status;
+  });
+  // The second time shows that it did nothing the first time.
+  await until(() => asked >= 2 || ended > 0);
+  end.resolve(0);
+  assert.deepEqual(await Promise.all(runs), Array(12).fill("ok"));
+});
+
+test("what had not begun when it died is rejected, and says why", time, async (t) => {
+  // A worker that is never up. On macOS nobody is left who could end it.
+  const { pool, run } = open(t, workerBinary(), script("silent", stays));
+  const starts = watchStarts(t);
+  const setup = pool.prepare(readPrepareOptions({ trustedCode: "" }));
+  const refused = {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: "A worker process could not start. The process that starts the workers ended with signal SIGKILL.",
+  };
+  const all = Promise.all([assert.rejects(run(), refused), assert.rejects(setup, refused)]);
+  await until(() => starts.length === 2 && starts.every(({ pid }) => pid !== undefined));
+  for (const starter of starters()) process.kill(starter, "SIGKILL");
+  await all;
+});
+
+test("an order for a worker that has ended is not even given", time, async (t) => {
+  const starter = new Starter(workerBinary());
+  const { asker, stdin, ended } = note();
+  const worker = starter.start("one", asker);
+  (await stdin).end();
+  assert.deepEqual(await ended, [0, null]);
+  worker.kill();
+  // It would stand among those without an answer.
+  stop(t, starter.pid!);
+  for (const ms of [60_000, 61_000]) starter.check(performance.now() + ms);
+  assert.notEqual(starter.pid, undefined);
+  process.kill(starter.pid!, "SIGCONT");
+  await starter.close();
+});
+
+test("`close` ends one that somebody has stopped, by a timer that goes with it and does not hold what its caller has", time, async (t) => {
+  const caller = new AsyncLocalStorage<string>();
+  const timers = new Map<unknown, { readonly holds: string | undefined; readonly then: () => void }>();
+  const { setTimeout, clearTimeout } = globalThis;
+  t.mock.method(globalThis, "setTimeout", (then: () => void, ms: number) => {
+    const timer = setTimeout(then, ms);
+    if (ms === 30_000) timers.set(timer, { holds: caller.getStore(), then });
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", (timer: NodeJS.Timeout) => {
+    timers.delete(timer);
+    clearTimeout(timer);
+  });
+  const starter = new Starter(workerBinary());
+  const { asker, ended } = note();
+  starter.start("one", asker).kill();
+  await ended;
+  stop(t, starter.pid!);
+  const closed = caller.run("caller", () => starter.close());
+  const [timer, ...more] = timers.values();
+  assert.ok(timer !== undefined && timer.holds === undefined && more.length === 0);
+  // Now, and not in 30 seconds.
+  timer.then();
+  await closed;
+  assert.equal(timers.size, 0);
+  assert.deepEqual(starters(), []);
+});
+
+test("a worker told to end before it has started ends", time, async () => {
+  const starter = new Starter(workerBinary());
+  const { asker, ended } = note();
+  starter.start("one", asker).kill();
+  assert.deepEqual(await ended, [null, "SIGKILL"]);
+  await starter.close();
+  await until(() => workers().length === 0);
+});
+
+test("a service with too many files open is told so, and goes on when it has closed some", time, async () => {
+  const script = `
+    import { closeSync, openSync } from "node:fs";
+    import { Isotape } from "isotape";
+    import { until } from "./processes.ts";
+    import { onStart } from "./starts.ts";
+    const starts = [];
+    onStart((start) => starts.push(start));
+    const isotape = new Isotape();
+    await isotape.run({ tenant: "a", code: "export default 1" });
+    // One is started ahead. If the files ran out while its pipes are on their way, macOS would end the starter.
+    await until(() => starts.length >= 2 && starts.every(({ pipes }) => pipes === 3));
+    // One that is there goes on.
+    const begun = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const code = "export default (_, host) => host.wait()";
+    const beside = isotape.run({ tenant: "a", code, host: { wait: () => (begun.resolve(), answer.promise) } });
+    await begun.promise;
+    const open = [];
+    try {
+      for (;;) open.push(openSync("/dev/null"));
+    } catch {}
+    // One tenant may get the process that was started ahead.
+    let error;
+    for (let i = 0; i < 3 && error?.code === undefined; i++) {
+      error = await isotape.run({ tenant: \`new \${i}\`, code: "export default 1" }).catch((error) => error);
+    }
+    open.forEach((file) => closeSync(file));
+    const { status } = await isotape.run({ tenant: "b", code: "export default 1" });
+    answer.resolve();
+    const there = await beside;
+    await isotape.close();
+    console.log(JSON.stringify([error.code, error.message, status, there.status]));
+  `;
+  const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
+  const { stdout, stderr } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
+  assert.equal(stderr, "");
+  assert.deepEqual(JSON.parse(stdout), [
+    "ISOTAPE_WORKER_START_FAILED",
+    "A worker process could not start. The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).",
+    "ok",
+    "ok",
+  ]);
+});
+
+test("a service whose first start has no room for the pipes can end by itself", time, async () => {
+  const script = `
+    import { closeSync, openSync } from "node:fs";
+    import { workerBinary } from "../src/binary.ts";
+    import { Starter } from "../src/starter.ts";
+    const starter = new Starter(workerBinary());
+    const open = [];
+    try {
+      for (;;) open.push(openSync("/dev/null"));
+    } catch {}
+    // Enough for the starter itself.
+    for (let i = 0; i < 11; i++) closeSync(open.pop());
+    let said = "started";
+    try {
+      starter.start("one", { piped() {}, ended() {}, failed() {} }).keepsService(false);
+    } catch (error) {
+      said = error.message;
+    }
+    open.forEach((file) => closeSync(file));
+    console.log(said);
+  `;
+  const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
+  const { status, stdout } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
+  // Linux does not look ahead.
+  const no = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
+  assert.deepEqual([status, stdout], [0, `${process.platform === "darwin" ? no : "started"}\n`]);
+});
+
+const onlyMacLooks = { ...time, skip: process.platform !== "darwin" && "only macOS needs a look ahead" };
+
+test("each start looks for room for itself, and leaves no file behind", onlyMacLooks, async (t) => {
+  const starter = new Starter(workerBinary(), script("ends-at-once", "exit 0"));
+  const [{ mock: opened }, { mock: closed }] = [t.mock.method(fs, "openSync"), t.mock.method(fs, "closeSync")];
+  syncBuiltinESMExports();
+  const notes = Array.from({ length: 32 }, note);
+  for (const { asker } of notes.slice(0, 16)) starter.start("one", asker);
+  await Promise.all(notes.slice(0, 16).map(({ ended }) => ended));
+  // The pipes of the others never come.
+  stop(t, starter.pid!);
+  for (const { asker } of notes.slice(16)) starter.start("one", asker);
+  process.kill(starter.pid!, "SIGKILL");
+  await starter.close();
+  opened.restore();
+  closed.restore();
+  syncBuiltinESMExports();
+  assert.deepEqual([opened.callCount(), closed.callCount()], [32 * 11, 32 * 11]);
+});
+
+test("what one start has left is what the next one finds, also when pipes come in between", onlyMacLooks, async () => {
+  // Pipes come in the middle of a turn of the event loop, so one that is over says nothing about them.
+  const script = `
+    import { closeSync, openSync } from "node:fs";
+    import { workerBinary } from "../src/binary.ts";
+    import { Starter } from "../src/starter.ts";
+    const starter = new Starter(workerBinary());
+    const start = (piped) => {
+      const ended = Promise.withResolvers();
+      const pipes = [];
+      const asker = { piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
+      starter.start("one", asker).keepsService(true);
+      return ended.promise;
+    };
+    const end = (pipes) => pipes.length === 3 && pipes.forEach((pipe) => pipe.destroy());
+    await start(end);
+    const open = [];
+    try {
+      for (;;) open.push(openSync("/dev/null"));
+    } catch {}
+    for (let i = 0; i < 16; i++) closeSync(open.pop());
+    const said = [];
+    const third = () => {
+      try {
+        start(end);
+        said.push("started");
+      } catch (error) {
+        said.push(error.message);
+      }
+    };
+    await new Promise((resolve) => setImmediate(resolve));
+    let asked = false;
+    const first = (pipes) => {
+      if (!asked) third();
+      asked = true;
+      end(pipes);
+    };
+    await Promise.all([start(first), start(end)]);
+    await starter.close();
+    open.forEach((file) => closeSync(file));
+    console.log(JSON.stringify(said));
+  `;
+  const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
+  const { status, stdout } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
+  const no = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
+  assert.deepEqual([status, stdout], [0, `${JSON.stringify([no])}\n`]);
+});
+
+test("what comes from it is not in the context of the caller that started it", time, async (t) => {
+  const starter = new Starter(workerBinary());
+  t.after(() => starter.close());
+  const storage = new AsyncLocalStorage<string>();
+  const seen: unknown[] = [];
+  const ended = Promise.withResolvers<void>();
+  storage.run("the first caller", () => {
+    const worker = starter.start("one", {
+      piped: (name) => {
+        if (name !== "stdin") return;
+        seen.push(storage.getStore());
+        worker.kill();
+      },
+      ended: () => {
+        seen.push(storage.getStore());
+        ended.resolve();
+      },
+      failed: () => {},
+    });
+  });
+  await ended.promise;
+  assert.deepEqual(seen, [undefined, undefined]);
+});
+
+test("what the caller that started it has in its context is not kept, in both ways Node has for that", time, () => {
+  const script = `
+    import { AsyncLocalStorage } from "node:async_hooks";
+    import { workerBinary } from "../src/binary.ts";
+    import { Starter } from "../src/starter.ts";
+    import { left } from "./garbage.ts";
+    const storage = new AsyncLocalStorage();
+    const starter = new Starter(workerBinary());
+    const start = async () => {
+      const store = {};
+      await storage.run(store, () => {
+        const { promise, resolve } = Promise.withResolvers();
+        const asked = starter.start("one", { piped() {}, ended: resolve, failed: resolve });
+        asked.keepsService(true);
+        asked.kill();
+        return promise;
+      });
+      return new WeakRef(store);
+    };
+    console.log(await left([await start()]));
+    await starter.close();
+  `;
+  for (const way of ["--async-context-frame", "--no-async-context-frame"]) {
+    const { stdout, stderr } = spawnSync(process.execPath, [way, "--input-type=module", "-e", script], {
+      cwd: import.meta.dirname,
+      timeout: 20_000,
+      encoding: "utf8",
+    });
+    assert.deepEqual([stdout, stderr], ["0\n", ""], way);
+  }
+});
+
+test("one who throws when the starter has died does not keep the others from hearing of it", time, async () => {
+  const script = `
+    import { workerBinary } from "../src/binary.ts";
+    import { Starter } from "../src/starter.ts";
+    process.on("uncaughtException", ({ message }) => console.log(message));
+    const starter = new Starter(workerBinary());
+    for (const name of ["first", "second"]) {
+      const worker = starter.start("one", { piped() {}, ended() {}, failed() { throw new Error(name); } });
+      // Nothing else does.
+      worker.keepsService(true);
+    }
+    process.kill(starter.pid, "SIGKILL");
+  `;
+  const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: import.meta.dirname,
+    timeout: 20_000,
+    encoding: "utf8",
+  });
+  assert.deepEqual([stdout, status], ["first\nsecond\n", 0]);
+});

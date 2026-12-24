@@ -7,18 +7,20 @@ the figure to look at. The milliseconds themselves say something about one machi
 It is not part of the test suite. CI judges no times: it checks that the harness compiles, that every scenario
 runs, and that a virtual Mac is refused.
 
+isotape next to isolated-vm and others, and what each protects from: [`compare/`](compare/README.md).
+
 ## Run it
 
 ```sh
 cargo run -p isotape-bench
 ```
 
-Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24.14.1 or newer built for the same processor, a
-commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or `.cargo/config.toml` in the
-repository or above it), and a quiet machine: close everything else first, plug a laptop in, and turn Low Power
-Mode off. On macOS it cannot run inside another sandbox, such as that of a coding agent. It builds isotape as it
-is released, once with pointer compression in V8 and once without, measures all scenarios for some minutes,
-prints the table and writes it to `results/`.
+Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24 from 24.14.1 on, or 25.8.2 or newer, built for
+the same processor, a commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or
+`.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first, plug a
+laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
+agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
+scenarios for some minutes, prints the table and writes it to `results/`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
@@ -82,6 +84,9 @@ another machine is another run. Figures for macOS are figures for macOS: they sa
 other way round. The second line of a table names the platform. For a before and after, run both commits on
 the same machine, one right after the other, and compare their overheads.
 
+Figures from before `function-again` was added do not compare with later ones. Until then every run was one of the same
+text; now it has a new one, which from Node is also sent each time.
+
 ## The scenarios
 
 Both sides run the same source text, and every result is checked. The text is a module,
@@ -94,11 +99,12 @@ isolate down again. V8 is already started, and so is isotape's thread.
 |---|---|---|
 | `empty` | An isolate and a context from nothing | |
 | `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
-| `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
+| `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | What the first run in a process costs on top. Every run is one of a program that is new: from Node its text is sent each time |
+| `function-again` | The same function when the process has run it many times. Both sides start from what V8 compiled before (its code cache) | Making the code cache, once for a program: isotape does it when a run has ended |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
 | `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
-| `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a tenant, which starts its worker process | The end of the process. From Node also the start of Node, which a service has behind it |
+| `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a new `Isotape`, which starts the process that starts workers, and then the worker. A service pays for the first of these once | The end of the process. From Node also the start of Node, which a service has behind it |
 
 What the baseline does:
 
@@ -113,12 +119,14 @@ What the baseline does:
   lists the flags of both.
 - Known gap: the line does not show what the other flags cost, because no scenario does what makes them matter.
   `--no-incremental-marking` matters to a program that runs long enough, or has enough `ArrayBuffer`s, for V8 to
-  collect garbage in its whole heap, `--no-track-array-buffer-views` to one that transfers an `ArrayBuffer` and then goes
-  on with views of others, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
+  collect garbage in its whole heap, `--no-track-array-buffer-views` to one that transfers an `ArrayBuffer`, or grows a
+  WebAssembly memory, and then goes on with views of others, `--no-detect-ineffective-gcs-near-heap-limit` to one
+  close to its heap limit,
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
-  for more than 9 locales. For the first there is a hint from shared GitHub runners with 2 processors, not a
-  figure of this harness (#54): wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It
-  also makes some programs take more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
+  for more than 9 locales, and `--no-large-page-pool` to one that makes and drops many objects of more than 128 KiB.
+  For the first there is a hint from shared GitHub runners with 2 processors, not a figure of this harness (#54):
+  wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It also makes some programs take
+  more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
   comes after V8 has started and is in no list, make a program wait while V8 checks and compiles its modules.
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. What
   isotape does beyond that is overhead. For every program: it puts its globals in place, reads the input, makes
@@ -127,8 +135,12 @@ What the baseline does:
   and answers, a look at rejected promises, errors with a place.
 - From Node it is the same baseline. Node, the pipes, the messages, the second process and the sandbox are all
   overhead of isotape. The worker is built together with the harness, and says itself which V8 it runs.
-- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
-  `WebAssembly` or resizable buffers. isotape has all of them, and they are part of its overhead.
+- Except in `function-again`, every run compiles its program, on all sides. There the baseline makes a code cache in
+  its first run and starts all others from it, so the overhead is not hidden behind what V8 saves. What a known
+  program saves is the difference between the lines of `function` and `function-again`, in one result.
+- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, nothing that counts
+  or bounds what `WebAssembly` and resizable buffers take. isotape has all of them, and they are part of its
+  overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
   less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
 - It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a

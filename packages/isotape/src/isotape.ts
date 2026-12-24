@@ -1,8 +1,10 @@
 import { workerBinary } from "./binary.ts";
 import type { PreparedEnvironment } from "./environment.ts";
+import { checkNode } from "./node.ts";
 import { copyBytes, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
 import { Pool } from "./pool.ts";
 import type { SharedBytes } from "./shared-bytes.ts";
+import { Starter } from "./starter.ts";
 import type { CloseOptions, IsotapeOptions, PrepareOptions, RunOptions, RunResult } from "./types.ts";
 
 /** Starts worker processes, runs programs in them, ends them. A service needs one. */
@@ -10,7 +12,8 @@ export class Isotape {
   readonly #pool: Pool;
 
   constructor(options: IsotapeOptions = {}) {
-    this.#pool = new Pool(readPoolOptions(options), workerBinary());
+    checkNode();
+    this.#pool = new Pool(readPoolOptions(options), new Starter(workerBinary()));
   }
 
   /** Resolves with whatever happens to the program. Rejects with an `IsotapeError` if nothing of it ran. */

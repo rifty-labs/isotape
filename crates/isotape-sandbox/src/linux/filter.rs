@@ -77,6 +77,13 @@ const RECEIVE_FLAGS: c_int = libc::MSG_DONTWAIT | libc::MSG_WAITALL | libc::MSG_
 const MADV_GUARD_INSTALL: c_int = 102;
 const MADV_GUARD_REMOVE: c_int = 103;
 const MFD_NOEXEC_SEAL: c_int = 8;
+// Not in the `libc` crate yet.
+const SYS_SETXATTRAT: c_long = 463;
+const SYS_REMOVEXATTRAT: c_long = 466;
+const SYS_OPEN_TREE_ATTR: c_long = 467;
+const SYS_FILE_SETATTR: c_long = 469;
+/// What the kernel calls so. In the `libc` crate it is 0, because on a 64-bit system the kernel sets it by itself.
+const O_LARGEFILE: c_int = 0o100_000;
 
 fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
     use Rule::{Allow, AllowIf, Fail};
@@ -242,6 +249,229 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
     ]
 }
 
+/// For the process that starts workers, and inherited by them: what is refused. Here everything else is allowed, because
+/// programs start under it. What the C library and the loader of a machine do then is not ours to know, nor what a
+/// library does that the machine loads into every program. A worker puts the strict list above on itself before the
+/// first guest comes, and the kernel asks both.
+///
+/// It answers with an error and not with a signal: some libraries only try.
+fn refused_to_starter() -> Vec<(c_long, Rule)> {
+    use Rule::{Allow, AllowIf, Fail};
+
+    // The kernel goes through this before each call of a worker too, and in order. These come while programs run, and
+    // the filter of the worker says what of them is allowed.
+    let frequent = [
+        libc::SYS_futex,
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_madvise,
+    ];
+    let reading = libc::O_CLOEXEC
+        | libc::O_NONBLOCK
+        | libc::O_NOFOLLOW
+        | libc::O_DIRECTORY
+        | O_LARGEFILE
+        | libc::O_NOCTTY
+        | libc::O_NOATIME
+        | libc::O_PATH;
+    let namespaces = libc::CLONE_NEWNS
+        | libc::CLONE_NEWCGROUP
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUSER
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET;
+    let conditional = [
+        // Reading a file, not writing or making one.
+        (libc::SYS_open, vec![only(1, INT, reading)]),
+        (libc::SYS_openat, vec![only(2, INT, reading)]),
+        // The pipes of a worker, and packets (SOCK_SEQPACKET), by which Rust hears whether a program has started. Not
+        // SOCK_DGRAM, nor SOCK_RAW, which means the same here: datagrams could be sent to any socket that has a name.
+        (
+            libc::SYS_socketpair,
+            vec![
+                is(0, INT, libc::AF_UNIX),
+                Condition {
+                    argument: 1,
+                    mask: 0xf & !4,
+                    value: libc::SOCK_STREAM as u64,
+                },
+            ],
+        ),
+        // Ending one process. A negative number would be a group, or all. Zero is the own group, where nobody else is.
+        (
+            libc::SYS_kill,
+            vec![
+                Condition {
+                    argument: 0,
+                    mask: 0x8000_0000,
+                    value: 0,
+                },
+                is(1, INT, libc::SIGKILL),
+            ],
+        ),
+        // `abort`. It names a thread and its process, and a worker has another number than the starter.
+        (libc::SYS_tgkill, vec![is(2, INT, libc::SIGABRT)]),
+        // Its own limits only.
+        (libc::SYS_prlimit64, vec![is(0, INT, 0)]),
+        (
+            libc::SYS_clone,
+            vec![Condition {
+                argument: 0,
+                mask: namespaces as u64,
+                value: 0,
+            }],
+        ),
+    ];
+    // Their arguments lie in memory, where a filter cannot look. "No such call" makes the C library use the older one.
+    let hidden = [libc::SYS_clone3, libc::SYS_openat2];
+    let refused = [
+        // Network.
+        libc::SYS_socket,
+        libc::SYS_connect,
+        libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_accept,
+        libc::SYS_accept4,
+        // Takes orders for all of this from memory.
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        // Files by name: making, changing, moving, removing.
+        libc::SYS_creat,
+        libc::SYS_truncate,
+        libc::SYS_rename,
+        libc::SYS_renameat,
+        libc::SYS_renameat2,
+        libc::SYS_mkdir,
+        libc::SYS_mkdirat,
+        libc::SYS_rmdir,
+        libc::SYS_unlink,
+        libc::SYS_unlinkat,
+        libc::SYS_link,
+        libc::SYS_linkat,
+        libc::SYS_symlink,
+        libc::SYS_symlinkat,
+        libc::SYS_mknod,
+        libc::SYS_mknodat,
+        libc::SYS_chmod,
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        libc::SYS_fchmodat2,
+        libc::SYS_chown,
+        libc::SYS_lchown,
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_utime,
+        libc::SYS_utimes,
+        libc::SYS_utimensat,
+        libc::SYS_futimesat,
+        libc::SYS_setxattr,
+        libc::SYS_lsetxattr,
+        libc::SYS_fsetxattr,
+        libc::SYS_removexattr,
+        libc::SYS_lremovexattr,
+        libc::SYS_fremovexattr,
+        libc::SYS_open_by_handle_at,
+        SYS_SETXATTRAT,
+        SYS_REMOVEXATTRAT,
+        SYS_FILE_SETATTR,
+        // Other processes: their memory, descriptors, threads and signals.
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_process_madvise,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_pidfd_send_signal,
+        libc::SYS_kcmp,
+        libc::SYS_tkill,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_perf_event_open,
+        // What processes share by a key or a name. An id is a small number, and enough for the calls after the first.
+        libc::SYS_shmget,
+        libc::SYS_shmat,
+        libc::SYS_shmctl,
+        libc::SYS_semget,
+        libc::SYS_semop,
+        libc::SYS_semtimedop,
+        libc::SYS_semctl,
+        libc::SYS_msgget,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+        libc::SYS_msgctl,
+        libc::SYS_mq_open,
+        libc::SYS_mq_unlink,
+        // Another view of the machine, or another user.
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_chroot,
+        libc::SYS_pivot_root,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_open_tree,
+        SYS_OPEN_TREE_ATTR,
+        libc::SYS_move_mount,
+        libc::SYS_fsopen,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+        libc::SYS_fspick,
+        libc::SYS_mount_setattr,
+        libc::SYS_setuid,
+        libc::SYS_setgid,
+        libc::SYS_setreuid,
+        libc::SYS_setregid,
+        libc::SYS_setresuid,
+        libc::SYS_setresgid,
+        libc::SYS_setfsuid,
+        libc::SYS_setfsgid,
+        libc::SYS_setgroups,
+        libc::SYS_capset,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_keyctl,
+        // The machine itself, if this is root.
+        libc::SYS_bpf,
+        libc::SYS_userfaultfd,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_kexec_load,
+        libc::SYS_kexec_file_load,
+        libc::SYS_reboot,
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+        libc::SYS_acct,
+        libc::SYS_quotactl,
+        libc::SYS_quotactl_fd,
+        libc::SYS_iopl,
+        libc::SYS_ioperm,
+        libc::SYS_settimeofday,
+        libc::SYS_clock_settime,
+        libc::SYS_clock_adjtime,
+        libc::SYS_adjtimex,
+        libc::SYS_sethostname,
+        libc::SYS_setdomainname,
+        libc::SYS_syslog,
+    ];
+    let mut rules = Vec::from(frequent.map(|call| (call, Allow)));
+    rules.extend(conditional.map(|(call, group)| (call, AllowIf(vec![group]))));
+    // Not 8 to 15, which are about whom the kernel sends a signal, and which one: F_SETOWN, F_SETSIG, F_SETOWN_EX. From
+    // 1024 on they are about something else.
+    let no_owner = Condition {
+        argument: 1,
+        mask: 8,
+        value: 0,
+    };
+    rules.push((
+        libc::SYS_fcntl,
+        AllowIf(vec![vec![no_owner], vec![all_set(1, 1024)]]),
+    ));
+    rules.extend(hidden.map(|call| (call, Fail(libc::ENOSYS))));
+    rules.extend(refused.map(|call| (call, Fail(libc::EPERM))));
+    rules
+}
+
 // Where the kernel puts what a filter may look at (`struct seccomp_data`).
 const CALL: u32 = 0;
 const ARCH: u32 = 4;
@@ -250,25 +480,45 @@ const ARGUMENTS: u32 = 16;
 /// The program. It ends every call with one of: go on, fail with an error, SIGSYS.
 pub(super) fn program(own_pid: libc::pid_t) -> Vec<sock_filter> {
     let trap = end(libc::SECCOMP_RET_TRAP);
+    translate(&rules(own_pid), trap, trap)
+}
+
+/// See [`refused_to_starter`].
+pub(super) fn program_of_starter() -> Vec<sock_filter> {
+    translate(
+        &refused_to_starter(),
+        end(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        end(libc::SECCOMP_RET_ALLOW),
+    )
+}
+
+/// `broken` is for a call that a rule does not allow, and `other` for one without a rule.
+fn translate(
+    rules: &[(c_long, Rule)],
+    broken: sock_filter,
+    other: sock_filter,
+) -> Vec<sock_filter> {
     // Numbers mean other calls in the tables of other processors (32-bit x86). The third table
-    // of this one, x32, has numbers that are not in the list.
+    // of this one, x32, has numbers from 2^30.
     let mut program = vec![
         load(ARCH),
         jump(libc::BPF_JEQ, arch::ARCH, 1, 0),
-        trap,
+        broken,
         load(CALL),
+        jump(libc::BPF_JGE, 0x4000_0000, 0, 1),
+        broken,
     ];
-    for (call, rule) in rules(own_pid) {
-        let body = body(&rule);
-        program.push(skip_unless_equal(call as u32, body.len()));
+    for (call, rule) in rules {
+        let body = body(rule, broken);
+        program.push(skip_unless_equal(*call as u32, body.len()));
         program.extend(body);
     }
-    program.push(trap);
+    program.push(other);
     program
 }
 
 /// What to do once the number of the call fits. Never runs past its end.
-fn body(rule: &Rule) -> Vec<sock_filter> {
+fn body(rule: &Rule, broken: sock_filter) -> Vec<sock_filter> {
     let groups = match rule {
         Rule::Allow => return vec![end(libc::SECCOMP_RET_ALLOW)],
         Rule::Fail(errno) => return vec![end(libc::SECCOMP_RET_ERRNO | *errno as u32)],
@@ -302,7 +552,7 @@ fn body(rule: &Rule) -> Vec<sock_filter> {
         }
         body.extend(group);
     }
-    body.push(end(libc::SECCOMP_RET_TRAP));
+    body.push(broken);
     body
 }
 

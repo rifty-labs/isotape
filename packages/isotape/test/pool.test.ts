@@ -1,33 +1,33 @@
 /** Who runs where, and when: with the real worker. */
 import assert from "node:assert/strict";
-import { createHook } from "node:async_hooks";
-import { type ChildProcess, spawnSync } from "node:child_process";
-import { subscribe, unsubscribe } from "node:diagnostics_channel";
-import { getEventListeners, once } from "node:events";
+import { AsyncLocalStorage, createHook } from "node:async_hooks";
+import { spawnSync } from "node:child_process";
+import { getEventListeners } from "node:events";
+import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { Isotape, type IsotapeOptions, type Limits, type PreparedEnvironment, type RunOptions } from "isotape";
+import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
+import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
-import { endAll, groupOf, isKnown, until, workers } from "./processes.ts";
+import { groupOf, isKnown, until, workers } from "./processes.ts";
+import { endAll, living, type Start, watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 
-
-/** Counts the processes this one starts. Node calls `then` in the middle of `spawn`. */
+/** Counts the workers asked for, and calls `then` in the middle of that. */
 function spawns(t: TestContext, then = () => {}) {
-  const seen = { count: 0, then, last: undefined as ChildProcess | undefined };
-  const listener = (message: unknown) => {
+  const seen = { count: 0, then, last: undefined as Start | undefined };
+  watchStarts(t, (start) => {
     seen.count++;
-    seen.last = (message as { process: ChildProcess }).process;
+    seen.last = start;
     seen.then();
-  };
-  subscribe("child_process", listener);
-  t.after(() => unsubscribe("child_process", listener));
+  });
   return seen;
 }
 
@@ -206,13 +206,11 @@ test("a new tenant gets the place of the longest idle process", time, async (t) 
 
 test("a tenant that always has a next run does not keep its process from the others", time, async (t) => {
   const { busy, run } = open(t, { maxProcesses: 1 });
-  let done = false;
   let most = 0;
+  const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
+  let done = false;
   const chain = async () => {
-    while (!done) {
-      await busy("a", 30);
-      most = Math.max(most, workers().length);
-    }
+    while (!done) await busy("a", 30);
   };
   // Two at a time, so that one always runs when the other ends.
   const chains = [chain(), new Promise((resolve) => setTimeout(resolve, 15)).then(chain)];
@@ -446,7 +444,8 @@ test("a run cancelled before its new process starts ends at once, and starts non
   controller.abort();
   assert.equal((await alone).status, "cancelled");
   // The one that was to make room for it ends all the same.
-  await once(started.last!, "close");
+  const { last } = started;
+  await until(() => last!.hasEnded);
   assert.equal(started.count, 1);
   assert.equal((await run("c")).status, "ok");
   assert.equal(started.count, 2);
@@ -480,9 +479,9 @@ test("thousands of runs cancelled while they wait for the same place", time, asy
 
 test("a run cancelled before its new process starts leaves one place, not two", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1 });
-  // Node tells of a process before the system has started it. By then the one before must be gone.
+  // By then the one before must be gone.
   const beside: boolean[] = [];
-  let before: ChildProcess | undefined;
+  let before: Start | undefined;
   const started = spawns(t, () => {
     if (before !== undefined) beside.push(isKnown(before.pid!));
     before = started.last;
@@ -499,10 +498,24 @@ test("a run cancelled before its new process starts leaves one place, not two", 
   assert.deepEqual(beside, [false, false]);
 });
 
+test("the timer of the pool does not keep the `AsyncLocalStorage` of the caller that came first", time, async (t) => {
+  const storage = new AsyncLocalStorage<string>();
+  const { setInterval } = globalThis;
+  const seen: unknown[] = [];
+  t.mock.method(globalThis, "setInterval", (...args: Parameters<typeof setInterval>) => {
+    seen.push(storage.getStore());
+    return setInterval(...args);
+  });
+  const { run } = open(t);
+  await storage.run("the first caller", () => run("a"));
+  assert.deepEqual(seen, [undefined]);
+});
+
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 2 });
+  const starts = watchStarts(t);
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
-  await endAll();
+  await endAll(starts);
   const both = [await held("f"), await held("g")];
   assert.equal(workers().length, 2);
   for (const { end } of both) end();
@@ -818,8 +831,56 @@ test("texts of cancelled runs that others push out while they are being read are
   assert.deepEqual(seen.wrong, []);
 });
 
+test("texts of runs that cannot be sent do not pile up, however many are refused in a row", time, async (t) => {
+  const seen = watchSteps(t);
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const { start } = Session.prototype;
+  let refused = 0;
+  t.mock.method(Session.prototype, "start", function (this: Session, message: Parameters<typeof start>[0]) {
+    if (refused++ < 20) throw new Error("too large");
+    return start.call(this, message);
+  });
+  for (let i = 0; i < 20; i++) {
+    const code = `export default ${i}; //${"x".repeat(5 << 20)}`;
+    await assert.rejects(run("a", { code }), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+    // The pipe is given what waits.
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal((await run("a")).status, "ok");
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("texts of runs that are cancelled in the middle of a write do not pile up", time, async (t) => {
+  const seen = watchSteps(t);
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const results: Promise<{ status: string }>[] = [];
+  let controller: AbortController | undefined;
+  const next = () => {
+    controller?.abort();
+    controller = new AbortController();
+    // The cancel goes out after the start, so a program that ends by itself could be faster.
+    const program = results.length < 6 ? "for (;;);" : "export default 1;";
+    results.push(run("a", { code: `${program} //${results.length}${"x".repeat(5 << 20)}`, signal: controller.signal }));
+  };
+  // Such as a hook of the service that Node calls while the pipe is given something.
+  let writes = 0;
+  const prototype = Socket.prototype as Required<Socket>;
+  const { _writev } = prototype;
+  t.mock.method(prototype, "_writev", function (this: Socket, ...args: Parameters<typeof _writev>) {
+    if (writes++ % 4 === 0 && results.length < 7) next();
+    return _writev.apply(this, args);
+  });
+  next();
+  await until(() => results.length === 7);
+  const ended = await Promise.all(results);
+  assert.deepEqual(ended.map(({ status }) => status), [...Array(6).fill("cancelled"), "ok"]);
+  assert.deepEqual(seen.wrong, []);
+});
+
 test("a worker that cannot start rejects the runs, each once, and `close` still ends", time, async () => {
-  const pool = new Pool(readPoolOptions({ maxRuns: 2 }), "/nowhere/isotape-worker");
+  const pool = new Pool(readPoolOptions({ maxRuns: 2 }), new Starter(workerBinary(), "/nowhere/isotape-worker"));
   const run = (signal?: AbortSignal) =>
     pool.run(readRunOptions({ tenant: "a", code: "", ...(signal === undefined ? {} : { signal }) }));
   const problem = {

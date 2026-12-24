@@ -6,13 +6,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
+use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, News, Stop};
 use crate::heap::{self, Held, Room, Share};
 use crate::isolate::{self, RunIsolate};
+use crate::kept_text::{Base, KeptText};
 use crate::limits::Limits;
 use crate::lost::Lost;
 use crate::malloc::{self, Account};
@@ -22,7 +23,6 @@ use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
 use crate::snapshot::Snapshot;
-use crate::text::Text;
 use crate::timers::{Callback, Timers};
 use crate::{Error, counts, engine, guest_error, host, pages, threads, wasm, watchdog};
 
@@ -78,7 +78,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// Four kinds of program do this. One fills the heap or the stack inside a single call of V8's
     /// own code, such as `JSON.parse` of a very long text. One takes more than 512 MiB
     /// [outside the heap](crate::Limits::heap_bytes) in such a call, or any more once it was told to stop
-    /// and all programs together hold 3 GiB. One asks for an array that is too
+    /// and all programs together hold 3 GiB; in small pieces 64 MiB later. One asks for an array that is too
     /// long for V8. And one is busy in such calls after it was told to stop, for 0.9 seconds of
     /// processor time without full collections of garbage, or for
     /// [`LOST_AFTER`](crate::LOST_AFTER), or [`STOP_GRACE`](crate::STOP_GRACE) if it runs
@@ -150,6 +150,8 @@ impl Run {
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
 /// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
+/// But whoever an ended run belongs to, the new one waits for a compiled form that is being made from it. That has no
+/// limit of time, but little to do, see [`KeptText`](crate::KeptText).
 ///
 /// It also waits while programs hold more than their limits because they waste addresses, see
 /// [`Limits::heap_bytes`](crate::Limits::heap_bytes), and until there is room for what the state of its snapshot
@@ -260,7 +262,7 @@ impl Running {
                 Some(_) => self.no_result(&finish),
                 None => outcome,
             };
-            self.complete(Ended::other(&mut body, outcome), &finish);
+            self.complete_without_value(&mut body, outcome, &finish);
             self.say_end(body);
         }
     }
@@ -314,27 +316,38 @@ impl Running {
 
     fn end(&self, finish: &Finish) {
         let mut body = Vec::with_capacity(SMALL);
-        let ended = Ended::other(&mut body, self.no_result(finish));
-        self.complete(ended, finish);
+        self.complete_without_value(&mut body, self.no_result(finish), finish);
         self.say_end(body);
     }
 
     pub(crate) fn complete(&self, ended: Ended<'_>, finish: &Finish) {
+        // Uncounted: a program that was told to stop could be lost here, with its end not said.
+        malloc::uncounted(|| self.write_end(ended, finish));
+    }
+
+    /// Uncounted like `complete`: `body` may have to grow for the text of an error.
+    pub(crate) fn complete_without_value(
+        &self,
+        body: &mut Vec<u8>,
+        outcome: Outcome<'_>,
+        finish: &Finish,
+    ) {
+        malloc::uncounted(|| self.write_end(Ended::other(body, outcome), finish));
+    }
+
+    fn write_end(&self, ended: Ended<'_>, finish: &Finish) {
         let output = self.output.take();
-        let nothing = Usage {
-            wall_ms: 0.0,
-            cpu_ms: 0.0,
-        };
         let (stdout, stderr) = (&output.stdout, &output.stderr);
-        let usage = finish.usage.unwrap_or(nothing);
-        malloc::uncounted(|| ended.finish(stdout, stderr, output.truncated, usage));
+        ended.finish(stdout, stderr, output.truncated, finish.usage);
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
-        // First: whoever hears of the end may start the next run at once.
-        self.claim.release();
-        // Under a lock that all runs share.
-        malloc::uncounted(|| self.outlet.ended(body));
+        // The outlet has a lock that all runs share.
+        malloc::uncounted(|| {
+            // First: whoever hears of the end may start the next run at once.
+            self.claim.release();
+            self.outlet.ended(body);
+        });
     }
 
     /// The outcome of a run that did not come to its end, or never got as far as its code.
@@ -342,10 +355,10 @@ impl Running {
         if let Some(thrown) = &finish.thrown {
             return Outcome::Error(thrown.as_text());
         }
-        match (finish.stopped, finish.usage) {
+        match (finish.stopped, finish.has_begun) {
             (Some(Stop::Cancelled), _) => Outcome::Cancelled,
             // Only the input was there to fill the memory. A setup has none.
-            (_, None) if !self.is_setup => Outcome::InputTooLarge,
+            (_, false) if !self.is_setup => Outcome::InputTooLarge,
             (Some(Stop::Limit(limit)), _) => Outcome::Limit(limit.on_the_wire()),
             (None, _) => unreachable!("code that ran to its end has a result"),
         }
@@ -387,7 +400,8 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     drop(share);
 }
 
-/// The message `ended`. `None` if that was said meanwhile, because the thread was late.
+/// The message `ended`, still to be sent. `None` if that was done: here, or meanwhile because the thread was
+/// late.
 fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
@@ -421,7 +435,8 @@ fn in_isolate(
             .get_current_context()
             .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
     }
-    scope.set_slot(Modules::new(&program.modules));
+    let base = Base::of(program.tenant, program.snapshot.as_ref());
+    scope.set_slot(Modules::new(&program.modules, Some(base)));
     let mut body = Vec::with_capacity(SMALL);
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
@@ -438,12 +453,14 @@ fn in_isolate(
         Err(DecodeError::Sink(NoRoom::Heap | NoRoom::Buffers)) => None,
         Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
             let finish = control.finish()?;
-            let why = GuestError::ours("Error", unmappable("the input", &error));
+            // Uncounted: see `complete`.
+            let why =
+                malloc::uncounted(|| GuestError::ours("Error", unmappable("the input", &error)));
             let outcome = match finish.stopped {
                 Some(_) => running.no_result(&finish),
                 None => Outcome::Error(why.as_text()),
             };
-            running.complete(Ended::other(&mut body, outcome), &finish);
+            running.complete_without_value(&mut body, outcome, &finish);
             return Some(body);
         }
     };
@@ -451,7 +468,7 @@ fn in_isolate(
     let started = arguments.and_then(|arguments| Some((arguments, control.attach(handle)?)));
     let Some(((input, host), started)) = started else {
         let finish = control.finish()?;
-        running.complete(Ended::other(&mut body, running.no_result(&finish)), &finish);
+        running.complete_without_value(&mut body, running.no_result(&finish), &finish);
         return Some(body);
     };
 
@@ -464,9 +481,11 @@ fn in_isolate(
     )));
     let into = &mut body;
     let arguments = [input, host.into()];
-    let written = result(scope, program, &arguments, control).and_then(move |value| {
-        let most = program.limits.value_bytes;
-        codec::walk(scope, control, move |values| {
+    let most = program.limits.value_bytes;
+    let value = result(scope, program, &arguments, control);
+    let inside = &mut *scope;
+    let written = value.and_then(move |value| {
+        codec::walk(inside, control, move |values| {
             let value = values.own(value);
             Ended::ok(into, values, &value, most)
         })
@@ -477,18 +496,27 @@ fn in_isolate(
     });
     // Whatever guest code returned, a limit it reached on the way is the outcome.
     let finish = running.finish()?;
-    let ended = match written {
-        _ if finish.is_early() => Ended::other(&mut body, running.no_result(&finish)),
-        Ok(ended) => ended,
-        Err(End::Error(error)) => Ended::other(&mut body, Outcome::Error(error.as_text())),
+    match written {
+        _ if finish.is_early() => {
+            running.complete_without_value(&mut body, running.no_result(&finish), &finish);
+        }
+        Ok(ended) => {
+            running.complete(ended, &finish);
+            running.say_end(body);
+            modules::make_forms(scope, program.tenant);
+            return None;
+        }
+        Err(End::Error(error)) => {
+            running.complete_without_value(&mut body, Outcome::Error(error.as_text()), &finish);
+        }
         Err(End::TooLarge) => {
-            Ended::other(&mut body, Outcome::Limit(isotape_protocol::Limit::Value))
+            let outcome = Outcome::Limit(isotape_protocol::Limit::Value);
+            running.complete_without_value(&mut body, outcome, &finish);
         }
         Err(End::Stopped) => {
             unreachable!("whoever stops a program says why first")
         }
-    };
-    running.complete(ended, &finish);
+    }
     Some(body)
 }
 
@@ -544,7 +572,7 @@ fn result<'s>(
 /// a promise if there is an `await` at the top. `name` stands for the module in stack traces.
 pub(crate) fn begin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    code: &Text,
+    code: &KeptText,
     name: &str,
 ) -> Result<(v8::Local<'s, v8::Module>, v8::Local<'s, v8::Value>), End> {
     let module = modules::load_main(scope, code, name)?;
@@ -682,7 +710,7 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         return Err(End::error(
             "Error",
             "The program waits for a promise that nothing can settle: no timer and no host call \
-             is pending. (Atomics.waitAsync does not work yet.)",
+             is pending.",
         ));
     }
     if let Some(state) = state(scope) {
@@ -955,13 +983,14 @@ pub(crate) mod tests {
                     scope,
                     control,
                     shared_bytes,
+                    in_place: None,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
         }
         let modules = [("m".repeat(10_000_000).into(), "".into())];
         assert!(with_6_mib_left(move |scope, control| {
-            scope.set_slot(Modules::new(&modules));
+            scope.set_slot(Modules::new(&modules, None));
             !control.memory.is_over()
         }));
     }
@@ -1092,7 +1121,14 @@ pub(crate) mod tests {
                     .env(WILD, address)
                     .output()
                     .unwrap();
-                assert_eq!(ended.status.success(), is_lost, "{address}: {ended:?}");
+                // A test that fails ends with a code.
+                let is_killed =
+                    std::os::unix::process::ExitStatusExt::signal(&ended.status).is_some();
+                assert_eq!(
+                    (ended.status.success(), is_killed),
+                    (is_lost, !is_lost),
+                    "{address}: {ended:?}"
+                );
             }
             return;
         };
@@ -1101,7 +1137,8 @@ pub(crate) mod tests {
         let hears = on_a_thread(move |_| {
             sys::lost_at_zero(|| {
                 let nothing: *const u64 = std::ptr::without_provenance(address);
-                // SAFETY: nothing is there. The point is what the system does about that.
+                // SAFETY: nothing is there, so by the rules of Rust this must not be. A volatile read is one load of the
+                // processor, and what the system does about that is the point. Nothing goes on after it on this thread.
                 std::hint::black_box(unsafe { nothing.read_volatile() });
             });
         });
@@ -1494,6 +1531,134 @@ pub(crate) mod tests {
         process.says(Said::Ended("next", OK));
         beside.answer(1, Answer::Failed);
         process.says(Said::Ended("beside", OK));
+    }
+
+    /// V8 keeps the places where programs wait in a list under one lock, and needs that lock to stop any
+    /// program. The list has room for 16. With one more it takes memory for all of them, and then for each,
+    /// until the process ends. If this fails after an update of V8, look at `WAITER` in malloc.rs and at
+    /// `is_in_atomics_wait`.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        if !is_alone(
+            "run::tests::a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others",
+        ) {
+            return;
+        }
+        let process = Process::new();
+        let start = |name, code: &str, wall_time| {
+            let code = format!("export default (_, host) => {{ host.go(); {code} }}");
+            let program = Program::new(code).host_function("go").limits(Limits {
+                heap_bytes: 16 << 20,
+                wall_time,
+                cpu_time: HOURS,
+                ..Limits::default()
+            });
+            process.start(name, program, Grace::USUAL, || {});
+            process.says(Said::Called(name, 1));
+        };
+        // The one below is the 17th.
+        for _ in 0..16 {
+            let wait = "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)";
+            start("waits", wait, HOURS);
+        }
+        start("beside", "while (true);", Duration::from_secs(2));
+
+        let (hand_over, ours) = mpsc::channel();
+        let hears = on_a_thread(move |running| {
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
+            let handle = isolate.isolate.thread_safe_handle();
+            v8::scope!(let scope, &mut isolate.isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // Only functions of V8's own, which take no memory but for the list. The first is called with no
+            // JavaScript around it: then V8 has the least to go by when it is asked for its state.
+            let waits_once = function(
+                scope,
+                "Atomics.wait.bind(null, new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)",
+            );
+            // `memory.atomic.wait32` for 5 ms. Its first call compiles it.
+            let waits_in_wasm = function(
+                scope,
+                "const waits = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+                     0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 2, 7, 1, 0, 0, 2, 3, 1, 1, 3, 2, 1, 0,
+                     7, 5, 1, 1, 119, 0, 0, 10, 17, 1, 15, 0, 65, 0, 65, 0, 66, 192, 150, 177, 2, 254, 1, 2, 0, 11,
+                 ])), { '': { '': new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }) } }).exports.w;
+                 waits();
+                 waits",
+            );
+            let waits = function(
+                scope,
+                "const place = new Int32Array(new SharedArrayBuffer(4)), many = Array(1e6).fill(0);
+                 many.every.bind(many, many.every.bind(many, Atomics.wait.bind(null, place, 0, 0, 0)))",
+            );
+            let undefined = v8::undefined(scope).into();
+            running.control.attach(handle).unwrap();
+            hand_over.send(running.clone()).unwrap();
+            let memory = &running.control.memory;
+            malloc::without_room(memory, || {
+                assert!(waits_once.call(scope, undefined, &[]).is_some());
+                assert!(waits_in_wasm.call(scope, undefined, &[]).is_some());
+                assert!(
+                    waits.call(scope, undefined, &[]).is_none(),
+                    "it was stopped"
+                );
+                // The wait is over, and so is what it was let have.
+                take(16);
+            });
+        });
+        static IS_STOPPED: AtomicBool = AtomicBool::new(false);
+        let is_lost = std::thread::spawn(move || {
+            assert_eq!(hears.recv(), Ok("leaving"));
+            if !IS_STOPPED.load(Ordering::Relaxed) {
+                // Otherwise this test would wait for ever.
+                eprintln!("The program was lost while it waited.");
+                std::process::exit(1);
+            }
+        });
+        process.says(Said::Ended("beside", LIMIT));
+        IS_STOPPED.store(true, Ordering::Relaxed);
+        ours.recv().unwrap().control.stop(Stop::Cancelled);
+        is_lost.join().unwrap();
+    }
+
+    /// Before a small block past the bound is refused, V8 is asked for its state. It must stand that at any
+    /// place, also where it was called with no JavaScript around it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_is_lost_at_a_small_block_with_no_javascript_around_it() {
+        if !is_alone("run::tests::a_program_is_lost_at_a_small_block_with_no_javascript_around_it")
+        {
+            return;
+        }
+        let hears = on_a_thread(|running| {
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
+            v8::scope!(let scope, &mut isolate.isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // The first it asks for is a copy of the name, a few bytes.
+            let takes_a_small_block = function(scope, "Intl.getCanonicalLocales.bind(null, 'en')");
+            let undefined = v8::undefined(scope).into();
+            malloc::without_room(&running.control.memory, || {
+                takes_a_small_block.call(scope, undefined, &[])
+            });
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+    }
+
+    /// What `code` comes to.
+    #[cfg(feature = "ptrcomp")]
+    fn function<'s>(scope: &mut v8::PinScope<'s, '_>, code: &str) -> v8::Local<'s, v8::Function> {
+        let code = v8::String::new(scope, code).unwrap();
+        let name = v8::String::empty(scope).into();
+        let origin =
+            v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+        let script = counts::script(scope, code, &origin).unwrap();
+        script.run(scope).unwrap().cast()
     }
 
     #[test]

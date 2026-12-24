@@ -55,6 +55,11 @@ pub const V8_FLAGS: &[&str] = &[
     // Cost: once a program, or the setup it starts from, has transferred a buffer, V8 checks in all its code whether
     // views still have theirs. The same once a WebAssembly memory with a `buffer` has grown.
     "--no-track-array-buffer-views",
+    // V8 keeps the places of large new objects that are garbage, up to 32 MiB, and gives them to the next program that
+    // needs one, without asking us. We know whose a large object is only from the moment it is opened, see `heap.rs`:
+    // the program that had dropped it still paid for it, and could be ended for what a neighbour keeps.
+    // Cost: V8 opens and closes a piece for each such object. The store of pages for small objects stays.
+    "--no-large-page-pool",
     // The same for WebAssembly: V8 compiles hot functions on the program's thread. On threads of V8's
     // own nobody would count the memory, which can be gigabytes, nor the time.
     // https://github.com/rifty-labs/isotape/issues/15

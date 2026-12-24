@@ -3,11 +3,12 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
+use isotape_protocol::{Outcome, PREPARE_OUTPUT_BYTES};
 
 use crate::control::{Control, Finish, Grace};
 use crate::heap::{Held, Room};
 use crate::isolate::{self, RunIsolate};
+use crate::kept_text::KeptText;
 use crate::limits::Limits;
 use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
@@ -20,8 +21,8 @@ use crate::{Error, counts, engine, late_names, ops, threads, wasm, watchdog};
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
 pub struct Setup {
-    code: Text,
-    modules: Vec<(Text, Text)>,
+    code: KeptText,
+    modules: Vec<(Text, KeptText)>,
     limits: Limits,
 }
 
@@ -29,7 +30,7 @@ impl Setup {
     /// `code` is the source of an ES module. What it exports is not looked at.
     pub fn new(code: impl Into<Text>) -> Self {
         Self {
-            code: code.into(),
+            code: code.into().into(),
             modules: Vec::new(),
             limits: Limits::default(),
         }
@@ -37,7 +38,7 @@ impl Setup {
 
     /// Let it import `text` by this name.
     pub fn module(mut self, name: impl Into<Text>, text: impl Into<Text>) -> Self {
-        self.modules.push((name.into(), text.into()));
+        self.modules.push((name.into(), text.into().into()));
         self
     }
 
@@ -151,11 +152,12 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
                 Ok(state) => {
                     // Room for all that follows it too. Growth would copy the state once more.
                     body.reserve_exact(state.len() + PREPARE_OUTPUT_BYTES as usize + run::SMALL);
-                    let ended = Ended::other(&mut body, Outcome::Environment(state));
-                    running.complete(ended, &finish);
+                    let outcome = Outcome::Environment(state);
+                    running.complete_without_value(&mut body, outcome, &finish);
                 }
                 Err(why) => {
-                    running.complete(Ended::other(&mut body, Outcome::CannotBeKept(why)), &finish)
+                    let outcome = Outcome::CannotBeKept(why);
+                    running.complete_without_value(&mut body, outcome, &finish);
                 }
             }
             return running.say_end(body);
@@ -163,7 +165,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         Left::Failed(error) => Outcome::Error(error.as_text()),
         Left::CannotBeKept(why) => Outcome::CannotBeKept(why),
     };
-    running.complete(Ended::other(&mut body, outcome), &finish);
+    running.complete_without_value(&mut body, outcome, &finish);
     running.say_end(body);
     isolate.abandon();
     std::mem::forget(share);
@@ -216,7 +218,7 @@ fn evaluate(
         .and_then(|()| ops::install(scope))
         .and_then(|()| late_names::watch(scope))
         .expect("no code has run in this context yet that could make this fail");
-    scope.set_slot(Modules::new(&setup.modules));
+    scope.set_slot(Modules::new(&setup.modules, None));
 
     let nothing = Left::State;
     let Some(started) = control.attach(handle) else {

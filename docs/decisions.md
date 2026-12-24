@@ -19,6 +19,17 @@ differences.
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
 default pays a process per tenant; spare isolates are not shared between tenants.
 
+## 2026-12-24 What V8 compiled is kept in the process that compiled it, and nowhere else
+
+Manager and author. A worker keeps the compiled form of a program that comes again (V8 calls it a
+code cache). V8 trusts such bytes: of the text it compares little more than the length, and forged ones
+can make it do anything. So a form hangs on the text object it was made from and is never looked up;
+it belongs to one tenant, and is never sent, stored or shared. It does come from a process that ran
+guest code, but whoever could forge it has broken V8 there already and has every later run in that
+process anyway. V8 cannot be stopped while it writes a form, so one is made only if the heap it is
+written from is small; no other number we tried bounds the time and memory for every text. Cost: each process
+compiles for itself, twice, a form is lost with its process, and a program with a large heap has none.
+
 ## 2026-12-23 What V8 takes from `malloc` is counted, through a hook in V8's own archive
 
 Manager. One function of 20 KB can make V8's compilers take gigabytes that no limit of V8 counts, so
@@ -50,3 +61,40 @@ on the same mechanism, and nothing else lets a process that is not an app lock i
 no OS sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file and a
 socket are refused and that threads still work, and refuses to run, by name, if not. A break in any other rule
 only our tests on that version show, so each new macOS needs a run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
+
+## 2026-12-24 A small process starts the workers
+
+Manager, on measurements of issue 67. While a process starts another, the system copies the tables
+of its memory, and Node's event loop stands still for that: the larger the service, the longer. So
+each `Isotape` has a starter, a mode of `isotape-worker`, which hands the pipes of each worker to
+the service. It is the parent of all workers, so they all end with it. A native addon for Node would
+do the same without a process of its own, but would put code of ours that can crash into the
+service, and need a build for each version of Node. Cost: one more small process for each `Isotape`;
+one crash that ends all its workers, where `spawn` had none; and a dependence on how Node passes a
+socket between processes, which it documents for two Node processes only.
+
+Its lock names what is refused, where that of a worker names what is allowed. Whatever a process
+starts under seccomp inherits the filter, and a list of what is allowed would have to hold all that
+the kernel, the loader and the C library of any machine do while a program starts: one call more,
+and no worker starts there. Refused are the calls for the network, for changing files
+by name, for tracing and signalling other processes, for namespaces, mounts and other users, and
+those by which root changes the machine; docs/protocol.md has the list, and what is known to stay open. Cost: a call that a later
+kernel adds is allowed until somebody adds it here, and each system call of a worker goes through
+both lists. No guest and no byte of one is ever under this list alone: a worker reads nothing before
+its own is on.
+
+## 2026-12-24 On macOS the starter has no lock, and looks at the memory of its workers
+
+A sandbox there is inherited and cannot be put on twice, so a locked starter could start no worker that
+locks itself. It runs without one: it reads orders of the service, and nothing of a guest. Neither does the kernel
+end its children with it, so a worker that was taken over outlives a starter that is killed. `ptrace` would tie the
+two, but a traced worker stops at every signal until the starter lets it go on, crash reports and debuggers change,
+and the starter would hold a right over the guests' memory. Whether that is worth it is open until it is tried on a
+real Mac. Memory: no limit set ahead works, so the starter looks, and kills above half of the machine's memory, but only
+while the system reports that it is short of it. Both numbers macOS gives for a process count shared bytes again for each
+run that reads them, so without the second condition honest runs would end their worker. The price: they still can
+while the machine is full, and one tenant whose runs may take half of it can bring that about for all in its process.
+This is a backstop against a worker that was taken over, and not against one that hides memory, which takes one call:
+neither number has pages that a process holds and has made inaccessible (#101). A lack of memory alone ends nobody: that
+would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
+keeps itself (#57), and has to stay below this one.

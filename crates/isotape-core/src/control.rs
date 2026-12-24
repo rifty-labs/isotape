@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use isotape_protocol::Usage;
 
+use crate::counts;
 use crate::heap::Hold;
 use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
@@ -83,6 +84,7 @@ pub(crate) struct Control {
     /// What V8 holds for the run outside its heap.
     pub(crate) memory: Arc<Account>,
     grace: Grace,
+    accepted: Instant,
     worked: Worked,
     state: Mutex<State>,
     /// An answer came, or the order to stop.
@@ -101,6 +103,15 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<(u32, Answer)>,
+}
+
+/// `wall` and `cpu` are 0 if no guest code has run.
+#[derive(Default)]
+struct Times {
+    /// From when the run was accepted to when guest code began to run, if it did.
+    waited: Duration,
+    wall: Duration,
+    cpu: Duration,
 }
 
 /// When guest code began to run, by both clocks.
@@ -167,8 +178,9 @@ pub(crate) struct Finish {
     pub(crate) stopped: Option<Stop>,
     /// What left a job, if nothing stopped the run.
     pub(crate) thrown: Option<GuestError>,
-    /// `None` if no guest code has run.
-    pub(crate) usage: Option<Usage>,
+    /// Whether guest code has run.
+    pub(crate) has_begun: bool,
+    pub(crate) usage: Usage,
 }
 
 impl Finish {
@@ -210,14 +222,21 @@ impl Control {
     pub(crate) fn new(wall_time: Duration, cpu_time: Duration, memory: Account) -> Self {
         /// About 136 years. The clock can count that far from now.
         const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
+        let news = Condvar::new();
+        // Its first use takes memory there. Under our lock the program could be lost for that, and the lock
+        // with it.
+        if cfg!(target_os = "macos") {
+            news.notify_all();
+        }
         Self {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
             memory: Arc::new(memory),
             grace: Grace::USUAL,
+            accepted: Instant::now(),
             worked: Worked::default(),
             state: Mutex::default(),
-            news: Condvar::new(),
+            news,
             is_stopped: AtomicBool::new(false),
         }
     }
@@ -235,6 +254,8 @@ impl Control {
     /// of it may run.
     pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Option<Instant> {
         let clock = ThreadClock::of_this_thread();
+        // Uses the lock in the handle once before it is used under ours: see `new`.
+        isolate.is_execution_terminating();
         let mut state = self.lock();
         if !matches!(state.phase, Phase::Running) || self.memory.is_over() {
             return None;
@@ -376,31 +397,41 @@ impl Control {
         (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
 
+    fn times(&self, state: &State) -> Times {
+        let Some(started) = state.started else {
+            return Times {
+                waited: self.accepted.elapsed(),
+                ..Times::default()
+            };
+        };
+        Times {
+            waited: started.at - self.accepted,
+            wall: started.wall(),
+            cpu: started.cpu(),
+        }
+    }
+
     /// Ends the run, on its own thread. From here on nothing can stop it. `None` if its end was said
     /// before, because the thread is late or was given up.
     pub(crate) fn finish(&self) -> Option<Finish> {
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
         let mut state = self.lock();
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match (std::mem::replace(&mut state.phase, Phase::Finished), usage) {
-            (Phase::Finished, _) => return None,
-            (Phase::Overdue(_, hold), _) => {
+        let times = self.times(&state);
+        let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
+            Phase::Finished => return None,
+            Phase::Overdue(_, hold) => {
                 _hold = hold;
                 return None;
             }
-            (Phase::Stopped { why, .. }, _) => Some(why),
+            Phase::Stopped { why, .. } => Some(why),
             // The watchdog was not quick enough.
-            (Phase::Running, _) if self.memory.is_over() => Some(Stop::Limit(Limit::Memory)),
-            (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
-                Some(Stop::Limit(Limit::Wall))
-            }
-            (Phase::Running, Some((_, cpu))) if cpu >= self.cpu_time => {
-                Some(Stop::Limit(Limit::Cpu))
-            }
-            (Phase::Running, _) => None,
+            Phase::Running if self.memory.is_over() => Some(Stop::Limit(Limit::Memory)),
+            Phase::Running if times.wall >= self.wall_time => Some(Stop::Limit(Limit::Wall)),
+            Phase::Running if times.cpu >= self.cpu_time => Some(Stop::Limit(Limit::Cpu)),
+            Phase::Running => None,
         };
-        Some(state.finish(stopped, usage))
+        Some(state.finish(stopped, times))
     }
 
     /// The end of a run that was stopped and whose thread is still busy. `None` if it is back. Keeps
@@ -410,8 +441,8 @@ impl Control {
         let Phase::Stopped { why, told } = state.phase else {
             return None;
         };
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let finish = state.finish(Some(why), usage);
+        let times = self.times(&state);
+        let finish = state.finish(Some(why), times);
         state.phase = Phase::Overdue(told, hold);
         Some(finish)
     }
@@ -419,7 +450,7 @@ impl Control {
     /// Ends a run whose thread will not.
     pub(crate) fn give_up(&self) -> GivenUp {
         let mut state = self.lock();
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
+        let times = self.times(&state);
         let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
             Phase::Finished => return GivenUp::Finished,
             Phase::Overdue(_, hold) => return GivenUp::Overdue(hold),
@@ -427,7 +458,7 @@ impl Control {
             Phase::Running => Stop::Limit(Limit::Memory),
         };
         self.is_stopped.store(true, Ordering::Relaxed);
-        GivenUp::Now(state.finish(Some(stopped), usage))
+        GivenUp::Now(state.finish(Some(stopped), times))
     }
 
     /// Gives the program what host functions answered. Dropped if the run is over.
@@ -435,6 +466,7 @@ impl Control {
         let mut state = self.lock();
         if matches!(state.phase, Phase::Running) {
             state.answers.extend(answers);
+            counts::answers_are_handed();
             // Before that the program would wake to find the lock taken, and sleep once more.
             drop(state);
             self.news.notify_all();
@@ -470,7 +502,7 @@ impl Control {
 }
 
 impl State {
-    fn finish(&mut self, stopped: Option<Stop>, usage: Option<(Duration, Duration)>) -> Finish {
+    fn finish(&mut self, stopped: Option<Stop>, times: Times) -> Finish {
         self.phase = Phase::Finished;
         // They may be large, and nobody takes them any more.
         self.answers = VecDeque::new();
@@ -479,10 +511,12 @@ impl State {
         Finish {
             stopped,
             thrown,
-            usage: usage.map(|(wall, cpu)| Usage {
-                wall_ms: ms(wall),
-                cpu_ms: ms(cpu),
-            }),
+            has_begun: self.started.is_some(),
+            usage: Usage {
+                waited_ms: ms(times.waited),
+                wall_ms: ms(times.wall),
+                cpu_ms: ms(times.cpu),
+            },
         }
     }
 }
@@ -552,6 +586,34 @@ mod tests {
         assert_eq!(control.finish().unwrap().stopped, None);
         control.stop(Stop::Cancelled);
         assert!(!control.is_stopped());
+    }
+
+    /// Lost while it holds the lock, a program would keep it, and the watchdog and whoever cancels would
+    /// wait for ever. If this fails, the process aborts; with `--nocapture` it says `out-of-memory: outside
+    /// any program`.
+    #[test]
+    fn a_run_takes_no_memory_while_it_holds_its_lock() {
+        crate::engine::start(crate::engine::abort);
+        // Each has a `Condvar` that nobody has used, and V8's handle a `Mutex`. The first use of ours may
+        // take memory: nobody waits for it then.
+        let (waits, stops, fails) = (endless(), endless(), endless());
+        drop(waits.lock());
+        let isolates = [&stops, &fails].map(|control| {
+            let isolate = crate::counts::isolate(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            isolate
+        });
+        crate::malloc::without_room(&waits.memory, || {
+            waits.wait(Some(Instant::now() + Duration::from_millis(1)));
+        });
+        crate::malloc::without_room(&stops.memory, || {
+            stops.stop_in(&mut stops.lock(), Stop::Cancelled, Instant::now());
+        });
+        let thrown = GuestError::ours("Error", "thrown".into());
+        crate::malloc::without_room(&fails.memory, || fails.fail(thrown));
+        assert!(stops.is_stopped() && fails.is_stopped());
+        // The last one made goes first.
+        isolates.into_iter().rev().for_each(drop);
     }
 
     #[test]

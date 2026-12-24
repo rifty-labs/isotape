@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use common::{Ended, model::Model, program, state, string};
-use isotape_core::{Counts, Program, counts};
+use isotape_core::{Counts, Input, KeptText, Limits, Program, counts};
 
 /// Counts the pieces of memory with room for [`LARGE`] bytes.
 struct Counting;
@@ -64,6 +64,11 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         contexts: after.contexts - before.contexts,
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
         compiles: after.compiles - before.compiles,
+        forms_used: after.forms_used - before.forms_used,
+        forms_refused: after.forms_refused - before.forms_refused,
+        forms_made: after.forms_made - before.forms_made,
+        answers_handed: after.answers_handed - before.answers_handed,
+        long_copies: after.long_copies - before.long_copies,
     };
     (cost, pieces)
 }
@@ -98,15 +103,128 @@ fn a_run_costs_what_is_written_here() {
         contexts_from_a_state: 1,
         // The state has the script's work in it.
         compiles: 1,
+        ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
+
+    // Texts that come again: `cost` waits for what is done after the end, too.
+    let texts = [
+        "import { one } from 'one'; export default one",
+        "export const one = 1",
+    ];
+    let texts = texts.map(KeptText::from);
+    let again = || {
+        let [code, module] = texts.clone();
+        Program::new(code)
+            .limits(common::small())
+            .module("one", module)
+    };
+    assert_eq!(cost(again(), "1"), (one_more, 0));
+    let makes = Counts {
+        forms_made: 2,
+        ..one_more
+    };
+    assert_eq!(cost(again(), "1"), (makes, 0));
+    let uses = Counts {
+        // The script of ours.
+        compiles: 1,
+        forms_used: 2,
+        ..plain
+    };
+    assert_eq!(cost(again(), "1"), (uses, 0));
+    assert_eq!(cost(again(), "1"), (uses, 0));
+    // V8 takes no form from another state, so none is offered. This one came for the first time.
+    let from_another = Counts {
+        compiles: 2,
+        ..from_a_state
+    };
+    assert_eq!(cost(again().snapshot(&state), "1"), (from_another, 0));
 
     // The value goes straight from the message into V8.
     let large = string(&"x".repeat(LARGE + 1));
     let takes = |code: &str| program(code).input(common::input(&large));
     let (_, pieces) = cost(takes("export default (x) => x.length"), "1048577");
     assert_eq!(pieces, 0, "reading an input");
+
+    // Long bytes stay where they came, if they are nearly all of the message.
+    let bytes = |len: usize| Model::Bytes(vec![7; len]);
+    let copies = |input: Input, result: &str| {
+        let code = "export default (x) => [x].flat().map((x) => x.length).join()";
+        cost(program(code).input(input), &format!("{result:?}"))
+            .0
+            .long_copies
+    };
+    for len in [LARGE, 64 * 1024] {
+        let small = Model::Number(1.0);
+        let nearly_all = Model::Array(vec![bytes(len), bytes(len / 32), small]);
+        let lengths = format!("{len},{},", len / 32);
+        assert_eq!(copies(common::input_in_place(&nearly_all), &lengths), 0);
+        // Else the program could keep more than it is charged for.
+        let not_all = Model::Array(vec![bytes(len), bytes(len / 8)]);
+        let lengths = format!("{len},{}", len / 8);
+        let expected = 1 + u32::from(len / 8 >= 64 * 1024);
+        assert_eq!(copies(common::input_in_place(&not_all), &lengths), expected);
+        // And whoever cannot promise that nobody else uses the message gets a copy.
+        assert_eq!(copies(common::input(&bytes(len)), &len.to_string()), 1);
+    }
+    // The rest of the message may be a sixteenth, and not a byte more. Here it is a list of two, the bytes with
+    // 4 of head and up to 7 of padding, and a string that takes what is left.
+    for (more, expected) in [(0, 0), (1, 1)] {
+        let rest = |filler: usize| {
+            let value = Model::Array(vec![bytes(LARGE), string(&"x".repeat(filler))]);
+            (
+                common::model::encode(&value, u32::MAX).unwrap().len() - LARGE,
+                value,
+            )
+        };
+        let filler = LARGE / 16 - (rest(LARGE / 32).0 - LARGE / 32) + more;
+        let (rest, value) = rest(filler);
+        assert_eq!(rest, LARGE / 16 + more);
+        let lengths = format!("{LARGE},{filler}");
+        assert_eq!(copies(common::input_in_place(&value), &lengths), expected);
+    }
+    // One that fits into a frame is copied as ever, and that is not counted.
+    assert_eq!(
+        copies(common::input_in_place(&bytes(64 * 1024 - 1)), "65535"),
+        0
+    );
+
+    // Answers the same, however many and however full the limit is. V8 makes room for them as for a program's own: it
+    // collects those that are not kept when they come to about 64 MiB, and not only when the limit is full.
+    let answers = |size: usize, limit: usize, times: u32, body: &str| {
+        let code = format!(
+            "export default async (_, {{ get }}) => {{
+                let last, sum = 0;
+                const all = [];
+                for (let i = 0; i < {times}; i++) {{ {body} }}
+                return sum;
+            }}"
+        );
+        let limits = Limits {
+            array_buffer_bytes: limit * LARGE,
+            ..common::small()
+        };
+        let program = program(&code).host_function("get").limits(limits);
+        let before = counts().long_copies;
+        let (ended, most) = common::answered(program, &bytes(size * LARGE), true);
+        ended.assert_value(&(times as usize * size * LARGE).to_string());
+        let what = format!("{times} of {size} MiB, limit {limit}: {body}");
+        assert_eq!(counts().long_copies, before, "{what}");
+        most
+    };
+    let drops = "sum += (await get()).length";
+    let keeps_last = "last = await get(); sum += last.length";
+    let keeps_all = "all.push(await get()); sum += all.at(-1).length";
+    let most = answers(1, 1024, 300, drops);
+    assert!(most < 150, "{most} at once");
+    answers(64, 64, 4, drops);
+    answers(32, 128, 12, keeps_last);
+    answers(48, 128, 8, keeps_last);
+    answers(64, 128, 5, keeps_last);
+    answers(64, 128, 2, keeps_all);
+    answers(1, 128, 128, keeps_all);
+
     // And into the message that the service gets, which is the one large piece.
     let text = "export default 'x'.repeat(2 ** 20 + 1)";
     let (_, pieces) = cost(program(text), &format!("{:?}", "x".repeat(LARGE + 1)));

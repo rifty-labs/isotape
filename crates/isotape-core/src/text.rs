@@ -49,12 +49,38 @@ impl Text {
         }
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[self.place.clone()]
+    }
+
     pub(crate) fn as_str(&self) -> Str<'_> {
-        let bytes = &self.bytes[self.place.clone()];
+        let bytes = self.bytes();
         if self.two_byte {
             Str::TwoByte(bytes)
         } else {
             Str::OneByte(bytes)
+        }
+    }
+}
+
+/// Copies the text, so that it keeps no message.
+///
+/// ```
+/// use isotape_core::Text;
+/// use isotape_protocol::Str;
+///
+/// assert_eq!(Text::from(Str::OneByte(b"a.js")).to_string(), "a.js");
+/// ```
+impl From<Str<'_>> for Text {
+    fn from(text: Str<'_>) -> Self {
+        let (bytes, two_byte) = match text {
+            Str::OneByte(bytes) => (bytes, false),
+            Str::TwoByte(bytes) => (bytes, true),
+        };
+        Self {
+            place: 0..bytes.len(),
+            bytes: Arc::new(bytes.to_vec()),
+            two_byte,
         }
     }
 }

@@ -111,6 +111,7 @@ fn the_hot_path_allocates_only_the_message() {
     let mut from = ModelSource::default();
     let handle = source(&value);
     let usage = Usage {
+        waited_ms: 1.0,
         wall_ms: 1.0,
         cpu_ms: 1.0,
     };
@@ -185,9 +186,11 @@ fn the_hot_path_allocates_only_the_message() {
 
     // One module and one host function; the lists are all that reading makes.
     let mut start = vec![
-        1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f', 0,
+        1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f',
     ];
-    start.resize(start.len().next_multiple_of(2), 0);
+    start.resize(start.len().next_multiple_of(8), 0);
+    // The input: `undefined`.
+    start.push(0);
     let mut session = common::opened();
     let header = Header {
         kind: Kind::Start as u16,
@@ -234,10 +237,10 @@ fn the_hot_path_allocates_only_the_message() {
         }
     });
     assert_eq!((body.len(), body.capacity()), (long.len(), long.len()));
-    // The read buffer, the table of unfinished messages, and 7 for the body: 1, 2, 4 … 40 frames.
-    assert_eq!(calls, 9, "receiving 40 frames");
+    // The read buffer, the table of unfinished messages, and the body.
+    assert_eq!(calls, 3, "receiving 40 frames");
 
-    // Also when the frames are of uneven length: each new buffer is twice the one before.
+    // Also when the frames are of uneven length.
     let lengths = [30_000, 1, 30_000, 1, 1, 60_002];
     let total: u32 = 1_000_000;
     let mut wire = Vec::new();
@@ -255,10 +258,9 @@ fn the_hot_path_allocates_only_the_message() {
             assert!(reader.body(header, u32::MAX).unwrap().is_none());
         }
     });
-    // Again two, and for the body 30 000, 60 000, 120 000 and 240 000.
-    assert_eq!(calls, 6, "receiving uneven frames");
+    assert_eq!(calls, 3, "receiving uneven frames");
 
-    // A header is free to announce 4 GiB. Room is made for what arrives.
+    // A header is free to announce 4 GiB. Room is made for 128 MiB, and past that for what arrives.
     let large = vec![0; 5 * MAX_PAYLOAD];
     let mut wire = Vec::new();
     for frame in frames(1, 1, &large).take(4) {
@@ -274,5 +276,5 @@ fn the_hot_path_allocates_only_the_message() {
             assert!(reader.body(header, u32::MAX).unwrap().is_none());
         }
     });
-    assert!(largest <= 2 * 4 * MAX_PAYLOAD, "{largest}");
+    assert_eq!(largest, 128 << 20);
 }

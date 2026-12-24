@@ -36,29 +36,23 @@ function look(id: string): Process[] {
   return state === "Z" ? [] : [{ id: Number(id), program: program!, parent: Number(parent), group: Number(group) }];
 }
 
-/**
- * The ids of the worker processes this process has started and that have not ended. One of them may be the spare one, which
- * starts by itself while a tenant has a process and there is a place for another. To be rid of all, see `endAll`.
- */
-export function workers(): number[] {
-  return processes()
-    .filter(({ program, parent }) => program === "isotape-worker" && parent === process.pid)
-    .map(({ id }) => id);
+/** Those of isotape's program that were started by one of `parents`. */
+function startedBy(parents: readonly number[], all: readonly Process[]): number[] {
+  return all.filter(({ program, parent }) => program === "isotape-worker" && parents.includes(parent)).map(({ id }) => id);
+}
+
+/** The ids of the processes that start workers for this one. */
+export function starters(all = processes()): number[] {
+  return startedBy([process.pid], all);
 }
 
 /**
- * Kills all worker processes, and resolves when this process has heard of the end of each. It looks for more until then:
- * when one is gone and another not yet, a spare one may start. And one whose end was not heard of may still be given a run.
+ * The ids of the worker processes started for this one that have not ended. One of them may be the spare one, which
+ * starts by itself while a tenant has a process and there is a place for another. To be rid of all, see `endAll`.
  */
-export async function endAll(): Promise<void> {
-  const killed = new Set<number>();
-  await until(() => {
-    for (const worker of workers()) {
-      process.kill(worker, "SIGKILL");
-      killed.add(worker);
-    }
-    return ![...killed].some(isKnown);
-  });
+export function workers(): number[] {
+  const all = processes();
+  return startedBy(starters(all), all);
 }
 
 /** The group a process is in. */
@@ -70,8 +64,21 @@ export function groupOf(id: number): number | undefined {
 export function isKnown(id: number): boolean {
   try {
     return process.kill(id, 0);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     return false;
+  }
+}
+
+/**
+ * Sends a signal to a worker that may just have ended. It is no child of this process, so its id is gone at any moment and
+ * does not wait for us to look.
+ */
+export function signalIfThere(worker: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(worker, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
 }
 

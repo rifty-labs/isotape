@@ -60,6 +60,7 @@ fn send_all(messages: Receiver<(u16, u32, Vec<u8>)>, mut pipe: impl Write) {
 
 fn finish(ended: Ended<'_>) {
     let usage = Usage {
+        waited_ms: 0.0,
         wall_ms: 1.0,
         cpu_ms: 0.5,
     };

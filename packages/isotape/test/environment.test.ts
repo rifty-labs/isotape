@@ -6,6 +6,7 @@ import { Isotape, PreparedEnvironment, type PrepareOptions, type RunResult } fro
 import { stateOf } from "../src/environment.ts";
 import { open } from "./open.ts";
 import { hasBegunSetup, until, workers } from "./processes.ts";
+import { living, watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
 const HANG = "await new Promise((resolve) => setTimeout(resolve, 1e8))";
@@ -233,19 +234,20 @@ test("close waits for a setup, or ends it", time, async () => {
 
 test("setups do not wait for runs, and at most `maxProcesses` of them have a process", time, async (t) => {
   const { isotape, held } = open(t, { maxProcesses: 2 });
+  let most = 0;
+  const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
   const programs = await Promise.all([held("a"), held("b")]);
   const order: number[] = [];
-  let most = 0;
   const setups = [0, 1, 2, 3, 4].map(async (i) => {
     // The third fails: its place goes on to the next all the same.
     const trustedCode = i === 2 ? "throw 1" : `globalThis.x = ${i}`;
     await isotape.prepare({ trustedCode }).catch(() => {});
-    most = Math.max(most, workers().length);
     order.push(i);
   });
-  assert.equal(workers().length, 4);
+  assert.equal(starts.length, 4);
   await Promise.all(setups);
-  assert.ok(most <= 4, `${most} processes`);
+  assert.equal(starts.length, 7, "each setup had a process");
+  assert.equal(most, 4);
   assert.deepEqual(order.toSorted(), [0, 1, 2, 3, 4]);
   for (const { end, result } of programs) {
     end();
@@ -253,21 +255,21 @@ test("setups do not wait for runs, and at most `maxProcesses` of them have a pro
   }
 });
 
-test("setups that wait start in order, and close ends them or lets them finish", time, async () => {
+test("setups that wait start in order, and close ends them or lets them finish", time, async (t) => {
   for (const cancelRuns of [false, true]) {
     const isotape = new Isotape({ maxProcesses: 1 });
     const settled: string[] = [];
+    const starts = watchStarts(t);
     const setups = ["a", "b", "c"].map((name) =>
       isotape.prepare({ trustedCode: "await new Promise((resolve) => setTimeout(resolve, 50))" }).then(
         () => settled.push(name),
         (error) => settled.push(`${name} ${error.code}`),
       ),
     );
-    assert.equal(workers().length, 1);
-    const closed = isotape.close({ cancelRuns });
+    assert.equal(starts.length, 1);
+    await isotape.close({ cancelRuns });
     // None of those that wait gets the place of another.
-    if (cancelRuns) assert.ok(workers().length <= 1);
-    await closed;
+    assert.equal(starts.length, cancelRuns ? 1 : 3);
     assert.deepEqual(workers(), []);
     await Promise.all(setups);
     const ended = ["a", "b", "c"].map((name) => `${name} ISOTAPE_CLOSED`);
@@ -282,7 +284,8 @@ test("a failed setup gives what it had printed, unless its process ended with it
   const output = { stdout: "one", stderr: "two", truncated: false };
   for (const [code, limits] of [
     ["throw new Error('no')", {}],
-    ["for (;;);", { wallMs: 50 }],
+    // Processor time: a wall limit can come before the first line, if the thread has to wait for a processor.
+    ["for (;;);", { cpuMs: 50 }],
     ["setTimeout(() => {}, 1000)", {}],
   ] as const) {
     const error = await isotape.prepare({ trustedCode: say + code, limits }).catch((error) => error);

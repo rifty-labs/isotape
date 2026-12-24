@@ -1,8 +1,8 @@
 /**
  * Not a worker but an attacker in its place: what a program can do that broke V8 and owns the process. Started
- * by hostile.test.ts with the name of what it does, and the id of the process that tests it. Runs no program.
+ * by hostile.test.ts with the name of what it does. Runs no program.
  */
-import { writeSync } from "node:fs";
+import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
 import { Kind, writeHello } from "../src/protocol/messages.ts";
@@ -18,11 +18,13 @@ function send(kind: number, id: number, write: (writer: Writer) => void = () => 
   for (const frame of cutBody(kind, id, writer.finish().subarray(HEADER_BYTES))) output.write(Buffer.concat(frame));
 }
 
-/** An outcome without content, then no output and no times. */
-const ended = (run: number, outcome: Uint8Array) =>
+/** An outcome without content, then no output and no times but how long it waited. */
+const ended = (run: number, outcome: Uint8Array, waitedMs = 0) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
-    writer.raw(new Uint8Array(3 + 16));
+    writer.raw(new Uint8Array(3));
+    writer.f64(waitedMs);
+    writer.raw(new Uint8Array(16));
   });
 const call = (run: number, id: number) =>
   send(Kind.call, run, (writer) => {
@@ -49,6 +51,18 @@ const attacks: Record<string, () => void> = {
   "silent": () => {},
   /** Takes runs and never ends them. */
   "endless": () => (send(Kind.hello, 0, writeHello), onStart(() => {})),
+  /** Takes a run, closes the pipe that more would come from, and calls. */
+  "closes its input": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      input.destroy();
+      setImmediate(() => {
+        // Node keeps descriptor 0 open.
+        closeSync(0);
+        call(run, 1);
+      });
+    });
+  },
   /** Reads nothing, or no more than it has to. */
   "deaf": () => send(Kind.hello, 0, writeHello),
   /** Calls, and ends its run once the answer begins to come. Reads no more of that. */
@@ -63,6 +77,11 @@ const attacks: Record<string, () => void> = {
         }),
       );
     });
+  },
+  /** Ends its run, and says that it had to wait for a day before that. */
+  "waited": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, ok, 86_400_000));
   },
   /** Ends runs it has not read. */
   "early": () => {
@@ -101,7 +120,7 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     send(Kind.unavailable, 0, (writer) => {
       writer.u8(0);
-      writer.string(`seccomp\n is missing${", allow it".repeat(50)}`);
+      writer.string(`seccomp\n is missing${", allow it".repeat(1000)}`);
     });
   },
   /** Leaves, and does not end its run. */
@@ -170,6 +189,7 @@ const attacks: Record<string, () => void> = {
   },
 };
 
-// A real one would live on. This one ends with its test, also when that is killed.
-setInterval(() => process.ppid === Number(process.argv[3]) || process.exit(), 200);
+// A real one would live on. This one ends with whoever started it.
+const { ppid } = process;
+setInterval(() => process.ppid === ppid || process.exit(), 200);
 attacks[process.argv[2]!]!();

@@ -275,14 +275,31 @@ fn leftovers(_: &[String]) {
     v8::V8::set_entropy_source(random);
     start_v8();
     assert_eq!(evaluate(&mut isolate(), "1 + 1").unwrap(), "2");
+    // While V8 is there, too: under the lock it is never disposed. A thread of V8 may be reading a file just
+    // now, so only what is open each time counts.
+    let mut open = open_files();
+    for _ in 0..1000 {
+        if open.is_empty() {
+            break;
+        }
+        thread::yield_now();
+        let still = open_files();
+        open.retain(|fd| still.contains(fd));
+    }
+    say(&format!("{open:?}"));
     // SAFETY: no isolate is left. The threads of V8 are gone after this, so none is reading a file.
     unsafe { v8::V8::dispose() };
     v8::V8::dispose_platform();
+    say(&format!("{:?}", open_files()));
+}
+
+/// But for the standard ones.
+fn open_files() -> Vec<i32> {
     // SAFETY: asks whether a descriptor is open, and changes nothing.
-    let open = (3..1024).filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0);
-    say(&format!("{:?}", open.collect::<Vec<_>>()));
+    let is_open = |fd: &i32| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0;
+    (3..1024).filter(is_open).collect()
 }
 
 fn v8_leaves_no_file_open() {
-    run("leftovers", &[]).assert_ok("[]\n");
+    run("leftovers", &[]).assert_ok("[]\n[]\n");
 }

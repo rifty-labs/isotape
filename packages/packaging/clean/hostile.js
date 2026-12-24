@@ -34,29 +34,39 @@ const out = await run(way);
 assert.deepEqual(out.value, ['undefined', 'undefined']);
 
 if (process.platform === 'linux') {
-  /** How many filters on system calls a process is under. A container has one of its own already. */
-  const filters = (process) => {
-    const status = readFileSync(`/proc/${process}/status`, 'utf8');
-    // Linux before 5.9 says only whether there is one. Mode 2 is a filter.
-    const [, count] = /^Seccomp_filters:\s+(\d+)$/m.exec(status) ?? [];
-    return count === undefined ? Number(/^Seccomp:\s+2$/m.test(status)) : Number(count);
+  /** What the system says about a process. Undefined if it has ended meanwhile. */
+  const look = (id) => {
+    let status;
+    try {
+      status = readFileSync(`/proc/${id}/status`, 'utf8');
+    } catch {
+      return undefined;
+    }
+    const the = (name) => new RegExp(`^${name}:\\s+(\\S+)$`, 'm').exec(status)?.[1];
+    // How many filters on system calls it is under. Linux before 5.9 says only whether there is one: mode 2 is a filter.
+    const count = the('Seccomp_filters');
+    return { name: the('Name'), parent: Number(the('PPid')), counts: count !== undefined, filters: Number(count ?? the('Seccomp') === '2') };
   };
   const inside = await run('export default (_, host) => host.look()', {
     host: {
       look: () => {
-        const workers = readdirSync('/proc').filter((id) => {
-          try {
-            return /^\d+$/.test(id) && readFileSync(`/proc/${id}/comm`, 'utf8').startsWith('isotape-worker');
-          } catch {
-            return false; // It has ended meanwhile.
-          }
-        });
-        return workers.map((id) => filters(id) - filters('self'));
+        // A container has a filter of its own already.
+        const self = look('self');
+        const all = readdirSync('/proc').filter((id) => /^\d+$/.test(id)).map((id) => ({ id: Number(id), ...look(id) }));
+        const ours = all.filter(({ name }) => name === 'isotape-worker');
+        const starters = ours.filter(({ parent }) => parent === process.pid);
+        const workers = ours.filter(({ parent }) => starters.some(({ id }) => id === parent));
+        const more = (some) => some.map(({ filters }) => filters - self.filters);
+        return { counts: self.counts, starters: more(starters), workers: more(workers) };
       },
     },
   });
   assert.equal(inside.status, 'ok');
-  assert.ok(inside.value.length > 0 && inside.value.every((more) => more === 1), `filters: ${inside.value}`);
+  const { counts, starters, workers } = inside.value;
+  const said = JSON.stringify(inside.value);
+  assert.deepEqual(starters, [1], said);
+  // That of the process that started it, and its own.
+  assert.ok(workers.length > 0 && workers.every((more) => more === (counts ? 2 : 1)), said);
 }
 
 await isotape.close();
