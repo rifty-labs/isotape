@@ -458,7 +458,14 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         if spare.take().is_some() {
             counts::spare_dropped();
         }
-    })?;
+    });
+    let Some(share) = share else {
+        // It goes after the outlet, for which others may wait.
+        if spare.is_some() {
+            counts::spare_dropped();
+        }
+        return None;
+    };
     isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
             Some(Spare { context, blank }) => {

@@ -97,9 +97,15 @@ impl State {
     }
 
     fn drop_spare(&mut self, is_tight: bool) {
-        if matches!(self.place, Place::Making | Place::Ready) {
-            self.place = Place::Unwanted { is_tight };
-            CHANGED.notify_all();
+        match &mut self.place {
+            Place::Making | Place::Ready => {
+                self.place = Place::Unwanted { is_tight };
+                CHANGED.notify_all();
+            }
+            Place::Unwanted {
+                is_tight: was_tight,
+            } => *was_tight |= is_tight,
+            Place::Empty | Place::Taken => {}
         }
     }
 }
@@ -173,6 +179,8 @@ pub(crate) fn give(job: Job) -> Option<Job> {
     if state.fits == Some(fits) {
         state.place = Place::Taken;
         state.job = Some(job);
+        // Before that the thread would wake to find the lock taken, and sleep once more.
+        drop(state);
         CHANGED.notify_all();
         return None;
     }
@@ -223,10 +231,12 @@ impl Reserved {
                     set_empty(&mut state);
                     return Some((job, spare));
                 }
-                Place::Unwanted { is_tight } => {
+                Place::Unwanted { .. } => {
                     drop(state);
                     counts::spare_dropped();
                     drop(spare);
+                    // Only now: the room may have become short meanwhile.
+                    let is_tight = lock().place == Place::Unwanted { is_tight: true };
                     if is_tight {
                         // V8 has kept its pages for the next isolate.
                         heap::empty_the_store();
@@ -277,7 +287,71 @@ pub fn has_spare() -> bool {
 
 #[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) mod tests {
+    use std::sync::mpsc;
+
+    use isotape_protocol::Violation;
+
     use super::*;
+    use crate::run::tests::is_alone;
+    use crate::{Lost, Outlet};
+
+    /// It goes with all that is left of its run.
+    struct Silent(#[expect(dead_code, reason = "it only has to go")] mpsc::Sender<()>);
+
+    impl Outlet for Silent {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            unreachable!("no host functions");
+        }
+        fn leaving(&self, _: Lost) {
+            unreachable!("every program ends");
+        }
+        fn worn_out(&self, _: u32) {
+            unreachable!("nothing is left behind");
+        }
+        fn ended(&self, _: Vec<u8>) {}
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    #[test]
+    fn one_that_goes_with_a_cancelled_run_is_counted() {
+        if !is_alone("spare::tests::one_that_goes_with_a_cancelled_run_is_counted") {
+            return;
+        }
+        keep_a_spare();
+        let start = || {
+            let (alive, gone) = mpsc::channel();
+            let run = crate::start(Program::new("export default 1"), Silent(alive)).unwrap();
+            (run, move || assert!(gone.recv().is_err()))
+        };
+        while !has_spare() {
+            let (_run, gone) = start();
+            gone();
+        }
+        // It gets the isolate, and cannot begin.
+        let _hold = heap::Hold::new();
+        let (run, gone) = start();
+        run.cancel();
+        gone();
+        assert!(!has_spare());
+        assert_eq!(counts::counts().spares_dropped, 1);
+    }
+
+    /// Else its pages would stay with V8.
+    #[test]
+    fn one_that_has_to_go_can_still_be_asked_for_its_room() {
+        if !is_alone("spare::tests::one_that_has_to_go_can_still_be_asked_for_its_room") {
+            return;
+        }
+        pretend_one();
+        // A run with other limits came, and now one needs the room.
+        lock().drop_spare(false);
+        let_go();
+        assert!(lock().place == Place::Unwanted { is_tight: true });
+        lock().drop_spare(false);
+        assert!(lock().place == Place::Unwanted { is_tight: true });
+    }
 
     /// As if one waited.
     pub(crate) fn pretend_one() {
