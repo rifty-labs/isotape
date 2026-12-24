@@ -987,7 +987,7 @@ next `input`.
     again, if its runs together may hold more than half: `maxRunsPerTenant × (heapMiB + buffersMiB)`, with the defaults
     8 × 256 MiB = 2 GiB, so with 4 GiB of memory or less. To `heapMiB + buffersMiB` add the `byteLength` of each handle of
     [shared bytes](#shared-bytes) a run gets: what a program writes there is a copy of its own, and counts toward no limit. What
-    [no limit counts](#limits) comes on top. Lower these options, give fewer shared bytes, or give the service more memory.
+    [no limit counts](#limits) comes on top, and the working memory of V8, see [memory to plan for](#isotape). Lower these options, give fewer shared bytes, or give the service more memory.
 - **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
   Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
   counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
@@ -1026,10 +1026,11 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
 - **Your service can still end with it.** Linux may look for the next program to end before the memory of the first is free, and that
   can be your service, or another tenant's worker process. We tried it on Linux 7.0 with 500 MiB for a service and two tenants, one of
   which filled the memory. While the service took new memory all the time, it ended too in 3 of 12 tries. While it took little or
-  none it stayed in all 24, but in 7 of the 12 with a little the process of the other tenant ended too. Linux has a published fault of
+  none it stayed in all 24, but in 7 of the 12 with a little the process of the other tenant ended too. The service had an
+  `oom_score_adj` of 300. Linux has a published fault of
   this kind in 6.19.9 to 7.3.9, for containers and other groups with a limit:
-  [CVE-2026-157470](https://www.cve.org/CVERecord?id=CVE-2026-157470), mended in 7.3.10 and 7.4. We do not know whether it is the only
-  reason, so on every system let something start the service again.
+  [CVE-2026-157470](https://www.cve.org/CVERecord?id=CVE-2026-157470), mended in 7.3.10 and 7.4. We have not shown that this
+  is what we saw, so on every system let something start the service again.
 - **isotape ends a worker process that has too much before that.** Four times a second the [starter](#life-cycle) looks how much
   memory each worker process has. It ends one that has more than half of all there is, if less than an eighth is left, and the
   reason says "short of memory". "All there is" means the machine, or the smallest memory limit of the groups (cgroups v2)

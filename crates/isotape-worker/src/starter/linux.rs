@@ -63,13 +63,19 @@ fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
     }
 }
 
-/// The limit of a group of cgroups v1, or a lower one of a group it lies in. None if it is not to be seen. In a container
-/// `path` is often that of the whole machine, and then its own group lies at the top.
+/// The limit of a group of cgroups v1, or a lower one of a group it lies in. None if it is not to be seen.
 fn old_limit(path: &str, root: &Path) -> Option<u64> {
-    let kinds = groups_of(path, root)
-        .last()
-        .and_then(|group| fs::read_to_string(group.join("memory.stat")).ok())
-        .or_else(|| fs::read_to_string(root.join("memory.stat")).ok())?;
+    // In a container `path` is often that of the whole machine, and `root` one of the groups on it. Which one it does not
+    // say, so names are left out from the front until there is such a group.
+    let mut names = Path::new(path.trim_start_matches('/')).components();
+    let group = loop {
+        let group = root.join(names.as_path());
+        if group.try_exists().ok()? {
+            break group;
+        }
+        names.next()?;
+    };
+    let kinds = fs::read_to_string(group.join("memory.stat")).ok()?;
     let limit = |line: &str| {
         line.strip_prefix("hierarchical_memory_limit ")?
             .parse()
@@ -195,13 +201,9 @@ fn memory_in(own: &str, root: &Path) -> io::Result<Vec<Memory>> {
 /// The group in `own`, which is what `/proc/self/cgroup` says, and all it lies in: each of them may have a limit. None if
 /// the system has only groups of the old kind (v1).
 fn groups(own: &str, root: &Path) -> Vec<PathBuf> {
-    own.lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .map_or_else(Vec::new, |path| groups_of(path, root))
-}
-
-/// `root`, and each group on the way to the one at `path`, which comes last.
-fn groups_of(path: &str, root: &Path) -> Vec<PathBuf> {
+    let Some(path) = own.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return Vec::new();
+    };
     let mut group = root.to_path_buf();
     let mut groups = vec![group.clone()];
     for part in Path::new(path).components() {
@@ -448,6 +450,13 @@ mod tests {
         }
         fs::write(root.join("memory/docker/x/memory.stat"), NONE).unwrap();
         assert!(!is_said(), "its own group counts, not the one at the top");
+        // One that is there and cannot be read may have a limit, whatever the one at the top says. This is a group within
+        // the one of the container, and not even root can read a folder as a file.
+        fs::remove_dir_all(root.join("memory/docker")).unwrap();
+        fs::write(root.join("memory/memory.stat"), NONE).unwrap();
+        assert!(!is_said());
+        fs::create_dir_all(root.join("memory/x/memory.stat")).unwrap();
+        assert!(is_said(), "what the group itself says is hidden");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -801,22 +801,22 @@ time.sleep(10)
     // It has read one byte in each 2 MiB of 100 GiB, and written none: that takes 200 MiB of tables, and no memory of its own.
     #[cfg(target_os = "linux")]
     let hides = r#"exec /usr/bin/python3 -I -c '
-import ctypes, time
+import ctypes, os
 c = ctypes.CDLL(None)
 c.mmap.restype = ctypes.c_void_p
 at = c.mmap(None, ctypes.c_size_t(100 << 30), 1, 0x4022, -1, ctypes.c_long(0))
 for piece in range(at, at + (100 << 30), 2 << 20):
     ctypes.c_char.from_address(piece).value
-time.sleep(10)
+os.read(0, 1)
 '"#;
     // It takes the memory when its first thread has ended, and the kernel tells of a process what it knows of that thread.
     #[cfg(target_os = "linux")]
     let headless = r#"exec /usr/bin/python3 -I -c '
-import ctypes, threading, time
+import ctypes, os, threading, time
 def hold():
     while ") Z " not in open("/proc/self/stat").read(): time.sleep(0.001)
     held = bytearray(b"1") * (200 << 20)
-    time.sleep(10)
+    os.read(0, 1)
 threading.Thread(target=hold).start()
 ctypes.CDLL(None).syscall(SYS_exit, 0)
 '"#
