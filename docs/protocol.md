@@ -97,12 +97,14 @@ kills it: the worker asked for this at its start. macOS has nothing like it, and
 
 **The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of only
 `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
-their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop (see "Leaving"). A setup
-is sent to one without it. `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its
-`hello` the worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process.
-No code runs in that isolate, and messages are taken meanwhile. Descriptor 2 is for people, one line about why the
-process ends. The service reads it
-as hostile text, and kills a process that writes more than 64 KiB there.
+their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop (see "Leaving").
+`isotape-worker serve --ahead` is for one tenant that is not there yet: right after its `hello` the worker makes
+an isolate and drops it, so that the first run does not pay for what V8 does once in a process. No code runs in
+that isolate, and messages are taken meanwhile. A setup is sent only to a process with neither option.
+
+Descriptor 2 is for people, one line about why the process ends. The service reads it as hostile text, and kills a
+process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has
+lost a program waits with its line and never sends `leaving`. It still ends 10 seconds later.
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
 it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
@@ -121,7 +123,8 @@ seconds since, full collections of garbage not counted, is lost, and its process
 it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
-it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service
+it and ends it as "not begun". The service gives a run to another process then, and rejects it with
+`ISOTAPE_WORKER_START_FAILED` if that was the third in a row. The service
 ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 
@@ -144,6 +147,12 @@ begins too, or ends as "not begun" if the types are used up: V8 has room for tho
 for no more. The service ends the process as soon as nothing is left in it. If others need its place, the
 service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost
 later, `leaving` still comes, and the 10 seconds begin then, if they have not begun already.
+
+**Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
+has read its `ended`, even if an answer to it is still being written: the worker drops what comes for a run that has
+ended. The id comes again only after some four billion runs in this process, long after such an answer. A service that
+uses ids again sooner first has to write to its end what is still on its way to the old run, answers and a `cancel`. Else
+the `cancel` stops the new run, and an answer reaches it or, if it has no such call, ends the process with `unknown-call`.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
@@ -206,6 +215,8 @@ Why like this:
 - **Ids for objects, not hashes.** The service must know anyway which process has what. A number costs
   a byte or two instead of 32, nothing hashes the source at every run, and there is no collision to
   argue about.
+- **A text belongs to one tenant.** Where several share a process, each has its own message `text`, also for the same
+  source. If they shared it, the first run of one would be quicker when another had run that program before.
 - **A text is a message of its own**, not a part of the first `start` that needs it. Otherwise all other
   runs of the same code would wait until the large input behind it had arrived.
 - **The input is written at the call of `run`**, when no process is known yet, and later put behind the
@@ -337,8 +348,8 @@ writing a value, a `call` or an `ended` into a buffer with room allocates nothin
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
-A run without host calls is one message each way, a host call one each way. The first run of a text in a
-process adds one there, with nothing to wait for.
+A run without host calls is one message each way, a host call one each way. A call whose run has ended gets no answer.
+A tenant's first run of a text in a process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
 waits, so that calls made together are two writes if they may all be in flight at once, are together below

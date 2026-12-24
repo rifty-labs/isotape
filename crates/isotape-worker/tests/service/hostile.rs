@@ -1,6 +1,6 @@
 //! One hostile program and what is beside it or comes after it.
 
-use super::{End, Ended, Job, Message, Outcome, Service, show, string};
+use super::{End, Ended, Job, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 pub const NEXT: &str = "
@@ -9,6 +9,11 @@ pub const NEXT: &str = "
     [6 * 7, [3, 1, 2].sort(), Object.keys(globalThis), {}.poison, new Uint8Array(1 << 20).length,
      new ArrayBuffer(8) instanceof ArrayBuffer, String(new Error('e')), kept.length]";
 pub const NEXT_RESULT: &str = r#"[42,[1,2,3],[],undefined,1048576,true,"Error: e",1000]"#;
+
+/// Shown if the test fails. Many tests go through a list of programs: it failed at the last one shown.
+pub fn announce(job: &Job) {
+    eprintln!("the program: {:?} with {}", job.code, show(&job.input));
+}
 
 /// Runs the script `source`, then [`NEXT`], in one process. Checks the second and returns the end of
 /// the first.
@@ -20,6 +25,7 @@ pub fn hostile(wall_ms: u32, source: &str) -> Ended {
 }
 
 pub fn hostile_job(job: &Job) -> Ended {
+    announce(job);
     let mut service = Service::new();
     let first = service.run(job);
     let next = service.run(&Job::script(NEXT));
@@ -67,6 +73,7 @@ pub fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
 
 /// The same for `job`.
 pub fn lost_job(job: &Job, whys: &[&str]) -> Ended {
+    announce(job);
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -75,12 +82,7 @@ pub fn lost_job(job: &Job, whys: &[&str]) -> Ended {
     let call = service.call_of(beside);
     let first = service.start(job);
     let first = service.end_of(first);
-    // On a busy machine the end may come before the worker knows that the program is lost. A run waits
-    // until it does, and is handed back only after the word that the process leaves.
-    let next = service.start(&Job::script(NEXT));
-    let leaving = service.next();
-    assert!(matches!(leaving, Message::Leaving), "{leaving:?}");
-    assert_eq!(service.end_of(next).outcome, Outcome::NotBegun);
+    service.leaving();
     service.answer(&call, &string("waited"));
     service
         .end_of(beside)

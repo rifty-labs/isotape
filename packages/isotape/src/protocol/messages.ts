@@ -49,7 +49,7 @@ export interface RunLimits extends SetupLimits {
 
 /** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 export interface Start {
-  /** Any number that is the same for two runs of one tenant and different for two tenants. */
+  /** Any number that is the same for two runs of one tenant that go on at a time, and different for two tenants. */
   readonly tenant: number;
   /** The id of the program's text. */
   readonly code: number;

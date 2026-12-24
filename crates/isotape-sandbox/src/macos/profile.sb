@@ -14,16 +14,17 @@
 ;
 ; When an honest worker ends for a call that is not here:
 ; 1. Find it in the log of macOS: the line on stderr has the command, and can itself name the wrong call. In CI
-;    the step "What the sandbox refused" shows the log. It has the number, as in `deny(1) syscall-unix 39`, and
-;    behind `target` the name, unless many processes were refused something at that moment. The number behind
-;    `syscall-mig` is in no list: run what ended alone, until the log has the name. Not meant are `syscall-unix 5`
-;    from the start, by which `check.rs` tries the lock, `97` and `133`, which end nothing, and what has another
-;    word than `syscall-unix`, `syscall-mach` or `syscall-mig`.
+;    the step "What the sandbox refused" shows the log, also of processes of the system: go by the number of the
+;    process. The log has the number of the call, as in `deny(1) syscall-unix 39`, and sometimes behind `target`
+;    the name: macOS writes that for the first one or two processes, and then again about a minute later. The
+;    number behind `syscall-mig` is in no list, so wait a minute, and run what ended once more, alone. Not meant
+;    are `syscall-unix 5` from the start, by which `check.rs` tries the lock, `97` and `133`, which end nothing,
+;    and what has another word than `syscall-unix`, `syscall-mach` or `syscall-mig`.
 ; 2. Look what an owned process could do with it. Add it with a reason, or refuse it without the signal as
 ;    `sendto` is, if the library does well with an error.
 ; 3. A name that older versions do not know goes into `(when (defined? 'name) ...)`.
 ; 4. Add a test that makes the call to `tests/promises/macos.rs`. The tests there that try each number turn red if
-;    one is open that is in none of their lists.
+;    one is open that is in none of their lists. No test tries every routine of `syscall-mig`.
 
 (version 1)
 (deny default)

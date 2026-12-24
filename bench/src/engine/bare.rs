@@ -4,11 +4,11 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::Side;
 use crate::scenarios::{Program, Scenario};
-use crate::sys::SharedBytes;
+use crate::sys::{self, SharedBytes};
 
 pub struct Bare {
     limits: isotape_core::Limits,
@@ -37,14 +37,17 @@ impl Side for Bare {
         program.clone()
     }
 
-    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
         (self.run_to_its_end(program).0, None)
     }
 }
 
 impl Bare {
     /// The result, and the moment it was there. The isolate went after that.
-    fn run_to_its_end(&self, program: &Program) -> (Option<String>, Instant) {
+    ///
+    /// It does not look for what only isotape refuses, such as a module without a default export or a
+    /// rejected promise that nobody waits for: isotape runs the same program, and fails there.
+    fn run_to_its_end(&self, program: &Program) -> (Option<String>, Duration) {
         let mut params = v8::CreateParams::default()
             .set_max_young_generation_size_in_bytes(self.limits.young_heap_bytes())
             .set_max_old_generation_size_in_bytes(self.limits.old_heap_bytes());
@@ -100,11 +103,11 @@ impl Bare {
             result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
         }
         if result.is_undefined() {
-            return (None, Instant::now());
+            return (None, sys::now());
         }
         assert!(result.is_string(), "a program gives JSON or nothing");
-        let result = result.to_rust_string_lossy(scope);
-        (Some(result), Instant::now())
+        let result = result.cast::<v8::String>().to_rust_string_lossy(scope);
+        (Some(result), sys::now())
     }
 }
 
@@ -125,7 +128,7 @@ impl Side for UntilResult {
         self.0.program(scenario, program)
     }
 
-    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
         let (result, ended) = self.0.run_to_its_end(program);
         (result, Some(ended))
     }
@@ -150,7 +153,7 @@ impl Side for DefaultFlags {
         self.0.program(scenario, program)
     }
 
-    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
         self.0.run(program)
     }
 }

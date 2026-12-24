@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { test, type TestContext } from "node:test";
 import { isDeepStrictEqual, types } from "node:util";
 import { setFlagsFromString } from "node:v8";
@@ -182,6 +184,10 @@ test("a refusal names the place and what is there", () => {
   assert.equal(refusal(new Set()), `The value is a Set. ${convert}`);
   assert.equal(refusal([new Order()]), `\`[0]\` is an instance of Order. ${convert}`);
   assert.equal(refusal({ "a b": () => 1 }), `\`["a b"]\` is a function. ${convert}`);
+  // The same texts as in the test of the worker's writer.
+  assert.equal(refusal({ "x\ud800": () => 1 }), `\`["x\\ud800"]\` is a function. ${convert}`);
+  assert.equal(refusal({ "\udc00\ud83d\ude00": () => 1 }), `\`["\\udc00\ud83d\ude00"]\` is a function. ${convert}`);
+  assert.equal(refusal({ '"\\\n\u0001\ufeff': () => 1 }), `\`["\\"\\\\\\n\\u0001\ufeff"]\` is a function. ${convert}`);
   assert.equal(refusal({ a: [1, Symbol()] }), `\`a[1]\` is a symbol. ${convert}`);
   assert.equal(refusal([[[1]], new Map()]), `\`[1]\` is a Map. ${convert}`);
   assert.equal(refusal({ a: { b: 1 }, c: Promise.resolve() }), `\`c\` is a Promise. ${convert}`);
@@ -227,6 +233,84 @@ test("a built-in object without its prototype is refused, not sent as an empty o
   for (const value of [new Uint8Array(2), new Float64Array(1), /x/, new ArrayBuffer(1), Object(5)]) {
     assert.match(refusal([Object.setPrototypeOf(value, null)]), /^`\[0\]` is not a plain object\./);
   }
+});
+
+test("a built-in object that claims to be a plain one is refused where it would arrive as `{}`", () => {
+  function* steps() {}
+  const kinds: Record<string, object> = {
+    "a Map": new Map([[1, 2]]),
+    "a Set": new Set([1]),
+    "a Promise": Promise.resolve(),
+    "not a plain object": new Date(5),
+  };
+  for (const [what, value] of Object.entries(kinds)) {
+    assert.match(refusal({ a: Object.setPrototypeOf(value, Object.prototype) }), new RegExp(`^\`a\` is ${what}\\.`));
+  }
+  for (const make of [
+    () => new Uint8Array(0),
+    () => new ArrayBuffer(1),
+    () => Object(5),
+    () => new WeakMap(),
+    () => new WeakSet(),
+    () => new Map().keys(),
+    () => new Set().values(),
+    () => steps(),
+    () => {
+      const error = new Error("x");
+      delete error.stack;
+      delete (error as Partial<Error>).message;
+      return error;
+    },
+  ]) {
+    for (const prototype of [Object.prototype, null, runInNewContext("Object.prototype")]) {
+      assert.match(refusal([Object.setPrototypeOf(make(), prototype)]), /^`\[0\]` is not a plain object\./);
+    }
+  }
+  // As docs/api.md says: to ask every object with properties would cost the hot path.
+  const tagged = Object.assign(new Map([[1, 2]]), { tag: 5 });
+  assert.deepEqual(decode(encode(Object.setPrototypeOf(tagged, Object.prototype))), { tag: 5 });
+  assert.deepEqual(decode(encode([{}, Object.create(null), runInNewContext("({})")])), [{}, {}, {}]);
+});
+
+test("a pointer of a native addon is refused, not sent as an empty object", async (t) => {
+  // Only native code makes one. The handle of a listening server has one.
+  const server = createServer().listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const pointer = (server as unknown as { _handle: { _externalStream: object } })._handle._externalStream;
+  assert.ok(types.isExternal(pointer));
+  assert.match(refusal({ pointer }), /^`pointer` is not a plain object\./);
+});
+
+test("an array crosses from another realm, also from one that changed its built-ins", () => {
+  for (const change of [
+    "",
+    "Object.freeze(Array.prototype)",
+    "Object.setPrototypeOf(Array.prototype, null)",
+    "Object.setPrototypeOf(Array.prototype, {})",
+    "delete Object.prototype.isPrototypeOf",
+  ]) {
+    assert.deepEqual(decode(encode(runInNewContext(`${change}; [1, 2]`))), [1, 2], change);
+  }
+});
+
+test("an array that inherits from another array is an instance, not a plain one", () => {
+  // How arrays were subclassed before `class`.
+  function List() {}
+  const lists = Object.assign([], { constructor: List, total: () => 3 });
+  const list = Object.setPrototypeOf([1, 2], lists);
+  assert.match(refusal({ list }), /^`list` is an instance of List\./);
+  assert.match(refusal(Object.setPrototypeOf([1, , 3], [7, 8, 9])), /^The value is an instance of Array\./);
+  assert.match(refusal(Object.setPrototypeOf([1, , 3], Object.setPrototypeOf([7, 8, 9], null))), /^The value is /);
+  assert.match(refusal(Object.setPrototypeOf([1], { total: () => 3 })), /^The value is an instance of Object\./);
+  class Table extends Array {}
+  Object.defineProperty(Table.prototype, Symbol.unscopables, { value: { total: true } });
+  assert.match(refusal(new Table()), /^The value is an instance of Table\./);
+});
+
+test("bytes whose prototype inherits from nothing are refused with their place", () => {
+  const bytes = runInNewContext("Object.setPrototypeOf(Uint8Array.prototype, null); new Uint8Array(2)");
+  assert.match(refusal({ bytes }), /^`bytes` is an instance of Uint8Array\./);
 });
 
 test("a subclass is one also when it overrides what is looked at", () => {
