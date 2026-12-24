@@ -29,7 +29,7 @@ packages/packaging/clean/run.sh
 |---|---|---|---|
 | glibc | 2.28 | the worker is linked against it | on AlmaLinux 8, and on Fedora 44 with 2.43 |
 | Linux | 4.18 | nobody has tried | in a virtual machine with the first kernel of RHEL 8, 4.18.0-80 |
-| macOS | 15.8 | the sandbox knows no older one | in CI on macOS 15 |
+| macOS | 15.8 | the kernel of 15.0 to 15.3 lacks routines the sandbox names; nobody has tried 15.4 to 15.7 | in CI on macOS 15 |
 | Node | 24.14.1, 25.8.2 | the holes named in the [README](../README.md#install) | in CI on 24.14.1 |
 
 glibc and Linux are what the Node project asks for its own builds of Node 24. Node 22 has the holes closed since 22.22.2,
