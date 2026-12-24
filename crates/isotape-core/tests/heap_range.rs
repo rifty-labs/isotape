@@ -841,6 +841,7 @@ scenes! {
             let _ = program.waits();
         }
         assert!(isotape_core::heap_range().1 < 3 << 30);
+        assert!(largest_hole() < 96 * MIB);
         large.go(go_large);
         assert_eq!(large.end().outcome, "memory");
         small.go(go_small);
