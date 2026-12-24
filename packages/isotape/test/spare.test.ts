@@ -8,10 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import type { IsotapeOptions, RunOptions } from "isotape";
+import type { IsotapeOptions, Limits, RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
 import { isKnown, until, workers } from "./processes.ts";
 
@@ -35,10 +36,10 @@ function open(t: TestContext, options: IsotapeOptions = {}, binary = workerBinar
   const run = (tenant: string, over: Partial<RunOptions> = {}) =>
     pool.run(readRunOptions({ tenant, code: "export default 1", ...over }));
   /** A run that has begun and goes on until `end` is called. */
-  const held = async (tenant: string) => {
+  const held = async (tenant: string, limits: Limits = {}) => {
     const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const host = { wait: () => (began.resolve(), end.promise) };
-    const result = run(tenant, { code: "export default (_, host) => host.wait()", host, limits: { wallMs: 25_000 } });
+    const result = run(tenant, { code: "export default (_, host) => host.wait()", host, limits: { wallMs: 25_000, ...limits } });
     await began.promise;
     return { end: end.resolve, result };
   };
@@ -259,6 +260,57 @@ test("one that ends has its place until it is gone", time, async (t) => {
   assert.equal((await b).status, "ok");
   assert.equal(ready.signalCode, "SIGKILL");
   assert.equal(workers().length, 2);
+});
+
+/** Of `a`: one run at work and one for which its process has no heap. An idle process of `b`, and the spare one. */
+async function crowded(t: TestContext) {
+  const all = open(t, { maxProcesses: 3, maxRuns: 2 });
+  const { pool, run, held, spare } = all;
+  await run("b");
+  const limits = { heapMiB: 2048 };
+  const beside = await held("a", limits);
+  const next = run("a", { limits });
+  await spare();
+  assert.equal(pool.state.processes.size, 2);
+  const waiting = [...pool.state.runs].find((one) => one.process === undefined)!;
+  /** From now on it is to have a process that takes no other. */
+  const handBackTwice = () => {
+    waiting.handed = 2;
+    pool.update();
+  };
+  return { ...all, beside, next, waiting, handBackTwice };
+}
+
+test("a run that gets a process of its own waits for the end of the spare one too, and else takes it", time, async (t) => {
+  for (const retires of [true, false]) {
+    const { pool, beside, next, waiting, handBackTwice, started } = await crowded(t);
+    const before = started.length;
+    if (retires) pool.state.spare!.retire();
+    handBackTwice();
+    assert.equal(waiting.process === undefined, retires);
+    assert.equal(started.length, before);
+    assert.equal((await next).status, "ok");
+    beside.end();
+    assert.equal((await beside.result).status, "ok");
+    await pool.close(false);
+  }
+});
+
+test("a process for one run ends with it, also if the run cannot be sent", time, async (t) => {
+  const { pool, beside, next, handBackTwice } = await crowded(t);
+  const start = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  const rejected = assert.rejects(next, { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  const old = [...pool.state.processes];
+  handBackTwice();
+  start.mock.restore();
+  await rejected;
+  const own = [...pool.state.processes].filter((process) => !old.includes(process));
+  assert.ok(own.every(({ state }) => state.wasEnded));
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+  await pool.close(false);
 });
 
 test("one that ends is given to nobody", time, async (t) => {

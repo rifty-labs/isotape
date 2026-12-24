@@ -556,7 +556,7 @@ interface Asks {
 }
 
 /** A pool in which each of these processes has runs of these tenants, as many as may go on for ever. None waits yet. */
-function scene(rules: Rules, processes: readonly { readonly runs: readonly string[]; readonly is?: "leaving" | "worn out" | "for one" }[]) {
+function scene(rules: Rules, processes: readonly { readonly runs: readonly string[]; readonly is?: "starting" | "leaving" | "worn out" | "for one" }[]) {
   const round = new Round(1, rules);
   const make = (tenant: string, handed = 0): Run => {
     const request = { tenant, limits: { heapMiB: 300, wallMs: LONGEST } };
@@ -565,7 +565,7 @@ function scene(rules: Rules, processes: readonly { readonly runs: readonly strin
   const all = processes.map(({ runs, is }) => {
     const process = new Process(rules.shared ? "" : runs[0]!.slice(0, 1), 0, 0, is === "for one");
     process.isReady = true;
-    process.wasBusy ||= is !== undefined;
+    process.wasBusy ||= is !== undefined && is !== "starting";
     process.isWornOut = is === "worn out";
     if (is === "leaving") process.leavingSince = 0;
     for (const tenant of runs) {
@@ -576,7 +576,8 @@ function scene(rules: Rules, processes: readonly { readonly runs: readonly strin
       process.taken++;
     }
     round.processes.push(process);
-    if (is === undefined) round.turns.open.set(process.domain, process);
+    process.isReady = is !== "starting";
+    if (is === undefined || is === "starting") round.turns.open.set(process.domain, process);
     return process;
   });
   /** This one waits. Whether it has a process after all steps there are. */
@@ -620,6 +621,19 @@ test("a run that two processes have handed back gets one of its own, and the oth
     assert.equal(comes("a"), all[0]);
     assert.deepEqual([own.runs.length, all[0]!.runs.length, round.processes.length], [1, 3, 2]);
   }
+});
+
+test("a run that is to have a process of its own never goes beside others, and holds no process back", () => {
+  const rules = { maxRuns: 8, maxRunsPerTenant: 2, maxProcesses: 1, shared: false };
+  const one = scene(rules, [{ runs: ["a"], is: "starting" }]);
+  // `b` is promised the only process, and nothing is left for `c` and those behind it.
+  for (const tenant of ["b", "c"]) assert.equal(one.comes(tenant), undefined);
+  assert.equal(one.comes("a", 2), undefined);
+  // `x` waits for the process of `a`, which is at its maximum and needs that one no more. So `c` keeps its own.
+  const two = scene({ ...rules, maxProcesses: 2 }, [{ runs: ["a", "a"] }, { runs: ["c"] }]);
+  assert.equal(two.comes("a", 2), undefined);
+  assert.equal(two.comes("x"), undefined);
+  assert.equal(two.comes("c"), two.all[1]);
 });
 
 test("a tenant at its maximum with runs elsewhere does not keep its idle process from others", () => {
