@@ -412,7 +412,8 @@ pub(crate) const SMALL: usize = 512;
 fn on_threads(job: Job) {
     let mut next = Some((job, None));
     while let Some((job, spare)) = next {
-        next = on_thread(job, spare).and_then(Reserved::make);
+        let reserved = on_thread(job, spare);
+        next = (reserved.and_then(Reserved::make)).map(|(job, spare)| (job, Some(spare)));
     }
 }
 
