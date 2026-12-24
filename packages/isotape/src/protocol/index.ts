@@ -14,5 +14,6 @@ export type {
   Start,
   Unavailable,
 } from "./messages.ts";
+export { MAX_ERROR_TEXT } from "./messages.ts";
 export { encodeInput, type FromWorker, Session } from "./session.ts";
 export type { SharedBytesId } from "./value.ts";

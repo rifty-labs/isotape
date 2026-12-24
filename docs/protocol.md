@@ -298,13 +298,19 @@ After the start only the service and the worker have them.
 **What is refused to it**, and to what it starts. On Linux a filter on system calls answers these with an error:
 
 - the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+- those for an io_uring: through its memory the system would take orders for what is refused here;
 - opening a file for writing, and the calls that make, change, move or remove one by its name;
 - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and those that
   send it a signal, but for SIGKILL and SIGABRT;
-- the calls for shared memory, semaphores and message queues with a key or a name;
+- the calls for shared memory, semaphores and message queues with a key, and for message queues with a name;
+- the calls for the keys that the kernel keeps for a user, and `userfaultfd`, by which a process stops another one, or
+  the kernel, in the middle of reading its memory;
 - the calls for mounting, other namespaces and other users;
 - those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
   name, its log, swap, accounting, quotas and access to devices by port.
+
+Shared memory and semaphores with a name are files under `/dev/shm`: it can open one that is there for reading, as any
+other file, and make or change none.
 
 This is a promise about these calls and not about what else leads to the same: a list of what is refused cannot give that.
 Known to stay open: it can start programs and read files, because the start of a worker is just that. Files show other

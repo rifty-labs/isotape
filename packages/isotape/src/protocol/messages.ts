@@ -27,8 +27,11 @@ export const Kind = {
 export const PROTOCOL_VERSION = 1;
 const GREETING = "isotape\0";
 
-/** The longest name, message, stack or code of a program's error, in UTF-16 units. */
-const MAX_ERROR_TEXT = 8192;
+/**
+ * The longest name, message, stack or code of a program's error, in UTF-16 units. The worker cuts what the system lacks
+ * for the sandbox there too.
+ */
+export const MAX_ERROR_TEXT = 8192;
 /** The most an `Ended` holds beside value and output: the four texts of an error, and some numbers. */
 export const ENDED_ROOM = 4 * (MAX_ERROR_TEXT * 2 + 8) + 64;
 /** The most a `Call` holds beside the value. */

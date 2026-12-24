@@ -4,10 +4,11 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import type { RunOptions, RunResult } from "isotape";
 import { Session } from "../src/protocol/session.ts";
 import { open } from "./open.ts";
-import { isKnown, starters, until, workers } from "./processes.ts";
+import { groupOf, isKnown, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
@@ -122,45 +123,59 @@ test("a run cancelled before it is sent, and after that but before the process i
 
 test("`close({ cancelRuns: true })` during runs, calls and answers leaves no process", time, async (t) => {
   const { isotape, run, busy } = open(t);
-  const answering = Promise.withResolvers<void>();
+  const starts = watchStarts(t);
+  const [calling, answering] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const runs = [
     busy("a", 20_000),
-    run("a", { code: CALL, host: { call: never } }),
+    run("a", { code: CALL, host: { call: () => (calling.resolve(), never()) } }),
     run("b", {
       code: CALL,
       host: {
-        call: () => {
+        call: async () => {
+          await calling.promise;
+          // It reads nothing for now, so the answer is on its way when `close` comes.
+          process.kill(starts[1]!.pid!, "SIGSTOP");
           setImmediate(answering.resolve);
           return new Uint8Array(100 << 20);
         },
       },
     }),
   ];
+  assert.equal(starts.length, 2, "one for each tenant");
   await answering.promise;
-  await sleep(50);
   const before = workers();
-  await isotape.close({ cancelRuns: true });
+  const closed = isotape.close({ cancelRuns: true });
+  process.kill(starts[1]!.pid!, "SIGCONT");
+  await closed;
   // At once, and by a question that takes no time.
   assert.ok(before.length >= 2 && !before.some(isKnown));
-  const results = statuses(await Promise.all(runs));
-  assert.deepEqual(results.slice(0, 2), ["cancelled", "cancelled"]);
+  assert.deepEqual(statuses(await Promise.all(runs)), ["cancelled", "cancelled", "cancelled"]);
   assert.deepEqual(workers(), []);
 });
 
 test("a cancel does not overtake the run it is for", time, async (t) => {
   const { run } = open(t);
+  const starts = watchStarts(t);
   await run("a");
+  const { pid } = starts[0]!;
   const controller = new AbortController();
   const over = { code: "for (;;);", input: new Uint8Array(20 << 20), limits: { wallMs: 3000, cpuMs: 3000 } };
+  // It reads nothing for now, so the pipe has the first part of the run and no more. The worker drops a cancel of a run
+  // it does not know.
+  process.kill(pid!, "SIGSTOP");
   const result = run("a", { ...over, signal: controller.signal });
-  // The pipe has the first part of it. The worker drops a cancel of a run it does not know.
   await new Promise(setImmediate);
   controller.abort();
+  await new Promise(setImmediate);
+  process.kill(pid!, "SIGCONT");
   assert.equal((await result).status, "cancelled");
 });
 
 test("a cancel is not held up by a large answer", time, async (t) => {
   const { run } = open(t);
+  const starts = watchStarts(t);
+  const cancels = t.mock.method(Session.prototype, "cancel");
+  const written: Uint8Array[] = [];
   const controller = new AbortController();
   const answer = new Uint8Array(500 << 20);
   const result = await run("a", {
@@ -169,12 +184,26 @@ test("a cancel is not held up by a large answer", time, async (t) => {
     limits: { buffersMiB: 1024 },
     host: {
       call: () => {
-        setImmediate(() => setImmediate(() => controller.abort()));
+        // It reads nothing for now, so the pipe has the first part of the answer and no more when the cancel comes.
+        const { pid, stdin } = starts[0]!;
+        process.kill(pid!, "SIGSTOP");
+        const { write } = stdin!;
+        t.mock.method(stdin!, "write", (piece: Uint8Array) => (written.push(piece), write.call(stdin, piece)));
+        setImmediate(() => {
+          controller.abort();
+          setImmediate(() => process.kill(pid!, "SIGCONT"));
+        });
         return answer;
       },
     },
   });
   assert.equal(result.status, "cancelled");
+  assert.deepEqual(result.hostErrors, [], "the answer itself went out, not that it could not");
+  const [cancel] = cancels.mock.calls[0]!.result!.flat();
+  const before = written.slice(0, written.indexOf(cancel!));
+  assert.ok(written.includes(cancel!), "the worker was told");
+  const bytes = before.reduce((sum, { length }) => sum + length, 0);
+  assert.ok(bytes > 0 && bytes < answer.length, `the cancel went out after ${bytes} bytes of the answer`);
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -341,6 +370,26 @@ test("the workers end with the service, not later with programs it has started a
   service.kill("SIGKILL");
   await until(() => !ours.some(isKnown));
   assert.deepEqual(others.map(isKnown), others.map(() => true));
+});
+
+test("the worker processes end with a thread of Node that ends without `close`", time, async (t) => {
+  const script = `
+    const { parentPort } = require("node:worker_threads");
+    Promise.all([import(${JSON.stringify(import.meta.resolve("isotape"))}), import(${JSON.stringify(import.meta.resolve("./processes.ts"))})])
+      .then(([{ Isotape }, { starters, workers }]) => {
+        const code = "export default (_, host) => { host.begins(); for (;;); }";
+        const host = { begins: () => parentPort.postMessage([...starters(), ...workers()]) };
+        return new Isotape({ maxProcesses: 1 }).run({ tenant: "a", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
+      });
+  `;
+  const thread = new Worker(script, { eval: true });
+  t.after(() => thread.terminate());
+  const [ids] = (await once(thread, "message")) as [number[]];
+  // With one place there is no spare one.
+  assert.equal(ids.length, 2);
+  await thread.terminate();
+  // Not `isKnown`: nobody in that thread looks any more how its child ended, so the system still knows that.
+  await until(() => ids.every((id) => groupOf(id) === undefined));
 });
 
 const lost = "The process that starts the workers ended with signal SIGKILL.";
