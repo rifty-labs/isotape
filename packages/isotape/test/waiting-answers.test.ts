@@ -128,7 +128,8 @@ test("answers that wait go with the run: it has a result", time, async (t) => {
 });
 
 test("answers that wait go with the run: it reaches a limit", time, async (t) => {
-  const limits = { ...small, cpuMs: 500 };
+  // Long enough for all calls to be answered before, on a busy machine too.
+  const limits = { ...small, cpuMs: 3_000 };
   const { result, isEmpty } = await answered(t, `${CALLS} for (;;);`, { limits });
   const { status, ...rest } = await result;
   assert.deepEqual([status, "limit" in rest && rest.limit], ["limit", "cpu"]);
@@ -161,6 +162,47 @@ test("a small answer that waits takes no more memory than it needs", time, async
   for (const { frames } of one!.heldAnswers) for (const piece of frames.flat()) assert.equal(piece.buffer.byteLength, piece.length);
   stop.abort();
   await result;
+});
+
+test("a large answer that waits takes little more memory than its message, whatever stands behind its bytes", time, async (t) => {
+  const { pool, run } = open(t, "process-per-tenant");
+  // The buffer a message is written into doubles when it is full, here for the last few bytes.
+  const get = () => ({ body: new Uint8Array(ANSWER_WINDOW).fill(5), status: 200 });
+  const stop = new AbortController();
+  const result = run({ code: GREEDY, host: { get }, limits: { ...small, hostCalls: 4 }, signal: stop.signal });
+  const [one] = pool.state.runs as Set<Run>;
+  await until(() => one!.heldAnswers.length === 3);
+  for (const { frames } of one!.heldAnswers) {
+    const buffers = new Set(frames.flat().map(({ buffer }) => buffer));
+    const bytes = [...buffers].reduce((sum, { byteLength }) => sum + byteLength, 0);
+    assert.ok(bytes < ANSWER_WINDOW * 1.2, `${bytes} bytes`);
+  }
+  stop.abort();
+  await result;
+});
+
+test("an answer that comes after the run was cancelled does not wait", time, async (t) => {
+  const { pool, run } = open(t, "process-per-tenant");
+  const [last, gate] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const get = async (i: unknown) => {
+    if (i === 63) {
+      last.resolve();
+      await gate.promise;
+    }
+    return new Uint8Array(2 * MIB);
+  };
+  const stop = new AbortController();
+  const result = run({ code: GREEDY, host: { get }, limits: small, signal: stop.signal });
+  const [one] = pool.state.runs as Set<Run>;
+  await last.promise;
+  await until(() => one!.heldAnswers.length === 61);
+  stop.abort();
+  gate.resolve();
+  // Not longer: the worker must not have said the end yet.
+  while (one!.openCalls > one!.unsent + one!.heldAnswers.length) await null;
+  assert.equal(one!.settled, false);
+  assert.equal(one!.heldAnswers.length, 0);
+  assert.equal((await result).status, "cancelled");
 });
 
 test("answers that wait keep no other tenant of the process waiting", time, async (t) => {

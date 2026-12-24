@@ -306,7 +306,6 @@ fn an_answer_is_given_once_all_that_came_with_it_was_read() {
     service.close().assert_quiet();
 }
 
-/// The arguments in flight share `valueBytes`, so that no more waits in the service.
 /// The service sends no more until it hears of it. So each answer counts, and only once the program has it.
 #[test]
 fn what_a_program_has_taken_of_its_answers_is_said_once_it_is_much() {
@@ -354,6 +353,7 @@ fn what_a_program_has_taken_of_its_answers_is_said_once_it_is_much() {
     service.close().assert_quiet();
 }
 
+/// The arguments in flight share `valueBytes`, so that no more waits in the service.
 #[test]
 fn calls_whose_arguments_together_pass_the_limit_wait() {
     let mut service = Service::new();

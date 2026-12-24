@@ -8,7 +8,7 @@ import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
+import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 import { type Place, type Rules, toMakeRoom, type Turns, type Work } from "../src/schedule.ts";
 
@@ -162,13 +162,18 @@ export function broken(pool: Pool): string[] {
       must(callsSize <= valueBytes, "the arguments of open calls are larger than `valueBytes`");
     }
     for (const { kind, id, bytes } of session.partial) {
-      if (kind !== Kind.call && kind !== Kind.ended) {
+      if (kind !== Kind.call && kind !== Kind.ended && kind !== Kind.taken) {
         // `hello`, `unavailable` and `leaving` are about no run.
         must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
         continue;
       }
       must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
-      must(session.partial.every((other) => other.id !== id || other.kind === kind), "a call and the end of a run arrive in pieces at once");
+      const isAlone = session.partial.every((other) => other.id !== id || other.kind === kind);
+      must(kind !== Kind.ended || isAlone, "the end of a run arrives in pieces, and so does something else about it");
+      if (kind === Kind.taken) {
+        must(bytes <= TAKEN_ROOM, "a `taken` has too much room");
+        continue;
+      }
       const limits = runs.get(id)?.request.limits;
       if (limits === undefined) continue;
       const most = limits.valueBytes + (kind === Kind.call ? CALL_ROOM : limits.outputBytes + ENDED_ROOM);

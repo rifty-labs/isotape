@@ -348,8 +348,23 @@ test("a run does not end in the middle of its call", () => {
   refuses(session, "out-of-order", ended(run, ok));
 });
 
+test("a run does not end in the middle of what it says it has taken, or the piece would stay for good", () => {
+  const { session, start } = open();
+  const run = start();
+  // The first byte of four, as a frame of its own.
+  const piece = hex("80");
+  const header = Buffer.alloc(HEADER_BYTES);
+  header.writeUInt16LE(Kind.taken, 0);
+  header.writeUInt16LE(piece.length, 2);
+  header.writeUInt32LE(run, 4);
+  header.writeUInt32LE(4, 8);
+  receive(session, Buffer.concat([header, piece]));
+  refuses(session, "out-of-order", ended(run, ok));
+});
+
 test("nothing of a run comes in the middle of its end, and no end stays behind half arrived", () => {
-  for (const next of [(run: number) => ended(run, ok), (run: number) => call(run, 1, 0)]) {
+  const taken = (run: number) => wire(cutBody(Kind.taken, run, hex("80 80 80 01")));
+  for (const next of [(run: number) => ended(run, ok), (run: number) => call(run, 1, 0), taken]) {
     const { session, start } = open();
     const large = { outputBytes: 1 << 20 };
     const [run, other] = [start({}, large), start({}, large)];

@@ -650,17 +650,21 @@ function keyOf(source: string): TextKey {
   return BigInt(`0x${crypto.hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
 }
 
-/** A small message is a part of a larger buffer, and would keep all of that for as long as it waits. */
+/**
+ * A message can be a small part of the buffer it was written into: many share one, and one that grew has up to twice the
+ * room it needs. It would keep all of that for as long as it waits, so then it gets a buffer of its own length.
+ */
 function apart(frames: Frame[]): Frame[] {
-  const [first] = frames;
-  if (frames.length > 1 || first === undefined) return frames;
-  return [
-    first.map((piece) => {
-      const own = Buffer.allocUnsafeSlow(piece.length);
-      own.set(piece);
-      return own;
+  if (frames[0]![0]!.buffer.byteLength <= bodyLength(frames) * 1.125) return frames;
+  const pieces = frames.flat();
+  const own = Buffer.allocUnsafeSlow(pieces.reduce((sum, { length }) => sum + length, 0));
+  let end = 0;
+  return frames.map((frame) =>
+    frame.map((piece) => {
+      own.set(piece, end);
+      return own.subarray(end, (end += piece.length));
     }),
-  ];
+  );
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */

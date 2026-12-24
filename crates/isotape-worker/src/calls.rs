@@ -363,6 +363,7 @@ mod tests {
                 line.waits();
             }
             line.call(3, &mut vec![3; length]);
+            line.taken(TAKEN_STEP);
             assert_eq!(writes(&mut pipe), [[]; 0], "{length} bytes, waits: {waits}");
         }
     }

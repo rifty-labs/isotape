@@ -101,8 +101,8 @@ export interface IsotapeOptions {
   much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. An answer is
-  copied when your function returns it, so it takes this memory beside what you keep yourself.
-  [An example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
+  copied as soon as your function has returned it, or its promise is fulfilled, so it takes this memory beside what you keep yourself.
+  [The bound for one run, and an example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When the next run needs a new process and `maxProcesses` exist, an idle one is ended: the longest idle of those
@@ -656,7 +656,13 @@ const result = await isotape.run({
 - **If your functions return large values, choose `hostCalls` by their size.** A program can make that many calls and
   then compute until its time is over, and the answers wait in your service meanwhile. With the default of 64 calls and
   files of 16 MiB that is up to 1 GiB for one run, and 32 GiB for the default `maxRuns` of 32. With `hostCalls: 4` it is 64 MiB
-  and 2 GiB. When the run ends, in whatever way, they are gone.
+  and 2 GiB. When the run ends, in whatever way, those that wait are gone at once, and those already sent, at most 4 MiB and
+  one answer, when its process has read them.
+  The bound for one run, also a hostile one, is `hostCalls` answers of the largest size your functions return, and an eighth of
+  that on top; those on their way to the process can take up to twice their size until it has them. A text in which one character
+  is outside Latin-1 takes two bytes for each of its characters. How large an answer is, only
+  your functions decide: isotape refuses none that a message can carry. `limits.hostCalls` lowers the bound for
+  a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service.
 - **Answers of 4 MiB and more go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
@@ -1270,7 +1276,7 @@ short script of isotape's.
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
+| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#host-functions). For each 2 MiB of answers at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |

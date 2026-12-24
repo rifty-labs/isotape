@@ -251,11 +251,14 @@ export class Session {
         if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
         return this.#expect(id).valueBytes + CALL_ROOM;
       case Kind.taken:
+        if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
         if (this.#expect(id).hostCalls === 0) throw new ProtocolError("out-of-order");
         return TAKEN_ROOM;
       case Kind.ended:
-        // A call that has begun to arrive has to arrive whole before the end.
-        if (this.#reader.isPartial(Kind.call, id)) throw new ProtocolError("out-of-order");
+        // What has begun to arrive about the run has to arrive whole before the end.
+        if (this.#reader.isPartial(Kind.call, id) || this.#reader.isPartial(Kind.taken, id)) {
+          throw new ProtocolError("out-of-order");
+        }
         return this.#expect(id).endedBytes;
       default:
         throw new ProtocolError("unknown-kind");
