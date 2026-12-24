@@ -145,6 +145,7 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
+        heap::get_ready();
         configure(V8_FLAGS, platform::new());
         if !heap::is_known() {
             die(

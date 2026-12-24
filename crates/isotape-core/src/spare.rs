@@ -151,7 +151,7 @@ pub(crate) fn keep_none() {
 }
 
 /// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
-/// thread need not empty V8's store: a run that is short of room does so.
+/// thread need not empty V8's store. A run that waits for just that is woken when the isolate is gone, and does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
 }
@@ -242,6 +242,9 @@ impl Spare {
                     drop(state);
                     counts::spare_dropped();
                     drop(self);
+                    // A run that needs the room may have emptied V8's store before that, and V8 has kept some of these
+                    // pages. It looks again now.
+                    heap::wake();
                     set_empty(&mut lock());
                     return None;
                 }

@@ -247,7 +247,14 @@ pub(crate) fn how_many_run() -> usize {
     lock().slots.count_ones() as usize
 }
 
-/// A run was cancelled: if it waits here, it need not any more.
+/// Call it before V8 starts. On macOS the first use of a `Condvar` takes memory, and [`wake`] is also called inside of V8:
+/// for that memory a program could be lost with our lock. That can come before any run has waited: the first one that finds
+/// too little room has the others counted before it does.
+pub(crate) fn get_ready() {
+    CHANGED.notify_all();
+}
+
+/// Those that wait look again: a run was cancelled, or there may be more room.
 pub(crate) fn wake() {
     // With the lock, or it could come between the look of the run and its sleep.
     let heap = lock();
