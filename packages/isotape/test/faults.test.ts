@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunOptions, RunResult } from "isotape";
+import { Session } from "../src/protocol/session.ts";
 import { open } from "./open.ts";
 import { isKnown, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
@@ -105,12 +106,17 @@ test("cancel during a loop, during a call, and as the run ends", time, async (t)
 
 test("a run cancelled before it is sent, and after that but before the process is ready", time, async (t) => {
   const { run } = open(t);
-  for (const tenant of ["not sent", "sent"]) {
+  const starts = watchStarts(t);
+  const cancels = t.mock.method(Session.prototype, "cancel");
+  for (const [i, tenant] of ["not sent", "sent"].entries()) {
     const controller = new AbortController();
     const result = run(tenant, { signal: controller.signal, code: "for (;;);" });
-    if (tenant === "sent") await new Promise((resolve) => setImmediate(resolve));
+    const start = starts.at(-1)!;
+    // It is sent as soon as the worker's pipes are there, and the worker is not ready then.
+    if (tenant === "sent") await until(() => start.pipes === 3, () => new Promise((resolve) => setImmediate(resolve)));
     controller.abort();
     assert.equal((await result).status, "cancelled");
+    assert.equal(cancels.mock.callCount(), i, "how many cancels the workers were told");
   }
 });
 

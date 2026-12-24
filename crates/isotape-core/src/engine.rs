@@ -47,6 +47,13 @@ pub const V8_FLAGS: &[&str] = &[
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
     // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
     "--intl-date-time-pattern-generator-cache-eviction",
+    // By default a buffer with exactly one view keeps a weak link to it. When V8 loads a state it follows that link
+    // before it has the address of the buffer, and a `DataView` gets a wrong one: hot code then reads and writes
+    // elsewhere. The state of almost any `DataView` would have to be refused; `views.rs` finds what is left. All
+    // processes need the flag, not only those of setups: V8 trusts that a buffer without the link has no view.
+    // Cost: once a program, or the setup it starts from, has transferred a buffer, V8 checks in all its code whether
+    // views still have theirs.
+    "--no-track-array-buffer-views",
 ];
 
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();

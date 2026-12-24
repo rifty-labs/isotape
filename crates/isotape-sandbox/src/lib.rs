@@ -283,7 +283,10 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// - opening a file for writing, and the calls that make, change, move or remove one by its name;
 /// - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and
 ///   those that send it a signal, but for SIGKILL and SIGABRT;
-/// - the calls for mounting, other namespaces and other users.
+/// - the calls for shared memory, semaphores and message queues with a key or a name;
+/// - the calls for mounting, other namespaces and other users;
+/// - those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
+///   name, its log, swap, accounting, quotas and access to devices by port.
 ///
 /// `src/linux/filter.rs` has the list. It names what is refused, so this is a promise about these calls and not about
 /// what else leads to the same. Known to stay open: it can start programs and read files, because the start of a

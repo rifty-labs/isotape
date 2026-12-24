@@ -718,7 +718,8 @@ const result = await isotape.run({
   the real one, or V8 would fail. `prepare` finds this and names it.
 - **What cannot be kept:** objects of `Intl` such as `new Intl.NumberFormat()`; a `FinalizationRegistry` with an
   object that is gone; timers still waiting; an `import()` of a module that has not finished; a changed or deleted
-  `Error.stackTraceLimit`. Do those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in
+  `Error.stackTraceLimit`; an `ArrayBuffer` that leads to a `DataView` of itself, such as
+  `buffer.view = new DataView(buffer)`, while `{ buffer, view }` is fine. Do those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in
   `ArrayBuffer`s, and correspondingly less of both.
   `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
 - **A setup with any of these rejects `ISOTAPE_SETUP_FAILED`,** and so does one that throws, reaches a limit or
