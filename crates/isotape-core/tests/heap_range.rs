@@ -478,11 +478,12 @@ scenes! {
     /// What is on the heap may be garbage. V8 collects it before a program is stopped for a large object.
     /// V8 gives back the end, but nobody finds room there for a large object.
     fn an_array_cut_short_counts_in_full_until_it_is_gone() {
-        // They lie side by side before they are cut.
+        // They lie side by side before they are cut: `slice` leaves no garbage between them.
         let program = Actor::start(64 * MIB, "let all = [];
+            const one = new Array(1 << 20).fill(1.5);
             const garbage = () => { for (let i = 0; i < 100; i++) new Array(1 << 17).fill(1.5); };
             for (let i = 0; i < 20; i++) {
-                const some = Array.from({ length: 4 }, () => new Array(1 << 20).fill(1.5));
+                const some = Array.from({ length: 4 }, () => one.slice());
                 garbage();
                 for (const it of some) it.length = 1;
                 all.push(some);
@@ -499,7 +500,7 @@ scenes! {
         other.waits().unwrap();
         let call = program.waits().unwrap();
         let (shares, _) = isotape_core::heap_sums();
-        assert!(shares >= 500 * MIB, "{shares}");
+        assert!(shares >= 80 * 8 * MIB, "{shares}");
         assert!(isotape_core::heap_range().1 < 128 * MIB);
         check_the_count(0);
         program.go(call);
@@ -514,16 +515,16 @@ scenes! {
         panic!("it still counts");
     }
 
-    /// The arrays had 3.7 GiB. What they leave free is enough for all that comes after them.
+    /// The arrays had 3.8 GiB. What they leave free is enough for all that comes after them.
     fn a_program_alone_uses_what_its_arrays_leave_free() {
         let run = Actor::start(128 * MIB, "const all = [];
-            for (let i = 0; i < 900; i++) {
+            for (let i = 0; i < 930; i++) {
                 all.push(new Array(1 << 20).fill(1));
                 all[i].length = 1;
             }
             for (let i = 0; i < 80_000; i++) all.push(new Array(100).fill(1.5));
             return all.length");
-        assert_eq!(run.end(), ended("80900"));
+        assert_eq!(run.end(), ended("80930"));
     }
 
     fn garbage_does_not_count_against_a_large_object() {

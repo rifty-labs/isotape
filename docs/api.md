@@ -635,10 +635,10 @@ Whole numbers:
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
   number each take 1.3 GiB if they were long before. What lies free behind such arrays is of little use to other programs in
-  the process. So it counts as if the program still had it, until these arrays are gone or the program uses it again.
-  `slice` makes one that takes only what it needs. V8 does not tell isotape
-  which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
-  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+  the process. So it counts as if the program still had it, until these arrays are gone. `slice` makes one that takes
+  only what it needs. V8 does not tell isotape which of its pages hold large objects. So a program with hundreds of them
+  beside many small objects may count with up to twice what it takes, and can end with `'memory'` below its `heapMiB` if
+  the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
