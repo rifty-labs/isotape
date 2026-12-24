@@ -38,26 +38,40 @@ line after rusty_v8 has taken it, and only the last numbers of the version chang
 it was on 7 November; on 24 December the branch it came from had fixes for dozens of published holes more (#151, which also
 says how to look again). The daily job does not see this.
 
-**Nobody has tried any of what follows.** It is what one can read in rusty_v8, and no promise that it works or how long it
-takes. [GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of
-our own is one.
+**Tried once, on 24 December 2026, and not adopted:** V8 15.8.62.112 from the first of the three places below, in rusty_v8 at
+the tag of our crate, with nothing else changed. All of CI passed with the archives, and a release up to its dry run. The
+sources of step 1 were tried in one job of their own, from a folder and with our packing changed for it; from a git
+repository only the notices and the list were made, and nothing was built. The other two places nobody has tried.
+[GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of our own
+is one.
 
 The cheapest is to ask [rusty_v8](https://github.com/denoland/rusty_v8/issues) for a release. If that is not enough, isotape
 can use a V8 that we have built. There are three places to take the fix from:
 
 | From | Good | Bad |
 |---|---|---|
-| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same line of V8, with the fixes made for it since | it ends when Chrome stops mending that line |
+| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same line of V8, with the fixes made for it since | it ends when Chrome stops mending that line: the one of 15.2 had its last version on 14 October 2026, seven weeks before there was a crate with a newer V8. And it is rewritten with each update, so a commit we use has to be kept in a repository of our own |
 | `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
 | one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
 
-Then:
+What there is to do follows. It is no list of commands: those of the trial, for the build, the names of the files and the
+packing of the crate, are
+[in a comment of #151](https://github.com/rifty-labs/isotape/issues/151#issuecomment-8027690210). Begin with them.
 
-1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit, and in our `Cargo.toml` a
-   `[patch.crates-io]` that points to it. The notices and the list of what is in the worker, with the number of V8 in it, are
-   made from the sources of the crate, so another archive alone would make them wrong.
-2. `V8_FROM_SOURCE=1` builds V8 there, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
-   it needs is under "Build V8 from Source" in the README of rusty_v8.
+1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit. Put what
+   `cargo package --no-verify` makes of it into a git repository: the fork itself has more in it, such as the libraries of
+   V8's tests, and packing stops at those.
+   Then, in our `Cargo.toml`, a `[patch.crates-io]` for `v8` with the address (`git`) and the commit (`rev`) of that
+   repository, and `cargo update -p v8`. A folder (`path`) will not do: packing takes it for a crate of our own and finds
+   no `v8`.
+
+   The notices and the list of what is in the worker, with the number of V8 in it, are made from these sources. With another
+   archive alone they would be wrong. `check-worker.ts` refuses the worker if the two numbers of V8 differ, and only then:
+   one commit put onto V8 leaves the number as it was, and nothing notices.
+2. `V8_FROM_SOURCE=1` builds V8 in the fork, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
+   it needs is under "Build V8 from Source" in the README of rusty_v8. Its scripts download clang, libclang and Rust's
+   tools without a look at their hashes, which are in V8's `DEPS`. For Linux it builds on Ubuntu 22.04, and so should we:
+   the archive may ask for the glibc of the machine it was built on.
 3. The archive and the file `src_binding_….rs` of each build go to a place that CI can read. `RUSTY_V8_ARCHIVE` names the
    folder with both, in each workflow. Three places hand on only the variables they name, and have to learn this one:
    `packages/packaging/linux/build.sh`, the job `old-c-library` in `ci.yml`, and `build` in `bench/src/main.rs`. The first
@@ -68,8 +82,8 @@ Then:
 
 What it costs:
 
-- **Time to build.** The README of rusty_v8 says more than 30 minutes. In its CI of 8 December 2026 the jobs for Linux on x64
-  took up to 70 minutes and those for Macs with Apple silicon about 15; we do not know what they had in a cache.
+- **Time to build.** On GitHub's runners for private repositories, with nothing in a cache: 2 h 13 min for Linux, 1 h 52 min
+  for the one without pointer compression, 20 min for macOS.
 - **The proof.** Whoever builds V8 has to show what from. Today that is rusty_v8. Then it is us: the build has to run in CI,
   from a commit that is named, and all tests on both systems have to pass with it.
 - **Every fix after that.** Until a crate has caught up, each new hole is this work once more. Then the patch goes out again.
