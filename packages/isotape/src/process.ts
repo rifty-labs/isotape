@@ -643,6 +643,11 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   gone(reason: string): void {
+    // In one step: whoever gets a place that comes free here is no longer to be kept from others because of this process.
+    this.#owner.step(() => this.#gone(reason));
+  }
+
+  #gone(reason: string): void {
     for (const run of this.#runs.values()) {
       if (!run.settled) {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);

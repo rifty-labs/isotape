@@ -206,13 +206,16 @@ class Round {
 
   /**
    * Those that could be made idle or ended for this one: nobody who waits for longer has or needs them. Never one that
-   * takes no more runs and still has some. One that ends anyway is no help if as many as may take runs.
+   * takes no more runs and still has some. One that ends anyway is no help if as many as may take runs, and one that
+   * `maxProcesses` does not count only if there are as many as there may ever be.
    */
   candidates({ waits, isAlone }: Asks, owners: Map<Process, Asks>): Process[] {
-    const mayTake = isAlone || this.places().taking < this.rules.maxProcesses;
+    const { all, taking } = this.places();
+    const mayTake = isAlone || taking < this.rules.maxProcesses;
     return this.processes.filter((one) => {
       if (one.successor !== undefined || (owners.get(one)?.waits.since ?? Infinity) < waits.since) return false;
-      return one.isEnding ? mayTake : !one.isLeaving && (one.idle || !isAlone);
+      if (one.isEnding) return mayTake && (isAlone || !one.isForOne || all >= this.most);
+      return !one.isLeaving && (one.idle || !isAlone);
     });
   }
 
@@ -764,6 +767,18 @@ test("nobody waits until the process of a run alone is gone", () => {
   assert.ok(own.isForOne && own.isEnding);
   assert.ok(comes("c") !== undefined);
   assert.equal(own.successor, undefined, "`c` waits for its end");
+  // Nor where another one has to be gone first, whichever came first.
+  for (const order of [["a", "c"], ["c", "a"]]) {
+    const { all: [worn], comes, round } = scene({ maxRuns: 6, maxRunsPerTenant: 1, maxProcesses: 1, shared: true }, [{ runs: ["b"] }]);
+    round.wearOut(worn!, "a");
+    for (const tenant of order) comes(tenant);
+    const [own, shared] = [true, false].map((isForOne) => round.processes.find((one) => one !== worn && one.isForOne === isForOne)!) as [Process, Process];
+    for (const process of [own, shared]) round.leavePlace(process.runs[0]!, process);
+    round.end(shared);
+    const next = comes("d");
+    assert.ok(next !== undefined);
+    assert.deepEqual([own.successor === undefined, shared.successor === next], [true, true]);
+  }
 });
 
 test("each of several can wear out one process of all, and no more while that is there", () => {

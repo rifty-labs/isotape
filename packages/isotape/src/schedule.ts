@@ -345,7 +345,8 @@ function roomOf<R extends Work, P extends Place>(
     if (process.successor !== undefined) continue;
     all++;
     if (process.isEnding) {
-      ending ??= process;
+      // One that `maxProcesses` counts first: only that one makes room there.
+      if (ending === undefined || (ending.isForOne && !process.isForOne)) ending = process;
       if (!process.isForOne) endings++;
     } else if (!process.isLeaving) others.push(candidate(rules, process, tenants.get(process.domain)));
   }

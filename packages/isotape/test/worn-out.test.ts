@@ -108,11 +108,17 @@ test("each of several wears out one process of all, and is held for that until i
     await own.end();
   }
   await until(() => all().length === 3);
+  // It waits when the process goes, and for a place in `maxRuns` only.
+  const others = await Promise.all([1, 2, 3, 4, 5].map((n) => held(`other ${n}`)));
+  const waits = held("a");
   signalIfThere(id!, "SIGKILL");
   assert.equal((await first.result).status, "lost");
+  const a = await waits;
+  assert.ok(a.process === open.process);
   await until(() => all().length === 2);
-  const [a, b] = [await held("a"), await held("b")];
-  assert.deepEqual([a.process === open.process, b.process === open.process], [true, false]);
+  for (const { end } of others) await end();
+  const b = await held("b");
+  assert.ok(b.process !== open.process);
   for (const { end } of [a, b, second, open]) await end();
 });
 

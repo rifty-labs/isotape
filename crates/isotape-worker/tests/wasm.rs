@@ -519,8 +519,8 @@ fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
     let mut worn_out = None;
     for seed in 2..20 {
         let source = format!("{} WebAssembly.validate(module())", types(seed));
-        // Two of three are those of tenant 5. The one that runs beside them is of tenant 1.
-        let tenant = if seed % 3 == 0 { 9 } else { 5 };
+        // Most are those of tenant 5, and the last one is of tenant 9. The one that runs beside them is of tenant 1.
+        let tenant = if seed % 3 == 2 { 9 } else { 5 };
         let run = service.start(&Job {
             tenant,
             ..job(&source)
@@ -528,7 +528,10 @@ fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
         let mut ended = None;
         while ended.is_none() {
             match service.next() {
-                Message::WornOut(by) => worn_out = Some(by),
+                Message::WornOut(by) => {
+                    assert_eq!(tenant, 9, "the last bit was to be another one's");
+                    worn_out = Some(by);
+                }
                 Message::Ended(id, end) if id == run => ended = Some(end),
                 other => panic!("{other:?}"),
             }

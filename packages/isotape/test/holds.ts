@@ -10,7 +10,6 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
-import { numberOf } from "../src/tenant-number.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
