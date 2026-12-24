@@ -51,16 +51,16 @@ pub struct Limits {
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
     /// and their machine code (also of modules that are gone), `Intl` and `Temporal` objects, what
-    /// `String.prototype.normalize` and `JSON.stringify` work with, waiters of `Atomics.waitAsync`, what is
-    /// kept for each promise that was rejected and not handled, and
-    /// about 150 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
+    /// `String.prototype.normalize` and `JSON.stringify` work with, what is kept for each promise that was
+    /// rejected and not handled, and about 150 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
     /// 256 MiB of it is stopped, as if it had reached this limit. If V8 does not stop it before it
     /// asks for more than 512 MiB, or 576 in blocks of less than 8 KiB, the program is lost: see
     /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
     /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
     /// the largest first, until the others fit. What a stopped program still holds does not count for that.
     /// It does count toward 3 GiB in all: past that, any program that was told to stop, also for its time
-    /// or by a cancel, is lost when it asks for more.
+    /// or by a cancel, is lost when it asks for more. If it asks for blocks of less than 8 KiB, that is past
+    /// 3 GiB and 64 MiB.
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
     /// program. It goes by the number of objects. The most we measured was 5.3 times the size of the state

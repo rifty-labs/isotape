@@ -105,6 +105,7 @@ mod heap;
 mod host;
 mod inspect;
 mod isolate;
+mod kept_text;
 mod late_names;
 mod limits;
 mod lost;
@@ -140,6 +141,7 @@ pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version
 pub use error::Error;
 #[doc(hidden)]
 pub use heap::{heap_range, heap_sums};
+pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
 pub use outcome::GuestError;

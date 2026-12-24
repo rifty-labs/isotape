@@ -1,0 +1,50 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { type JSValueHandle, QuickJS, type Snapshot } from "quickjs-wasi";
+import type { Candidate } from "../candidate.ts";
+import { HEAP_MIB } from "../work.ts";
+
+/**
+ * As its README shows: the engine compiled once, a fresh instance for each program, in the service's own thread. Its
+ * types describe `compile` and `evalBytecode`, which spare the parsing of a text seen before.
+ */
+export async function open(): Promise<Candidate> {
+  const wasm = await WebAssembly.compile(await readFile(fileURLToPath(import.meta.resolve("quickjs-wasi/quickjs.wasm"))));
+  const compiled = new Map<string, Uint8Array>();
+  return {
+    async run({ program, input, host, prepared, timeMs }) {
+      // The program's time starts with the program, as everywhere here, and not while it waits for its instance.
+      let deadline = Infinity;
+      const options = { wasm, memoryLimit: HEAP_MIB * 1024 * 1024, interruptHandler: () => Date.now() > deadline };
+      const vm = await (prepared === undefined
+        ? QuickJS.create(options)
+        : QuickJS.restore(prepared as Snapshot, options));
+      const after = () => vm.dispose();
+      try {
+        const functions = vm.newObject();
+        for (const [name, call] of Object.entries(host)) {
+          const made = vm.newFunction(name, (value: JSValueHandle) => vm.hostToHandle(call(vm.dump(value))));
+          vm.setProp(functions, name, made);
+        }
+        const given = vm.hostToHandle(input);
+        deadline = Date.now() + timeMs;
+        const code = compiled.get(program) ?? vm.compile(`(${program})`);
+        compiled.set(program, code);
+        const returned = vm.callFunction(vm.evalBytecode(code), vm.undefined, given, functions);
+        vm.executePendingJobs();
+        const settled = await vm.resolvePromise(returned);
+        if ("error" in settled) throw vm.dump(settled.error);
+        return { value: vm.dump(settled.value), after };
+      } catch (error) {
+        after();
+        throw error;
+      }
+    },
+    async prepare(text) {
+      using vm = await QuickJS.create({ wasm });
+      vm.evalCode(text).dispose();
+      return vm.snapshot();
+    },
+    close: async () => {},
+  };
+}

@@ -1,4 +1,5 @@
-# Opens an issue when there is a newer `v8` crate: V8's fixes of holes come first (GOAL.md, I7).
+# Opens an issue when there is a newer `v8` crate, and when none has brought a new V8 for 30 days: V8's fixes of holes come
+# first (GOAL.md, I7).
 name: New V8
 
 on:
@@ -27,14 +28,30 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          found=$(node packages/packaging/src/new-v8.ts)
-          [ -n "$found" ] || { echo "Cargo.lock has the newest one."; exit 0; }
-          read -r version date <<< "$found"
-          title="New V8: the crate \`v8\` $version"
           # Closed ones count too: somebody has decided about this version.
           # Only those of this workflow: anybody can open an issue with such a title.
           known=$(gh issue list --author 'github-actions[bot]' --state all --limit 1000 --json title --jq '.[].title')
-          if grep -qxF -- "$title" <<< "$known"; then echo "There is an issue about $version."; exit 0; fi
-          gh issue create --title "$title" --body "Published on $date. Holes in V8 are why this comes first: see GOAL.md, I7.
+          open_once() { # title, body
+            if grep -qxF -- "$1" <<< "$known"; then echo "There is an issue already: $1"; return; fi
+            gh issue create --title "$1" --body "$2"
+          }
+
+          found=$(node packages/packaging/src/new-v8.ts newer)
+          if [ -n "$found" ]; then
+            read -r version date <<< "$found"
+            open_once "New V8: the crate \`v8\` $version" "Published on $date. Holes in V8 are why this comes first: see GOAL.md, I7.
 
           What to run and what to look at by hand: docs/v8-bump.md. What changed: https://github.com/denoland/rusty_v8/releases/tag/v$version"
+          else
+            echo "Cargo.lock has the newest crate."
+          fi
+
+          found=$(node packages/packaging/src/new-v8.ts standstill)
+          if [ -n "$found" ]; then
+            read -r v8 since <<< "$found"
+            open_once "No newer V8 than $v8 on crates.io for 30 days" "The newest \`v8\` crate has V8 $v8, and crates.io has had no newer one since $since. What Chrome has mended in V8 since then is not in isotape.
+
+          What one can do: \"No new crate for a long time\" in docs/v8-bump.md."
+          else
+            echo "The V8 on crates.io is not older than 30 days."
+          fi

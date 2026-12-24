@@ -1,12 +1,14 @@
 import type { Socket } from "node:net";
-import { NOTE_KEPT, NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
+import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
-import { type FromWorker, ProtocolError, Session } from "./protocol/index.ts";
+import { type FromWorker, MAX_ERROR_TEXT, ProtocolError, Session } from "./protocol/index.ts";
 import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 
 /** How long a worker may take to be ready. */
 const START_MS = 30_000;
+/** How long one that nobody can kill any more has to end by itself. */
+const LEFT_MS = 1_000;
 
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
 
@@ -108,7 +110,8 @@ export class Child implements Asker {
     if (name === "stdin") this.outbox.open(pipe);
   }
 
-  ended(code: number | null, signal: NodeJS.Signals | null): void {
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void {
+    this.#why ??= why;
     this.#exit = { code, signal };
     // Nothing that comes late is a reason any more. And whoever waits for the end may have nothing else that keeps the service.
     this.#ending = true;
@@ -124,8 +127,13 @@ export class Child implements Asker {
     if (unavailable !== undefined) this.#unavailable = { by: "process that starts the workers", what: "sandbox", message: unavailable };
     // One that was told to end for a reason of its own keeps that.
     if (this.#why === undefined) this.#failure = reason;
-    // If it runs, it is killed, and what it had said still counts.
     this.ended(null, "SIGKILL");
+    if (this.#gone) return;
+    // On Linux the system has killed it. On macOS nobody does: it ends by itself when its pipe closes, unless a program
+    // has taken it over. What it had said still counts, and what it says after a moment does not. If the service stood
+    // still meanwhile, what had come is read first.
+    const close = () => Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
+    setTimeout(() => setImmediate(close), LEFT_MS).unref();
   }
 
   get #hasRun(): boolean {
@@ -254,8 +262,8 @@ export class Child implements Asker {
     if (this.#unavailable?.what === "sandbox") {
       return new IsotapeError(
         "ISOTAPE_SANDBOX_UNAVAILABLE",
-        // Whole: what to do comes last in it, and is not the same on every system.
-        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
+        // As long as a worker makes it: what to do comes last in it, and is not the same on every system.
+        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, MAX_ERROR_TEXT)}.`,
       );
     }
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);

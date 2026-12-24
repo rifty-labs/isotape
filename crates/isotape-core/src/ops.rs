@@ -113,6 +113,7 @@ fn natives() -> &'static [Native] {
             native("clearTimeout", Itself, 1, operation!(clear_timer)),
             native("clearInterval", Itself, 1, operation!(clear_timer)),
             native("queueMicrotask", Itself, 1, operation!(queue_microtask)),
+            native("Atomics", Method("waitAsync"), 4, operation!(wait_async)),
             native("performance", Method("now"), 0, operation!(now)),
             native(
                 "performance",
@@ -237,7 +238,34 @@ pub(crate) fn install(scope: Scope<'_, '_, '_>) -> Option<()> {
             v8::SideEffectType::HasSideEffect,
         )?;
     }
+    close_wait_async(scope)
+}
+
+/// V8 takes memory for each waiter, and holds a lock of the whole process meanwhile. It needs that lock to
+/// stop any program. If a program were lost for want of that memory, no limit would hold for the others.
+/// `Atomics.wait` takes a fixed amount there, and gets it: see `WAITER` in malloc.rs.
+/// What has to be there before it can be opened: <https://github.com/rifty-labs/isotape/issues/12>
+fn close_wait_async(scope: Scope<'_, '_, '_>) -> Option<()> {
+    let native = natives().iter().find(|native| native.global == "Atomics")?;
+    let Kind::Method(name) = native.kind else {
+        unreachable!("the one above");
+    };
+    let function = function(scope, native, name)?;
+    let [atomics, name] = [native.global, name].map(|name| v8::String::new(scope, name));
+    let global = scope.get_current_context().global(scope);
+    let atomics = global.get(scope, atomics?.into())?.cast::<v8::Object>();
+    let hidden = v8::PropertyAttribute::DONT_ENUM;
+    atomics.define_own_property(scope, name?.into(), function.into(), hidden)?;
     Some(())
+}
+
+fn wait_async(
+    scope: &mut v8::PinScope<'_, '_>,
+    _: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    let why = "Atomics.waitAsync is not available in isotape yet";
+    throw(scope, v8::Exception::error, why);
 }
 
 /// V8 calls it once for each global and keeps the value. Runs no JavaScript, so it does its work also

@@ -1,6 +1,6 @@
 // Looks at the tarballs in `dist/` as the last one before npm, and writes beside them what goes with a release:
-// SHA256SUMS and a list of what is in each worker. Publishes nothing. Prints the tarballs in the order in which they have
-// to go out.
+// a list of what is in each worker, ORDER with the tarballs in the order in which they have to go out, and SHA256SUMS of
+// all these. Publishes nothing.
 //
 //   node src/release-files.ts
 import { execFileSync } from "node:child_process";
@@ -66,7 +66,8 @@ if (import.meta.main) {
   }
   if (wrong.length > 0) throw new Error(wrong.join("\n"));
 
-  const files = [...order];
+  writeFileSync(join(DIST, "ORDER"), order.map((file) => `${file}\n`).join(""));
+  const files = [...order, "ORDER"];
   for (const [system, { name }] of Object.entries(WORKER_PACKAGES)) {
     const file = `${tarball(name).replace(/\.tgz$/, "")}.cdx.json`;
     writeFileSync(join(DIST, file), `${JSON.stringify(sbom(system, version), null, 2)}\n`);
@@ -74,5 +75,4 @@ if (import.meta.main) {
   }
   const sum = (file: string): string => createHash("sha256").update(readFileSync(join(DIST, file))).digest("hex");
   writeFileSync(join(DIST, "SHA256SUMS"), files.map((file) => `${sum(file)}  ${file}\n`).join(""));
-  console.log(order.join("\n"));
 }

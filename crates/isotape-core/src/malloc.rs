@@ -34,7 +34,8 @@
 //! leaves does not: that is up to 1 GiB for one buffer.
 //!
 //! Everything here runs inside `malloc` and `free`, on any thread and under any lock of V8. So
-//! it takes no memory, calls nothing of V8, and holds a lock of ours for a few steps only.
+//! it takes no memory and holds a lock of ours for a few steps only. Of V8 it calls one function that is
+//! made to be called anywhere, for a program past its bound: see [`isolate::is_in_atomics_wait`].
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -76,6 +77,19 @@ const LARGE: usize = 8 * 1024;
 /// How far past [`LOSE_AT`] and [`PROCESS_LOSE_AT`] small blocks are given. Some programs take nothing
 /// else: `Intl.ListFormat` copies a list of texts so.
 const SMALL_MORE: usize = 64 * MIB;
+
+/// A program that is in `Atomics.wait` gets a block of this size also past its bound. V8 takes it under a
+/// lock that it needs to stop any program, so nobody may be lost there.
+///
+/// It is for V8's list of the places where programs wait: 56 bytes for each, and back when the wait is
+/// over. Only once in a process it is more, 17 of them, 952 bytes: that is when the list has outgrown the
+/// place V8 has for 16. So all together pass their bounds by 56 bytes for each thread, and that.
+///
+/// What V8 does for an interrupt meanwhile, such as a collection, has another state and gets nothing. Only
+/// dropping code of WebAssembly has not, and `--no-wasm-code-gc` keeps V8 from that.
+///
+/// When the wait is over, the program is lost at the next block as before.
+const WAITER: usize = 64;
 
 const GRAIN: usize = 4096;
 
@@ -190,6 +204,19 @@ impl Account {
 #[cfg(test)]
 pub(crate) fn held_by_all() -> usize {
     TOTAL.load(Ordering::Relaxed)
+}
+
+/// For tests: does `body` as a program that is lost at the next block it asks for, however small.
+#[cfg(test)]
+pub(crate) fn without_room<R>(account: &Arc<Account>, body: impl FnOnce() -> R) -> R {
+    // Not in `TOTAL`, which other tests look at.
+    const FULL: usize = (LOSE_AT + SMALL_MORE) * 2;
+    account.held.fetch_add(FULL, Ordering::Relaxed);
+    let before = owner::set(Arc::as_ptr(account));
+    let result = body();
+    owner::set(before);
+    account.held.fetch_sub(FULL, Ordering::Relaxed);
+    result
 }
 
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
@@ -560,6 +587,9 @@ fn admit(size: usize) {
     };
     reach_ahead();
     if !account.has_room(size) {
+        if size <= WAITER && isolate::is_in_atomics_wait() {
+            return;
+        }
         isolate::lose_in_malloc();
     }
 }

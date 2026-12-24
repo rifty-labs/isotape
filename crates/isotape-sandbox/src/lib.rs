@@ -161,7 +161,8 @@
 //!
 //! What an owned process can do there and not on Linux:
 //!
-//! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
+//! - **It can outlive the process that started it.** Nothing on macOS ties the two. So whoever starts it has to
+//!   end it: isotape's starter does, as long as nobody kills that one too.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
 //! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
 //!   processes are in each. The kernel does not ask the rules about this.
@@ -279,10 +280,13 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// code, so this is a second wall behind careful reading of its orders. An error is now the answer to
 ///
 /// - the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+/// - those for an io_uring: through its memory the system would take orders for what is refused here;
 /// - opening a file for writing, and the calls that make, change, move or remove one by its name;
 /// - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and
 ///   those that send it a signal, but for SIGKILL and SIGABRT;
-/// - the calls for shared memory, semaphores and message queues with a key or a name;
+/// - the calls for shared memory, semaphores and message queues with a key, and for message queues with a name. Shared
+///   memory with a name is a file, which it can open for reading if it is there;
+/// - the calls for the keys that the kernel keeps for a user, and `userfaultfd`;
 /// - the calls for mounting, other namespaces and other users;
 /// - those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
 ///   name, its log, swap, accounting, quotas and access to devices by port.
@@ -296,6 +300,9 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// A worker inherits this and locks itself further with [`lock_down`]. From then on the kernel goes through both
 /// filters before each system call of the worker. The environment and the memory of this process are treated as there.
 /// The end of its parent does not end it: its orders say when it has to.
+///
+/// **On macOS none of this list is refused.** What a process starts there inherits its sandbox and cannot put on
+/// another one, so a worker could not lock itself any more. Only the environment is erased, and there is no core dump.
 ///
 /// ```standalone_crate,ignore-darwin,ignore-aarch64-unknown-linux
 /// use std::io::{stderr, stdin, stdout};
@@ -329,11 +336,8 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// As [`lock_down`].
 pub unsafe fn lock_starter(closed: Closed) -> Result<(), Unavailable> {
     drop(closed);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     // SAFETY: the contract is the same.
-    return unsafe { system::lock_starter() };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    Err(Unavailable::Platform)
+    unsafe { system::lock_starter() }
 }
 
 /// Why the process could not be locked down. The text says what the system lacks and what to

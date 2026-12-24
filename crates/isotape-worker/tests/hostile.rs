@@ -439,8 +439,6 @@ fn outside_the_heap(source: &str) -> Job<'static> {
 #[test]
 fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
     for source in [
-        // Lists of waiters.
-        "const a = new Int32Array(new SharedArrayBuffer(4)); while (true) Atomics.waitAsync(a, 0, 0)",
         // Copies of a text that ICU keeps.
         "const kept = [], text = 'a b '.repeat(1 << 20), words = new Intl.Segmenter('en');
          while (true) kept.push(words.segment(text))",
@@ -455,21 +453,38 @@ fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
 /// the ceiling the parser takes 1 GiB here, and small functions can be made that take many more.
 #[test]
 fn a_call_that_takes_far_too_much_outside_the_heap_loses_the_program_and_not_its_neighbours() {
-    // In small steps, past both marks.
+    // In steps, past both marks.
     for source in [
         "new Function('return [' + '{ a: 1 },'.repeat(6e6) + ']')",
         "const n = 1e7; JSON.parse('['.repeat(n) + ']'.repeat(n))",
+        // On most machines it is done before the second is over in which a program has to stop.
+        "'\\u1e9b\\u0323'.repeat(1 << 25).normalize('NFKD').length",
     ] {
         lost_job(&outside_the_heap(source), FULL_OR_LATE).assert_limit("memory");
     }
-    for source in [
-        // Done before the second is over in which a program has to stop: only the ceiling sees it.
-        "'\\u1e9b\\u0323'.repeat(1 << 25).normalize('NFKD').length",
-        // In one step, from almost nothing past the ceiling.
-        "'\\u1e9b\\u0323'.repeat(1 << 27).normalize('NFKD').length",
-    ] {
-        lost_job(&outside_the_heap(source), OUT_OF_MEMORY).assert_limit("memory");
-    }
+    // In one step, from almost nothing past the ceiling. Nothing has told it to stop before, so only the
+    // ceiling sees it.
+    let source = "'\\u1e9b\\u0323'.repeat(1 << 27).normalize('NFKD').length";
+    lost_job(&outside_the_heap(source), OUT_OF_MEMORY).assert_limit("memory");
+}
+
+/// V8 takes memory for a waiter under a lock of the whole process, and it needs that lock to stop any program.
+/// A program that was lost there took the limits of time from its neighbours. So this is closed.
+#[test]
+fn no_program_can_be_lost_with_the_lock_that_stops_the_others() {
+    let mut service = Service::new();
+    let beside = service.start(&Job {
+        wall_ms: 5000,
+        ..Job::script("while (true);")
+    });
+    // V8 does not look whether it should stop before the end of the list.
+    let hostile = service.run(&outside_the_heap(
+        "const a = new Int32Array(new SharedArrayBuffer(4));
+         Array.from({ length: 1e7 }, Atomics.waitAsync.bind(null, a, 0, 0))",
+    ));
+    hostile.assert_error("Error: Atomics.waitAsync is not available");
+    service.end_of(beside).assert_limit("wall");
+    service.close().assert_quiet();
 }
 
 /// Ten programs of one tenant hold 190 MiB each, and one of another holds 240. All are within their
