@@ -14,6 +14,8 @@ export type {
   Start,
   Unavailable,
 } from "./messages.ts";
+export { bytesOf, type Loose } from "./loose.ts";
 export { ANSWER_WINDOW, MAX_ERROR_TEXT } from "./messages.ts";
-export { encodeInput, type FromWorker, Session } from "./session.ts";
+export { encodeInput, type FromWorker, type Put, Session } from "./session.ts";
 export type { SharedBytesId } from "./value.ts";
+export type { Long } from "./wire.ts";
