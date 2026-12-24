@@ -21,7 +21,7 @@ const SHARED_BYTES = 64 * 1024;
 /**
  * So much memory the pipe may keep for small messages. What it was given keeps the whole buffer it lies in, and the small
  * messages to all processes share buffers of 64 KiB: a few bytes in each would keep thousands of them, if a process stops
- * reading. What the pipe is not given waits here, where whoever sent it counts it.
+ * reading. An answer the pipe is not given waits here, and is still a call in flight.
  */
 const MOST_KEPT = 16 * SHARED_BYTES;
 
@@ -128,11 +128,11 @@ export class Outbox {
       for (let i = 0; i < frame.length; i++) {
         const piece = frame[i]!;
         const { buffer } = piece;
-        if (buffer !== last && buffer !== before) {
+        if (buffer !== last) {
+          // A larger one is of one message, and was kept for that while it waited here.
+          if (buffer !== before) this.#kept += Math.min(buffer.byteLength, SHARED_BYTES);
           before = last;
           last = buffer;
-          // A larger one is of one message, and was kept for that while it waited here.
-          this.#kept += Math.min(buffer.byteLength, SHARED_BYTES);
         }
         // "drain" does not come if the pipe has room by its own count.
         if (this.#kept >= MOST_KEPT && i === frame.length - 1) pipe.write(piece, this.#hasTaken);

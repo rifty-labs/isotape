@@ -1,4 +1,4 @@
-import type { Buffer } from "node:buffer";
+import { Buffer } from "node:buffer";
 import { ProtocolError, ValueError } from "./errors.ts";
 import { cutBody, cutMessage, type Frame, FrameReader } from "./frame.ts";
 import {
@@ -370,6 +370,7 @@ export class Session {
   }
 }
 
+/** Not in a buffer that others share: it would keep all of that while it waits, and nobody counts how many `release` do. */
 function empty(kind: number, id: number): Frame[] {
-  return cutMessage(kind, id, compose(() => {}));
+  return cutMessage(kind, id, Buffer.allocUnsafeSlow(HEADER_BYTES));
 }

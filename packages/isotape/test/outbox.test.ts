@@ -6,6 +6,7 @@ import { Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { Outbox } from "../src/outbox.ts";
 import { cutBody, FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
+import { Session } from "../src/protocol/session.ts";
 import { compose } from "../src/protocol/wire.ts";
 import { left } from "./garbage.ts";
 import { until } from "./processes.ts";
@@ -151,14 +152,20 @@ function slow() {
   const outbox = new Outbox();
   outbox.open(pipe);
   const go = () => new Promise((resolve) => setImmediate(resolve));
-  const take = async () => (next?.(), await go());
+  const take = async () => {
+    const done = next;
+    next = undefined;
+    done?.();
+    await go();
+  };
   return { pipe, outbox, taken, go, take };
 }
 
 /** A message of one byte, in a buffer that small messages share. */
 const byte = (value: number) => [[compose((writer) => writer.u8(value)).subarray(12)]];
-/** Fills that buffer, as a message to another process does. */
-const another = () => void compose((writer) => writer.raw(new Uint8Array(FRAME - 100)));
+/** What is written next lies in a new buffer: a message to another process has filled one. */
+const another = () => void compose((writer) => writer.raw(new Uint8Array(FRAME - 12)));
+const buffersOf = (pieces: Uint8Array[]) => new Set(pieces.map(({ buffer }) => buffer)).size;
 
 test("a pipe that takes nothing keeps few of the buffers that small messages share", { timeout: 20_000 }, async () => {
   const { pipe, outbox, taken, go, take } = slow();
@@ -208,12 +215,34 @@ test("it goes on also when the second piece of a frame is the one too many", { t
 test("messages whose pieces lie in the same two buffers by turns are one write", { timeout: 20_000 }, async () => {
   const { outbox, taken, go } = slow();
   // As when runs waited for a process: their inputs were written long before what goes in front of them.
+  another();
   const inputs = Array.from({ length: 100 }, (_, i) => byte(i)[0]![0]!);
   another();
-  for (const input of inputs) outbox.send([[byte(0)[0]![0]!, input]], []);
+  const frames = inputs.map((input) => [byte(0)[0]![0]!, input]);
+  assert.equal(buffersOf(frames.flat()), 2);
+  for (const frame of frames) outbox.send([frame], []);
   await go();
   assert.deepEqual(taken.map(({ length }) => length), [200]);
   assert.equal(outbox.fullSince, undefined);
+});
+
+test("a buffer that every message has a piece in counts once", { timeout: 20_000 }, async () => {
+  const { outbox, taken, go } = slow();
+  const inputs = Array.from({ length: 12 }, (_, i) => (another(), byte(i)[0]![0]!));
+  another();
+  const frames = inputs.map((input) => [byte(0)[0]![0]!, input]);
+  assert.equal(buffersOf(frames.flat()), 13);
+  for (const frame of frames) outbox.send([frame], []);
+  await go();
+  assert.deepEqual(taken.map(({ length }) => length), [24]);
+  assert.equal(outbox.fullSince, undefined);
+});
+
+test("a `release` that waits keeps no buffer that others share: nothing counts how many wait", () => {
+  const session = new Session(() => undefined);
+  session.shareBytes(1, new Uint8Array(1));
+  const [[piece]] = session.release(1) as [[Uint8Array]];
+  assert.equal(piece.buffer.byteLength, piece.length);
 });
 
 test("small messages that share a buffer are still one write, and none is copied", { timeout: 20_000 }, async (t) => {
@@ -221,6 +250,7 @@ test("small messages that share a buffer are still one write, and none is copied
   const given = t.mock.method(pipe, "write");
   another();
   const frames = Array.from({ length: 1000 }, (_, i) => byte(i % 256));
+  assert.equal(buffersOf(frames.flat(2)), 1);
   for (const frame of frames) outbox.send(frame, []);
   await go();
   assert.deepEqual(taken.map(({ length }) => length), [1000]);

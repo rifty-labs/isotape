@@ -680,7 +680,7 @@ const result = await isotape.run({
   is outside Latin-1 takes two bytes for each of its characters. How large an answer is, only
   your functions decide: isotape refuses none that a message can carry. `limits.hostCalls` lowers the bound for
   a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. On top of that
-  comes what small messages that were sent keep of such buffers until the process has read them: about 1 MiB at most for each
+  comes what small messages keep of such buffers while they are written to the process: about 1 MiB at most for each
   process, also if a program that broke V8 stops its process from reading. `maxProcesses` bounds how many processes there are.
 - **Answers of 4 MiB and more go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
