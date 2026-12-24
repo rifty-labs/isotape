@@ -198,6 +198,17 @@ impl Budget {
         }
         data
     }
+
+    /// # Safety
+    ///
+    /// `data` comes from [`allocate`](Self::allocate) with the same `len`, and nobody uses it any more.
+    unsafe fn free(&self, data: *mut c_void, len: usize) {
+        let room = room(data, len);
+        // SAFETY: as the caller says; `allocate` had it from `malloc`.
+        unsafe { libc::free(data) };
+        self.account.holes.take_off(room, room);
+        self.release(len);
+    }
 }
 
 /// What a buffer of `len` takes in fact. `malloc` adds some bytes to each block, not the same everywhere, and those decide
@@ -243,11 +254,8 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
         budget.allocate(len, |size| unsafe { libc::malloc(size) })
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
-        let room = room(data, len);
         // SAFETY: V8 passes back exactly what `allocate*` returned, once, with its length.
-        unsafe { libc::free(data) };
-        budget.account.holes.take_off(room, room);
-        budget.release(len);
+        unsafe { budget.free(data, len) };
     }
     unsafe extern "C" fn drop_handle(budget: *const Budget) {
         // SAFETY: the pointer came from `Arc::into_raw` below; V8 drops its handle once,
@@ -319,5 +327,38 @@ mod tests {
         let budget = Budget::new(usize::MAX);
         assert!(budget.reserve(1000));
         assert!(!budget.reserve(usize::MAX));
+    }
+
+    /// `malloc` puts a buffer of 512 bytes and one of 520 on the same page. So whoever fills pages with the first and keeps
+    /// one of the second in each has made what lies between.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn a_buffer_counts_with_those_that_lie_on_its_page() {
+        assert!(malloc::install());
+        for keeps_uninitialized in [false, true] {
+            let account = Arc::new(Account::of(1));
+            let budget = Budget::of(account.clone(), 1 << 20);
+            // SAFETY: takes any size.
+            let zeroed = |size| unsafe { libc::calloc(size, 1) };
+            // SAFETY: as above.
+            let uninitialized = |size| unsafe { libc::malloc(size) };
+            let made = || holes::Past::default().made(&[(1, &account.holes)])[0].by_tenant;
+
+            let filled = [(); 100].map(|()| budget.allocate(512, zeroed));
+            let kept = if keeps_uninitialized {
+                budget.allocate(520, uninitialized)
+            } else {
+                budget.allocate(520, zeroed)
+            };
+            assert_eq!(made(), 0);
+            for block in filled {
+                // SAFETY: it came from there, and nothing uses it.
+                unsafe { budget.free(block, 512) };
+            }
+            assert!(made() >= 100 * 512, "{}", made());
+            // SAFETY: as above.
+            unsafe { budget.free(kept, 520) };
+            assert_eq!((account.holes.held(), budget.used()), (0, 0));
+        }
     }
 }

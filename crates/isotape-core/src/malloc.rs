@@ -1406,7 +1406,7 @@ mod tests {
                 let blocks = take(size);
                 assert_holds(account, size);
                 give(blocks);
-                assert_holds_none(&account, size);
+                assert_holds_none(account, size);
             });
             // On a thread of V8, while it runs.
             as_program(|account| {
@@ -1421,7 +1421,7 @@ mod tests {
                     send.send(blocks).unwrap();
                     other.join().unwrap();
                 });
-                assert_holds_none(&account, size);
+                assert_holds_none(account, size);
             });
             // After it has ended, by nobody and by another program.
             let (blocks, account) = as_program(|_| take(size));
@@ -1442,7 +1442,7 @@ mod tests {
                     assert_holds(account, size);
                 }
                 give(blocks);
-                assert_holds_none(&account, size);
+                assert_holds_none(account, size);
             });
             // And by another program: then they are its own.
             let (blocks, account) = as_program(|_| take(size));
