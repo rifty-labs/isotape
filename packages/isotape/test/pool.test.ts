@@ -862,7 +862,9 @@ test("texts of runs that are cancelled in the middle of a write do not pile up",
   const next = () => {
     controller?.abort();
     controller = new AbortController();
-    results.push(run("a", { code: `export default ${results.length}; //${"x".repeat(5 << 20)}`, signal: controller.signal }));
+    // The cancel goes out after the start, so a program that ends by itself could be faster.
+    const program = results.length < 6 ? "for (;;);" : "export default 1;";
+    results.push(run("a", { code: `${program} //${results.length}${"x".repeat(5 << 20)}`, signal: controller.signal }));
   };
   // Such as a hook of the service that Node calls while the pipe is given something.
   let writes = 0;
