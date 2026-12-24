@@ -1,6 +1,8 @@
 //! What is measured. A scenario is plain data: it goes to every engine as one line of JSON, so
 //! an engine may be written in any language.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -51,12 +53,18 @@ pub enum Measure {
     /// One run in an engine that has run before: from handing over the program to holding its
     /// result, with the isolate made, and gone again.
     Run,
+    /// The same, but each run begins [`PAUSE`] after the last one has given its result. The harness waits, so an engine does
+    /// what it does for `Run`.
+    RunAfterPause,
     /// The time of one operation among `count` in a run: a run of the program less a run of
     /// `without`, the same program that does none, divided by `count`.
     PerOperation { count: u32, without: Program },
     /// From starting the engine's process to holding the result of its first run.
     NewProcess,
 }
+
+/// Long enough for what an engine still does when a run has ended: taking its isolate down, and making the next one.
+pub const PAUSE: Duration = Duration::from_millis(10);
 
 /// Stored once per process, `len` bytes for each `Uint8Array` a program finds: those of the first are
 /// all 1, of the second 2, and so on. The program may write to them, and no other run sees that.
@@ -124,8 +132,14 @@ pub fn all() -> Vec<Scenario> {
         shared,
     };
 
-    vec![
+    let mut all = vec![
         run("empty", "fresh isolate, empty program", "", "null"),
+        after_pause(run(
+            "empty-after-pause",
+            "fresh isolate, empty program",
+            "",
+            "null",
+        )),
         Scenario {
             snapshot: Some(include_str!("../scenarios/runtime.js").into()),
             ..run(
@@ -141,6 +155,12 @@ pub fn all() -> Vec<Scenario> {
             &function,
             include_str!("../scenarios/price-order.result.json"),
         ),
+        after_pause(run(
+            "function-after-pause",
+            "small customer function on an input",
+            &function,
+            include_str!("../scenarios/price-order.result.json"),
+        )),
         Scenario {
             is_known: true,
             ..run(
@@ -187,7 +207,33 @@ pub fn all() -> Vec<Scenario> {
             measure: Measure::NewProcess,
             ..run("first-run", "first run in a new process", "1 + 1", "2")
         },
-    ]
+    ];
+    for scenario in &mut all {
+        scenario.title += &who_is_ready(scenario);
+    }
+    all
+}
+
+fn after_pause(run: Scenario) -> Scenario {
+    Scenario {
+        measure: Measure::RunAfterPause,
+        ..run
+    }
+}
+
+/// Who has an isolate ready when a run comes. isotape's worker makes one ahead, and the table is read without the README.
+fn who_is_ready(scenario: &Scenario) -> String {
+    match scenario.measure {
+        Measure::RunAfterPause => format!(
+            ", {} ms after the last run; \"to its result\" and \"from Node\" have made their isolate before",
+            PAUSE.as_millis()
+        ),
+        // It makes none for a snapshot, nor before the first run.
+        Measure::NewProcess => String::new(),
+        _ if scenario.snapshot.is_some() => String::new(),
+        Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
+        Measure::PerOperation { .. } => "; \"from Node\" can come out too small or too large (#242)".into(),
+    }
 }
 
 /// Of an expression. An empty one stands for a program that does nothing.
