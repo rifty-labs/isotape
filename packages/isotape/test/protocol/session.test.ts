@@ -187,6 +187,11 @@ test("a thread that goes on after the end of its run comes back once, and nobody
   const { session, start } = open();
   const [first, second] = [start(), start()];
   refuses(open().session, "unknown-run", back(1));
+  // Of a run that goes on, and of one that has ended as it should.
+  const [going, over] = [open(), open()];
+  refuses(going.session, "unknown-run", back(going.start()));
+  const run = over.start();
+  refuses(over.session, "unknown-run", ended(run, ok), back(run));
   assert.ok(session.cancel(first));
   const [end] = receive(session, ended(first, cancelled, 0, 0, true));
   assert.ok(end!.type === "ended" && end.stays && !end.truncated);
@@ -199,11 +204,11 @@ test("a thread that goes on after the end of its run comes back once, and nobody
 
   const next = open();
   next.session.lastRun = 6;
-  const run = next.start();
-  receive(next.session, ended(run, hex("02 01"), 0, 0, true), back(run));
+  const late = next.start();
+  receive(next.session, ended(late, hex("02 01"), 0, 0, true), back(late));
   next.session.lastRun = 6;
-  assert.equal(next.start(), run);
-  refuses(next.session, "unknown-run", back(run));
+  assert.equal(next.start(), late);
+  refuses(next.session, "unknown-run", back(late));
 });
 
 test("only a program that was told to stop goes on after its end, and `back` is empty", () => {

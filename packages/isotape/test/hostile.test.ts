@@ -16,7 +16,7 @@ import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
-import { until } from "./processes.ts";
+import { needsStarter, starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -470,6 +470,49 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
         assert.ok(why === "stays" || since.every((at) => at === Infinity));
       });
     }
+  }
+}
+
+// The starter ends such a process, or should.
+for (const attack of ["worn out", "goes on"]) {
+  for (const how of ["dead", "silent"]) {
+    test(`a starter that is ${how} ends a process as well whose program ${attack === "goes on" ? attack : "wore it out"}`, { ...time, ...needsStarter }, async (t) => {
+      const pool = new Pool(readPoolOptions({ maxProcesses: 2, maxRuns: 3, maxRunsPerTenant: 2 }), starterOf(attack));
+      const all = () => [...pool.state.processes];
+      t.after(async () => {
+        const closed = pool.close(true);
+        for (const process of all()) process.end();
+        await closed;
+        assert.deepEqual(seen.wrong, []);
+      });
+      const seen = watchSteps(t);
+      const run = (tenant: string) => pool.run(request({ tenant, limits: { wallMs: 100_000 } }));
+      const first = run("a");
+      if (attack === "worn out") await until(() => all()[0]!.isLeaving);
+      else assert.equal((await first).status, "limit");
+      const second = run("a");
+      await until(() => all().every(({ isReady, runs }) => isReady && [...runs].every(({ start }) => start?.sent)));
+      const old = all();
+      const [starter] = starters();
+      if (how === "silent") {
+        process.kill(starter!, "SIGSTOP");
+        t.after(() => starters().includes(starter!) && process.kill(starter!, "SIGKILL"));
+        // An order that it never follows. A run could get the spare process, a setup always needs a new one.
+        const other = assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), { code: "ISOTAPE_WORKER_START_FAILED" });
+        const now = performance.now.bind(performance);
+        t.mock.method(performance, "now", () => now() + 31_000);
+        await other;
+      } else process.kill(starter!, "SIGKILL");
+      assert.equal((await second).status, "lost");
+      if (attack === "worn out") assert.equal((await first).status, "lost");
+      await until(() => old.every((process) => !pool.state.processes.has(process)));
+      assert.equal(pool.state.turns.tenants.size, 0, "no place is taken any more");
+      // Both places of the tenant are free, with a new starter.
+      void run("a").catch(() => {});
+      void run("a").catch(() => {});
+      await until(() => all().length > 0 && all().every(({ isReady }) => isReady));
+      assert.notEqual(starters()[0], starter);
+    });
   }
 }
 
