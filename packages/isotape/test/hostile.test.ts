@@ -185,6 +185,24 @@ test("a process that does not end its run is ended 10 seconds after the wall lim
   }
 });
 
+test("a run may wait in the worker for one that came before it, and that does not end the process", time, async (t) => {
+  const { worker, run: first, early, late, gone } = lone(t, "endless", { limits: { wallMs: 60_000 } });
+  const second = new Run(request({ limits: { wallMs: 5_000 } }), 1);
+  second.process = worker;
+  worker.start(second);
+  await until(() => first.deadline !== Infinity && second.deadline !== Infinity);
+  // The heap can be full until the first is gone, 60 seconds and what it takes to stop it.
+  early(68_000);
+  assert.ok(second.deadline > first.deadline);
+  // But it does not wait for ever.
+  worker.cancel(first);
+  assert.ok(second.deadline <= performance.now() + 25_000);
+  late(10_100);
+  assert.equal((await second.result).status, "lost");
+  await first.result;
+  await gone;
+});
+
 /** The process of a setup is trusted, but V8 in it may fail in any way. */
 test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
   const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });

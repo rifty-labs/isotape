@@ -85,7 +85,8 @@ export function heapOf({ request }: Work): number {
 
 /**
  * When it is idle, but for a few seconds: each of its runs has reached its wall limit then, or was cancelled or
- * has ended already, or the process is ended.
+ * has ended already, or the process is ended. Later if a run had to wait in the worker for others: this only
+ * compares processes.
  */
 export function busyUntil({ runs, leavingSince }: Place): number {
   let until = 0;

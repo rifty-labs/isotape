@@ -136,13 +136,17 @@ export function broken(pool: Pool): string[] {
     for (const one of held.keys()) must(one.holders.has(process), "a process has a state or shared bytes nobody knows of");
     if (wasEnded) continue;
     // From here on for those that go on.
+    let begins = now;
     for (const run of own) {
       // One that is settled and stays has an answer that the worker has not taken.
       must(!run.settled || run.unsent > 0, "a settled run keeps its place for nothing");
       must(neededBy(run).every((one) => held.has(one)), "a run is in a process that does not have what it needs");
       if (!isReady) continue;
       const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
-      must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
+      // In the worker it can wait for those before it.
+      const since = run.settled || run.cancelled ? now : begins;
+      must(run.deadline <= since + left + LATE_MS, "nothing ends the process in time if a run does not end");
+      begins = Math.max(begins, run.deadline);
     }
     const owed = own.filter(({ settled }) => !settled).map(({ id }) => id);
     must(session.runs.length === owed.length, "the session has other runs");

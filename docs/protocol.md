@@ -110,8 +110,11 @@ until `ended` has arrived, and lets runs wait that do not fit. In the worker a s
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
-the order of the `start` messages, so a run waits only for runs that had ended before its own `start` was read. A
-`cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
+the order of the `start` messages, so a run waits only for runs whose `start` came before its own. Mostly those had
+ended by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
+state also waits for what the pages of that state waste. Neither is known to the service, so a run can wait until the
+last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
+the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
 ends loudly.
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
@@ -155,11 +158,12 @@ read.
 program may have been there. The worker ends loudly if a `prepare` comes after anything but `hello`, or anything
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
-**A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape, for V8 and how it was built, and for the native functions a state can refer to; and two numbers of 8
-bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+**A state** is 48 bytes of isotape's, then V8's. The 48 are the 8 bytes `isotape\0`; 8 that stand for the version
+of isotape and of this format, for V8 and how it was built, and for the native functions a state can refer to; and four
+numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, and the addresses
+that takes. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
-bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
+bytes or gives them out. The 48 bytes find a mistake, such as a worker that was replaced while the service ran. They
 are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
@@ -316,7 +320,7 @@ On top of that:
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
 - **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
   that goes along. Both only up to 4096 bytes.
-- **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
+- **A state**, in the setup's process: V8's own bytes → one buffer with the 48 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
   for each isolate.

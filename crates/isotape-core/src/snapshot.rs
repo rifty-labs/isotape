@@ -33,6 +33,9 @@ pub struct Snapshot {
 /// of 8 bytes. V8 wants its own part aligned, so this is a multiple of 16.
 const HEAD: usize = 48;
 
+/// Another number for each change of what stands there. A service can be updated while it runs.
+const FORMAT: &str = "2";
+
 /// What a state takes in every run before the program starts.
 #[derive(Clone, Copy)]
 struct Needs {
@@ -288,6 +291,10 @@ const START_ROOM: usize = 2 * MIB;
 /// Stands for what a state depends on: the format, V8 and how it was built, and the native functions it
 /// refers to by their place in a list. When a service is updated while it runs, its next process may be another program.
 fn build(names: &[&str]) -> [u8; 16] {
+    build_with(FORMAT, names)
+}
+
+fn build_with(format: &str, names: &[&str]) -> [u8; 16] {
     let mut mark = *b"isotape\0\0\0\0\0\0\0\0\0";
     // The one way in which our builds of V8 differ. Its version does not tell.
     let pointers = if cfg!(feature = "ptrcomp") {
@@ -295,7 +302,8 @@ fn build(names: &[&str]) -> [u8; 16] {
     } else {
         ""
     };
-    let texts = [env!("CARGO_PKG_VERSION"), v8::V8::get_version(), pointers];
+    let version = env!("CARGO_PKG_VERSION");
+    let texts = [version, format, v8::V8::get_version(), pointers];
     // FNV-1a.
     let hash = texts
         .into_iter()
@@ -341,6 +349,12 @@ mod tests {
         others.swap(0, 1);
         assert_ne!(build(&others), build(&ours));
         assert_ne!(build(&ours[1..]), build(&ours));
+    }
+
+    #[test]
+    fn the_mark_of_a_build_changes_with_the_format() {
+        let names = ops::names();
+        assert_ne!(build_with("1", &names), build(&names));
     }
 
     /// The first guess is enough for every state tried, so this test makes it smaller. The state is

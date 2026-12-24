@@ -248,12 +248,12 @@ export class WorkerProcess implements ChildOwner, Place {
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
       this.#releaseTexts(run);
-      if (hasAll) return this.#setDeadline(run);
+      if (hasAll) return this.#setDeadlines();
       // These can be large, and that they had to go first was a part of the wait.
       run.startedAt = performance.now();
-      this.#moved([run]);
+      this.#moved();
     });
-    this.#setDeadline(run);
+    this.#setDeadlines();
     if (!this.#awake) this.#child.keepsService(true);
     this.#awake = true;
   }
@@ -284,7 +284,7 @@ export class WorkerProcess implements ChildOwner, Place {
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
     this.#child.outbox.send(frames, [run.start]);
-    this.#moved([run]);
+    this.#moved();
   }
 
   /** It is to be forgotten here. No message that names it is on its way. */
@@ -317,17 +317,29 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   /** After each change of `startedAt` or `stoppedAt` in a run that stays: the process is idle at another time. */
-  #moved(runs: Iterable<Run>): void {
-    for (const run of runs) this.#setDeadline(run);
+  #moved(): void {
+    this.#setDeadlines();
     this.#owner.moved();
   }
 
-  /** Again after each step of the run. A worker that reads slowly must not put it off. */
-  #setDeadline(run: Run): void {
-    if (!this.#child.isReady) return;
-    const { cancelled, settled, start, request } = run;
-    const time = cancelled || settled ? 0 : request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
-    run.deadline = Math.min(run.deadline, performance.now() + time + LATE_MS);
+  /**
+   * Again after each step of a run. A worker that reads slowly must not put it off.
+   *
+   * The worker does not say when a run begins. It can wait there for those that came before it, until the last of them is
+   * gone: docs/protocol.md, "Heap".
+   */
+  #setDeadlines(): void {
+    if (!this.#child.isReady || this.#child.isEnding) return;
+    const now = performance.now();
+    // The latest that those before it are gone.
+    let begins = now;
+    for (const run of this.#runs.values()) {
+      const { cancelled, settled, start, request } = run;
+      const isStopped = cancelled || settled;
+      const time = request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
+      run.deadline = Math.min(run.deadline, (isStopped ? now : begins + time) + LATE_MS);
+      begins = Math.max(begins, run.deadline);
+    }
   }
 
   #tenant(name: string): number {
@@ -418,7 +430,7 @@ export class WorkerProcess implements ChildOwner, Place {
     const now = performance.now();
     this.since = now;
     for (const run of this.#runs.values()) run.startedAt = now;
-    this.#moved(this.#runs.values());
+    this.#moved();
   }
 
   message(message: WorkMessage): void {
@@ -466,7 +478,7 @@ export class WorkerProcess implements ChildOwner, Place {
       return;
     }
     if (run.unsent === 0) return this.#free(run);
-    this.#moved([run]);
+    this.#moved();
   }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
@@ -532,6 +544,8 @@ export class WorkerProcess implements ChildOwner, Place {
   #free(run: Run): void {
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
+    // Those after it wait for one less.
+    this.#setDeadlines();
     if (this.idle) {
       this.idleSince = performance.now();
       this.isNew = false;
