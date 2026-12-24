@@ -423,10 +423,10 @@ call open and wait for the time to run out. Do not bill anybody on them.
   quick. And one that was called but had not begun is named.
 - `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
   others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
-  then the same in words. `out-of-memory` is also a program
-  that took too much working memory. One that filled its heap can be behind the first and the last. No text of a program is
-  in it. But a program that broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not
-  plain ASCII becomes `?`.
+  then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
+  the process together, and then the program may have held little itself. One that filled its memory can be behind
+  the first and the last. No text of a program is in the line. But a program that broke V8 can write a line of
+  its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 
 ## Limits
 

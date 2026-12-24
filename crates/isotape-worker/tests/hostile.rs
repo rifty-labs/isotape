@@ -60,8 +60,8 @@ const OUT_OF_MEMORY: &[&str] = &["out-of-memory: "];
 const ARRAY_TOO_LONG: &[&str] = &["array-too-long: "];
 const STACK_FULL: &[&str] = &["stack-full: "];
 const DID_NOT_STOP: &[&str] = &["did-not-stop: "];
-/// For a program that is told to stop at its heap limit and goes on filling the heap, in a function of
-/// V8's own. It depends on the machine what is over first: the memory, or its time to stop.
+/// For a program that is told to stop at a limit of memory and goes on taking it, in a function of V8's
+/// own. It depends on the machine what is over first: the memory, or its time to stop.
 const FULL_OR_LATE: &[&str] = &["out-of-memory: ", "did-not-stop: "];
 
 #[track_caller]
@@ -331,7 +331,7 @@ fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
     lost(LONG, "'a'.repeat(2 ** 28).split('')", ARRAY_TOO_LONG).assert_limit("memory");
     // This one does not get that far: V8 keeps the list outside the heap first, and may not take so much.
     let source = "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')";
-    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
+    lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
 }
 
 /// V8 follows exported names from module to module, and to other names of the same module, without
@@ -539,10 +539,14 @@ fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
 /// the ceiling the parser takes 1 GiB here, and small functions can be made that take many more.
 #[test]
 fn a_call_that_takes_far_too_much_outside_the_heap_loses_the_program_and_not_its_neighbours() {
+    // In small steps, past both marks.
     for source in [
-        // In small steps, past both marks.
         "new Function('return [' + '{ a: 1 },'.repeat(6e6) + ']')",
         "const n = 1e7; JSON.parse('['.repeat(n) + ']'.repeat(n))",
+    ] {
+        lost_job(&outside_the_heap(source), FULL_OR_LATE).assert_limit("memory");
+    }
+    for source in [
         // Done before the second is over in which a program has to stop: only the ceiling sees it.
         "'\\u1e9b\\u0323'.repeat(1 << 25).normalize('NFKD').length",
         // In one step, from almost nothing past the ceiling.
