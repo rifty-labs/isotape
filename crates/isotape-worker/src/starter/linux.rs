@@ -13,8 +13,8 @@ pub fn most_memory() -> Option<u64> {
 }
 
 /// Whether the system has less memory than it would like.
-pub fn is_short_of_memory(_: Option<&Path>) -> bool {
-    false
+pub fn is_short_of_memory(_: Option<&Path>) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// The bytes a process has.

@@ -744,6 +744,15 @@ fn a_worker_that_had_ended_by_itself_did_not_end_for_its_memory() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn a_level_that_nobody_says_ends_it() {
+    let mut starter = Starter::with(YES, &["0", "/nowhere/level"]);
+    let worker = starter.start(1);
+    worker.wait_for_end();
+    starter.assert_refuses("does not say whether it is short of memory: No such file");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn a_socket_that_closes_while_it_speaks_is_said_as_one_that_closes_while_it_waits() {
     let mut starter = Starter::new(YES);
     let id = starter.process.id() as libc::pid_t;
@@ -767,7 +776,10 @@ fn a_bound_for_memory_that_it_cannot_keep_ends_it() {
         "nobody looks at the memory of workers on this system yet",
     )];
     for (text, why) in cases {
-        Starter::with(YES, &[text]).assert_refuses(why);
+        let mut starter = Starter::with(YES, &[text]);
+        // One that takes it ends too, and not for this reason.
+        starter.orders = None;
+        starter.assert_refuses(why);
     }
 }
 

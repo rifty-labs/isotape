@@ -15,31 +15,35 @@ const LEVEL: &CStr = c"kern.memorystatus_vm_pressure_level";
 
 /// The bytes a worker may have while the machine is short of memory: half of what it has. None if nobody looks.
 pub fn most_memory() -> Option<u64> {
-    let Some(bytes) = number::<u64>(c"hw.memsize") else {
-        end("macOS does not say how much memory the machine has");
-    };
+    let bytes: u64 = number(c"hw.memsize").unwrap_or_else(|error| {
+        end(&format!(
+            "macOS does not say how much memory the machine has: {error}"
+        ))
+    });
     // Or no worker would have a bound, and nobody would hear of it.
     if let Err(error) = memory_of(std::process::id()) {
         end(&format!(
             "macOS does not say how much memory a process has: {error}"
         ));
     }
-    if number::<c_int>(LEVEL).is_none() {
-        end("macOS does not say whether it is short of memory");
+    if let Err(error) = is_short_of_memory(None) {
+        end(&format!(
+            "macOS does not say whether it is short of memory: {error}"
+        ));
     }
     Some(bytes / 2)
 }
 
 /// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.
-/// `stand_in` is a file with the level, for tests. No answer counts as a yes.
-pub fn is_short_of_memory(stand_in: Option<&Path>) -> bool {
-    let level = match stand_in {
-        None => number::<c_int>(LEVEL),
-        Some(file) => fs::read_to_string(file)
-            .ok()
-            .and_then(|text| text.parse().ok()),
+/// `stand_in` is a file with the level, for tests.
+pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
+    let level: c_int = match stand_in {
+        None => number(LEVEL)?,
+        Some(file) => fs::read_to_string(file)?
+            .parse()
+            .map_err(io::Error::other)?,
     };
-    level != Some(1)
+    Ok(level != 1)
 }
 
 /// Those the system's numbers are made of. All bytes make one.
@@ -48,7 +52,7 @@ impl Integer for u64 {}
 impl Integer for c_int {}
 
 /// A number of the system's that every program may read.
-fn number<T: Integer>(name: &CStr) -> Option<T> {
+fn number<T: Integer>(name: &CStr) -> io::Result<T> {
     let mut value = T::default();
     let mut size = size_of::<T>();
     // SAFETY: the kernel writes at most `size` bytes, which is the size of `value`, and all bytes make an integer.
@@ -61,7 +65,13 @@ fn number<T: Integer>(name: &CStr) -> Option<T> {
             0,
         )
     };
-    (result == 0 && size == size_of::<T>()).then_some(value)
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size != size_of::<T>() {
+        return Err(io::Error::other("the number has another size"));
+    }
+    Ok(value)
 }
 
 /// The bytes a process has. One that has ended and was not looked at still has some.
@@ -80,5 +90,24 @@ pub fn memory_of(process: u32) -> io::Result<u64> {
             return Err(io::Error::last_os_error());
         }
         Ok(about.ri_phys_footprint.max(about.ri_resident_size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    #[test]
+    fn a_worker_may_have_half_of_the_machine() {
+        let said = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .unwrap();
+        let bytes: u64 = String::from_utf8(said.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(super::most_memory(), Some(bytes / 2));
     }
 }

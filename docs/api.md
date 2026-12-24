@@ -820,8 +820,9 @@ next `input`.
   `maxRunsPerTenant` and the limits to make it rare. As an estimate, add up for each run its `heapMiB`, its `buffersMiB` and
   the `byteLength` of each handle it uses, each handle once more for the process, and the rest of what a process takes, see
   [memory to plan for](#isotape). That is no guarantee: buffers that a program has let go can leave memory behind that no
-  limit counts yet, several times its limits ([#57](https://github.com/rifty-labs/isotape/issues/57)). If no tenant may
-  cost the others their runs in this way, use the default placement.
+  limit counts yet, several times its limits ([#57](https://github.com/rifty-labs/isotape/issues/57)). In the
+  default placement a tenant can lose its process too when another one has filled the machine, but only if its own runs
+  alone seem to have more than half.
 - One small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.
@@ -849,9 +850,10 @@ network, new programs, reading or signalling other processes. It is weaker in th
   It runs no program and reads nothing a program has written. On Linux it is locked as far as its work allows.
 - **Memory of a process that is out of control.** The starter looks at the memory of each worker four times a second,
   but not while your service stands still with many starts under way. It ends one that has more than half of what the
-  machine has, if macOS also reports that the machine is short of memory. The runs in it resolve `'lost'`, and the reason
-  says "It was out of control". This is a last resort, not a limit to plan with: use [`limits`](#limits) for that, and see
-  [Placement](#placement) for honest runs that have much together. Until macOS reports it, a process can have more, and
+  machine has, if macOS also reports that the machine is short of memory. The runs in it resolve `'lost'`, a
+  `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says "It was out of control". This is a last resort, not a
+  limit to plan with: use [`limits`](#limits) for that, and see [Placement](#placement) for honest runs that have much
+  together. Until macOS reports it, a process can have more, and
   many processes together can have more than the machine has. On Linux nobody looks yet: there only a limit of the
   container holds, if you set one.
 - **Code that has broken out of V8 can hide memory from this.** No program inside V8 can. But code that runs natively in

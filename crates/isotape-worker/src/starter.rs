@@ -206,9 +206,13 @@ impl Starter {
                     ));
                 }
             };
-            if self.most_memory.is_some_and(|most| bytes > most)
-                && system::is_short_of_memory(self.level.as_deref())
-            {
+            if self.most_memory.is_none_or(|most| bytes <= most) {
+                continue;
+            }
+            let is_short = system::is_short_of_memory(self.level.as_deref()).map_err(|error| {
+                format!("the system does not say whether it is short of memory: {error}")
+            })?;
+            if is_short {
                 kill(worker);
                 self.out_of_control.insert(number, bytes);
             }
