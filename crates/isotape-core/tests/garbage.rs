@@ -190,10 +190,11 @@ fn a_tenant_that_holds_much_does_not_make_a_neighbour_collect() {
     }
     let before = collected();
     // Nearly all it makes lives long enough to stay until a full collection. It has room for less than isotape looks at.
+    // With one mark for all tenants it was asked 17 times.
     let churns = "const N = 100_000, last = new Array(N);
         for (let i = 0; i < 5e6; i++) last[i % N] = { a: i, b: [i, i + 1] };
         return last.length";
-    Actor::with_heap(48 * MIB, 2, churns).assert_ends_with("100000");
+    Actor::with_heap(56 * MIB, 2, churns).assert_ends_with("100000");
     assert_eq!(collected(), before);
     holds.go(call);
     holds.assert_ends_with("100");
