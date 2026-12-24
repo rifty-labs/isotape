@@ -247,7 +247,9 @@ In both placements a program cannot:
 
 - run in your service's process, or crash it;
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
-  release) and the shared bytes you give it;
+  release) and the shared bytes you give it. The process around it can take more memory, and isotape
+  [does not bound that yet](docs/api.md#limits): for hostile code, give your service a memory limit of its own, such as
+  that of a container;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
@@ -259,7 +261,7 @@ What a serious bug in V8 could still do depends on the placement. [Such bugs are
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | not directly, but [the limits no longer hold](#when-v8-has-a-hole): it can use up the processor time and memory of the machine, and on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
+| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
@@ -284,9 +286,9 @@ That is why V8 is not the only barrier. Behind it stand two more:
 - **A process for each tenant**, with `'process-per-tenant'`. A program that breaks out of V8 is then in a process that
   runs nothing of any other tenant. It has that tenant's own runs, and can call the functions you gave them.
 - **A lock on system calls**, in both placements. Whoever has taken over the process still cannot open files or network
-  connections, or start programs. But the limits of a run no longer hold for them. Until the process ends they can use
-  processor time and memory, call the functions you gave the programs, and look for a hole in the operating system.
-  isotape checks what such a process sends to your service. [On macOS](docs/api.md#macos) this lock is weaker.
+  connections, or start programs. But isotape's limits on memory and processor time no longer hold for them. Until the
+  process ends they can use up both, call the functions you gave the programs, and look for a hole in the operating
+  system. isotape checks what such a process sends to your service. [On macOS](docs/api.md#macos) this lock is weaker.
 
 **With `'shared-process'` the first one is missing.** The lock still guards your service and your machine, but between
 one tenant and the next there is only V8, with the holes that are open in it that day. Do not choose it for code of
