@@ -36,3 +36,26 @@ on the same mechanism, and nothing else lets a process that is not an app lock i
 no OS sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file and a
 socket are refused and that threads still work, and refuses to run, by name, if not. A break in any other rule
 only our tests on that version show, so each new macOS needs a run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
+
+## 2026-12-24 A small process starts the workers
+
+Manager, on measurements of issue 67. While a process starts another, the system copies the tables
+of its memory, and Node's event loop stands still for that: the larger the service, the longer. So
+each `Isotape` has a starter, a mode of `isotape-worker`, which hands the pipes of each worker to
+the service. It is the parent of all workers, so they all end with it. A native addon for Node would
+do the same without a process of its own, but would put code of ours that can crash into the
+service, and need a build for each version of Node. Cost: one more small process for each `Isotape`;
+one crash that ends all its workers, where `spawn` had none; and a dependence on how Node passes a
+socket between processes, which it documents for two Node processes only.
+
+Its lock names what is refused, where that of a worker names what is allowed. Whatever a process
+starts under seccomp inherits the filter, and a list of what is allowed would have to hold all that
+the kernel, the loader and the C library of any machine do while a program starts: one call more,
+and no worker starts there. Refused are the calls for the network, for changing files
+by name, for tracing and signalling other processes, for namespaces, mounts and other users, and
+those by which root changes the machine; docs/protocol.md has the list, and what is known to stay open. Cost: a call that a later
+kernel adds is allowed until somebody adds it here, and each system call of a worker goes through
+both lists. No guest and no byte of one is ever under this list alone: a worker reads nothing before
+its own is on.
+
+On macOS `spawn` stays until the part for it is built.

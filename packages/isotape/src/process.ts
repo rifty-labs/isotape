@@ -9,6 +9,7 @@ import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
 import type { Spare } from "./spare.ts";
+import type { Starter } from "./starter.ts";
 
 /** Source texts a process keeps: this much for each tenant and in all, each counted with at least so much on top. */
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
@@ -135,10 +136,10 @@ export class WorkerProcess implements ChildOwner, Place {
   #awake = true;
 
   /** It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. */
-  constructor(binary: string, shared: boolean, domain: string, owner: Owner, spare?: Spare) {
+  constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare) {
     this.domain = domain;
     this.#owner = owner;
-    this.#child = spare?.giveTo(this) ?? new Child(binary, shared ? "all" : "one", this);
+    this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
   }
 
   launch(): void {
@@ -581,7 +582,7 @@ export class WorkerProcess implements ChildOwner, Place {
   gone(reason: string): void {
     for (const run of this.#runs.values()) {
       if (!run.settled) {
-        if (this.#child.began) run.lose(this.#given === 1, reason);
+        if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
         else run.reject(this.#child.refusal(reason));
       }

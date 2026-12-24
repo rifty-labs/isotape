@@ -1,25 +1,33 @@
 /** What a run costs, as docs/api.md counts it: messages, and what a process is sent once. Real worker, real pipe. */
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { hash } from "node:crypto";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { Socket } from "node:net";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { ObjectIds } from "../src/process.ts";
+import { HAS_STARTER } from "../src/starter.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { needsStarter, until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
 
-/** Notes every message both ways, and each write to a pipe. For one process at a time. */
+/** The processes this one starts itself: the system stops the event loop for that. */
+const spawned: ChildProcess[] = [];
+const onSpawn = (message: unknown) => void spawned.push((message as { process: ChildProcess }).process);
+subscribe("child_process", onSpawn);
+after(() => unsubscribe("child_process", onSpawn));
+
+/** Notes every message both ways, and each write to a pipe of a worker. For one worker at a time. */
 function watch(t: TestContext) {
   const seen = { sent: [] as string[], received: [] as string[], writes: 0, tenants: [] as number[] };
   const [toWorker, toService] = [new FrameReader(), new FrameReader()];
-  // The test runner reads this process's `stdout`, which is a pipe too.
   const note = (chunks: { chunk: Buffer }[]) => {
     seen.writes++;
     for (const { chunk } of chunks) {
@@ -29,14 +37,16 @@ function watch(t: TestContext) {
       });
     }
   };
+  // The test runner reads this process's `stdout`, which is a pipe too. And the starter gets its orders by one.
+  const isOther = (socket: Socket) => socket === process.stdout || (HAS_STARTER && spawned.some(({ stdin }) => stdin === socket));
   const prototype = Socket.prototype as Required<Socket>;
   const { _write, _writev } = prototype;
   t.mock.method(prototype, "_write", function (this: Socket, chunk: Buffer, ...rest: [never, never]) {
-    if (this !== process.stdout) note([{ chunk }]);
+    if (!isOther(this)) note([{ chunk }]);
     return _write.call(this, chunk, ...rest);
   });
   t.mock.method(prototype, "_writev", function (this: Socket, chunks: { chunk: Buffer }[], ...rest: [never]) {
-    if (this !== process.stdout) note(chunks);
+    if (!isOther(this)) note(chunks);
     return _writev.call(this, chunks as never, ...rest);
   });
   const { receive } = Session.prototype;
@@ -63,6 +73,47 @@ async function spareGreets(take: ReturnType<typeof watch>): Promise<void> {
   });
   assert.deepEqual(all, { sent: ["hello"], received: ["hello"], writes: 1 });
 }
+
+test("a worker costs the service one order, and only the first one a process that it starts itself", { ...time, ...needsStarter }, async (t) => {
+  const { isotape, run } = open(t);
+  const before = spawned.length;
+  const orders: Buffer[] = [];
+  const prototype = Socket.prototype as Required<Socket>;
+  const { _write } = prototype;
+  t.mock.method(prototype, "_write", function (this: Socket, chunk: Buffer, ...rest: [never, never]) {
+    if (this === spawned.at(-1)?.stdin) orders.push(Buffer.from(chunk));
+    return _write.call(this, chunk, ...rest);
+  });
+  const take = () => orders.splice(0).map((order) => [order.length, order.readUInt32LE(0), order.readUInt32LE(4)]);
+  await isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  // Its end is one more. The numbers go up, so no order means another worker than the one it was given for.
+  assert.deepEqual(take(), [[8, 1, 1], [8, 0, 1]]);
+  await run("a");
+  await until(() => orders.length === 2);
+  assert.deepEqual(take(), [[8, 1, 2], [8, 2, 3]], "the second stands ready for the next tenant");
+  await run("a");
+  assert.deepEqual(take(), [], "a run in a process that is there costs none");
+  assert.equal(spawned.length, before + 1);
+});
+
+test("a run in a process that is there changes only of its output whether it keeps the service", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const seen: string[] = [];
+  const { channel } = spawned.at(-1)!;
+  for (const [of, object] of Object.entries({ socket: Socket.prototype, process: ChildProcess.prototype, channel })) {
+    for (const name of ["ref", "unref"] as const) {
+      if (object === undefined || object === null) continue;
+      const before = object[name] as () => never;
+      t.mock.method(object as Socket, name, function (this: Socket) {
+        seen.push(`${of} ${name}`);
+        return before.call(this);
+      });
+    }
+  }
+  await run("a");
+  assert.deepEqual(seen, ["socket ref", "socket unref"]);
+});
 
 test("a run is one message there and one back, in one write", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1 });

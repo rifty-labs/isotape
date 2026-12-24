@@ -48,6 +48,20 @@ pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unav
 
 /// See [`crate::lock_down`].
 pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<(), Unavailable> {
+    // SAFETY: the contract is the same.
+    unsafe { lock(false) }
+}
+
+/// See [`crate::lock_starter`].
+pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
+    // SAFETY: the contract is the same.
+    unsafe { lock(true) }
+}
+
+/// # Safety
+///
+/// See [`crate::lock_down`].
+unsafe fn lock(is_starter: bool) -> Result<(), Unavailable> {
     let failed = |what| move |error| Unavailable::Setting { what, error };
 
     // Through the thread that asks for it the kernel ties the process to its parent, below.
@@ -63,14 +77,24 @@ pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<(), Unavailable> {
 
     // No core dump, and nothing to read for other processes of the same user.
     set(libc::PR_SET_DUMPABLE, 0).map_err(failed("PR_SET_DUMPABLE"))?;
-    set(libc::PR_SET_PDEATHSIG, libc::SIGKILL).map_err(failed("PR_SET_PDEATHSIG"))?;
+    // The starter has to end its workers before it ends, and learns from its orders when to.
+    if !is_starter {
+        set(libc::PR_SET_PDEATHSIG, libc::SIGKILL).map_err(failed("PR_SET_PDEATHSIG"))?;
+    }
 
     // Needs a file, so it comes before the filter.
     let environment = environment().map_err(Unavailable::Proc)?;
 
-    report::install().map_err(failed("a handler for SIGSYS"))?;
+    // The filter of the starter answers with errors, and sends no signal.
+    if !is_starter {
+        report::install().map_err(failed("a handler for SIGSYS"))?;
+    }
     set(libc::PR_SET_NO_NEW_PRIVS, 1).map_err(failed("PR_SET_NO_NEW_PRIVS"))?;
-    install_filter(&filter::program(process))?;
+    install_filter(&if is_starter {
+        filter::program_of_starter()
+    } else {
+        filter::program(process)
+    })?;
 
     // SAFETY: the caller promises that nobody else uses the environment.
     unsafe { erase(environment) };

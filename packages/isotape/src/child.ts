@@ -1,30 +1,14 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { Socket } from "node:net";
+import { NOTE_KEPT, NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
-import { type FromWorker, ProtocolError, Session, type Unavailable } from "./protocol/index.ts";
+import { type FromWorker, ProtocolError, Session } from "./protocol/index.ts";
+import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 
-/** How long a worker may take for what it does in moments. Then the process is ended. */
+/** How long a worker may take to be ready. */
 const START_MS = 30_000;
-const STALL_MS = 30_000;
-/** It is late only if it still is this long after that was seen: what it sent may wait to be read. */
-const SEEN_MS = 500;
-
-/** Most the process may ever write to descriptor 2, and what is kept of it. */
-const NOTE_BYTES = 64 * 1024;
-export const NOTE_KEPT = 1024;
-const NOTE_SHOWN = 300;
 
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
-
-/**
- * Whom the process is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
- * not trust each other. The worker does some work ahead for the second. For the last it gives programs coarse clocks,
- * and lets no run wait for a program that does not stop.
- */
-export type Whom = "one" | "later" | "all";
-const OPTIONS = { one: [], later: ["--ahead"], all: ["--shared-process"] } as const satisfies Record<Whom, readonly string[]>;
 
 /** Who started the process. */
 export interface ChildOwner {
@@ -39,41 +23,47 @@ export interface ChildOwner {
   gone(reason: string): void;
 }
 
-/** For what outlives the call that started it: it must not keep that caller's `AsyncLocalStorage`. */
-export const inNoContext = AsyncLocalStorage.snapshot();
-
-/** One process of the worker's program, from its start to its end. Does not know what runs in it. */
-export class Child {
+/** One worker process, from its start to its end. Does not know what runs in it. */
+export class Child implements Asker {
   readonly session = new Session((value) => this.#owner.sharedBytesId(value));
   readonly outbox = new Outbox();
 
   #owner: ChildOwner;
-  readonly #binary: string;
+  readonly #starter: Starter;
   readonly #whom: Whom;
   readonly #noteShown: number;
-  /** None before its start, or if the system refused it. */
-  #process: ChildProcess | undefined;
+  /** None before its start, or if there can be none. */
+  #worker: Asked | undefined;
+  readonly #pipes: Partial<Record<PipeName, Socket>> = {};
+  /** Of its pipes, those that are open. */
+  #open = 0;
+  /** How it ended. What it had said may still come. */
+  #exit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
   #startedAt = Infinity;
   #launched = false;
   #ready = false;
-  #lateSince: number | undefined;
+  #keepsService = true;
+  /** What `#worker` was told last. */
+  #workerKeeps: boolean | undefined;
+  readonly #patience = new Patience();
   /** It was told to end, and why, if not because there is nothing to do. */
   #ending = false;
   #why: string | undefined;
   /** What it says is no longer believed. */
   #deaf = false;
-  #unavailable: Unavailable | undefined;
+  /** What the system lacks for the sandbox, or whatever else keeps a worker from being ready. */
+  #unavailable: { readonly by: string; readonly what: string; readonly message: string } | undefined;
+  /** Why there is no process, or no longer, that is not its own doing. */
   #failure: string | undefined;
-  #note = Buffer.alloc(0);
-  #noteBytes = 0;
+  readonly #note = new Note();
   #gone = false;
 
   /**
    * It can be given messages at once, and the system starts it with `launch`. `noteShown` is how much of its last line
    * may stand in a reason.
    */
-  constructor(binary: string, whom: Whom, owner: ChildOwner, noteShown = NOTE_SHOWN) {
-    this.#binary = binary;
+  constructor(starter: Starter, whom: Whom, owner: ChildOwner, noteShown = NOTE_SHOWN) {
+    this.#starter = starter;
     this.#whom = whom;
     this.#owner = owner;
     this.#noteShown = noteShown;
@@ -91,29 +81,71 @@ export class Child {
     this.#launched = true;
     this.#startedAt = performance.now();
     try {
-      this.#process = inNoContext(launch, this.#binary, this.#whom);
+      this.#worker = this.#starter.start(this.#whom, this);
+      this.#hold();
     } catch (error) {
-      this.#failed(error);
-      return;
+      // Not from within this call: the owner may be in the middle of something.
+      process.nextTick(() => this.failed(error instanceof Error ? error.message : String(error), undefined));
     }
-    const child = this.#process;
-    child.on("error", (error) => this.#failed(error));
-    if (child.pid === undefined) return;
-    child.on("exit", () => this.#owner.ending());
-    child.on("close", (code, signal) => this.#finish(code, signal));
-    // The process is one that keeps the service alive only while something runs in it, by way of `stdout`.
-    child.unref();
-    const [stdin, stdout, stderr] = child.stdio.slice(0, 3) as [Socket, Socket, Socket];
-    stdin.unref();
-    stderr.unref();
-    // A pipe closes when its process ends, and otherwise never.
-    stdin.on("error", () => this.end());
-    stdout.on("error", () => this.end());
-    stderr.on("error", () => {});
-    stdout.on("end", () => this.end());
-    stdout.on("data", this.#read);
-    stderr.on("data", this.#readNote);
-    this.outbox.open(stdin);
+  }
+
+  piped(name: PipeName, pipe: Socket): void {
+    this.#pipes[name] = pipe;
+    this.#open++;
+    pipe.on("close", () => {
+      this.#open--;
+      // The process has ended, or it takes nothing more. A pipe of `spawn` can only be written to, and says so at the next write.
+      if (name === "stdin") this.end();
+      this.#finishIfOver();
+    });
+    pipe.on("error", () => this.end());
+    if (name === "stdout") {
+      pipe.on("end", () => this.end());
+      pipe.on("data", this.#read);
+    } else pipe.unref();
+    if (name === "stderr") pipe.on("data", this.#readNote);
+    this.#hold();
+    if (name === "stdin") this.outbox.open(pipe);
+  }
+
+  ended(code: number | null, signal: NodeJS.Signals | null): void {
+    this.#exit = { code, signal };
+    // Nothing that comes late is a reason any more. And whoever waits for the end may have nothing else that keeps the service.
+    this.#ending = true;
+    this.outbox.close();
+    this.#hold();
+    this.#owner.ending();
+    // Else it closes by itself some time, and until then nothing keeps the service from ending.
+    this.#pipes.stdin?.destroy();
+    this.#finishIfOver();
+  }
+
+  failed(reason: string, unavailable: string | undefined): void {
+    if (unavailable !== undefined) this.#unavailable = { by: "process that starts the workers", what: "sandbox", message: unavailable };
+    // One that was told to end for a reason of its own keeps that.
+    if (this.#why === undefined) this.#failure = reason;
+    // If it runs, it is killed, and what it had said still counts.
+    this.ended(null, "SIGKILL");
+  }
+
+  get #hasRun(): boolean {
+    return this.#pipes.stdin !== undefined;
+  }
+
+  #finishIfOver(): void {
+    if (this.#open === 0 && this.#exit !== undefined) this.#finish(this.#exit.code, this.#exit.signal);
+  }
+
+  /** The service stays alive for one that something runs in, or whose end somebody waits for. */
+  #hold(): void {
+    const { stdout, stderr } = this.#pipes;
+    const keeps = this.#ending || this.#keepsService;
+    if (keeps) stdout?.ref();
+    else stdout?.unref();
+    if (this.#ending) stderr?.ref();
+    // Not again at each run: from its output on, only its end changes this.
+    const workerKeeps = this.#ending || (keeps && stdout === undefined);
+    if (workerKeeps !== this.#workerKeeps) this.#worker?.keepsService((this.#workerKeeps = workerKeeps));
   }
 
   get isLaunched(): boolean {
@@ -136,9 +168,8 @@ export class Child {
 
   /** Whether the service may not end while this process is there. It may not at first. */
   keepsService(keeps: boolean): void {
-    const stdout = this.#process?.stdout as Socket | undefined;
-    if (keeps) stdout?.ref();
-    else stdout?.unref();
+    this.#keepsService = keeps;
+    this.#hold();
   }
 
   /** Ends the process now, for the reason given. */
@@ -149,26 +180,27 @@ export class Child {
     this.outbox.close();
     this.#owner.ending();
     if (!this.#launched) return this.#finish(null, null);
-    const child = this.#process;
-    if (child?.pid === undefined) return;
-    // What waits for its end keeps the service alive.
-    child.ref();
-    for (const stream of [child.stdout, child.stderr]) (stream as Socket).ref();
-    child.kill("SIGKILL");
+    this.#hold();
+    this.#worker?.kill();
+  }
+
+  /** It ended with the starter, so no program in it is to blame. */
+  get endedWithStarter(): boolean {
+    return this.#failure !== undefined && this.#hasRun;
   }
 
   /** Ends the process if it is late with something, or with `work`, a text about that. Called from time to time. */
   check(now: number, work: string | undefined): void {
     if (this.#ending) return;
     const why = this.#lateness(now) ?? work;
-    if (why === undefined) this.#lateSince = undefined;
-    else if (this.#lateSince === undefined) this.#lateSince = now;
-    else if (now - this.#lateSince >= SEEN_MS) this.end(why);
+    if (this.#patience.isOver(now, why !== undefined)) this.end(why);
   }
 
   #lateness(now: number): string | undefined {
     const { fullSince = Infinity } = this.outbox;
-    if (!this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
+    // Until it has an id the starter is late, and not this one.
+    const isStarted = this.#worker?.pid !== undefined;
+    if (isStarted && !this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     return undefined;
   }
@@ -189,7 +221,7 @@ export class Child {
         this.#ready = true;
         return this.#owner.ready();
       case "unavailable":
-        this.#unavailable = message;
+        this.#unavailable = { ...message, by: "worker process" };
         return this.end();
       default:
         return this.#owner.message(message);
@@ -197,18 +229,8 @@ export class Child {
   };
 
   readonly #readNote = (chunk: Buffer): void => {
-    this.#noteBytes += chunk.length;
-    if (this.#noteBytes > NOTE_BYTES) this.end("It wrote too much to its error output.");
-    else this.#note = Buffer.concat([this.#note, chunk]).subarray(-NOTE_KEPT);
+    if (!this.#note.add(chunk)) this.end("It wrote too much to its error output.");
   };
-
-  /** The system could not start it. */
-  #failed(error: unknown): void {
-    if (this.#process?.pid !== undefined) return;
-    this.#failure = error instanceof Error ? error.message : String(error);
-    // Not from within the constructor: the owner does not have it yet.
-    process.nextTick(() => this.#finish(null, null));
-  }
 
   #finish(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.#gone) return;
@@ -221,15 +243,10 @@ export class Child {
 
   #reason(code: number | null, signal: NodeJS.Signals | null): string {
     if (this.#failure !== undefined) return this.#failure;
-    const parts = [
-      // If it was killed for a reason of ours, the signal says nothing.
-      this.#why !== undefined && (signal === "SIGKILL" || this.#process === undefined)
-        ? `isotape ended the worker process. ${this.#why}`
-        : `The worker process ended with ${signal === null ? `exit code ${code}` : `signal ${signal}`}.`,
-    ];
-    const line = this.#note.toString("latin1").trimEnd().split("\n").at(-1)!;
-    if (line !== "") parts.push(`Its last line: ${printable(line, this.#noteShown)}`);
-    return parts.join(" ");
+    const why = this.#why;
+    // Not even started.
+    if (this.#worker === undefined && why !== undefined) return `isotape ended the worker process. ${why}`;
+    return reasonOf("worker process", code, signal, why) + this.#note.lastLine(this.#noteShown);
   }
 
   /** The error for what was given to a process that is gone and never `began`. */
@@ -238,25 +255,10 @@ export class Child {
       return new IsotapeError(
         "ISOTAPE_SANDBOX_UNAVAILABLE",
         // Whole: what to do comes last in it, and is not the same on every system.
-        `isotape runs no program without its sandbox. The worker process said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
+        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
       );
     }
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);
     return new IsotapeError("ISOTAPE_WORKER_START_FAILED", `A worker process could not start. ${why}`);
   }
-}
-
-function launch(binary: string, whom: Whom): ChildProcess {
-  return spawn(binary, ["serve", ...OPTIONS[whom]], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { TZ: "UTC", LC_ALL: "en_US.UTF-8" },
-    cwd: "/",
-    // A process group of its own: Ctrl+C in a terminal goes to the service, which may want to finish.
-    detached: true,
-  });
-}
-
-/** Text of the worker, which a program that broke V8 may have written: nothing that a terminal or log acts on. */
-function printable(text: string, length = NOTE_SHOWN): string {
-  return text.slice(0, length).replace(/[^\x20-\x7e]/g, "?");
 }
