@@ -148,10 +148,10 @@ export function broken(pool: Pool): string[] {
       must(run.takeable <= run.untaken, "a program may take more than it was sent");
       if (!isReady) continue;
       const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
-      // In the worker it can wait for those before it.
+      // In the worker it can wait for those whose `start` was there before its own.
       const since = run.settled || run.cancelled ? now : begins;
       must(run.deadline <= since + left + LATE_MS, "nothing ends the process in time if a run does not end");
-      begins = Math.max(begins, run.deadline);
+      if (run.start?.sent === true) begins = Math.max(begins, run.deadline);
     }
     const owed = own.filter(({ settled }) => !settled).map(({ id }) => id);
     must(session.runs.length === owed.length, "the session has other runs");
@@ -314,7 +314,7 @@ export function watchSteps(t: TestContext): Seen {
   const busyUntil = new WeakMap<WorkerProcess, number>();
   const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Of each run, in the process it is in. */
-  const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
+  const deadlines = new WeakMap<Run, { readonly handed: number; readonly isSent: boolean; readonly deadline: number }>();
   const seen: Seen = {
     wrong: [],
     steps: 0,
@@ -372,9 +372,13 @@ export function watchSteps(t: TestContext): Seen {
       const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true);
       stuck.set(process, { fullSince, runs: unsent });
       for (const run of runs.values()) {
+        const { handed, deadline } = run;
+        const isSent = run.start?.sent === true;
         const last = deadlines.get(run);
-        if (last?.handed === run.handed && run.deadline > last.deadline) tell("the end of a run is put off");
-        deadlines.set(run, { handed: run.handed, deadline: run.deadline });
+        // Once, when its `start` is out: only then it is known for which others it may have to wait.
+        const mayGrow = last?.handed !== handed || (isSent && !last.isSent);
+        if (!mayGrow && deadline > last.deadline) tell("the end of a run is put off");
+        deadlines.set(run, { handed, isSent, deadline });
       }
     }
   };

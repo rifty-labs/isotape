@@ -385,7 +385,8 @@ export class WorkerProcess implements ChildOwner, Place {
       const isStopped = cancelled || settled;
       const time = request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
       run.deadline = Math.min(run.deadline, (isStopped ? now : begins + time) + LATE_MS);
-      begins = Math.max(begins, run.deadline);
+      // One that is still on its way comes after all that are there.
+      if (start?.sent === true) begins = Math.max(begins, run.deadline);
     }
   }
 

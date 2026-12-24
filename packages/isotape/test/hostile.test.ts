@@ -276,6 +276,21 @@ test("a run whose start others overtake on the way may wait for them, and that d
   await gone;
 });
 
+test("a run has no time from one that came later and is still on its way", time, async (t) => {
+  const { worker, run: first, late, gone } = lone(t, "deaf");
+  // Larger than a pipe holds.
+  const second = new Run(request({ input: new Uint8Array(10 << 20), limits: { wallMs: 60_000 } }), 1);
+  second.process = worker;
+  worker.start(second);
+  await until(() => first.start!.sent && first.deadline !== Infinity);
+  assert.equal(second.start!.sent, false);
+  assert.ok(first.deadline <= performance.now() + 15_000);
+  late(15_100);
+  assert.equal((await first.result).status, "lost");
+  await second.result;
+  await gone;
+});
+
 /** The process of a setup is trusted, but V8 in it may fail in any way. */
 test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
   const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });
