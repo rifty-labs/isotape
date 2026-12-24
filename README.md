@@ -241,6 +241,25 @@ const together = new Isotape({ placement: 'shared-process' });
 
 Nothing else in your code changes between the two.
 
+## Before you go live
+
+isotape does not yet bound what a whole worker process takes, so one hostile program can use up all memory there is. On Linux
+the system then ends worker processes first, and your service goes on, but only if you have done this:
+
+- **Give the service a memory limit of its own**, such as that of a container, or `MemoryMax=` in its systemd unit. Else the memory of
+  the whole machine runs out, for its other programs too.
+- **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is `stop`: when the system ends one
+  worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
+- **In a container, look whether `memory.oom.group` is 1** in `/sys/fs/cgroup`. Then the system ends the whole container with the worker.
+  Kubernetes sets it by default with cgroups v2; `singleProcessOOMKill: true` in the
+  [configuration of the kubelet](https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/) turns it off, from
+  Kubernetes 1.32 on. If you cannot do that, let something start the service again.
+- **Look for the warning `ISOTAPE_MEMORY_NOT_WATCHED`** on the error output of your service. It says that one of these safeguards cannot
+  work on your system.
+
+On a Mac the system does not help like this, see [there](docs/api.md#macos). More, and whose runs are lost:
+[When memory runs out](docs/api.md#when-memory-runs-out).
+
 ## What isotape protects against
 
 In both placements a program cannot:
@@ -248,9 +267,7 @@ In both placements a program cannot:
 - run in your service's process;
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
   release) and the shared bytes you give it. The process around it can take more memory, and isotape
-  [does not bound that yet](docs/api.md#limits): for hostile code, give your service a memory limit of its own, such as
-  that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
-  service too;
+  [does not bound that yet](docs/api.md#limits): do what stands under [Before you go live](#before-you-go-live);
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;

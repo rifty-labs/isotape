@@ -381,6 +381,7 @@ fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
     assert_eq!(starter.end(), (Some(0), String::new()));
 }
 
+/// Such as the starter's `oom_score_adj`, which it has open: a worker could make the kernel end the starter first.
 #[test]
 fn a_worker_has_its_own_three_pipes_and_nothing_else() {
     // Not written here: a process that another test starts just then would have it open for writing too, and the system

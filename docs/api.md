@@ -939,7 +939,15 @@ next `input`.
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
-  [there](#when-memory-runs-out).
+  [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:
+  - *In the default placement* isotape ends a process only if the runs of its own tenant hold more than half of all memory. Other
+    tenants may have used up the rest, but they cannot make it choose a process that has less. The system itself, when nothing
+    is left, takes the largest process, and not the one that asked last. So a tenant whose process grows fast, or many tenants
+    together, can cost a neighbour with a larger process its runs.
+  - *In `'shared-process'`* it is always the runs of all tenants. One tenant can bring that about without passing a limit, again and
+    again, if its runs together may hold more than half: `maxRunsPerTenant × (heapMiB + buffersMiB)`, with the defaults
+    8 × 256 MiB = 2 GiB, so with 4 GiB of memory or less. What [no limit counts](#limits) comes on top. Lower these options, or give
+    the service more memory.
 - **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
   Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
   counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
@@ -985,8 +993,8 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   would count them once for each run that reads them. A program that has broken out of V8 can hide memory
   there, and then only the first point helps. Also what a process takes within a quarter of a second.
 - **If your service ends as a whole when the system ends one of its processes,** the first point does not help it, only
-  the second. systemd does that by default: write `OOMPolicy=continue` into the unit of your service. Some systems for containers
-  do it too, by `memory.oom.group`.
+  the second. systemd does that by default: write `OOMPolicy=continue` into the unit of your service. Kubernetes
+  does it too with cgroups v2, by `memory.oom.group`. See [Before you go live](../README.md#before-you-go-live).
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** (`process.on('warning')`, by default on your service's error output)
   says that one of the two cannot be on this system, which one, and why. For example `/proc` may be read-only, or hide
   processes (`hidepid`). It comes once for each of the two. Programs run all the same.

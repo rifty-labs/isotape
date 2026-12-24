@@ -298,6 +298,15 @@ const onMac = { ...time, skip: !isMac && "Linux tells shared bytes from others: 
 /** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
 const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400 '${level}'`), workerBinary());
 
+/** 800 MiB, within its limits if they say so. */
+const takesMuch = `
+  export default (_, host) => {
+    const kept = [];
+    for (let i = 0; i < 80; i++) kept.push(new Uint8Array(10 << 20).fill(1));
+    return host.wait(kept.length);
+  };
+`;
+
 test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", time, async (t) => {
   const level = join(folder, "short");
   writeFileSync(level, "2");
@@ -305,17 +314,10 @@ test("a worker with too much for a machine short of memory is ended with the run
   const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
   t.after(() => pool.close(true));
   const begun = Promise.withResolvers<void>();
-  const code = `
-    export default (_, host) => {
-      const kept = [];
-      for (let i = 0; i < 80; i++) kept.push(new Uint8Array(10 << 20).fill(1));
-      return host.wait(kept.length);
-    };
-  `;
   const wait = () => (begun.resolve(), new Promise<never>(() => {}));
   const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
   await begun.promise;
-  const takes = pool.run(readRunOptions({ tenant: "a", code, host: { wait }, limits: { buffersMiB: 1000 } }));
+  const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
   for (const result of await Promise.all([takes, beside])) {
     assert.ok(result.status === "lost", JSON.stringify(result));
     assert.match(
@@ -326,6 +328,25 @@ test("a worker with too much for a machine short of memory is ended with the run
     );
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+});
+
+test("in the default placement a tenant that takes too much loses its own worker, and its neighbour runs on", time, async (t) => {
+  const level = join(folder, "short-for-two");
+  writeFileSync(level, "2");
+  const pool = new Pool(readPoolOptions({}), withLevel(level));
+  t.after(() => pool.close(true));
+  const begun = Promise.withResolvers<void>();
+  const over = Promise.withResolvers<string>();
+  const wait = () => (begun.resolve(), over.promise);
+  const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
+  await begun.promise;
+  const never = () => new Promise<never>(() => {});
+  const result = await pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait: never }, limits: { buffersMiB: 1000 } }));
+  assert.ok(result.status === "lost" && result.reason.includes("short of memory"), JSON.stringify(result));
+  // The starter has looked at both, and the memory was short for both.
+  over.resolve("still here");
+  const other = await beside;
+  assert.ok(other.status === "ok" && other.value === "still here", JSON.stringify(other));
 });
 
 test("workers run on if the kernel cannot be told to end them first, and a warning says so once", { ...time, skip: isMac && "macOS has no such order" }, async (t) => {
