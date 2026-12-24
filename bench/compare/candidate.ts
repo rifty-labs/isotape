@@ -1,0 +1,29 @@
+/** A way to run a program, as its documentation recommends. One file in `candidates/` for each. */
+export interface Candidate {
+  /**
+   * Resolves as soon as the service has the result. Rejects if the program did not give one, with the candidate's own
+   * words for it.
+   */
+  run(job: Job): Promise<Result>;
+  /** Runs the text once and keeps the state. Missing: the candidate has nothing of the kind. */
+  prepare?(text: string): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+export interface Job {
+  readonly tenant: string;
+  readonly program: string;
+  readonly input: unknown;
+  readonly host: Readonly<Record<string, HostFunction>>;
+  /** What `prepare` gave. */
+  readonly prepared?: unknown;
+  readonly timeMs: number;
+}
+
+export type HostFunction = (value: unknown) => Promise<unknown>;
+
+export interface Result {
+  readonly value: unknown;
+  /** Puts away what the run leaves. The service calls it once the clock has stopped. */
+  readonly after?: () => void;
+}
