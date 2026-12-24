@@ -874,6 +874,36 @@ mod tests {
     }
 
     #[test]
+    fn the_one_who_left_the_most_is_named_and_not_who_holds_the_most() {
+        if !crate::run::tests::is_alone(
+            "malloc::tests::the_one_who_left_the_most_is_named_and_not_who_holds_the_most",
+        ) {
+            return;
+        }
+        let hold = |tenant: u32, mib: usize| {
+            let owner = Owner::enter(Arc::new(Account::of(tenant)));
+            (black_box(vec![1_u8; mib * MIB]), owner)
+        };
+        assert_eq!(who_left_the_most(), None);
+        let (_most, going_on) = hold(9, 100);
+        assert_eq!(who_left_the_most(), None, "it goes on");
+        // Two programs of 7, together more than the one of 8.
+        let [first, second, other] = [(7, 20), (7, 20), (8, 30)].map(|(tenant, mib)| {
+            let (block, owner) = hold(tenant, mib);
+            drop(owner);
+            block
+        });
+        assert_eq!(who_left_the_most(), Some(7));
+        // What is given back counts no more.
+        drop(first);
+        assert_eq!(who_left_the_most(), Some(8));
+        drop((second, other));
+        assert_eq!(who_left_the_most(), None);
+        drop(going_on);
+        assert_eq!(who_left_the_most(), Some(9));
+    }
+
+    #[test]
     fn the_tenant_with_the_most_goes_before_a_larger_program_of_another() {
         let hostile: Vec<Account> = (0..10).map(|_| Account::of(7)).collect();
         let neighbour = Account::of(8);
