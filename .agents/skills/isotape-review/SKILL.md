@@ -17,9 +17,10 @@ goes to the manager and the user, never into a PR description, comment or commit
 | Astra 6.3 | `gpt-6.3-astra` | `reasoningEffort: high` | every surface but **Safety** | each round |
 | Neon (Gemini 4) | `gemini-4-neon` | `thought_level: xhigh` | **Safety** | once, see [Neon](#neon) |
 
-Reviewers the user names replace these. `orchestrator_capabilities` resolves the provider
-instances and `delegate_task` starts the reviewers of a round in parallel. A reviewer you
-cannot reach is reported, never substituted.
+Reviewers the user names replace these, and each takes every surface in each round unless the
+user says otherwise. `orchestrator_capabilities` resolves the provider instances and
+`delegate_task` starts the reviewers of a round in parallel. A reviewer you cannot reach is
+reported, never substituted.
 
 Each brief has the head SHA, the claim (PR body, else commits), `GOAL.md`, `AGENTS.md`, the
 reviewer's surfaces from below and the severity scale. Never the author's conclusions. They
@@ -71,9 +72,9 @@ A reviewer's label is a claim. You grade on the evidence, never to end the loop.
 - **should**: a real defect the PR's users will hit. Fix.
 - **nit**: everything else, whatever the label. A next step in the report, not a change.
 
-A way out of the sandbox that is already on `main`, or a fault of V8 that is not published,
-goes to the manager alone, before any commit, test or issue: the repository is public, its
-branches too. A way out that only this PR's own code opens is a blocker like any other.
+A hole (`SECURITY.md` says what counts) that is already on `main`, or a fault of V8 that is not
+published, goes to the manager alone, before any commit, test or issue: the repository is
+public, its branches too. A hole that only this PR's own code opens is a blocker like any other.
 
 Recurrence across rounds decides how big the fix is:
 
