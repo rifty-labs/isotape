@@ -113,8 +113,6 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
         (libc::SYS_poll, Allow),
         (libc::SYS_ppoll, Allow),
         (libc::SYS_close, Allow),
-        // The lock itself closes with it. Without a flag it does what `close` does.
-        (libc::SYS_close_range, one_of(2, &[0])),
         (libc::SYS_fstat, Allow),
         // The same for a socket. `recvmsg` also takes in descriptors the other side sends.
         // Without an address `sendto` reaches only the other side; `sendmsg` hides the address

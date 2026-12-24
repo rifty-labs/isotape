@@ -12,6 +12,8 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use isotape_sandbox::close_inherited;
+
 use crate::end::{end, exit};
 use crate::serve::Lock;
 
@@ -54,8 +56,10 @@ pub fn start(lock_down: Lock, program: OsString) -> ! {
         // SAFETY: it stays open as long as the process lives.
         unsafe { BorrowedFd::borrow_raw(WAKE.load(Ordering::Relaxed)) },
     ];
-    // SAFETY: this process has one thread, and uses no other descriptors and no environment.
-    if let Err(unavailable) = unsafe { lock_down(&keep) } {
+    // SAFETY: this process uses no other descriptors.
+    let closed = unsafe { close_inherited(&keep) };
+    // SAFETY: this process has one thread, and uses no environment.
+    if let Err(unavailable) = closed.and_then(|closed| unsafe { lock_down(closed) }) {
         let why = unavailable.to_string();
         let _ = send(
             &service,

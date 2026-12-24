@@ -48,7 +48,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// What one run of `program` costs, and the large pieces of memory it took outside V8's heap.
+/// What one run of `program` costs, and the large pieces of memory it took from Rust's allocator.
 #[track_caller]
 fn cost(program: Program, result: &str) -> (Counts, u32) {
     let (before, pieces) = (counts(), LARGE_PIECES.load(Relaxed));

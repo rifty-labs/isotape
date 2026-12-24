@@ -497,9 +497,10 @@ test("a run cancelled before its new process starts leaves one place, not two", 
 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 2 });
+  const starts = watchStarts(t);
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
   for (const worker of workers()) process.kill(worker, "SIGKILL");
-  await until(() => workers().length === 0);
+  await until(() => starts.every(({ hasEnded }) => hasEnded));
   const both = [await held("f"), await held("g")];
   assert.equal(workers().length, 2);
   for (const { end } of both) end();
@@ -941,6 +942,8 @@ test("a setup is refused if a listener to its promise closes the pool", time, as
 test("a run refused because its environment was released in the middle of the call does not listen any more", time, async (t) => {
   const { isotape, run } = open(t);
   const environment = await isotape.prepare({ trustedCode: "" });
+  // Not `workers()`: the process of the setup may still be ending.
+  const started = spawns(t);
   const { signal } = new AbortController();
   const listen = signal.addEventListener.bind(signal);
   signal.addEventListener = (...args: Parameters<typeof listen>) => {
@@ -949,6 +952,6 @@ test("a run refused because its environment was released in the middle of the ca
   };
   await assert.rejects(run("a", { environment, signal }), { code: "ISOTAPE_RELEASED" });
   assert.equal(getEventListeners(signal, "abort").length, 0);
-  assert.deepEqual(workers(), []);
+  assert.equal(started.count, 0);
   await isotape.close();
 });

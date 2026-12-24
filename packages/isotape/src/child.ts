@@ -107,6 +107,8 @@ export class Child implements Asker {
   ended(code: number | null, signal: NodeJS.Signals | null): void {
     this.#exit = { code, signal };
     this.#owner.ending();
+    // Else it closes by itself some time, and until then nothing keeps the service from ending.
+    this.#pipes.stdin?.destroy();
     this.#finishIfOver();
   }
 
