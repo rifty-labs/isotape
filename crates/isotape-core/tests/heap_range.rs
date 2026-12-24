@@ -618,19 +618,19 @@ scenes! {
     }
 
     /// An ordinary mistake in a program: it ends that program and leaves the process to the next one. V8 needs the
-    /// old table and one of twice the size at the same time, which is far more than the limit. Keys that are texts
-    /// make V8's collections so slow that a busy machine can lose the thread for the time alone, see
-    /// <https://github.com/rifty-labs/isotape/issues/60>, so the object here has numbers.
+    /// old table and one of twice the size at the same time, which is far more than the limit. V8 may collect all
+    /// garbage twice after the stop, and a thread that takes too long for that is lost. So the heaps here are small,
+    /// and the object has numbers: V8 is slower with keys that are texts.
     fn what_grows_without_end_costs_no_thread() {
-        for (heap, code) in [
-            (128, "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i"),
-            (128, "const all = new Map(); for (let i = 0;; i++) all.set(i, i)"),
-            (512, "const all = []; for (;;) all.push([])"),
-            (128, "const all = []; for (let i = 0;; i++) all.push(i)"),
+        for code in [
+            "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i",
+            "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
+            "const all = []; for (;;) all.push([])",
+            "const all = []; for (let i = 0;; i++) all.push(i)",
             // Calls beyond the 64 in flight wait on the heap.
-            (128, "for (;;) host.go(1)"),
+            "for (;;) host.go(1)",
         ] {
-            let end = Actor::start(heap * MIB, code).end_for_good();
+            let end = Actor::start(128 * MIB, code).end_for_good();
             assert_eq!(end, ended("memory"), "{code}");
             assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
         }
@@ -655,8 +655,8 @@ scenes! {
         assert_eq!(run(&format!("{copy} let some; for (let i = 0; i < 300; i++) some = fill(300); one.at(0)")), ended("1"));
     }
 
-    /// 55 MiB of small objects, of which one in eight stays. Then the program holds 7 MiB, most of its pages are nearly
-    /// empty, and V8's first collection of all garbage does not close enough of them. So one collection is not enough
+    /// 55 MiB of small objects, of which one in eight stays. Then the program holds under 10 MiB, most of its pages are
+    /// nearly empty, and V8's first collection of all garbage does not close enough of them. So one collection is not enough
     /// to stop a program. V8 ends this one from 57 MiB on.
     fn a_program_with_nearly_empty_pages_is_not_ended() {
         let count = 55 * MIB / 128;
