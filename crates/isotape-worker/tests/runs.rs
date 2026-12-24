@@ -147,6 +147,124 @@ fn calls_over_the_limit_wait_and_keep_their_order_and_their_arguments() {
     ended.assert_value(&format!("{:?}", all.join(",")));
 }
 
+/// Small calls go out together and large ones alone. Together the small ones are more than one frame.
+#[test]
+fn calls_made_together_keep_their_order_whatever_their_size() {
+    const SIZES: [usize; 7] = [0, 3000, 4090, 4096, 5000, 100_000, 1];
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        host_calls: 200,
+        ..Job::new(&format!(
+            "export default async (_, {{ ask }}) => {{
+               const sizes = {SIZES:?};
+               const calls = [];
+               for (let i = 0; i < 100; i++) calls.push(ask('x'.repeat(sizes[i % sizes.length])));
+               for (let i = 0; i < 100; i++) calls.push(ask('y'.repeat(3000)));
+               return (await Promise.all(calls)).every((answer, i) => answer === i);
+             }}"
+        ))
+    });
+    let calls: Vec<_> = (0..200).map(|_| service.call_of(run)).collect();
+    for (i, call) in calls.iter().enumerate() {
+        assert_eq!(call.call, i as u32 + 1);
+        let argument = match i {
+            0..100 => "x".repeat(SIZES[i % SIZES.len()]),
+            _ => "y".repeat(3000),
+        };
+        assert!(call.value == string(&argument), "the argument of {i}");
+    }
+    service.at_once(|service| {
+        for (i, call) in calls.iter().enumerate() {
+            service.answer(call, &number(i as u32));
+        }
+    });
+    service.end_of(run).assert_value("true");
+    service.close().assert_quiet();
+}
+
+/// A program may compute for long after its calls. Nothing it called may wait for that, nor what
+/// another program called. The worker makes no difference here between programs of one tenant and of two.
+#[test]
+fn calls_go_out_while_programs_go_on() {
+    for goes_on in ["while (true) {}", "while (true) await 0"] {
+        let mut service = Service::new();
+        let start = |service: &mut Service, first: &str| {
+            service.start(&Job {
+                host: &["ask"],
+                ..Job::new(&format!(
+                    "export default async (_, {{ ask }}) => {{
+                       {first}
+                       ask(3); ask(4); ask(5);
+                       {goes_on}
+                     }}"
+                ))
+            })
+        };
+        let hears = |service: &mut Service, run, values: &[u32]| {
+            values.iter().for_each(|&value| {
+                assert_eq!(service.call_of(run).value, number(value));
+            });
+        };
+        let waits = start(&mut service, "await Promise.all([ask(1), ask(2)]);");
+        let calls = [(); 2].map(|()| service.call_of(waits));
+        // Whoever sends the calls of this one has looked at the first one before.
+        let other = start(&mut service, "");
+        hears(&mut service, other, &[3, 4, 5]);
+        for call in &calls {
+            service.answer(call, &number(0));
+        }
+        // So that must work more than once for a run, and beside one that never waits.
+        hears(&mut service, waits, &[3, 4, 5]);
+        for run in [other, waits] {
+            service.cancel(run);
+            assert_eq!(service.end_of(run).outcome, Outcome::Cancelled);
+        }
+        assert_next_works(service);
+    }
+}
+
+/// Answers for several runs come in one write, some for a run that is stopped just before.
+#[test]
+fn answers_that_come_together_reach_their_runs() {
+    let mut service = Service::new();
+    let job = Job {
+        host: &["ask"],
+        ..Job::new("export default (_, { ask }) => Promise.all([ask(), ask(), ask()])")
+    };
+    let runs = [(); 3].map(|()| service.start(&job));
+    let looping = service.start(&Job {
+        host: &["ask"],
+        ..Job::new("export default (_, { ask }) => { ask('x'.repeat(5000)); ask('x'.repeat(5000)); while (true) {} }")
+    });
+    let lost = [(); 2].map(|()| service.call_of(looping));
+    let calls = runs.map(|run| [(); 3].map(|()| service.call_of(run)));
+    for calls in &calls {
+        assert_eq!([0, 1, 2].map(|i| calls[i].call), [1, 2, 3]);
+    }
+    service.at_once(|service| {
+        service.cancel(looping);
+        for call in &lost {
+            service.answer(call, &number(0));
+        }
+        for i in 0..3 {
+            for (run, calls) in calls.iter().enumerate() {
+                service.answer(&calls[i], &number((run * 10 + i) as u32));
+            }
+        }
+    });
+    for (run, id) in runs.into_iter().enumerate() {
+        let [a, b, c] = [0, 1, 2].map(|i| run * 10 + i);
+        let ended = service.end_of(id);
+        ended.assert_value(&format!("[{a},{b},{c}]"));
+    }
+    assert!(matches!(
+        service.end_of(looping).outcome,
+        Outcome::Cancelled
+    ));
+    assert_next_works(service);
+}
+
 /// The arguments in flight share `valueBytes`, so that no more waits in the service.
 #[test]
 fn calls_whose_arguments_together_pass_the_limit_wait() {
