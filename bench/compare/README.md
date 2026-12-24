@@ -24,7 +24,9 @@ node bench/compare/compare.ts show FILE    # print a result again
 ```
 
 **Every figure is a hint so far**, and each one says so where it stands. The harness does not look yet whether the
-machine is quiet. The first ones come from a shared GitHub runner (`.github/workflows/compare.yml`). Do not quote them.
+machine is quiet. The first ones come from a shared GitHub runner:
+[`results/`](results/20261224T032149Z-linux-x64-7dc88b4.md). Do not quote them. `.github/workflows/compare.yml` takes
+new ones by hand.
 
 ## Who takes part
 
