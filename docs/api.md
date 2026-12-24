@@ -1059,7 +1059,7 @@ next `input`.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
-  or goes back to the queue.
+  or goes back to the queue. A process whose runs had to end [all together](#limits) for its memory counts as worn out too.
 - **In `'shared-process'` one tenant can wear out one process in which the runs of others go on, and one more for each
   other tenant that has left more there.** A worn-out process says whose programs have left the most in it, whoever's was the
   last. For as long as that process is there, no run of this tenant goes to a process that others use: each gets one of its

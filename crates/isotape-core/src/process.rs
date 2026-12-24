@@ -60,6 +60,8 @@ struct Bound {
     steps: usize,
     /// Told to stop, and until when we wait for it.
     going: Option<(Arc<Account>, Instant)>,
+    /// Whose program was told to stop first since the process came past the mark.
+    first: Option<u32>,
 }
 
 static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
@@ -100,6 +102,7 @@ pub fn bound_process_at(mark: isize, held: impl FnMut() -> io::Result<u64> + Sen
         is_past: false,
         steps: 0,
         going: None,
+        first: None,
     });
     IS_BOUND.store(true, Ordering::Release);
 }
@@ -244,6 +247,7 @@ impl Bound {
             self.is_past = false;
             self.steps = 0;
             self.going = None;
+            self.first = None;
             let next = if excess > -NOT_FAR { SOON } else { EVERY };
             return (Step::Nothing, now + next);
         }
@@ -265,6 +269,11 @@ impl Bound {
             Step::One
         };
         (step, now + AGAIN)
+    }
+
+    fn told(&mut self, account: &Arc<Account>, now: Instant) {
+        self.going = Some((account.clone(), now + GONE_WITHIN));
+        self.first.get_or_insert(account.tenant());
     }
 }
 
@@ -296,22 +305,26 @@ pub(crate) fn stop_one(running: &[&Arc<Account>], now: Instant) -> bool {
     };
     goes.stop_for_all();
     if let Some(bound) = &mut *lock(&BOUND) {
-        bound.going = Some((goes.clone(), now + GONE_WITHIN));
+        bound.told(goes, now);
     }
     true
 }
 
-/// Tells all to stop. Returns the tenant that has let go the most in sizes of which others may have kept some.
+/// Tells all to stop. Returns the tenant to name for it: whose program had to go first, for it was the furthest above its
+/// part. If there was none, the one that has let go the most, of those that are there.
 pub(crate) fn stop_all(running: &[&Arc<Account>]) -> Option<u32> {
     for account in running {
         account.stop_for_all();
     }
-    let programs: Vec<_> = running
-        .iter()
-        .map(|account| (account.tenant(), &account.holes))
-        .collect();
-    let past = lock(&PAST);
-    malloc::most(past.as_ref().unwrap_or(&Past::default()).let_go(&programs))
+    let first = lock(&BOUND).as_ref().and_then(|bound| bound.first);
+    first.or_else(|| {
+        let programs: Vec<_> = running
+            .iter()
+            .map(|account| (account.tenant(), &account.holes))
+            .collect();
+        let past = lock(&PAST);
+        malloc::most(past.as_ref().unwrap_or(&Past::default()).let_go(&programs))
+    })
 }
 
 /// The program to stop first. What a tenant is above its part is what lies between the blocks its programs hold,
@@ -371,6 +384,7 @@ mod tests {
             is_past: false,
             steps: 0,
             going: None,
+            first: None,
         }
     }
 
@@ -393,7 +407,7 @@ mod tests {
         bound.step(1, now);
         for _ in 0..STEPS {
             assert_eq!(bound.step(1, now).0, Step::One);
-            bound.going = Some((Arc::default(), now + GONE_WITHIN));
+            bound.told(&Arc::default(), now);
             assert_eq!(bound.step(1, now + GONE_WITHIN / 2).0, Step::Nothing);
             now += GONE_WITHIN;
             // It is not gone, and the next one is not kept waiting. But first two looks again.
@@ -405,5 +419,18 @@ mod tests {
         bound.step(-1, now);
         bound.step(1, now);
         assert_eq!(bound.step(1, now).0, Step::One);
+    }
+
+    /// It may be gone when all have to go, and the others would be named for it.
+    #[test]
+    fn who_went_first_is_remembered_until_the_process_fits() {
+        let mut bound = bound();
+        let now = Instant::now();
+        bound.told(&Arc::new(Account::of(7)), now);
+        bound.told(&Arc::new(Account::of(8)), now);
+        bound.step(1, now);
+        assert_eq!(bound.first, Some(7));
+        bound.step(0, now);
+        assert_eq!(bound.first, None);
     }
 }
