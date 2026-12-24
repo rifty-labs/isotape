@@ -370,7 +370,8 @@ mod thread_cache {
         // a cache. This makes another one, as Chrome does, that has. A block goes back to the one it came from.
         //
         // SAFETY: the arguments are those of the declaration, which the version above pins. Everything is as in the
-        // partition from the start, references included: they are how a block that is freed twice ends the process.
+        // partition from the start, references included: they are how a block that is freed twice ends the process. Only the
+        // largest size of a quarantine is another, and there is no quarantine.
         // Nobody else calls this in our process; a second call would end it.
         unsafe {
             configure(
