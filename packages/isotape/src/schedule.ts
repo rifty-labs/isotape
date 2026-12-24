@@ -482,6 +482,9 @@ function firstWithRoom<P extends Place>({ open }: { readonly open: Waiting<unkno
  * place. They run side by side, so the one it is promised to waits for one of them at most. Otherwise a service with
  * more tenants than processes would start a process for each run. As many as may run at once, also if some of them are
  * cancelled: it may take long to be ready.
+ *
+ * None of these is to have a process of its own: it would have that by now. All of the promised ones are at work, so none is
+ * idle, and then there may be one more or one is about to be gone, see `mostProcesses`.
  */
 function besideFirst<R extends Work, P extends Place>(
   rules: Rules,
@@ -492,7 +495,7 @@ function besideFirst<R extends Work, P extends Place>(
   for (const process of promised) {
     if (!isStarting(process) || process.taken >= rules.maxRunsPerTenant) continue;
     const tenant = tenants.get(process.domain);
-    if (tenant?.next === undefined || needsOwn(tenant.next, rules) || tenant.running >= rules.maxRunsPerTenant) continue;
+    if (tenant?.next === undefined || tenant.running >= rules.maxRunsPerTenant) continue;
     if (!hasRoom(process, heapOf(tenant.next))) continue;
     if (first === undefined || tenant.turn < first.tenant.turn) first = { tenant, process, isAlone: false, instead: undefined };
   }
