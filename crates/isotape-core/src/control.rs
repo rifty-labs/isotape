@@ -2,6 +2,7 @@
 //! [`Control`] per run, never reused.
 
 use std::collections::VecDeque;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use isotape_protocol::Usage;
 
 use crate::counts;
 use crate::heap::Hold;
+use crate::isolate;
 use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answer, Program};
@@ -103,6 +105,8 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<(u32, Answer)>,
+    /// The program was asked to collect its garbage, and has not begun.
+    is_to_collect: bool,
 }
 
 /// `wall` and `cpu` are 0 if no guest code has run.
@@ -215,6 +219,8 @@ pub(crate) enum News {
     Answers(VecDeque<(u32, Answer)>),
     /// The time it was given has come.
     Due,
+    /// Collect the garbage, and wait again: see [`Control::collect`].
+    Collect,
     Stopped,
 }
 
@@ -316,6 +322,37 @@ impl Control {
     /// Whether the program was told to stop.
     pub(crate) fn is_stopped(&self) -> bool {
         self.is_stopped.load(Ordering::Relaxed)
+    }
+
+    /// Asks the program to collect its garbage, between two of its steps or while it waits. It says when it has:
+    /// [`isolate::collect_for_all`].
+    pub(crate) fn collect(&self) {
+        let isolate = {
+            let mut state = self.lock();
+            state.is_to_collect = true;
+            self.news.notify_all();
+            state.isolate.clone()
+        };
+        // Without the lock: V8 allocates for that.
+        if let Some(isolate) = isolate {
+            isolate.request_interrupt(isolate::collect_between_steps, ptr::null_mut());
+        }
+    }
+
+    /// Whether the program still has to collect its garbage for [`collect`](Self::collect).
+    pub(crate) fn takes_order_to_collect(&self) -> bool {
+        std::mem::take(&mut self.lock().is_to_collect)
+    }
+
+    /// Whether what the program holds is about to be free: it was told to stop no longer than `patience` ago, or is told
+    /// now.
+    pub(crate) fn leaves_soon(&self, now: Instant, patience: Duration) -> bool {
+        match self.lock().phase {
+            Phase::Running => self.memory.is_over(),
+            Phase::Stopped { told, .. } => now < told.at + patience,
+            Phase::Overdue(..) => false,
+            Phase::Finished => true,
+        }
     }
 
     /// A full collection begins, on the run's own thread.
@@ -486,6 +523,9 @@ impl Control {
         loop {
             if !matches!(state.phase, Phase::Running) {
                 return News::Stopped;
+            }
+            if std::mem::take(&mut state.is_to_collect) {
+                return News::Collect;
             }
             if !state.answers.is_empty() {
                 return News::Answers(std::mem::take(&mut state.answers));

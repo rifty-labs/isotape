@@ -406,16 +406,15 @@ Where to look first, without reading a message. The first line that fits counts:
 These are hints, not proof. A program can call your function with an argument it fails on, or leave a slow
 call open and wait for the time to run out. Do not bill anybody on them.
 
-- `'limit'` with `'process-memory'` blames nobody: the programs of a process share a [bound](#limits), they had passed
-  it together, and this one was chosen to stop, for no limit of its own. In `'shared-process'` that can be
+- `'limit'` with `'process-memory'` blames nobody: the programs of a process share [two bounds](#limits), on working memory and on
+  machine code, they had passed one together, and this one was chosen to stop, for no limit of its own. In `'shared-process'` that can be
   another tenant's doing; in the default placement they were all this tenant's. A repeat may well succeed, if your
   functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
   `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.
 - `'limit'` with `'memory'` is nearly always the program's own doing. In rare cases other programs of the process have a
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
-  a program that uses it and has hardly any left. Or they hold all of the 512 MiB that a process has for machine code, and
-  a regular expression finds no room for its own. Or its large strings and arrays took more than its part of the heaps, and
+  a program that uses it and has hardly any left. Or its large strings and arrays took more than its part of the heaps, and
   the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
   small pieces, and none is large enough for one array or string. The program that needs it then ends with
   `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
@@ -560,6 +559,12 @@ Whole numbers:
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
   bound, and one of the eight ends.
+- **The programs in one process also share the room for machine code**, that of functions which run often and of regular
+  expressions: 512 MiB on x64, 256 MiB on arm64. It counts toward `heapMiB` too, but V8 gives each piece of more than 128 KiB
+  whole steps of 256 KiB, so this room can be used up sooner. When only an eighth of it is free, a program that has more than its
+  [own part](#placement) is asked to collect its garbage, which takes some of its `cpuMs`, and if that is not enough it ends with
+  `'process-memory'`. Few programs come near: it takes some hundred functions or expressions that are hundreds of times longer than
+  usual ones.
 - **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
   as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
@@ -929,6 +934,7 @@ next `input`.
 | A security hole in V8 | exposes only that tenant's own runs, but none of isotape's limits on memory and processor time holds for their process any more | can expose every tenant's data in the process, call your functions and forge results in their name |
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
 | [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'process-memory'` because of another tenant's |
+| [Machine code](#limits), 512 MiB for a process, 256 on arm64 | is shared by one tenant's runs | is shared by all, and each run has a part that is its own |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and a [spare one](#isotape) | one process, and old ones that take no more runs until theirs have ended |
 
@@ -998,6 +1004,14 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). 3.5 of them are for programs, and each counts with 48 MiB more than its `heapMiB`: 20 runs
   at once with the default 128. Runs that no longer fit wait.
+- **Each program has its own part of the room for [machine code](#limits), and nobody can take that from it:** an eighth of
+  its `heapMiB` and 48 on x64, a sixteenth on arm64. With the default `heapMiB` of 128 that is 22 MiB, or 11 on arm64. It gets
+  more while there is room. When the room gets short, those with more than their part make way, one after the other: first
+  the tenant whose programs have the most beyond their parts together, and of those the program with the most. So a program within
+  its part goes on whatever the others do. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
+  programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost, and
+  a tenant can bring that about again and again. A program that does not stop when told keeps its code meanwhile, and after 50
+  milliseconds others with more than their part have to go in its place.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer: once a run waits, those that are

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::allocator::{self, Budget, Held};
 use crate::codec::Walking;
-use crate::control::Stop;
+use crate::control::{Control, Stop};
 use crate::counts;
 use crate::engine;
 use crate::heap::{self, After, Share};
@@ -260,6 +260,29 @@ unsafe extern "C" fn collected(
     }
     if is_full {
         watched.running.control.collection_ends();
+    }
+}
+
+/// Collects the garbage of the program so that others have room for machine code: V8 drops the code that was not used
+/// for a while, and says how much is left.
+pub(crate) fn collect_for_all(isolate: &mut v8::Isolate, control: &Control) {
+    isolate.low_memory_notification();
+    control.memory.javascript.has_collected();
+}
+
+/// V8 calls this between two steps of a program that was asked to: see [`Control::collect`].
+pub(crate) unsafe extern "C" fn collect_between_steps(
+    isolate: v8::UnsafeRawIsolatePtr,
+    _: *mut c_void,
+) {
+    // SAFETY: as in `collect_all`.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    let running = RUNNING.with(|running| running.borrow().clone());
+    // It may have done so while it waited.
+    if let Some(running) = running
+        && running.control.takes_order_to_collect()
+    {
+        collect_for_all(&mut isolate, &running.control);
     }
 }
 

@@ -27,7 +27,7 @@
 //!
 //! The shares grow in two places only, [`Claim::take`] and [`Share::hold`], and both look at the whole sum.
 //!
-//! Machine code is not in this range, see [`Claim`].
+//! Machine code is not in this range, see [`code`](crate::code).
 //!
 //! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for a
 //! large object although there is enough in all: seen for 8 MiB, with 2.5 GiB open. That one is then lost, with the
@@ -48,7 +48,7 @@ use crate::allocator::Refusal;
 use crate::limits::HEAP_CUSHION;
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
-use crate::{Error, Limits, counts};
+use crate::{Error, Limits, code, counts};
 
 const MIB: usize = 1024 * 1024;
 
@@ -56,7 +56,7 @@ const RANGE_BYTES: usize = 1 << 32;
 
 /// What limits are checked against: the range that all heaps in one process have together when V8
 /// compresses pointers, less room for what V8 itself keeps there.
-const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
+pub(crate) const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
     3584 * MIB
 } else {
     // No limit, but less than a `Hold` needs.
@@ -74,7 +74,7 @@ const ROOM: usize = RANGE_BYTES - SPARE;
 const NEW_ISOLATE: usize = 8 * MIB;
 
 /// V8 gives out the range in these steps. A page for small objects is one of them.
-const PIECE: usize = 256 * 1024;
+pub(crate) const PIECE: usize = 256 * 1024;
 
 /// The least that V8 opens for an object with a piece to itself. The object has more than
 /// `kMaxRegularHeapObjectSize`, half a piece, and V8 rounds up to pages of the system.
@@ -275,10 +275,6 @@ impl Held {
 /// It is made when a run is accepted. The share is taken before its isolate is made, and given back when
 /// that is gone. Whoever hears of the end of a run may use its share again at once: the claim ends
 /// with [`release`](Self::release), and the next run waits until the memory is really there.
-///
-/// Not shared out yet, see <https://github.com/rifty-labs/isotape/issues/3>: the 512 MiB that machine code has of
-/// its own for all programs together. If they are full, a regular expression ends its program as if the
-/// heap were full.
 pub(crate) struct Claim {
     heap_bytes: usize,
     held: Held,
@@ -349,6 +345,7 @@ impl Claim {
         let slot = (heap.slots.trailing_ones() as usize).min(SLOTS - 1);
         heap.slots |= 1 << slot;
         drop(heap);
+        account.javascript.begin(self.heap_bytes);
         Some(Rc::new(Share {
             heap_bytes: self.heap_bytes,
             addresses,
@@ -642,17 +639,21 @@ impl Share {
         self.spaces(isolate).0
     }
 
-    /// The same, and the bytes of machine code.
-    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize) {
-        let (mut bytes, mut large, mut code) = (0, 0, 0);
+    /// The same, and the bytes of machine code: in pages for many functions, and in large ones.
+    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, [usize; 2]) {
+        let (mut bytes, mut large, mut code) = (0, 0, [0; 2]);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
                 continue;
             };
             match space.space_name().to_bytes() {
                 // Not in this range.
-                b"code_space" | b"code_large_object_space" => {
-                    code += space.space_size();
+                b"code_space" => {
+                    code[0] += space.space_size();
+                    continue;
+                }
+                b"code_large_object_space" => {
+                    code[1] += space.space_size();
                     continue;
                 }
                 // Shared by all.
@@ -677,7 +678,9 @@ impl Share {
     fn measure(&self, isolate: &mut v8::Isolate) -> Held {
         let (held, code) = self.spaces(isolate);
         self.known_bytes.set(held.bytes);
-        self.known_code.set(code);
+        let [small, large] = code;
+        self.known_code.set(small + large);
+        self.account.javascript.count(self.slot, small, large);
         self.known_addresses.set(held.addresses);
         self.since.set(0);
         self.charge(held.addresses);
@@ -735,6 +738,7 @@ impl Drop for Share {
             }
         }
         self.charge(0);
+        self.account.javascript.end(self.slot);
         let mut heap = lock();
         heap.programs[self.slot] = None;
         heap.taken -= self.addresses + self.more.get();
@@ -791,6 +795,14 @@ pub(crate) fn fits(bytes: usize) -> bool {
     share.is_none_or(|share| bytes <= share.heap_bytes)
 }
 
+/// V8 takes `len` bytes for machine code from `start`. Whether they are in the range for that of JavaScript.
+pub(crate) fn code_opened(start: usize, len: usize) -> bool {
+    // SAFETY: as in `may_open`.
+    let share = unsafe { INSIDE.get().as_ref() };
+    let program = share.map(|share| (&share.account.javascript, share.slot));
+    code::opened(program, start, len)
+}
+
 /// The limit for V8 once it has come to its own. A table that grows needs its old size and twice that at the same
 /// time. V8 has to let that through, or the thread is lost: here it is counted, see [`Share::may_open`].
 pub(crate) fn limit_at_the_end(initial: usize) -> usize {
@@ -845,7 +857,7 @@ static OWNERS: [AtomicU16; RANGE_BYTES / PIECE] =
 static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
 /// As many as a `u64` has bits, for [`Heap::slots`].
-const SLOTS: usize = 64;
+pub(crate) const SLOTS: usize = 64;
 
 // Each program has a slot, and a mark fits into a byte.
 const _: () = assert!(

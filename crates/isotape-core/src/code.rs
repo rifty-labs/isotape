@@ -1,0 +1,400 @@
+//! The machine code of JavaScript: one range of addresses for all programs of the process, next to that of the heaps.
+//!
+//! V8 loses a program that finds no room there, and with it the process: a regular expression cannot do without its
+//! code. V8 asks for the pages under a lock of its own and we cannot refuse one for the same reason, so nobody waits
+//! here and nothing is refused. Instead, some programs are stopped before the range is full.
+//!
+//! **What holds:** the [`guaranteed`] parts of all programs that can run at the same time fit below [`MARK`], whatever
+//! their limits are. So if the range is filled past the mark, somebody has more than that, and whoever has not is never
+//! stopped for it. Checked when isotape is compiled, below.
+//!
+//! | | |
+//! |---|---|
+//! | V8 opens a piece for a program | [`opened`] counts it, before V8 can use it. |
+//! | V8 closes one | It does not say so. The count is right again after a collection of that program's garbage ([`Code::count`]), and when its isolate is gone. Until then it is too high, never too low. |
+//! | The range is filled past [`MARK`] | [`look`], on the thread of the watchdog: the tenant with the most beyond what is guaranteed, and of its programs the one with the most, is asked to collect its garbage. If that does not help it is stopped, and then the next. |
+//! | A program that was stopped does not come back | After [`PATIENCE`] it counts among those that stay, and the next has to go instead. |
+//!
+//! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
+//! own functions, which it copies there once.
+//!
+//! **It is addresses that run out, not bytes.** V8 gives a function its own steps of [`PIECE`] if it is longer than half
+//! of one, and leaves the rest of the last step empty. V8 tells us the bytes of all such functions of a program
+//! together, not how many there are. So that part of the count is the most it can be.
+//!
+//! **Not closed:** as in the range of the heaps, holes. A function of several steps needs them in one piece.
+
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::choose::{self, Holds};
+use crate::heap::{PIECE, SHARED_HEAP_BYTES, SLOTS};
+use crate::limits::HEAP_CUSHION;
+use crate::run::Running;
+use crate::{Limits, engine, watchdog};
+
+const MIB: usize = 1024 * 1024;
+
+/// What V8 reserves: `kMaximalCodeRangeSize` in its `src/common/globals.h`. A jump on ARM reaches less far.
+const RANGE_BYTES: usize = if cfg!(target_arch = "aarch64") {
+    256 * MIB
+} else {
+    512 * MIB
+};
+
+const RESERVE: usize = RANGE_BYTES / 8;
+
+/// More than this is too much.
+const MARK: usize = RANGE_BYTES - RESERVE;
+
+/// A program is guaranteed this part of what it may take of the heaps.
+const PART: usize = if cfg!(target_arch = "aarch64") { 16 } else { 8 };
+
+/// What a program with this limit can always have.
+const fn guaranteed(heap_bytes: usize) -> usize {
+    (heap_bytes + HEAP_CUSHION) / PART / PIECE * PIECE
+}
+
+const _: () = assert!(
+    !cfg!(feature = "ptrcomp")
+        // All programs, however the heaps are shared out among them.
+        || SHARED_HEAP_BYTES / PART <= MARK
+            // The largest one alone, and as many of the smallest as can run.
+            && guaranteed(Limits::MAX_HEAP_BYTES) <= MARK
+            && SHARED_HEAP_BYTES / (Limits::MIN_HEAP_BYTES + HEAP_CUSHION)
+                * guaranteed(Limits::MIN_HEAP_BYTES)
+                <= MARK
+            // V8 has a page for small functions in each isolate, and moves them to new ones when it collects.
+            && guaranteed(Limits::MIN_HEAP_BYTES) >= 8 * PIECE
+            && SLOTS < FOLLOWS as usize
+);
+
+/// Up to here a program that was asked to collect its garbage has time for that. One that is in the middle of a long
+/// call of V8's own code does not hear us.
+const WAIT_BELOW: usize = MARK + RESERVE / 4;
+
+/// Once there is that much room again below the mark, programs may be asked again. Else one that takes and drops a little at the mark
+/// would have the same neighbour collect over and over.
+const ASK_AGAIN_BELOW: usize = MARK - RESERVE / 4;
+
+/// How long the code of a program that was told to stop counts as gone though it is not.
+const PATIENCE: Duration = Duration::from_millis(50);
+
+/// What a program has of the range. Its thread writes, the watchdog reads.
+#[derive(Default)]
+pub(crate) struct Code {
+    open: AtomicUsize,
+    guaranteed: AtomicUsize,
+    asked: AtomicU8,
+}
+
+/// Not since there was room.
+const NOT_ASKED: u8 = 0;
+/// It was asked to collect its garbage.
+const ASKED: u8 = 1;
+/// It has done so.
+const HAS_COLLECTED: u8 = 2;
+
+/// What all programs have, in bytes of addresses.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the range starts. 0 until V8 has reserved it.
+static START: AtomicUsize = AtomicUsize::new(0);
+
+/// For each step of the range the slot plus one of the program it was opened for last, or 0. With [`FOLLOWS`] if it is
+/// not the first step of its piece.
+static OWNERS: [AtomicU8; RANGE_BYTES / PIECE] = [const { AtomicU8::new(0) }; RANGE_BYTES / PIECE];
+
+const FOLLOWS: u8 = 1 << 7;
+
+/// By slot, how many steps have its mark. One that V8 has closed keeps it until it is opened again.
+static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+/// Whether a program was asked since there was room.
+static HAS_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// V8 has reserved `len` addresses for the machine code of JavaScript.
+pub(crate) fn reserved(start: usize, len: usize) {
+    if !cfg!(feature = "ptrcomp") {
+        return;
+    }
+    if len < RANGE_BYTES {
+        engine::die(
+            "this build of V8 has less room for machine code than isotape shares out; build isotape with the \
+             version of the crate `v8` that it asks for",
+        );
+    }
+    START.store(start, Ordering::Release);
+}
+
+/// The steps that these addresses begin in, or `None` if they are not in the range.
+fn steps(start: usize, len: usize) -> Option<std::ops::Range<usize>> {
+    let range = START.load(Ordering::Acquire);
+    let from = start
+        .checked_sub(range)
+        .filter(|from| range != 0 && *from < RANGE_BYTES)?;
+    Some(from / PIECE..(from + len).div_ceil(PIECE).min(OWNERS.len()))
+}
+
+/// V8 takes `len` bytes from `start`, for `program` if there is one on this thread. Whether they are in the range.
+///
+/// Called under V8's locks. The one of the range is among them, so no other thread is here.
+pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) -> bool {
+    let Some(steps) = steps(start, len) else {
+        return false;
+    };
+    let bytes = steps.len() * PIECE;
+    let mark = program.map_or(0, |(_, slot)| slot as u8 + 1);
+    for (i, owner) in OWNERS[steps].iter().enumerate() {
+        let follows = if i > 0 && mark != 0 { FOLLOWS } else { 0 };
+        unmark(owner.swap(mark | follows, Ordering::Relaxed));
+    }
+    let Some((code, slot)) = program else {
+        return true;
+    };
+    MARKED[slot].fetch_add((bytes / PIECE) as u64, Ordering::Relaxed);
+    code.open.fetch_add(bytes, Ordering::Relaxed);
+    add(bytes);
+    true
+}
+
+fn add(bytes: usize) {
+    let before = OPEN.fetch_add(bytes, Ordering::Relaxed);
+    // The watchdog comes back by itself as long as there is too much.
+    if before <= MARK && before + bytes > MARK {
+        watchdog::wake();
+    }
+}
+
+fn unmark(mark: u8) {
+    if let Some(slot) = usize::from(mark & !FOLLOWS).checked_sub(1) {
+        MARKED[slot].fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Bytes of addresses that programs have in the range.
+pub(crate) fn open() -> usize {
+    OPEN.load(Ordering::Relaxed)
+}
+
+/// How long the range is, once V8 has reserved it.
+pub(crate) fn reserved_bytes() -> usize {
+    if START.load(Ordering::Relaxed) == 0 {
+        0
+    } else {
+        RANGE_BYTES
+    }
+}
+
+impl Code {
+    /// The program of this run has `heap_bytes` as its limit.
+    pub(crate) fn begin(&self, heap_bytes: usize) {
+        self.guaranteed
+            .store(guaranteed(heap_bytes), Ordering::Relaxed);
+    }
+
+    /// V8 says that the program has `small` bytes in pages for many functions, and `large` in functions with steps of
+    /// their own. On the thread of the program, not while V8 opens pages for it.
+    pub(crate) fn count(&self, slot: usize, small: usize, large: usize) {
+        let has_been_asked = self.asked.load(Ordering::Relaxed) == ASKED;
+        if has_been_asked && large > 0 {
+            forget_closed(slot);
+        }
+        // No more of them than their bytes allow, nor than we have seen.
+        let most = (large / (PIECE / 2)).min(MARKED[slot].load(Ordering::Relaxed) as usize);
+        let steps = small.div_ceil(PIECE) + most.max(large.div_ceil(PIECE));
+        self.set(steps * PIECE);
+    }
+
+    fn set(&self, open: usize) {
+        let before = self.open.swap(open, Ordering::Relaxed);
+        if open >= before {
+            add(open - before);
+        } else {
+            OPEN.fetch_sub(before - open, Ordering::Relaxed);
+        }
+    }
+
+    /// The program was asked, and has collected its garbage.
+    pub(crate) fn has_collected(&self) {
+        let _ =
+            self.asked
+                .compare_exchange(ASKED, HAS_COLLECTED, Ordering::Relaxed, Ordering::Relaxed);
+        watchdog::wake();
+    }
+
+    /// Its isolate is gone, and its pages with it.
+    pub(crate) fn end(&self, slot: usize) {
+        self.set(0);
+        if MARKED[slot].load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        for owner in &OWNERS {
+            let mark = owner.load(Ordering::Relaxed);
+            if usize::from(mark & !FOLLOWS) == slot + 1 {
+                take_off(owner, mark);
+            }
+        }
+    }
+
+    fn beyond(&self) -> usize {
+        self.open
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.guaranteed.load(Ordering::Relaxed))
+    }
+}
+
+/// Whoever takes a mark away takes it off the count: another thread may be opening the step.
+fn take_off(owner: &AtomicU8, mark: u8) {
+    let taken = owner.compare_exchange(mark, 0, Ordering::Relaxed, Ordering::Relaxed);
+    if taken.is_ok() {
+        unmark(mark);
+    }
+}
+
+/// Finds the steps V8 has closed since they were opened for the program on this thread. The system fills those with
+/// zeros on Linux, and V8 never leaves the first two words of a piece at zero: there are its flags and its number. macOS may
+/// leave them as they were for a while. Then the count stays the most it can be.
+fn forget_closed(slot: usize) {
+    let start = START.load(Ordering::Relaxed);
+    let mut is_closed = false;
+    for (step, owner) in OWNERS.iter().enumerate() {
+        let mark = owner.load(Ordering::Relaxed);
+        if usize::from(mark & !FOLLOWS) != slot + 1 {
+            continue;
+        }
+        if mark & FOLLOWS == 0 {
+            let words = ptr::with_exposed_provenance_mut::<u64>(start + step * PIECE);
+            is_closed = (0..2).all(|i| {
+                // SAFETY: V8 reserves the range once, readable, and never gives it back; a step has more than two words,
+                // and starts at a multiple of 8. Others may write there meanwhile, so the reads are atomic. What they
+                // find decides about a count only.
+                unsafe { AtomicU64::from_ptr(words.add(i)) }.load(Ordering::Relaxed) == 0
+            });
+        }
+        if is_closed {
+            take_off(owner, mark);
+        }
+    }
+}
+
+/// If the range is nearly full, asks a program to collect its garbage, or stops one. Returns whether to look again soon.
+pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> bool {
+    let open = open();
+    if open <= ASK_AGAIN_BELOW && HAS_ASKED.swap(false, Ordering::Relaxed) {
+        for run in runs {
+            let asked = &run.control.memory.javascript.asked;
+            asked.store(NOT_ASKED, Ordering::Relaxed);
+        }
+    }
+    if open <= MARK {
+        return false;
+    }
+    let codes = || runs.iter().map(|run| (run, &run.control.memory.javascript));
+    loop {
+        let stays: usize = codes()
+            .filter(|(run, _)| !run.control.leaves_soon(now, PATIENCE))
+            .map(|(_, code)| code.open.load(Ordering::Relaxed))
+            .sum();
+        if stays <= MARK {
+            return true;
+        }
+        let running: Vec<_> = codes()
+            .filter(|(run, _)| !run.control.memory.is_over())
+            .collect();
+        let holds: Vec<Holds> = running
+            .iter()
+            .map(|(run, code)| Holds {
+                tenant: run.control.memory.tenant(),
+                counts: code.beyond(),
+                gains: code.open.load(Ordering::Relaxed),
+            })
+            .collect();
+        let Some(&first) = choose::largest(&holds, stays - MARK).first() else {
+            return true;
+        };
+        let (run, code) = running[first];
+        // Whoever was asked before has its time first.
+        let is_waited_for = running
+            .iter()
+            .any(|(_, code)| code.asked.load(Ordering::Relaxed) == ASKED);
+        if is_waited_for && open <= WAIT_BELOW {
+            return true;
+        }
+        if code.asked.load(Ordering::Relaxed) == NOT_ASKED && open <= WAIT_BELOW {
+            code.asked.store(ASKED, Ordering::Relaxed);
+            HAS_ASKED.store(true, Ordering::Relaxed);
+            run.control.collect();
+            return true;
+        }
+        run.control.memory.stop_for_all();
+    }
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+mod tests {
+    use super::*;
+    use crate::run::tests::is_alone;
+
+    fn open_of(code: &Code) -> usize {
+        code.open.load(Ordering::Relaxed) / PIECE
+    }
+
+    /// The range is made up: V8 is not there, and nothing is opened.
+    #[test]
+    fn it_counts_addresses_and_never_too_few() {
+        if !is_alone("code::tests::it_counts_addresses_and_never_too_few") {
+            return;
+        }
+        const START: usize = 1 << 40;
+        reserved(START, RANGE_BYTES);
+        let (first, second) = (Code::default(), Code::default());
+        let at = |step: usize| START + step * PIECE;
+        assert!(!opened(Some((&first, 0)), START - PIECE, PIECE));
+        assert!(!opened(Some((&first, 0)), START + RANGE_BYTES, PIECE));
+        assert_eq!(open(), 0);
+
+        // A page for small functions, eight large ones in a step each, and one in three.
+        assert!(opened(Some((&first, 0)), at(0), PIECE));
+        for step in 1..9 {
+            assert!(opened(Some((&first, 0)), at(step), 180 << 10));
+        }
+        assert!(opened(Some((&first, 0)), at(9), 2 * PIECE + 1));
+        assert_eq!((open_of(&first), open()), (12, 12 * PIECE));
+
+        // All are still there. Their bytes alone would be 9 steps.
+        first.count(0, PIECE, 8 * (180 << 10) + 2 * PIECE + 4096);
+        assert!((12..=13).contains(&open_of(&first)), "{}", open_of(&first));
+        // Two large ones are left. Their bytes allow for no more than that.
+        first.count(0, PIECE, 2 * (180 << 10));
+        assert_eq!(open_of(&first), 3);
+        first.count(0, PIECE, 0);
+        assert_eq!(open_of(&first), 1);
+
+        // V8 has closed these, and opens them for another.
+        for step in 1..9 {
+            assert!(opened(Some((&second, 1)), at(step), PIECE));
+        }
+        assert_eq!(MARKED[0].load(Ordering::Relaxed), 4);
+        assert_eq!(MARKED[1].load(Ordering::Relaxed), 8);
+        assert_eq!(open(), 9 * PIECE);
+        first.end(0);
+        assert_eq!(MARKED[0].load(Ordering::Relaxed), 0);
+        assert_eq!(open(), 8 * PIECE);
+        second.end(1);
+        assert_eq!(open(), 0);
+        assert!(OWNERS.iter().all(|it| it.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn the_usual_limit_guarantees_what_the_docs_say() {
+        let mib = if cfg!(target_arch = "aarch64") {
+            11
+        } else {
+            22
+        };
+        assert_eq!(guaranteed(Limits::default().heap_bytes), mib * MIB);
+    }
+}

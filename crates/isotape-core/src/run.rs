@@ -717,12 +717,15 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         // Under a lock that others wait for.
         malloc::uncounted(|| state.borrow().running.outlet.waits());
     }
-    match control.wait(due) {
-        News::Stopped => Err(End::Stopped),
-        News::Due => Ok(()),
-        News::Answers(answers) => {
-            host::arrive(scope, answers);
-            Ok(())
+    loop {
+        match control.wait(due) {
+            News::Stopped => return Err(End::Stopped),
+            News::Due => return Ok(()),
+            News::Collect => isolate::collect_for_all(scope, control),
+            News::Answers(answers) => {
+                host::arrive(scope, answers);
+                return Ok(());
+            }
         }
     }
 }

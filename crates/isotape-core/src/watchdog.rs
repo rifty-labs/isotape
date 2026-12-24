@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::code;
 use crate::control::Look;
 use crate::malloc::{self, Account};
 use crate::run::Running;
@@ -106,7 +107,9 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
         .iter()
         .map(|run| &*run.control.memory)
         .collect();
-    let mut next = malloc::stop_largest(&accounts).then_some(now + OFTEN);
+    let is_too_much = malloc::stop_largest(&accounts);
+    let is_too_much = code::look(&watched.runs, now) || is_too_much;
+    let mut next = is_too_much.then_some(now + OFTEN);
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
