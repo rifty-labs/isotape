@@ -172,6 +172,19 @@ test("of many new tenants at once one gets it, and the others wait for a start a
   assert.equal(started.length, 6);
 });
 
+test("a tenant that loses its process again and again takes it each time, and that costs others no place", time, async (t) => {
+  const { run, held, spare } = open(t, { maxProcesses: 3 });
+  await run("b");
+  for (let i = 0; i < 4; i++) {
+    const ready = await spare();
+    const { result } = await held("a");
+    ready.kill("SIGKILL");
+    assert.equal((await result).status, "lost", "it was in that process");
+  }
+  const others = await Promise.all([run("b"), run("a"), run("c")]);
+  assert.ok(others.every(({ status }) => status === "ok"));
+});
+
 test("it has one of the places, and a tenant that needs one gets it", time, async (t) => {
   const { run, started, spare, hasSpare } = open(t, { maxProcesses: 2 });
   await run("a");

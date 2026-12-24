@@ -111,6 +111,9 @@ export interface IsotapeOptions {
   spare one again. isotape starts it after your first run, and a new one once the first runs of the tenant that took it
   have ended or have gone on for about a second, at a moment when no run waits. If several new tenants come at once, one gets
   the spare process and the others wait for a start.
+  Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time, and so does a
+  customer who comes under ever new names. Other new tenants then wait for a start, as if there were no spare process. It
+  costs them that time, never a place.
   It counts toward `maxProcesses`: while as many tenants have a process, there is no spare one. It costs the memory of
   one idle worker process, does not keep your service from ending, and ends with `close()`, or when no run has begun
   for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
