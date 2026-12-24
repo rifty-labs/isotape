@@ -593,7 +593,10 @@ mod tests {
 
     impl Outlet for End {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
-        fn leaving(&self, _: Lost) {}
+        /// Its thread keeps this for good, so whoever waits for the end of the run has to hear something else.
+        fn leaving(&self, why: Lost) {
+            let _ = self.0.send(why.reason().into());
+        }
         fn worn_out(&self, _: u32) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
