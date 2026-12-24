@@ -65,8 +65,12 @@ const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
 };
 
 /// The end of the range that programs cannot take. It is for collecting garbage, and for the parts of a new
-/// isolate that V8 does not take from the pages it keeps.
+/// isolate that V8 does not take from the pages it keeps. [`READ_ONLY`] is a part of it that nobody gets.
 const SPARE: usize = 128 * MIB;
+
+/// V8 keeps the first part of the range for the objects that all isolates share and nobody changes. They need less than
+/// 2 MiB, which count as open. The rest does not, but V8 gives it to nobody.
+const READ_ONLY: usize = 16 * MIB;
 
 /// All that programs can have open.
 const ROOM: usize = RANGE_BYTES - SPARE;
@@ -1209,7 +1213,19 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
 
 /// The shares fit into the range, so if it is short of room, V8 keeps pages of programs that have ended.
 /// It lets go of them when an isolate hears that memory is short, and no other isolate is at hand.
+///
+/// Not if the isolate for that may find no room itself: V8 would end the process. What the caller needs is not there then.
+/// It is not promised here, unlike with [`Room`]: programs that keep to their share would be refused for it.
 pub(crate) fn empty_the_store() {
+    static AT_IT: AtomicUsize = AtomicUsize::new(0);
+    let all = (AT_IT.fetch_add(1, Ordering::Relaxed) + 1) * NEW_ISOLATE;
+    if open_or_promised(STEPS.load(Ordering::Relaxed)) + all <= RANGE_BYTES - READ_ONLY {
+        let_go_of_kept_pages();
+    }
+    AT_IT.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn let_go_of_kept_pages() {
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     malloc::uncounted(|| {
@@ -1237,6 +1253,24 @@ mod tests {
     fn program() -> Rc<Share> {
         START.store(RANGE_BYTES, Ordering::Relaxed);
         share(64 * MIB, Held::default())
+    }
+
+    #[test]
+    fn the_store_is_not_emptied_if_the_isolate_for_that_may_find_no_room() {
+        if !is_alone(
+            "heap::tests::the_store_is_not_emptied_if_the_isolate_for_that_may_find_no_room",
+        ) {
+            return;
+        }
+        for (left, isolates) in [(NEW_ISOLATE - PIECE, 0), (NEW_ISOLATE, 1)] {
+            STEPS.store(
+                ((RANGE_BYTES - READ_ONLY - left) / PIECE) as u64,
+                Ordering::Relaxed,
+            );
+            let before = counts::counts().isolates;
+            empty_the_store();
+            assert_eq!(counts::counts().isolates - before, isolates, "{left}");
+        }
     }
 
     #[test]
