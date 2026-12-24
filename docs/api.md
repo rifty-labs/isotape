@@ -106,9 +106,9 @@ export interface IsotapeOptions {
   no run waits for, or else the one whose tenant's turn comes last, if that is after this one's. If there is
   none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile. The process
   that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
-  wait too; only one that has just been started still takes runs until it is ready. While `maxProcesses` exist, a tenant
-  that needs a new process because of a [program that does not stop](#limits) waits until the old one has ended, and no
-  process of another tenant makes room for it.
+  wait too; only one that has just been started still takes runs until it is ready. A tenant that needs
+  a new process because of a [program that does not stop](#limits) gets the spare one, if there is one. If not, and
+  `maxProcesses` exist, it waits until the old one has ended, and no process of another tenant makes room for it.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
@@ -436,8 +436,9 @@ call open and wait for the time to run out. Do not bill anybody on them.
   others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
   then the same in words. `out-of-memory` is also a program
   that took too much working memory. One that filled its heap can be behind the first and the last. No text of a program is
-  in it. But a program that broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not
-  plain ASCII becomes `?`.
+  in it. If V8 found an error in itself, the line has none of these names: it says `V8 failed a check of its own` or
+  `V8 says`, and then V8's own words. And a program that broke V8 can write a line of its own, so it is cut to 300
+  characters, and any that is not plain ASCII becomes `?`.
 
 ## Limits
 
@@ -630,7 +631,8 @@ const result = await isotape.run({
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
 - **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
-  not if a function throws at once, cancels the run or closes the `Isotape`. A program gets at most `hostCalls`
+  not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
+  `hostErrors` either. A program gets at most `hostCalls`
   functions started this way, one after the other on your event loop, as at any time before.
 - Calls start in the order the program made them. They may finish in any order.
 - **Small calls made together are sent together.** The first is sent at once, the others when the program next
@@ -804,7 +806,9 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   process that has it, and each run maps each of its handles. Both have a bound in the system, often about 65,000
   mappings for a process. If the system refuses a mapping, the run ends with `status: 'error'` before the
   program starts, or the host call rejects with `HOST_FUNCTION_FAILED`; the message says why. If it refuses the
-  memory or the file for a copy, the process ends, and its runs are `'lost'`.
+  memory or the file for a copy, the process ends, and its runs are `'lost'`. With `vm.overcommit_memory=2`,
+  by [the kernel's documentation](https://docs.kernel.org/mm/overcommit-accounting.html), Linux counts each handle in
+  full for each run that maps it, also if the run writes nothing, and so refuses much sooner.
 - One handle holds at most 2032 MiB. `shareBytes` rejects more, and what is not a `Uint8Array`, with
   `ISOTAPE_BAD_OPTION`.
 - A host function that returns a released handle has failed, as if its value could not cross.
@@ -845,7 +849,7 @@ next `input`.
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
 | [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
-| Cost | a process per active tenant | one process |
+| Cost | a process per active tenant, and a [spare one](#isotape) | one process |
 
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
@@ -933,9 +937,9 @@ as this one:
 sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
 ```
 
-4711 is the number of the process. Take only this number from `reason`, and the command from here: a program that
-has broken out of V8 can write that line too, and what follows `sudo` can do anything. If the process ended more
-than an hour ago, ask for more than `1h`, such as `1d`.
+4711 is the number of the process. Take only this number from `reason` or `message`, and the command from here:
+a program that has broken out of V8 can write that line too, and what follows `sudo` can do anything. If the
+process ended more than an hour ago, ask for more than `1h`, such as `1d`.
 
 macOS tells the process of a forbidden call, but not which of its threads made it, so the call in `reason` can be
 the wrong one. The log of macOS has the right one, but only an administrator can read it, so isotape does not do it
@@ -1069,7 +1073,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
-| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |
+| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
 | `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
 | `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
@@ -1099,7 +1103,7 @@ also compiles one short script of isotape's.
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
+| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |

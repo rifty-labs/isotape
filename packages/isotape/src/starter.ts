@@ -7,7 +7,8 @@ import { inNoContext, launch, launchWorker } from "./launch.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
- * not trust each other. It gives programs of the last coarse clocks, and does some work ahead for the second.
+ * not trust each other. It does some work ahead for the second. For the last it gives programs coarse clocks, and lets
+ * no run wait for a program that does not stop.
  */
 export type Whom = "one" | "later" | "all";
 

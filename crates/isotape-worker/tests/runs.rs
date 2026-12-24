@@ -812,10 +812,10 @@ fn a_message_too_large_for_malloc_is_refused_by_name() {
             Kind::Hello => Service::silent(service::command()),
             _ => Service::new(),
         };
-        // The first of many frames: kind, length, id, total.
-        let mut frame = [kind as u8, 0, 1, 0, 1, 0, 0, 0].to_vec();
+        // The header of the first of many frames: kind, length, id, total. Nothing of the payload comes.
+        let id = u8::from(kind != Kind::Hello);
+        let mut frame = [kind as u8, 0, 1, 0, id, 0, 0, 0].to_vec();
         frame.extend(total.to_le_bytes());
-        frame.push(0);
         service.write(&frame);
         service.close().assert_said(1, "too-large");
     }
