@@ -38,55 +38,59 @@ line after rusty_v8 has taken it, and only the last numbers of the version chang
 it was on 7 November; on 24 December the branch it came from had fixes for dozens of published holes more (#151, which also
 says how to look again). The daily job does not see this.
 
-**Tried once, on 24 December 2026, and not adopted:** V8 15.8.62.112 from the first of the three places below, in rusty_v8 at
-the tag of our crate, with nothing else changed. All of CI passed with the archives, and a release up to its dry run. The
-sources of step 1 were tried in one job of their own, from a folder and with our packing changed for it; from a git
-repository only the notices and the list were made, and nothing was built. The other two places nobody has tried.
-[GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of our own
-is one.
+So isotape builds V8 itself, from the branch that rusty_v8 takes its V8 from: see the next section. If that branch has ended
+too, the way that is left is to ask [rusty_v8](https://github.com/denoland/rusty_v8/issues) for a newer line.
 
-The cheapest is to ask [rusty_v8](https://github.com/denoland/rusty_v8/issues) for a release. If that is not enough, isotape
-can use a V8 that we have built. There are three places to take the fix from:
+## Our own build of V8
 
-| From | Good | Bad |
-|---|---|---|
-| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same line of V8, with the fixes made for it since | it ends when Chrome stops mending that line: the one of 15.2 had its last version on 14 October 2026, seven weeks before there was a crate with a newer V8. And it is rewritten with each update, so a commit we use has to be kept in a repository of our own |
-| `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
-| one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
+`.github/workflows/v8.yml` builds it on GitHub's machines, from `packages/packaging/v8`. **Until isotape takes it, which is a
+change of its own, all builds still take the V8 of the crate.**
 
-What there is to do follows. It is no list of commands: those of the trial, for the build, the names of the files and the
-packing of the crate, are
-[in a comment of #151](https://github.com/rifty-labs/isotape/issues/151#issuecomment-8027690210). Begin with them.
+**What it is made from.** The sources of V8 at one of V8's own tags, and four small patches of Deno, which every release of
+rusty_v8 has as well: they concern the build, a check on Macs and a processor we do not use. None is ours, and none will be. The rest,
+from the libraries to the settings, is that of rusty_v8 at the tag of our crate. `source.env` names each commit.
 
-1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit. Put what
-   `cargo package --no-verify` makes of it into a git repository: the fork itself has more in it, such as the libraries of
-   V8's tests, and packing stops at those.
-   Then, in our `Cargo.toml`, a `[patch.crates-io]` for `v8` with the address (`git`) and the commit (`rev`) of that
-   repository, and `cargo update -p v8`. A folder (`path`) will not do: packing takes it for a crate of our own and finds
-   no `v8`.
+**What makes sure of that**
 
-   The notices and the list of what is in the worker, with the number of V8 in it, are made from these sources. With another
-   archive alone they would be wrong. `check-worker.ts` refuses the worker if the two numbers of V8 differ, and only then:
-   one commit put onto V8 leaves the number as it was, and nothing notices.
-2. `V8_FROM_SOURCE=1` builds V8 in the fork, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
-   it needs is under "Build V8 from Source" in the README of rusty_v8. Its scripts download clang, libclang and Rust's
-   tools without a look at their hashes, which are in V8's `DEPS`. For Linux it builds on Ubuntu 22.04, and so should we:
-   the archive may ask for the glibc of the machine it was built on.
-3. The archive and the file `src_binding_….rs` of each build go to a place that CI can read. `RUSTY_V8_ARCHIVE` names the
-   folder with both, in each workflow. Three places hand on only the variables they name, and have to learn this one:
-   `packages/packaging/linux/build.sh`, the job `old-c-library` in `ci.yml`, and `build` in `bench/src/main.rs`. The first
-   two run in a container, which has to see the folder too. CI and `bench/` also build with a V8 without pointer
-   compression, which is an archive of its own. **Without the variable the build takes the old V8 from GitHub.** The new
-   hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
-4. All steps above, from the notices on. `take-notices.ts` takes them from rusty_v8 itself and has to learn about the fork.
+- `take-source.sh` compares the commit of the tag and the whole tree with the patches on top. It is the tree of a commit in
+  [denoland/v8](https://github.com/denoland/v8), so anybody can compare the two there. Deno rewrites that branch with each update, and the
+  commit may be gone one day. V8's tag stays, the patches are here, and the sources are a file of the release.
+- `fetch-tools.py` compares every tool with a hash: compiler, libclang and Rust with those in V8's `DEPS`, gn and ninja with
+  those in `tools.json`. rusty_v8 itself does not look at them.
+- The build has no network. The libraries come by the commits that rusty_v8 names, its crates by its `Cargo.lock`.
+- Everything is built twice, on two machines, and one byte that differs stops the release.
+- Only the last job may write, only on `main`, started by hand, and it runs nothing that was built or checked out.
+- GitHub signs which workflow and commit made each file: `gh attestation verify <file> -R rifty-labs/isotape`.
+- The files are in a release of this repository, `v8-<version>`. Nobody can change it, administrators included. One could
+  delete it, but never put another one in its place ([releasing.md](releasing.md#releases-on-github)).
 
-What it costs:
+**What nothing makes sure of.** Both twins start from the same image of GitHub, with its Python and rustup: what is wrong there
+is wrong in both. rustup takes the Rust compiler for rusty_v8's own build script by version, over HTTPS. And whoever can put a
+commit on `main` can change the build. The history then shows it, and the hashes that isotape asks for do not change by
+themselves.
 
-- **Time to build.** On GitHub's runners for private repositories, with nothing in a cache: 2 h 13 min for Linux, 1 h 52 min
-  for the one without pointer compression, 20 min for macOS.
-- **The proof.** Whoever builds V8 has to show what from. Today that is rusty_v8. Then it is us: the build has to run in CI,
-  from a commit that is named, and all tests on both systems have to pass with it.
-- **Every fix after that.** Until a crate has caught up, each new hole is this work once more. Then the patch goes out again.
+### The next V8
+
+1. The newest commit of the branch `<line>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), with the
+   line of our crate, such as 15.8. Below Deno's own commits at the top is one that is called `Version …`: that is V8's tag.
+   In `source.env`: `V8` and `V8_COMMIT` from there, `DENO` and `V8_TREE` from the top, and `TAG`.
+2. Deno's commits again into `patches/`, one file each: `https://github.com/denoland/v8/commit/<commit>.patch`. Read them. More
+   than build and portability is a question for the owner of the project.
+3. If `DEPS` is another one than before, V8 may want other libraries than rusty_v8 has: then wait for rusty_v8. If only gn or
+   ninja changed, `fetch-tools.py` stops, and `tools.json` needs the new version and hashes.
+4. Push a branch. The workflow builds everything and releases nothing. One to two hours.
+5. After the merge, start the workflow `V8` on `main`. It builds once more and makes the release.
+
+### What stays open
+
+**A build of our own makes the wait shorter and does not end it.**
+
+- Chrome mends the line we are on for as long as it likes. When it stops, the branch gets nothing new, and there is no build to
+  make until rusty_v8 has a crate with the next line. The one of 15.2 had its last version on 14 October 2026, and the first
+  crate with 15.8 came on 2 December: **seven weeks**.
+- Also before that a line gets fewer fixes than the newest one. Not each fix is carried back, and the notes of Chrome do not say
+  whether an older line has the hole.
+- Moving to the next line before rusty_v8 has it would be work on rusty_v8 itself: a fork, which [GOAL.md](../GOAL.md) rules out.
 
 ## What a test watches
 

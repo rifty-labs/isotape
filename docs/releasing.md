@@ -160,6 +160,16 @@ order matters.
 
 There is no token of npm, neither in the repository nor in its secrets.
 
+## Releases on GitHub
+
+"Immutable releases" is on in the settings of the repository. **It holds for every release here, whatever it is for:** once
+one is published, nobody can change, add or remove a file or move its tag, administrators included. Only the title and the
+notes can still be edited. So make a draft, add everything, look at it, and publish then. A release with a mistake can be
+deleted, but [its tag cannot be used again](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases):
+the next one needs another name. `gh release verify <tag>` says whether a release is such a one.
+
+The ones called `v8-…` are not isotape. They have the V8 that isotape is built with: [v8-bump.md](v8-bump.md#our-own-build-of-v8).
+
 ## Crash reports
 
 The packages have no symbols. Those of each build are an artifact of it, `symbols-linux-x64` and `symbols-darwin-arm64`.
