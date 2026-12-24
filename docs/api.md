@@ -27,7 +27,7 @@ Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program]
 `MiB` is 1,048,576 bytes. Every `Ms` option is milliseconds.
 
 Your service needs Node 24 from 24.14.1 on, or 25.8.2 or newer. In some older versions a program can choose keys and strings that
-make your service slow.
+make your service slow, and isotape is not tested on the others. `new Isotape()` throws `ISOTAPE_UNSUPPORTED_NODE` on them.
 
 ## Isotape
 
@@ -61,7 +61,7 @@ export interface IsotapeOptions {
 
 - The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process.
 - The numbers are whole numbers, up to 2³¹−1.
-- The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
+- The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option, `ISOTAPE_UNSUPPORTED_NODE` if Node is too old, and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
   Apple silicon. It throws `ISOTAPE_BROKEN_INSTALL` where there is one and the package with it was not installed.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
@@ -1061,6 +1061,7 @@ export type IsotapeErrorCode =
   | 'ISOTAPE_CLOSED'
   | 'ISOTAPE_WORKER_START_FAILED'
   | 'ISOTAPE_SANDBOX_UNAVAILABLE'
+  | 'ISOTAPE_UNSUPPORTED_NODE'
   | 'ISOTAPE_UNSUPPORTED_PLATFORM'
   | 'ISOTAPE_BROKEN_INSTALL'
   | 'ISOTAPE_CACHE_DIRECTORY_UNSAFE';
@@ -1076,6 +1077,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
 | `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
+| `ISOTAPE_UNSUPPORTED_NODE` | this version of Node is too old | the message names it and the versions that work: install one of them |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
 | `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
