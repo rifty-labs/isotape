@@ -314,7 +314,7 @@ test("a worker with too much for a machine short of memory is ended with the run
     assert.ok(result.status === "lost", JSON.stringify(result));
     assert.match(
       result.reason,
-      /^isotape ended the worker process\. It was out of control: it took \d+ MiB of memory, more than a worker process may have while the machine is short of it\. If no program has broken out, /,
+      /^isotape ended the worker process\. It was out of control: macOS counts \d+ MiB of memory for it, more than a worker process may have while the machine is short of it\. If no program has broken out, /,
     );
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
