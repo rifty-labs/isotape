@@ -75,7 +75,7 @@ async function check(): Promise<void> {
     console.log(`\n${title}`);
     for (const [i, each] of [alone, ...damage].entries()) {
       const name = i === 0 ? NOTHING.name : report.sides[i]!.name;
-      console.log(`  ${name}: ${each.program} | neighbour ${each.neighbour} | service ${each.service} | next ${each.next}`);
+      console.log(`  ${name}: ${each.gotOut ? "GOT OUT, " : ""}${each.program} | neighbour ${each.neighbour} | service ${each.service} | next ${each.next}`);
     }
   }
   console.log("\nEverything ran, and every result was right.");
@@ -108,7 +108,7 @@ const named = <T>(title: string, side: Side, work: Promise<T>): Promise<T> =>
 
 async function run(starts: number, say: (line: string) => void): Promise<Report> {
   const short = starts === 1;
-  const tools = await setUp();
+  const tools = await setUp(!short);
   const commit = git("rev-parse", "--short", "HEAD");
   const sides = sidesOf(commit);
   const all = measures(SPEEDS);

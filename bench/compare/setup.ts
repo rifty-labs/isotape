@@ -33,17 +33,19 @@ export function environment(more: Record<string, string> = {}): Record<string, s
   return { ...Object.fromEntries(kept.flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : []))), ...more };
 }
 
-export async function setUp(): Promise<Tools> {
+/** `afresh`: installs the packages and builds isotape again, whatever is there. */
+export async function setUp(afresh: boolean): Promise<Tools> {
   if (PLATFORM !== "linux-x64") throw new Error(`The comparison runs on linux-x64 only for now, and this is ${PLATFORM}.`);
   mkdirSync(CACHE, { recursive: true });
   const node = join(await unpacked(`node-v${NODE.version}-${PLATFORM}`), "bin/node");
-  installPackages(node);
+  installPackages(node, afresh);
   refuseCargoSettings();
-  execFileSync("cargo", ["build", "--locked", "--release", "-p", "isotape-worker", "-p", "isotape-bench"], {
-    cwd: ROOT,
-    env: environment({ RUSTY_V8_ARCHIVE_SHA256: V8_SHA256 }),
-    stdio: "inherit",
-  });
+  const cargo = (...args: string[]) =>
+    execFileSync("cargo", args, { cwd: ROOT, env: environment({ RUSTY_V8_ARCHIVE_SHA256: V8_SHA256 }), stdio: "inherit" });
+  // As `bench/` does. Cargo goes by the times of files, and does not see a source dated before the last build. `v8` checks
+  // its download only when it is built.
+  if (afresh) cargo("clean", "--locked", "--release", "--workspace", "-p", "v8");
+  cargo("build", "--locked", "--release", "-p", "isotape-worker", "-p", "isotape-bench");
   return { node, bench: join(ROOT, "target/release/isotape-bench") };
 }
 
@@ -76,10 +78,10 @@ async function unpacked(name: string): Promise<string> {
 }
 
 /** `npm ci` checks every package against the hash in the lock file. */
-function installPackages(node: string): void {
+function installPackages(node: string, afresh: boolean): void {
   const lock = readFileSync(join(HERE, "package-lock.json"), "utf8");
   const stamp = join(HERE, "node_modules/.isotape-compare");
-  if (existsSync(stamp) && readFileSync(stamp, "utf8") === lock) return;
+  if (!afresh && existsSync(stamp) && readFileSync(stamp, "utf8") === lock) return;
   const npm = join(dirname(node), "../lib/node_modules/npm/bin/npm-cli.js");
   execFileSync(node, [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], {
     cwd: HERE,

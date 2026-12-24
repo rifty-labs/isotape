@@ -47,10 +47,13 @@ class Service {
     this.#process.on("exit", (code, signal) => (this.#how = signal ?? `exit code ${code}`));
   }
 
-  /** Linux ends it when the harness ends, however that ends: nobody else would stop a hostile program without protection. */
+  /**
+   * Linux ends it when the harness ends, however that ends: nobody else would stop a hostile program without protection.
+   * And it leaves no core file when it ends on purpose.
+   */
   static of(tools: Tools, side: Side, ...flags: string[]): Service {
     const service = [tools.node, ...side.flags, ...flags, join(HERE, "service.ts"), side.candidate!];
-    return new Service("setpriv", ["--pdeathsig", "KILL", ...service]);
+    return new Service("prlimit", ["--core=0", "setpriv", "--pdeathsig", "KILL", ...service]);
   }
 
   get pid(): number {
@@ -255,7 +258,8 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
       grownMib: peak.grown,
     };
   } catch (error) {
-    if (!(error instanceof ServiceEnded)) throw error;
+    // Hostile programs end a process by a signal. An exit code is a fault in the service, the harness or a candidate.
+    if (!(error instanceof ServiceEnded) || error.message.startsWith("ended: exit code")) throw error;
     const how = peak.tooMuch ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
     return { program: lost, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };

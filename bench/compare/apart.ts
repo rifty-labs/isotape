@@ -71,8 +71,8 @@ if (process.argv[1] === FILE) {
   const candidate = await open();
   // Where the memory is read, the service collects its garbage before that. So does this process.
   if (globalThis.gc) setInterval(globalThis.gc, 500);
-  // The service has ended.
-  process.on("disconnect", () => process.exit());
+  // The service has ended. An ordinary exit would wait for the programs that still run.
+  process.on("disconnect", () => process.kill(process.pid, "SIGKILL"));
   const send = (message: FromChild) => process.send!(message);
   let last = 0;
   const answers = new Map<number, (value: unknown) => void>();

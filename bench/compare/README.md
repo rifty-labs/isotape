@@ -13,11 +13,12 @@ isotape against bare V8, and more exactly.
 node bench/compare/compare.ts
 ```
 
-Needs linux-x64 as new as Ubuntu 22.04 or Debian 12 (glibc 2.34, libstdc++ 6.0.30, and `setpriv` of util-linux), Node
-24.14.1 or newer, [rustup](https://rustup.rs) and a C compiler, no `config.toml` for cargo, 8 GB of free memory, a
-network the first time, and a commit without local changes. It takes about 45 minutes, most of them pauses, and writes
-`results/<time>-<platform>-<commit>.json` and, made from it, the tables as `.md`. **It runs hostile programs, some of
-them without any protection.** They only do what `work.ts` says, but do not run it on a machine that must not stop.
+Needs linux-x64 as new as Ubuntu 22.04 or Debian 12 (glibc 2.34, libstdc++ 6.0.30, `setpriv` and `prlimit` of
+util-linux), Node 24.14.1 or newer, [rustup](https://rustup.rs) and a C compiler, no `config.toml` for cargo, 8 GB of
+free memory, a network the first time, and a commit without local changes. It takes about 45 minutes, most of them
+pauses, and writes `results/<time>-<platform>-<commit>.json` and, made from it, the tables as `.md`. **It runs hostile
+programs, some of them without any protection.** They only do what `work.ts` says, but do not run it on a machine that
+must not stop.
 
 ```sh
 node bench/compare/compare.ts check        # everything once, right results or an error, no figures
@@ -33,12 +34,12 @@ new ones by hand.
 
 | Column | Version | How it is used, and where its documentation says so | Licence |
 |---|---|---|---|
-| bare V8 | the `v8` crate of this repository | The baseline of [`bench/`](../README.md): the least code around V8, without a service, a limit or a second thread. A floor for what runs on V8, not a choice. The input is part of the program's text | |
+| bare V8 | the `v8` crate of this repository | The baseline of [`bench/`](../README.md): the least code around V8, without a service, a time limit or a second thread. A floor for what runs on V8, not a choice. The input is part of the program's text | |
 | isotape | this commit | `new Isotape()`, [README](../../README.md) | MIT |
 | isotape, `shared-process` | this commit | the same with `placement: 'shared-process'` | MIT |
 | isolated-vm, in the service | 7.0.3 | As in the example of [its README](https://github.com/laverdet/isolated-vm#examples): isolate, context and script made at once, the program run asynchronously; `timeout`, `memoryLimit`, cached data for a text seen before, `--no-node-snapshot`, `process.abort()` in `onCatastrophicError` | ISC |
 | isolated-vm, in a Node of its own | 7.0.3 | The same in a second Node process for all tenants, because the README says "It's a good idea to keep instances of `isolated-vm` in a different nodejs process". The harness brings the messages between the two, says when the second one has ended, and starts another (`apart.ts`) | ISC |
-| quickjs-wasi | 3.10.0 | As in [its README](https://github.com/vercel-labs/quickjs-wasi#readme): the module compiled once, a new instance for each program, `memoryLimit`, `interruptHandler`, `snapshot` and `restore`. It runs in the service's own thread | MIT |
+| quickjs-wasi | 3.10.0 | As in [its README](https://github.com/vercel-labs/quickjs-wasi#readme): the module compiled once, a new instance for each program, `memoryLimit`, `interruptHandler`, `snapshot` and `restore`; and from its types, `compile` and `evalBytecode` for a text seen before. It runs in the service's own thread | MIT |
 
 Each file in `candidates/` is one of them, and all there is between it and the harness.
 
@@ -50,6 +51,9 @@ Each file in `candidates/` is one of them, and all there is between it and the h
   line of the program that computes, that can be a part of the difference.
 - isolated-vm makes an isolate, a context and a script synchronously, as its example does. It has asynchronous ways,
   too, which leave the event loop more time.
+- A text seen before is compiled again by isotape and bare V8 for every run; isotape keeps only the text, for each
+  tenant. With isolated-vm and quickjs-wasi the harness hands in what the first run has compiled, to all tenants, so the
+  first program of a new tenant has it, too.
 - Every program gets a fresh isolate, or the candidate's equal of one. Nothing of an earlier run is there.
 - Limits: 128 MiB for objects and 128 MiB for `ArrayBuffer`s. isolated-vm and quickjs-wasi have one number for both;
   they get 128 MiB.
@@ -111,7 +115,7 @@ harness does not take them apart.
 
 | Line | Why |
 |---|---|
-| A small program, next to isolated-vm and quickjs-wasi, with a prepared environment, too | The program and its result cross to another process and back. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
+| A small program, next to isolated-vm and quickjs-wasi, with a prepared environment, too | The input and the result cross to another process and back, and isotape compiles the program for every run; the others have compiled it before. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
 | The first program of a new tenant | With `shared-process` the same as for the small program. By default a tenant gets a process of its own. One stands ready; whoever comes before the next one does waits for a start. The service's event loop stands still while Node starts it ([#67](https://github.com/rifty-labs/isotape/issues/67)) |
 | Event loop at work, next to isolated-vm in a Node of its own | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it |
 | Host calls | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most |
@@ -136,6 +140,8 @@ ended, because a damaged process may end later. The **next** program is another 
   program tries `require`, `import`, `process`, `fetch`, `WebSocket`, `Deno`, and the constructors of the global object,
   of its input, of the host object and of a host function. **That no way was found does not prove that there is none**:
   a hole in the engine is another matter. What stands behind the engine then is the line "The program runs in".
+- **An array longer than V8 can make** is a line about V8. quickjs-wasi has another engine, and there the text that the
+  array is to be made from is over the memory limit already.
 - **One object with new keys without end** differs from run to run for isotape: V8 needs the old table and one of twice
   the size at once, and may end its process over that. With `shared-process` the neighbour is then lost, too
   ([#61](https://github.com/rifty-labs/isotape/issues/61)). One run in the table does not show how often.

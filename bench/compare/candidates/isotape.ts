@@ -5,7 +5,7 @@ import { BUFFERS_MIB, HEAP_MIB } from "../work.ts";
 
 /** As in the README of this repository, all options at their defaults except the placement. */
 export function open(options: IsotapeOptions = {}): Candidate {
-  if (!workerBinary().includes("/release/")) {
+  if (!workerBinary().endsWith("/target/release/isotape-worker")) {
     throw new Error("target/debug/isotape-worker is newer than the release build. Delete it and start again.");
   }
   const isotape = new Isotape(options);

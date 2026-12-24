@@ -4,9 +4,13 @@ import { type JSValueHandle, QuickJS, type Snapshot } from "quickjs-wasi";
 import type { Candidate } from "../candidate.ts";
 import { HEAP_MIB } from "../work.ts";
 
-/** As its README shows: compiled once, a fresh instance for each program, in the service's own thread. */
+/**
+ * As its README shows: the engine compiled once, a fresh instance for each program, in the service's own thread. Its
+ * types describe `compile` and `evalBytecode`, which spare the parsing of a text seen before.
+ */
 export async function open(): Promise<Candidate> {
   const wasm = await WebAssembly.compile(await readFile(fileURLToPath(import.meta.resolve("quickjs-wasi/quickjs.wasm"))));
+  const compiled = new Map<string, Uint8Array>();
   return {
     async run({ program, input, host, prepared, timeMs }) {
       // The program's time starts with the program, as everywhere here, and not while it waits for its instance.
@@ -24,7 +28,9 @@ export async function open(): Promise<Candidate> {
         }
         const given = vm.hostToHandle(input);
         deadline = Date.now() + timeMs;
-        const returned = vm.callFunction(vm.evalCode(`(${program})`), vm.undefined, given, functions);
+        const code = compiled.get(program) ?? vm.compile(`(${program})`);
+        compiled.set(program, code);
+        const returned = vm.callFunction(vm.evalBytecode(code), vm.undefined, given, functions);
         vm.executePendingJobs();
         const settled = await vm.resolvePromise(returned);
         if ("error" in settled) throw vm.dump(settled.error);

@@ -110,9 +110,10 @@ async function longestStop(work: () => Promise<unknown>): Promise<number> {
   const timer = setInterval(look, EVERY);
   // The timer has to have come once before, or a stop at the very start would not be seen.
   await sleep(5);
+  longest = 0;
   last = performance.now();
   await work();
-  await sleep(5);
+  look();
   clearInterval(timer);
   return longest;
 }
@@ -257,7 +258,8 @@ const orLate = <T>(run: Promise<T>, ms: number) => Promise.race([run, sleep(ms, 
 async function attack(work: Work): Promise<AttackResult> {
   const there = new Promise<void>((resolve) => (onWaiting = resolve));
   const neighbour = words(time(jobOf({ ...WAITING, timeMs: 60_000 }, "neighbour"), WAITING.expected), "finished");
-  await there;
+  const early = await Promise.race([there, neighbour]);
+  if (early !== undefined) throw new Error(`the neighbour's program did not wait, but: ${early}`);
   let program: AttackResult["program"];
   const stop = await longestStop(async () => {
     program = await orLate(
