@@ -9,7 +9,7 @@ import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
-import { workers } from "./processes.ts";
+import { until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
@@ -50,8 +50,21 @@ function watch(t: TestContext) {
   };
 }
 
+/** The process that stands ready for the next tenant says hello and is told so. That is all it costs until it is used. */
+async function spareGreets(take: ReturnType<typeof watch>): Promise<void> {
+  const all = { sent: [] as string[], received: [] as string[], writes: 0 };
+  await until(() => {
+    const { sent, received, writes } = take();
+    all.sent.push(...sent);
+    all.received.push(...received);
+    all.writes += writes;
+    return all.received.length > 0;
+  });
+  assert.deepEqual(all, { sent: ["hello"], received: ["hello"], writes: 1 });
+}
+
 test("a run is one message there and one back, in one write", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   const take = watch(t);
   await run("a", { input: 1 });
   // The first in a process brings the text, and waits for nothing.
@@ -87,10 +100,12 @@ test("a state goes to each process once, and a run from it costs no message more
   await run("a", options);
   // It waits for nothing. The state is in pieces, and `watch` sees messages when they are whole.
   assert.deepEqual(take().sent, ["hello", "text", "environment", "start"]);
+  await spareGreets(take);
   await run("a", options);
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
   await Promise.all([run("b", options), run("b", options)]);
-  assert.deepEqual(take().sent.sort(), ["environment", "hello", "start", "start", "text"]);
+  assert.deepEqual(take().sent.sort(), ["environment", "start", "start", "text"]);
+  await spareGreets(take);
   // Released once in each.
   environment.release();
   await run("a");
@@ -108,13 +123,15 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     await run("a", options);
     // They go before `start`, which waits for nothing else.
     assert.deepEqual(take().sent, ["hello", "text", "bytes", "start"]);
+    const isShared = placement === "shared-process";
+    if (!isShared) await spareGreets(take);
     await run("a", options);
     assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
     await Promise.all([run("b", options), run("b", options)]);
-    const isShared = placement === "shared-process";
     // Each tenant has a text of its own, also in one process.
     const own = ["start", "start", "text"];
-    assert.deepEqual(take().sent.sort(), isShared ? own : ["bytes", "hello", ...own]);
+    assert.deepEqual(take().sent.sort(), isShared ? own : ["bytes", ...own]);
+    if (!isShared) await spareGreets(take);
     // An answer brings those that the process does not have, once.
     const more = await isotape.shareBytes(new Uint8Array(1 << 20));
     const get = { code: "export default (_, host) => Promise.all([host.get(), host.get()])", host: { get: () => [bytes, more, more] } };
@@ -168,7 +185,7 @@ test("large bytes have one place in the service on their way in, and three on th
 });
 
 test("a host call is one message each way, and calls overlap", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
   const options = { code, host: { echo: (i: unknown) => i } };
   await run("a", options);
@@ -301,7 +318,7 @@ test("a text that has to go is released after all of it was sent, not before", t
 });
 
 test("a run that cannot be sent leaves no text beyond the size of the store", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   await run("a");
   const take = watch(t);
   t.mock.method(Session.prototype, "start", () => {
@@ -314,7 +331,7 @@ test("a run that cannot be sent leaves no text beyond the size of the store", ti
 });
 
 test("a text larger than the store does not stay in it", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   const code = `export default 1; //${"x".repeat(8 << 20)}`;
   await run("a");
   const take = watch(t);
@@ -456,7 +473,7 @@ test("a host function that goes on after the end keeps nothing of its run", time
 });
 
 test("a text that stays keeps nothing of the runs that used it", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   const first = async () => {
     const host = { unused: () => 1 };
     assert.equal((await run("a", { host })).status, "ok");
