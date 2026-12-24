@@ -38,7 +38,11 @@ export function memory(pid: number): number {
   return sum;
 }
 
-const filters = (pid: number | "self") => Number(/^Seccomp_filters:\s+(\d+)$/m.exec(read(`/proc/${pid}/status`))?.[1]);
+function filters(pid: number | "self"): number {
+  const count = /^Seccomp_filters:\s+(\d+)$/m.exec(read(`/proc/${pid}/status`))?.[1];
+  if (count === undefined) throw new Error(`Linux does not say how many filters on system calls process ${pid} has`);
+  return Number(count);
+}
 /** Whether the process has a filter on system calls of its own. All of a container can have one, the harness too. */
 export const filtered = (pid: number) => filters(pid) > filters("self");
 

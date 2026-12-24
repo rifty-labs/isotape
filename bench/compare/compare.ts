@@ -49,7 +49,7 @@ const git = (...args: string[]) => execFileSync("git", args, { cwd: ROOT, encodi
 
 /** What is here, if it is a commit and nothing else. */
 function cleanCommit(): string {
-  if (git("status", "--porcelain", "--", ".", ":!bench/compare/results") !== "") {
+  if (git("status", "--porcelain", "--untracked-files=normal", "--", ".", ":!bench/compare/results") !== "") {
     throw new Error("There are local changes, and a result has to name its commit. Commit them and start again.");
   }
   return git("rev-parse", "HEAD");
@@ -71,6 +71,10 @@ async function measure(): Promise<void> {
 /** The same with two runs each. A wrong result ends it. Says nothing about time. */
 async function check(): Promise<void> {
   const report = await run(1, (line) => console.error(line));
+  console.log("\nThe program runs in");
+  for (const [i, { process, filtered }] of report.places.entries()) {
+    console.log(`  ${report.sides[i + 1]!.name}: ${process}, ${filtered ? "with a" : "no"} filter on system calls`);
+  }
   for (const { title, alone, damage } of report.attacks) {
     console.log(`\n${title}`);
     for (const [i, each] of [alone, ...damage].entries()) {
@@ -139,7 +143,10 @@ async function run(starts: number, say: (line: string) => void): Promise<Report>
       say(`${each.title}: ${side.name}`);
       const damage = await named(each.title, side, attack(tools, side, each));
       if (side === NOTHING && !reached(each, damage)) {
-        throw new Error(`"${each.title}" does not do it without protection either: ${JSON.stringify(damage)}`);
+        throw new Error(
+          `Without protection the program "${each.title}" did not do what its line says, so the line would prove nothing. ` +
+            `Is the machine short of memory? What was seen: ${JSON.stringify(damage)}`,
+        );
       }
       return damage;
     }),

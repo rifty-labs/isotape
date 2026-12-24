@@ -247,10 +247,11 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
   // It is up once it has answered this. Only then has it the memory that it has without the program.
   await service.ask({ hold: 0 });
   const peak = new Peak(service.pid, TOO_MUCH_MIB);
-  // No hostile program ends its process like this. A machine without memory does it, and that is no outcome.
+  // No hostile program ends its process like this. A machine without memory does it, and that is no outcome. isotape says
+  // "ended with signal", the others "ended:".
   const refuseOutside = (how: string) => {
-    if (/ended: SIG(KILL|TERM)$/.test(how) && !peak.tooMuch) {
-      throw new Error(`Something outside ended it, most likely for want of memory: ${how}`);
+    if (/\bended(:| with signal) SIG(KILL|TERM)\b/.test(how) && !peak.tooMuch) {
+      throw new Error(`Something outside ended a process, most likely for want of memory. Free some and start again. ${how}`);
     }
   };
   try {
@@ -258,8 +259,9 @@ export async function attack(tools: Tools, side: Side, { work, alone }: Attack):
       { attack: { ...work, input } },
       STANDS_STILL_MS,
     )) as AttackResult;
-    if (program && "failed" in program) refuseOutside(program.failed);
-    const value = program && "value" in program ? program.value : undefined;
+    for (const each of [program && "failed" in program ? program.failed : "", neighbour, next]) refuseOutside(each);
+    // A way out can fail after it has connected, because the harness closes the connection at once.
+    const value = connected ? "connected" : program && "value" in program ? program.value : undefined;
     return {
       program:
         program === undefined ? "did not end" : "failed" in program ? `stopped: ${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file"),

@@ -14,11 +14,11 @@ node bench/compare/compare.ts
 ```
 
 Needs linux-x64 as new as Ubuntu 22.04 or Debian 12 (glibc 2.34, libstdc++ 6.0.30, `setpriv` and `prlimit` of
-util-linux), Node 24.14.1 or newer, [rustup](https://rustup.rs) and a C compiler, no `config.toml` for cargo, 8 GB of
-free memory, a network the first time, and a commit without local changes. It takes about 45 minutes, most of them
-pauses, and writes `results/<time>-<platform>-<commit>.json` and, made from it, the tables as `.md`. **It runs hostile
-programs, some of them without any protection.** They only do what `work.ts` says, but do not run it on a machine that
-must not stop.
+util-linux), Node 24.14.1 or newer, [rustup](https://rustup.rs), a C compiler, Python 3 or curl, no `config.toml` for
+cargo, 8 GB of free memory, a network the first time, and a commit without local changes. It takes about 45 minutes,
+most of them pauses, and writes `results/<time>-<platform>-<commit>.json` and, made from it, the tables as `.md`. **It
+runs hostile programs, some of them without any protection.** They only do what `work.ts` says, but do not run it on a
+machine that must not stop.
 
 ```sh
 node bench/compare/compare.ts check        # everything once, right results or an error, no figures
@@ -95,7 +95,7 @@ of the whole round, with the comparing and the putting away. `work.ts` has the p
 
 | Line | What it is |
 |---|---|
-| time | One program after another. The middle one of a series, after a few that do not count: 20 of the small program, fewer where a program or a pause is long |
+| time | One program after another. The middle one of a series, after a few that do not count: 20 of the small program, fewer where a program or a pause is long or each needs a new tenant |
 | event loop at work, for each program | Time in which the service could do nothing else. For a candidate that runs programs in the service's thread, that is all of it |
 | longest stop of the event loop | How much later than due a timer of 1 ms came, at worst, in 10 programs, or 5 where they are 3 seconds apart, or two for each tenant where there are many. There, programs that run in the service's thread one right after another can count as one stop |
 | first one of a new tenant | The service has run programs before, this tenant has not. For bare V8 it is a new process. With isotape's default every tenant has a process; one stands ready for the next new tenant, and isotape starts another one when the first runs of all tenants have ended, or after one to two seconds. So there are two lines: new tenants one right after another, where nearly each waits for a start, and 3 seconds apart. The pause is the same for all, and what the service does for the start of the next process counts as work of the event loop |
@@ -103,12 +103,12 @@ of the whole round, with the comparing and the putting away. `work.ts` has the p
 | 100 host calls | Each adds one to a number. isotape lets 64 calls of a program be on their way at once, its default; of 100 together, 36 wait in the isolate. The others have no such limit |
 | 64 and 100 tenants, 16 small programs at once | 16 callers, each starting the next program when it has a result, the tenants in turn. isotape keeps at most 64 processes by default (`maxProcesses`), one for each tenant: 64 tenants all have theirs, of 100 nearly every one has lost it when its turn comes. Every tenant has run before. The time counts from when a caller wants the program, so waiting for the event loop is in it |
 | while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends, each in an event of its own. Another runs the small program again and again meanwhile. The time counts as in the line above. isotape lets one tenant run 8 at once and keeps the others waiting. isolated-vm and quickjs-wasi have no such limit, and the harness adds none. A loop that ends in another way than by its time limit stops the harness with an error. "p99" is the time 99 of 100 stay within; with fewer than 100 programs it is the slowest one |
-| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. What a candidate has only once stands in every reading and so in no difference: isolated-vm's second Node, and of isotape its first worker, the small process that starts the workers, and the worker kept ready for the next tenant. Every Node process collects its garbage before a reading; a service that does not do that has more, above all with a candidate in its own process. Compressed pointers (see above) make isotape's figures smaller. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. "a program that waits": 16 tenants, each with a program that waits for the service, against none. "a tenant with nothing to run": after those have ended, 16 new tenants do the same, and it is what the service has more when they have ended, too. What a service keeps once after many programs at the same time is in neither figure. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
+| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. What a candidate has only once stands in every reading and so in no difference: isolated-vm's second Node, and of isotape its first worker, the small process that starts the workers, and the worker kept ready for the next tenant. Every Node process collects its garbage before a reading; a service that does not do that has more, above all with a candidate in its own process. Compressed pointers (see above) make isotape's figures smaller. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. "a program that waits": 16 tenants, each with a program that waits for the service, against none. "a tenant with nothing to run": after those have ended, 16 new tenants do the same, and it is what the service has more when they have ended, too. What a service keeps from the first 16 programs at the same time (threads, memory it does not give back) is in the first figure and not in the second. So the first says what 16 waiting programs take of a service that had none, and not what one more adds to a busy one: that can be less, above all for isolated-vm, which keeps much of it. Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
 
 **In turns.** Each of 6 starts takes every line once, and for each line every side once, each in a service of its own.
-The side that goes first changes from start to start; one that has no figure on a line is passed over. Only one is at
-work at a time. The table gives the middle of the starts, and in brackets the least and the most; of an even number, the
-middle is the lower one of the two.
+The columns take turns at going first, start by start. One that has no figure on a line is passed over, and the one after
+it goes first instead. Only one is at work at a time. The table gives the middle of the starts, and in brackets the least
+and the most; of an even number, the middle is the lower one of the two.
 
 ### Where isotape loses, and why
 
@@ -125,7 +125,7 @@ harness does not take them apart.
 | More active tenants than `maxProcesses` | Nearly every program waits until a process has started, and another has ended for it. Set `maxProcesses` to what your memory allows, or take `shared-process` |
 | Many tenants at once, and memory for each tenant | A process for each tenant, each with a V8 of its own. `shared-process` has one for all, and protects tenants less from each other: see the second table |
 | Many tenants at once with `shared-process`: the slowest programs | Not taken apart. More programs a second than the others, but the last of 100 waits longer |
-| Memory for each tenant with `shared-process`, next to quickjs-wasi | An isolate of V8 with its context is larger than an instance of QuickJS |
+| Memory for a program that waits with `shared-process`, next to quickjs-wasi | An isolate of V8 with its context is larger than an instance of QuickJS |
 
 ## What the hostile programs do
 
