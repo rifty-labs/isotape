@@ -231,6 +231,30 @@ test("a program that ignores its stop costs its process, but not the runs beside
   await until(() => !workers().includes(left!));
 });
 
+// That no run waits for a thread that is not back is a matter of time here. It is tested where no clock is needed, in
+// isotape-core: `nobody_waits_for_the_thread_of_a_stranger`.
+test("in a shared process, a tenant whose programs do not stop, again and again, does not stop the others", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process", maxRunsPerTenant: 2 });
+  for (let round = 0; round < 4; round++) {
+    const beside = await held("neighbour");
+    await until(() => workers().length === 1);
+    const [lost] = workers();
+    // One is busy where V8 looks for no stop. Its limit is processor time, or on a busy machine it could be stopped before it
+    // gets there. The other fills its heap, and V8 collects garbage before it stops.
+    const deaf = run("hostile", { code: DEAF, limits: { cpuMs: 100 } });
+    const full = run("hostile", { code: "let all; while (true) all = [all]", limits: { heapMiB: 256 } });
+    assert.equal((await deaf).status, "limit");
+    // The next run goes on in another process, while the old one is still there for the run in it.
+    const next = await run("neighbour", { input: round });
+    assert.ok(next.status === "ok" && next.value === round, next.status);
+    assert.ok(workers().includes(lost!) && workers().length === 2);
+    beside.end();
+    assert.equal((await beside.result).status, "ok");
+    assert.equal((await full).status, "limit");
+    await until(() => !workers().includes(lost!));
+  }
+});
+
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
   const script = `
     import { Isotape } from "isotape";

@@ -100,7 +100,8 @@ pub struct SetupLimits {
 /// Everything a run needs.
 #[derive(Debug)]
 pub struct Start<'a> {
-    /// The same number for two runs of one tenant, different for two tenants.
+    /// The same number for two runs of one tenant that go on at a time, different for two tenants. A tenant with no run
+    /// may come back with another.
     pub tenant: u32,
     /// The id of a stored state to start from.
     pub environment: Option<u32>,
