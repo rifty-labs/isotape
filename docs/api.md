@@ -845,6 +845,8 @@ export interface CloseOptions {
 - **Your service dies**, or is killed. The starter and the operating system then end the worker processes, programs
   included. A program cannot prevent that, not even one that broke V8. [On macOS](#macos) this needs the starter: if it is
   killed at the same moment, a program that broke V8 can live on.
+  An addon in your service that calls `fork` without `exec` keeps copies of its pipes: the worker processes then end only
+  after that copy of your service has ended too.
 - **In a worker thread of Node** an `Isotape` works too. Its worker processes belong to that thread: when the thread
   ends, they are ended with everything in them, also while the rest of your service goes on. So always `await` its
   `close` before the thread ends: that lets its runs finish, and without it the system keeps an entry of the ended
