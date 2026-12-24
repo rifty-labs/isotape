@@ -92,7 +92,10 @@ kills it: the worker asked for this at its start.
 **The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of only
 `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
 their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop (see "Leaving"). A setup
-is sent to one without it. Descriptor 2 is for people, one line about why the process ends. The service reads it
+is sent to one without it. `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its
+`hello` the worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process.
+No code runs in that isolate, and messages are taken meanwhile. Descriptor 2 is for people, one line about why the
+process ends. The service reads it
 as hostile text, and kills a process that writes more than 64 KiB there.
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond

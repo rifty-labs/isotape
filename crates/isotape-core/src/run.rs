@@ -140,6 +140,28 @@ fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run
     Ok(run)
 }
 
+/// Does now what is done once in a process, so that the first run need not: starts V8 and a thread for
+/// runs, and makes an isolate, which is gone when this is done. Returns at once.
+///
+/// For a process that is started before anybody needs it. No code runs in that isolate, and the next
+/// run gets one of its own as always. It is small and has no share of the heap, so runs that start
+/// meanwhile wait for nothing.
+///
+/// ```
+/// isotape_core::warm_up()?;
+/// # Ok::<(), isotape_core::Error>(())
+/// ```
+pub fn warm_up() -> Result<(), Error> {
+    engine::start(engine::abort);
+    threads::run(Box::new(|| {
+        let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
+        let mut isolate = counts::isolate(params);
+        v8::scope!(let scope, &mut isolate);
+        counts::context(scope);
+    }))
+    .map_err(|error| Error::System("a thread", error))
+}
+
 /// What others than the run's own thread know of it.
 pub(crate) struct Running {
     pub(crate) control: Control,
