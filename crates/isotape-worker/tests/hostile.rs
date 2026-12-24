@@ -144,8 +144,8 @@ fn of_two_lost_programs_the_first_is_the_reason() {
     let mut service = Service::new();
     let second = service.start(&Job {
         host: &["wait"],
-        // Not wall time, which goes on while it waits.
-        cpu_ms: SHORT,
+        // Not processor time: the process has 10 seconds from the loss of the first, however busy the machine is.
+        wall_ms: 5000,
         ..Job::new(
             "export default async (_, host) => {
                await host.wait();
@@ -158,7 +158,7 @@ fn of_two_lost_programs_the_first_is_the_reason() {
     service.end_of(first).assert_limit("memory");
     service.leaving();
     service.answer(&call, &string("go on"));
-    service.end_of(second).assert_limit("cpu");
+    service.end_of(second).assert_limit("wall");
     assert_lost(&service.close(), 0, ARRAY_TOO_LONG);
 }
 
