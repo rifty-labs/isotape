@@ -376,8 +376,9 @@ mod tests {
 
             // For each id the kinds and first bytes of its messages so far.
             let mut seen: HashMap<u32, Vec<(u16, u8)>> = HashMap::new();
-            let mut read = || {
-                worker.outbox.wait_until_written();
+            let mut read = || loop {
+                // Never waits for the writer without reading: a pipe can be as small as two writes.
+                let is_all = worker.outbox.is_empty();
                 let mut room = [0; 4096];
                 while let Ok(length) = pipe.read(&mut room) {
                     let mut reader = FrameReader::new(&room[..length]);
@@ -387,7 +388,10 @@ mod tests {
                         seen.entry(header.id).or_default().push(message);
                     }
                 }
-                seen.clone()
+                if is_all {
+                    return seen.clone();
+                }
+                thread::yield_now();
             };
             let calls = [(CALL, 1), (CALL, 2), (CALL, 3)];
             call(&other, 4);

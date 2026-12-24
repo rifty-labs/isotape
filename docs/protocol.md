@@ -141,7 +141,8 @@ moment, for either.
 **Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
 has read its `ended`, even if an answer to it is still being written: the worker drops what comes for a run that has
 ended. The id comes again only after some four billion runs in this process, long after such an answer. A service that
-uses ids again sooner has to write the answer to its end first, or the new run gets it.
+uses ids again sooner first has to write to its end what is still on its way to the old run, answers and a `cancel`. Else
+the `cancel` stops the new run, and an answer reaches it or, if it has no such call, ends the process with `unknown-call`.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that

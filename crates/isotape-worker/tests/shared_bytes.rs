@@ -155,8 +155,8 @@ fn a_program_that_is_lost_with_shared_bytes_leaves_them_to_the_others() {
             "export default ([b]) => { b.fill(1); [].indexOf.call({ length: 2 ** 53 - 1 }, b); }",
         )
     });
-    service.leaving();
     service.end_of(lost).assert_limit("cpu");
+    service.leaving();
     service.release(id);
     service.answer_failed(&call);
     service.end_of(other).assert_value("[7,7,1]");

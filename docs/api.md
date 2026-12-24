@@ -806,8 +806,9 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   process that has it, and each run maps each of its handles. Both have a bound in the system, often about 65,000
   mappings for a process. If the system refuses a mapping, the run ends with `status: 'error'` before the
   program starts, or the host call rejects with `HOST_FUNCTION_FAILED`; the message says why. If it refuses the
-  memory or the file for a copy, the process ends, and its runs are `'lost'`. With `vm.overcommit_memory=2` Linux
-  counts each handle in full for each run that maps it, also if the run writes nothing, and so refuses much sooner.
+  memory or the file for a copy, the process ends, and its runs are `'lost'`. With `vm.overcommit_memory=2`,
+  by [the kernel's documentation](https://docs.kernel.org/mm/overcommit-accounting.html), Linux counts each handle in
+  full for each run that maps it, also if the run writes nothing, and so refuses much sooner.
 - One handle holds at most 2032 MiB. `shareBytes` rejects more, and what is not a `Uint8Array`, with
   `ISOTAPE_BAD_OPTION`.
 - A host function that returns a released handle has failed, as if its value could not cross.
