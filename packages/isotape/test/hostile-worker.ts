@@ -34,6 +34,8 @@ interface Run {
 const runs = new Map<number, Run>();
 /** Those it has ended. */
 const over: Run[] = [];
+/** Those of them whose threads go on. */
+const staying: number[] = [];
 const texts = new Map<number, string>();
 let tenant: string | undefined;
 let nextCall = 1;
@@ -136,14 +138,15 @@ function call(run: Run, over: Call = {}): void {
 }
 
 /** `outcome` writes the outcome; then come output with the run's token, and times. */
-function end(run: Run, outcome: (writer: Writer) => void, more = ""): void {
+function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false): void {
   runs.delete(run.id);
   over.push(run);
+  if (stays) staying.push(run.id);
   send(Kind.ended, run.id, (writer) => {
     outcome(writer);
     writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
-    writer.u8(random.below(2));
+    writer.u8(random.below(2) + (stays ? 2 : 0));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
   });
@@ -162,9 +165,10 @@ function begin(run: Run, kind: number, length: number): void {
 const nothing = (outcome: number, ...rest: number[]) => (writer: Writer) => writer.raw(Uint8Array.of(outcome, ...rest));
 
 function finish(run: Run): void {
-  if (run.cancelled && random.below(4) > 0) return end(run, nothing(3));
+  const stays = random.below(4) === 0;
+  if (run.cancelled && random.below(4) > 0) return end(run, nothing(3), "", stays);
   const { value, size } = valueOf(run);
-  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)));
+  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)), "", stays);
   if (random.below(4) === 0 || size > run.valueBytes) {
     return end(run, (writer) => {
       writer.u8(1);
@@ -242,6 +246,10 @@ const attacks: ((run: Run) => void)[] = [
   // It leaves, goes on with the runs it has, and hands back what comes.
   () => leave(),
   () => wearOut(),
+  // A thread comes back twice, or was never late, or goes on after an end that no program has that was stopped.
+  () => staying.length > 0 && (staying.push(staying[0]!), comeBack(), comeBack()),
+  (run) => send(Kind.back, random.pick([0, run.id, run.id + 1000])),
+  (run) => end(run, nothing(random.pick([5, 8]), 1, 1), "", true),
   // It stops reading for good, or for a moment.
   () => input.pause(),
   () => (input.pause(), (deaf = true)),
@@ -270,7 +278,12 @@ function wearOut(): void {
   wornOut = true;
 }
 
+function comeBack(): void {
+  send(Kind.back, staying.splice(random.below(staying.length), 1)[0]!);
+}
+
 function act(run: Run): void {
+  if (staying.length > 0 && random.below(100) === 0) comeBack();
   const luck = random.below(1000);
   if (luck < 90) attack(run);
   else if (luck < 500) {
