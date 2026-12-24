@@ -17,6 +17,7 @@ use crate::counts;
 use crate::engine;
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::lost::Lost;
+use crate::malloc;
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
@@ -46,6 +47,7 @@ pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
+    memory: malloc::Owner,
 }
 
 impl RunIsolate {
@@ -72,6 +74,7 @@ impl RunIsolate {
         snapshot: Option<Snapshot>,
         make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
     ) -> Self {
+        let memory = malloc::Owner::enter(running.control.memory.clone());
         let array_buffers = Budget::new(limits.array_buffer_bytes);
         let mut params = v8::CreateParams::default()
             .external_references(ops::external_references())
@@ -83,7 +86,8 @@ impl RunIsolate {
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
         }
 
-        let mut isolate = make(params);
+        // Making an isolate and loading its state is no act of the program: see `Limits::heap_bytes`.
+        let mut isolate = malloc::uncounted(|| make(params));
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
             running,
@@ -111,6 +115,7 @@ impl RunIsolate {
             isolate,
             watched,
             _snapshot: snapshot,
+            memory,
         }
     }
 
@@ -137,7 +142,15 @@ impl RunIsolate {
         self.isolate.remove_slot::<ops::Rejected>();
         // V8 collects garbage first, and may ask for more heap then.
         let _watched = self.watched;
-        self.isolate.create_blob(v8::FunctionCodeHandling::Keep)
+        // The code is done. V8 writes the state into a buffer that doubles, up to 1 GiB.
+        malloc::uncounted(|| self.isolate.create_blob(v8::FunctionCodeHandling::Keep))
+    }
+
+    /// Leaves it as it is, until the process ends. What it holds counts for nobody any more, and nor
+    /// does what comes on this thread.
+    pub(crate) fn abandon(self) {
+        drop(self.memory);
+        std::mem::forget((self.isolate, self.watched, self._snapshot));
     }
 }
 
@@ -208,7 +221,8 @@ unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
     lose_this_thread(Lost::OutOfMemory);
 }
 
-/// The run whose thread cannot go on, on its way to [`report_lost`]: one place for each reason.
+/// The run whose thread cannot go on and may not even say so, on its way to [`report_lost`]: one place for
+/// each reason.
 static LOST: [AtomicPtr<Running>; Lost::ALL.len()] =
     [const { AtomicPtr::new(ptr::null_mut()) }; Lost::ALL.len()];
 static HANDED_OVER: Semaphore = Semaphore::new();
@@ -237,8 +251,9 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
     sys::catch_overflows(|| hand_over(Lost::StackFull))
 }
 
-/// Runs in a signal handler, so it only passes on whose thread this is, and why it is lost. Can come
-/// twice for one thread: [`lose_this_thread`] is no safer from the end of the stack than others.
+/// Runs in a signal handler or inside `malloc`, so it only passes on whose thread this is, and why it is
+/// lost. Can come twice for one thread: [`lose_this_thread`] is no safer from the end of the stack than
+/// others.
 fn hand_over(why: Lost) {
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
@@ -281,6 +296,17 @@ fn report_lost() {
             // SAFETY: `hand_over` made it of an `Arc` and left it to us.
             unsafe { Arc::from_raw(running) }.lose(why);
         }
+    }
+}
+
+/// The program on this thread asks for memory it must not have, in a place that cannot refuse. Its
+/// thread stays here for ever, whatever lock it holds.
+///
+/// Called inside `malloc`, so nothing here allocates.
+pub(crate) fn lose_in_malloc() -> ! {
+    hand_over(Lost::OutOfMemory);
+    loop {
+        thread::sleep(Duration::MAX);
     }
 }
 

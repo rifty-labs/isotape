@@ -185,7 +185,8 @@ export class Run {
           new IsotapeError(
             "ISOTAPE_INPUT_TOO_LARGE",
             `The input does not fit into the program's memory: \`limits.heapMiB\` is ${limits.heapMiB}, ` +
-              `\`limits.buffersMiB\` is ${limits.buffersMiB}. Raise the one it needs.`,
+              `\`limits.buffersMiB\` is ${limits.buffersMiB}. Raise the one it needs. ` +
+              "If that does not help, it reached a bound that is fixed: split large arrays and objects, and join small `Uint8Array`s.",
           ),
         );
       case "limits-too-small":

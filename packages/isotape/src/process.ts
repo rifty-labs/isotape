@@ -32,13 +32,19 @@ export interface Text {
 /** The name of a text in the store: itself if it is short, a number made of it if not. So none is taken for another. */
 type TextKey = string | bigint;
 
-/** Numbers from 1 to 2^32-1 that name one thing at a time, in all processes. */
+/** Numbers from 1 to `most` that name one thing at a time. Then they start anew, without those in use. */
 export class ObjectIds {
+  readonly #most: number;
   readonly #used = new Set<number>();
   #last = 0;
 
+  /** Another `most` than what the protocol has room for is for tests. */
+  constructor(most = 0xffff_ffff) {
+    this.#most = most;
+  }
+
   take(): number {
-    do this.#last = (this.#last % 0xffff_ffff) + 1;
+    do this.#last = (this.#last % this.#most) + 1;
     while (this.#used.has(this.#last));
     this.#used.add(this.#last);
     return this.#last;
@@ -102,7 +108,7 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Those of the last run, by their place in it: the next one often has the same. */
   #recent: Text[] = [];
   readonly #tenants = new Map<string, number>();
-  #lastTenant = 0;
+  readonly #tenantIds = new ObjectIds();
   #heapMiB = 0;
   /** Runs it was ever given. */
   #given = 0;
@@ -313,12 +319,26 @@ export class WorkerProcess implements ChildOwner, Place {
   #tenant(name: string): number {
     let number = this.#tenants.get(name);
     if (number === undefined) {
-      // Who is forgotten gets a new number, and what was compiled under the old one is not used.
-      if (this.#tenants.size === TENANTS) this.#tenants.delete(this.#tenants.keys().next().value!);
-      number = this.#lastTenant = (this.#lastTenant % 0xffff_ffff) + 1;
+      if (this.#tenants.size >= TENANTS) this.#forgetTenant();
+      number = this.#tenantIds.take();
       this.#tenants.set(name, number);
     }
     return number;
+  }
+
+  /**
+   * Who is forgotten gets a new number, and what was compiled under the old one is not used. Never one with a run
+   * here: the worker adds up by the number what the programs of a tenant hold.
+   */
+  #forgetTenant(): void {
+    const here = new Set<string>();
+    for (const run of this.#runs.values()) here.add(run.request.tenant);
+    for (const [name, number] of this.#tenants) {
+      if (here.has(name)) continue;
+      this.#tenants.delete(name);
+      this.#tenantIds.free(number);
+      return;
+    }
   }
 
   #text(source: string, place: number): Text {

@@ -44,6 +44,8 @@ fn v8() -> String {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "uncounted-for-bench")]
+    isotape_core::allow_uncounted_malloc();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {

@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use isotape_protocol::{
-    Answer, DecodeError, EncodeError, EncodedValue, FrameReader, Header, Problem, Session, Shape,
-    Sink, Source, Str, ToWorker, write_hello, write_value,
+    Answer, DecodeError, Elements, EncodeError, EncodedValue, FrameReader, Header, Members,
+    Problem, Session, Shape, Sink, Source, Str, ToWorker, write_hello, write_value,
 };
 
 /// Numbers compare by their bits, so that `-0` is not `0` and NaN is NaN.
@@ -214,6 +214,12 @@ pub fn text(value: Str<'_>) -> Vec<u16> {
     }
 }
 
+/// JavaScript lists array indexes first, in their order.
+fn ordered(mut object: Vec<(Vec<u16>, Model)>) -> Model {
+    object.sort_by_key(|(key, _)| array_index(key).map_or(u64::MAX, u64::from));
+    Model::Object(object)
+}
+
 /// The number, if `key` is an array index as JavaScript writes it.
 fn array_index(key: &[u16]) -> Option<u32> {
     let text = String::from_utf16(key).ok()?;
@@ -223,8 +229,6 @@ fn array_index(key: &[u16]) -> Option<u32> {
 
 impl Sink for ModelSink {
     type Value = Model;
-    type Array = Vec<Model>;
-    type Object = Vec<(Vec<u16>, Model)>;
     type Error = SharedBytesRefused;
 
     fn undefined(&mut self) -> Model {
@@ -259,38 +263,31 @@ impl Sink for ModelSink {
         Ok(Model::Bytes(bytes.clone()))
     }
 
-    fn array(&mut self, length: u32) -> Result<Vec<Model>, SharedBytesRefused> {
-        self.promised += length as usize;
-        Ok(Vec::with_capacity(length as usize))
-    }
-    fn push(&mut self, array: &mut Vec<Model>, value: Model) -> Result<(), SharedBytesRefused> {
-        array.push(value);
-        Ok(())
-    }
-    fn end_array(&mut self, array: Vec<Model>) -> Result<Model, SharedBytesRefused> {
+    fn array(
+        &mut self,
+        elements: &mut Elements<'_, '_>,
+    ) -> Result<Model, DecodeError<SharedBytesRefused>> {
+        self.promised += elements.left() as usize;
+        let mut array = Vec::with_capacity(elements.left() as usize);
+        while let Some(value) = elements.next(self)? {
+            array.push(value);
+        }
         Ok(Model::Array(array))
     }
-    fn object(&mut self, count: u32) -> Result<Self::Object, SharedBytesRefused> {
-        self.promised += 2 * count as usize;
-        Ok(Vec::with_capacity(count as usize))
-    }
-    fn set(
+    fn object(
         &mut self,
-        object: &mut Self::Object,
-        key: Str<'_>,
-        value: Model,
-    ) -> Result<(), SharedBytesRefused> {
-        let key = text(key);
-        match object.iter_mut().find(|(name, _)| *name == key) {
-            Some((_, old)) => *old = value,
-            None => object.push((key, value)),
+        members: &mut Members<'_, '_>,
+    ) -> Result<Model, DecodeError<SharedBytesRefused>> {
+        self.promised += 2 * members.left() as usize;
+        let mut object: Vec<(Vec<u16>, Model)> = Vec::with_capacity(members.left() as usize);
+        while let Some((key, value)) = members.next(self)? {
+            let key = text(key);
+            match object.iter_mut().find(|(name, _)| *name == key) {
+                Some((_, old)) => *old = value,
+                None => object.push((key, value)),
+            }
         }
-        Ok(())
-    }
-    /// JavaScript lists array indexes first, in their order.
-    fn end_object(&mut self, mut object: Self::Object) -> Result<Model, SharedBytesRefused> {
-        object.sort_by_key(|(key, _)| array_index(key).map_or(u64::MAX, u64::from));
-        Ok(Model::Object(object))
+        Ok(ordered(object))
     }
 }
 
@@ -536,7 +533,6 @@ impl Random {
             8 => Model::Bytes(self.bytes(100)),
             9 => Model::Array((0..self.below(6)).map(|_| self.model(depth - 1)).collect()),
             _ => {
-                let mut sink = ModelSink::default();
                 let mut entries: Vec<(Vec<u16>, Model)> = Vec::new();
                 for _ in 0..self.below(6) {
                     let key = self.key();
@@ -544,7 +540,7 @@ impl Random {
                         entries.push((key, self.model(depth - 1)));
                     }
                 }
-                sink.end_object(entries).expect("never fails")
+                ordered(entries)
             }
         }
     }
