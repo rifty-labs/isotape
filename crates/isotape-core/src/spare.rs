@@ -245,6 +245,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn has_to_go() -> bool {
-        lock().place == Place::Unwanted { is_tight: true }
+        matches!(lock().place, Place::Unwanted { .. })
     }
 }

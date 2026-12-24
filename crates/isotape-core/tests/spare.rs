@@ -225,7 +225,8 @@ scenes! {
         let (ended, cost_, has_one) = cost(program("throw new Error('mine')"));
         ended.assert_error("Error: mine");
         assert_eq!((cost_, has_one), (FOUND_ONE, true));
-        let in_a_job = "setTimeout(() => { throw new Error('mine') }); export default new Promise(() => {})";
+        // Here isotape stops the program: other jobs may be waiting.
+        let in_a_job = "queueMicrotask(() => { throw new Error('mine') }); export default new Promise(() => {})";
         let (ended, cost_, has_one) = cost(program(in_a_job));
         ended.assert_error("Error: mine");
         assert_eq!((cost_, has_one), (FOUND_ONE, false));

@@ -6,6 +6,7 @@ mod machine;
 mod programs;
 mod report;
 mod scenarios;
+mod spare;
 mod stats;
 mod sys;
 
@@ -26,7 +27,8 @@ Measures what isotape costs over bare V8. See bench/README.md.
 usage: cargo run -p isotape-bench                       measure everything and write a result
        cargo run -p isotape-bench -- try [scenario...]  a short run on any machine, never valid
        cargo run -p isotape-bench -- show FILE          print a result again
-       cargo run -p isotape-bench -- check              build, then run every scenario once, no times";
+       cargo run -p isotape-bench -- check              build, then run every scenario once, no times
+       cargo run --release -p isotape-bench -- spare    isolates made ahead, any machine, never valid";
 
 /// The V8 a result is about. All of them are measured.
 struct V8 {
@@ -132,6 +134,8 @@ fn main() -> ExitCode {
         ["show", file] => show(file),
         ["check"] => check(),
         ["engine", side] => engine::serve(side),
+        ["spare"] => spare::report(),
+        ["spare-engine", id, on, callers, pauses] => spare::serve(id, on, callers, pauses),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -510,6 +514,8 @@ fn check() -> Result<(), String> {
         println!("{}: ran", scenario.id);
     }
     driver::agree(&identities)?;
+    spare::check()?;
+    println!("isolates made ahead: ran");
     Ok(())
 }
 

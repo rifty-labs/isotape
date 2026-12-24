@@ -1344,6 +1344,17 @@ mod tests {
         assert_eq!((heap.awaited(), heap.taken), (0, 0));
     }
 
+    #[test]
+    fn a_process_that_leaves_keeps_no_spare_isolate() {
+        if !is_alone("heap::tests::a_process_that_leaves_keeps_no_spare_isolate") {
+            return;
+        }
+        spare::tests::pretend_one();
+        leave(|| assert!(Room::ahead().is_none()));
+        assert!(spare::tests::has_to_go());
+        assert!(Room::ahead().is_none());
+    }
+
     /// No run waits for a spare isolate, so what it takes must not be missing for a run or a program.
     #[test]
     fn a_spare_isolate_is_the_first_to_go() {
