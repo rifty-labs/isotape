@@ -103,6 +103,7 @@ mod error;
 mod guest_error;
 mod heap;
 mod host;
+mod in_place;
 mod inspect;
 mod isolate;
 mod kept_text;

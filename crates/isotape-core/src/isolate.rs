@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use crate::allocator::{self, Budget};
+use crate::allocator::{self, Budget, Held};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
@@ -43,6 +43,11 @@ impl Watched {
     fn stop(&self) {
         self.running.control.stop(Stop::Limit(Limit::Memory));
         self.share.stopped();
+    }
+
+    /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
+    pub(crate) fn hold(&self, len: usize) -> Option<Held> {
+        self.array_buffers.hold(len)
     }
 }
 

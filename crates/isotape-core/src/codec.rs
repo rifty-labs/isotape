@@ -9,10 +9,14 @@
 use std::cell::Cell;
 use std::io;
 
-use isotape_protocol::{DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str};
+use isotape_protocol::{
+    ALIGNED_FROM, DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str,
+};
 
 use crate::control::Control;
+use crate::counts;
 use crate::heap;
+use crate::in_place::Message;
 use crate::malloc;
 use crate::shared_bytes::{self, SharedBytesById};
 
@@ -453,10 +457,16 @@ const LONGEST_ARRAY: u32 = 32 * 1024 * 1024;
 ///
 /// Each value has a handle, 8 bytes outside the heap that count for the program. So those inside an array
 /// or an object end with it, and only that of the whole value stays.
+///
+/// **No code of the program may run in here.** With `in_place`, a `Uint8Array` may already lie in the message that we
+/// still read, and a write to it would be undefined behaviour. So define properties on new objects, as `set` does, and
+/// call no getter, setter or constructor that the program can replace.
 pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) scope: &'a mut v8::PinScope<'s, 'i>,
     pub(crate) control: &'a Control,
     pub(crate) shared_bytes: &'a SharedBytesById,
+    /// The message, if the program may have its bytes.
+    pub(crate) in_place: Option<&'a Message>,
 }
 
 impl Maker<'_, '_, '_> {
@@ -568,6 +578,12 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn bytes(&mut self, value: &[u8]) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
+        if let Some(place) = self.in_place.and_then(|message| message.place(value)) {
+            return Ok(place.array(self.scope)?.into());
+        }
+        if value.len() >= ALIGNED_FROM {
+            counts::long_copy();
+        }
         let buffer = v8::ArrayBuffer::maybe_new(self.scope, value.len()).ok_or(NoRoom::Buffers)?;
         if let Some(data) = buffer.data() {
             // SAFETY: the new buffer has `value.len()` bytes there, and nobody else knows it yet.
@@ -600,6 +616,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
                 scope,
                 control: self.control,
                 shared_bytes: self.shared_bytes,
+                in_place: self.in_place,
             };
             let mut array = Vec::with_capacity(elements.left() as usize);
             while let Some(value) = elements.next(&mut inner)? {
@@ -623,6 +640,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
             scope,
             control: self.control,
             shared_bytes: self.shared_bytes,
+            in_place: self.in_place,
         };
         while let Some((key, value)) = members.next(&mut inner)? {
             inner.set(object, key, value).map_err(DecodeError::Sink)?;

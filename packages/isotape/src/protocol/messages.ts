@@ -159,7 +159,7 @@ export function writeStart(writer: Writer, start: Start): void {
   }
   writer.varint(start.host.length);
   for (const name of start.host) writer.string(name);
-  writer.even();
+  writer.align();
 }
 
 function writeSetupLimits(writer: Writer, limits: SetupLimits): void {

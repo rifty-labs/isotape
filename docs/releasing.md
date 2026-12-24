@@ -63,8 +63,9 @@ names the system. With Node for Intel on a Mac with Apple silicon, it says to in
 ## Versions
 
 The version stands in one place: `[workspace.package]` in `Cargo.toml`. The worker is built with it, and `pack.ts` writes
-it into all packages. `check-worker.ts` refuses a worker that says another one, on the system where it was built. `pack.ts`
-asks again, but only the worker for the system it runs on: it believes any other file you give it.
+it into all packages. `check-worker.ts` refuses a worker that says another one, on the system where it was built. It
+also refuses one whose V8 has another number than the list of what is in the worker. `pack.ts` asks for the version again,
+but only the worker for the system it runs on: it believes any other file you give it.
 
 A client and a worker of two releases do not fit. Three things keep them apart:
 
