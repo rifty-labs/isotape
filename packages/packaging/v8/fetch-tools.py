@@ -24,7 +24,7 @@ def download(url: str, sha256: str) -> str:
     found = hashlib.sha256(data).hexdigest()
     if found != sha256:
         sys.exit(f"{url} has the hash {found}, and {sha256} was expected")
-    print(found, url)
+    print(found, url.partition("?")[0], flush=True)
     path = os.path.join(tools, "download")
     with open(path, "wb") as file:
         file.write(data)

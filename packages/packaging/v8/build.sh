@@ -41,7 +41,8 @@ built=$rusty/target/$target/release
 mkdir -p "$built"
 mv "$work/tools/clang" "$built/clang"
 # By this file rusty_v8 knows that it need not download the compiler.
-python3 tools/clang/scripts/update.py --print-revision | tr -d '\n' > "$built/clang/cr_build_revision"
+python3 -c 'import sys; sys.path.insert(0, "tools/clang/scripts"); import update; print(update.PACKAGE_VERSION, end="")' \
+  > "$built/clang/cr_build_revision"
 resources=$("$built/clang/bin/clang" -print-resource-dir)
 if [ "$(uname)" = Darwin ]; then
   # Beside its compiler, libclang finds the headers of the compiler by itself. The other way fails here.
