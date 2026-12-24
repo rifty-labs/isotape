@@ -110,6 +110,19 @@ test("a run is one message there and one back, in one write", time, async (t) =>
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
 });
 
+test("a call nobody awaits is one message, and the end of the run waits for none", time, async (t) => {
+  const { run } = open(t);
+  const take = watch(t);
+  const code = "export default (_, host) => { host.log(1); host.log(2); host.log(3); }";
+  await run("a", { code, host: { log: () => new Promise(() => {}) } });
+  assert.deepEqual(take(), {
+    sent: ["hello", "text", "start"],
+    received: ["hello", "call", "call", "call", "ended"],
+    writes: 1,
+    tenants: [1],
+  });
+});
+
 test("a state goes to each process once, and a run from it costs no message more", time, async (t) => {
   const { isotape, run } = open(t);
   const take = watch(t);
