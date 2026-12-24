@@ -181,8 +181,9 @@ static ENOUGH_BELOW: AtomicUsize = AtomicUsize::new(0);
 /// For how long a run waits beside programs that go on, for memory that nobody needs any more: pages that V8 has yet to
 /// close, or isolates of runs that have ended meanwhile. Far more than either takes. If it is not there by then, a
 /// program may have it, which can last as long as that one. [`waits_in_vain`](crate::Counts::waits_in_vain) says how often
-/// that was so. The tests of this module have no clock: there a wait with a bound is up at once, and any other is not.
-const FREED_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 250 });
+/// that was so. No test of this module depends on how long that is: there it is
+/// over in a moment, and a wait that lost its bound would never be.
+const FREED_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 250 });
 
 /// Whoever holds this waits for nothing, so a lost thread may take it. Not for `malloc` either: in a
 /// build that does not count, a lost thread may keep its lock, and then nobody could say that the process
@@ -398,6 +399,10 @@ impl Claim {
             ended: None,
             isolate: None,
         });
+        if heap.awaited > 0 {
+            // One that waited beside no program now waits beside this one, and so with a bound.
+            CHANGED.notify_all();
+        }
         drop(heap);
         Ok(Rc::new(Share {
             heap_bytes: self.heap_bytes,
@@ -1445,6 +1450,27 @@ mod tests {
             assert_ne!(ENOUGH_BELOW.load(Ordering::Relaxed), 0);
             assert!(close(RANGE_BYTES + PIECE, PIECE));
             assert_eq!(run.join().unwrap(), Ok(()));
+        });
+    }
+
+    /// While it waited no program was there that could have those pages, and then one begins.
+    #[test]
+    fn a_run_that_waits_for_pages_hears_that_a_program_has_begun() {
+        if !is_alone("heap::tests::a_run_that_waits_for_pages_hears_that_a_program_has_begun") {
+            return;
+        }
+        START.store(RANGE_BYTES, Ordering::Relaxed);
+        assert_eq!(may_open(RANGE_BYTES, ROOM - 1024 * MIB), Some(true));
+        let waits = accepted(1024 * MIB + PIECE);
+        let small = accepted(128 * MIB);
+        thread::scope(|threads| {
+            let run = threads.spawn(|| begins(&waits));
+            while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            let program = small.take(&Arc::default(), || false).unwrap();
+            assert_eq!(run.join().unwrap(), Err(Refused::NoRoom));
+            drop(program);
         });
     }
 

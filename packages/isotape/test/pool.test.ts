@@ -261,6 +261,19 @@ for (const maxProcesses of [64, 1]) {
   });
 }
 
+test("a run that found no room waits for no program of others that need a process too", time, async (t) => {
+  const { run, held } = open(t, { maxProcesses: 1 });
+  const own = [await wasteful(run, "a"), await wasteful(run, "a")];
+  const last = run("a", { limits: { heapMiB: 500 } });
+  // They have waited for longer when it is sent back.
+  const others = ["b", "c", "d", "e"].map((tenant) => held(tenant, { wallMs: 25_000 }));
+  assert.equal((await last).status, "ok");
+  assert.equal(await Promise.race([...own.map(({ result }) => result), ...others, "waits"]), "waits");
+  for (const { end } of own) end();
+  for (const { result } of own) assert.equal((await result).status, "ok");
+  for (const other of others) (await other).end();
+});
+
 test("a run does not wait for one of its own tenant that wastes the heap, nor do those after it", time, async (t) => {
   const { run } = open(t);
   const others = [await wasteful(run, "a"), await wasteful(run, "a")];

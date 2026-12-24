@@ -363,7 +363,7 @@ pub enum Outcome<'a> {
     NotBegun,
     /// Nothing of the run has begun, and nothing will: programs that go on in this process have the heap it needs.
     /// They may have more than their limits, which the service cannot know. It gives the run to another
-    /// process, and this one gets no other until a run in it has ended. Never if no other run was there.
+    /// process, and asks here last until a run here has ended. Never if no other run was there.
     NoRoom,
 }
 

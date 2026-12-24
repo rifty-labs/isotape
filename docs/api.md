@@ -1208,7 +1208,7 @@ next `input`.
   If there are as many processes as [there may ever be](#isotape) and a run may start, one of them is idle or about to be gone. The
   new one waits until the system has ended that, and takes its place.
 - **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
-  back those it has not begun, and one whose programs hold too much heap [sends back](#placement) what has no room; they wait for another turn of their tenant. After the second time a run gets a process of its own,
+  back those it has not begun, and one whose programs hold too much heap [sends back](#placement) what has no room; what no process had begun waits for another turn of its tenant, and what had no room goes on as told there. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
 - **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. It may
@@ -1298,8 +1298,10 @@ next `input`.
   quarter of a second first. What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
     no place in `maxProcesses`. After the second time it gets one of its own in any case. So what other tenants hold costs it two such
-    ways at most, each with up to a quarter of a second, and the start of two processes.
+    ways at most, each with up to a quarter of a second for what V8 may free, and the start of two processes.
   - In the default placement it gets a process of its own at once.
+  - It waits behind nobody, whoever else needs a process or has no room. Only [`maxRuns` and `maxRunsPerTenant`](#isotape) still hold: if `maxRuns`
+    programs are always at work, those ahead of it in line start first each time it was sent back, one run of each tenant.
 
   The next runs go to other processes first. Where there is no other and may be none, they are sent to that one all the same: only
   there it is known whether they have room, and small ones often do. So a program with large strings and arrays keeps nobody waiting for

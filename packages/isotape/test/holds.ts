@@ -114,6 +114,8 @@ export function broken(pool: Pool): string[] {
   }
   const line = [...turns.line];
   must(line.length === inLine, "the line is not that of the tenants with a run that waits");
+  const sentAway = line.filter(({ next }) => next!.foundNoRoom || next!.handed - next!.neverUp >= 2);
+  must([...turns.sentAway].length === sentAway.length && [...turns.sentAway].every((tenant, i) => tenant === sentAway[i]), "those that wait behind nobody are others than those whose next run was sent away");
   must(line.every((tenant) => turns.tenants.get(tenant.name) === tenant), "a tenant that is forgotten stands in line");
   must(line.every(({ turn }, i) => i === 0 || line[i - 1]!.turn < turn), "the line has another order than the turns");
   for (const { request: { tenant } } of placed.keys()) must(turns.tenants.has(tenant), "a tenant with a run is forgotten");

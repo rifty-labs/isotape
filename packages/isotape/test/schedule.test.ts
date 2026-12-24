@@ -186,6 +186,8 @@ class Round {
     for (const [name, waits] of this.waits) {
       const run = this.waiting.find(({ request }) => request.tenant === name)!;
       let isAlone = run.handed - run.neverUp >= HANDED_BACK || this.isMarked(name) || (!shared && run.foundNoRoom);
+      // It keeps no room from anybody there.
+      if (shared && run.foundNoRoom && this.hasItsPart(name, run)) isAlone = true;
       let process = isAlone ? undefined : shared ? this.oldestWithRoom(run, false) : this.processes.find((one) => one.domain === name && !one.isLeaving);
       const isAtMost = this.running(name) >= maxRunsPerTenant || (shared && !isAlone && this.hasItsPart(name, run));
       const mayOpen = places < this.most && taking + ending < maxProcesses;
@@ -207,13 +209,14 @@ class Round {
       const last = without[(this.rules.mostWithoutRoom ?? MOST_WITHOUT_ROOM) - 1];
       const kept = this.turns.kept?.tenant.name;
       const until = Math.max(last === undefined ? Infinity : all.indexOf(last), all.findIndex(({ name }) => name === kept));
-      for (const asks of all.slice(until + 1)) asks.isBehind = true;
-      return all;
+      for (const [at, asks] of all.entries()) {
+        const { name, run } = asks;
+        if (at <= until) continue;
+        // One that was sent away waits behind nobody. So far back nobody looks for another process that it could go to.
+        if (!run.foundNoRoom && run.handed - run.neverUp < HANDED_BACK) asks.isBehind = true;
+        else all[at] = { ...asks, isAlone: true, process: undefined, isAtMost: this.running(name) >= maxRunsPerTenant, fits: true, needsProcess: places >= this.most };
+      }
     }
-    // One that gets a process of its own waits for its turn as well: behind one for whom no process is left.
-    const owners = this.owners(all);
-    const last = all.findIndex((asks) => asks.needsProcess && !asks.isAlone && this.candidates(asks, owners).length === 0);
-    if (last >= 0) for (const asks of all.slice(last + 1)) asks.isBehind ||= asks.isAlone;
     return all;
   }
 
@@ -780,8 +783,7 @@ interface Asks {
   /** Whether its process has heap for it. */
   readonly fits: boolean;
   /**
-   * Whether no process is left for one that waits for longer, and this one is to have one of its own. In processes of all:
-   * whether too many ahead of it have no room.
+   * In processes of all: whether too many ahead of it have no room.
    */
   isBehind: boolean;
 }
@@ -1171,6 +1173,35 @@ test("a tenant whose runs are sent away again and again costs its neighbours one
   assert.equal(others.filter((process) => !round.processes.includes(process)).length, 2);
 });
 
+test("a run that was sent away waits behind nobody, however many need a process or have no room", () => {
+  for (const shared of [false, true]) {
+    for (const others of [0, 1, 4, 150]) {
+      const { all, round, comes, settle } = scene({ maxRuns: 32, maxRunsPerTenant: 8, maxProcesses: 1, shared }, [{ runs: ["a", "a", "a"] }]);
+      const [full] = all as [Process];
+      const run = full.runs[2]!;
+      for (let i = 0; i < others; i++) assert.equal(comes(`s${i}`, 0, 0, HEAP - 48), undefined);
+      round.sendAway(full, [run]);
+      settle();
+      const own = round.processes.find(({ runs }) => runs.includes(run));
+      assert.ok(own?.isForOne, `behind ${others}, ${shared ? "in processes of all" : "each with their own"}`);
+    }
+  }
+});
+
+test("a run that was sent away does not wait for others of its tenant that hold their half", () => {
+  const { round, comes, settle } = ofAll({ maxProcesses: 1 });
+  const full = comes("a", 900)!;
+  assert.equal(comes("b", 900), full);
+  const run = full.runs[0]!;
+  // Its place goes to another one of its tenant that came before.
+  round.sendAway(full, [run]);
+  const other = { ...run, order: -1, foundNoRoom: false, handed: 0 };
+  round.queue(other);
+  settle();
+  assert.ok(full.runs.includes(other));
+  assert.ok(round.processes.some(({ isForOne, runs }) => isForOne && runs.includes(run)));
+});
+
 test("nobody waits for the runs in processes that take no more, however many tenants hold however many", () => {
   for (const shared of [false, true]) {
     for (const maxProcesses of [1, 2, 7, 8]) {
@@ -1233,7 +1264,7 @@ test("a run that is to have a process of its own never goes beside others, and h
   const one = scene(rules, [{ runs: ["a"], is: "starting" }]);
   // `b` is promised the only process, and nothing is left for `c` and those behind it.
   for (const tenant of ["b", "c"]) assert.equal(one.comes(tenant), undefined);
-  assert.equal(one.comes("a", 2), undefined);
+  assert.ok(one.comes("a", 2)?.isForOne);
   // `x` waits for the process of `a`, which is at its maximum and needs that one no more. So `c` keeps its own.
   const two = scene({ ...rules, maxProcesses: 2 }, [{ runs: ["a", "a"] }, { runs: ["c"] }]);
   assert.equal(two.comes("a", 2), undefined);
@@ -1386,7 +1417,7 @@ function looks(rules: Rules, tenants: number, runsEach: number, prepare: (turns:
     },
   });
   const { tenants: all, open, marked, running, starts, kept, keptUntil } = turns;
-  const waiting = { line: note(turns.line, "tenants"), tenants: all, open, marked, running, starts, kept, keptUntil };
+  const waiting = { line: note(turns.line, "tenants"), sentAway: note(turns.sentAway, "tenants"), tenants: all, open, marked, running, starts, kept, keptUntil };
   heapLooks = 0;
   const step = nextStep(rules, waiting, note(new Set(processes), "processes"));
   assert.ok(step === undefined || "tenant" in step);

@@ -176,6 +176,8 @@ class Member<R extends Work> implements Tenant<R> {
 export class Turns<R extends Work, P extends { readonly domain: string }> {
   /** Also those at their maximum. */
   readonly line = new Line<Member<R>>();
+  /** Those of them whose next run is not to wait for others any more, see `isSentAway`. */
+  readonly sentAway = new Line<Member<R>>();
   /** Those with a run, waiting or not. */
   readonly tenants = new Map<string, Member<R>>();
   /** The processes that take runs, by whose, the oldest first. A tenant with processes of its own has one at a time. */
@@ -225,6 +227,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
       if (tenant.running === 0) tenant.since = this.starts;
     }
     tenant.waiting.set(run, run.order);
+    this.#look(tenant);
   }
 
   /** It waits no more, and has not started. */
@@ -236,6 +239,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     tenant.waiting.delete(run);
     if (tenant.next === undefined) this.line.delete(tenant);
     else if (hadTurn) this.#toTheBack(tenant);
+    this.#look(tenant);
     this.#forget(tenant);
   }
 
@@ -249,6 +253,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     this.#hadTurn(tenant);
     if (tenant.next === undefined) this.line.delete(tenant);
     else this.#toTheBack(tenant);
+    this.#look(tenant);
   }
 
   /**
@@ -282,6 +287,12 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     this.line.set(tenant, tenant.turn);
   }
 
+  /** Its next run or its turn is another one. */
+  #look(tenant: Member<R>): void {
+    if (tenant.next !== undefined && isSentAway(tenant.next)) this.sentAway.set(tenant, tenant.turn);
+    else this.sentAway.delete(tenant);
+  }
+
   #forget(tenant: Member<R>): void {
     if (tenant.running === 0 && tenant.next === undefined) this.tenants.delete(tenant.name);
   }
@@ -291,6 +302,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
 export interface Waiting<R, P> {
   /** In the order of their turns. */
   readonly line: Iterable<Tenant<R>> & { readonly size: number };
+  readonly sentAway: Iterable<Tenant<R>>;
   readonly tenants: { get(name: string): Tenant<R> | undefined };
   readonly open: { get(domain: string): readonly P[] | undefined };
   readonly marked: { readonly size: number; has(tenant: number): boolean };
@@ -311,6 +323,11 @@ export function domainOf(tenant: string, { shared }: Rules): string {
 /** How many processes that were up have handed it back. */
 export function handedBack({ handed, neverUp }: Work): number {
   return handed - neverUp;
+}
+
+/** Whether a process had no room for it, or so many have handed it back: it gets one of its own rather than wait for others. */
+function isSentAway(run: Work): boolean {
+  return run.foundNoRoom || handedBack(run) >= MOST_HANDED_BACK;
 }
 
 /**
@@ -340,17 +357,18 @@ function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R,
  * - One that needs a process gets the place of an idle one. If none is idle, it is promised a busy one, which gets
  *   no new runs until it is idle. Otherwise tenants that always have a next run would keep theirs for ever.
  * - A process that is leaving takes nobody's place, see `mostProcesses`. That goes for the one of a run that gets its own
- *   as well, so such a run only waits for its turn.
+ *   as well. So one that was sent away waits behind nobody: if those ahead of it have all that there is, it goes past them.
  * - In processes of all a run goes to the oldest that has room, so later ones become idle and end. If none has, it gets one
  *   more. If there may be no more, it asks in the oldest that `isFull` and has room as far as is known here. If there is
  *   none either, it waits until one has room, and those behind it go on: but see `isDue`. One that was sent away for want of
  *   room does neither, and gets one of its own. So a program that has more than it counts with costs each run of others
- *   one vain way at most, and keeps none waiting.
+ *   two vain ways at most, and keeps none waiting.
  *
  * Or a process is to be kept from now on, and then all is to be decided again.
  *
  * However many tenants wait, it looks only at those that have a run at work or a process, at one more for each
  * process, at one beyond, and at `MOST_WITHOUT_ROOM`. While a process is kept, also at all ahead of the one it is kept for.
+ * Then only at those whose next run was sent away, up to the first that is below its maximum.
  */
 export function nextStep<R extends Work, P extends Place>(
   rules: Rules,
@@ -368,16 +386,20 @@ export function nextStep<R extends Work, P extends Place>(
   for (const tenant of waiting.line) {
     if (tenant.running >= rules.maxRunsPerTenant) continue;
     const next = tenant.next!;
-    const isAlone = needsOwn(next, rules) || (waiting.marked.size > 0 && waiting.marked.has(tenant.number));
+    let isAlone = needsOwn(next, rules) || (waiting.marked.size > 0 && waiting.marked.has(tenant.number));
+    // Nothing to add up with the default options, or if none of its runs is at work.
+    if (rules.shared && !isAlone && mostHeapMiB < Infinity && tenant.running > 0) {
+      const has = heapIn(waiting, tenant);
+      if (has > 0 && has + heapOf(next) > mostHeapMiB) {
+        if (!next.foundNoRoom) continue;
+        // In a process of its own it keeps no room from anybody.
+        isAlone = true;
+      }
+    }
     const isAmongAll = rules.shared && !isAlone;
     let full: P | undefined;
     if (isAmongAll) {
       const heapMiB = heapOf(next);
-      // Nothing to add up with the default options, or if none of its runs is at work.
-      if (mostHeapMiB < Infinity && tenant.running > 0) {
-        const has = heapIn(waiting, tenant);
-        if (has > 0 && has + heapMiB > mostHeapMiB) continue;
-      }
       const process = heapMiB < tooMuch || waiting.kept?.tenant === tenant ? withRoom(waiting, tenant, heapMiB) : undefined;
       if (process === undefined) tooMuch = Math.min(tooMuch, heapMiB);
       else if (process.isFull) full = process;
@@ -395,11 +417,8 @@ export function nextStep<R extends Work, P extends Place>(
     if (isAlone ? room.mayGrow : room.hasPlace) return { ...step, instead: undefined };
     if (room.ending !== undefined && (isAlone || room.mayTake)) return { ...step, instead: room.ending };
     if (isAmongAll) {
-      if (!next.foundNoRoom) {
-        if (full !== undefined) return { ...step, process: full, instead: undefined };
-      } else if (room.mayGrow || room.ending !== undefined) {
-        return { ...step, isAlone: true, instead: room.mayGrow ? undefined : room.ending };
-      }
+      if (next.foundNoRoom) break;
+      if (full !== undefined) return { ...step, process: full, instead: undefined };
       if (isDue(rules, waiting, tenant)) return { keep: { tenant, process: firstWithRoom(waiting, heapOf(next)) } };
       // Not before the one that a process is kept for: nobody else gets that, so all could wait for ever. Nobody comes to be
       // ahead of it, so there are few more: those that had a run at work when it was their turn to be looked at.
@@ -409,10 +428,16 @@ export function nextStep<R extends Work, P extends Place>(
     let other = room.others.next().value;
     // A process stays for its own tenant if that is ahead.
     while (other !== undefined && other.turn < tenant.turn) other = room.others.next().value;
-    // Then every process is promised or stays for one ahead, and nobody behind can start.
+    // Then every process is promised or stays for one ahead, and nobody behind can start but in one of its own.
     if (other === undefined) break;
     if (other.isIdle) return { ...step, instead: other.process };
     promised.add(other.process);
+  }
+  if (room !== undefined && (room.mayGrow || room.ending !== undefined)) {
+    for (const tenant of waiting.sentAway) {
+      if (tenant.running >= rules.maxRunsPerTenant) continue;
+      return { tenant, process: undefined, isAlone: true, instead: room.mayGrow ? undefined : room.ending };
+    }
   }
   return besideFirst(rules, waiting, promised);
 }
