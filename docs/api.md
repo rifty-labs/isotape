@@ -812,9 +812,11 @@ sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
 ```
 
 4711 is the number of the process. macOS tells it of a forbidden call, but not which of its threads made it, so the call in
-`reason` can be the wrong one. The log of macOS has the right one, behind `"target"`. Only an administrator can
-read that log, so isotape does not do it for you. If this happens with programs you trust, please open an
-[issue](https://github.com/rifty-labs/isotape/issues) with the `"target"` and your version of macOS.
+`reason` can be the wrong one. The log of macOS has the right one, but only an administrator can read it, so
+isotape does not do it for you. If this happens with programs you trust, please open an
+[issue](https://github.com/rifty-labs/isotape/issues) with your version of macOS and everything the command
+prints; look through it first, it has paths of your machine. There is more than one refusal, because each
+worker process tries its sandbox out at the start.
 
 ## Life cycle
 

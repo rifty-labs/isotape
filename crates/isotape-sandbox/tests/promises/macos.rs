@@ -1501,21 +1501,22 @@ fn the_log_names_the_call_of_another_thread() {
     let end = run("other_thread", &[]);
     assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
     let (_, rest) = end.stderr.split_once("macOS logged which: sudo ").unwrap();
-    let (ask, _) = rest.split_once(". Report its \"target\"").unwrap();
-    assert!(
-        ask.contains(&format!("({}) deny", end.stdout.trim_end())),
-        "{ask}"
-    );
+    let (ask, _) = rest.split_once(". See macOS in docs/api.md").unwrap();
+    let process = end.stdout.trim_end();
+    assert!(ask.contains(&format!("({process}) deny")), "{ask}");
+    // Its name is there, too, unless many processes are refused something at the same time, as here.
+    // 39 is getppid.
+    let refusal = format!("({process}) deny(1) syscall-unix 39");
     let mut said = String::new();
     // It takes a moment until it is in the log.
     for _ in 0..50 {
         let log = Command::new("/bin/sh").args(["-c", ask]).output().unwrap();
         assert!(log.status.success(), "{log:?}");
         said = String::from_utf8_lossy(&log.stdout).into();
-        if said.contains(r#""target":"SYS_getppid""#) {
+        if said.contains(&refusal) {
             return;
         }
         thread::sleep(std::time::Duration::from_millis(200));
     }
-    panic!("no target in {said:?}");
+    panic!("no {refusal:?} in {said:?}");
 }

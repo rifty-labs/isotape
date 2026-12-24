@@ -88,7 +88,7 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         line.text(b") or on another thread. macOS logged which: ");
         line.text(b"sudo log show --last 1h --predicate 'eventMessage CONTAINS \"(");
         line.number(this as u64, 10);
-        line.text(b") deny\"'. Report its \"target\", see macOS in docs/api.md; arguments");
+        line.text(b") deny\"'. See macOS in docs/api.md; arguments");
         // The first one is overwritten by the answer.
         for argument in &registers[1..6] {
             line.text(b" 0x");
