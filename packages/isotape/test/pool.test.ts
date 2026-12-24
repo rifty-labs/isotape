@@ -348,7 +348,8 @@ test("a tenant whose programs do not stop takes no second place from the others"
   await run("c");
   const warm = workers();
   const beside = await held("a");
-  const deaf = await run("a", { code: DEAF, limits: { wallMs: 100, cpuMs: 100 } });
+  // Processor time, or on a busy machine it could be stopped before it gets there.
+  const deaf = await run("a", { code: DEAF, limits: { cpuMs: 100 } });
   assert.equal(deaf.status, "limit");
   const next = run("a");
   // These go on in their processes. The next run of `a` waits until its last process is gone.
@@ -637,7 +638,8 @@ test("a process that is to end and still has a run is not taken for room", time,
   await run("a");
   const beside = await held("b");
   // V8 cannot stop this, so its process gets no new runs. After some seconds it is ended with all it runs.
-  const deaf = await run("b", { code: DEAF, limits: { wallMs: 100, cpuMs: 100 } });
+  // Processor time, or on a busy machine it could be stopped before it gets there.
+  const deaf = await run("b", { code: DEAF, limits: { cpuMs: 100 } });
   assert.equal(deaf.status, "limit");
   assert.equal((await run("c")).status, "ok");
   beside.end();

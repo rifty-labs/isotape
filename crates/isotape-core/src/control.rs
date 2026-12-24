@@ -12,7 +12,7 @@ use crate::counts;
 use crate::heap::Hold;
 use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
-use crate::program::{Answer, Program};
+use crate::program::{Answered, Program};
 use crate::sys::ThreadClock;
 use crate::watchdog;
 
@@ -102,7 +102,7 @@ struct State {
     thrown: Option<GuestError>,
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
-    answers: VecDeque<(u32, Answer)>,
+    answers: VecDeque<Answered>,
 }
 
 /// `wall` and `cpu` are 0 if no guest code has run.
@@ -212,7 +212,7 @@ pub(crate) enum GivenUp {
 
 /// Why [`Control::wait`] returned.
 pub(crate) enum News {
-    Answers(VecDeque<(u32, Answer)>),
+    Answers(VecDeque<Answered>),
     /// The time it was given has come.
     Due,
     Stopped,
@@ -468,7 +468,7 @@ impl Control {
     }
 
     /// Gives the program what host functions answered. Dropped if the run is over.
-    pub(crate) fn answer(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
+    pub(crate) fn answer(&self, answers: impl IntoIterator<Item = Answered>) {
         let mut state = self.lock();
         if matches!(state.phase, Phase::Running) {
             state.answers.extend(answers);
@@ -530,6 +530,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::Answer;
 
     fn endless() -> Control {
         Control::new(Duration::MAX, Duration::MAX, Account::default())
@@ -718,11 +719,16 @@ mod tests {
     fn stopping_and_answers_end_a_wait() {
         let control = endless();
         std::thread::scope(|threads| {
-            threads.spawn(|| control.answer([(7, Answer::Failed)]));
+            let answer = Answered {
+                call: 7,
+                answer: Answer::Failed,
+                bytes: 0,
+            };
+            threads.spawn(|| control.answer([answer]));
             let News::Answers(answers) = control.wait(None) else {
                 panic!("no answers");
             };
-            assert_eq!(answers[0].0, 7);
+            assert_eq!(answers[0].call, 7);
             threads.spawn(|| control.stop(Stop::Cancelled));
             assert!(matches!(control.wait(None), News::Stopped));
         });

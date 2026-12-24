@@ -1,10 +1,11 @@
 //! Calls of host functions on their way to the service: those made together go out together.
 
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD, Session};
+use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD, Session, TAKEN_STEP, write_taken};
 
 use crate::serve::{Open, Worker};
 
@@ -16,6 +17,9 @@ pub struct Calls {
     run: u32,
     /// Taken before the lock of `worker`.
     held: Mutex<Held>,
+    /// Bytes of answers that the program has taken and the service was not told of. Only the program's own thread
+    /// uses it.
+    taken: AtomicU32,
 }
 
 #[derive(Default)]
@@ -54,6 +58,7 @@ impl Calls {
             worker,
             run,
             held: Mutex::default(),
+            taken: AtomicU32::new(0),
         }
     }
 
@@ -123,6 +128,24 @@ impl Calls {
         self.send_held(&mut held, &mut open);
         if open.session.called(self.run, call) {
             self.worker.outbox.send(Kind::Call, self.run, body);
+        }
+    }
+
+    /// The program was given an answer. The service holds back what comes after so many bytes, so it has to hear of it,
+    /// but not each time: most programs never take that much.
+    pub fn taken(&self, bytes: u32) {
+        // No message is so long that this overflows.
+        let taken = self.taken.load(Relaxed) + bytes;
+        let is_much = taken >= TAKEN_STEP;
+        self.taken.store(if is_much { 0 } else { taken }, Relaxed);
+        if !is_much {
+            return;
+        }
+        let held = self.held();
+        if !held.has_ended {
+            let mut body = Vec::new();
+            write_taken(&mut body, taken);
+            self.worker.outbox.send(Kind::Taken, self.run, &mut body);
         }
     }
 
@@ -340,6 +363,7 @@ mod tests {
                 line.waits();
             }
             line.call(3, &mut vec![3; length]);
+            line.taken(TAKEN_STEP);
             assert_eq!(writes(&mut pipe), [[]; 0], "{length} bytes, waits: {waits}");
         }
     }

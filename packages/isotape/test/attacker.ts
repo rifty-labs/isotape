@@ -5,7 +5,7 @@
 import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
-import { Kind, writeHello } from "../src/protocol/messages.ts";
+import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
 
 const input = new Socket({ fd: 0, readable: true, writable: false });
@@ -101,6 +101,13 @@ const attacks: Record<string, () => void> = {
       for (let id = 1; id < 1000; id++) setTimeout(call, id * 2, run, id);
     });
   },
+  /** Calls on and on, reads every answer, and never says that its program has taken one. */
+  "takes nothing": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      for (let id = 1; id < 1000; id++) setTimeout(call, id * 2, run, id);
+    });
+  },
   "noise": () => {
     send(Kind.hello, 0, writeHello);
     onStart(() => {
@@ -172,6 +179,25 @@ const attacks: Record<string, () => void> = {
       if (run === 3) send(Kind.leaving, 0);
       ended(run, Uint8Array.of(8));
       if (run === 3) setTimeout(ended, 50, 2, ok);
+    });
+  },
+  /** Says that its program has taken more than it was sent. */
+  "takes too much": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => call(run, 1));
+    on(Kind.answer, (run) => send(Kind.taken, run, (writer) => writer.varint(TAKEN_STEP)));
+  },
+  /** Says that its program has taken an answer once that begins to come, and reads no more of it. */
+  "takes too early": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      call(run, 1);
+      setImmediate(() =>
+        input.once("data", () => {
+          input.pause();
+          send(Kind.taken, run, (writer) => writer.varint(TAKEN_STEP));
+        }),
+      );
     });
   },
   /** Leaves though it was given nothing. */

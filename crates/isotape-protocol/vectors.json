@@ -133,7 +133,9 @@
     {"name": "cannot be kept", "kind": 19, "body": "07 0e 61 20 74 69 6d 65 72 01 6f 00 00 00 00 00 00 00 00 10 40 00 00 00 00 00 00 04 40 00 00 00 00 00 00 f0 3f", "message": {"type": "ended", "outcome": {"type": "cannot-be-kept", "message": "a timer"}, "stdout": "6f", "stderr": "", "truncated": false, "waitedMs": 4, "wallMs": 2.5, "cpuMs": 1}},
     {"name": "not begun", "kind": 19, "body": "08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "message": {"type": "ended", "outcome": {"type": "not-begun"}, "stdout": "", "stderr": "", "truncated": false, "waitedMs": 0, "wallMs": 0, "cpuMs": 0}},
     {"name": "leaving", "kind": 20, "body": "", "message": {"type": "leaving"}},
-    {"name": "worn out", "kind": 21, "body": "", "message": {"type": "worn-out"}}
+    {"name": "worn out", "kind": 21, "body": "", "message": {"type": "worn-out"}},
+    {"name": "taken, the least that is said", "kind": 22, "body": "80 80 80 01", "message": {"type": "taken", "bytes": 2097152}},
+    {"name": "taken, one answer of 2032 MiB", "kind": 22, "body": "80 80 80 f8 07", "message": {"type": "taken", "bytes": 2130706432}}
   ],
   "wrongToWorker": [
     {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 01 00 00 00", "error": "no-hello"},
@@ -174,6 +176,10 @@
     {"name": "time without end", "kind": 19, "body": "03 00 00 00 00 00 00 00 00 00 f0 7f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "end cut", "kind": 19, "body": "03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "truncated"},
     {"name": "end with more", "kind": 19, "body": "03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "trailing-bytes"},
-    {"name": "output longer than the message", "kind": 19, "body": "03 ff ff ff ff 0f 00", "error": "truncated"}
+    {"name": "output longer than the message", "kind": 19, "body": "03 ff ff ff ff 0f 00", "error": "truncated"},
+    {"name": "taken, one byte less than the least", "kind": 22, "body": "ff ff 7f", "error": "bad-field"},
+    {"name": "taken, nothing", "kind": 22, "body": "00", "error": "bad-field"},
+    {"name": "taken cut", "kind": 22, "body": "80 80 80", "error": "truncated"},
+    {"name": "taken with more", "kind": 22, "body": "80 80 80 01 00", "error": "trailing-bytes"}
   ]
 }
