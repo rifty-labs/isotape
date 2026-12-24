@@ -509,25 +509,6 @@ fn no_program_can_be_lost_with_the_lock_that_stops_the_others() {
     service.close().assert_quiet();
 }
 
-/// V8 takes memory for a waiter under a lock of the whole process, and it needs that lock to stop any program.
-/// A program that was lost there took the limits of time from its neighbours. So this is closed.
-#[test]
-fn no_program_can_be_lost_with_the_lock_that_stops_the_others() {
-    let mut service = Service::new();
-    let beside = service.start(&Job {
-        wall_ms: 5000,
-        ..Job::script("while (true);")
-    });
-    // V8 does not look whether it should stop before the end of the list.
-    let hostile = service.run(&outside_the_heap(
-        "const a = new Int32Array(new SharedArrayBuffer(4));
-         Array.from({ length: 1e7 }, Atomics.waitAsync.bind(null, a, 0, 0))",
-    ));
-    hostile.assert_error("Error: Atomics.waitAsync is not available");
-    service.end_of(beside).assert_limit("wall");
-    service.close().assert_quiet();
-}
-
 /// Ten programs of one tenant hold 190 MiB each, and one of another holds 240. All are within their
 /// own bounds, but not together: a process has 2 GiB, which is enough for all but one. The neighbour is the largest, and still it is
 /// not the one that goes.
