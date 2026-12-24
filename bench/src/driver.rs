@@ -294,7 +294,7 @@ impl Engine {
     }
 
     /// Its process has nothing to do in the pauses, whatever engine it is.
-    fn samples_after_pauses(&mut self, count: usize) -> Result<Vec<f64>, String> {
+    pub fn samples_after_pauses(&mut self, count: usize) -> Result<Vec<f64>, String> {
         let mut samples = Vec::with_capacity(count);
         for _ in 0..count {
             thread::sleep(PAUSE);
