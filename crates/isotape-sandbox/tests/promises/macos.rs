@@ -30,6 +30,7 @@ pub fn main() -> ExitCode {
             stays,
             inherited,
             neighbours,
+            keeps_nothing,
             environment,
             changed_environment,
             early_thread,
@@ -41,6 +42,7 @@ pub fn main() -> ExitCode {
             every_mach_call,
             catches_faults,
             libraries,
+            time_zone,
             cannot_lock,
             wrong_thread,
             fault,
@@ -59,6 +61,7 @@ pub fn main() -> ExitCode {
             a_question_about_its_rights_does_not_end_it,
             it_cannot_reach_inherited_descriptors,
             the_neighbours_of_a_kept_descriptor_are_closed,
+            it_needs_no_descriptor,
             others_cannot_read_its_environment,
             the_environment_is_gone_from_memory,
             it_leaves_no_core_dump,
@@ -68,6 +71,7 @@ pub fn main() -> ExitCode {
             no_mach_call_is_open_that_is_not_listed_here,
             an_abort_still_looks_like_one,
             what_libraries_do_is_allowed,
+            a_new_time_zone_file_is_nothing_to_it,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
             a_fault_ends_it_even_if_signals_were_blocked,
@@ -133,6 +137,8 @@ unsafe extern "C" {
     fn notify_post(name: *const c_char) -> u32;
     fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
     fn notify_check(token: c_int, came: *mut c_int) -> u32;
+    fn notify_is_valid_token(token: c_int) -> bool;
+    fn tzset();
     fn notify_get_state(token: c_int, state: *mut u64) -> u32;
     fn sandbox_check(process: c_int, act: *const c_char, about: c_int, ...) -> c_int;
     fn bootstrap_look_up(launchd: u32, name: *const c_char, port: *mut u32) -> c_int;
@@ -226,10 +232,11 @@ const ACTS: &[(&str, &str, Act)] = &[
         // SAFETY: both paths end in zero and are alive.
         check(unsafe { libc::clonefile(path(&args[0]).as_ptr(), path(&args[1]).as_ptr(), 0) })
     }),
-    ("connect", "system call socket", |_, args| {
+    // Without a signal, these two and `send-old`: the C library writes to the system's log by these calls.
+    ("connect", ERROR, |_, args| {
         TcpStream::connect(("127.0.0.1", number(&args[0]))).map(drop)
     }),
-    ("listen", "system call socket", |_, _| {
+    ("listen", ERROR, |_, _| {
         TcpListener::bind("127.0.0.1:0").map(drop)
     }),
     ("pair", "system call socketpair", |_, _| {
@@ -239,7 +246,6 @@ const ACTS: &[(&str, &str, Act)] = &[
     ("connect-old", "system call connect", |socket, args| {
         socket.connect(("127.0.0.1", number(&args[0])))
     }),
-    // Without a signal: the C library writes to the system's log by this call.
     ("send-old", ERROR, |socket, args| {
         socket
             .send_to(b"x", ("127.0.0.1", number::<u16>(&args[0])))
@@ -624,9 +630,7 @@ fn it_cannot_reach_services_of_the_system() {
     assert!(done.stdout.contains("found\n"), "{done:?}");
     let (heard, done) = post("locked");
     assert_eq!(heard, "heard nothing\n", "{done:?}");
-    // Before it posts, the C library asks for the rights of this program.
-    done.assert_forbidden("csops");
-    run("cannot_lock", &["locked", "look-up"]).assert_ok("not there\n");
+    done.assert_ok("not there\n");
 
     // One that comes after the others were given back is noticed.
     let end = run("cannot_lock", &["free", "a right"]);
@@ -762,6 +766,17 @@ fn neighbours(_: &[String]) {
 /// Nor is one open that the lock itself needed: `sandbox_init` leaves a connection to the system's log.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
+}
+
+fn keeps_nothing(_: &[String]) {
+    // SAFETY: nothing here uses a descriptor or the environment from here on.
+    let locked = unsafe { isotape_sandbox::close_inherited(&[]) }.and_then(lock_down);
+    // It has nowhere to say it.
+    std::process::exit(if locked.is_ok() { 0 } else { 3 });
+}
+
+fn it_needs_no_descriptor() {
+    run("keeps_nothing", &[]).assert_ok("");
 }
 
 /// The arguments and, if the kernel lets it, the environment of another process.
@@ -1054,14 +1069,17 @@ const NOT_ASKED: &[u64] = &[
     520, // terminate_with_payload
 ];
 
-/// Refused without a signal, because the C library writes to the system's log by it.
-const SENDTO: u64 = 133;
+/// Refused without a signal, because the C library writes to the system's log by them.
+const ONLY_AN_ERROR: [u64; 2] = [
+    97,  // socket
+    133, // sendto
+];
 
 /// `abort_with_payload` ends the process that calls it, whatever the profile says.
 const ABORT: u64 = 521;
 
-/// Not made: with a broken lock and as root this test would restart the machine. The profile does not
-/// name it, so it is refused as all calls are that the profile does not name.
+/// Not made: with a broken lock and as root this test would restart the machine. So no test shows that the
+/// lock refuses it. Without root the kernel does.
 const REBOOT: u64 = 55;
 
 static REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -1121,7 +1139,8 @@ fn every_call(_: &[String]) {
             };
             let error = answer.as_ref().err().and_then(io::Error::raw_os_error);
             assert!(
-                NOT_ASKED.contains(&number) || number == SENDTO && error == Some(libc::EPERM),
+                NOT_ASKED.contains(&number)
+                    || ONLY_AN_ERROR.contains(&number) && error == Some(libc::EPERM),
                 "call {number} went through: {answer:?}"
             );
         }
@@ -1287,6 +1306,29 @@ fn what_libraries_do_is_allowed() {
     run("libraries", &[]).assert_ok("went on\n");
 }
 
+fn time_zone(args: &[String]) {
+    if args[0] == "closed" {
+        close(&[]);
+    } else {
+        // SAFETY: this process has one thread.
+        unsafe {
+            std::env::set_var("TZ", "UTC");
+            tzset();
+        }
+    }
+    // The C library counts them from 0 or 1.
+    // SAFETY: takes no pointers.
+    let watched = (0..64).filter(|token| unsafe { notify_is_valid_token(*token) });
+    say(&watched.count().to_string());
+}
+
+/// The C library has a zone's file watched, and reads it again when it has changed. Under the lock that would
+/// end the process, with all programs in it, on the day macOS brings new zones.
+fn a_new_time_zone_file_is_nothing_to_it() {
+    run("time_zone", &["free"]).assert_ok("1\n");
+    run("time_zone", &["closed"]).assert_ok("0\n");
+}
+
 // Failing loudly.
 
 fn cannot_lock(args: &[String]) {
@@ -1295,10 +1337,6 @@ fn cannot_lock(args: &[String]) {
             lock(&[]);
         }
         return post(&args[2]);
-    }
-    if args.get(1).is_some_and(|what| what == "look-up") {
-        lock(&[]);
-        return look_up();
     }
     let closed = try_close(&[]);
     if args.get(1).is_some_and(|what| what == "a right") {
