@@ -283,6 +283,8 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
     beside.end();
     assert.equal((await beside.result).status, "ok");
     assert.equal((await next).status, "ok");
+    // Beside one lost program the end of the other run was enough, and the system may take longer to end the process.
+    if (placement === "process-per-tenant") await until(() => !workers().includes(lost!));
     assert.ok(!workers().includes(lost!));
   });
 

@@ -532,7 +532,7 @@ Whole numbers:
   ended: at once if no other run is in it, or else with the last of them, after 14 seconds at most. With
   `maxRunsPerTenant: 1` the next run of this tenant waits for that. In `'shared-process'` the others in the process can be
   those of other tenants, and it waits for 10 seconds at most, however long theirs may go on. Only a program that has
-  broken out of V8 and owns the process can make that 15, there also for a tenant that has done nothing.
+  broken out of V8 and owns the process can make that about 17, there also for a tenant that has done nothing.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
   taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
@@ -929,8 +929,8 @@ next `input`.
 - **In `'shared-process'` one tenant can wear out processes in which the runs of others go on.** Each of these stays until
   those runs have ended, and the next one can be worn out as well. With the default options that can be about 31 processes, for
   as long as the others have that many long runs at once. The programs do not become more, but each such process keeps what programs have
-  left in V8: about 600 MiB in the one we measured, so 31 would be of the order of 10 to 20 GiB. That is one process
-  multiplied, not 31 measured. What helps: a smaller `maxRuns` or shorter `wallMs`, or `'process-per-tenant'` for tenants you
+  left in V8: about 600 MiB in each of the three we measured, so 31 would be about 19 GiB. That is three processes
+  multiplied, not 31 measured ([#170](https://github.com/rifty-labs/isotape/issues/170)). What helps: a smaller `maxRuns` or shorter `wallMs`, or `'process-per-tenant'` for tenants you
   do not trust. There a tenant wears out only its own processes, at most `maxRunsPerTenant` at a time.
 - **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
@@ -939,6 +939,12 @@ next `input`.
   Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of
   it in line. Each time that takes at most the `wallMs` of the runs in it, and about 12 seconds more if the process does not end them, or 42
   if it does not even read them. A tenant can bring that about at each of its turns, so where strangers share few processes, keep `wallMs` short.
+- **In `'shared-process'` a run can also wait for heap,** with the default options too. If the next run in line does not fit into
+  the 3584 MiB of the process, all behind it wait, also those that would fit, or it might wait for ever. Each run counts with its
+  `heapMiB` and 48 more. It takes until enough runs there have ended, so at most the `wallMs` of the longest, and a tenant can bring
+  it about at each of its turns: with `heapMiB: 2048` two runs are enough. So if strangers share the process, keep `heapMiB` small,
+  for all runs that one tenant may have at once well below 3584 together, and `wallMs` short
+  ([#177](https://github.com/rifty-labs/isotape/issues/177)).
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
@@ -982,8 +988,8 @@ next `input`.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.
 - The starter starts one worker after another. So the first process of a tenant may wait until those of others have
-  started that were asked for earlier: at most the larger of `maxProcesses` and `maxRuns + 1` for their runs, of these no more
-  than `maxRunsPerTenant` for one tenant, and `maxProcesses` for setups. That is the time
+  started that were asked for earlier: at most the larger of `maxProcesses` and `maxRuns + 1` for their runs, and
+  `maxProcesses` for setups. That is the time
   the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
   process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
   it the workers of all tenants, with the same exception on macOS.

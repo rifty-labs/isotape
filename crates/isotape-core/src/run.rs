@@ -1480,9 +1480,15 @@ pub(crate) mod tests {
         // then the program is lost.
         let fills = Program::new("let all; while (true) all = [all]");
         process.start("fills", fills.limits(limits(256 << 20)), grace, || {});
-        process.says(Said::Stays("fills", LIMIT));
+        // Whoever is first says its end: the watchdog, or the program's own thread, on a machine that is very busy.
+        let mut then = vec![Said::Ended("next", OK)];
+        match process.1.recv().unwrap() {
+            Said::Ended("fills", LIMIT) => {}
+            Said::Stays("fills", LIMIT) => then.push(Said::Back("fills")),
+            other => panic!("{other:?}"),
+        }
         process.start_small("next");
-        process.says_all(vec![Said::Back("fills"), Said::Ended("next", OK)]);
+        process.says_all(then);
         beside.answer(1, Answer::Failed);
         process.says(Said::Ended("beside", OK));
     }
