@@ -426,6 +426,8 @@ impl Reserved {
 
 impl Drop for Reserved {
     fn drop(&mut self) {
+        // First: whoever sees that the place is empty knows that nothing is left of the state here.
+        self.snapshot = None;
         let mut state = lock();
         state.place = Place::Empty;
         state.fits = None;
