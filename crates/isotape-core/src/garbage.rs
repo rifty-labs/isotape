@@ -15,7 +15,7 @@
 //! then. The difference is the most that can be garbage; the program may need all of it. It is asked if that is at least
 //! [`WORTH`], and at least as much as was left. So before a program is asked again it has taken that much itself, and
 //! what this costs it stays in proportion to what it takes. One with more than [`LARGEST`] on its heap is not asked,
-//! nor one whose last full collection was [`SLOW`].
+//! nor one that had a [`SLOW`] full collection.
 //!
 //! **Each tenant by itself:** with one [`MARK`] for the process, a tenant that holds much and only waits would make every
 //! neighbour collect for as long as that works.
@@ -42,9 +42,9 @@ const WORTH: usize = 16 * MIB;
 /// lost.
 const LARGEST: usize = 128 * MIB;
 
-/// Size is not all: how long a collection takes goes by what is on the heap too. Whoever's last one took longer is not
-/// asked again, and isotape has it collect at least twice. By the clock on the wall, as the grace after a stop: the program also
-/// waits for threads of V8. So one that comes too late for that can do so once.
+/// Size is not all: how long a collection takes goes by what is on the heap too. After one that took longer a program
+/// is not asked any more, also if a later one was quick: so what isotape asks can make it miss that second once. A program that is
+/// asked collects at least twice. By the clock on the wall, as the grace after a stop: the program also waits for threads of V8.
 const SLOW: Duration = Duration::from_millis(200);
 
 /// How much a program grows before the watchdog looks again.
@@ -65,13 +65,10 @@ pub(crate) struct Garbage {
     /// What was left after the last full collection, or the least that was seen since. V8 frees buffers on a thread of its
     /// own after a collection.
     left: AtomicUsize,
-    /// Its last full collection was [`SLOW`].
+    /// It has had a full collection that was [`SLOW`].
     is_slow: AtomicBool,
-    /// What it held when it woke the watchdog, or less if it has held less and `has_told` is not set.
+    /// What it held when it last had news for the watchdog, or less if it has held less since.
     told: AtomicUsize,
-    /// It has woken the watchdog since its last collection, a small one too. A program that takes buffers and gives them back
-    /// itself would wake it each time, and nobody would pay for that.
-    has_told: AtomicBool,
 }
 
 impl Garbage {
@@ -95,12 +92,11 @@ impl Garbage {
     /// V8 has collected garbage, and `heap` bytes are on the heap now. `full` is how long it took, if it was a full
     /// collection. On the thread of the program.
     pub(crate) fn collected(&self, heap: usize, full: Option<Duration>) {
-        self.has_told.store(false, Ordering::Relaxed);
         if let Some(took) = full {
-            self.is_slow.store(took > SLOW, Ordering::Relaxed);
+            self.is_slow.fetch_or(took > SLOW, Ordering::Relaxed);
             self.is_left(heap);
             // Others may have some too.
-            watchdog::wake();
+            watchdog::news();
             return;
         }
         self.heap.store(heap, Ordering::Relaxed);
@@ -116,7 +112,7 @@ impl Garbage {
     /// buffers for which V8 has collected nothing yet. On its thread.
     pub(crate) fn tell(&self) {
         if self.has_news() {
-            watchdog::wake();
+            watchdog::news();
         }
     }
 
@@ -125,10 +121,7 @@ impl Garbage {
         self.left.fetch_min(holds, Ordering::Relaxed);
         let told = self.told.load(Ordering::Relaxed);
         let has = holds >= told + STEP;
-        if has {
-            self.has_told.store(true, Ordering::Relaxed);
-        }
-        if has || holds < told && !self.has_told.load(Ordering::Relaxed) {
+        if has || holds < told {
             self.told.store(holds, Ordering::Relaxed);
         }
         has
@@ -250,34 +243,24 @@ mod tests {
         assert_eq!(garbage.worth(), 0);
         garbage.collected(2 * MIB, None);
         assert_eq!(garbage.worth(), 0);
-        // V8 has done so of its own accord.
+        // Nor if V8 has collected of its own accord since, and quickly.
         buffers.release(1000 * MIB);
         garbage.collected(MIB, QUICK);
         assert!(buffers.charge(1000 * MIB));
-        assert_eq!(garbage.worth(), 1000 * MIB);
+        assert_eq!(garbage.worth(), 0);
     }
 
+    /// What it gives back itself does not hide what it drops later.
     #[test]
-    fn whoever_takes_and_gives_back_tells_that_once_until_it_collects() {
+    fn whoever_held_more_before_has_news() {
         let (garbage, buffers) = begun(0);
-        let swing = || {
-            assert!(buffers.charge(STEP));
-            let has_news = garbage.has_news();
-            buffers.release(STEP);
-            has_news || garbage.has_news()
-        };
-        assert_eq!([swing(), swing(), swing()], [true, false, false]);
-        assert!(buffers.charge(2 * STEP));
+        assert!(buffers.charge(190 * MIB));
         assert!(garbage.has_news());
-        buffers.release(2 * STEP);
-        garbage.collected(0, None);
-        assert_eq!([swing(), swing()], [true, false]);
-        // V8 frees buffers late after a full collection. What comes instead of them is news.
-        assert!(buffers.charge(4 * STEP));
-        garbage.collected(0, QUICK);
-        buffers.release(4 * STEP);
         assert!(!garbage.has_news());
-        assert_eq!([swing(), swing()], [true, false]);
+        buffers.release(190 * MIB);
+        assert!(!garbage.has_news());
+        assert!(buffers.charge(170 * MIB));
+        assert!(garbage.has_news());
     }
 
     /// A program in one long call of V8's own code hears nothing before its end.

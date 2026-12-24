@@ -229,9 +229,9 @@ fn a_program_that_takes_and_gives_back_does_not_wake_the_watchdog_each_time() {
         }
         return 1";
     Actor::start(2, swings).assert_ends_with("1");
-    // V8 collects small garbage now and then, and what the program holds is news again.
+    // About 20, more on a slow machine. If each time woke it there would be 1700 and more.
     let looks = looks() - before;
-    assert!(looks < 200, "{looks}");
+    assert!(looks < 1000, "{looks}");
     holds.go(call);
     holds.assert_ends_with("100");
 }

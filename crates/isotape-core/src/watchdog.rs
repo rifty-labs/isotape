@@ -1,7 +1,7 @@
 //! One thread for all runs of the process. It stops programs whose time is over or that hold too much
 //! memory outside the heap, and reports for those that do not stop.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -41,6 +41,10 @@ pub(crate) fn start() -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_started() -> bool {
+    THREAD.get().is_some()
+}
+
 /// Watches `run`, whose guest code is about to start, until its thread is back, see
 /// [`forget`], or lost.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
@@ -54,6 +58,13 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
 
 pub(crate) fn forget(run: &Arc<Running>) {
     lock().runs.retain(|other| !Arc::ptr_eq(other, run));
+}
+
+/// How many programs wait for an answer or a timer.
+pub(crate) fn how_many_wait() -> usize {
+    let watched = lock();
+    let waiting = watched.runs.iter().filter(|run| run.control.is_waiting());
+    waiting.count()
 }
 
 /// Looks at all runs at `at` or before.
@@ -76,6 +87,34 @@ pub(crate) fn wake() {
     }
 }
 
+/// Somebody holds much more than before, or has collected its garbage.
+static NEWS: AtomicBool = AtomicBool::new(false);
+
+/// Looks for garbage soon. Like [`wake`], but however often it is called, the thread does not look more often than [`OFTEN`]: a
+/// program can take and give back memory without end, and nobody pays for the looks.
+pub(crate) fn news() {
+    if !NEWS.swap(true, Ordering::Release) {
+        wake();
+    }
+}
+
+/// When the thread last heard of news.
+#[derive(Default)]
+struct Heard(Option<Instant>);
+
+impl Heard {
+    /// Takes `news`, or returns when to do so: until then more of it wakes nobody.
+    fn hear(&mut self, news: &AtomicBool, now: Instant) -> Option<Instant> {
+        if let Some(at) = self.0.map(|last| last + OFTEN).filter(|&at| now < at) {
+            return news.load(Ordering::Relaxed).then_some(at);
+        }
+        if news.swap(false, Ordering::Acquire) {
+            self.0 = Some(now);
+        }
+        None
+    }
+}
+
 static LOOKS: AtomicU32 = AtomicU32::new(0);
 
 /// How often it has looked at all runs. For tests.
@@ -84,8 +123,11 @@ pub fn looks() -> u32 {
 }
 
 fn watch() {
+    let mut heard = Heard::default();
     loop {
         LOOKS.fetch_add(1, Ordering::Relaxed);
+        // Before the look: what comes later wakes this thread again.
+        let again = heard.hear(&NEWS, Instant::now());
         let (stuck, overdue, mut next, runs) = {
             let mut watched = lock();
             let (stuck, overdue, next) = look_at_all(&mut watched);
@@ -107,6 +149,7 @@ fn watch() {
         {
             next = Some(next.map_or(until, |next| until.min(next)));
         }
+        let next = next.into_iter().chain(again).min();
         // Whoever has woken this thread meanwhile keeps it from sleeping.
         match next {
             None => thread::park(),
@@ -115,13 +158,14 @@ fn watch() {
     }
 }
 
+/// While all programs together hold too much, or have news without end. Another one may pass the first in the meantime.
+const OFTEN: Duration = Duration::from_millis(5);
+
 type Runs = Vec<Arc<Running>>;
 
 /// Stops the runs that have to. Returns those that do not stop, those whose end is to be said though their
 /// thread may come back, and when to look again.
 fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
-    /// While all programs together hold too much. Another one may pass the first in the meantime.
-    const OFTEN: Duration = Duration::from_millis(5);
     let now = Instant::now();
     let accounts: Vec<&Account> = watched
         .runs
@@ -150,4 +194,26 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
     });
     watched.wakes = next;
     (stuck, overdue, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn news_without_end_is_heard_now_and_then_and_none_is_lost() {
+        let (news, mut heard, now) = (AtomicBool::new(true), Heard::default(), Instant::now());
+        let is_there = || news.load(Ordering::Relaxed);
+        assert_eq!(heard.hear(&news, now), None);
+        assert!(!is_there());
+        // Nothing to look for.
+        assert_eq!(heard.hear(&news, now), None);
+        news.store(true, Ordering::Relaxed);
+        for later in [now, now + OFTEN / 2] {
+            assert_eq!(heard.hear(&news, later), Some(now + OFTEN));
+            assert!(is_there());
+        }
+        assert_eq!(heard.hear(&news, now + OFTEN), None);
+        assert!(!is_there());
+    }
 }
