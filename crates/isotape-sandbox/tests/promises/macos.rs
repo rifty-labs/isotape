@@ -1049,6 +1049,10 @@ const SENDTO: u64 = 133;
 /// `abort_with_payload` ends the process that calls it, whatever the profile says.
 const ABORT: u64 = 521;
 
+/// Not made: with a broken lock and as root this test would restart the machine. The profile does not
+/// name it, so it is refused as all calls are that the profile does not name.
+const REBOOT: u64 = 55;
+
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -1092,7 +1096,7 @@ fn every_call(_: &[String]) {
     let mut open = Vec::new();
     // Far past the last one there is.
     for number in 1..1024 {
-        if OPEN.contains(&number) || number == ABORT {
+        if OPEN.contains(&number) || [ABORT, REBOOT].contains(&number) {
             continue;
         }
         let mut indirect = [NONSENSE; 6];
