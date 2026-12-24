@@ -260,7 +260,7 @@ holds the experiment this grew from; it is not the product. MIT license.
 
 ## Build and test
 
-Needs linux-x64 with glibc or macOS 15 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer and
+Needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer and
 pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. The tests run
 hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
 Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside

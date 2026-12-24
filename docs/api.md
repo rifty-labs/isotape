@@ -767,7 +767,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
 
 - Apple calls the interface deprecated and does not document it. A new version of macOS may break it.
   At each start of a worker process isotape tries out that files and sockets are refused, and does not run
-  if they are not. It does not try every rule. macOS 15 is the oldest version it accepts.
+  if they are not. It does not try every rule. macOS 15.8 is the oldest version it accepts.
 - It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
   rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
 - If a program has broken out of V8 *and* your service dies, the worker process may live on. It still

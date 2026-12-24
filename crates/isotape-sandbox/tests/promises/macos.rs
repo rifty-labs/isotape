@@ -739,19 +739,18 @@ fn neighbours(_: &[String]) {
     }
     // SAFETY: all are open, and nothing closes them.
     lock(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
-    let is_open = |fd: &c_int| {
-        // SAFETY: an empty write from no memory.
-        *fd == 0 || unsafe { libc::write(*fd, ptr::null(), 0) } == 0
-    };
+    // Closing finds those too that can only be read from.
+    // SAFETY: nothing here uses these numbers any more.
+    let was_open = |fd: &c_int| unsafe { libc::close(*fd) } == 0;
     say(&format!(
         "{:?}",
-        (0..64).filter(is_open).collect::<Vec<_>>()
+        (3..64).filter(was_open).collect::<Vec<_>>()
     ));
 }
 
 /// Nor is one open that the lock itself needed: `sandbox_init` leaves a connection to the system's log.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
-    run("neighbours", &[]).assert_ok("[0, 1, 2, 20, 22, 23]\n");
+    run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
 }
 
 /// The arguments and, if the kernel lets it, the environment of another process.
