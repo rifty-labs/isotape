@@ -1020,9 +1020,12 @@ next `input`.
 - **The heaps of programs that have ended stay in their process for about half a minute.** The next programs there begin
   sooner with that memory, whoever's they are. It is at most 4 GiB for a process, together with the heaps of programs
   that still run. In `'shared-process'` one tenant can leave that much beside the runs of all others.
-  What no program has taken by then goes back to the system, except for 16 MiB at most. No tenant can put that off by
-  starting runs or making garbage, and no run waits for it. There is one exception: if the programs at work may still take
-  almost all that is left of the 4 GiB, it stays until one of them has ended or a new run needs the room.
+  What no program has taken by then goes back to the system, except for 16 MiB at most. isotape does not take it away
+  itself: every 15 seconds it asks V8 to, and V8 does it beside the runs. So no run waits for it, no tenant can put it off by
+  starting runs or making garbage, and half a minute is no guarantee. In 30 processes that did nothing more after a burst of
+  runs, all of it was gone after 3 to 18 seconds; measured on linux-x64. There is one exception: if the programs at work may
+  still take almost all that is left of the 4 GiB, isotape does not ask, and tries again 15 seconds later. If a new run needs
+  the room, it goes back at once.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
