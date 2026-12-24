@@ -11,7 +11,7 @@ use crate::machine::{LOAD_LIMIT, Load, Machine, OTHERS_LIMIT, Others};
 use crate::stats::{Comparison, median};
 
 /// One file in `bench/results`. The overheads are not in it: they follow from the samples.
-/// Files stay readable: `format-2.json` is one with invented numbers, and a test fails when the
+/// Files stay readable: `format-3.json` is one with invented numbers, and a test fails when the
 /// fields no longer fit it.
 #[derive(Serialize, Deserialize)]
 pub struct Report {
@@ -69,6 +69,9 @@ pub struct Build {
     pub v8_archive_sha256: String,
     /// The V8 of each side, in the order of the sides in every scenario.
     pub v8: Vec<Identity>,
+    /// What V8 takes from `malloc` was not counted in this build and had no limit. isotape runs
+    /// programs so for measurements only, and counting takes time that is missing here.
+    pub uncounted_malloc: bool,
     pub scenarios: Vec<Measured>,
 }
 
@@ -94,7 +97,7 @@ pub struct Side {
     pub launches: Vec<f64>,
 }
 
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 impl Report {
     /// Reads a file that was written before, or says why it cannot be shown.
@@ -181,6 +184,12 @@ impl fmt::Display for Report {
                 if v8.flags != baseline.flags {
                     writeln!(f, "flags of {}: {}", side.name, v8.flags.join(" "))?;
                 }
+            }
+            if build.uncounted_malloc {
+                writeln!(
+                    f,
+                    "what V8 takes from `malloc` is not counted here; isotape does not run so"
+                )?;
             }
             let same_flags: Vec<bool> = build
                 .v8
@@ -340,7 +349,8 @@ mod tests {
             "processes_per_turn": 1}},
             "limits": {{"others_processors": 0, "load_average": 0, "launches_thrown_away": 0}},
             "load": {{"load_average": 0, "others": {none}}},
-            "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "", "v8": [{v8}],
+            "builds": [{{"v8_crate": "", "v8_features": [], "v8_archive_sha256": "",
+            "uncounted_malloc": true, "v8": [{v8}],
             "scenarios": [{{"id": "x", "title": "some title", "samples_per_launch": 1,
             "sides": [{sides}]}}]}}]}}"#
         );
@@ -386,7 +396,7 @@ mod tests {
         assert!(lines[4].contains("overhead +2.000 ms (1.50x)"), "{text}");
     }
 
-    const EXAMPLE: &str = include_str!("format-2.json");
+    const EXAMPLE: &str = include_str!("format-3.json");
 
     #[test]
     fn the_format_has_the_fields_its_number_stands_for() {
@@ -425,7 +435,9 @@ mod tests {
     fn a_file_of_another_format_is_named_as_one_whatever_its_fields_are() {
         let error = Report::parse(r#"{"format": 99, "new": 1}"#).err().unwrap();
         assert!(error.contains("it has format 99"), "{error}");
-        let error = Report::parse(r#"{"format": 2}"#).err().unwrap();
+        let error = Report::parse(&format!(r#"{{"format": {FORMAT}}}"#))
+            .err()
+            .unwrap();
         assert!(error.contains("missing field"), "{error}");
     }
 
@@ -436,6 +448,8 @@ mod tests {
         assert!(text.contains("flags: --a\nflags of other: --b\n"), "{text}");
         let text = file(["--a", "--a"], &sides).unwrap();
         assert!(!text.contains("flags of"), "{text}");
+        // The figure must not pass for one of isotape as it is released.
+        assert!(text.contains("isotape does not run so"), "{text}");
     }
 
     #[test]

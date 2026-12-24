@@ -3,13 +3,13 @@ use crate::Violation;
 /// The longest string V8 can make, in UTF-16 units.
 pub const MAX_STRING_UNITS: usize = (1 << 29) - 24;
 
-/// What a property name takes, by the charges of docs/protocol.md, or `None` if it does not cross.
-/// The writer and the reader both ask here, and nowhere else is a name judged.
+/// What a property name takes besides its text, by the charges of docs/protocol.md, or `None` if it
+/// does not cross. The writer and the reader both ask here, and nowhere else is a name judged.
 ///
 /// V8 hashes a name of more than 16,383 units by its length alone and compares it with every other
 /// of that length, also those of earlier messages: no charge on one message bounds that.
-pub fn name_charge(units: usize, two_byte: bool) -> Option<usize> {
-    (units <= 16_383).then_some(128 + if two_byte { units * 2 } else { units })
+pub fn name_charge(units: usize) -> Option<u32> {
+    (units <= 16_383).then_some(128)
 }
 
 /// A string as V8 holds it, still in the message.
@@ -160,7 +160,7 @@ impl<'a> Reader<'a> {
     /// The key of an object.
     pub fn name(&mut self) -> Result<Str<'a>, Violation> {
         let head = self.varint()? as usize;
-        name_charge(head / 2, head % 2 == 1).ok_or(Violation::TooLong)?;
+        name_charge(head / 2).ok_or(Violation::TooLong)?;
         self.text(head)
     }
 
@@ -196,6 +196,11 @@ pub fn put_varint(out: &mut Vec<u8>, mut value: u32) {
         value >>= 7;
     }
     out.push(value as u8);
+}
+
+/// How many bytes [`put_varint`] writes.
+pub fn varint_len(value: usize) -> usize {
+    value.max(1).ilog2() as usize / 7 + 1
 }
 
 /// Length and content.

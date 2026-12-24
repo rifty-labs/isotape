@@ -254,7 +254,9 @@ impl Outlet for Quiet {
         unreachable!("no host functions");
     }
     fn leaving(&self, _: Lost) {
-        panic!("a program did not stop; such tests need a process of their own");
+        // Not on the thread of the test, which waits: a panic here would not end that.
+        eprintln!("a program did not stop; such tests need a process of their own");
+        std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
         self.0.send(body).unwrap();

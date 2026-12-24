@@ -39,20 +39,39 @@ pub struct Limits {
     /// little may still take all of both.
     ///
     /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
-    /// string or array that is larger than the whole limit through once, up to 1 GiB. It does
-    /// not count what it keeps outside the heap: the parser's and compiler's working memory
-    /// (30 times the source and more), `Intl` and `Temporal` objects, what
-    /// `String.prototype.normalize` works with, waiters of `Atomics.waitAsync`, what
-    /// is kept for each promise that was rejected and not handled, and about 100 bytes for each
-    /// `ArrayBuffer`, empty ones included.
+    /// string or array that is larger than the whole limit through once, up to 1 GiB.
     ///
-    /// Some of that outlives the program. V8 keeps what it works out for `Intl` in the process:
-    /// tables of dates for the Islamic, Hebrew, Chinese and Dangi calendars, up to about 0.5 GB,
-    /// and names of locales, without a bound, until the process ends; names of time zones for
-    /// some minutes or longer. Replace a process that has grown too large.
+    /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
+    /// the parser's and compiler's working memory (30 times the source and more), `Intl` and
+    /// `Temporal` objects, what `String.prototype.normalize` and `JSON.stringify` work with, waiters of
+    /// `Atomics.waitAsync`, what is kept for each promise that was rejected and not handled, and
+    /// about 150 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
+    /// 256 MiB of it is stopped, as if it had reached this limit. If V8 does not stop it before it
+    /// asks for more than 512 MiB, or 576 in blocks of less than 8 KiB, the program is lost: see
+    /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
+    /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
+    /// the largest first, until the others fit. What a stopped program still holds does not count for that.
+    /// It does count toward 3 GiB in all: past that, any program that was told to stop, also for its time
+    /// or by a cancel, is lost when it asks for more.
+    ///
+    /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
+    /// program. It goes by the number of objects. The most we measured was 5.3 times the size of the state
+    /// while it loads, and 2.1 times, for another one, that stayed. Nor is storing one counted, after the code of the
+    /// [setup](crate::Setup) has run; that code itself has the same bounds as a program.
+    ///
+    /// Some of what is counted outlives the program, and is counted for nobody then. V8 keeps what
+    /// it works out for `Intl` in the process: tables of dates for the Islamic, Hebrew, Chinese and
+    /// Dangi calendars, up to about 0.5 GB, and names of locales, without a bound, until the process
+    /// ends; names of time zones for some minutes or longer. Replace a process that has grown too
+    /// large.
     pub heap_bytes: usize,
     /// The contents of `ArrayBuffer`s and `SharedArrayBuffer`s. One more byte throws a
-    /// `RangeError`, which the program may catch. Default: 128 MiB.
+    /// `RangeError`, which the program may catch. So does a single buffer of more than 2032 MiB,
+    /// whatever the limit. Default: 128 MiB.
+    ///
+    /// Counted is what is in use. A program that frees most of its buffers but keeps a few of each size
+    /// keeps the memory between them too, until it ends: one with the default limits brought its process
+    /// to 1.4 GB, and there may be worse. Watch the memory of the process.
     ///
     /// What we cannot count yet is not available: `WebAssembly` and resizable buffers throw
     /// an error that says so.

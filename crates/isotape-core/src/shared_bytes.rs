@@ -253,6 +253,7 @@ mod tests {
     use super::*;
     use crate::control::Grace;
     use crate::isolate::RunIsolate;
+    use crate::malloc::Account;
     use crate::run::Running;
     use crate::{Lost, Outlet, Program, engine};
 
@@ -286,7 +287,9 @@ mod tests {
         let counter = AtomicU32::new(0);
         engine::start(engine::abort);
         let program = Program::new("");
-        let running = Running::accept(&program.limits, Nobody, Grace::USUAL).unwrap();
+        let account = Account::default();
+        let running =
+            Running::accept(&program.limits, account, false, Nobody, Grace::USUAL).unwrap();
         let mut run = RunIsolate::new(&program, running);
         run.isolate.add_gc_prologue_callback(
             count,

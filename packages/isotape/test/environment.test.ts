@@ -78,7 +78,7 @@ test("a setup that fails rejects with a text for people", time, async (t) => {
     ],
     [
       { trustedCode: "const all = []; for (;;) all.push([1, 2, 3])", limits: { heapMiB: 16, cpuMs: 60_000 } },
-      /^The setup reached a memory limit: `limits.heapMiB` is 16, `limits.buffersMiB` is 128\. /,
+      /^The setup reached a memory limit: `limits.heapMiB` is 16, `limits.buffersMiB` is 128\. .+ 256 MiB/,
     ],
     [{ trustedCode: "globalThis.WebAssembly = {}" }, /^The setup assigned to `WebAssembly`\. .* Do it on first use instead\.$/],
     [{ trustedCode: "Object.freeze(Date.prototype)" }, /^The setup froze or sealed `Date\.prototype`\. /],

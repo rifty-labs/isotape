@@ -3,12 +3,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use isotape_protocol::Usage;
 
 use crate::heap::Hold;
+use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answer, Program};
 use crate::sys::ThreadClock;
@@ -79,6 +80,8 @@ fn nanos(time: Duration) -> u64 {
 pub(crate) struct Control {
     wall_time: Duration,
     cpu_time: Duration,
+    /// What V8 holds for the run outside its heap.
+    pub(crate) memory: Arc<Account>,
     grace: Grace,
     worked: Worked,
     state: Mutex<State>,
@@ -204,12 +207,13 @@ pub(crate) enum News {
 }
 
 impl Control {
-    pub(crate) fn new(wall_time: Duration, cpu_time: Duration) -> Self {
+    pub(crate) fn new(wall_time: Duration, cpu_time: Duration, memory: Account) -> Self {
         /// About 136 years. The clock can count that far from now.
         const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
         Self {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
+            memory: Arc::new(memory),
             grace: Grace::USUAL,
             worked: Worked::default(),
             state: Mutex::default(),
@@ -227,11 +231,12 @@ impl Control {
     }
 
     /// Guest code is about to run in `isolate`, on this thread; its time starts. Returns the start,
-    /// or `None` if the run was stopped before: then nothing of it may run.
+    /// or `None` if the run was stopped before, or its input alone holds too much memory: then nothing
+    /// of it may run.
     pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Option<Instant> {
         let clock = ThreadClock::of_this_thread();
         let mut state = self.lock();
-        if !matches!(state.phase, Phase::Running) {
+        if !matches!(state.phase, Phase::Running) || self.memory.is_over() {
             return None;
         }
         state.isolate = Some(isolate);
@@ -261,6 +266,7 @@ impl Control {
         let worked = worked.unwrap_or_default();
         let told = Told { at, worked };
         state.phase = Phase::Stopped { why, told };
+        self.memory.mark();
         self.is_stopped.store(true, Ordering::Relaxed);
         if let Some(isolate) = &state.isolate {
             isolate.terminate_execution();
@@ -321,7 +327,7 @@ impl Control {
         }
     }
 
-    /// For the watchdog: stops the run if one of its times is over.
+    /// For the watchdog: stops the run if it holds too much memory or one of its times is over.
     pub(crate) fn look(&self, now: Instant) -> Look {
         let mut state = self.lock();
         let Some(started) = state.started else {
@@ -349,7 +355,9 @@ impl Control {
         let over = started.at + self.wall_time;
         // One thread cannot use more processor time than time passes.
         let cpu_left = self.cpu_time.saturating_sub(started.cpu());
-        let limit = if now >= over {
+        let limit = if self.memory.is_over() {
+            Limit::Memory
+        } else if now >= over {
             Limit::Wall
         } else if cpu_left.is_zero() {
             Limit::Cpu
@@ -383,6 +391,7 @@ impl Control {
             }
             (Phase::Stopped { why, .. }, _) => Some(why),
             // The watchdog was not quick enough.
+            (Phase::Running, _) if self.memory.is_over() => Some(Stop::Limit(Limit::Memory)),
             (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
                 Some(Stop::Limit(Limit::Wall))
             }
@@ -483,7 +492,7 @@ mod tests {
     use super::*;
 
     fn endless() -> Control {
-        Control::new(Duration::MAX, Duration::MAX)
+        Control::new(Duration::MAX, Duration::MAX, Account::default())
     }
 
     #[test]
@@ -499,7 +508,7 @@ mod tests {
     fn a_limit_goes_before_an_exception_that_left_a_job() {
         crate::engine::start(crate::engine::abort);
         let ends = |wall_time, cpu_time, stop: Option<Stop>| {
-            let control = Control::new(wall_time, cpu_time);
+            let control = Control::new(wall_time, cpu_time, Account::default());
             let isolate = &mut crate::counts::isolate(Default::default());
             control.attach(isolate.thread_safe_handle()).unwrap();
             control.fail(GuestError::ours("Error", "left a job".into()));
@@ -524,7 +533,7 @@ mod tests {
     fn an_exception_that_left_a_job_leaves_the_program_its_time() {
         crate::engine::start(crate::engine::abort);
         let wall_time = 100 * STOP_GRACE;
-        let control = Control::new(wall_time, Duration::MAX);
+        let control = Control::new(wall_time, Duration::MAX, Account::default());
         let isolate = &mut crate::counts::isolate(Default::default());
         let start = control.attach(isolate.thread_safe_handle()).unwrap();
         control.fail(GuestError::ours("Error", "left a job".into()));

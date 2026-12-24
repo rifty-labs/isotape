@@ -165,7 +165,7 @@ What the baseline does:
 `results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit,
 the V8 version, its features and flags, the processor, the operating system, how much was measured and what
 counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
-of their own. `src/report.rs` describes the fields; `src/format-2.json` is an example with invented numbers.
+of their own. `src/report.rs` describes the fields; `src/format-3.json` is an example with invented numbers.
 
 ## Add to it
 

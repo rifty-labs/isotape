@@ -14,6 +14,7 @@ use isotape_protocol::{Code, DecodeError, EncodeError, Violation, write_call};
 
 use crate::codec::{self, NoRoom, Walking};
 use crate::control::{Control, Stop};
+use crate::malloc;
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answer, Program};
 use crate::run::{End, Running, unmappable};
@@ -226,7 +227,8 @@ impl Calls {
             };
             state.in_flight.insert(id, call);
         }
-        self.running.outlet.call(id, &mut body);
+        // The service may be sent this under a lock that all runs share.
+        malloc::uncounted(|| self.running.outlet.call(id, &mut body));
         self.keep(body);
     }
 
@@ -300,7 +302,8 @@ impl Calls {
             let pieces: Vec<_> = pieces.map(|at| get(at).cast::<v8::String>()).collect();
             let mut body = std::mem::take(&mut self.state.borrow_mut().body);
             body.clear();
-            body.reserve(pieces.iter().map(|piece| piece.length()).sum());
+            let length = pieces.iter().map(|piece| piece.length()).sum();
+            malloc::uncounted(|| body.reserve_exact(length));
             for piece in pieces {
                 let start = body.len();
                 body.resize(start + piece.length(), 0);
@@ -378,7 +381,8 @@ impl Calls {
         answer: Answer,
     ) -> Result<Result<v8::Local<'s, v8::Value>, Option<v8::Local<'s, v8::Value>>>, End> {
         let control: &Control = &self.running.control;
-        let ours = |error: GuestError| Ok(Err(error.to_exception(scope)));
+        let ours =
+            |scope: &v8::PinScope<'s, '_>, error: GuestError| Ok(Err(error.to_exception(scope)));
         match answer {
             Answer::Value(input) => match input.read(scope, control) {
                 Ok(value) => Ok(Ok(value)),
@@ -390,23 +394,29 @@ impl Calls {
                     control.stop(Stop::Limit(Limit::Memory));
                     Err(End::Stopped)
                 }
-                Err(DecodeError::Sink(NoRoom::Buffers)) => ours(GuestError::with_code(
-                    "RangeError",
-                    format!(
-                        "The bytes in the answer of the host function \"{}\" do not fit into the \
+                Err(DecodeError::Sink(NoRoom::Buffers)) => ours(
+                    scope,
+                    GuestError::with_code(
+                        "RangeError",
+                        format!(
+                            "The bytes in the answer of the host function \"{}\" do not fit into the \
                          limit for ArrayBuffers.",
-                        self.names[call.function as usize]
+                            self.names[call.function as usize]
+                        ),
+                        "VALUE_TOO_LARGE",
                     ),
-                    "VALUE_TOO_LARGE",
-                )),
+                ),
                 Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
                     let name = &self.names[call.function as usize];
                     let place = format!("the answer of the host function \"{name}\"");
-                    ours(GuestError::with_code(
-                        "Error",
-                        unmappable(&place, &error),
-                        "HOST_FUNCTION_FAILED",
-                    ))
+                    ours(
+                        scope,
+                        GuestError::with_code(
+                            "Error",
+                            unmappable(&place, &error),
+                            "HOST_FUNCTION_FAILED",
+                        ),
+                    )
                 }
             },
             Answer::Error { message, code } => {
@@ -424,14 +434,17 @@ impl Calls {
                     crate::outcome::set_code(scope, error, code)
                 })))
             }
-            Answer::Failed => ours(GuestError::with_code(
-                "Error",
-                format!(
-                    "The host function \"{}\" failed",
-                    self.names[call.function as usize]
+            Answer::Failed => ours(
+                scope,
+                GuestError::with_code(
+                    "Error",
+                    format!(
+                        "The host function \"{}\" failed",
+                        self.names[call.function as usize]
+                    ),
+                    "HOST_FUNCTION_FAILED",
                 ),
-                "HOST_FUNCTION_FAILED",
-            )),
+            ),
         }
     }
 }
