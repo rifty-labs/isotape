@@ -23,6 +23,7 @@ use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Answered, Program};
 use crate::snapshot::Snapshot;
+use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
 use crate::{Error, counts, engine, guest_error, host, pages, threads, wasm, watchdog};
 
@@ -197,8 +198,10 @@ fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run
         grace,
     )?;
     let run = Run(running.clone());
-    threads::run(Box::new(move || on_thread(running, program)))
-        .map_err(|error| Error::System("a thread", error))?;
+    if let Some(job) = spare::give(Job { program, running }) {
+        threads::run(Box::new(move || on_threads(job)))
+            .map_err(|error| Error::System("a thread", error))?;
+    }
     Ok(run)
 }
 
@@ -266,8 +269,13 @@ impl Running {
     /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
     /// need begin that was cancelled: that is reported then.
     pub(crate) fn share(&self) -> Option<Rc<Share>> {
+        self.share_or(|| ())
+    }
+
+    /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
+    fn share_or(&self, let_go: impl FnMut()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
-        let share = self.claim.take(&self.control.memory, is_cancelled);
+        let share = self.claim.take(&self.control.memory, is_cancelled, let_go);
         if share.is_none() {
             self.end_unstarted(Outcome::NotBegun);
         }
@@ -400,24 +408,52 @@ impl Running {
 /// Room for the end of most runs, so that it is written without growing.
 pub(crate) const SMALL: usize = 512;
 
+/// The run, and those that come for the spare isolates that this thread makes after it.
+fn on_threads(job: Job) {
+    let mut next = Some((job, None));
+    while let Some((job, spare)) = next {
+        next = on_thread(job, spare).and_then(Reserved::make);
+    }
+}
+
 /// The whole life of a run. `program` goes before `running`, and with that the outlet: whoever sees the
-/// outlet go knows that nothing of the program is left.
-fn on_thread(running: Arc<Running>, mut program: Program) {
+/// outlet go knows that nothing of the program is left. `spare`: an isolate that fits it.
+///
+/// If a spare isolate is to be made here next, its place is reserved before the outlet goes.
+fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
+    let Job {
+        running,
+        mut program,
+    } = job;
     let least = program.snapshot.as_ref().map(Snapshot::least_limits);
     if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
         // V8 ends the process if there is no room for a state, so that must not be tried.
-        return running.end_unstarted(Outcome::LimitsTooSmall {
+        running.end_unstarted(Outcome::LimitsTooSmall {
             heap_mib: least.heap_mib,
             buffers_mib: least.buffers_mib,
         });
+        return None;
     }
-    let Some(share) = running.share() else {
-        return;
-    };
+    // If the range is short, the isolate that is here goes first. The run makes one when there is room.
+    let share = running.share_or(|| {
+        if spare.take().is_some() {
+            counts::spare_dropped();
+        }
+    })?;
     isolate::guarded(&running, || {
-        let room = Room::make(&share);
-        let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
-        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, room);
+        let (mut isolate, start) = match spare {
+            Some(Spare { context, blank }) => {
+                share.has_isolate();
+                let isolate = RunIsolate::from_blank(blank, running.clone(), share.clone());
+                (isolate, Start::Open(context))
+            }
+            None => {
+                let room = Room::make(&share);
+                let isolate = RunIsolate::new(&program, running.clone(), share.clone());
+                (isolate, Start::Made(room))
+            }
+        };
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, start);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -436,8 +472,28 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     if let Some(by) = by {
         // If nobody is found, it has been given back meanwhile.
         running.outlet.worn_out(by.unwrap_or(running.tenant()));
+        spare::keep_none();
     }
     drop(share);
+    // Not on the thread of a program that had to be stopped, whatever for.
+    if program.snapshot.is_some() || !running.control.has_ended_by_itself() {
+        return None;
+    }
+    spare::reserve()
+}
+
+/// How far the isolate of a run is when it gets it.
+enum Start {
+    /// It has no context yet. There is room for one.
+    Made(Room),
+    /// This is its context, and [`open`] has been called.
+    Open(v8::Global<v8::Context>),
+}
+
+/// Our part of a context that did not come out of a snapshot.
+pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    wasm::open(scope)?;
+    ops::install(scope)
 }
 
 /// The message `ended`, still to be sent. `None` if that was done: here, or meanwhile because the thread was
@@ -447,24 +503,27 @@ fn in_isolate(
     program: &mut Program,
     running: &Arc<Running>,
     share: &Share,
-    room: Room,
+    start: Start,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
-    let context = match program.snapshot {
-        Some(_) => malloc::uncounted(|| {
+    let is_open = matches!(start, Start::Open(_));
+    let context = match (&start, &program.snapshot) {
+        (Start::Open(context), _) => v8::Local::new(scope, context),
+        (Start::Made(_), Some(_)) => malloc::uncounted(|| {
             counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
         }),
-        None => counts::context(scope),
+        (Start::Made(_), None) => counts::context(scope),
     };
-    drop(room);
+    drop(start);
     share.run(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
     match program.snapshot {
+        _ if is_open => Some(()),
         Some(_) => wasm::open_in_snapshot(scope),
-        None => wasm::open(scope).and_then(|()| ops::install(scope)),
+        None => open(scope),
     }
     .expect("no program has run in this context yet that could make this fail");
 

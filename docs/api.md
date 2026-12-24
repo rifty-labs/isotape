@@ -1086,6 +1086,10 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
+- In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, whoever's
+  it is. A tenant that always comes first, or whose runs have other limits, can keep that gain from the others. Their runs then make
+  their isolates themselves, as without it, and wait for nothing more. Whoever measures how soon its runs begin can tell that one with the same
+  two limits has ended there a short while ago, but not whose, nor what it did.
 - All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
   not used for the longest time leave, whoever they belong to, and a run whose text has left sends it again. A tenant
   with ever new texts takes at most 8 MiB of that room from the others, and then pushes out its own. Texts leave
@@ -1471,7 +1475,7 @@ Errors a program sees when a host call fails:
 Counts, not times. Tests hold the steps in V8, the messages and most of the copies as exact numbers, so a change that
 raises one has to say why.
 
-In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
+In V8, each run takes one isolate and one context in it, made from V8's own startup snapshot or from the prepared state, and
 nothing of them is used again. It compiles the program and each module it imports, unless their
 [compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
 short script of isotape's.
@@ -1498,7 +1502,20 @@ macOS it also opens `/dev/null` 11 times before a start and closes it again, the
 [macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
 three times and writes a short answer to each. A run in a process that is there costs none of this.
 
-A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
+A new isolate loads the prepared state once.
+
+**An isolate made ahead.** A worker process keeps one isolate ready, with its context and isotape's script, for the next run
+without a prepared environment. That run then makes none of these, and its program begins sooner. No program has run in
+that isolate. `usage`, `wallMs` and `cpuMs` begin with the program, as always.
+
+- It is made when a run has ended and its result is on its way, if the last two such runs in the process had the same `heapMiB` and
+  `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
+- It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
+- While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
+- A run that finds none, or one that is still being made, makes its own and waits for nothing. That is how it is when many runs come at
+  once, or one right after the other.
+- It makes the work earlier, not less. On a machine that is busy all the time nothing is won, and one that is made and then not used
+  is work for nothing: at most one for each run.
 
 ### Large bytes
 

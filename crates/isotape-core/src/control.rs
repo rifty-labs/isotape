@@ -322,6 +322,13 @@ impl Control {
         }
     }
 
+    /// Whether the program has begun, and has ended without having been told to stop.
+    pub(crate) fn has_ended_by_itself(&self) -> bool {
+        let state = self.lock();
+        let has_ended = matches!(state.phase, Phase::Finished) && state.started.is_some();
+        has_ended && !self.is_stopped() && !self.memory.is_over()
+    }
+
     /// Whether the program was told to stop.
     pub(crate) fn is_stopped(&self) -> bool {
         self.is_stopped.load(Ordering::Relaxed)

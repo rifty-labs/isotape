@@ -125,6 +125,7 @@ mod run;
 mod setup;
 mod shared_bytes;
 mod snapshot;
+mod spare;
 mod sys;
 mod text;
 mod threads;
@@ -153,4 +154,7 @@ pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
+#[doc(hidden)]
+pub use spare::has_spare;
+pub use spare::keep_a_spare;
 pub use text::Text;

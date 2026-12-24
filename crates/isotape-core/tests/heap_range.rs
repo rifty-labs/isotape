@@ -277,6 +277,36 @@ scenes! {
         }
     }
 
+    /// An isolate that waits for a run is made after these programs, and has no share. A run with other limits finds the
+    /// range short.
+    fn a_spare_isolate_goes_when_a_run_needs_the_room() {
+        isotape_core::keep_a_spare();
+        fill_with_pages_of_ended_programs();
+        assert!(isotape_core::has_spare());
+        let next = Actor::start(2048 * MIB, "return 1");
+        assert_eq!(next.end(), ended("1"));
+        next.gone();
+        assert!(!isotape_core::has_spare());
+        assert_eq!(isotape_core::counts().spares_dropped, 1);
+    }
+
+    /// The same for the run that got it: it is better off with the room than with the isolate.
+    fn a_run_lets_go_of_its_spare_isolate_if_it_needs_the_room() {
+        isotape_core::keep_a_spare();
+        fill_with_pages_of_ended_programs();
+        let beside = Actor::start(512 * MIB, "await host.go(); return 1");
+        let call = beside.waits().unwrap();
+        assert!(isotape_core::has_spare());
+        let before = isotape_core::counts();
+        let next = Actor::start(THIRD, "return 1");
+        assert_eq!(next.end(), ended("1"));
+        next.gone();
+        let after = isotape_core::counts();
+        assert_eq!(after.spares_dropped - before.spares_dropped, 1);
+        beside.go(call);
+        assert_eq!(beside.end(), ended("1"));
+    }
+
     /// V8 gives pages that one program has left to any that needs some, and asks nobody. So a program could take them
     /// on top of its share, and the one they were meant for would miss them. Whoever begins finds its share free.
     fn pages_v8_hands_on_are_no_neighbours_loss() {

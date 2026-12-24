@@ -224,6 +224,7 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     begin("isotape-write", || worker.outbox.write_out());
     begin("isotape-late", || worker.late.look());
     worker.outbox.send(Kind::Hello, 0, &mut write_hello());
+    isotape_core::keep_a_spare();
     // After the greeting: a tenant may come meanwhile, and its run goes on beside this.
     if whom == For::Later
         && let Err(error) = isotape_core::warm_up()

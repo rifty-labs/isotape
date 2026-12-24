@@ -12,9 +12,15 @@ pub struct Counts {
     /// Each is made from a startup snapshot: V8's own, or a state.
     pub isolates: u32,
     pub isolates_from_a_state: u32,
+    /// Those that were made before there was a run for them, see [`keep_a_spare`](crate::keep_a_spare). The others were
+    /// made on the way of a run, between [`start`](crate::start) and the first line of its program.
+    pub isolates_ahead: u32,
     /// The same goes for these.
     pub contexts: u32,
     pub contexts_from_a_state: u32,
+    pub contexts_ahead: u32,
+    /// Isolates made ahead that went without a run: work for nothing.
+    pub spares_dropped: u32,
     /// Source texts of ours and of programs. What a program compiles by itself, as with `eval`, is not in it.
     pub compiles: u32,
     /// Texts taken from what an earlier run compiled, instead of compiling them.
@@ -33,8 +39,11 @@ pub struct Counts {
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
 static ISOLATES_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
+static ISOLATES_AHEAD: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
+static CONTEXTS_AHEAD: AtomicU32 = AtomicU32::new(0);
+static SPARES_DROPPED: AtomicU32 = AtomicU32::new(0);
 static COMPILES: AtomicU32 = AtomicU32::new(0);
 static FORMS_USED: AtomicU32 = AtomicU32::new(0);
 static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -47,8 +56,11 @@ pub fn counts() -> Counts {
     Counts {
         isolates: ISOLATES.load(Relaxed),
         isolates_from_a_state: ISOLATES_FROM_A_STATE.load(Relaxed),
+        isolates_ahead: ISOLATES_AHEAD.load(Relaxed),
         contexts: CONTEXTS.load(Relaxed),
         contexts_from_a_state: CONTEXTS_FROM_A_STATE.load(Relaxed),
+        contexts_ahead: CONTEXTS_AHEAD.load(Relaxed),
+        spares_dropped: SPARES_DROPPED.load(Relaxed),
         compiles: COMPILES.load(Relaxed),
         forms_used: FORMS_USED.load(Relaxed),
         forms_refused: FORMS_REFUSED.load(Relaxed),
@@ -60,6 +72,10 @@ pub fn counts() -> Counts {
 
 pub(crate) fn long_copy() {
     LONG_COPIES.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn spare_dropped() {
+    SPARES_DROPPED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn answers_are_handed() {
@@ -74,6 +90,12 @@ pub(crate) fn isolate(params: v8::CreateParams) -> v8::OwnedIsolate {
 /// `params` have the state in them.
 pub(crate) fn isolate_from_a_state(params: v8::CreateParams) -> v8::OwnedIsolate {
     ISOLATES_FROM_A_STATE.fetch_add(1, Relaxed);
+    isolate(params)
+}
+
+/// One that no run waits for.
+pub(crate) fn isolate_ahead(params: v8::CreateParams) -> v8::OwnedIsolate {
+    ISOLATES_AHEAD.fetch_add(1, Relaxed);
     isolate(params)
 }
 
@@ -96,6 +118,11 @@ fn with_all_room_for_code(params: v8::CreateParams) -> v8::CreateParams {
 pub(crate) fn context<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Context> {
     CONTEXTS.fetch_add(1, Relaxed);
     v8::Context::new(scope, Default::default())
+}
+
+pub(crate) fn context_ahead<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Context> {
+    CONTEXTS_AHEAD.fetch_add(1, Relaxed);
+    context(scope)
 }
 
 /// `None` if the isolate was not made from a state.

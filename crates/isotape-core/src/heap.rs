@@ -47,7 +47,7 @@ use crate::allocator::Refusal;
 use crate::limits::HEAP_CUSHION;
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
-use crate::{Error, Limits, counts};
+use crate::{Error, Limits, counts, spare};
 
 const MIB: usize = 1024 * 1024;
 
@@ -71,6 +71,10 @@ const ROOM: usize = RANGE_BYTES - SPARE;
 
 /// More than those parts of an isolate without a snapshot.
 const NEW_ISOLATE: usize = 8 * MIB;
+
+/// An isolate that no run waits for is made only if so much is left beside it, and goes when less than half of that is.
+/// So it is gone before a program is short of what it has.
+const ENOUGH_FOR_A_SPARE: usize = 128 * MIB;
 
 /// V8 gives out the range in these steps. A page for small objects is one of them.
 const PIECE: usize = 256 * 1024;
@@ -108,7 +112,12 @@ impl Heap {
         cfg!(feature = "ptrcomp") && self.taken + more + nobodys() > ROOM
     }
 
-    /// The same, for a run that waits if it is so. Then [`close`] wakes it when it no longer is.
+    /// Whether the spare isolate has to go. Call [`spare::let_go`] without the lock then.
+    fn is_tight(&self) -> bool {
+        self.is_short(ENOUGH_FOR_A_SPARE / 2)
+    }
+
+    /// The same as [`is_short`](Self::is_short), for a run that waits if it is so. Then [`close`] wakes it when it no longer is.
     fn is_short_until_closed(&self, more: usize) -> bool {
         ENOUGH_BELOW.fetch_max(ROOM - self.taken - more + 1, Ordering::SeqCst);
         // Either this sees what a thread has closed, or that thread sees that a run waits.
@@ -220,6 +229,7 @@ pub(crate) fn leave(say: impl FnOnce()) {
         }
     }
     say();
+    spare::keep_none();
     lock().leaving = Leaving::Said;
     CHANGED.notify_all();
 }
@@ -303,11 +313,13 @@ impl Claim {
     }
 
     /// Waits until runs that have ended gave back enough, and until there is room for what the state wastes.
-    /// `None` if the process is about to end, or if `is_cancelled` says so; see [`wake`].
+    /// `None` if the process is about to end, or if `is_cancelled` says so; see [`wake`]. `let_go` gives back what the
+    /// thread of the run has and can do without. It comes before all else that makes room.
     pub(crate) fn take(
         &self,
         account: &Arc<Account>,
         is_cancelled: impl Fn() -> bool,
+        mut let_go: impl FnMut(),
     ) -> Option<Rc<Share>> {
         let addresses = self.place.needs;
         // What was nobody's when the run had tried all it can to make that less.
@@ -327,6 +339,7 @@ impl Claim {
                 }
                 if left != Some(nobodys()) {
                     drop(heap);
+                    let_go();
                     make_room(addresses);
                     left = Some(nobodys());
                     // Anything may have changed meanwhile.
@@ -344,7 +357,11 @@ impl Claim {
         // Without a range there can be more programs than slots, and nobody asks whose a piece is.
         let slot = (heap.slots.trailing_ones() as usize).min(SLOTS - 1);
         heap.slots |= 1 << slot;
+        let is_tight = heap.is_tight();
         drop(heap);
+        if is_tight {
+            spare::let_go();
+        }
         Some(Rc::new(Share {
             heap_bytes: self.heap_bytes,
             addresses,
@@ -462,6 +479,18 @@ impl Share {
     pub(crate) fn enter(self: &Rc<Self>) -> Inside {
         INSIDE.set(Rc::as_ptr(self));
         Inside(self.clone())
+    }
+
+    /// For its isolate, and what the state brings.
+    fn steps_at_first(&self) -> u64 {
+        (NEW_ISOLATE + self.known_addresses.get()).div_ceil(PIECE) as u64
+    }
+
+    /// It is charged for its isolate from now on, whether that is still to be made or was nobody's until now.
+    pub(crate) fn has_isolate(&self) {
+        let addresses = self.steps_at_first() as usize * PIECE;
+        self.known_addresses.set(addresses);
+        self.charge(addresses);
     }
 
     /// Everything the program starts from is on the heap.
@@ -621,7 +650,11 @@ impl Share {
             return false;
         }
         heap.taken = others + more;
+        let is_tight = heap.is_tight();
         drop(heap);
+        if is_tight {
+            spare::let_go();
+        }
         self.more.set(more);
         self.charge(has);
         if more < had {
@@ -1016,10 +1049,9 @@ impl Room {
             cfg!(feature = "ptrcomp")
                 && open_or_promised(STEPS.load(Ordering::Relaxed)) > RANGE_BYTES - SPARE / 2
         };
-        let steps = (NEW_ISOLATE + share.known_addresses.get()).div_ceil(PIECE) as u64;
+        let steps = share.steps_at_first();
         STEPS.fetch_add(steps << 32, Ordering::Relaxed);
-        share.known_addresses.set(steps as usize * PIECE);
-        share.charge(share.known_addresses.get());
+        share.has_isolate();
         if is_short() {
             let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
             if is_short() {
@@ -1029,6 +1061,22 @@ impl Room {
         // Only now: what `empty_the_store` opens is not for this isolate.
         PROMISED.set(steps);
         Self(())
+    }
+
+    /// For one that no run waits for: it is nobody's. `None` if that could leave too little for others, or if the process
+    /// is about to end.
+    pub(crate) fn ahead() -> Option<Self> {
+        let steps = NEW_ISOLATE.div_ceil(PIECE) as u64;
+        let heap = lock();
+        let more = heap.awaited() + NEW_ISOLATE + ENOUGH_FOR_A_SPARE;
+        if heap.leaving != Leaving::No || heap.is_short(more) {
+            return None;
+        }
+        // Under the lock: whoever asks next for more than it has finds this promised.
+        STEPS.fetch_add(steps << 32, Ordering::Relaxed);
+        drop(heap);
+        PROMISED.set(steps);
+        Some(Self(()))
     }
 }
 
@@ -1083,6 +1131,8 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
 /// The shares fit into the range, so if it is short of room, V8 keeps pages of programs that have ended.
 /// It lets go of them when an isolate hears that memory is short, and no other isolate is at hand.
 pub(crate) fn empty_the_store() {
+    // The first to go. Its thread empties the store once more after that.
+    spare::let_go();
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     malloc::uncounted(|| {
@@ -1103,7 +1153,7 @@ mod tests {
     /// The share of a run that does not count as accepted any more.
     fn share(heap_bytes: usize, held: Held) -> Rc<Share> {
         let claim = Claim::new(heap_bytes, held).unwrap();
-        claim.take(&Arc::default(), || false).unwrap()
+        claim.take(&Arc::default(), || false, || ()).unwrap()
     }
 
     /// A program in a range that is made up. V8 is not there, and nothing is really opened.
@@ -1279,9 +1329,9 @@ mod tests {
         thread::scope(|threads| {
             let large_run = threads.spawn(|| {
                 let is_cancelled = || is_cancelled.load(Ordering::Relaxed);
-                large.take(&account, is_cancelled).is_some()
+                large.take(&account, is_cancelled, || ()).is_some()
             });
-            let small_run = threads.spawn(|| small.take(&account, || false).is_some());
+            let small_run = threads.spawn(|| small.take(&account, || false, || ()).is_some());
             assert!(!lock().may_begin(small.place));
             // Once the large one is cancelled nothing holds the small one back.
             is_cancelled.store(true, Ordering::Relaxed);
@@ -1292,6 +1342,34 @@ mod tests {
         drop(first);
         let heap = lock();
         assert_eq!((heap.awaited(), heap.taken), (0, 0));
+    }
+
+    /// No run waits for a spare isolate, so what it takes must not be missing for a run or a program.
+    #[test]
+    fn a_spare_isolate_is_the_first_to_go() {
+        if !is_alone("heap::tests::a_spare_isolate_is_the_first_to_go") {
+            return;
+        }
+        let program = program();
+        let kept = ROOM - program.addresses - ENOUGH_FOR_A_SPARE - NEW_ISOLATE;
+        assert_eq!(may_open(RANGE_BYTES, kept), Some(true));
+        let room = Room::ahead().expect("there is just enough");
+        // What is promised to it nobody else gets.
+        assert_eq!(nobodys(), kept + NEW_ISOLATE);
+        assert!(Room::ahead().is_none());
+        drop(room);
+        assert_eq!(nobodys(), kept);
+        assert_eq!(may_open(RANGE_BYTES + kept, PIECE), Some(true));
+        assert!(Room::ahead().is_none());
+
+        spare::tests::pretend_one();
+        // There are 135 MiB and 3 pieces beside the program.
+        assert!(program.hold(program.addresses + 71 * MIB));
+        assert!(!spare::tests::has_to_go());
+        assert!(program.hold(program.addresses + 72 * MIB));
+        assert!(spare::tests::has_to_go());
+        // Nobody had to do without.
+        assert!(program.hold(program.addresses + 135 * MIB));
     }
 
     /// V8 closes pages of ended programs on a thread of its own, a while after it has taken them out of its store.
@@ -1306,7 +1384,7 @@ mod tests {
         assert_eq!(may_open(RANGE_BYTES, kept), Some(true));
         let waits = accepted(2048 * MIB + 2 * PIECE);
         thread::scope(|threads| {
-            let run = threads.spawn(|| waits.take(&Arc::default(), || false).is_some());
+            let run = threads.spawn(|| waits.take(&Arc::default(), || false, || ()).is_some());
             // It has tried all it can.
             while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
                 thread::yield_now();
@@ -1338,7 +1416,7 @@ mod tests {
         second.account.stop();
         assert!(second.hold(second.addresses + PIECE));
         drop((first, second));
-        assert!(waits.take(&Arc::default(), || false).is_some());
+        assert!(waits.take(&Arc::default(), || false, || ()).is_some());
         drop(hold);
         // Now the rest goes to whoever needs it.
         let third = program();
@@ -1355,7 +1433,7 @@ mod tests {
         }
         let run = accepted(100 * MIB);
         let _later = Hold::new();
-        assert!(run.take(&Arc::default(), || false).is_some());
+        assert!(run.take(&Arc::default(), || false, || ()).is_some());
     }
 
     #[test]
@@ -1369,7 +1447,7 @@ mod tests {
         // Its limits were too small, and somebody still has its `Run`.
         let refused = large();
         refused.release();
-        assert!(large().take(&Arc::default(), || false).is_some());
+        assert!(large().take(&Arc::default(), || false, || ()).is_some());
     }
 
     /// V8 can be refused more room in place, and then find by itself that a new piece does not fit either.
