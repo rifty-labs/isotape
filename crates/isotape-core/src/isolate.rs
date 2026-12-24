@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
+use crate::counts;
 use crate::engine;
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::modules::{self, Modules};
@@ -49,14 +50,18 @@ pub(crate) struct RunIsolate {
 impl RunIsolate {
     pub(crate) fn new(program: &Program, running: Arc<Running>) -> Self {
         let snapshot = program.snapshot.clone();
-        Self::make(&program.limits, running, snapshot, v8::Isolate::new)
+        let make = match &snapshot {
+            Some(_) => counts::isolate_from_a_state,
+            None => counts::isolate,
+        };
+        Self::make(&program.limits, running, snapshot, make)
     }
 
     /// One whose state can be stored. Only [`into_blob`](Self::into_blob) may end it: V8 has no other
     /// way. Whoever cannot call that has to forget it.
     pub(crate) fn for_setup(limits: &Limits, running: Arc<Running>) -> Self {
         Self::make(limits, running, None, |params| {
-            v8::Isolate::snapshot_creator(Some(ops::external_references()), Some(params))
+            counts::snapshot_creator(ops::external_references(), params)
         })
     }
 
@@ -296,19 +301,22 @@ mod tests {
         engine::start(engine::abort);
         let collections = Collections::default();
         let params = v8::CreateParams::default().heap_limits(0, 64 << 20);
-        let mut isolate = v8::Isolate::new(params);
+        let mut isolate = counts::isolate(params);
         let data = ptr::from_ref(&collections).cast_mut().cast();
         isolate.add_gc_prologue_callback(begins, data, v8::GCType::kGCTypeAll);
         {
             v8::scope!(let scope, &mut isolate);
-            let context = v8::Context::new(scope, Default::default());
+            let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
             let source = "for (let round = 0; round < 20; round++) {
                  const kept = [];
                  for (let i = 0; i < 500000; i++) kept.push({ i });
                }";
             let source = v8::String::new(scope, source).unwrap();
-            let script = v8::Script::compile(scope, source, None).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = counts::script(scope, source, &origin).unwrap();
             script.run(scope).unwrap();
         }
         drop(isolate);
