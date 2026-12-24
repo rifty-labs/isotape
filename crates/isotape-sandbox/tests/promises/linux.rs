@@ -431,7 +431,9 @@ fn it_cannot_read_or_change_others() {
 fn inherited(args: &[String]) {
     match &args[0][..] {
         "free" => {}
-        "locked" => lock(&[]),
+        "locked" => {
+            lock(&[]);
+        }
         // Linux before 5.9, and containers of that time.
         "locked-one-by-one" => {
             forbid(libc::SYS_close_range, libc::ENOSYS);

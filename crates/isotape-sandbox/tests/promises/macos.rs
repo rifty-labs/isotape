@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::{ptr, thread};
 
-use isotape_sandbox::{Closed, Unavailable};
+use isotape_sandbox::{Closed, OwnMemory, Unavailable};
 use mach2::exception_types::EXC_MASK_BREAKPOINT;
 use mach2::message::{MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, mach_msg};
 use mach2::port::MACH_PORT_RIGHT_RECEIVE;
@@ -1434,7 +1434,7 @@ fn cannot_lock(args: &[String]) {
     say(&format!("{error:?}\n{error}"));
 }
 
-fn lock_down(closed: Closed) -> Result<(), Unavailable> {
+fn lock_down(closed: Closed) -> Result<OwnMemory, Unavailable> {
     // SAFETY: nothing here uses the environment.
     unsafe { isotape_sandbox::lock_down(closed) }
 }
