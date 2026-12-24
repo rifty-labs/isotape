@@ -174,7 +174,10 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
 }
 
 test("a process that is never ready is ended after 30 seconds", time, async (t) => {
+  const starts = watchStarts(t);
   const { run, early, late, gone } = lone(t, "silent");
+  // Before that it is the starter that is late.
+  await until(() => starts[0]?.pid !== undefined);
   early(29_000);
   late(30_100);
   await assert.rejects(run.result, {
@@ -221,7 +224,7 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   ];
   for (const [name, ms, code, message] of cases) {
     const { setup, gone } = start(name);
-    if (name === "endless") await until(() => setup.deadline !== Infinity);
+    await until(() => (name === "endless" ? setup.deadline !== Infinity : starts.at(-1)!.pid !== undefined));
     const rejects = assert.rejects(setup.result, { code, message });
     for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
     assert.equal(starts.at(-1)!.kills, 0);
@@ -240,13 +243,16 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
 test("a pool looks after its setups: one whose process is never ready rejects", time, async (t) => {
   const pool = new Pool(readPoolOptions({ idleProcessMs: 10 }), starterOf("silent"));
   t.after(() => pool.close(true));
-  // Each look at the clock is a second later.
-  let now = performance.now();
-  t.mock.method(performance, "now", () => (now += 1000));
-  await assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
+  const starts = watchStarts(t);
+  const rejects = assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /It was not ready in time\.$/,
   });
+  await until(() => starts[0]?.pid !== undefined);
+  // Each look at the clock is a second later.
+  let now = performance.now();
+  t.mock.method(performance, "now", () => (now += 1000));
+  await rejects;
 });
 
 test("a worker's program that is not there rejects", time, async () => {
