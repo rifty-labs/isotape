@@ -289,10 +289,12 @@ async function hold(count: number, settleMs: number, again = false): Promise<Ans
   if (again) tenantsHeld--;
   const mine = Array.from({ length: count }, () => time(jobOf(WAITING, `held-${tenantsHeld++}`), WAITING.expected));
   held.push(...mine);
-  // One that has ended already has failed, and says why.
-  const ended = Promise.all(mine);
   // A candidate can let fewer calls than these be on their way at once. Then no more of them come.
-  while (waiting < count && performance.now() - last < NO_MORE_MS) await Promise.race([ended, sleep(20)]);
+  const arriving = async () => {
+    while (waiting < count && performance.now() - last < NO_MORE_MS) await sleep(20);
+  };
+  // One that has ended already has failed, and says why. Raced once: each race leaves something behind until they end.
+  await Promise.race([Promise.all(mine), arriving()]);
   const arrived = waiting;
   await sleep(settleMs);
   globalThis.gc?.();

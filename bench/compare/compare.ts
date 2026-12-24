@@ -121,7 +121,9 @@ async function own(): Promise<void> {
   const lines = SPEEDS.filter(({ pauseMs }) => pauseMs === 1).map(speedMeasure);
   const take = async (line: Measure, side: Side) => {
     const cell = await line.take(tools, side, true);
-    if (side.candidate !== undefined && "none" in cell) throw new Error(`it gave no figure: ${cell.none}`);
+    if ("none" in cell) {
+      if (side.candidate !== undefined) throw new Error(`it gave no figure: ${cell.none}`);
+    } else if (!Object.values(cell).every(Number.isFinite)) throw new Error(`it gave no figure: ${JSON.stringify(cell)}`);
   };
   const tasks = lines.flatMap((line) => sides.map((side) => () => named(line.title, side, take(line, side))));
   await inTurn(tasks, CHECKED_AT_ONCE);
@@ -174,9 +176,10 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
   const takes: (() => Promise<void>)[] = [];
   for (let start = 0; start < starts; start++) {
     for (const [m, measure] of all.entries()) {
-      // Another one goes first each time.
+      // Another one goes first each time, from all over the table, and every second time they go backwards.
+      const first = Math.floor((start * sides.length) / starts);
       for (let turn = 0; turn < sides.length; turn++) {
-        const s = (start + turn) % sides.length;
+        const s = (first + (start % 2 === 0 ? turn : sides.length - turn)) % sides.length;
         takes.push(async () => {
           say(`start ${start + 1} of ${starts}, ${sides[s]!.name}: ${measure.title}`);
           cells[m]![s]!.push(await named(measure.title, sides[s]!, measure.take(tools, sides[s]!, short)));

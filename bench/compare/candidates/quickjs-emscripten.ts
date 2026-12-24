@@ -31,11 +31,17 @@ export async function open(): Promise<Candidate> {
       };
       // Numbers as in its README. There is no call that takes any value of the service, so all but bytes cross as JSON.
       // `parse` is taken before the program runs, which could put another in its place.
-      const parse = keep(vm.getProp(vm.global, "JSON").consume((json) => vm.getProp(json, "parse")));
+      const direct = typeof input === "number" || input === null || input instanceof Uint8Array;
+      const parse =
+        !direct || Object.keys(host).length > 0
+          ? keep(vm.getProp(vm.global, "JSON").consume((json) => vm.getProp(json, "parse")))
+          : vm.undefined;
       const into = (value: unknown) =>
         typeof value === "number"
           ? vm.newNumber(value)
-          : vm.newString(JSON.stringify(value)).consume((text) => vm.unwrapResult(vm.callFunction(parse, vm.undefined, text)));
+          : value === null
+            ? vm.null
+            : vm.newString(JSON.stringify(value)).consume((text) => vm.unwrapResult(vm.callFunction(parse, vm.undefined, text)));
       try {
         const functions = keep(vm.newObject());
         for (const [name, call] of Object.entries(host)) {

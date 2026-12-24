@@ -6,6 +6,9 @@ import { HEAP_MIB } from "../work.ts";
 /** One frame to its process does not hold 32 MiB, so bytes go in parts. */
 const PART = 4 * 1024 * 1024;
 
+/** A host function takes one object, and needs a schema for it. */
+const inputSchema = z.object({ value: z.number().nullable() });
+
 /**
  * What its `evaluate` does: a VM for each program, disposed after it. Written out, because bytes go in as files, which
  * `evaluate` has no option for. `init()` at the start, as its docs advise. Without the shell tools it puts into a VM by
@@ -18,7 +21,7 @@ export async function open(): Promise<Candidate> {
       const functions = Object.entries(host).map(([name, call]) => [
         name,
         {
-          inputSchema: z.object({ value: z.number().nullable() }),
+          inputSchema,
           execute: ({ value }: { value: unknown }) => call(value),
           // Its own limit is 30 seconds. The limit here is that of the program.
           timeout: timeMs,
@@ -37,7 +40,6 @@ export async function open(): Promise<Candidate> {
       });
       const after = () => void vm.dispose();
       try {
-        // A host function takes one object.
         const names = Object.keys(host).map((name) => `${name}: (value) => service.${name}({ value })`);
         let given = "inputs.input";
         if (input instanceof Uint8Array) {
