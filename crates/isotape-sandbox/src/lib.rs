@@ -148,7 +148,7 @@
 //! not support rules of others, so a new version of macOS may break it. That is why [`lock_down`] tries the
 //! lock out before it returns: a file and a socket have to be refused; a new thread has to be able to
 //! sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has
-//! to wait for its word with a time limit and end it then. macOS 15 is the oldest version it accepts.
+//! to wait for its word with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
 //!
 //! The lock consists of
 //!
@@ -353,7 +353,8 @@ impl fmt::Display for Unavailable {
             Self::Setting { what, error } if cfg!(target_os = "macos") => {
                 write!(
                     f,
-                    "macOS refused {what} ({error}). This version of macOS may be too new for isotape"
+                    "macOS refused {what} ({error}). This version of macOS may be too new for isotape: \
+                     please report it, with the version"
                 )
             }
             Self::Setting { what, error } => write!(
@@ -374,13 +375,14 @@ impl fmt::Display for Unavailable {
             ),
             Self::TooOld(version) => write!(
                 f,
-                "this is macOS {version}, and isotape is tested on macOS 15 and later. Update macOS"
+                "this is macOS {version}, and isotape needs macOS 15.8 or later. Update macOS"
             ),
             Self::Profile(why) => write!(
                 f,
                 "macOS refused the rules isotape gives it ({why}). It does so if this service is in a \
                  sandbox already, such as that of an app from the App Store or of `sandbox-exec`: start \
-                 it outside. If it is in none, this version of macOS may be too new for isotape"
+                 it outside. If it is in none, this version of macOS may be too new for isotape: please \
+                 report it, with the version"
             ),
             Self::Reaches(ports) => write!(
                 f,
@@ -390,7 +392,7 @@ impl fmt::Display for Unavailable {
             Self::Check(what) => write!(
                 f,
                 "macOS took the rules isotape gives it, but they do not work as they should: {what}. \
-                 This version of macOS may be too new for isotape"
+                 This version of macOS may be too new for isotape: please report it, with the version"
             ),
         }
     }

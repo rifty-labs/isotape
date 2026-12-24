@@ -17,8 +17,9 @@ unsafe extern "C" {
     fn _NSGetArgv() -> *mut *mut *mut c_char;
 }
 
-/// The first version of macOS this was tried on.
-const OLDEST: u32 = 15;
+/// The first version of macOS the tests ran on. The profile names routines of the kernel that 15.3 does not
+/// have yet, and there `sandbox_init` would fail with a reason that helps nobody.
+const OLDEST: (u32, u32) = (15, 8);
 
 const TIME_ZONE: &CStr = c"TZ=UTC";
 
@@ -170,10 +171,9 @@ fn version() -> io::Result<String> {
 }
 
 fn is_too_old(version: &str) -> bool {
-    let first = version.split('.').next();
-    !first
-        .and_then(|first| first.parse().ok())
-        .is_some_and(|first: u32| first >= OLDEST)
+    let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
+    let mut next = || parts.next().unwrap_or(0);
+    (next(), next()) < OLDEST
 }
 
 fn install_profile() -> Result<(), Unavailable> {
@@ -315,11 +315,11 @@ mod tests {
     use super::is_too_old;
 
     #[test]
-    fn versions_before_15_are_refused() {
-        for old in ["14.7.1", "13.0", "10.16", "", "x"] {
+    fn versions_before_15_8_are_refused() {
+        for old in ["15.7.9", "15.0", "15", "14.8.1", "10.16", "", "x"] {
             assert!(is_too_old(old), "{old}");
         }
-        for new in ["15.0", "15.8.3", "26.7.3", "27", "100.1"] {
+        for new in ["15.8", "15.8.3", "15.10", "26.0", "27", "100.1"] {
             assert!(!is_too_old(new), "{new}");
         }
     }
