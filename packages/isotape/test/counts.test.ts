@@ -400,6 +400,20 @@ test("a program cut out of a larger text does not keep that", time, async (t) =>
   assert.ok(grown < 40, `${grown} MiB`);
 });
 
+test("a text that has left the store is not kept for its tenant", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  await run("a");
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  // Too large to stay.
+  const once = (i: number) => run(`tenant ${i}`, { code: `export default 1; //${String(i).repeat(9 << 20)}` });
+  for (let i = 0; i < 6; i++) assert.equal((await once(i)).status, "ok");
+  await left([]);
+  // All six would be 54 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 24, `${grown} MiB`);
+});
+
 test("the name of a tenant cut out of a larger text does not keep that", time, async (t) => {
   const { run } = open(t);
   await run("a");
