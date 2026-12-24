@@ -26,6 +26,9 @@ const RUN: usize = 64 * 1024;
 /// Two blocks of more do not fit into a run. One that is alone in it leaves nothing behind.
 const LARGEST: usize = RUN / 2;
 
+/// A program that has never held more than this in blocks up to [`LARGEST`] is forgotten when it ends.
+const LITTLE: usize = 1024 * 1024;
+
 /// How many sizes `malloc` tells apart up to [`LARGEST`]. See [`class`].
 const CLASSES: usize = 72;
 
@@ -97,20 +100,31 @@ impl Holes {
 pub(crate) struct Past(HashMap<u32, [usize; CLASSES]>);
 
 impl Past {
-    /// A program of `tenant` is about to be gone. `programs` are all of this tenant, with this one.
-    pub(crate) fn end<'a>(&mut self, tenant: u32, programs: impl Iterator<Item = &'a Holes>) {
-        let mut together = [0; CLASSES];
-        let mut count = 0;
-        for program in programs {
-            count += 1;
+    /// The program of `tenant` with these `holes` runs no more. `others` are those of this tenant that do.
+    pub(crate) fn end<'a>(
+        &mut self,
+        tenant: u32,
+        holes: &Holes,
+        others: impl Iterator<Item = &'a Holes>,
+    ) {
+        let mut others = others.peekable();
+        if others.peek().is_none() {
+            // Nobody of it holds a block any more.
+            if !self.0.is_empty() {
+                self.0.remove(&tenant);
+            }
+            return;
+        }
+        let mut together: [usize; CLASSES] =
+            std::array::from_fn(|class| holes.most[class].load(Ordering::Relaxed));
+        // So that short programs, which most are, cost little here.
+        if together.iter().sum::<usize>() < LITTLE {
+            return;
+        }
+        for program in others {
             for (sum, most) in together.iter_mut().zip(&program.most) {
                 *sum += most.load(Ordering::Relaxed);
             }
-        }
-        if count < 2 {
-            // Nobody of it holds a block any more.
-            self.0.remove(&tenant);
-            return;
         }
         let past = self.0.entry(tenant).or_insert([0; CLASSES]);
         for (past, together) in past.iter_mut().zip(together) {
@@ -119,8 +133,16 @@ impl Past {
         }
     }
 
-    /// For each of `programs`, given with its tenant, what its tenant has made and how much of that this one keeps.
-    pub(crate) fn made(&self, programs: &[(u32, &Holes)]) -> Vec<Made> {
+    /// For each tenant of `programs`, how much it has let go that it held at once.
+    pub(crate) fn let_go(&self, programs: &[(u32, &Holes)]) -> HashMap<u32, usize> {
+        let tenants = self.sizes(programs).into_iter();
+        let sum = |sizes: [Size; CLASSES]| sizes.iter().map(|size| size.let_go()).sum();
+        tenants
+            .map(|(tenant, sizes)| (tenant, sum(sizes)))
+            .collect()
+    }
+
+    fn sizes(&self, programs: &[(u32, &Holes)]) -> HashMap<u32, [Size; CLASSES]> {
         let mut tenants: HashMap<u32, [Size; CLASSES]> = HashMap::new();
         for (tenant, program) in programs {
             let sizes = tenants.entry(*tenant).or_insert([Size::default(); CLASSES]);
@@ -136,6 +158,12 @@ impl Past {
                 }
             }
         }
+        tenants
+    }
+
+    /// For each of `programs`, given with its tenant, what its tenant has made and how much of that this one keeps.
+    pub(crate) fn made(&self, programs: &[(u32, &Holes)]) -> Vec<Made> {
+        let tenants = self.sizes(programs);
         let made = |(tenant, program): &(u32, &Holes)| {
             let mut made = Made::default();
             for (class, size) in tenants[tenant].iter().enumerate() {
@@ -168,9 +196,13 @@ struct Size {
 }
 
 impl Size {
+    fn let_go(self) -> usize {
+        self.most.saturating_sub(self.held)
+    }
+
     fn made(self, class: usize) -> usize {
-        let let_go = self.most.saturating_sub(self.held);
-        let_go.min(self.held.div_ceil(least(class)).saturating_mul(RUN))
+        self.let_go()
+            .min(self.held.div_ceil(least(class)).saturating_mul(RUN))
     }
 }
 
@@ -209,7 +241,7 @@ mod tests {
         for size in 1..=LARGEST {
             let class = class(size).unwrap();
             assert!(class < CLASSES);
-            assert!(class == last || class > last, "{size}");
+            assert!(class >= last, "{size}");
             if class != last || size == 1 {
                 assert_eq!(least(class), size, "{class}");
             }
@@ -278,13 +310,13 @@ mod tests {
                 let short = Holes::default();
                 short.fill(size, 100 * MIB);
                 keeps.fill(size, 100 * MIB / RUN / 10 * size);
-                past.end(1, [&keeps, &short].into_iter());
+                past.end(1, &short, [&keeps].into_iter());
             }
         }
         let made_by = |past: &Past| made(past, &[(1, &keeps)])[0].0;
         assert!(made_by(&past) > 250, "{}", made_by(&past));
         // With the last one all of it is gone, and nothing is held against the next.
-        past.end(1, [&keeps].into_iter());
+        past.end(1, &keeps, [].into_iter());
         assert!(past.0.is_empty());
     }
 }

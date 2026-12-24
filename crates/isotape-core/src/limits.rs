@@ -85,7 +85,7 @@ pub struct Limits {
     ///
     /// Counted is what is in use. A program that frees most of its buffers but keeps a few of each size
     /// keeps the memory between them too, until it ends: one with the default limits brought its process
-    /// to 1.4 GB, and there may be worse. Watch the memory of the process.
+    /// to 1.4 GB. [`bound_process`](crate::bound_process) bounds that.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
     /// its isolate comes before and does not count. A program that is not done is stopped and

@@ -9,12 +9,17 @@ mod starter;
 
 use std::process::ExitCode;
 
-use serve::For;
+use serve::Task;
+
+/// What the bound on the whole process needs: messages, texts and states are not a program's doing.
+#[cfg(not(test))]
+#[global_allocator]
+static ALLOCATOR: isotape_core::CountsLarge = isotape_core::CountsLarge;
 
 const USAGE: &str = "\
 Runs JavaScript for the npm package `isotape`, which starts this program by itself.
 
-usage: isotape-worker serve [--ahead | --shared-process]
+usage: isotape-worker serve [--ahead | --shared-process] [--mark <MiB>]
        isotape-worker start <program> [<MiB> [<file>]]
        isotape-worker --version
        isotape-worker --v8
@@ -23,7 +28,8 @@ usage: isotape-worker serve [--ahead | --shared-process]
 descriptor 1. When it has to end, one line on descriptor 2 says why. With --ahead it is
 started before anybody needs it, and does at once what else the first program would wait for.
 With --shared-process it runs programs of several tenants: their clocks go in steps of 0.1 ms, and
-none waits for one that does not stop.
+none waits for one that does not stop. Tests give --mark: how much memory of the process
+nothing has to explain, instead of 512 MiB.
 `start` starts <program> with `serve` whenever the service asks for a worker, and tells it when
 one ends. See docs/protocol.md, \"The starter\". It ends a worker that has more than half of the
 machine's memory while the system is short of it. Tests give other <MiB>, and a <file> with the system's level.
@@ -51,7 +57,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["serve", ref options @ ..] if let Some(whom) = For::read(options) => serve::serve(whom),
+        ["serve", ref options @ ..] if let Some(task) = Task::read(options) => serve::serve(task),
         ["start", program, ref for_tests @ ..] if for_tests.len() <= 2 => {
             starter::start(program.into(), for_tests)
         }

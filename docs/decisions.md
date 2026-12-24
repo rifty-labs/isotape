@@ -98,3 +98,11 @@ This is a backstop against a worker that was taken over, and not against one tha
 neither number has pages that a process holds and has made inaccessible (#101). A lack of memory alone ends nobody: that
 would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
 keeps itself (#57), and has to stay below this one.
+
+**A whole process may take what the limits of its programs add up to, and a fixed part.** The worker asks the system what
+it has, and stops programs when more than 512 MiB and their `buffersMiB` cannot be explained. A fixed number alone was tried first, and is
+wrong: twenty honest caches that had become small left 2 GiB between their blocks. So a program may use its own share for
+gaps, and the sum that users plan with stays the same. Who has to go is decided by tenant, by what it is above its share, and not by
+who has asked last, which a hostile tenant could turn against a neighbour. The price: two tenants who split the work are
+both within their share, and then all runs of the process go. That the worker may ask is one descriptor of its own
+`/proc/self/status`, opened before the lock, and `pread64` for that alone (#57).

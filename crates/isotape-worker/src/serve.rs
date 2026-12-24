@@ -133,19 +133,31 @@ pub enum For {
     All,
 }
 
-impl For {
-    /// By the options after `serve`.
+/// The options after `serve`.
+#[derive(Clone, Copy)]
+pub struct Task {
+    whom: For,
+    /// For tests, in MiB.
+    mark: Option<isize>,
+}
+
+impl Task {
     pub fn read(options: &[&str]) -> Option<Self> {
-        match options {
-            [] => Some(Self::Tenant),
-            ["--ahead"] => Some(Self::Later),
-            ["--shared-process"] => Some(Self::All),
-            _ => None,
-        }
+        let (options, mark) = match options {
+            [options @ .., "--mark", mark] => (options, Some(mark.parse().ok()?)),
+            _ => (options, None),
+        };
+        let whom = match options {
+            [] => For::Tenant,
+            ["--ahead"] => For::Later,
+            ["--shared-process"] => For::All,
+            _ => return None,
+        };
+        Some(Self { whom, mark })
     }
 }
 
-pub fn serve(whom: For) -> ! {
+pub fn serve(Task { whom, mark }: Task) -> ! {
     allow_reports();
     get_ready();
     std::panic::set_hook(Box::new(|panic| {
@@ -188,13 +200,22 @@ pub fn serve(whom: For) -> ! {
         leave.thread().clone(),
         Outbox::new(output),
     )));
-    if let Err(unavailable) = locked {
-        let why = unavailable.to_string();
-        let mut body = write_unavailable(Unavailable::Sandbox, &why);
-        // The service needs the greeting first to know who says it.
-        worker.outbox.send(Kind::Hello, 0, &mut write_hello());
-        worker.outbox.send(Kind::Unavailable, 0, &mut body);
-        end(&why);
+    match locked {
+        Ok(mut memory) => {
+            let held = move || memory.held();
+            match mark {
+                None => isotape_core::bound_process(held),
+                Some(mib) => isotape_core::bound_process_at(mib.saturating_mul(1 << 20), held),
+            }
+        }
+        Err(unavailable) => {
+            let why = unavailable.to_string();
+            let mut body = write_unavailable(Unavailable::Sandbox, &why);
+            // The service needs the greeting first to know who says it.
+            worker.outbox.send(Kind::Hello, 0, &mut write_hello());
+            worker.outbox.send(Kind::Unavailable, 0, &mut body);
+            end(&why);
+        }
     }
     begin("isotape-write", || worker.outbox.write_out());
     begin("isotape-late", || worker.late.look());

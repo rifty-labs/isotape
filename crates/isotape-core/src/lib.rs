@@ -120,6 +120,7 @@ mod outcome;
 mod output;
 mod pages;
 mod platform;
+mod process;
 mod program;
 mod run;
 mod setup;
@@ -147,6 +148,9 @@ pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
 pub use outcome::GuestError;
+#[doc(hidden)]
+pub use process::bound_process_at;
+pub use process::{CountsLarge, bound_process};
 pub use program::{Answer, Answered, Input, Program};
 pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};

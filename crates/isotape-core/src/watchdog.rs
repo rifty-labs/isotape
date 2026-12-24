@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::control::Look;
 use crate::malloc::{self, Account};
+use crate::process::{self, Step};
 use crate::run::Running;
 
 struct Watched {
@@ -45,13 +46,21 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     let mut watched = lock();
     // Others wait for the lock.
     malloc::uncounted(|| watched.runs.push(run.clone()));
-    if let Look::Later(at) = run.control.look(now) {
+    let look = match run.control.look(now) {
+        Look::Later(at) => Some(at),
+        _ => None,
+    };
+    if let Some(at) = look.into_iter().chain(process::first_look(now)).min() {
         wake_by(&mut watched, at);
     }
 }
 
 pub(crate) fn forget(run: &Arc<Running>) {
-    lock().runs.retain(|other| !Arc::ptr_eq(other, run));
+    let runs = &mut lock().runs;
+    runs.retain(|other| !Arc::ptr_eq(other, run));
+    let others = runs.iter().map(|run| &*run.control.memory);
+    // Others wait for the lock.
+    malloc::uncounted(|| process::ended(&run.control.memory, others));
 }
 
 /// Looks at all runs at `at` or before.
@@ -76,8 +85,20 @@ pub(crate) fn wake() {
 
 fn watch() {
     loop {
-        let (stuck, overdue, next) = look_at_all(&mut lock());
+        // Without the lock: it asks the system.
+        let has_runs = !lock().runs.is_empty();
+        let process = has_runs.then(|| process::look(Instant::now())).flatten();
+        let Found {
+            stuck,
+            overdue,
+            worn_out,
+            next,
+        } = look_at_all(&mut lock(), process);
         // Reporting takes locks of others, who may be waiting for ours.
+        // Before `give_up`, after which it could not be said any more.
+        if let Some((run, by)) = worn_out {
+            run.wear_out(by);
+        }
         // First: this may keep the process from one more run that would be handed back.
         for run in stuck {
             run.give_up();
@@ -95,18 +116,33 @@ fn watch() {
 
 type Runs = Vec<Arc<Running>>;
 
-/// Stops the runs that have to. Returns those that do not stop, those whose end is to be said though their
-/// thread may come back, and when to look again.
-fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
+struct Found {
+    /// They do not stop.
+    stuck: Runs,
+    /// Their end is to be said though their thread may come back.
+    overdue: Runs,
+    /// Nothing may begin here any more, because of this tenant. Any of the runs can say it.
+    worn_out: Option<(Arc<Running>, u32)>,
+    /// When to look again.
+    next: Option<Instant>,
+}
+
+/// Stops the runs that have to. `process` is what has to happen for the memory of the whole process, and when to look at
+/// that again.
+fn look_at_all(watched: &mut Watched, process: Option<(Step, Instant)>) -> Found {
     /// While all programs together hold too much. Another one may pass the first in the meantime.
     const OFTEN: Duration = Duration::from_millis(5);
     let now = Instant::now();
-    let accounts: Vec<&Account> = watched
-        .runs
-        .iter()
-        .map(|run| &*run.control.memory)
-        .collect();
-    let mut next = malloc::stop_largest(&accounts).then_some(now + OFTEN);
+    let accounts: Vec<&Arc<Account>> = watched.runs.iter().map(|run| &run.control.memory).collect();
+    let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
+    let mut next = malloc::stop_largest(&counts).then_some(now + OFTEN);
+    let step = process.map_or(Step::Nothing, |(step, _)| step);
+    // If nobody is above its part, the only way is that all go.
+    let all_go = step == Step::All || step == Step::One && !process::stop_one(&accounts, now);
+    let worn_out = watched.runs.first().filter(|_| all_go).map(|run| {
+        let by = process::stop_all(&accounts);
+        (run.clone(), by.unwrap_or(run.tenant()))
+    });
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
@@ -126,6 +162,16 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
         }
         Look::Finished => false,
     });
+    // One may have come since we asked whether there are any.
+    let process = process.map(|(_, at)| at).or(process::first_look(now));
+    if !watched.runs.is_empty() {
+        next = next.into_iter().chain(process).min();
+    }
     watched.wakes = next;
-    (stuck, overdue, next)
+    Found {
+        stuck,
+        overdue,
+        worn_out,
+        next,
+    }
 }

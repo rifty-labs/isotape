@@ -23,6 +23,7 @@ use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
 use crate::pages;
+use crate::process::Allowed;
 use crate::program::Program;
 use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
@@ -66,6 +67,7 @@ pub(crate) struct RunIsolate {
     pages: pages::Owner,
     heap: heap::Inside,
     memory: malloc::Owner,
+    allowed: Allowed,
 }
 
 impl RunIsolate {
@@ -94,7 +96,9 @@ impl RunIsolate {
         make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
     ) -> Self {
         let memory = malloc::Owner::enter(running.control.memory.clone());
-        let array_buffers = Budget::new(limits.array_buffer_bytes);
+        let allowed = Allowed::new(limits.array_buffer_bytes);
+        let array_buffers = Budget::of(running.control.memory.clone(), limits.array_buffer_bytes);
+        running.control.memory.has_buffers(&array_buffers);
         let mut params = v8::CreateParams::default()
             .external_references(ops::external_references())
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
@@ -145,6 +149,7 @@ impl RunIsolate {
             pages,
             heap,
             memory,
+            allowed,
         }
     }
 
@@ -181,7 +186,7 @@ impl RunIsolate {
     /// does what comes on this thread.
     pub(crate) fn abandon(self) {
         drop((self.pages, self.heap, self.memory));
-        std::mem::forget((self.isolate, self.watched, self._snapshot));
+        std::mem::forget((self.isolate, self.watched, self._snapshot, self.allowed));
     }
 }
 

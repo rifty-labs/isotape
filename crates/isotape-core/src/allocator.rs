@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use crate::malloc;
+use crate::malloc::{self, Account};
 use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
 // V8 can be built to keep small typed arrays on its heap and to move them out when a program
@@ -20,6 +20,8 @@ const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
 const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 
 pub(crate) struct Budget {
+    /// Of the program, for what lies [between](crate::holes) its blocks.
+    account: Arc<Account>,
     limit: usize,
     used: AtomicUsize,
     refusal: Refusal,
@@ -82,8 +84,14 @@ impl Refusal {
 }
 
 impl Budget {
+    /// For no program.
     pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Self::of(Arc::default(), limit)
+    }
+
+    pub(crate) fn of(account: Arc<Account>, limit: usize) -> Arc<Self> {
         Arc::new(Self {
+            account,
             limit,
             used: AtomicUsize::new(0),
             refusal: Refusal::default(),
@@ -98,6 +106,10 @@ impl Budget {
     /// See [`Refusal::is_last_try`].
     pub(crate) fn is_last_try(&self) -> bool {
         self.refusal.is_last_try()
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
 
     pub(crate) fn used(&self) -> usize {
@@ -179,6 +191,8 @@ impl Budget {
         let data = malloc::uncounted(|| get(len.max(1)));
         if data.is_null() {
             self.release(len);
+        } else {
+            self.account.holes.add(len, len);
         }
         data
     }
@@ -219,6 +233,7 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
         // SAFETY: V8 passes back exactly what `allocate*` returned, once, with its length.
         unsafe { libc::free(data) };
+        budget.account.holes.take_off(len, len);
         budget.release(len);
     }
     unsafe extern "C" fn drop_handle(budget: *const Budget) {
