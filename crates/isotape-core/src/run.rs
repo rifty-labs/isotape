@@ -1341,6 +1341,11 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(hears.recv(), Ok("worn out"));
+        // Nor for one whose thread is lost.
+        let (running, _hears) = running();
+        assert!(!running.control.memory.is_leaving());
+        running.control.give_up();
+        assert!(running.control.memory.is_leaving());
     }
 
     /// The thread that reports lets go of the run when it has said everything. The lost one keeps two for

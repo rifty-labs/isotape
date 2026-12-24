@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::control::Look;
 use crate::malloc::{self, Account};
-use crate::process::{self, Looked};
+use crate::process::{self, Looked, WornOut};
 use crate::run::Running;
 
 struct Watched {
@@ -56,10 +56,7 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
 }
 
 pub(crate) fn forget(run: &Arc<Running>) {
-    let runs = &mut lock().runs;
-    runs.retain(|other| !Arc::ptr_eq(other, run));
-    // Under the lock: it runs, or it has ended.
-    run.control.memory.ends();
+    lock().runs.retain(|other| !Arc::ptr_eq(other, run));
 }
 
 /// Looks at all runs at `at` or before.
@@ -96,22 +93,21 @@ fn watch() {
         // Reporting takes locks of others, who may be waiting for ours.
         // Before `give_up`, after which it could not be said any more. And before the programs stop: whoever hears of an
         // end may start the next run at once, and that has to go to another process.
-        let all_go = worn_out.is_some();
-        if let Some((run, by)) = worn_out {
+        if let Some((run, WornOut { by, all_go })) = worn_out {
             run.wear_out(by);
-            for run in &lock().runs {
-                run.control.memory.stop_for_all();
+            if all_go {
+                for run in &lock().runs {
+                    // Told at the next look.
+                    run.control.memory.stop_for_all();
+                }
             }
         }
-        // First: this may keep the process from one more run that would be handed back.
+        // Before `say_overdue`: this may keep the process from one more run that would be handed back.
         for run in stuck {
             run.give_up();
         }
         for run in overdue {
             run.say_overdue();
-        }
-        if all_go {
-            continue;
         }
         // Whoever has woken this thread meanwhile keeps it from sleeping.
         match next {
@@ -128,8 +124,8 @@ struct Found {
     stuck: Runs,
     /// Their end is to be said though their thread may come back.
     overdue: Runs,
-    /// All have to go, and nothing may begin here any more, because of this tenant. Any of the runs can say it.
-    worn_out: Option<(Arc<Running>, u32)>,
+    /// Nothing may begin here any more. Any of the runs can say it.
+    worn_out: Option<(Arc<Running>, WornOut)>,
     /// When to look again.
     next: Option<Instant>,
 }
@@ -142,8 +138,9 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>) -> Found {
     let accounts: Vec<&Arc<Account>> = watched.runs.iter().map(|run| &run.control.memory).collect();
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
     let mut next = malloc::stop_largest(&counts).then_some(now + OFTEN);
-    let (process, by) = looked.map_or((None, None), |looked| process::act(looked, &accounts, now));
-    let worn_out = watched.runs.first().cloned().zip(by);
+    let (process, worn_out) =
+        looked.map_or((None, None), |looked| process::act(looked, &accounts, now));
+    let worn_out = watched.runs.first().cloned().zip(worn_out);
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();

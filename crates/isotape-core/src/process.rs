@@ -18,6 +18,9 @@
 //! later, and until then the others go on: they have done nothing. Only if [much](more_meanwhile) comes on top meanwhile,
 //! the next one goes.
 //!
+//! **What programs leave that are gone** cannot be given back by anybody. If that is much and it is not far to the mark, the
+//! process takes no more runs, and those that are there go on: as for [what they leave of blocks](malloc::too_much_left).
+//!
 //! After [`STEPS`] of them, or if nobody has let go of much, all go, and the process takes no more runs.
 //!
 //! The watchdog looks, so the process can pass the mark by what programs take between two looks and until they have
@@ -53,8 +56,8 @@ const AGAIN: Duration = Duration::from_millis(20);
 /// How many programs are stopped one by one: as many as a tenant has by default.
 const STEPS: usize = 8;
 
-/// If only the memory of a tenant that has let go more than this would fit, one of its programs has to go. Compiling
-/// and the like let go of less.
+/// If nobody is above its part, only a tenant that has let go more than this can have to give a program. Compiling and
+/// the like let go of less.
 const MUCH: usize = 16 * MIB;
 
 /// What may come on top while a program is on its way out, before the next one goes. A tenant whose programs end again and
@@ -64,13 +67,16 @@ const fn more_meanwhile(steps: usize) -> isize {
     if steps < 2 { NOT_FAR } else { NOT_FAR / 4 }
 }
 
+/// More than this between blocks that ended programs have left is a reason to replace the process, as it is with the blocks.
+const MOST_LEFT: usize = 256 * MIB;
+
 type Ask = Box<dyn FnMut() -> io::Result<u64> + Send>;
 
 struct Bound {
     ask: Ask,
     mark: isize,
     next: Option<Instant>,
-    /// The last look was past the mark too.
+    /// The last look was past the mark too, and nobody was on its way out or has just been told to stop.
     is_past: bool,
     steps: usize,
     /// The least that the process was past the mark, since the last step if there was one.
@@ -78,6 +84,8 @@ struct Bound {
     /// Whose program was the first that had to stop since the process came past the mark, of those tenants of which we know that
     /// they have filled it.
     first: Option<u32>,
+    /// It was said that the process takes no more runs.
+    is_worn_out: bool,
 }
 
 /// The programs whose isolates are there, whether they run or not: until an isolate is gone it has its memory.
@@ -85,6 +93,8 @@ struct Bound {
 struct Here {
     accounts: Vec<Arc<Account>>,
     past: Past,
+    /// There was no program for a while, so nobody looked: what [`Bound`] knows is of others.
+    was_empty: bool,
 }
 
 static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
@@ -98,7 +108,8 @@ fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
 }
 
 /// Bounds what the whole process takes. `held` says how much that is, in bytes: private memory, also what is in
-/// swap. It is asked a few times a second while programs run, on a thread of its own. If it fails, the process ends as
+/// swap. It is asked a few times a second while programs run, on the thread that also ends programs whose time is over. So it
+/// must neither wait nor panic. If it fails, the process ends as
 /// [`start_v8`](crate::start_v8) says.
 ///
 /// All programs together may then take what their limits add up to, and what docs/api.md says under "Memory to plan
@@ -127,6 +138,7 @@ pub fn bound_process_at(mark: isize, held: impl FnMut() -> io::Result<u64> + Sen
         steps: 0,
         least: isize::MAX,
         first: None,
+        is_worn_out: false,
     });
     IS_BOUND.store(true, Ordering::Release);
 }
@@ -151,7 +163,9 @@ impl Allowed {
         // Others wait for the lock.
         malloc::uncounted(|| {
             let mut here = lock(&HERE);
-            here.get_or_insert_default().accounts.push(account.clone());
+            let here = here.get_or_insert_default();
+            here.was_empty |= here.accounts.is_empty();
+            here.accounts.push(account.clone());
         });
         let account = account.clone();
         Self { account, bytes }
@@ -248,10 +262,12 @@ unsafe impl GlobalAlloc for CountsLarge {
         let before = ours(block, layout.size());
         // SAFETY: as above.
         let moved = unsafe { System.realloc(block, layout, size) };
-        // Else the old one is still there.
-        if NonNull::new(moved).is_some() {
-            count(ours(moved, size) - before);
-        }
+        let after = match NonNull::new(moved) {
+            Some(moved) => ours(moved.as_ptr(), size),
+            // The old one is still there, but it may be on another account now.
+            None => ours(block, layout.size()),
+        };
+        count(after - before);
         moved
     }
 }
@@ -294,11 +310,14 @@ impl Bound {
 
     /// What follows from it. `is_leaving`: a program is on its way out and has its memory still.
     fn step(&mut self, excess: isize, is_leaving: bool, now: Instant) -> (Step, Instant) {
+        let (step, next) = self.next_step(excess, is_leaving, now);
+        self.next = Some(next);
+        (step, next)
+    }
+
+    fn next_step(&mut self, excess: isize, is_leaving: bool, now: Instant) -> (Step, Instant) {
         if excess <= 0 {
-            self.is_past = false;
-            self.steps = 0;
-            self.least = isize::MAX;
-            self.first = None;
+            self.begins_anew();
             let next = if excess > -NOT_FAR { SOON } else { EVERY };
             return (Step::Nothing, now + next);
         }
@@ -313,12 +332,41 @@ impl Bound {
         }
         self.steps += 1;
         self.least = isize::MAX;
+        // Two looks before the next one too.
+        self.is_past = false;
         let step = if self.steps > STEPS {
             Step::All
         } else {
             Step::One
         };
         (step, now + AGAIN)
+    }
+
+    fn begins_anew(&mut self) {
+        self.is_past = false;
+        self.steps = 0;
+        self.least = isize::MAX;
+        self.first = None;
+    }
+
+    /// The tenant to name if the process shall take no more runs because of what ended programs have left. Once.
+    fn wears_out(&mut self, excess: isize, past: &Past) -> Option<u32> {
+        if self.is_worn_out || excess <= -NOT_FAR {
+            return None;
+        }
+        let left = past.left().filter(|left| left.bytes > MOST_LEFT)?;
+        self.is_worn_out = true;
+        Some(left.tenant)
+    }
+
+    /// Whom to name when all have to go. 0, which is none, if whoever has filled the process is not known: those that are left may
+    /// only have the bad luck to keep a block in each page.
+    fn who_filled_it(&self, past: &Past, room: isize) -> u32 {
+        let left = || {
+            past.left()
+                .filter(|left| left.most.cast_signed() > room / 2)
+        };
+        (self.first.or_else(|| left().map(|left| left.tenant))).unwrap_or(0)
     }
 
     /// Which of `running` has to go. `None`: all have to. `room`: what may be there that nobody knows of.
@@ -348,8 +396,12 @@ impl Bound {
 pub(crate) enum Looked {
     /// It is not time to look before this.
     NotBefore(Instant),
-    /// How far the process is past what it may have.
-    Excess(isize),
+    Found {
+        /// How far the process is past what it may have.
+        excess: isize,
+        /// A program was on its way out when we asked. It can be gone by now, and the figure is from before.
+        is_leaving: bool,
+    },
 }
 
 /// Looks if it is time to. While programs run, on the thread of the watchdog and without its lock: `held` asks
@@ -360,53 +412,69 @@ pub(crate) fn look(now: Instant) -> Option<Looked> {
     if let Some(next) = bound.next.filter(|next| now < *next) {
         return Some(Looked::NotBefore(next));
     }
+    let is_leaving = lock(&HERE).as_ref().is_some_and(Here::is_anybody_leaving);
     match bound.excess() {
-        Ok(excess) => Some(Looked::Excess(excess)),
+        Ok(excess) => Some(Looked::Found { excess, is_leaving }),
         Err(error) => engine::die(format_args!(
             "the system does not say how much memory the process has: {error}"
         )),
     }
 }
 
-/// Does what has to happen then with the programs that are `running`, and says when to look again. If all have to go, that is left to
-/// the caller, and here is the tenant to name for it, see [`Bound::first`]. 0, which is none, if whoever has filled the process
-/// is gone or not known: those that are left may only have the bad luck to keep a block in each page.
+/// The process takes no more runs.
+#[derive(Clone, Copy)]
+pub(crate) struct WornOut {
+    /// The tenant to name for it, or 0.
+    pub(crate) by: u32,
+    /// All that run have to go too. That is left to whoever hears this.
+    pub(crate) all_go: bool,
+}
+
+/// Does what has to happen then with the programs that are `running`, and says when to look again.
 pub(crate) fn act(
     looked: Looked,
     running: &[&Arc<Account>],
     now: Instant,
-) -> (Option<Instant>, Option<u32>) {
-    let excess = match looked {
+) -> (Option<Instant>, Option<WornOut>) {
+    let (excess, was_leaving) = match looked {
         Looked::NotBefore(next) => return (Some(next), None),
-        Looked::Excess(excess) => excess,
+        Looked::Found { excess, is_leaving } => (excess, is_leaving),
     };
     let mut bound = lock(&BOUND);
-    let here = lock(&HERE);
-    let (Some(bound), Some(here)) = (&mut *bound, &*here) else {
+    let mut here = lock(&HERE);
+    let (Some(bound), Some(here)) = (&mut *bound, &mut *here) else {
         return (None, None);
     };
     if running.is_empty() {
         return (None, None);
     }
-    let is_leaving = here.accounts.iter().any(|account| account.is_leaving());
+    if std::mem::take(&mut here.was_empty) {
+        bound.begins_anew();
+    }
+    let is_leaving = was_leaving || here.is_anybody_leaving();
     let (step, next) = bound.step(excess, is_leaving, now);
-    bound.next = Some(next);
     let room = bound.mark + ALLOWED.load(Ordering::Relaxed).cast_signed();
     let goes = match step {
-        Step::Nothing => return (Some(next), None),
         Step::One => bound.choose(here, running, room),
-        Step::All => None,
+        Step::Nothing | Step::All => None,
     };
-    match goes {
-        Some(goes) => {
-            goes.stop_for_all();
-            (Some(next), None)
-        }
-        None => (Some(next), Some(bound.first.unwrap_or(0))),
+    if let Some(goes) = &goes {
+        goes.stop_for_all();
     }
+    let all_go = step != Step::Nothing && goes.is_none();
+    let by = if all_go {
+        Some(bound.who_filled_it(&here.past, room))
+    } else {
+        bound.wears_out(excess, &here.past)
+    };
+    (Some(next), by.map(|by| WornOut { by, all_go }))
 }
 
 impl Here {
+    fn is_anybody_leaving(&self) -> bool {
+        self.accounts.iter().any(|account| account.is_leaving())
+    }
+
     /// The isolate of `account` is gone.
     fn is_gone(&mut self, account: &Arc<Account>) {
         self.accounts.retain(|other| !Arc::ptr_eq(other, account));
@@ -490,6 +558,7 @@ mod tests {
             steps: 0,
             least: isize::MAX,
             first: None,
+            is_worn_out: false,
         }
     }
 
@@ -497,7 +566,7 @@ mod tests {
         let accounts = accounts.into_iter().map(|it| it.0.clone()).collect();
         Here {
             accounts,
-            past: Past::default(),
+            ..Here::default()
         }
     }
 
@@ -521,6 +590,7 @@ mod tests {
         assert_eq!(step(0).0, Step::Nothing);
         assert_eq!(step(1).0, Step::Nothing);
         assert_eq!(step(1).0, Step::One);
+        assert_eq!(bound.next, Some(now + AGAIN));
     }
 
     /// A block that comes or goes while the system is asked is on one side only.
@@ -581,6 +651,22 @@ mod tests {
         assert_eq!(step(501 + 3 * NOT_FAR), Step::Nothing);
         assert_eq!(step(502 + 3 * NOT_FAR), Step::Nothing);
         assert_eq!(step(502 + 3 * NOT_FAR), Step::One);
+        // When it fits, that is forgotten.
+        step(1);
+        step(0);
+        for _ in 0..3 {
+            assert_eq!(step(2 + NOT_FAR), Step::Nothing);
+        }
+    }
+
+    #[test]
+    fn two_looks_go_before_each_step() {
+        let mut bound = bound();
+        let now = Instant::now();
+        for _ in 0..STEPS {
+            assert_eq!(bound.step(1, false, now).0, Step::Nothing);
+            assert_eq!(bound.step(1, false, now).0, Step::One);
+        }
     }
 
     /// The figure of docs/api.md under "Placement".
@@ -589,10 +675,10 @@ mod tests {
         let mut bound = bound();
         let now = Instant::now();
         let mut excess = 1;
-        // Three looks for each step, and it has all of them.
+        // Three looks for each step at most, and it has all of them.
         let all_go = (0..3 * STEPS + 3).any(|_| {
             let step = bound.step(excess, true, now).0;
-            if !bound.is_past {
+            if step == Step::Nothing && !bound.is_past {
                 // As much as goes without a step, and one byte.
                 excess = bound.least + more_meanwhile(bound.steps) + 1;
             }
@@ -649,6 +735,40 @@ mod tests {
         let goes = bound.choose(&here([&honest]), &[&honest.0], ROOM);
         assert_eq!(goes.unwrap().tenant(), 1);
         assert_eq!(bound.first, None);
+    }
+
+    /// What programs of `tenant` have left that are gone: `mib` between blocks, for each of two sizes.
+    fn leave(past: &mut Past, tenant: u32, mib: usize) {
+        for size in [1000, 2000] {
+            let gone = Holes::default();
+            (0..mib * MIB / size).for_each(|_| gone.add(size, size));
+            (0..mib * MIB / size - mib * 16).for_each(|_| gone.take_off(size, size));
+            past.end(tenant, &gone, [].into_iter());
+        }
+    }
+
+    #[test]
+    fn a_process_wears_out_when_gone_programs_have_left_much_and_it_is_near_the_mark() {
+        let mut bound = bound();
+        let mut past = Past::default();
+        leave(&mut past, 1, 100);
+        assert_eq!(bound.wears_out(0, &past), None);
+        leave(&mut past, 2, 60);
+        assert_eq!(bound.wears_out(-NOT_FAR, &past), None);
+        assert_eq!(bound.wears_out(1 - NOT_FAR, &past), Some(1));
+        assert_eq!(bound.wears_out(1, &past), None, "said once");
+    }
+
+    #[test]
+    fn who_has_filled_the_process_is_named_though_it_is_gone() {
+        let mut bound = bound();
+        let mut past = Past::default();
+        leave(&mut past, 1, 100);
+        assert_eq!(bound.who_filled_it(&past, ROOM), 0, "less than half");
+        leave(&mut past, 2, 150);
+        assert_eq!(bound.who_filled_it(&past, ROOM), 2);
+        bound.first = Some(3);
+        assert_eq!(bound.who_filled_it(&past, ROOM), 3);
     }
 
     /// One that has ended or stops has its memory until its isolate is gone. It counts for its tenant so long, and is not told
@@ -718,6 +838,7 @@ mod tests {
             let short = Holes::default();
             (0..60 * MIB / size).for_each(|_| short.add(size, size));
             (0..1000).for_each(|_| keeps.0.holes.add(size, size));
+            (0..60 * MIB / size).for_each(|_| short.take_off(size, size));
             here.past.end(2, &short, [&keeps.0.holes].into_iter());
         }
         assert_eq!(here.furthest().unwrap().tenant(), 2);

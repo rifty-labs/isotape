@@ -1,6 +1,6 @@
 //! Who has made the memory between the blocks that are in use.
 //!
-//! V8's `malloc` cuts blocks of one size from runs of pages of at most 64 KiB, and gives a run back only when no block
+//! V8's `malloc` cuts blocks of one size from runs of pages of at most [`RUN`] bytes, and gives a run back only when no block
 //! in it is in use. So whoever fills many of them and keeps one block in each makes the process hold far more than any
 //! count of blocks says. What that is in all, only the system can say, and it does not say whose it is. This does,
 //! nearly: it is only asked when there is too much, to choose who has to go.
@@ -9,19 +9,26 @@
 //!
 //! - what its programs have let go: the most they held at once less what they hold now. Whoever frees and takes the
 //!   same again all day fills the holes it has, so that does not grow with the work done;
-//! - 64 KiB for each block they still hold. Whoever has let go of all has left nothing.
+//! - a run for each block they still hold. Whoever has let go of all has left nothing.
 //!
 //! The smaller of the two counts, and the sizes are added up.
 //!
 //! **By tenant and not by program**, because one program can fill the pages and another one keep the blocks in them.
-//! The first may even have ended by then, so what was held at the end of each program stays known as long as its tenant
-//! has others.
+//! The first may even have ended by then, so what each program held stays known as long as its tenant has others.
+//!
+//! **When a tenant has no program any more**, blocks of it can still be there: V8 keeps some for ever, such as names of
+//! languages. They keep their runs, and nobody can be stopped for that. So it is known too, see [`Past::left`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The most that one block can keep: the longest run of pages with more than one block in it.
-const RUN: usize = 64 * 1024;
+/// The most that one block can keep: the longest run of pages with more than one block in it. Four "partition pages", which are
+/// four pages of the system: `MaxRegularSlotSpanSize` in `partition_alloc/partition_alloc_constants.h`.
+const RUN: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    256 * 1024
+} else {
+    64 * 1024
+};
 
 /// Two blocks of more do not fit into a run. One that is alone in it leaves nothing behind.
 pub(crate) const LARGEST: usize = RUN / 2;
@@ -30,7 +37,7 @@ pub(crate) const LARGEST: usize = RUN / 2;
 const LITTLE: usize = 1024 * 1024;
 
 /// How many sizes `malloc` tells apart up to [`LARGEST`]. See [`class`].
-const CLASSES: usize = 72;
+const CLASSES: usize = 72 + 8 * (RUN / (64 * 1024)).ilog2() as usize;
 
 /// Which blocks lie together, by the room they have, see [`malloc::size`](crate::malloc::size): 16 bytes more each up to
 /// 256, then four steps for each power of two.
@@ -107,42 +114,79 @@ impl Holes {
     }
 }
 
-/// What programs that have ended held when they held the most, by tenant.
+/// What is known of programs whose isolates are gone, by tenant.
 #[derive(Default)]
-pub(crate) struct Past(HashMap<u32, [usize; CLASSES]>);
+pub(crate) struct Past(HashMap<u32, Gone>);
+
+/// All programs of a tenant that are gone, for each size.
+struct Gone {
+    /// The most that the tenant held at once, with programs that were still there.
+    most: [usize; CLASSES],
+    /// Blocks that were there when the isolate was gone. Who frees them later is not known here, and hardly any is freed.
+    left: [usize; CLASSES],
+}
 
 impl Past {
-    /// The program of `tenant` with these `holes` runs no more. `others` are those of this tenant that do.
+    /// The isolate of a program of `tenant` with these `holes` is gone. `others` are those of this tenant that are there.
     pub(crate) fn end<'a>(
         &mut self,
         tenant: u32,
         holes: &Holes,
         others: impl Iterator<Item = &'a Holes>,
     ) {
-        let mut others = others.peekable();
-        if others.peek().is_none() {
-            // Nobody of it holds a block any more.
-            if !self.0.is_empty() {
-                self.0.remove(&tenant);
-            }
-            return;
-        }
-        let mut together: [usize; CLASSES] =
-            std::array::from_fn(|class| holes.most[class].load(Ordering::Relaxed));
+        let read = |of: &[AtomicUsize; CLASSES]| -> [usize; CLASSES] {
+            std::array::from_fn(|class| of[class].load(Ordering::Relaxed))
+        };
+        let mut together = read(&holes.most);
         // So that short programs, which most are, cost little here.
-        if together.iter().sum::<usize>() < LITTLE {
+        if !self.0.contains_key(&tenant) && together.iter().sum::<usize>() < LITTLE {
             return;
         }
+        let gone = self.0.entry(tenant).or_insert(Gone {
+            most: [0; CLASSES],
+            left: [0; CLASSES],
+        });
+        let mut is_last = true;
         for program in others {
+            is_last = false;
             for (sum, most) in together.iter_mut().zip(&program.most) {
                 *sum += most.load(Ordering::Relaxed);
             }
         }
-        let past = self.0.entry(tenant).or_insert([0; CLASSES]);
-        for (past, together) in past.iter_mut().zip(together) {
-            // Not added up: the next program of the same kind fills the holes of the last one.
-            *past = (*past).max(together);
+        for (class, held) in read(&holes.held).into_iter().enumerate() {
+            // Not added up: the next program of the same kind fills the holes of the last one. But not the blocks that are left.
+            gone.most[class] = gone.most[class].max(gone.left[class] + together[class]);
+            gone.left[class] += held;
         }
+        if is_last {
+            // Runs without a block that is left have gone back.
+            let mut made = 0;
+            for (class, size) in gone.sizes().enumerate() {
+                let kept = size.made(class);
+                gone.most[class] = size.held + kept;
+                made += kept;
+            }
+            if made < LITTLE {
+                self.0.remove(&tenant);
+            }
+        }
+    }
+
+    /// About how many bytes lie between blocks that programs have left which are gone, and the tenant with the most of it.
+    /// Tenants that have filled the same holes one after the other count for them twice.
+    pub(crate) fn left(&self) -> Option<Left> {
+        let made = self.0.iter().map(|(tenant, gone)| {
+            let sizes = gone.sizes().enumerate();
+            (sizes.map(|(class, size)| size.made(class)).sum(), *tenant)
+        });
+        let made: Vec<(usize, u32)> = made.collect();
+        let bytes = made.iter().map(|(bytes, _)| bytes).sum();
+        let (most, tenant) = made.into_iter().max()?;
+        Some(Left {
+            bytes,
+            tenant,
+            most,
+        })
     }
 
     /// For each tenant of `programs`, how much it has let go that it held at once.
@@ -164,9 +208,10 @@ impl Past {
             }
         }
         for (tenant, sizes) in &mut tenants {
-            if let Some(past) = self.0.get(tenant) {
-                for (size, past) in sizes.iter_mut().zip(past) {
-                    size.most = size.most.max(*past);
+            if let Some(gone) = self.0.get(tenant) {
+                for (size, gone) in sizes.iter_mut().zip(gone.sizes()) {
+                    size.most = gone.most.max(gone.held + size.most);
+                    size.held += gone.held;
                 }
             }
         }
@@ -190,6 +235,24 @@ impl Past {
         };
         programs.iter().map(made).collect()
     }
+}
+
+impl Gone {
+    fn sizes(&self) -> impl Iterator<Item = Size> + use<> {
+        let sizes: [Size; CLASSES] = std::array::from_fn(|class| Size {
+            held: self.left[class],
+            most: self.most[class],
+        });
+        sizes.into_iter()
+    }
+}
+
+/// See [`Past::left`].
+pub(crate) struct Left {
+    pub(crate) bytes: usize,
+    pub(crate) tenant: u32,
+    /// Of this tenant.
+    pub(crate) most: usize,
 }
 
 /// Bytes between blocks in use, about.
@@ -366,13 +429,50 @@ mod tests {
                 let short = Holes::default();
                 short.fill(size, 100 * MIB);
                 keeps.fill(size, 100 * MIB / RUN / 10 * size);
+                // The isolate takes its buffers along.
+                short.keep(size, 0);
                 past.end(1, &short, [&keeps].into_iter());
             }
         }
         let made_by = |past: &Past| made(past, &[(1, &keeps)])[0].0;
         assert!(made_by(&past) > 250, "{}", made_by(&past));
         // With the last one all of it is gone, and nothing is held against the next.
+        for size in [500, 1000, 2000] {
+            keeps.keep(size, 0);
+        }
         past.end(1, &keeps, [].into_iter());
         assert!(past.0.is_empty());
+    }
+
+    /// V8 keeps some blocks for ever. Those keep the holes of a program that is gone, and it stays known whose they are.
+    #[test]
+    fn what_blocks_keep_that_nobody_frees_stays_known_when_the_last_program_is_gone() {
+        let mut past = Past::default();
+        assert!(past.left().is_none());
+        for size in [500, 1000, 2000] {
+            let program = Holes::default();
+            program.fill(size, 100 * MIB);
+            program.keep(size, 100 * MIB / RUN);
+            past.end(1, &program, [].into_iter());
+        }
+        // This one leaves a few.
+        let honest = Holes::default();
+        honest.fill(500, 100 * MIB);
+        honest.keep(500, 50 * MIB / RUN);
+        past.end(2, &honest, [].into_iter());
+        let left = past.left().unwrap();
+        assert!((280..=300).contains(&(left.most / MIB)), "{}", left.most);
+        assert!(
+            (45..=60).contains(&((left.bytes - left.most) / MIB)),
+            "{}",
+            left.bytes
+        );
+        assert_eq!(left.tenant, 1);
+        // It counts for the next program of the tenant, and what went back does not.
+        let next = Holes::default();
+        next.fill(500, MIB);
+        assert!((280..=300).contains(&made(&past, &[(1, &next)])[0].0));
+        let let_go = past.let_go(&[(2, &next)])[&2] / MIB;
+        assert!((45..=60).contains(&let_go), "{let_go}");
     }
 }

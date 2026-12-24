@@ -248,7 +248,7 @@ Nothing else in your code changes between the two.
 ## Before you go live
 
 isotape bounds what a whole worker process takes, whatever a program does inside V8: [about 6.4 GiB with the
-defaults](docs/api.md#isotape), and what you share with it. What to do on a machine with less stands there. Many processes together can still take more than there
+defaults](docs/api.md#isotape), and what you share with it. The same section says how to set isotape up on a machine with less. Many processes together can still take more than there
 is, and code that has broken out of V8 is bound by no limit in its process. On Linux
 the system then ends a worker process first, and your service usually goes on, if you have done all of this:
 

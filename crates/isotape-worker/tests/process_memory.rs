@@ -240,6 +240,62 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
     }
 }
 
+/// V8 keeps the name of each language that a program has asked about, for ever. Names as long as the buffers lie between them,
+/// and keep the pages when the program is gone, with nothing that counts for it. Nobody can be stopped for that, and the
+/// neighbour least of all: the process takes no more runs, and those in it go on.
+#[test]
+fn nobody_goes_for_what_programs_have_left_that_are_gone() {
+    let leaves = "export default ([size, seed]) => {
+        // 'en', parts of 5 to 8 letters, and one that is new each time: together about as long as a buffer.
+        const parts = ['en'];
+        let left = size - 13;
+        for (let letter = 97; left > 0; letter++) {
+          const length = Math.max(6, left <= 9 ? left : left < 15 ? 6 : 9);
+          parts.push(String.fromCharCode(letter).repeat(length - 1)); left -= length;
+        }
+        const all = [], each = Math.floor(48 * 1024 / size);
+        for (let i = 0; i < 90 * 2 ** 20 / size; i++) {
+          all.push(new ArrayBuffer(size));
+          if (i % each === 0) {
+            const last = 'z' + (seed * 1e6 + i / each).toString(36).padStart(7, '0');
+            new Intl.Locale([...parts, last].join('-')).getWeekInfo();
+          }
+        }
+        return 'done';
+      }";
+    let mut service = with_little_room();
+    let neighbour = service.start(&job(2, WAITS));
+    let call = service.call_of(neighbour);
+    let mut runs: Vec<u32> = (1_u8..)
+        .zip([104.0, 120.0, 136.0, 152.0])
+        .map(|(seed, size)| {
+            service.start(&Job {
+                heap_mib: 256,
+                input: sizes(&[size, f64::from(seed)]),
+                ..job(1, leaves)
+            })
+        })
+        .collect();
+    let mut by = None;
+    while by.is_none() || !runs.is_empty() {
+        match service.next() {
+            Message::Ended(run, end) => {
+                assert_ne!(run, neighbour, "{end:?}");
+                end.assert_value("\"done\"");
+                runs.retain(|other| *other != run);
+            }
+            Message::WornOut(tenant) => by = Some(tenant),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(by, Some(1));
+    let next = service.start(&Job::script(NEXT));
+    assert_eq!(service.end_of(next).outcome, Outcome::NotBegun);
+    service.answer(&call, &Model::Undefined);
+    service.end_of(neighbour).assert_value("\"done\"");
+    service.close().assert_quiet();
+}
+
 /// One program fills and another keeps, both of one tenant. Many short ones fill, and each is gone before the next.
 #[test]
 fn a_tenant_pays_for_what_its_programs_do_together() {

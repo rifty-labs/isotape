@@ -185,7 +185,7 @@ pub(crate) struct Account {
     code: AtomicUsize,
     /// Why its program has to stop, one of these. The first reason stays.
     over: AtomicU8,
-    /// Its program runs no more, whatever the reason.
+    /// Its program has come to its end, or its thread is lost.
     has_ended: AtomicBool,
     /// Its blocks by their size, those of its buffers among them.
     pub(crate) holes: Holes,

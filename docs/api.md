@@ -97,15 +97,17 @@ export interface IsotapeOptions {
   | **Together** | | **6.4 GiB** | **10 GiB** |
 
   To this add what you give the process: its shared bytes if programs write to them, the texts, states and messages below; and what ended
-  programs have left of the machine code of [WebAssembly](#webassembly), as a rule up to 64 MiB. Once for all processes
+  programs have left of the machine code of [WebAssembly](#webassembly), as a rule up to 64 MiB. For about half a minute the heaps of
+  programs that have ended [stay too](#placement): with those of the runs at most 4 GiB. Once for all processes
   together come the 256 MiB for [large bytes](#large-bytes). Honest
-  programs take far less: the last three lines are mostly there for hostile ones. The process can pass the sum for a
-  moment, because isotape [looks](#limits) at it a few times a second, by what programs take until they have stopped.
+  programs take far less: the last three lines are mostly there for hostile ones. The process can pass the sum by
+  what programs take between two [looks](#limits) at it, a few times a second, and until they have stopped. A hostile tenant can keep it up
+  to 256 MiB above, and for some seconds [up to 1 GiB](#placement).
 
   **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB` +
-  48 MiB, 304 MiB with the defaults:
+  48 MiB of what the runs can hold, 304 MiB with the defaults:
 
-  - In the default placement `maxRunsPerTenant` is how many there are.
+  - In the default placement there are at most `maxRunsPerTenant`, and never more than `maxRuns` or than [fit](#placement).
   - In `'shared-process'` it is `maxRuns`, but only when that is less than [fit](#placement), 20 with the defaults. For those
     that do not fit a further process starts, up to `maxProcesses`.
   - A smaller `buffersMiB` or `heapMiB` saves as much for each run at once. In `'shared-process'` more runs fit with a smaller
@@ -116,10 +118,11 @@ export interface IsotapeOptions {
 
   An example, a machine with 8 GB, which is 7.4 GiB. 6 GiB are for the service and its workers, the rest is for the system. With
   `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` a process takes up to 4 × 304 MiB + 4 GiB = 5.2 GiB, which leaves 0.8 GiB for the
-  service. In the default placement the tenants then take turns with the one process. Honest programs need much less, so
+  service and all that comes on top as above. In the default placement the tenants then take turns with the one process. Honest programs need much less, so
   more processes are fine for them. Hostile ones could then take more than there is, and so they can when a second
   process is there for a while. So put a [limit](#limits) of 6 GiB around the service and its workers, in any case: when it is reached, the system ends a
-  worker, and its runs are `'lost'`.
+  worker, and its runs are `'lost'`. It can also end your service, so see to it that something
+  [starts it again](#when-memory-runs-out).
 
   All processes together: programs hold at most `maxRuns × (heapMiB + buffersMiB)` in their heaps and buffers, with the defaults 32 ×
   256 MiB = 8 GiB. On top come each
@@ -503,7 +506,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
 - `'limit'` with `'memory'` is nearly always the program's own doing. In rare cases other programs of the process have a
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
-  a program that uses it and has hardly any left. Or they hold all of the 512 MiB that a process has for machine code, and
+  a program that uses it and has hardly any left. Or they hold all of the 512 MiB (256 on ARM) that a process has for machine code, and
   a regular expression finds no room for its own. Or its large strings and arrays took more than its part of the heaps, and
   the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
   small pieces, and none is large enough for one array or string. The program that needs it then ends with
@@ -720,6 +723,9 @@ Whole numbers:
     another one keeps a few buffers between those that it takes and lets go. That can be a second hostile tenant, or an honest program
     whose cache grows at the right moment. The process stays within its bound, but this can happen again in the next one, for
     as long as you let the hostile tenant run. Use the default placement where that matters.
+  - Blocks that V8 keeps of programs that have [ended](#placement) can lie between gaps too, and nobody can be stopped for those. If
+    there are more than about 256 MiB of such gaps, and less than 256 MiB are free up to the bound, the process takes no more runs and those in it go on.
+    Only what these take after that can still bring it to the bound.
 - **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for each
   process, holds a moment late, and not at all for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the
   rest of the machine. The limit has to cover swap too, or they can fill
@@ -733,7 +739,8 @@ Whole numbers:
   too, so let something start it again, and do what makes that [less likely](../README.md#before-you-go-live).
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
-  runs is counted as without an `environment`.
+  runs is counted as without an `environment`. For [the whole process](#limits) it is part of the 512 MiB that nobody counts, so
+  if you start many runs at once from a large state, do not make `buffersMiB` very small.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
   for it, with one exception: V8 has one list of the kinds of functions that WebAssembly modules import, for the whole
@@ -1177,7 +1184,7 @@ next `input`.
 | Between tenants stands | the operating system's process boundary, and the isolate | the isolate only |
 | A security hole in V8 | exposes only that tenant's own runs, but none of isotape's limits on memory and processor time holds for their process any more | can expose every tenant's data in the process, call your functions and forge results in their name |
 | A program that crashes the process | takes that tenant's runs with it | takes the runs of all tenants in it with it |
-| [Working memory of V8](#limits), 2 GiB for a process, and [what no limit explains](#limits) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
+| [Working memory of V8](#limits), 2 GiB for a process, and [the room for gaps, stacks and all else](#limits) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and a [spare one](#isotape) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
@@ -1240,7 +1247,7 @@ next `input`.
   | `'shared-process'`, they need several | those it had runs in, each until the runs in it have ended | about 600 MiB each, up to 2 GiB for one | the same |
   | `'process-per-tenant'` | at most 8, each with a run of its own that goes on | up to about 2 GiB each, together about 11 GiB, because it has only 8 runs for all of them | nothing more: its 8 runs are in them |
 
-  How that adds up: a process is worn out when programs have left more than 256 MiB. Those at work in it then go on, whoever's they
+  How that adds up: a process is worn out when programs have left more than 256 MiB of blocks, or [gaps](#limits) as large when it is near its bound. Those at work in it then go on, whoever's they
   are, and each can leave up to 256 MiB more, or [576](#limits) in rare cases. We measured 600 to 800 MiB where a tenant had one
   program at a time, and almost 2 GiB where it had 8 at once, each with some seconds of `cpuMs`. The other figures are calculated.
   Each lasts until the last run in the process is over, whoever's it is: at most the longest `wallMs` of those in it, and what
@@ -1408,7 +1415,7 @@ next `input`.
 
 ### When memory runs out
 
-The [limits](#limits) hold in the worker process, that of the whole process too, and a program that has broken out of V8 can pass them.
+The [limits](#limits) hold in the worker process, those of each program and that of the whole process, and a program that has broken out of V8 can pass them.
 Honest runs can also need more together than there is, and the bound of one process, [6.4 GiB](#isotape) with the defaults, lies
 above half of the memory of a machine that has less than about 13 GiB (20 with `'shared-process'`): there the last resort below can come first. Two things outside the worker process are a last resort then, and no limit to plan
 with. This is how they work on Linux; for a Mac see [there](#macos).

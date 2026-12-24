@@ -67,7 +67,7 @@ nobody has written to costs next to nothing.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
-| 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
+| 21 | `worn-out` | 0 | varint tenant, or 0 for none: whose programs have left or filled the most, see "Worn out" below |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
 | 23 | `back` | run | |
 
@@ -157,19 +157,20 @@ moment, for either.
 | `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
-that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
+that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, working memory, and gaps between its blocks that no other program can
+fill while the process is near its bound.
 Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost,
 and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
 for no more. The service ends the process as soon as nothing is left in it. If a program is lost
 later, `leaving` still comes, and the 10 seconds begin then.
 
-It also says so just before it stops all its runs because the whole process has too much memory: no
+The worker also sends `worn-out` just before it stops all its runs because the whole process has too much memory: no
 program is left whose end would help, or eight have ended one by one and it was not enough. See `docs/api.md`, "Limits".
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. For the memory of the whole process
-it is the first one that had to give a program and is known to have filled it. 0 is no tenant: nobody is known to have done it. Where the process is for all
+it is the first one that had to give a program and is known to have filled it, or whose ended programs have left more than half of it. 0 is no tenant: nobody is known to have done it. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants with runs in a
