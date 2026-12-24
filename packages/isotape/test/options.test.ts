@@ -18,7 +18,9 @@ test("the constructor names a wrong option, what it got and what is allowed", ()
       { maxruns: 1 },
       "`maxruns` is not an option. Allowed: maxRuns, maxRunsPerTenant, maxProcesses, idleProcessMs, placement, cacheDirectory.",
     ],
-    [{ cacheDirectory: "/x" }, "`cacheDirectory` is not built yet. This version of isotape runs programs without it."],
+    [{ cacheDirectory: "" }, '`cacheDirectory` is "". Allowed: a string, the path of a directory.'],
+    [{ cacheDirectory: "/x\0" }, '`cacheDirectory` is "/x\\u0000". Allowed: a string, the path of a directory.'],
+    [{ cacheDirectory: new URL("file:///x") }, "`cacheDirectory` is an object. Allowed: a string, the path of a directory."],
     [null, "The options of `new Isotape` must be an object, not null."],
   ];
   for (const [options, message] of cases) assert.throws(() => new Isotape(options as IsotapeOptions), bad(message));

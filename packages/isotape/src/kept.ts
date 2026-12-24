@@ -1,0 +1,368 @@
+import { createHash, randomUUID } from "node:crypto";
+import { type BigIntStats, constants, type Stats } from "node:fs";
+import { lstat, mkdir, open, readdir, readlink, rename, stat, unlink } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { badOption, IsotapeError } from "./errors.ts";
+import { inNoContext } from "./launch.ts";
+import type { Prepare } from "./protocol/index.ts";
+import { MAX_BODY } from "./protocol/wire.ts";
+import type { Prepared } from "./setup.ts";
+import type { Output } from "./types.ts";
+
+/*
+ * A file: the mark, the hash of all that follows it, the length of the head, the head as JSON, the state. The hash finds a
+ * file that is cut short or damaged. It is no protection from someone who can write here, and nothing is: V8 believes
+ * every byte of a state. That is what the checks of the directory are for.
+ */
+const MARK = Buffer.from("isotape\x01", "latin1");
+const HASH_BYTES = 32;
+/** Where what is hashed begins. */
+const HASHED = MARK.length + HASH_BYTES;
+const HEAD = HASHED + 4;
+/** A state, and more than what a setup can have printed takes as JSON. */
+const MOST_FILE_BYTES = MAX_BODY + 16 * 1024 * 1024;
+/** All files together. */
+const MOST_BYTES = 4 * 1024 ** 3;
+/** What is read, hashed or written in one go: the event loop waits for the hashing. */
+const PIECE = 1024 * 1024;
+/** As many as Linux follows. */
+const MOST_LINKS = 40;
+
+const NAME = /^[0-9a-f]{64}\.state(\.[0-9a-f-]{36}\.new)?$/;
+
+interface Head {
+  /** Of the setup. Also the name of the file, which anyone who moves files about can change. */
+  readonly key: string;
+  /** The hash of the worker's program file: V8, its flags, the architecture and isotape are all in there. */
+  readonly build: string;
+  /** What the system said of that program file. While it says the same, nobody has to read all of it. */
+  readonly worker: string;
+  readonly output: Output;
+}
+
+/**
+ * Keeps what setups gave in files, for the next start of the service. Only bytes that came from the process of a setup
+ * get there, and no program ever ran in one.
+ */
+export class Keeper {
+  readonly #directory: string;
+  readonly #worker: string;
+  readonly #mostBytes: number;
+  #hashed: { readonly worker: string; readonly build: Promise<string | undefined> } | undefined;
+  /** When the last one is over that was asked for, whether it was written or not. */
+  #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
+  #hasWarned = false;
+  #isCancelled = false;
+
+  /** `directory` is absolute, `worker` the program file that makes and loads the states. */
+  constructor(directory: string, worker: string, mostBytes = MOST_BYTES) {
+    this.#directory = directory;
+    this.#worker = worker;
+    this.#mostBytes = mostBytes;
+  }
+
+  /** What takes long is not begun any more: to read a file, to write one, to hash the program of the worker. Each asks first. */
+  cancel(): void {
+    this.#isCancelled = true;
+  }
+
+  /** What is kept of this setup. Or else what `setUp` gives, which is kept from then on. */
+  async get(request: Prepare, setUp: () => Promise<Prepared>): Promise<Prepared> {
+    const directory = await safeDirectory(this.#directory).catch((error) => {
+      // It is not there and cannot be made now. Then nothing can be wrong with what is in it either.
+      if (!isFull(error.cause)) throw error;
+      this.#warn(error.cause);
+    });
+    if (directory === undefined) return setUp();
+    const worker = await this.#lookAtWorker();
+    // `setUp` will say what is wrong with it.
+    if (worker === undefined) return setUp();
+    const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
+    const file = join(directory, `${key}.state`);
+    const found = await this.#find(file, key, worker);
+    if (found !== undefined) return found;
+    const settingUp = setUp();
+    // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
+    const hashing = this.#build(worker);
+    const prepared = await settingUp;
+    try {
+      const build = await hashing;
+      // Asked last. If somebody has installed another one, nobody knows which of the two made the state.
+      if (build !== undefined && (await this.#lookAtWorker()) === worker) {
+        await this.#write(directory, file, { key, build, worker, output: prepared.output }, prepared.bytes);
+      }
+    } catch (error) {
+      this.#warn(error);
+    }
+    return prepared;
+  }
+
+  async #find(file: string, key: string, worker: string): Promise<Prepared | undefined> {
+    if (this.#isCancelled) return undefined;
+    try {
+      const found = await read(file);
+      if (found === undefined || found.head.key !== key) return undefined;
+      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
+      return { bytes: found.state, output: found.head.output };
+    } catch (error) {
+      // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
+      if (isOfSystem(error)) return undefined;
+      throw error;
+    }
+  }
+
+  /** Changes whenever somebody writes to the file or puts another in its place: nobody can set the time of the last change. */
+  async #lookAtWorker(): Promise<string | undefined> {
+    try {
+      return identityOf(await stat(this.#worker, { bigint: true }));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The hash of the program file that `worker` stands for. Undefined if it is not there any more, or not worth it. */
+  #build(worker: string): Promise<string | undefined> {
+    if (this.#isCancelled) return Promise.resolve(undefined);
+    if (this.#hashed?.worker !== worker) {
+      // It stays, and the caller's context must not.
+      const hashed = (this.#hashed = { worker, build: inNoContext(() => hashOf(this.#worker, worker)) });
+      const forget = () => {
+        if (this.#hashed === hashed) this.#hashed = undefined;
+      };
+      hashed.build.then((build) => build ?? forget(), forget);
+    }
+    return this.#hashed.build;
+  }
+
+  /** One at a time, so that each sees what those before it take, and none takes away what another is writing. */
+  #write(directory: string, file: string, head: Head, state: Uint8Array): Promise<void> {
+    // `#lastWrite` stays, and the caller's context must not.
+    return inNoContext(() => {
+      const written = this.#lastWrite.then(async () => {
+        if (this.#isCancelled) return;
+        const text = Buffer.from(JSON.stringify(head));
+        // Before, so that services which are killed while they write do not leave more and more.
+        await this.#makeRoom(directory, HEAD + text.length + state.length);
+        if (this.#isCancelled) return;
+        await write(file, text, state);
+      });
+      this.#lastWrite = written.catch(() => {});
+      return written;
+    });
+  }
+
+  /** Takes away those that were not used for the longest time, until `coming` bytes fit. */
+  async #makeRoom(directory: string, coming: number): Promise<void> {
+    const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
+    for (const name of await readdir(directory)) {
+      if (!NAME.test(name)) continue;
+      const path = join(directory, name);
+      // Another service may use the same directory, and have taken it away.
+      const info = await lstat(path).catch(unlessGone);
+      if (info?.isFile()) files.push({ path, size: info.size, used: info.mtimeMs });
+    }
+    files.sort((one, other) => other.used - one.used);
+    let bytes = coming;
+    for (const { path, size } of files) {
+      bytes += size;
+      if (bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
+    }
+  }
+
+  /** Nothing is wrong with the environment, and an operator has to know: every start will take as long as this one. */
+  #warn(error: unknown): void {
+    if (this.#hasWarned) return;
+    this.#hasWarned = true;
+    process.emitWarning(
+      `isotape: a prepared environment was not kept in \`cacheDirectory\`, so the next start prepares it again. ${String(error)}`,
+      { code: "ISOTAPE_ENVIRONMENT_NOT_KEPT" },
+    );
+  }
+}
+
+/** Undefined for one that is not whole, or that somebody else could have written or changed. */
+async function read(path: string): Promise<{ readonly head: Head; readonly state: Uint8Array } | undefined> {
+  // Something else may be there. No link is followed, and a pipe does not wait for a writer.
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    const { size } = info;
+    if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
+    // What is checked are the bytes in memory, which V8 gets. The file may change.
+    const bytes = Buffer.allocUnsafeSlow(size);
+    const hash = createHash("sha256");
+    for (let at = 0; at < size; ) {
+      const { bytesRead } = await file.read(bytes, at, Math.min(PIECE, size - at), at);
+      if (bytesRead === 0) return undefined;
+      hash.update(bytes.subarray(Math.max(at, HASHED), Math.max(at + bytesRead, HASHED)));
+      at += bytesRead;
+    }
+    if (!bytes.subarray(0, MARK.length).equals(MARK)) return undefined;
+    if (!bytes.subarray(MARK.length, HASHED).equals(hash.digest())) return undefined;
+    const end = HEAD + bytes.readUInt32LE(HASHED);
+    const head: Head = JSON.parse(bytes.toString("utf8", HEAD, end));
+    // It was used last now. If that cannot be written, it only goes earlier.
+    const now = new Date();
+    await file.utimes(now, now).catch(() => {});
+    return { head, state: bytes.subarray(end) };
+  } finally {
+    await file.close();
+  }
+}
+
+/** Under another name until it is whole. Whether it reaches the disk before a power cut is not waited for: `read` sees it. */
+async function write(path: string, text: Buffer, state: Uint8Array): Promise<void> {
+  const start = Buffer.alloc(HEAD);
+  MARK.copy(start);
+  start.writeUInt32LE(text.length, HASHED);
+  const hash = createHash("sha256").update(start.subarray(HASHED)).update(text);
+  const unfinished = `${path}.${randomUUID()}.new`;
+  const file = await open(unfinished, "wx", 0o600);
+  try {
+    try {
+      const info = await file.stat();
+      if (!isPrivate(info)) {
+        // `read` would not take it, at any start.
+        const mode = (info.mode & 0o7777).toString(8);
+        throw new Error(
+          `A file that isotape makes there has the mode ${mode}, and belongs to the user ${info.uid}. It has to have the mode 600 and ` +
+            `belong to ${process.geteuid!()}. If the file system takes both from its mount, mount it that way, or take another one.`,
+        );
+      }
+      await file.writeFile(start);
+      await file.writeFile(text);
+      for (let at = 0; at < state.length; at += PIECE) {
+        const piece = state.subarray(at, at + PIECE);
+        hash.update(piece);
+        await file.writeFile(piece);
+      }
+      await file.write(hash.digest(), 0, HASH_BYTES, MARK.length);
+    } finally {
+      await file.close();
+    }
+    await rename(unfinished, path);
+  } catch (error) {
+    await unlink(unfinished).catch(() => {});
+    throw error;
+  }
+}
+
+/** Nobody else could have written or read it. */
+function isPrivate({ uid, mode }: Stats): boolean {
+  return uid === process.geteuid!() && (mode & 0o077) === 0;
+}
+
+/** Undefined if the file is not the one that `identity` stands for, or was written to meanwhile. */
+async function hashOf(path: string, identity: string): Promise<string | undefined> {
+  const file = await open(path);
+  try {
+    const hash = createHash("sha256");
+    const piece = Buffer.allocUnsafeSlow(PIECE);
+    for (;;) {
+      const { bytesRead } = await file.read(piece, 0, PIECE);
+      if (bytesRead === 0) break;
+      hash.update(piece.subarray(0, bytesRead));
+    }
+    // Of the file that was read. The path may lead to another one by now, and back again later.
+    if (identityOf(await file.stat({ bigint: true })) !== identity) return undefined;
+    return hash.digest("hex");
+  } finally {
+    await file.close();
+  }
+}
+
+function identityOf({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats): string {
+  return [dev, ino, size, mtimeNs, ctimeNs].join(" ");
+}
+
+/**
+ * The directory by its real path. It is made if it is missing. Every directory and every link on the way is looked at,
+ * since whoever can change one of them can put another directory of this user in its place, such as one with uploads.
+ */
+async function safeDirectory(path: string): Promise<string> {
+  try {
+    let at = "/";
+    // The first one is empty and stands for `/`, which is looked at too.
+    const names = path.split("/");
+    for (let links = 0; names.length > 0; ) {
+      const next = join(at, names.shift()!);
+      const info = (await lstat(next).catch(unlessGone)) ?? (await make(next));
+      checkOnTheWay(path, next, info);
+      if (!info.isSymbolicLink()) {
+        at = next;
+        continue;
+      }
+      if (++links > MOST_LINKS) throw badOption(`\`cacheDirectory\` is ${JSON.stringify(path)}, and leads through too many links.`);
+      const target = await readlink(next);
+      if (isAbsolute(target)) at = "/";
+      names.unshift(...target.split("/"));
+    }
+    const info = await lstat(at);
+    if (info.uid !== process.geteuid!()) throw ofAnother(path, at, info.uid);
+    if ((info.mode & 0o022) !== 0) throw openToOthers(path, at, info.mode);
+    return at;
+  } catch (cause) {
+    if (!isOfSystem(cause)) throw cause;
+    const message = `\`cacheDirectory\` is ${JSON.stringify(path)}, and cannot be used: ${cause.message}`;
+    throw new IsotapeError("ISOTAPE_BAD_OPTION", message, { cause });
+  }
+}
+
+async function make(path: string): Promise<Stats> {
+  await mkdir(path, 0o700).catch((error) => {
+    // Another service was faster.
+    if (error.code !== "EEXIST") throw error;
+  });
+  return lstat(path);
+}
+
+/** With the sticky bit, as `/tmp` has it, others can add names but not change those that are there. */
+function checkOnTheWay(path: string, at: string, info: Stats): void {
+  if (!info.isDirectory() && !info.isSymbolicLink()) {
+    throw badOption(`\`cacheDirectory\` is ${JSON.stringify(path)}, and ${at === path ? "that" : JSON.stringify(at)} is not a directory.`);
+  }
+  if (info.uid !== 0 && info.uid !== process.geteuid!()) throw ofAnother(path, at, info.uid);
+  // Of a link the system ignores these bits.
+  if (info.isSymbolicLink()) return;
+  if ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0) throw openToOthers(path, at, info.mode);
+}
+
+function ofAnother(path: string, at: string, uid: number): IsotapeError {
+  return unsafe(path, at, `belongs to ${uid === 0 ? "root" : `another user, ${uid}`}`, "");
+}
+
+function openToOthers(path: string, at: string, mode: number): IsotapeError {
+  const whom = (mode & 0o002) !== 0 ? "every user" : "its group";
+  const bits = (mode & 0o7777).toString(8);
+  return unsafe(path, at, `can be written to by ${whom}, with the mode ${bits}`, `Run: chmod go-w ${quoted(at)}. Or give`, OLD);
+}
+
+/** They may be of others, and once the directory is mended nobody sees that. */
+const OLD = " If others could write there until now, first delete the `.state` files in `cacheDirectory`.";
+
+function unsafe(path: string, at: string, what: string, hint: string, last = ""): IsotapeError {
+  const where = at === path ? "which" : `and leads to or through ${JSON.stringify(at)}, which`;
+  return new IsotapeError(
+    "ISOTAPE_CACHE_DIRECTORY_UNSAFE",
+    `\`cacheDirectory\` is ${JSON.stringify(path)}, ${where} ${what}. Whoever can change what is kept there can run code of ` +
+      `their own in the worker processes. ${hint === "" ? "Give" : hint} the service a directory of its own that only this user, ` +
+      `${process.geteuid!()}, can write to, in one where no other user can put something else in its place.${last}`,
+  );
+}
+
+/** For a shell. */
+function quoted(path: string): string {
+  return `'${path.replaceAll("'", `'\\''`)}'`;
+}
+
+function isOfSystem(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && typeof (error as NodeJS.ErrnoException).code === "string" && !(error instanceof IsotapeError);
+}
+
+function isFull(error: unknown): boolean {
+  return isOfSystem(error) && (error.code === "ENOSPC" || error.code === "EDQUOT");
+}
+
+function unlessGone(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== "ENOENT") throw error;
+}
