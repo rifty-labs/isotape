@@ -6,10 +6,10 @@ import { signalIfThere, until, workers } from "./processes.ts";
 export class Start {
   /** Undefined until the starter has said it. */
   asked: Asked | undefined;
-  /** How many have arrived. */
-  pipes = 0;
   /** How often the service gave the order to kill it. */
   kills = 0;
+  /** How many of its three pipes have come. */
+  pipes = 0;
   exit: { readonly code: number | null; readonly signal: string | null } | undefined;
   /** Why there is none, or no longer. */
   failure: string | undefined;
@@ -39,9 +39,9 @@ Starter.prototype.start = function (whom, asker) {
       seen.pipes++;
       asker.piped(name, pipe);
     },
-    ended: (code, signal) => {
+    ended: (code, signal, why) => {
       seen.exit = { code, signal };
-      asker.ended(code, signal);
+      asker.ended(code, signal, why);
     },
     failed: (reason, unavailable) => {
       seen.failure = reason;

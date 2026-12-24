@@ -1,9 +1,10 @@
 import type { ChildProcess } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
 import { NOTE_SHOWN, Note, Patience, reasonOf, STALL_MS } from "./end.ts";
-import { inNoContext, launch, launchWorker } from "./launch.ts";
+import { inNoContext, launch } from "./launch.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
@@ -18,22 +19,23 @@ const START = { one: 1, later: 2, all: 3 } as const satisfies Record<Whom, numbe
 
 const NAME = "process that starts the workers";
 
-/** On macOS the service starts its workers itself. docs/protocol.md, "The starter". */
-export const HAS_STARTER = process.platform !== "darwin";
-
 /** The pipes of a worker. The service has the other ends. */
 export type PipeName = "stdin" | "stdout" | "stderr";
 const PIPES = 3;
+const NO_ROOM = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
+/** What the rest of the service may open between the order for a worker and its pipes. */
+const ROOM_FOR_OTHERS = 8;
 
 /** Who asked for a worker. Hears nothing before `start` has returned, and nothing after `ended` or `failed`. */
 export interface Asker {
   /** Three times. Each one can close at any time from now on, also before the next one comes. */
   piped(name: PipeName, pipe: Socket): void;
-  /** Its pipes may still hold something. */
-  ended(code: number | null, signal: NodeJS.Signals | null): void;
+  /** Its pipes may still hold something. `why` if the starter has ended it by itself. */
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void;
   /**
-   * It could not be started, or lacks a pipe and was killed, or the starter has ended, and the system ends all its
-   * workers then. `unavailable` is what the system lacks for the sandbox, if it is that.
+   * It could not be started, or lacks a pipe and was killed, or the starter has ended. Linux ends all its workers then.
+   * On macOS one ends when its pipes close, unless a program has taken it over.
+   * `unavailable` is what the system lacks for the sandbox, if it is that.
    */
   failed(reason: string, unavailable: string | undefined): void;
 }
@@ -53,13 +55,13 @@ type Message =
   | { readonly of: number; readonly pipe: PipeName }
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number }
   | { readonly unavailable: string };
 
 /**
  * Starts workers by way of a small process, because the event loop would stand still while the system copies the tables
  * of the service's memory: the longer, the larger the service is. That process comes with the first worker, stays until
- * `close`, and is replaced if it ends. All its workers end with it. On macOS there is none, and `spawn` does it.
+ * `close`, and is replaced if it ends. What becomes of its workers then: see `failed` of {@link Asker}.
  */
 export class Starter {
   readonly #binary: string;
@@ -72,9 +74,8 @@ export class Starter {
     this.#program = program;
   }
 
-  /** Costs one write. Only the first one starts a process here, and that may throw. Without a starter each does. */
+  /** Costs one write, and on macOS a look whether there is room for its pipes. Only the first one starts a process here. May throw. */
   start(whom: Whom, asker: Asker): Asked {
-    if (!HAS_STARTER) return launchWorker(this.#program, whom, asker);
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
     if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program));
     return this.#process.start(whom, asker);
@@ -101,6 +102,8 @@ interface Entry {
   pid: number | undefined;
   /** How many have arrived. */
   pipes: number;
+  /** Files that keep the place of those that have not. */
+  readonly places: number[];
 }
 
 class StarterProcess {
@@ -135,6 +138,8 @@ class StarterProcess {
     child.stderr!.on("error", () => {});
     child.stderr!.on("data", (chunk: Buffer) => void (this.#note.add(chunk) || this.#kill("It wrote too much to its error output.")));
     (child.stdin as Socket).unref();
+    // Before there is a worker that says so: the first start may fail for want of room.
+    this.#keepService(false);
   }
 
   get pid(): number | undefined {
@@ -148,8 +153,11 @@ class StarterProcess {
   }
 
   start(whom: Whom, asker: Asker): Asked {
+    // On Linux Node says so if it cannot take a pipe, and only that worker is lost. On macOS it closes the socket, which
+    // ends the starter and all its workers. So there nothing is asked for that would not fit.
+    const places = process.platform === "darwin" ? takePlaces() : [];
     const number = ++this.#last;
-    const entry: Entry = { asker, pid: undefined, pipes: 0 };
+    const entry: Entry = { asker, pid: undefined, pipes: 0, places };
     this.#askers.set(number, entry);
     this.#order(START[whom], number);
     return {
@@ -192,12 +200,13 @@ class StarterProcess {
     if ("pipe" in message) {
       const entry = this.#askers.get(message.of)!;
       entry.pipes++;
+      closeAll(entry.places.splice(0, 1));
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
-      const { ended, code, signal } = message;
+      const { ended, code, signal, memory } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal));
-      asker.failed("The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).", undefined);
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory));
+      asker.failed(NO_ROOM, undefined);
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
@@ -216,6 +225,7 @@ class StarterProcess {
   #take(number: number): Entry {
     const entry = this.#askers.get(number)!;
     this.#askers.delete(number);
+    closeAll(entry.places);
     this.#keepers.delete(number);
     this.#keepService(this.#keepers.size > 0);
     return entry;
@@ -247,11 +257,39 @@ class StarterProcess {
     this.isGone = true;
     const askers = [...this.#askers.values()];
     this.#askers.clear();
+    for (const { places } of askers) closeAll(places);
     this.#keepers.clear();
     this.#gone.resolve();
     // Each by itself: one may call a hook of the service that throws.
     for (const { asker } of askers) process.nextTick(() => asker.failed(reason, this.#unavailable));
   }
+}
+
+/** Opens a file for each pipe that will come. Throws if there is no room for them and a few more: nothing but trying says so. */
+function takePlaces(): number[] {
+  const open: number[] = [];
+  try {
+    while (open.length < PIPES + ROOM_FOR_OTHERS) open.push(openSync("/dev/null", "r"));
+    return open.splice(0, PIPES);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    throw code === "EMFILE" || code === "ENFILE" ? new Error(NO_ROOM) : error;
+  } finally {
+    closeAll(open);
+  }
+}
+
+function closeAll(files: readonly number[]): void {
+  for (const file of files) closeSync(file);
+}
+
+/** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
+function shortOfMemory(bytes: number): string {
+  return (
+    `The machine is short of memory, and macOS counts ${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
+    "That need not be the fault of its programs: something else may have filled the machine, and shared bytes count once for each run. " +
+    "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"Placement\"."
+  );
 }
 
 function nameOf(signal: number | null): NodeJS.Signals | null {
