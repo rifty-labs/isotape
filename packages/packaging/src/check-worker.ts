@@ -4,7 +4,8 @@
 import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
-import { releaseVersion, workerVersion } from "./version.ts";
+import { sbom } from "./sbom.ts";
+import { askWorker, faultsOfVersions, releaseVersion } from "./version.ts";
 
 /** Says what is wrong. Nothing if all is well. */
 type Check = (file: string) => string[];
@@ -66,8 +67,9 @@ const [system, file] = process.argv.slice(2);
 const check = CHECKS[system ?? ""];
 if (check === undefined || file === undefined) throw new Error("usage: check-worker.ts <linux-x64|darwin-arm64> <file>");
 const wrong = [...new Set(check(file))];
-const said = workerVersion(file);
-if (said !== releaseVersion()) wrong.push(`it says that it is version ${said}, and Cargo.toml has ${releaseVersion()}`);
+const version = releaseVersion();
+const listed = sbom(system!, version).components.find(({ name }) => name === "V8")?.version;
+wrong.push(...faultsOfVersions(askWorker(file), version, listed));
 for (const line of wrong) console.error(`${file}: ${line}`);
 if (wrong.length > 0) process.exit(1);
 console.log(`${file}: fit to ship, ${(statSync(file).size / 2 ** 20).toFixed(1)} MiB`);

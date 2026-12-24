@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use crate::allocator::{self, Budget};
+use crate::allocator::{self, Budget, Held};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
@@ -34,6 +34,13 @@ pub(crate) struct Watched {
     array_buffers: Arc<Budget>,
     /// Memory that V8 points into and never frees.
     pub(crate) views: Views,
+}
+
+impl Watched {
+    /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
+    pub(crate) fn hold(&self, len: usize) -> Option<Held> {
+        self.array_buffers.hold(len)
+    }
 }
 
 /// Of the run whose isolate this is.

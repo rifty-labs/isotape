@@ -323,7 +323,8 @@ pub fn check_value(bytes: &[u8]) {
 /// waits for the calls 5 and 200.
 pub fn opened() -> Session {
     let mut session = Session::new();
-    let start = [1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 0, 0, 0, 0];
+    // The last is the input, `undefined`, at a multiple of 8.
+    let start = [1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 0, 0, 0, 0, 0, 0];
     let text = [2, b'x'];
     let messages: [(u16, u32, &[u8]); 6] = [
         (1, 0, &write_hello()),

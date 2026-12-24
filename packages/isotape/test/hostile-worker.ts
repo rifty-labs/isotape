@@ -305,7 +305,7 @@ function onStart(id: number, message: Reader): void {
   for (let left = message.varint(); left > 0; left--) (message.string(0), message.varint());
   const functions = message.varint();
   for (let i = 0; i < functions; i++) message.string(0);
-  if (message.position % 2 === 1) message.u8();
+  while (message.position % 8 !== 0) message.u8();
   const { token, begins, large } = readValue(message, Infinity).value as { token: string; begins: string; large?: Uint8Array };
   if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`

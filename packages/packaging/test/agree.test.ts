@@ -37,3 +37,9 @@ test("the oldest Node is the one CI runs and the documents name", () => {
   }
   for (const file of ["README.md", "docs/api.md", "packages/packaging/clean/run.sh"]) assert.ok(read(file).includes(oldest), file);
 });
+
+test("CI tests the old C library in the image that the packages are built in", () => {
+  const image = (file: string) => /\bIMAGE[=:] ?(\S+@sha256:[0-9a-f]{64})$/m.exec(read(file))?.[1];
+  assert.ok(image("packages/packaging/linux/build.sh"));
+  assert.equal(image(".github/workflows/ci.yml"), image("packages/packaging/linux/build.sh"));
+});

@@ -25,6 +25,9 @@ pub struct Counts {
     /// How often a program that goes on was handed answers of host functions. It is woken once each time,
     /// for one answer as for many.
     pub answers_handed: u32,
+    /// `Uint8Array`s of 64 KiB or more that were copied out of a message. One that is nearly all of its
+    /// message is not: see [`Input::in_place`](crate::Input::in_place).
+    pub long_copies: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -36,6 +39,7 @@ static FORMS_USED: AtomicU32 = AtomicU32::new(0);
 static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
+static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -49,7 +53,12 @@ pub fn counts() -> Counts {
         forms_refused: FORMS_REFUSED.load(Relaxed),
         forms_made: FORMS_MADE.load(Relaxed),
         answers_handed: ANSWERS_HANDED.load(Relaxed),
+        long_copies: LONG_COPIES.load(Relaxed),
     }
+}
+
+pub(crate) fn long_copy() {
+    LONG_COPIES.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn answers_are_handed() {
