@@ -212,7 +212,7 @@ mod tests {
     use std::io::Read;
     use std::os::fd::FromRawFd;
 
-    use isotape_core::Outlet;
+    use isotape_core::{Lost, Outlet};
     use isotape_protocol::{FrameReader, write_hello};
 
     use super::*;
@@ -359,11 +359,11 @@ mod tests {
                 (1..=3).for_each(|number| call(line, number));
             }
             if leaves_first {
-                lost.leaving();
+                lost.leaving(Lost::DidNotStop);
             }
             lost.ended(vec![9]);
             if !leaves_first {
-                lost.leaving();
+                lost.leaving(Lost::DidNotStop);
             }
             begin(worker, RUN);
             (4..=6).for_each(|number| call(&lost, number));

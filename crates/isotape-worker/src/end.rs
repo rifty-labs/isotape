@@ -3,36 +3,46 @@
 use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
+use isotape_core::Lost;
+
 /// Whether the line was written. Whoever ends the process keeps the lock, so that nobody else ends
 /// it before the line is out.
 static SAID: Mutex<bool> = Mutex::new(false);
 
-/// Says why the process ends, or will soon. The first reason counts.
-pub fn say(why: &str) {
+/// Says why the process will end soon. Allocates nothing: the lost thread may hold the lock of `malloc`.
+pub fn say_lost(why: Lost) {
+    let mut line = [0; 200];
+    let mut rest = &mut line[..];
+    writeln!(rest, "{BEGIN}{}", why.reason()).expect("every reason fits");
+    let left = rest.len();
+    let length = line.len() - left;
     say_once(
         &mut SAID.lock().unwrap_or_else(PoisonError::into_inner),
-        why,
+        &line[..length],
     );
 }
 
-fn say_once(said: &mut bool, why: &str) {
-    if std::mem::replace(said, true) {
-        return;
+const BEGIN: &str = "isotape: the worker process ends: ";
+
+/// The first reason counts.
+fn say_once(said: &mut bool, line: &[u8]) {
+    if !std::mem::replace(said, true) {
+        // Without a reader there is nobody to tell.
+        let _ = std::io::stderr().write_all(line);
     }
+}
+
+/// Ends the process. V8's threads and the programs do not get to do anything more.
+pub fn end(why: &str) -> ! {
     let plain: String = why
         .chars()
         .map(|char| if char.is_control() { ' ' } else { char })
         .take(1000)
         .collect();
-    let line = format!("isotape: the worker process ends: {plain}\n");
-    // Without a reader there is nobody to tell.
-    let _ = std::io::stderr().write_all(line.as_bytes());
-}
-
-/// Ends the process. V8's threads and the programs do not get to do anything more.
-pub fn end(why: &str) -> ! {
+    // Before the lock, which `say_lost` needs: this can wait for that of `malloc` for ever.
+    let line = format!("{BEGIN}{plain}\n");
     let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
-    say_once(&mut said, why);
+    say_once(&mut said, line.as_bytes());
     exit(1)
 }
 

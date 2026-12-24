@@ -124,7 +124,17 @@ it and ends it as "not begun", and the service gives it to another process, whic
 ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost. A program whose
 stack is full just where V8 takes memory can stop all threads of the process. Then `leaving` does not come, nor
-anything else, and the process ends after the same 10 seconds.
+anything else but the line on descriptor 2, and the process ends after the same 10 seconds.
+
+Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
+text for each. Only the first program that is lost counts.
+
+| Name | What the program did |
+|---|---|
+| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more |
+| `array-too-long` | it asked for an array longer than V8 can make |
+| `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
+| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that

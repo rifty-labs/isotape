@@ -11,7 +11,7 @@
 //! ```
 //! use std::sync::mpsc;
 //!
-//! use isotape_core::{Outlet, Program};
+//! use isotape_core::{Lost, Outlet, Program};
 //! use isotape_protocol::Violation;
 //!
 //! struct End(mpsc::Sender<Vec<u8>>);
@@ -20,8 +20,8 @@
 //!     fn call(&self, _: u32, _: &mut Vec<u8>) {
 //!         unreachable!("the program has no host functions");
 //!     }
-//!     fn leaving(&self) {
-//!         eprintln!("a program does not stop: this process has to end soon");
+//!     fn leaving(&self, why: Lost) {
+//!         eprintln!("this process has to end soon: {}", why.reason());
 //!     }
 //!     fn ended(&self, body: Vec<u8>) {
 //!         self.0.send(body).expect("somebody waits");
@@ -60,11 +60,11 @@
 //!
 //! ```
 //! # use std::sync::mpsc;
-//! # use isotape_core::{Outlet, Program};
+//! # use isotape_core::{Lost, Outlet, Program};
 //! # struct End(mpsc::Sender<Vec<u8>>);
 //! # impl Outlet for End {
 //! #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
-//! #     fn leaving(&self) {}
+//! #     fn leaving(&self, _: Lost) {}
 //! #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
 //! #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
 //! # }
@@ -96,6 +96,7 @@ mod host;
 mod inspect;
 mod isolate;
 mod limits;
+mod lost;
 mod modules;
 mod ops;
 mod outcome;
@@ -120,6 +121,7 @@ pub use engine::{Identity, set_up as set_up_v8, v8_identity};
 pub use engine::{V8_FLAGS, start as start_v8, v8_version};
 pub use error::Error;
 pub use limits::{HEAP_CUSHION, Limits};
+pub use lost::Lost;
 pub use outcome::GuestError;
 pub use program::{Answer, Input, Program};
 pub use run::{Outlet, Run, start, warm_up};

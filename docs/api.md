@@ -415,8 +415,11 @@ call open and wait for the time to run out. Do not bill anybody on them.
   end of the run, so a busy event loop makes it inexact. A function that kept the loop busy past the limit and then
   answered is missing, unless another call of it is open: an empty list does not prove that your functions were
   quick. And one that was called but had not begun is named.
-- `reason` ends with the last line the worker process wrote about itself. A program that broke V8 can write
-  one too, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
+- `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
+  others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
+  then the same in words. A program that filled its heap can be behind the first and the last. No text of a program is
+  in it. But a program that broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not
+  plain ASCII becomes `?`.
 
 ## Limits
 
