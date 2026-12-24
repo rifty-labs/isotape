@@ -45,6 +45,8 @@ export interface Place {
    * one run alone. Those it has go on.
    */
   readonly isLeaving: boolean;
+  /** Whether it was started for one run alone. It never has a place in `maxProcesses`. */
+  readonly isForOne: boolean;
   /** Whether it is about to be gone. */
   readonly isEnding: boolean;
   /** The one that is started when this one is gone. */
@@ -141,7 +143,7 @@ export class Turns<R extends Work, P> {
    * The numbers of those whose programs have worn out a process of all tenants that is still there. Meanwhile none of their
    * runs goes to any process of all, and each gets one that takes no other. So a tenant can have worn out only those that
    * were open to it before. One at a time is open, so that is one. That goes by what programs have left and not by who
-   * meant to, so it must cost no more than time: the start of a process for each run.
+   * meant to, so it must cost no more than time: for each run the start of a process, and compiling anew.
    */
   marked: ReadonlySet<number> = new Set();
   /** Runs that have a place in a process. */
@@ -325,8 +327,9 @@ interface Candidate<P> {
  * The first to give up are the idle ones, then comes the one that is idle first; those that are not ready come last. Of
  * the idle ones that whose tenant is last in line or not there, then the longest idle.
  *
- * One that ends has its place until it is gone. So more than `maxProcesses` come about only while some are leaving that
- * still have runs, and are left when those have ended for no longer than it takes the system to end a process.
+ * One that ends has its place until it is gone, unless it was for one run alone: that had none. So more than
+ * `maxProcesses` come about only while some are leaving that still have runs, and are left when those have ended for no
+ * longer than it takes the system to end a process.
  */
 function roomOf<R extends Work, P extends Place>(
   rules: Rules,
@@ -343,7 +346,7 @@ function roomOf<R extends Work, P extends Place>(
     all++;
     if (process.isEnding) {
       ending ??= process;
-      endings++;
+      if (!process.isForOne) endings++;
     } else if (!process.isLeaving) others.push(candidate(rules, process, tenants.get(process.domain)));
   }
   const { maxProcesses } = rules;

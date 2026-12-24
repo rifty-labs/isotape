@@ -135,6 +135,7 @@ export class WorkerProcess implements ChildOwner, Place {
   since = performance.now();
   /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. */
   wornBy: number | undefined;
+  readonly isForOne: boolean;
 
   readonly #owner: Owner;
   readonly #child: Child;
@@ -170,7 +171,7 @@ export class WorkerProcess implements ChildOwner, Place {
   constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false) {
     this.domain = domain;
     this.#owner = owner;
-    this.#isLeaving = isForOne;
+    this.isForOne = this.#isLeaving = isForOne;
     this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
   }
 

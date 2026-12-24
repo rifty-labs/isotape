@@ -810,8 +810,9 @@ pub(crate) mod tests {
             // has gone on.
             _ = self.0.send("leaving");
         }
-        fn worn_out(&self, _: u32) {
-            self.0.send("worn out").unwrap();
+        fn worn_out(&self, by: u32) {
+            let said = if by == 7 { "worn out by 7" } else { "worn out" };
+            self.0.send(said).unwrap();
         }
         fn ended(&self, _: Vec<u8>) {
             self.0.send("ended").unwrap();
@@ -993,13 +994,14 @@ pub(crate) mod tests {
     }
 
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
-    /// one has left: maybe no other comes.
+    /// one has left: maybe no other comes. The one who left the most is named, and not who brought the last bit.
     #[test]
     fn code_that_stays_wears_the_process_out() {
         if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
             return;
         }
         let filled = on_a_thread(|_| {
+            let _account = malloc::Owner::enter(Arc::new(malloc::Account::of(7)));
             let _pages = pages::Owner::enter(Budget::new(0));
             pages::reserved_for_code(0x50 << 36, pages::MOST_CODE_LEFT);
         });
@@ -1013,7 +1015,7 @@ pub(crate) mod tests {
         // As much as may be left, and this one leaves nothing.
         assert_eq!(all_said("export default 1"), ["ended"]);
         let leaves_some = pages::tests::calls(1500);
-        assert_eq!(all_said(&leaves_some), ["ended", "worn out"]);
+        assert_eq!(all_said(&leaves_some), ["ended", "worn out by 7"]);
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of

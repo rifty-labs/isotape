@@ -137,11 +137,14 @@ class Round {
     this.isUnderAttack = random.below(4) === 0;
   }
 
-  /** The places that are taken: a process that waits for another one to be gone has that one's. */
+  /**
+   * The places that are taken: a process that waits for another one to be gone has that one's. `ending`: of those that
+   * `maxProcesses` counts.
+   */
   places() {
     const all = this.processes.filter(({ successor }) => successor === undefined);
     const taking = all.filter(({ isLeaving }) => !isLeaving).length;
-    return { all: all.length, taking, ending: all.filter(({ isEnding }) => isEnding).length };
+    return { all: all.length, taking, ending: all.filter(({ isEnding, isForOne }) => isEnding && !isForOne).length };
   }
 
   /** Those with a run that waits, the longest first, with that run. */
@@ -751,6 +754,16 @@ test("where all processes are at work, one that has worn one out waits for its o
   round.settle();
   assert.deepEqual(shared.runs.map(({ request }) => request.tenant), ["c", "d"]);
   assert.ok(round.processes.filter(({ successor }) => successor === undefined).length <= 5);
+});
+
+test("nobody waits until the process of a run alone is gone", () => {
+  const { all: [worn], comes, round } = scene({ maxRuns: 6, maxRunsPerTenant: 1, maxProcesses: 1, shared: true }, [{ runs: ["b"] }]);
+  round.wearOut(worn!, "a");
+  const own = comes("a")!;
+  round.leavePlace(own.runs[0]!, own);
+  assert.ok(own.isForOne && own.isEnding);
+  assert.ok(comes("c") !== undefined);
+  assert.equal(own.successor, undefined, "`c` waits for its end");
 });
 
 test("each of several can wear out one process of all, and no more while that is there", () => {
