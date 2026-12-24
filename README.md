@@ -244,12 +244,15 @@ Nothing else in your code changes between the two.
 ## Before you go live
 
 isotape does not yet bound what a whole worker process takes, so one hostile program can use up all memory there is. On Linux
-the system then ends worker processes first, and your service goes on, but only if you have done this:
+the system then ends a worker process first, and your service usually goes on, if you have done all of this:
 
+- **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
+  container. Whatever else you do, Linux can end your service right after the worker process, before it has the memory of that one
+  back. [A fault in Linux 6.19.9 to 7.3.9](docs/api.md#when-memory-runs-out) makes that more likely.
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#limits).
-- **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is `stop`: when the system ends one
+- **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
   worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
 - **In Kubernetes, make the pod `Guaranteed`:** the same request and limit for memory, and for the processor, in each container. In
   every other pod your service gets an `oom_score_adj` of its own, up to 1000, and the system may end it before a worker process. Elsewhere leave
@@ -257,7 +260,7 @@ the system then ends worker processes first, and your service goes on, but only 
 - **In a container, look whether `memory.oom.group` is 1** in `/sys/fs/cgroup`. Then the system ends the whole container with the worker.
   Kubernetes sets it by default with cgroups v2; `singleProcessOOMKill: true` in the
   [configuration of the kubelet](https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/) turns it off, from
-  Kubernetes 1.32 on. If you cannot do that, let something start the service again.
+  Kubernetes 1.32 on.
 - **Look for the warning `ISOTAPE_MEMORY_NOT_WATCHED`** on the error output of your service. It says that a safeguard cannot
   work on your system, or not fully, and why.
 

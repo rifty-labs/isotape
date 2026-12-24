@@ -37,13 +37,19 @@ pub fn sees_limits() -> io::Result<()> {
 
 fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
     // `number:kinds:path`. A kind is of the old sort or of the new one, never both.
-    let is_old = |line: &str| {
-        line.split(':')
-            .nth(1)
-            .is_some_and(|kinds| kinds.split(',').any(|kind| kind == "memory"))
-    };
-    if own.lines().any(is_old) {
-        return Err(io::Error::other("its memory is in a group of cgroups v1"));
+    let old = own.lines().find_map(|line| {
+        let (kinds, path) = line.split_once(':')?.1.split_once(':')?;
+        kinds
+            .split(',')
+            .any(|kind| kind == "memory")
+            .then_some(path)
+    });
+    if let Some(path) = old {
+        // More than the machine has is no limit, and with none the kernel says a very large number.
+        return match old_limit(path, &root.join("memory")) {
+            Some(limit) if limit >= machine()?.size => Ok(()),
+            _ => Err(io::Error::other("its memory is in a group of cgroups v1")),
+        };
     }
     match groups(own, root).last() {
         // Nobody has mounted groups on this machine, so nobody has a limit. The kernel shows none before that.
@@ -55,6 +61,21 @@ fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
             root.display()
         ))),
     }
+}
+
+/// The limit of a group of cgroups v1, or a lower one of a group it lies in. None if it is not to be seen. In a container
+/// `path` is often that of the whole machine, and then its own group lies at the top.
+fn old_limit(path: &str, root: &Path) -> Option<u64> {
+    let kinds = groups_of(path, root)
+        .last()
+        .and_then(|group| fs::read_to_string(group.join("memory.stat")).ok())
+        .or_else(|| fs::read_to_string(root.join("memory.stat")).ok())?;
+    let limit = |line: &str| {
+        line.strip_prefix("hierarchical_memory_limit ")?
+            .parse()
+            .ok()
+    };
+    kinds.lines().find_map(limit)
 }
 
 /// Whether little is left, of the machine or of a group this process is in, such as its container. `stand_in` is a file
@@ -151,16 +172,20 @@ fn memory() -> io::Result<Vec<Memory>> {
     memory_in(&own_groups(Path::new(OWN_GROUPS))?, Path::new(GROUPS))
 }
 
-fn memory_in(own: &str, root: &Path) -> io::Result<Vec<Memory>> {
+fn machine() -> io::Result<Memory> {
     let about = fs::read("/proc/meminfo")?;
-    let of_machine = |name| {
+    let says = |name| {
         number(&about, name)
             .ok_or_else(|| io::Error::other(format!("/proc/meminfo does not say {name}")))
     };
-    let mut all = vec![Memory {
-        size: of_machine("MemTotal")?,
-        left: of_machine("MemAvailable")?,
-    }];
+    Ok(Memory {
+        size: says("MemTotal")?,
+        left: says("MemAvailable")?,
+    })
+}
+
+fn memory_in(own: &str, root: &Path) -> io::Result<Vec<Memory>> {
+    let mut all = vec![machine()?];
     for group in groups(own, root) {
         all.extend(of_group(&group)?);
     }
@@ -170,9 +195,13 @@ fn memory_in(own: &str, root: &Path) -> io::Result<Vec<Memory>> {
 /// The group in `own`, which is what `/proc/self/cgroup` says, and all it lies in: each of them may have a limit. None if
 /// the system has only groups of the old kind (v1).
 fn groups(own: &str, root: &Path) -> Vec<PathBuf> {
-    let Some(path) = own.lines().find_map(|line| line.strip_prefix("0::")) else {
-        return Vec::new();
-    };
+    own.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map_or_else(Vec::new, |path| groups_of(path, root))
+}
+
+/// `root`, and each group on the way to the one at `path`, which comes last.
+fn groups_of(path: &str, root: &Path) -> Vec<PathBuf> {
     let mut group = root.to_path_buf();
     let mut groups = vec![group.clone()];
     for part in Path::new(path).components() {
@@ -396,6 +425,29 @@ mod tests {
             own_groups(&root).is_err(),
             "a folder is there, and is no text"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// As on a machine with an older system, where nobody has set a limit.
+    #[test]
+    fn a_group_of_the_old_kind_is_said_only_if_it_has_a_limit() {
+        const NONE: &str = "cache 1\nhierarchical_memory_limit 9223372036854771712\n";
+        const LIMIT: &str = "cache 1\nhierarchical_memory_limit 536870912\n";
+        let root = group("old", &[]);
+        let own = "4:cpu,cpuacct:/\n3:memory:/docker/x\n0::/\n";
+        let is_said = || sees_limits_of(own, &root).is_err();
+        assert!(is_said(), "nothing is to be seen");
+        // In a container its own group lies at the top.
+        for folder in [root.join("memory"), root.join("memory/docker/x")] {
+            fs::create_dir_all(&folder).unwrap();
+            for (kinds, expected) in [(LIMIT, true), (NONE, false), ("cache 1\n", true)] {
+                fs::write(folder.join("memory.stat"), kinds).unwrap();
+                assert_eq!(is_said(), expected, "{kinds}");
+            }
+            fs::write(folder.join("memory.stat"), LIMIT).unwrap();
+        }
+        fs::write(root.join("memory/docker/x/memory.stat"), NONE).unwrap();
+        assert!(!is_said(), "its own group counts, not the one at the top");
         fs::remove_dir_all(root).unwrap();
     }
 

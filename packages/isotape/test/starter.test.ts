@@ -384,6 +384,8 @@ test("a service that Linux may end before its workers hears once what to do", { 
   assert.equal(stdout, "ok\nok\n", stderr);
   assert.equal(stderr.split("ISOTAPE_MEMORY_NOT_WATCHED").length, 2, stderr);
   assert.match(stderr, /Linux may end your service before the worker processes of isotape.* make the pod `Guaranteed`: .* its oom_score_adj is 900\./);
+  // Most services do not run in Kubernetes.
+  assert.match(stderr, /`OOMScoreAdjust=` in a systemd unit, or from `--oom-score-adj` of Docker.* let something start the service again/);
 });
 
 test("many runs that read the same shared bytes do not end their worker, though the system counts them for each", onMac, async (t) => {

@@ -290,13 +290,14 @@ const gaps = {
   service:
     "When no memory is left, Linux may end your service before the worker processes of isotape, because the service was started as one to end early. " +
     "In Kubernetes make the pod `Guaranteed`: the same request and limit for memory, and for the processor, in each container. " +
-    "If that cannot be, give it a memory limit with room to spare, so that memory does not run out",
+    "Elsewhere set the number below to 0: it comes from `OOMScoreAdjust=` in a systemd unit, or from `--oom-score-adj` of Docker. " +
+    "If that cannot be, let something start the service again when it ends. A memory limit with room to spare helps honest programs, but not against hostile ones",
   "end-first":
     "isotape could not tell Linux to end worker processes first when no memory is left, so it may end your service, or all worker processes at once. " +
-    "Let the service write to its own files in /proc, and give it a memory limit with room to spare",
+    "Let the service write to its own files in /proc, and let something start it again when it ends",
   look:
     "isotape cannot see how much memory its worker processes take or how much is left, so it may end none that takes too much. " +
-    "Let the service read /proc and /sys/fs/cgroup, and give it a memory limit of its own",
+    "Let the service read /proc, also what is there of its worker processes (in a systemd unit no `ProtectProc=`), and /sys/fs/cgroup, and give it a memory limit of its own",
   limit:
     "isotape cannot see whether your container has a memory limit. It goes by the memory of the whole machine, so a worker process may fill the container. " +
     "Use cgroups v2, and let the container see /sys/fs/cgroup",
