@@ -104,7 +104,7 @@ fn unblock_faults() -> io::Result<()> {
 }
 
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<(), Unavailable> {
     // SAFETY: has no requirement.
     if unsafe { libc::pthread_main_np() } != 1 {
         return Err(Unavailable::NotMainThread);
@@ -119,16 +119,12 @@ pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
         return Err(failed("to forbid core dumps")(io::Error::last_os_error()));
     }
     report::install().map_err(failed("a handler for SIGSYS"))?;
-    let before = sockets()?;
+    // The C library connects to the system's log when it first has a complaint, and leaves the connection
+    // open. An owned process could write to it.
+    // SAFETY: the caller promises that nobody uses another socket. The library goes on using the number, but
+    // only to send, and the profile answers that with an error.
+    unsafe { close_other_sockets(kept) }.map_err(failed("to list the open descriptors"))?;
     install_profile()?;
-    // While it reads the profile, the system's library may write to its log. It cannot reach that one any
-    // more, so it connects to the older one and leaves the connection open. V8 makes no sockets, and
-    // now nobody can open anything, so no thread gets the number after this.
-    for new in sockets()?.iter().filter(|fd| !before.contains(fd)) {
-        // SAFETY: only that library knows the descriptor. It goes on using the number, but only to send, and
-        // the profile answers that with an error.
-        unsafe { libc::close(*new) };
-    }
 
     // SAFETY: the caller promises that nobody else uses the environment.
     unsafe { erase(environment) };
@@ -186,12 +182,17 @@ fn install_profile() -> Result<(), Unavailable> {
     Err(Unavailable::Profile(why))
 }
 
-fn sockets() -> Result<Vec<RawFd>, Unavailable> {
-    let open = open_descriptors().map_err(failed("to list the open descriptors"))?;
-    let sockets = open
-        .iter()
-        .filter(|one| one.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32);
-    Ok(sockets.map(|one| one.proc_fd).collect())
+/// # Safety
+///
+/// Nobody uses a socket that is not in `keep`.
+unsafe fn close_other_sockets(keep: &[RawFd]) -> io::Result<()> {
+    for one in open_descriptors()? {
+        if one.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32 && !keep.contains(&one.proc_fd) {
+            // SAFETY: by the contract of this function nobody uses it.
+            unsafe { libc::close(one.proc_fd) };
+        }
+    }
+    Ok(())
 }
 
 /// # Safety

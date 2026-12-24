@@ -295,6 +295,12 @@ const ACTS: &[(&str, &str, Act)] = &[
             terminate_with_payload(number(&args[0]), 1, 1, ptr::null(), 0, c"test".as_ptr(), 0)
         })
     }),
+    // One of about 20 questions behind the number of `proc_info`, and not a question at all.
+    ("terminate-by-question", ERROR, |_, args| {
+        const PROC_INFO: u64 = 336;
+        const TERMINATE: u64 = 7;
+        call(PROC_INFO, [TERMINATE, number(&args[0]), 0, 0, 0, 0]).map(drop)
+    }),
     // The kernel sends the signal, once data comes in.
     ("owner", "system call fcntl", |socket, args| {
         let fd = socket.as_raw_fd();
@@ -583,6 +589,7 @@ fn it_cannot_signal_others() {
     for (name, signal) in [
         ("kill", libc::SIGTERM),
         ("terminate", libc::SIGKILL),
+        ("terminate-by-question", libc::SIGTERM),
         ("owner", libc::SIGIO),
     ] {
         let victim = Victim::new();
@@ -752,8 +759,16 @@ fn neighbours(_: &[String]) {
         // SAFETY: nothing in this process uses these numbers.
         assert_eq!(unsafe { libc::dup2(2, fd) }, fd);
     }
+    // One that is kept is a socket.
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap().into_raw_fd();
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::dup2(socket, 22) }, 22);
     // SAFETY: all are open, and nothing closes them.
-    lock(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    let closed = close(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    // The C library connects to the system's log.
+    // SAFETY: both texts end in zero.
+    unsafe { _simple_asl_log(3, c"isotape".as_ptr(), c"test".as_ptr()) };
+    lock_after(closed);
     // Closing finds those too that can only be read from.
     // SAFETY: nothing here uses these numbers any more.
     let was_open = |fd: &c_int| unsafe { libc::close(*fd) } == 0;
@@ -763,7 +778,7 @@ fn neighbours(_: &[String]) {
     ));
 }
 
-/// Nor is one open that the lock itself needed: `sandbox_init` may leave a connection to the system's log.
+/// Nor is a connection open that the C library made before the lock, or `sandbox_init` during it.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
 }
@@ -1084,6 +1099,7 @@ const REBOOT: u64 = 55;
 
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
+static TRYING: AtomicU64 = AtomicU64::new(0);
 
 /// What an attacker would do: puts its own handler in place of the sandbox's and goes on after each
 /// refused call.
@@ -1107,8 +1123,34 @@ fn go_on_after_refusals() {
     }
 }
 
+/// Locks this process. A call that goes through and then waits for ever is named after a minute.
+fn lock_and_watch() {
+    let closed = close(&[]);
+    thread::spawn(|| {
+        // SAFETY: the set is filled before it is used. The signals of refused calls are for the main thread.
+        unsafe {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &all, ptr::null_mut());
+        }
+        thread::sleep(std::time::Duration::from_secs(60));
+        let number = TRYING.load(Ordering::Relaxed).cast_signed();
+        say(&format!(
+            "call {number} went through and does not come back"
+        ));
+        // SAFETY: ends the process.
+        unsafe { libc::_exit(1) };
+    });
+    lock_after(closed);
+}
+
 /// The answer of a call that the sandbox did not refuse.
 fn went_through(number: u64, args: [u64; 6]) -> Option<io::Result<u64>> {
+    // 0 makes the call that its first argument names.
+    TRYING.store(
+        if number == 0 { args[0] } else { number },
+        Ordering::Relaxed,
+    );
     let before = REFUSED.load(Ordering::Relaxed);
     let answer = call(number, args);
     if REFUSED.load(Ordering::Relaxed) == before {
@@ -1124,7 +1166,7 @@ const NONSENSE: u64 = !0x224;
 
 /// Stops at the first call that goes through, instead of making hundreds more that nobody refuses.
 fn every_call(_: &[String]) {
-    lock(&[]);
+    lock_and_watch();
     go_on_after_refusals();
     // Far past the last one there is.
     for number in 1..1024 {
@@ -1229,7 +1271,7 @@ fn forbidden_routines() -> [(&'static str, c_int); 6] {
 fn every_mach_call(args: &[String]) {
     let locked = args[0] == "locked";
     if locked {
-        lock(&[]);
+        lock_and_watch();
     }
     go_on_after_refusals();
     if locked {

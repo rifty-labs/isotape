@@ -209,12 +209,14 @@ mod system;
 
 use std::fmt;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
 /// The descriptors that this process inherited are closed. Only [`close_inherited`] makes one, and
 /// [`lock_down`] takes it.
 #[derive(Debug)]
-pub struct Closed(());
+pub struct Closed {
+    kept: Vec<RawFd>,
+}
 
 /// Closes every descriptor but those in `keep`. This comes first, while the process has one thread:
 /// a number that is closed under another thread may mean a new file by the time that thread closes
@@ -241,11 +243,14 @@ pub struct Closed(());
 pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavailable> {
     // SAFETY: the contract is the same.
     unsafe { system::close_inherited(keep)? };
-    Ok(Closed(()))
+    Ok(Closed {
+        kept: keep.iter().map(AsRawFd::as_raw_fd).collect(),
+    })
 }
 
 /// Locks this process, with all its threads, until it ends. What was opened since
-/// [`close_inherited`] stays open. The [crate's documentation](crate) says when to call it.
+/// [`close_inherited`] stays open, but for sockets on macOS. The [crate's documentation](crate) says
+/// when to call it.
 ///
 /// # Errors
 ///
@@ -257,16 +262,15 @@ pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavail
 /// From the call on, nothing in this process uses the environment as it was, or a pointer into it
 /// (`getenv`). Reading variables stays possible and finds none, on macOS only `TZ=UTC`.
 ///
-/// Nothing reads or changes the environment on another thread during the call. On macOS no other thread
-/// opens a socket meanwhile either: it would be closed.
+/// Nothing reads or changes the environment on another thread during the call. On macOS nothing uses a socket
+/// that was opened since [`close_inherited`], not even to close it: the call closes them.
 ///
 /// The process has no io_uring, no shared mapping of a file that was opened for writing, and no
 /// thread with its own table of descriptors. The lock would not cover them; see "When to call
 /// it" in the [crate's documentation](crate).
 pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
-    let Closed(()) = closed;
     // SAFETY: the contract is the same.
-    unsafe { system::lock_down() }
+    unsafe { system::lock_down(&closed.kept) }
 }
 
 /// Why the process could not be locked down. The text says what the system lacks and what to
