@@ -309,7 +309,7 @@ test("the workers end with the service, not later with programs it has started a
     import { Isotape } from "isotape";
     import { starters, workers } from "./processes.ts";
     const others = [];
-    const other = () => others.push(spawn("/bin/sleep", ["60"], { stdio: "ignore", detached: true }).pid);
+    const other = () => others.push(spawn("/bin/sleep", ["90"], { stdio: "ignore", detached: true }).pid);
     const isotape = new Isotape();
     other();
     const runs = ["a", "b", "c"].map((tenant) => (other(), isotape.run({ tenant, code: "export default 1" })));
@@ -328,6 +328,7 @@ test("the workers end with the service, not later with programs it has started a
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const [ours, others] = JSON.parse(line.toString()) as [number[], number[]];
+  // They live longer than this test may take, so the numbers are still theirs.
   t.after(() => others.filter(isKnown).forEach((other) => process.kill(other)));
   // One may have been started ahead.
   assert.ok(ours.length >= 4);

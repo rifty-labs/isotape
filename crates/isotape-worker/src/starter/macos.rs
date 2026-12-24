@@ -42,8 +42,13 @@ pub fn is_short_of_memory(stand_in: Option<&Path>) -> bool {
     level != Some(1)
 }
 
-/// A number of the system's that every program may read. `T` is an integer.
-fn number<T: Copy + Default>(name: &CStr) -> Option<T> {
+/// Those the system's numbers are made of. All bytes make one.
+trait Integer: Copy + Default {}
+impl Integer for u64 {}
+impl Integer for c_int {}
+
+/// A number of the system's that every program may read.
+fn number<T: Integer>(name: &CStr) -> Option<T> {
     let mut value = T::default();
     let mut size = size_of::<T>();
     // SAFETY: the kernel writes at most `size` bytes, which is the size of `value`, and all bytes make an integer.

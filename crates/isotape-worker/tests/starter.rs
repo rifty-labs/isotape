@@ -11,6 +11,8 @@ use std::fs::File;
 use std::io::Seek;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -626,7 +628,23 @@ impl Level {
 
     /// Waits until the starter asks, which it does when it has found a worker with too much.
     fn says(&self, text: &str) {
-        let mut asked = fs::OpenOptions::new().write(true).open(&self.0).unwrap();
+        let mut waits = 0;
+        let mut asked = loop {
+            let mut pipe = fs::OpenOptions::new();
+            match pipe
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.0)
+            {
+                Ok(pipe) => break pipe,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(error) => panic!("{error}"),
+            }
+            // Only for a starter that is broken, so that the test ends and says so.
+            waits += 1;
+            assert!(waits < 6000, "the starter did not ask for the level");
+            thread::sleep(Duration::from_millis(5));
+        };
         let next = self.0.with_extension("next");
         Self::pipe_at(&next);
         fs::rename(&next, &self.0).unwrap();

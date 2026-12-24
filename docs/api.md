@@ -395,7 +395,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system or, [on macOS](#macos), isotape ended it for its memory. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
-  `alone: true` says that it was this program or the operating system.
+  `alone: true` says that it was no other program.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
   Repeat it only if they can bear a second call, and only once: a program that crashes its process does so
   every time.
@@ -862,6 +862,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
   process fails to start, as on Linux. isotape has to try that ahead here, because Node would close its connection to the
   starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it,
   and all worker processes of that `Isotape` end: their runs resolve `'lost'`, and the reason names the limit.
+  With Node's `--permission`, let your service read `/dev/null`: isotape tries with that file, and no process starts without.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
