@@ -586,8 +586,8 @@ mod tests {
             // SAFETY: it is no state.
             unsafe { objects.take(id, &ToWorker::Text(Str::OneByte(&text)), &text) }.unwrap();
         }
-        // `undefined`.
-        let body = Arc::new(vec![0]);
+        // The name of the module, and `undefined`.
+        let body = Arc::new(vec![b'x', 0]);
         let start = Start {
             tenant: 1,
             environment: None,
@@ -601,9 +601,9 @@ mod tests {
             value_bytes: 100,
             host_calls: 1,
             code: 1,
-            modules: vec![(Str::OneByte(b"x"), 2)],
+            modules: vec![(Str::OneByte(&body[..1]), 2)],
             host: Vec::new(),
-            input: protocol::EncodedValue::at(&body, 0),
+            input: protocol::EncodedValue::at(&body, 1),
         };
         let used = || isotape_core::counts().forms_used;
         let before = used();
