@@ -535,7 +535,12 @@ impl Share {
 
     /// See [`Refusal::is_last_try`].
     pub(crate) fn is_last_try(&self) -> bool {
-        self.refusal.is_last_try()
+        let is_last = self.refusal.is_last_try();
+        if is_last {
+            // V8 may find a place in the pages it has then, and not ask again. The next request has tries of its own.
+            self.interrupt(count_now, ptr::null_mut());
+        }
+        is_last
     }
 
     /// V8 cannot make an object and is about to collect garbage for it a last time. Whether that is because the
@@ -1135,6 +1140,7 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
     let Some(share) = (unsafe { INSIDE.get().as_ref() }) else {
         return;
     };
+    share.refusal.last_try_is_over();
     let before = share.charged.get();
     share.measure(&mut isolate);
     let is_held = share.hold(0);
@@ -1485,6 +1491,29 @@ mod tests {
         assert!(!program.is_full(56 * MIB));
         assert!(program.may_open(200 * MIB));
         assert!(program.account.is_over());
+    }
+
+    /// V8 may find a place in the pages it has after its last collection, and not ask us again.
+    #[test]
+    fn a_last_try_that_never_comes_stops_nobody_later() {
+        if !is_alone("heap::tests::a_last_try_that_never_comes_stops_nobody_later") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let share = share(64 * MIB, Held::default());
+        let _inside = share.enter();
+        share.run(&isolate);
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, v8::ContextOptions::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let source = v8::String::new(scope, "for (let i = 0; i < 1000; i++);").unwrap();
+        let script = v8::Script::compile(scope, source, None).unwrap();
+        // From here on V8 asks for nothing. A piece that it got would end the last try too.
+        share.refusal.refused();
+        assert!(share.is_last_try());
+        assert!(share.refusal.is_last());
+        script.run(scope).unwrap();
+        assert!(!share.refusal.is_last());
     }
 
     /// V8 also announces its end for what does not come here, such as machine code. The next piece has its own tries.
