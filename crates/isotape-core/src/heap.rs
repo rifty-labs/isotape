@@ -856,8 +856,7 @@ fn open_or_promised(steps: u64) -> usize {
 ///
 /// **Ends.** The upper bits of the last step of an object that was cut short say how many steps V8 has closed right behind
 /// it. They count as open and are charged to the program until V8 closes this step too. Others can use them, but nobody
-/// finds room there for a large object. If that cost nothing, a program could make many large arrays, cut each short and
-/// keep it, and so take the whole range with a small heap.
+/// finds room there for a large object. If they did not count, a program could take more of the range than its share.
 ///
 /// V8 closes the end of an object and a whole one in the same way. We tell them apart by the mark of the first step, and
 /// that is right only as long as no object grows where it is: `--no-resize-large-object`. What the program itself puts
