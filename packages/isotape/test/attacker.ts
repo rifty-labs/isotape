@@ -136,7 +136,8 @@ const attacks: Record<string, () => void> = {
     onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), true));
     on(Kind.cancel, (run) => {
       if (run === 2) send(Kind.back, 1);
-      ended(run, Uint8Array.of(3));
+      // Apart, so that what the first message changes shows.
+      setTimeout(ended, 20, run, Uint8Array.of(3));
     });
   },
   /** Is worn out, and goes on with its run. A cancelled one makes it leave. */
