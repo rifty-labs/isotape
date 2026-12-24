@@ -241,7 +241,11 @@ for (const maxProcesses of [64, 1]) {
     const neighbours = await Promise.all(["a", "b"].map((tenant) => wasteful(run, tenant)));
     assert.equal(workers().length, 1);
     const started = starts(t);
-    assert.equal((await run("c", { limits: { heapMiB: 500 } })).status, "ok");
+    // Its input goes along, however long it is.
+    const input = new Uint8Array(3 << 20).map((_, i) => i * 7);
+    const result = await run("c", { input, limits: { heapMiB: 500 } });
+    assert.ok(result.status === "ok");
+    assert.deepEqual(result.value, input);
     // The one of the neighbours, and then a new one.
     assert.deepEqual(started.tenants, ["c", "c"]);
     assert.deepEqual([...started.processes].map(({ isForOne }) => isForOne), [false, maxProcesses === 1]);

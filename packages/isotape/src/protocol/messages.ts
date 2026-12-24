@@ -75,7 +75,7 @@ export interface Start {
   /** Modules it may import: exact name, and the id of the text. */
   readonly modules: readonly (readonly [name: string, text: number])[];
   readonly environment?: number | undefined;
-  /** Of `encodeInput`. */
+  /** The body of what `encodeInput` gave. */
   readonly input: Uint8Array;
   /** Names of the host functions. A call refers to one by its place here. */
   readonly host: readonly string[];

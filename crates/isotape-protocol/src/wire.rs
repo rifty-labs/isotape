@@ -161,6 +161,31 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 
+    /// Where the content of a long `Uint8Array` lies in the file, and its length.
+    pub fn bytes_in_file(&mut self) -> Result<(u32, u32), Violation> {
+        let (at, length) = (self.u32()?, self.u32()?);
+        if (length as usize) < ALIGNED_FROM || !(at as usize).is_multiple_of(ALIGNMENT) {
+            return Err(Violation::BadField);
+        }
+        // What follows stands as if the content were here, so that the writer can put it here without moving the rest
+        // off its even offsets.
+        while !(self.position as u32)
+            .wrapping_sub(length)
+            .is_multiple_of(ALIGNMENT as u32)
+        {
+            if self.u8()? != 0 {
+                return Err(Violation::BadField);
+            }
+        }
+        Ok((at, length))
+    }
+
+    fn u32(&mut self) -> Result<u32, Violation> {
+        let mut bytes = [0; 4];
+        bytes.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(bytes))
+    }
+
     pub fn string(&mut self) -> Result<Str<'a>, Violation> {
         let head = self.varint()? as usize;
         if head / 2 > MAX_STRING_UNITS {

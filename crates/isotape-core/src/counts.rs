@@ -25,8 +25,9 @@ pub struct Counts {
     /// How often a program that goes on was handed answers of host functions. It is woken once each time,
     /// for one answer as for many.
     pub answers_handed: u32,
-    /// `Uint8Array`s of 64 KiB or more that were copied out of a message. One that is nearly all of its
-    /// message is not: see [`Input::in_place`](crate::Input::in_place).
+    /// `Uint8Array`s of 64 KiB or more that were copied out of a message or out of a
+    /// [`BytesFile`](crate::BytesFile). One that is nearly all of its message is not: see
+    /// [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
     /// How often a run waited for memory that nobody needed any more, until its time for that was up, and was sent
     /// away. V8 asks nobody then, it is only late.

@@ -830,12 +830,15 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 #[cfg(test)]
 pub(crate) mod tests {
     use std::hint::black_box;
-    use std::sync::{Mutex, mpsc};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileExt;
+    use std::sync::{Barrier, Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
     use crate::allocator::Budget;
     use crate::codec::Maker;
+    use crate::file::BytesFile;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
     use crate::{Limits, sys};
@@ -1028,12 +1031,20 @@ pub(crate) mod tests {
     fn with_6_mib_left<R: Send + 'static>(
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
+        in_a_run(|| take(250 << 20), body)
+    }
+
+    /// In the context of a run that has no program yet. `before` comes when it has its isolate.
+    fn in_a_run<R: Send + 'static>(
+        before: impl FnOnce() + Send + 'static,
+        body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
+    ) -> R {
         let (sender, receiver) = mpsc::channel();
         on_a_thread(move |running| {
             let program = Program::new("");
             let share = running.share().unwrap();
             let mut isolate = RunIsolate::new(&program, running.clone(), share);
-            take(250 << 20);
+            before();
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
@@ -1131,6 +1142,7 @@ pub(crate) mod tests {
                     control,
                     shared_bytes,
                     in_place: None,
+                    file: None,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
@@ -1140,6 +1152,75 @@ pub(crate) mod tests {
             scope.set_slot(Modules::new(&modules, None));
             !control.memory.is_over()
         }));
+    }
+
+    /// A run is stopped while its long bytes are copied, and at once the bytes of another are written to its place, as the
+    /// service may do when the end is said and the thread is late. Sooner and later in the copy.
+    #[test]
+    fn a_late_thread_makes_nothing_of_the_bytes_of_another_run() {
+        const LEN: usize = 8 << 20;
+        const ROUNDS: u32 = 24;
+        engine::start(engine::abort);
+        let path = std::env::temp_dir().join(format!("isotape-late-{}", std::process::id()));
+        std::fs::write(&path, vec![1; LEN]).unwrap();
+        let writer = std::fs::File::options().write(true).open(&path).unwrap();
+        let file = BytesFile::map(std::fs::File::open(&path).unwrap().as_fd()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        // How long it took, and the array, or none if it was dropped. `stop` is called on another thread when the copy is
+        // about to begin.
+        let read = |stop: Box<dyn FnOnce(&Control) + Send>| {
+            let file = file.clone();
+            in_a_run(
+                || {},
+                move |scope, control| {
+                    let message = [&[13, 0, 0, 0, 0][..], &(LEN as u32).to_le_bytes(), &[0; 7]];
+                    let message = message.concat();
+                    let begins = Barrier::new(2);
+                    std::thread::scope(|threads| {
+                        threads.spawn(|| {
+                            begins.wait();
+                            stop(control);
+                        });
+                        let mut maker = Maker {
+                            scope,
+                            control,
+                            shared_bytes: &SharedBytesById::default(),
+                            in_place: None,
+                            file: Some(&file),
+                        };
+                        begins.wait();
+                        let value = isotape_protocol::EncodedValue::at(&message, 0);
+                        let began = Instant::now();
+                        let array = value.read(&mut maker);
+                        let took = began.elapsed();
+                        let bytes = array.ok().map(|array| {
+                            let array = v8::Local::<v8::Uint8Array>::try_from(array).unwrap();
+                            let mut bytes = vec![0; LEN];
+                            assert_eq!(array.copy_contents(&mut bytes), LEN);
+                            bytes
+                        });
+                        (took, bytes)
+                    })
+                },
+            )
+        };
+        let (whole, bytes) = read(Box::new(|_| {}));
+        assert!(bytes.is_some_and(|bytes| bytes.iter().all(|&byte| byte == 1)));
+        for round in 0..ROUNDS {
+            writer.write_all_at(&vec![1; LEN], 0).unwrap();
+            let writer = writer.try_clone().unwrap();
+            let (_, bytes) = read(Box::new(move |control| {
+                let waited = Instant::now();
+                while waited.elapsed() < whole * round / ROUNDS {
+                    std::hint::spin_loop();
+                }
+                control.stop(Stop::Cancelled);
+                writer.write_all_at(&vec![2; LEN], 0).unwrap();
+            }));
+            // It was in time, or gets nothing. Which one is up to the machine.
+            let is_own = bytes.is_none_or(|bytes| bytes.iter().all(|&byte| byte == 1));
+            assert!(is_own, "round {round}: bytes of another run");
+        }
     }
 
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this

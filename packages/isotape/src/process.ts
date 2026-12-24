@@ -4,8 +4,9 @@ import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
+import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
+import { HEADER_BYTES } from "./protocol/wire.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
@@ -17,6 +18,12 @@ import { numberOf } from "./tenant-number.ts";
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_BYTES = 64 * 1024 * 1024;
 const TEXT_OVERHEAD = 4096;
+
+/**
+ * What the host functions of one run return goes by the pipe once it has had this much of the file: the places come free
+ * only at the end of the run, and one program must not take them all.
+ */
+const ANSWERS_IN_FILE = 64 * 1024 * 1024;
 
 /** For the input of a run, on top of its wall limit. */
 export const SEND_MS = 30_000;
@@ -189,6 +196,7 @@ export class WorkerProcess implements ChildOwner, Place {
   get state() {
     return {
       child: this.#child,
+      file: this.#child.file,
       runs: this.#runs,
       staying: this.#staying,
       tenants: this.#tenants,
@@ -281,16 +289,20 @@ export class WorkerProcess implements ChildOwner, Place {
     for (let i = texts.length; i < after.length; i++) hasAll &&= after[i]!.sent;
     let started: ReturnType<Session["start"]>;
     try {
+      const places = input.long.length === 0 ? undefined : this.#child.openFile()?.put(input.long);
+      const message = places === undefined ? input.whole() : input.named(places.map(({ at }) => at));
+      if (places !== undefined) run.places = places;
       started = this.#child.session.start({
         tenant: tenant.number,
         code: texts[0]!.id,
         modules: modules.map(([name], i) => [name, texts[i + 1]!.id] as const),
         environment: environment?.id,
         host: hostNames,
-        input,
+        input: message.subarray(HEADER_BYTES),
         limits,
       });
     } catch (error) {
+      this.#freePlaces(run);
       // It has no place here, so nothing would bound the texts of many such runs once the pipe has a part of them.
       for (const text of new Set(texts)) if (text.unsent === 0 && !text.message.sent) this.#dropText(text);
       throw error;
@@ -664,7 +676,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   #encode(run: Run, call: number, fn: number, answer: Answer): ReturnType<Session["answer"]> {
     try {
-      return this.#child.session.answer(run.id, call, answer);
+      return this.#child.session.answer(run.id, call, answer, this.#putAnswer);
     } catch (error) {
       this.#dropNamed(run);
       run.answerCannotCross(fn, error);
@@ -672,11 +684,34 @@ export class WorkerProcess implements ChildOwner, Place {
     }
   }
 
+  /** For the answer to `#answering`. */
+  readonly #putAnswer = (long: readonly Long[]): number[] | undefined => {
+    const run = this.#answering!;
+    const all = long.reduce((sum, { length }) => sum + length, run.answersInFile);
+    const places = all > ANSWERS_IN_FILE ? undefined : this.#child.openFile()?.put(long);
+    if (places === undefined) return undefined;
+    run.answersInFile = all;
+    run.places.push(...places);
+    return places.map(({ at }) => at);
+  };
+
+  /** Its worker uses them no more: it has said that the run is over, or has never been sent it, or is gone. */
+  #freePlaces(run: Run): void {
+    if (run.places.length === 0) return;
+    const file = this.#child.file!;
+    // Another process may get the run, and has another file.
+    if (!run.settled) run.request.input.long.forEach((long, i) => (long.bytes = file.read(run.places[i]!)));
+    file.free(run.places);
+    run.places = [];
+    run.answersInFile = 0;
+  }
+
   /**
    * Gives up the run's place. One that is not settled goes back to the queue. `isFull`: whether those that are left may have
    * no room for another one.
    */
   #free(run: Run, isFull = false): void {
+    this.#freePlaces(run);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
     this.#isFull = isFull && !this.idle;

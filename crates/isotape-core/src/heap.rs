@@ -353,11 +353,11 @@ impl Claim {
                 if !heap.has_ended(|turn| turn <= self.turn) && heap.has_running() {
                     let now = Instant::now();
                     let until = *until.get_or_insert(now + FREED_WITHIN);
-                    let is_up = until <= now;
                     // What programs have beyond their shares they may keep.
-                    if is_up || !has_share && !heap.has_ended(|_| true) {
+                    let is_hopeless = !has_share && !heap.has_ended(|_| true);
+                    if is_hopeless || until <= now {
                         self.is_no_longer_awaited(&mut heap);
-                        if is_up {
+                        if !is_hopeless {
                             counts::waited_in_vain();
                         }
                         return Err(Refused::NoRoom);

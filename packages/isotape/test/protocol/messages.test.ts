@@ -56,7 +56,7 @@ function write(message: (typeof vectors.toWorker)[number]["message"]): Buffer {
     case "hello":
       return body(writeHello);
     case "start":
-      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes)]);
+      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes).whole().subarray(HEADER_BYTES)]);
     case "answer": {
       const answer: Answer = {
         type: message.answer,
