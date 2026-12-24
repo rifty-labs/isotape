@@ -49,8 +49,8 @@ export interface Tools {
   readonly node: string;
   /** The baseline of `bench/`. */
   readonly bench: string;
-  /** Starts the service in `graalvm/`: a program and its arguments. */
-  readonly java: readonly [string, ...string[]];
+  /** Starts the service in `graalvm/`: a program and its arguments. Not there if GraalVM takes no part. */
+  readonly java?: readonly [string, ...string[]];
 }
 
 /** Nothing of your shell gets to a candidate, a compiler or the package manager, but what they need to start. */
@@ -81,6 +81,11 @@ export async function setUp(afresh: boolean): Promise<Tools> {
   ]);
   const node = join(nodeFolder!, "bin/node");
   installPackages(node, afresh);
+  return { node, bench: buildIsotape(afresh), java: javaService(jdk!, jars) };
+}
+
+/** Isotape's worker and the baseline of `bench/`, whose path it gives. */
+export function buildIsotape(afresh: boolean): string {
   refuseCargoSettings();
   const cargo = (...args: string[]) =>
     execFileSync("cargo", args, { cwd: ROOT, env: environment({ RUSTY_V8_ARCHIVE_SHA256: V8_SHA256 }), stdio: "inherit" });
@@ -88,7 +93,7 @@ export async function setUp(afresh: boolean): Promise<Tools> {
   // its download only when it is built.
   if (afresh) cargo("clean", "--locked", "--release", "--workspace", "-p", "v8");
   cargo("build", "--locked", "--release", "-p", "isotape-worker", "-p", "isotape-bench");
-  return { node, bench: join(ROOT, "target/release/isotape-bench"), java: javaService(jdk!, jars) };
+  return join(ROOT, "target/release/isotape-bench");
 }
 
 /** As `bench/` does: they can change the build, or put it elsewhere, and an older one would be measured as this commit's. */
@@ -137,7 +142,7 @@ async function jar(path: string, sha256: string): Promise<string> {
 }
 
 /** Compiles `graalvm/Service.java`. GraalVM's guide recommends the module path. */
-function javaService(jdk: string, jars: readonly string[]): Tools["java"] {
+function javaService(jdk: string, jars: readonly string[]): [string, ...string[]] {
   const modules = ["-p", jars.join(":"), "--add-modules", "org.graalvm.polyglot,com.google.gson"];
   const classes = join(CACHE, "graalvm-service");
   execFileSync(join(jdk, "bin/javac"), [...modules, "-nowarn", "-d", classes, join(HERE, "graalvm/Service.java")], {

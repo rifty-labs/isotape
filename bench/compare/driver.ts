@@ -54,7 +54,7 @@ class Service {
   static of(tools: Tools, side: Side, ...flags: string[]): Service {
     const node = [tools.node, ...side.flags, ...flags, join(HERE, "service.ts"), side.candidate!];
     const java = side.candidate === "graalvm";
-    const service = new Service("prlimit", ["--core=0", "setpriv", "--pdeathsig", "KILL", ...(java ? tools.java : node)]);
+    const service = new Service("prlimit", ["--core=0", "setpriv", "--pdeathsig", "KILL", ...(java ? tools.java! : node)]);
     // The one in Java has no `work.ts`.
     if (java) service.#write({ heapMib: HEAP_MIB, small: SMALL, waiting: WAITING });
     return service;
@@ -112,7 +112,7 @@ export const median = (values: readonly number[]) => quantile(values, 0.5);
 
 const NO_SERVICE = { none: "the baseline has no service" };
 
-const speedMeasure = (speed: Speed): Measure => ({
+export const speedMeasure = (speed: Speed): Measure => ({
   title: speed.title,
   figures: { time: "ms", busy: "ms", stop: "ms" },
   async take(tools, side, short) {

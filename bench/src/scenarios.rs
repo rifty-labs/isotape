@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scenario {
     /// A short name for the command line.
     pub id: String,
@@ -28,6 +29,7 @@ pub struct Scenario {
 /// engine compares every result, outside the measured time. The source and the JSON are ASCII, so
 /// that no engine needs more than one way to write or read them.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Program {
     pub source: String,
     pub result: Value,
@@ -52,6 +54,7 @@ pub enum Measure {
 /// Stored once per process, `len` bytes for each `Uint8Array` a program finds: those of the first are
 /// all 1, of the second 2, and so on. The program may write to them, and no other run sees that.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SharedBytes {
     pub len: usize,
 }

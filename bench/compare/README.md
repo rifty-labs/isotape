@@ -32,6 +32,7 @@ run it on a machine that must not stop.
 ```sh
 node bench/compare/compare.ts check        # everything once, right results or an error, no figures
 node bench/compare/compare.ts check deno   # the same for candidates/deno.ts alone
+node bench/compare/compare.ts own          # only isotape and bare V8, no hostile programs; in the CI of every PR
 node bench/compare/compare.ts show FILE    # print a result again
 ```
 

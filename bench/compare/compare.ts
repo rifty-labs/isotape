@@ -3,9 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cpus, release } from "node:os";
 import { join } from "node:path";
-import { attack, type Cell, type Damage, measures, place, type Place, Places, reached } from "./driver.ts";
+import { attack, type Cell, type Damage, measures, place, type Place, Places, reached, speedMeasure } from "./driver.ts";
 import { show } from "./report.ts";
-import { emptyTemporary, HERE, ROOT, setUp } from "./setup.ts";
+import { buildIsotape, emptyTemporary, HERE, ROOT, setUp } from "./setup.ts";
 import { NOTHING, type Side, sides as sidesOf } from "./sides.ts";
 import { ATTACKS, SPEEDS } from "./work.ts";
 
@@ -14,6 +14,7 @@ const USAGE = `What isotape and others cost, and what each protects from. See be
 usage: node bench/compare/compare.ts             measure everything and write a result
        node bench/compare/compare.ts check       run everything once and check the results, no figures
        node bench/compare/compare.ts check NAME… the same for these alone; the names are the files in candidates/
+       node bench/compare/compare.ts own         run only isotape and bare V8, without the others and hostile programs
        node bench/compare/compare.ts show FILE   print a result again`;
 
 /** A result, as it is in the file. */
@@ -107,6 +108,20 @@ async function check(only: readonly string[]): Promise<void> {
   }
   console.log("\nEverything ran, and every result of the first table was right.");
   console.log("What the hostile programs did stands above. The harness knows the words they were stopped with. The rest is for you to judge.");
+}
+
+/**
+ * For every pull request: whether the harness still fits isotape and the baseline of `bench/`, which it asks in the words
+ * of `bench/src/scenarios.rs`. With the Node that runs this, so that nothing has to be downloaded.
+ */
+async function own(): Promise<void> {
+  const tools = { node: process.execPath, bench: buildIsotape(false) };
+  emptyTemporary();
+  const sides = sidesOf("").filter(({ candidate }) => candidate === undefined || candidate.startsWith("isotape"));
+  const lines = SPEEDS.filter(({ pauseMs }) => pauseMs === 1).map(speedMeasure);
+  const tasks = lines.flatMap((line) => sides.map((side) => () => named(line.title, side, line.take(tools, side, true))));
+  await inTurn(tasks, CHECKED_AT_ONCE);
+  console.log(`${sides.map(({ name }) => name).join(", ")}: every result was right.`);
 }
 
 /** So many services at once in a check, which looks at no time. When times are taken there is one. */
@@ -210,6 +225,7 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
 const [command, file, ...rest] = process.argv.slice(2);
 if (command === undefined) await measure();
 else if (command === "check") await check(process.argv.slice(3));
+else if (command === "own" && file === undefined) await own();
 else if (command === "show" && file !== undefined && rest.length === 0) {
   const report = JSON.parse(readFileSync(file, "utf8")) as Report;
   if (report.format !== 2) throw new Error(`${file} was written by another version of this harness. Its tables are in the .md beside it.`);
