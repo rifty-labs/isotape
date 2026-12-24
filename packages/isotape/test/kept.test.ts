@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Isotape, type PrepareOptions, type RunResult } from "isotape";
+import { stateOf } from "../src/environment.ts";
 import { Keeper } from "../src/kept.ts";
 import { readPrepareOptions } from "../src/options.ts";
 import type { Prepared } from "../src/setup.ts";
@@ -151,6 +152,22 @@ test("the next start of the service has the same environment without a setup, wh
   // Nobody else can look inside.
   assert.deepEqual([modeOf(join(cacheDirectory, "..")), modeOf(cacheDirectory), modeOf(fileIn(cacheDirectory))], ["700", "700", "600"]);
   assert.deepEqual(workers(), []);
+});
+
+// docs/protocol.md, "Heap": the service counts with it, and the worker would end if that were less than what it counts itself.
+test("what a state wastes of the heap is the same when it comes from a file", time, async (t) => {
+  const cacheDirectory = join(place(t), "cache");
+  const starts = watchStarts(t);
+  const trustedCode = "globalThis.all = Array.from({ length: 200 }, () => new Array(35_000).fill(1.5))";
+  const wasted: number[] = [];
+  for (const setups of [1, 0]) {
+    const { isotape } = open(t, { cacheDirectory });
+    const before = starts.length;
+    wasted.push(stateOf(await isotape.prepare({ trustedCode }))!.wastedMiB);
+    assert.equal(starts.length - before, setups);
+  }
+  assert.ok(wasted[0]! >= 40, `${wasted[0]} MiB`);
+  assert.equal(wasted[1], wasted[0]);
 });
 
 test("a setup that failed is not kept", time, async (t) => {

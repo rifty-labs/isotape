@@ -175,11 +175,11 @@ impl Run {
 /// limit of time, but little to do, see [`KeptText`](crate::KeptText).
 ///
 /// It also waits while programs hold more than their limits because they waste addresses, see
-/// [`Limits::heap_bytes`](crate::Limits::heap_bytes), and until there is room for what the state of its snapshot
-/// wastes. That can take until those programs end. No run that comes later takes its room.
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). That can take until those programs end. No run that comes later
+/// takes its room.
 ///
 /// It does not wait for limits: if those of the programs that run leave too little for its own, that is
-/// [`Error::NoHeapLeft`] at once.
+/// [`Error::NoHeapLeft`] at once. What the state of a snapshot wastes counts there like a part of the limit.
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {

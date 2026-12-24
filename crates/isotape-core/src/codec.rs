@@ -15,7 +15,7 @@ use isotape_protocol::{
 
 use crate::control::Control;
 use crate::counts;
-use crate::file::BytesFile;
+use crate::file::{self, BytesFile};
 use crate::heap;
 use crate::in_place::Message;
 use crate::malloc;
@@ -434,6 +434,7 @@ impl<'s> Source for Values<'_, 's, '_> {
     /// for the program.
     fn make_room(&mut self, message: &mut Vec<u8>, bytes: usize) {
         malloc::uncounted(|| message.reserve_exact(bytes));
+        file::get_in_large_pages(message.spare_capacity_mut());
     }
 }
 
