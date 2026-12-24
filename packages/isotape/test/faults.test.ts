@@ -198,6 +198,7 @@ test("a cancel is not held up by a large answer", time, async (t) => {
     },
   });
   assert.equal(result.status, "cancelled");
+  assert.deepEqual(result.hostErrors, [], "the answer itself went out, not that it could not");
   const [cancel] = cancels.mock.calls[0]!.result!.flat();
   const before = written.slice(0, written.indexOf(cancel!));
   assert.ok(written.includes(cancel!), "the worker was told");

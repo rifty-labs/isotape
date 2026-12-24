@@ -246,6 +246,7 @@ test("setups do not wait for runs, and at most `maxProcesses` of them have a pro
   });
   assert.equal(starts.length, 4);
   await Promise.all(setups);
+  assert.equal(starts.length, 7, "each setup had a process");
   assert.equal(most, 4);
   assert.deepEqual(order.toSorted(), [0, 1, 2, 3, 4]);
   for (const { end, result } of programs) {
