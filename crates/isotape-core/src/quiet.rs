@@ -112,7 +112,7 @@ pub fn look_for_quiet_every(time: Duration) {
 }
 
 fn give_back() {
-    /// V8 closed 2.8 GiB in less than half of it.
+    /// Much more than V8 needs to close all there can be. On a busy machine it may be too short, and then force helps.
     const SOON: Duration = Duration::from_secs(1);
     const OFTEN: Duration = Duration::from_millis(10);
     let before = heap::nobodys();
