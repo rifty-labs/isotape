@@ -230,7 +230,7 @@ await isotape.close();
   - Only if the program came to its own end, with a result or an error. If a limit, a cancel or a crash ended it, each
     of these calls may have started or not.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
-  host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
+  host call or work of V8's own (compiling WebAssembly) is pending.
   It does not wait for the wall limit.
 - **No default export** ends the run with status `'error'`.
 - **Unhandled errors.** An exception that leaves a callback of a timer or of `queueMicrotask`, or a
@@ -437,11 +437,11 @@ call open and wait for the time to run out. Do not bill anybody on them.
   quick. And one that was called but had not begun is named.
 - `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
   others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
-  then the same in words. `out-of-memory` is also a program
-  that took too much working memory. One that filled its heap can be behind the first and the last. No text of a program is
-  in it. If V8 found an error in itself, the line has none of these names: it says `V8 failed a check of its own` or
-  `V8 says`, and then V8's own words. And a program that broke V8 can write a line of its own, so it is cut to 300
-  characters, and any that is not plain ASCII becomes `?`.
+  then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
+  the process together, and then the program may have held little itself. One that filled its heap can be behind
+  the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
+  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. And a program that
+  broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 
 ## Limits
 

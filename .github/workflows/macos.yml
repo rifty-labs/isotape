@@ -50,6 +50,10 @@ jobs:
       - run: >
           cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin --
           -D warnings -D clippy::undocumented_unsafe_blocks
+      # The worker turns on a feature of the core that leaves out Apple's frameworks.
+      - run: >
+          cargo clippy --locked -p isotape-core -p isotape-bench --all-targets --target aarch64-apple-darwin --
+          -D warnings -D clippy::undocumented_unsafe_blocks
 
   test:
     strategy:
