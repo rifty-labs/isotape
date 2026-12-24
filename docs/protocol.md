@@ -218,27 +218,28 @@ Every order has its answer, and that to an order to kill waits until the pipes o
 missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
-**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a
-line each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends
-the service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the
-way one Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are
-Node's own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could
-not take one, for want of descriptors, the worker is killed. On macOS Node closes the whole socket then, and the starter
-ends, with all workers. So the service tries there before a start whether it can open
-as many files as pipes are on their way, and 8 more. For many starts in one turn of its event loop it does so a few
-times, not for each.
+**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line
+each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends the
+service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the way one
+Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are Node's
+own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could not take
+one, for want of descriptors, the worker is killed. On macOS Node closes the whole socket then, and the starter ends,
+with all workers. So the service opens a file there for each of the three pipes before a start, to keep their place, and
+tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
-`"memory":bytes` too if the starter killed the worker for having that much.
+`"memory":bytes` too if the starter killed the worker for having that much. If macOS does not say what a worker has, the
+starter ends with an error, and its workers with it.
 
 **Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
 (`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
-system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found one
-with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at: with 64
-MiB of shared bytes that 1, 4 and 12 runs only read, a worker seems to have 143, 337 and 858 MiB. On GitHub's Macs with 14
-GiB the level rose when one process really held 7 to 8 GiB. Of `ri_phys_footprint` and
-`ri_resident_size` the larger one counts: a process can take pages out of the first and go on using them
-(`MADV_FREE_REUSABLE`), and the second has no compressed ones. Neither has memory that a process has sent to itself in a Mach
+system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
+one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
+with 64 MiB of shared bytes that 1, 4 and 12 runs only read, a worker seems to have 143, 337 and 858 MiB. On GitHub's
+Macs with 14 GiB the level rose when one process really held 7 to 8 GiB. Of `ri_phys_footprint` and `ri_resident_size`
+the larger one counts: a process can take pages out of the first and go on using them (`MADV_FREE_REUSABLE`), and the
+second has no compressed ones. So one that has much of both kinds can hold up to twice what counts, by the kernel's
+source; the sum of the two would count most pages twice. Neither has memory that a process has sent to itself in a Mach
 message and not received (#101). While the service stands still and has not read what the starter said about many
 starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.

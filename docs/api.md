@@ -813,10 +813,12 @@ next `input`.
   counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
   have more than 16 GiB. As long as the machine has enough, nothing happens. When it is full, of this process or of
   something else, such a process is ended, and in `'shared-process'` every tenant's runs in it resolve `'lost'`. So if one
-  tenant's runs may take that much together, it can do this to all others again and again. If that must not happen, set
-  `maxRuns`, `maxRunsPerTenant` and the limits such that all runs of a process stay well below half. Add up for each run its
-  `heapMiB`, its `buffersMiB` and the `byteLength` of each handle it uses, and each handle once more for the process. Leave
-  room for the rest of what a process takes, see [memory to plan for](#isotape).
+  tenant's runs may take that much together, it can do this to all others again and again. Lower `maxRuns`,
+  `maxRunsPerTenant` and the limits to make it rare. As an estimate, add up for each run its `heapMiB`, its `buffersMiB` and
+  the `byteLength` of each handle it uses, each handle once more for the process, and the rest of what a process takes, see
+  [memory to plan for](#isotape). That is no guarantee: buffers that a program has let go can leave memory behind that no
+  limit counts yet, several times its limits ([#57](https://github.com/rifty-labs/isotape/issues/57)). If no tenant may
+  cost the others their runs in this way, use the default placement.
 - One small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.

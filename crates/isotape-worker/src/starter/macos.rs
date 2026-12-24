@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, c_int};
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,8 +19,10 @@ pub fn most_memory() -> Option<u64> {
         end("macOS does not say how much memory the machine has");
     };
     // Or no worker would have a bound, and nobody would hear of it.
-    if memory_of(std::process::id()).is_none() {
-        end("macOS does not say how much memory a process has");
+    if let Err(error) = memory_of(std::process::id()) {
+        end(&format!(
+            "macOS does not say how much memory a process has: {error}"
+        ));
     }
     if number::<c_int>(LEVEL).is_none() {
         end("macOS does not say whether it is short of memory");
@@ -56,18 +59,21 @@ fn number<T: Copy + Default>(name: &CStr) -> Option<T> {
     (result == 0 && size == size_of::<T>()).then_some(value)
 }
 
-/// The bytes a process has. None if there is no such process.
+/// The bytes a process has. One that has ended and was not looked at still has some.
 ///
 /// Of two numbers the larger one. The first is that of the Activity Monitor, with compressed pages. A process can take
 /// pages out of it, and still use them, by saying that it needs them no more (`MADV_FREE_REUSABLE`). The second counts
-/// those too, but no compressed ones. Neither has what a process has sent to itself in a Mach message and not received.
+/// those too, but no compressed ones: no test here shows that, it would have to fill the machine. Neither has what a process has sent to itself in a Mach message and not received.
 /// And both count a page once for each place it is mapped at, such as shared bytes once for each run that reads them.
-pub fn memory_of(process: u32) -> Option<u64> {
+pub fn memory_of(process: u32) -> io::Result<u64> {
     // SAFETY: all zeros is a valid value, and with this flavor the kernel writes at most its size.
     unsafe {
         let mut about: libc::rusage_info_v0 = std::mem::zeroed();
         let into = (&raw mut about).cast();
         let result = libc::proc_pid_rusage(process as c_int, libc::RUSAGE_INFO_V0, into);
-        (result == 0).then_some(about.ri_phys_footprint.max(about.ri_resident_size))
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(about.ri_phys_footprint.max(about.ri_resident_size))
     }
 }

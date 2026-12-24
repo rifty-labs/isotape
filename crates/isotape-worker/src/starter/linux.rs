@@ -1,5 +1,6 @@
 //! What the starter asks this system about a worker, and about its memory. On Linux nothing yet.
 
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ pub fn is_short_of_memory(_: Option<&Path>) -> bool {
     false
 }
 
-/// The bytes a process has. None if there is no such process.
-pub fn memory_of(_: u32) -> Option<u64> {
-    None
+/// The bytes a process has.
+pub fn memory_of(_: u32) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
 }

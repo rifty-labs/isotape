@@ -175,7 +175,7 @@ impl Starter {
                 self.look()?;
             }
             if self.looks_again_in() == Some(Duration::ZERO) {
-                self.look_at_memory();
+                self.look_at_memory()?;
             }
         }
     }
@@ -189,14 +189,22 @@ impl Starter {
     /// Kills those that have too much while the machine is short of memory. This is for one that a program has taken over,
     /// so that it cannot take the machine down. Much alone is no reason: the system counts shared bytes again for each run
     /// that reads them, so honest programs can seem to have more than there is.
-    fn look_at_memory(&mut self) {
+    fn look_at_memory(&mut self) -> Result<(), String> {
         self.looked = Instant::now();
         for (&number, worker) in &mut self.workers {
             if self.out_of_control.contains_key(&number) {
                 continue;
             }
-            let Some(bytes) = system::memory_of(worker.id()) else {
-                continue;
+            let bytes = match system::memory_of(worker.id()) {
+                Ok(bytes) => bytes,
+                // It is about to end.
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                // Or it would have no bound, and nobody would hear of it.
+                Err(error) => {
+                    return Err(format!(
+                        "the system does not say how much memory a worker has: {error}"
+                    ));
+                }
             };
             if self.most_memory.is_some_and(|most| bytes > most)
                 && system::is_short_of_memory(self.level.as_deref())
@@ -205,6 +213,7 @@ impl Starter {
                 self.out_of_control.insert(number, bytes);
             }
         }
+        Ok(())
     }
 
     fn obey(&mut self, what: u32, number: u32) -> Result<(), String> {
@@ -292,9 +301,11 @@ impl Starter {
             self.workers.remove(&number);
             let or_null = |code: Option<i32>| code.map_or("null".into(), |code| code.to_string());
             let (code, signal) = (or_null(status.code()), or_null(status.signal()));
+            // One that had ended by itself before it was killed did not end for that.
+            let was_killed = status.signal() == Some(libc::SIGKILL);
             let memory = match self.out_of_control.remove(&number) {
-                Some(bytes) => format!(r#","memory":{bytes}"#),
-                None => String::new(),
+                Some(bytes) if was_killed => format!(r#","memory":{bytes}"#),
+                _ => String::new(),
             };
             self.tell(
                 &format!(r#"{{"ended":{number},"code":{code},"signal":{signal}{memory}}}"#),

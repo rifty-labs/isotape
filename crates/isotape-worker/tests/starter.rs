@@ -15,7 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "macos")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -608,26 +608,50 @@ fn a_worker_gets_nothing_of_the_environment_of_the_service() {
     fs::remove_file(script).unwrap();
 }
 
+/// Stands in for the system's level: a pipe with a name, a new one for each time the starter asks.
+#[cfg(target_os = "macos")]
+struct Level(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Level {
+    fn new(name: &str) -> Self {
+        let file = std::env::temp_dir().join(format!("isotape-{name}-{}", std::process::id()));
+        Self::pipe_at(&file);
+        Self(file)
+    }
+
+    fn file(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+
+    /// Waits until the starter asks, which it does when it has found a worker with too much.
+    fn says(&self, text: &str) {
+        let mut asked = fs::OpenOptions::new().write(true).open(&self.0).unwrap();
+        let next = self.0.with_extension("next");
+        Self::pipe_at(&next);
+        fs::rename(&next, &self.0).unwrap();
+        asked.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn pipe_at(path: &Path) {
+        let name = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: the name ends in zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Level {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// As one that a program has taken over: the limits of programs hold in the worker, and this one has none.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_worker_with_too_much_memory_is_ended_when_the_machine_is_short_of_it_and_no_other() {
-    // What stands in for the system's level is a pipe with a name, a new one for each time the starter asks.
-    let level = std::env::temp_dir().join(format!("isotape-level-{}", std::process::id()));
-    let next = level.with_extension("next");
-    let pipe_at = |path: &Path| {
-        let name = CString::new(path.to_str().unwrap()).unwrap();
-        // SAFETY: the name ends in zero.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    };
-    pipe_at(&level);
-    let says = |text: &str| {
-        // Waits until the starter asks, which it does when it has found a worker with too much.
-        let mut asked = fs::OpenOptions::new().write(true).open(&level).unwrap();
-        pipe_at(&next);
-        fs::rename(&next, &level).unwrap();
-        asked.write_all(text.as_bytes()).unwrap();
-    };
+    let level = Level::new("too-much");
     // They end by themselves if nobody ends them. The second never shows more than 100 MiB at once to who only looks at
     // `phys_footprint`: it says of each piece that it needs it no more, and goes on using it.
     let plain = "exec /bin/dd if=/dev/zero of=/dev/null bs=200m count=1000";
@@ -645,16 +669,16 @@ time.sleep(10)
 '"#;
     for (name, takes) in [("takes-memory", plain), ("hides-memory", hides)] {
         let script = script(name, &format!("read line\n{takes}"));
-        let mut starter = Starter::with(&script, &["180", level.to_str().unwrap()]);
+        let mut starter = Starter::with(&script, &["180", level.file()]);
         let stays = starter.start(1);
         // The first one has little, and is left alone at each level.
         for (number, short) in [(2, "2"), (3, "4")] {
             let mut worker = starter.start(number);
             worker.waiting("stdin").write_all(b"now\n").unwrap();
             // Too much, and enough for all. It looks again, so it did not end the worker the first time.
-            says("1");
-            says("1");
-            says(short);
+            level.says("1");
+            level.says("1");
+            level.says(short);
             let line = starter.line();
             let bytes = line
                 .strip_prefix(&format!(
@@ -670,7 +694,34 @@ time.sleep(10)
         assert!(!matches!(stays.state(), None | Some('Z')));
         fs::remove_file(script).unwrap();
     }
-    fs::remove_file(level).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_worker_that_had_ended_by_itself_did_not_end_for_its_memory() {
+    let level = Level::new("over");
+    let script = script("ends-by-itself", "read line\nexit 7");
+    // Any memory is too much.
+    let mut starter = Starter::with(&script, &["0", level.file()]);
+    starter.order(START, 1);
+    let id = starter.id(1);
+    // As long as nobody says that they have arrived, the starter does not look how it ended.
+    let pipes = ["stdin", "stdout", "stderr"].map(|name| (name.into(), starter.pipe(1, name)));
+    let mut worker = Worker {
+        id,
+        pipes: pipes.into(),
+    };
+    level.says("1");
+    worker.waiting("stdin").write_all(b"now\n").unwrap();
+    worker.wait_for_end();
+    // It may have asked for this one before the end, but not for the next.
+    level.says("1");
+    level.says("2");
+    for _ in 0..3 {
+        starter.answer("NODE_HANDLE_ACK");
+    }
+    assert_eq!(starter.line(), r#"{"ended":1,"code":7,"signal":null}"#);
+    fs::remove_file(script).unwrap();
 }
 
 #[cfg(target_os = "macos")]
