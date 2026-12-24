@@ -75,7 +75,17 @@ impl Calls {
         }
     }
 
-    /// The program waits, or has gone on for too long. Sends what is held; the next call begins anew.
+    /// [`Late`] looks. If the program has waited meanwhile, nothing is left to send, and what it calls
+    /// now stays together.
+    fn late(&self) {
+        let mut held = self.held();
+        held.is_watched = false;
+        if !held.calls.is_empty() {
+            self.let_go_of(&mut held);
+        }
+    }
+
+    /// The program waits. Sends what is held; the next call begins anew.
     pub fn let_go(&self) {
         self.let_go_of(&mut self.held());
     }
@@ -185,9 +195,7 @@ impl Late {
             drop(watched);
             thread::sleep(HOLD_AT_MOST);
             for calls in these {
-                let mut held = calls.held();
-                held.is_watched = false;
-                calls.let_go_of(&mut held);
+                calls.late();
             }
             watched = self.lock();
         }
@@ -284,6 +292,23 @@ mod tests {
         (104..=106).for_each(call);
         line.waits();
         assert!(writes(&mut pipe).is_empty(), "nothing comes after the end");
+    }
+
+    /// The look that calls before a wait asked for can come in the middle of those after it.
+    #[test]
+    fn a_look_that_finds_nothing_splits_nothing() {
+        let (worker, mut pipe) = worker();
+        let line = Line(Arc::new(Calls::new(worker, RUN)));
+        let call = |number: u8| line.call(number.into(), &mut vec![number]);
+        (1..=2).for_each(call);
+        line.waits();
+        call(3);
+        assert_eq!(writes(&mut pipe).len(), 3, "each of them at once");
+        line.0.late();
+        (4..=5).for_each(call);
+        line.0.late();
+        let together = vec![(Kind::Call as u16, 4), (Kind::Call as u16, 5)];
+        assert_eq!(writes(&mut pipe), [together]);
     }
 
     /// The thread of a run that was given up may still call, and what went along with the end is not

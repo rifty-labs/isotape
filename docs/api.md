@@ -199,8 +199,9 @@ await isotape.close();
   there fails: `import` ends the run with status `'error'`, `import()` rejects.
 - **Every run evaluates the module again.** Nothing at its top level survives from an earlier run.
 - **The run ends when the result is there.** Timers and promises still pending are dropped. A host
-  call nobody awaited may have started in your service or not, and its answer is dropped. A program that
-  needs a call to finish awaits it.
+  call nobody awaited may have started in your service or not, and its answer is dropped. Of several made right
+  before the end, usually only the first starts. So a program awaits every call that matters, also one that only
+  writes a log.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
   host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
   It does not wait for the wall limit.
@@ -906,13 +907,15 @@ also compiles one short script of isotape's.
 | the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them. Small ones made together take two writes, or one more for each 64 KiB; those over `hostCalls` are sent later | its argument and its answer, as above |
+| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
+In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
+together, and so is a small end of the run right after them.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 
