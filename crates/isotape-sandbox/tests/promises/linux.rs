@@ -1551,6 +1551,8 @@ fn starter(_: &[String]) {
 
 fn started(_: &[String]) {
     let none = u64::MAX;
+    // The system numbers processes below 2^22.
+    let no_group = -(1_i64 << 23);
     // The arguments would end in another error, if the call went through.
     let refused = [
         (libc::SYS_socket, [1, 1, 0, 0, 0, 0]),
@@ -1586,11 +1588,11 @@ fn started(_: &[String]) {
         (libc::SYS_setresuid, [none; 6]),
         (libc::SYS_keyctl, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_bpf, [none, 0, 0, 0, 0, 0]),
-        // Signals to a group and to all, and another one than SIGKILL.
+        // Another signal than SIGKILL, and one to a group. Never -1 here, which is every process of this user: if the
+        // filter had a mistake, the test would end them all. No group has this number.
         (libc::SYS_kill, [0, 0, 0, 0, 0, 0]),
-        (libc::SYS_kill, [none, 9, 0, 0, 0, 0]),
-        (libc::SYS_kill, [(-7_i64) as u64, 9, 0, 0, 0, 0]),
-        (libc::SYS_kill, [0xffff_fff9, 9, 0, 0, 0, 0]),
+        (libc::SYS_kill, [no_group as u64, 9, 0, 0, 0, 0]),
+        (libc::SYS_kill, [u64::from(no_group as u32), 9, 0, 0, 0, 0]),
         // The limits of another process.
         (libc::SYS_prlimit64, [none, 7, 0, 0, 0, 0]),
         // The first call of the third table, which is `read`.
