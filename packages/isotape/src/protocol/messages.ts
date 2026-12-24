@@ -89,7 +89,7 @@ export interface ProgramError {
   readonly code?: string | number;
 }
 
-const limitNames = ["memory", "cpu", "wall", "value"] as const;
+const limitNames = ["memory", "cpu", "wall", "value", "process-memory"] as const;
 
 export type Outcome =
   | { readonly type: "ok"; readonly value: unknown }
@@ -160,7 +160,7 @@ export function writeStart(writer: Writer, start: Start): void {
   }
   writer.varint(start.host.length);
   for (const name of start.host) writer.string(name);
-  writer.even();
+  writer.align();
 }
 
 function writeSetupLimits(writer: Writer, limits: SetupLimits): void {

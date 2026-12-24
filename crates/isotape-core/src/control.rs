@@ -279,6 +279,11 @@ impl Control {
         if !matches!(state.phase, Phase::Running) {
             return false;
         }
+        // Whoever finds no room takes it for the program's own fault. Its account may have said before that it is not.
+        let why = match why {
+            Stop::Limit(Limit::Memory) => Stop::Limit(self.memory.limit().unwrap_or(Limit::Memory)),
+            why => why,
+        };
         // Before the start nobody watches it.
         let worked = state.started.map(|started| self.worked(started.clock));
         let worked = worked.unwrap_or_default();
@@ -373,8 +378,8 @@ impl Control {
         let over = started.at + self.wall_time;
         // One thread cannot use more processor time than time passes.
         let cpu_left = self.cpu_time.saturating_sub(started.cpu());
-        let limit = if self.memory.is_over() {
-            Limit::Memory
+        let limit = if let Some(limit) = self.memory.limit() {
+            limit
         } else if now >= over {
             Limit::Wall
         } else if cpu_left.is_zero() {
@@ -408,7 +413,9 @@ impl Control {
             }
             (Phase::Stopped { why, .. }, _) => Some(why),
             // The watchdog was not quick enough.
-            (Phase::Running, _) if self.memory.is_over() => Some(Stop::Limit(Limit::Memory)),
+            (Phase::Running, _) if let Some(limit) = self.memory.limit() => {
+                Some(Stop::Limit(limit))
+            }
             (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
                 Some(Stop::Limit(Limit::Wall))
             }
@@ -441,7 +448,8 @@ impl Control {
             Phase::Finished => return GivenUp::Finished,
             Phase::Overdue(_, hold) => return GivenUp::Overdue(hold),
             Phase::Stopped { why, .. } => why,
-            Phase::Running => Stop::Limit(Limit::Memory),
+            // The watchdog may have been about to stop it.
+            Phase::Running => Stop::Limit(self.memory.limit().unwrap_or(Limit::Memory)),
         };
         self.is_stopped.store(true, Ordering::Relaxed);
         GivenUp::Now(state.finish(Some(stopped), usage))

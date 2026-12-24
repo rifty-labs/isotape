@@ -10,6 +10,11 @@ pub const HEADER_BYTES: usize = 12;
 /// Where a longer message is cut, so that with its header a frame is 64 KiB.
 pub const MAX_PAYLOAD: usize = 64 * 1024 - HEADER_BYTES;
 
+/// Up to here [`FrameReader::body`] makes room for a whole message at its first frame. Memory nobody has
+/// written to costs next to nothing, but each time a message grows it is copied to memory that is new, and
+/// that is what takes the time. As much as a program may hold in buffers unless the service says otherwise.
+const AT_ONCE: usize = 128 << 20;
+
 /// A piece of a message, ready to write.
 #[derive(Debug, Clone, Copy)]
 pub struct Frame<'a> {
@@ -209,11 +214,12 @@ impl<R: Read> FrameReader<R> {
             return Err(Violation::TooLarge.into());
         }
         let mut body = std::mem::take(&mut self.body);
-        // Twice the room there was, so at most twice what has arrived, whatever `total` says, and
-        // never more than `total`.
+        // For all of it at once, or for `AT_ONCE` and then twice the room there was: never more than
+        // `total`, and past `AT_ONCE` at most twice what has arrived, whatever `total` says.
         let needed = body.len() + self.left;
         if body.capacity() < needed {
-            let room = needed.max(2 * body.capacity()).min(header.total as usize);
+            let room = needed.max(2 * body.capacity()).max(AT_ONCE);
+            let room = room.min(header.total as usize);
             body.reserve_exact(room - body.len());
         }
         self.read_to_end(&mut body)?;

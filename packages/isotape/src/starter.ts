@@ -3,7 +3,7 @@ import { closeSync, openSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
-import { NOTE_SHOWN, Note, Patience, reasonOf, STALL_MS } from "./end.ts";
+import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { inNoContext, launch } from "./launch.ts";
 
 /**
@@ -31,7 +31,7 @@ export interface Asker {
   /** Three times. Each one can close at any time from now on, also before the next one comes. */
   piped(name: PipeName, pipe: Socket): void;
   /** Its pipes may still hold something. `why` if the starter has ended it by itself. */
-  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void;
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string, isUnasked?: boolean): void;
   /**
    * It could not be started, or lacks a pipe and was killed, or the starter has ended. Linux ends all its workers then.
    * On macOS one ends when its pipes close, unless a program has taken it over.
@@ -55,7 +55,8 @@ type Message =
   | { readonly of: number; readonly pipe: PipeName }
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number }
+  | { readonly gap: "service" | "end-first" | "look" | "limit"; readonly why: string }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly unasked?: true }
   | { readonly unavailable: string };
 
 /**
@@ -203,10 +204,12 @@ class StarterProcess {
       closeAll(entry.places.splice(0, 1));
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
-      const { ended, code, signal, memory } = message;
+      const { ended, code, signal, memory, unasked } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory));
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory), unasked);
       asker.failed(NO_ROOM, undefined);
+    } else if ("gap" in message) {
+      warn(message.gap, printable(message.why));
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
@@ -283,11 +286,39 @@ function closeAll(files: readonly number[]): void {
   for (const file of files) closeSync(file);
 }
 
+const gaps = {
+  service:
+    "When no memory is left, Linux may end your service before the worker processes of isotape, because the service was started as one to end early. " +
+    "In Kubernetes make the pod `Guaranteed`: the same request and limit for memory, and for the processor, in each container. " +
+    "Elsewhere set the number below to 0: it comes from `OOMScoreAdjust=` in a systemd unit, or from `--oom-score-adj` of Docker. " +
+    "If that cannot be, let something start the service again when it ends. A memory limit with room to spare helps honest programs, but not against hostile ones",
+  "end-first":
+    "isotape could not tell Linux to end worker processes first when no memory is left, so it may end your service, or all worker processes at once. " +
+    "Let the service write to its own files in /proc, and let something start it again when it ends",
+  look:
+    "isotape cannot see how much memory its worker processes take or how much is left, so it may end none that takes too much. " +
+    "Let the service read /proc, also what is there of its worker processes (in a systemd unit no `ProtectProc=`), and /sys/fs/cgroup, and give it a memory limit of its own",
+  limit:
+    "Your service may have a memory limit that isotape does not go by. It goes by the memory of the whole machine, so a worker process may fill what the service and its workers may have together. " +
+    "Use cgroups v2, and let the service see its groups in /sys/fs/cgroup",
+};
+const warned = new Set<string>();
+
+/** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
+function warn(gap: keyof typeof gaps, why: string): void {
+  if (warned.has(gap)) return;
+  warned.add(gap);
+  const what = `${gaps[gap]}. The system says: ${why}. More: docs/api.md, "When memory runs out".`;
+  process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
+}
+
 /** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
 function shortOfMemory(bytes: number): string {
+  const isMac = process.platform === "darwin";
   return (
-    `The machine is short of memory, and macOS counts ${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
-    "That need not be the fault of its programs: something else may have filled the machine, and shared bytes count once for each run. " +
+    `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
+    `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"Placement\"."
   );
 }

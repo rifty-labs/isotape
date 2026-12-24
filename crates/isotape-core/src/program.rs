@@ -4,6 +4,7 @@ use isotape_protocol::{Code, DecodeError, EncodedValue};
 
 use crate::codec::{Maker, NoRoom};
 use crate::control::Control;
+use crate::in_place::Message;
 use crate::kept_text::KeptText;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytesById;
@@ -30,6 +31,7 @@ pub struct Input {
     message: Arc<Vec<u8>>,
     at: usize,
     shared_bytes: SharedBytesById,
+    in_place: Option<Message>,
 }
 
 impl Input {
@@ -39,7 +41,26 @@ impl Input {
             message: message.clone(),
             at,
             shared_bytes: SharedBytesById::default(),
+            in_place: None,
         }
+    }
+
+    /// The program may get long bytes where they lie in the message, without a copy. It writes to them.
+    ///
+    /// Only a `Uint8Array` that is nearly all of its message is given so, since the message stays in memory as
+    /// long as the array does. It counts toward [`Limits::array_buffer_bytes`] like any other.
+    ///
+    /// # Safety
+    ///
+    /// `start` is what [`Vec::as_mut_ptr`] gave for the message before it was shared, and the message was not
+    /// changed since. This value goes to one program, once: neither it nor the [`Program`] is cloned. From
+    /// [`start`](crate::start) or [`Run::answer_all`](crate::Run::answer_all) on nobody but the program uses the
+    /// message, not even to read it. So there is no [`Text`] in it: that would also keep the whole message after the
+    /// program has let go of the array.
+    pub unsafe fn in_place(mut self, start: *mut u8) -> Self {
+        // SAFETY: the caller promises more than that.
+        self.in_place = Some(unsafe { Message::new(self.message.clone(), start) });
+        self
     }
 
     /// What the ids of shared bytes in it stand for. Without this, there may be none in it.
@@ -48,6 +69,8 @@ impl Input {
         self
     }
 
+    /// Makes the value for the program. No code of the program runs meanwhile, see [`Maker`]. After this, if the value
+    /// is [`in_place`](Self::in_place), the program may write to the message, so we must not read it again.
     pub(crate) fn read<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -57,6 +80,7 @@ impl Input {
             scope,
             control,
             shared_bytes: &self.shared_bytes,
+            in_place: self.in_place.as_ref(),
         })
     }
 }

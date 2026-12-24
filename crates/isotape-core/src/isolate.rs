@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use crate::allocator::{self, Budget};
+use crate::allocator::{self, Budget, Held};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
@@ -34,6 +34,13 @@ pub(crate) struct Watched {
     array_buffers: Arc<Budget>,
     /// Memory that V8 points into and never frees.
     pub(crate) views: Views,
+}
+
+impl Watched {
+    /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
+    pub(crate) fn hold(&self, len: usize) -> Option<Held> {
+        self.array_buffers.hold(len)
+    }
 }
 
 /// Of the run whose isolate this is.
@@ -378,7 +385,7 @@ pub(crate) fn is_in_atomics_wait() -> bool {
 
 /// No program is at fault, so there is nobody to report to.
 fn die_outside(why: Lost) -> ! {
-    engine::die(&format!("{}: outside any program", why.name()))
+    engine::die(format_args!("{}: outside any program", why.name()))
 }
 
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end

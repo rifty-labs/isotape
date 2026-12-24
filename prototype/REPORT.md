@@ -1,5 +1,13 @@
 # Direct V8 vs `isolated-vm` Experiment Report (`@riftydev/isolate-host`)
 
+> **Do not quote these figures.** They are of an early prototype, from December 2026, taken with a harness of its own
+> that nobody has checked since. The two sides did not do the same work. In the `runCode` tests isolated-vm, as rifty
+> used it then, loaded rifty's guest code for each program, compiled before where that was possible, and ran its start
+> again; the prototypes, in the modes that the summary compares, began from a snapshot taken after that start. In the
+> test of `performance.now()` isolated-vm asked Node, and the prototypes answered themselves. In the template test
+> isolated-vm copied the template, and the prototypes shared its memory. So "3×–450×" is no measure of isolated-vm.
+> isotape next to others is in [`bench/compare`](../bench/compare/README.md).
+
 **Date:** 2026-12-11
 **Environment (Zero-Noise Reference):** Dedicated `boat` Linux x64 VM (4-core AMD EPYC, 7.8 GiB RAM, Ubuntu GLIBC 2.39, load `0.00–0.25`), Node v24.22.1, `isolated-vm@7.0.2`, `v8@158.1.0` (V8 14.x), real `@riftydev/isolate-host/dist/guest.js` (`8.41 MB`, 162,736 lines).
 **Prototypes Built:**
