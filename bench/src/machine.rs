@@ -29,7 +29,8 @@ pub struct Machine {
     /// How many the harness may use. The machine can have more.
     #[serde(rename = "processors_to_use")]
     pub processors: usize,
-    /// What the system says about how fast it lets the processors run.
+    /// What the system says about how fast it lets the processors run, and what feeds the machine: mains
+    /// or a battery.
     pub power: String,
     pub system: String,
 }
