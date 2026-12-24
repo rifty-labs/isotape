@@ -204,7 +204,11 @@ fn held_by(program: &Program) -> Held {
 pub fn warm_up() -> Result<(), Error> {
     engine::start(engine::abort);
     threads::run(Box::new(|| {
-        let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
+        let params = v8::CreateParams::default()
+            .heap_limits(0, Limits::MIN_HEAP_BYTES)
+            // The first isolate decides for the process how much room there is for machine code. `heap_limits` has made that
+            // 64 MiB; 0 is what V8 has by default, all it can.
+            .set_code_range_size_in_bytes(0);
         let mut isolate = counts::isolate(params);
         v8::scope!(let scope, &mut isolate);
         counts::context(scope);

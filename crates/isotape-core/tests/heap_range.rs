@@ -373,6 +373,19 @@ scenes! {
         assert_eq!(isotape_core::javascript_code(), 0);
     }
 
+    /// V8 reserves the range with the first isolate, and that of a process started ahead is a small one.
+    fn a_process_started_ahead_has_the_whole_range_for_code() {
+        isotape_core::warm_up().unwrap();
+        // It reserves the range on a thread of its own.
+        while isotape_core::javascript_code_reserved() == 0 {
+            std::thread::yield_now();
+        }
+        // As much as V8 has for one program in a process that was not started ahead.
+        let hungry = with_code(1, FILL);
+        assert_eq!(hungry.end_for_good(), ended("\"whole\""));
+        assert!(fill_the_range_for_code() < 8);
+    }
+
     /// Also if it is of the same tenant, and had more before.
     fn a_program_within_its_part_of_the_range_for_code_goes_on() {
         let small = with_code(1, "for (let i = 0; i < 150; i++) make(i);
