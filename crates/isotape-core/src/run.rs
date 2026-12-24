@@ -854,8 +854,9 @@ pub(crate) mod tests {
     /// known that makes it, so the test does it in its place.
     #[test]
     fn a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end() {
-        if !is_alone("a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end")
-        {
+        if !is_alone(
+            "run::tests::a_thread_lost_after_the_end_says_that_the_process_must_go_and_no_second_end",
+        ) {
             return;
         }
         let (running, hears) = running();
