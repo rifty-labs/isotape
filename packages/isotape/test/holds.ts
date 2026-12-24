@@ -9,6 +9,7 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
+import { toMakeRoom } from "../src/schedule.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -199,6 +200,11 @@ export function broken(pool: Pool): string[] {
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
+  const needed = toMakeRoom(state.options, turns, state.processes);
+  for (const process of processes) {
+    if (!process.isWornOut) continue;
+    must(process.leavingSince < Infinity === needed.has(process), "a worn-out process has a deadline for nothing, or none though its place is needed");
+  }
   must(processes.length + state.setups.size === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
 }

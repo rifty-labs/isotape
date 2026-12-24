@@ -90,6 +90,7 @@ export class WorkerProcess implements ChildOwner, Place {
   #taken = 0;
   /** Since when it takes no more runs. */
   #isLeaving = false;
+  #isWornOut = false;
   #leavingSince = Infinity;
   #awake = true;
 
@@ -153,6 +154,17 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Whether it will take no more runs, ever. */
   get isLeaving(): boolean {
     return this.#isLeaving;
+  }
+
+  get isWornOut(): boolean {
+    return this.#isWornOut;
+  }
+
+  /** If it is worn out: whether others need its place. Then its runs have some seconds, and else all their time. Returns whether that is new. */
+  makeRoom(isNeeded: boolean): boolean {
+    if (!this.#isWornOut || isNeeded === this.#leavingSince < Infinity) return false;
+    this.#leavingSince = isNeeded ? performance.now() : Infinity;
+    return true;
   }
 
   /** Whether it is about to be gone. One that is leaving may first go on with the runs it has. */
@@ -256,7 +268,11 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   #lateness(now: number): string | undefined {
-    if (now - this.#leavingSince > LATE_MS) return "A program in it did not stop.";
+    if (now - this.#leavingSince > LATE_MS) {
+      return this.#isWornOut
+        ? "Programs had left too much in it, and a run of another tenant waited for its place."
+        : "A program in it did not stop.";
+    }
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     return undefined;
@@ -353,7 +369,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   message(message: WorkMessage): void {
     if (message.type === "leaving" || message.type === "worn-out") {
-      this.#leaves(message.type === "leaving" ? performance.now() : Infinity);
+      this.#isWornOut = message.type === "worn-out";
+      this.#leaves(this.#isWornOut ? Infinity : performance.now());
       if (this.idle) this.end();
       return;
     }
@@ -411,6 +428,7 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   ending(): void {
+    this.#isWornOut = false;
     this.#leaves(performance.now());
   }
 

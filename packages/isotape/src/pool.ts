@@ -6,7 +6,7 @@ import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
-import { domainOf, nextStep, type Step, Turns } from "./schedule.ts";
+import { domainOf, nextStep, type Step, toMakeRoom, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
 import type { RunResult } from "./types.ts";
 
@@ -233,7 +233,7 @@ export class Pool implements Owner, StateOwner {
         this.#changed = false;
         while (this.#asked.length > 0) this.#asked.shift()!();
         // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
-        if (this.#startSetup() || this.#advance()) this.#changed = true;
+        if (this.#startSetup() || this.#advance() || this.#makeRoom()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
       }
     } finally {
@@ -295,6 +295,14 @@ export class Pool implements Owner, StateOwner {
       this.#drop(run);
     }
     return true;
+  }
+
+  /** Whether that changed when a process is idle: then another run may start. */
+  #makeRoom(): boolean {
+    const needed = toMakeRoom(this.#options, this.#turns, this.#processes);
+    let isNew = false;
+    for (const process of this.#processes) if (process.makeRoom(needed.has(process))) isNew = true;
+    return isNew;
   }
 
   #start(run: Run, instead: WorkerProcess | undefined): void {

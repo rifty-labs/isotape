@@ -1,7 +1,7 @@
 /** The rules of who runs next and which process makes room, with made-up runs and processes. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { heapOf, nextStep, type Place, type Rules, type Step, Turns, type Work } from "../src/schedule.ts";
+import { heapOf, nextStep, type Place, type Rules, type Step, toMakeRoom, Turns, type Work } from "../src/schedule.ts";
 import { cases, Random } from "./protocol/random.ts";
 
 /** In ms, as if it were real. */
@@ -29,6 +29,7 @@ class Process implements Place {
   isReady = false;
   readyAt: number;
   leavingSince = Infinity;
+  isWornOut = false;
   goneAt = Infinity;
   /** The same, but nobody is told before. */
   exitsAt = Infinity;
@@ -49,7 +50,7 @@ class Process implements Place {
   }
 
   get isLeaving(): boolean {
-    return this.leavingSince < Infinity;
+    return this.isWornOut || this.leavingSince < Infinity;
   }
 
   get isEnding(): boolean {
@@ -101,6 +102,8 @@ class Round {
   first: { name: string; since: number; at: number } | undefined;
   /** The first of those that need a process, and by when it was to have one at the latest. */
   promised = { since: -1, by: Infinity };
+  /** Since when one waits for a place while another tenant has one in a worn-out process, and no process came or went. */
+  heldSince: number | undefined;
 
   constructor(seed: number, rules?: Rules) {
     const random = (this.random = new Random(seed));
@@ -180,10 +183,43 @@ class Round {
         assert.ok(!this.couldStart(asks, owners), "one that waits for longer could start");
         if (isBeside) assert.equal(this.reason(asks, owners), "", "one that waits for longer could go beside its first");
       }
+      if (step === undefined && this.makeRoom()) continue;
+      if (step === undefined) this.checkRoom(tenants);
       if (step === undefined) return this.checkPromise(tenants.find(({ needsProcess }) => needsProcess), owners);
       this.checkStep(step, tenants, owners);
       this.start(step, tenants, owners);
     }
+  }
+
+  /** As the pool does it. Whether that changed anything. */
+  makeRoom(): boolean {
+    const needed = toMakeRoom(this.rules, this.turns, new Set(this.processes));
+    let isNew = false;
+    for (const process of this.processes) {
+      if (!process.isWornOut || needed.has(process) === process.leavingSince < Infinity) continue;
+      process.leavingSince = needed.has(process) ? this.now : Infinity;
+      isNew = true;
+    }
+    return isNew;
+  }
+
+  /** Nobody waits for a place longer than `LATE` because of runs that others have in worn-out processes. */
+  checkRoom(tenants: Asks[]): void {
+    const { shared, maxProcesses } = this.rules;
+    const places = this.processes.filter(({ successor }) => successor === undefined);
+    const waiting = tenants.filter(({ process, isAtMost }) => process === undefined && !isAtMost);
+    const isFull = places.length >= maxProcesses && places.every(({ idle, isEnding }) => !idle && !isEnding);
+    const worn = places.filter(({ isWornOut }) => isWornOut);
+    const isLate = worn.filter(({ leavingSince }) => leavingSince < Infinity);
+    const holds = (process: Process, name: string) => process.runs.some(({ request }) => request.tenant !== name);
+    const held = isFull ? waiting.filter(({ name }) => worn.some((process) => holds(process, name))) : [];
+    // One whose own process is leaving waits for that.
+    const others = held.filter(({ name }) => !places.some(({ domain, isLeaving }) => isLeaving && domain === name));
+    if (others.length === 0) assert.equal(isLate.length, 0, "a process loses its time, and nobody needs its place");
+    if (shared) assert.ok(isLate.length <= 1, "one place is enough for all");
+    else assert.ok(isLate.length <= waiting.length, "more processes lose their time than tenants wait");
+    if (others.length === 0) this.heldSince = undefined;
+    else assert.ok(this.now - (this.heldSince ??= this.now) <= LATE + MOMENT, "others hold the places for too long");
   }
 
   couldStart(asks: Asks, owners: Map<Process, Asks>): boolean {
@@ -286,6 +322,7 @@ class Round {
       const readyAt = this.now + (random.below(12) === 0 ? Infinity : random.below(random.pick([MOMENT, START])));
       process = new Process(this.rules.shared ? "" : name, this.now, readyAt);
       this.processes.push(process);
+      this.heldSince = undefined;
       this.turns.open.set(process.domain, process);
       // One that waits for longer has got a place that came free, perhaps the one that was promised.
       if (this.waits.get(name)!.since < this.promised.since) this.promised.by = Infinity;
@@ -321,6 +358,7 @@ class Round {
   }
 
   leave(process: Process): void {
+    process.isWornOut = false;
     process.leavingSince = Math.min(process.leavingSince, this.now);
     if (this.turns.open.get(process.domain) === process) this.turns.open.delete(process.domain);
   }
@@ -383,6 +421,7 @@ class Round {
   /** It is gone with all it has. */
   lose(process: Process): void {
     this.leave(process);
+    this.heldSince = undefined;
     for (const run of process.runs) this.turns.left(run);
     this.processes.splice(this.processes.indexOf(process), 1);
   }
@@ -406,7 +445,14 @@ class Round {
     if (random.below(2) > 0 || this.processes.length === 0) return;
     const process = random.pick(this.processes);
     const run = process.idle ? undefined : random.pick(process.runs);
-    switch (random.below(5)) {
+    switch (random.below(7)) {
+      case 5:
+      case 6:
+        // Those it has go on.
+        if (run === undefined || !process.isReady || process.isLeaving) break;
+        process.isWornOut = true;
+        this.turns.open.delete(process.domain);
+        break;
       case 0:
         if (process.successor === undefined) this.lose(process);
         break;

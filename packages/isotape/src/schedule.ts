@@ -37,10 +37,12 @@ export interface Place {
   /** Whether it takes no more runs. */
   readonly isLeaving: boolean;
   /**
-   * Since when it is leaving over a program that did not stop: it may go on for seconds with the runs it has. `Infinity`
-   * without one. Those of a process that is worn out have all their time.
+   * Since when it has only seconds left for the runs it has: a program did not stop, or it is worn out and has to make
+   * room. Else `Infinity`: the runs of a worn-out process have all their time.
    */
   readonly leavingSince: number;
+  /** Whether it is leaving only because programs have left too much in it. */
+  readonly isWornOut: boolean;
   /** Whether it is about to be gone. */
   readonly isEnding: boolean;
   /** The one that is started when this one is gone. */
@@ -246,6 +248,61 @@ function besideFirst<R extends Work, P extends Place>(
     if (first === undefined || tenant.turn < first.turn) first = tenant;
   }
   return first && { tenant: first, instead: undefined };
+}
+
+const none: ReadonlySet<never> = new Set<never>();
+
+/**
+ * The worn-out processes that have seconds left and not all the time of their runs, because all places are taken and
+ * runs of others wait for one. Without this a tenant could wear out one process after another, keep a long run in each,
+ * and so hold every place for as long as its limits allow. For those that wait there is one each, and one in all if they
+ * share a process. Nobody's own runs are ended for its next one.
+ *
+ * Those that had to make room before come first, so that nothing that happens meanwhile begins their time anew. There may
+ * be some in it that are leaving anyway: also they make room.
+ */
+export function toMakeRoom<R extends Work, P extends Place>(
+  rules: Rules,
+  waiting: Waiting<R, P>,
+  processes: Iterable<P>,
+): ReadonlySet<P> {
+  let places = 0;
+  let isAnyWornOut = false;
+  const going: P[] = [];
+  for (const process of processes) {
+    if (process.successor !== undefined) continue;
+    // Somebody gets this place, as soon as there may be one more run.
+    if (process.idle || process.isEnding) return none;
+    places++;
+    isAnyWornOut ||= process.isWornOut;
+    if (process.isLeaving) going.push(process);
+  }
+  if (!isAnyWornOut || places < rules.maxProcesses) return none;
+  going.sort((a, b) => (a.leavingSince === b.leavingSince ? busyUntil(a) - busyUntil(b) : a.leavingSince < b.leavingSince ? -1 : 1));
+  const needed = new Set<P>();
+  // Whose tenants wait for them. If one behind these needs a place too, it gets one only after them.
+  const own: P[] = [];
+  for (const { name, running } of waiting.line) {
+    if (running >= rules.maxRunsPerTenant) continue;
+    if (waiting.open.get(domainOf(name, rules)) !== undefined) continue;
+    if (rules.shared) {
+      const one = going.find(({ isWornOut, runs }) => !isWornOut || hasOthers(runs, name));
+      if (one !== undefined) return needed.add(one);
+      continue;
+    }
+    const at = going.findIndex(({ domain }) => domain === name);
+    if (at >= 0) own.push(...going.splice(at, 1));
+    else {
+      for (const process of [...own.splice(0), ...going.splice(0, 1)]) needed.add(process);
+      if (going.length === 0) break;
+    }
+  }
+  return needed;
+}
+
+function hasOthers(runs: Iterable<Work>, tenant: string): boolean {
+  for (const { request } of runs) if (request.tenant !== tenant) return true;
+  return false;
 }
 
 function fits<R extends Work>({ next }: Tenant<R>, { heapMiB }: Place): boolean {
