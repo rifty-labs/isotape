@@ -122,9 +122,10 @@ order matters.
    - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
      bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
      self-review; a single one approves their own start.
-4. What says that there is no package goes out: the first paragraph of `README.md` and of `docs/api.md`, and "Not yet:
-   nothing is published" under "Install". Both files are in the package. The version becomes the first one, as in step 1 of
-   "A release".
+4. Three sentences go out, because both files are in the package: "There is no package to install" with the one after it in
+   `README.md`, "Not yet: nothing is published" under its "Install", and the first paragraph's "All methods work from this
+   repository; there is no package to install" in `docs/api.md`. What the two say does not work yet stays as long as it is
+   true. The version becomes the first one, as in step 1 of "A release".
 5. The three names on npm. The workflow cannot do this: it needs a trusted publisher, and
    [the package has to exist](https://docs.npmjs.com/cli/v11/commands/npm-trust) before it can have one. So start `Release`
    on `main`, take the artifact `release`, and on your own machine, with npm 11.15 or newer, run

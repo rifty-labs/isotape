@@ -108,11 +108,11 @@ export function noticesInFiles(files: Iterable<string>): string[] {
   return [...found.values()];
 }
 
-/** The sources of V8 and of its libraries in the crate, without what only their tests use. */
+/** The sources in the crate: of the bindings, of V8 and of its libraries, without what only their tests use. */
 function* sources(crate: string, notices: V8Notices): Generator<string> {
-  for (const folder of ["v8/src", "v8/include", ...notices.inside.flatMap(({ folders }) => folders).filter((one) => one !== "v8")]) {
+  for (const folder of ["src", "v8/src", "v8/include", ...notices.inside.flatMap(({ folders }) => folders).filter((one) => one !== "v8")]) {
     for (const file of readdirSync(join(crate, folder), { recursive: true, encoding: "utf8" }).sort()) {
-      if (!/\.(c|cc|cpp|h|hh|hpp|inc|S|tq)$/.test(file) || /(^|\/)tests?\/|_(unit)?test\./.test(file)) continue;
+      if (!/\.(c|cc|cpp|h|hh|hpp|inc|rs|S|tq)$/.test(file) || /(^|\/)tests?\/|_(unit)?test\./.test(file)) continue;
       yield readFileSync(join(crate, folder, file), "utf8");
     }
   }

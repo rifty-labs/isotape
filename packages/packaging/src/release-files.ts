@@ -26,7 +26,7 @@ export function faultsOfPackage(
   const manifest = JSON.parse(read("package.json") ?? "{}");
   if (manifest.name !== name || manifest.version !== version) wrong.push(`${name} ${version} is ${manifest.name} ${manifest.version}`);
   // npm installs peers too.
-  for (const field of ["scripts", "dependencies", "peerDependencies", "bundleDependencies"]) {
+  for (const field of ["scripts", "dependencies", "peerDependencies", "bundleDependencies", "bundledDependencies"]) {
     if (manifest[field] !== undefined) wrong.push(`${name} has ${field}`);
   }
   const main = name === "isotape";
