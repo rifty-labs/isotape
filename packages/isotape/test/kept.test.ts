@@ -250,7 +250,7 @@ test("only the same build of the worker gets it, wherever it lies", async (t) =>
 });
 
 /** Puts `instead` in the place of a function of `node:fs/promises`, until the test ends. */
-function replaceInFiles<Name extends "open" | "mkdir" | "stat">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
+function replaceInFiles<Name extends "open" | "mkdir" | "stat" | "readdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
   const { [name]: before } = files;
   files[name] = instead;
   syncBuiltinESMExports();
@@ -680,7 +680,7 @@ test("where every file has the mode of the mount, a warning says that nothing is
   assert.deepEqual(readdirSync(directory), []);
 });
 
-test("a service that is told to end writes no file that waits for another one", async (t) => {
+test("a service that is told to end writes no file that waits for another one", time, async (t) => {
   const { directory, program, start, get } = keeper(t);
   const service = start();
   const [begun, waits, goOn] = [Promise.withResolvers<void>(), Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -739,11 +739,22 @@ test("a service that is told to end opens nothing any more: no kept file, and no
   assert.equal(await get({}, () => {}, service), "set up");
   assert.deepEqual(opened, [file]);
   // In the setup, which calls hooks of the service.
+  cancelsAt = "";
   opened.length = 0;
   rmSync(file);
   service = start();
   assert.equal(await get({}, () => service.cancel(), service), "set up");
   assert.deepEqual(opened, [file]);
+  // While it makes room for what it is about to write.
+  opened.length = 0;
+  service = start();
+  const { readdir } = files;
+  replaceInFiles(t, "readdir", ((path: string) => {
+    service.cancel();
+    return readdir(path);
+  }) as typeof readdir);
+  assert.equal(await get({}, () => {}, service), "set up");
+  assert.deepEqual(opened, [file, program]);
   assert.deepEqual(readdirSync(directory), []);
 });
 

@@ -989,8 +989,9 @@ const result = await isotape.run({
   While they write at the same time, the files can be over the 4 GiB by one file for each service, until one of them writes again.
 - **If the file cannot be written,** `prepare` still gives the environment, and leaves nothing of the file. isotape does not look
   at how much room there is: on a full disk nothing new is kept until you make room. Nor is anything kept where a network file
-  system gives every file the mode of its mount, unless that is 600. You see it by a warning with the code
-  `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output), once for each `Isotape`:
+  system gives every file the mode of its mount, unless only this user has rights by it, as with 600. You see it by a warning
+  with the code `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output), once for
+  each `Isotape`:
   ``isotape: a prepared environment was not kept in `cacheDirectory`, so the next start prepares it again. Error: ENOSPC: …``.
   A path that cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
 - With a file there, `prepare` starts no process. So if worker processes cannot start on this machine, it is the first `run`

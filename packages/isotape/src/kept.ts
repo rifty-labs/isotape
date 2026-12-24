@@ -143,6 +143,7 @@ export class Keeper {
         const text = Buffer.from(JSON.stringify(head));
         // Before, so that services which are killed while they write do not leave more and more.
         await this.#makeRoom(directory, HEAD + text.length + state.length);
+        if (this.#isCancelled) return;
         await write(file, text, state);
       });
       this.#lastWrite = written.catch(() => {});
