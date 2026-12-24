@@ -86,14 +86,14 @@ const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => (
 });
 
 export const SPEEDS: readonly Speed[] = [
-  speed("A small program, the tenant has run before", SMALL),
+  speed("A small program, the tenant has run before; bare V8 has its isolate ready, isotape mostly", SMALL),
   speed(
-    "A small program, first one of a new tenant, new tenants one right after another",
+    "A small program, first one of a new tenant, new tenants one right after another; bare V8 starts a process for each",
     { ...SMALL, id: "first" },
     { newTenant: true, warmUp: 5, samples: 15 },
   ),
   speed(
-    "A small program, first one of a new tenant, 3 seconds after the last new one",
+    "A small program, first one of a new tenant, 3 seconds after the last new one; bare V8 starts a process for each",
     { ...SMALL, id: "first-after-pause" },
     { newTenant: true, pauseMs: 3_000, warmUp: 1, samples: 3 },
   ),
@@ -102,7 +102,7 @@ export const SPEEDS: readonly Speed[] = [
     prepared: text("runtime.js"),
   }),
   speed(
-    "A program that computes: 3000 rows made, parsed and summed up",
+    "A program that computes: 3000 rows made, parsed and summed up; bare V8 has its isolate ready, isotape mostly",
     work("compute", `() => (\n${text("sales-report.js")}\n)`, null, JSON.parse(text("sales-report.result.json"))),
     { warmUp: 5, samples: 10 },
   ),
