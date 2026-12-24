@@ -284,7 +284,7 @@ fn on_thread(running: Arc<Running>, program: Program) {
         return;
     };
     isolate::guarded(&running, || {
-        let room = Room::make(held.addresses);
+        let room = Room::make(&share);
         let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
         let ended = in_isolate(&mut isolate.isolate, &program, &running, &share, room);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
@@ -313,8 +313,8 @@ fn in_isolate(
         }),
         None => v8::Context::new(scope, Default::default()),
     };
-    share.run();
     drop(room);
+    share.run(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     if malloc::too_much_left() || pages::too_much_code_left() {
         running.wear_out();

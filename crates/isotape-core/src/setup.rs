@@ -97,11 +97,11 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         return;
     };
     let ended = isolate::guarded(running, || {
-        let room = Room::make(0);
+        let room = Room::make(&share);
         let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone(), share.clone());
-        let ended = evaluate(&mut isolate.isolate, setup, running, || {
-            share.run();
+        let ended = evaluate(&mut isolate.isolate, setup, running, |isolate| {
             drop(room);
+            share.run(isolate);
         });
         (isolate, ended)
     });
@@ -191,7 +191,7 @@ fn evaluate(
     isolate: &mut v8::Isolate,
     setup: &Setup,
     running: &Arc<Running>,
-    is_made: impl FnOnce(),
+    is_made: impl FnOnce(&v8::Isolate),
 ) -> Option<(Finish, Left)> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
@@ -201,7 +201,7 @@ fn evaluate(
     let context = v8::Context::new(scope, Default::default());
     // Programs find it at index 0.
     scope.add_context(context);
-    is_made();
+    is_made(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     let added_late = wasm::prepare_snapshot(scope)
         .and_then(|()| ops::install(scope))
