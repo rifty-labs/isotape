@@ -1299,10 +1299,11 @@ next `input`.
   a run before it is cleaned up, and the next one can begin on another thread then. A tenant who starts one run after the
   other can keep both threads in use for as long as it goes on. What a program that [does not stop](#limits) keeps goes
   with its process.
-- To give these blocks back takes a moment, at most 1664 of them with the memory around each: some 7 ms if a program has
-  arranged it so, else less than 0.1. No run of another tenant begins with it, and it is not on the `cpuMs` of the run. But
-  a run that needs memory from `malloc` meanwhile can wait as long, partly on its own `cpuMs`, and in `'shared-process'`
-  that can be another tenant's, after each run of a hostile one. There the smallest runs also take some 5% more
+- To give these blocks back takes a moment, at most 1664 of them with the memory around each. Else less than 0.1 ms, it
+  took up to 8 ms when a program had arranged it so. That was measured on a rented Linux machine, so take it as a hint
+  and not as a bound. No run of another tenant begins with it, and it is not on the `cpuMs` of the run. But a run that
+  needs memory from `malloc` meanwhile can wait almost as long, partly on its own `cpuMs`. **In `'shared-process'` a
+  hostile tenant can make the others wait so after each of its runs.** There the smallest runs also take some 5% more
   processor time.
 - V8's own threads free buffers for all programs of a process, and keep small blocks too. There are as many as the machine
   has processors, 16 at most. All of them together keep at most 109 MiB, on a Mac 272, until the process ends, also after
