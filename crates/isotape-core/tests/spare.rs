@@ -337,6 +337,15 @@ scenes! {
         ) {
             ended.assert_value("128");
         }
+        // What V8 takes from `malloc` is charged to the run too: these are copies of a text.
+        #[cfg(feature = "ptrcomp")]
+        for ended in for_two(
+            "const all = [], text = 'a b '.repeat(2 ** 20), words = new Intl.Segmenter('en');
+             while (all.length < 100) all.push(words.segment(text));
+             export default all.length",
+        ) {
+            ended.assert_limit("memory");
+        }
         let empty = "export default WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))";
         for ended in for_two(empty) {
             ended.assert_value("true");

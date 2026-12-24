@@ -613,50 +613,46 @@ scenes! {
         }
     }
 
-    /// 91 MiB in 182 MiB of addresses. The program waits until the range has room for what its state wastes, on
-    /// top of its share. One that was cancelled does not keep it waiting.
+    /// 91 MiB in 182 MiB of addresses. What the state wastes is a part of the share: a program for whose limits alone
+    /// there is room is refused, and one that has all of it begins at once.
     fn what_a_state_wastes_is_there_before_the_program_begins() {
         let state = "globalThis.all = [];
             for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));";
         let state = state_of(state);
-        let start = || Actor::of(program(120 * MIB, "return all.length").snapshot(&state));
-        assert_eq!(start().end(), ended("700"));
-        // With these two no address is left beyond the shares.
-        let others = [2048, 1272].map(|heap| {
-            Actor::start(heap * MIB, "await host.go(); await host.go(); return 1")
-        });
+        let from_state = || program(120 * MIB, "return all.length").snapshot(&state);
+        assert_eq!(Actor::of(from_state()).end(), ended("700"));
+        // With these two there is room for the limits of a third one, and for no more.
+        let others = [2048, 1272].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
         let calls = others.each_ref().map(|other| other.waits().unwrap());
-        let cancelled = start();
-        cancelled.run.cancel();
-        assert_eq!(cancelled.end(), ended("Cancelled"));
-        let waits = start();
-        for (other, call) in others.iter().zip(calls) {
-            other.go(call);
-        }
-        let calls = others.each_ref().map(|other| other.waits().unwrap());
-        assert!(!waits.has_said_something());
-        for (other, call) in others.iter().zip(calls) {
-            other.go(call);
-            assert_eq!(other.end(), ended("1"));
-        }
-        assert_eq!(waits.end(), ended("700"));
+        let refused = isotape_core::start(from_state(), Line(mpsc::channel().0));
+        let Err(Error::NoHeapLeft { asked, left }) = refused else {
+            panic!("it was taken");
+        };
+        assert_eq!(left, 168 * MIB);
+        // Less where the pages of the system are larger: 16 KiB on a Mac, and each array fills its last one.
+        assert!((240 * MIB..270 * MIB).contains(&asked), "{asked}");
+        let [large, small] = others;
+        small.go(calls[1]);
+        assert_eq!(small.end(), ended("1"));
+        assert_eq!(Actor::of(from_state()).end(), ended("700"));
+        large.go(calls[0]);
+        assert_eq!(large.end(), ended("1"));
     }
 
-    /// 500 MiB in 1000 MiB of addresses, twice, beside a program with 1800 MiB. The limits fit, and the addresses
-    /// do not.
-    fn states_that_waste_addresses_load_one_after_another() {
+    /// 500 MiB in 1000 MiB of addresses, twice, beside a program that has all but some of the rest and uses it.
+    fn states_that_waste_addresses_load_beside_a_full_program() {
         let state = "globalThis.all = [];
             for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));";
         let state = state_of(state);
-        let neighbour = Actor::start(1900 * MIB, &format!("{IN_PIECES} {} await host.go(); return all.length",
-            "for (let i = 0; i < 115; i++) all.push(new Array(1 << 20).fill(1.5));"));
+        let neighbour = Actor::start(1160 * MIB, &format!("{IN_PIECES} {} await host.go(); return all.length",
+            "for (let i = 0; i < 25; i++) all.push(new Array(1 << 20).fill(1.5));"));
         let call = neighbour.waits().unwrap();
         let runs = [(); 2].map(|()| Actor::of(program(620 * MIB, "return all.length").snapshot(&state)));
         for run in &runs {
             assert_eq!(run.end(), ended("3890"));
         }
         neighbour.go(call);
-        assert_eq!(neighbour.end(), ended("225"));
+        assert_eq!(neighbour.end(), ended("135"));
     }
 
     /// 500 MiB in 1000 MiB of addresses is about the most a state can waste. It fits beside the largest heap there is.
@@ -1017,14 +1013,20 @@ scenes! {
     /// Each of those that wait is charged for more than it has opened, so the sum of what is nobody's is too small.
     fn programs_that_wait_do_not_hide_the_pages_of_another() {
         isotape_core::look_after_kept_pages_every(Duration::MAX);
-        let waiting: Vec<_> = (0..7).map(|_| Actor::of(program(16 * MIB, "await host.go()").tenant(2))).collect();
-        for program in &waiting {
-            program.waits().unwrap();
-        }
+        // One after another: one that begins while the next is waiting for its share is counted, and then charged for what
+        // it has. So many that they are charged for more than all has open here, whatever `large` leaves.
+        let _waiting: Vec<_> = (0..12)
+            .map(|_| {
+                let program = Actor::of(program(16 * MIB, "await host.go()").tenant(2));
+                program.waits().unwrap();
+                program
+            })
+            .collect();
         let large = Actor::start(128 * MIB, "const all = []; for (let i = 0; i < 6000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
         assert_eq!(large.end(), ended("6000"));
         large.gone();
-        assert!(isotape_core::heap_sums().1 < 16 * MIB && isotape_core::heap_range().1 > 48 * MIB);
+        assert_eq!(isotape_core::heap_sums().1, 0, "bytes that are seen to be nobody's");
+        assert!(isotape_core::heap_range().1 > 48 * MIB, "{} MiB open", isotape_core::heap_range().1 / MIB);
         assert!(isotape_core::is_looking_after_kept_pages());
     }
 

@@ -327,7 +327,7 @@ impl Control {
         }
     }
 
-    /// Whether the program has begun, and has ended without having been told to stop.
+    /// Whether the program has begun, and has ended within its limits and without having been told to stop.
     pub(crate) fn has_ended_by_itself(&self) -> bool {
         let state = self.lock();
         let has_ended = matches!(state.phase, Phase::Finished) && state.started.is_some();
@@ -456,6 +456,9 @@ impl Control {
             Phase::Running if times.cpu >= self.cpu_time => Some(Stop::Limit(Limit::Cpu)),
             Phase::Running => None,
         };
+        if stopped.is_some() {
+            self.is_stopped.store(true, Ordering::Relaxed);
+        }
         Ok(state.finish(stopped, times))
     }
 
@@ -652,6 +655,22 @@ mod tests {
         assert!(stops.is_stopped() && fails.is_stopped());
         // The last one made goes first.
         isolates.into_iter().rev().for_each(drop);
+    }
+
+    /// The watchdog looks a moment later than a limit is over, and the program may have come to its end by then.
+    #[test]
+    fn a_program_past_its_time_has_not_ended_by_itself() {
+        crate::engine::start(crate::engine::abort);
+        let ends = |wall_time, cpu_time| {
+            let control = Control::new(wall_time, cpu_time, Account::default());
+            let isolate = crate::counts::isolate(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            control.finish().unwrap();
+            control.has_ended_by_itself()
+        };
+        assert!(ends(Duration::MAX, Duration::MAX));
+        assert!(!ends(Duration::ZERO, Duration::MAX));
+        assert!(!ends(Duration::MAX, Duration::ZERO));
     }
 
     #[test]

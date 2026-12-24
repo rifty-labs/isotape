@@ -26,6 +26,7 @@ mod tag {
     pub const OBJECT: u8 = 11;
     pub const SHARED_BYTES: u8 = 12;
     pub const BYTES_IN_FILE: u8 = 13;
+    pub const LONG_INSIDE: u8 = 14;
 }
 
 /// What a value takes in the service's memory, roughly and never much less: the unit of
@@ -266,11 +267,34 @@ pub fn write_value<S: Source>(
     value: &S::Value,
     most: u32,
 ) -> Result<u32, EncodeError> {
+    write(message, source, value, most, false)
+}
+
+/// Like [`write_value`], for the service. In front of a value that may hold a long `Uint8Array` stands where the
+/// longest one is, so that the service can put its bytes where they stay while they arrive.
+pub(crate) fn write_value_for_service<S: Source>(
+    message: &mut Vec<u8>,
+    source: &mut S,
+    value: &S::Value,
+    most: u32,
+) -> Result<u32, EncodeError> {
+    write(message, source, value, most, true)
+}
+
+fn write<S: Source>(
+    message: &mut Vec<u8>,
+    source: &mut S,
+    value: &S::Value,
+    most: u32,
+    says_longest: bool,
+) -> Result<u32, EncodeError> {
     let start = message.len();
     let mut encoder = Encoder {
         room: most,
         message,
         source,
+        says_longest,
+        longest: None,
     };
     match encoder.value(value, 0) {
         Ok(()) => Ok(most - encoder.room),
@@ -286,6 +310,16 @@ struct Encoder<'a, S> {
     source: &'a mut S,
     /// What the rest of the value may take.
     room: u32,
+    /// Whether the value begins with where its longest `Uint8Array` is.
+    says_longest: bool,
+    longest: Option<Longest>,
+}
+
+/// The longest `Uint8Array` of [`ALIGNED_FROM`] bytes or more so far.
+struct Longest {
+    /// Where the message says it.
+    said_at: usize,
+    length: usize,
 }
 
 impl<S: Source> Encoder<'_, S> {
@@ -327,10 +361,15 @@ impl<S: Source> Encoder<'_, S> {
                 Ok(())
             }
             Shape::Bytes(length) => {
+                if length >= ALIGNED_FROM {
+                    // First, or the room that is made for the content is too small by this.
+                    self.leave_room_for_longest(depth);
+                }
                 self.charge(charge::BYTES, length)?;
                 self.head(tag::BYTES, length as u32);
                 if length >= ALIGNED_FROM {
                     put_padding(self.message, ALIGNMENT);
+                    self.may_be_longest(length);
                 }
                 let into = self.space(length);
                 self.source.copy_bytes(value, &mut self.message[into..]);
@@ -391,8 +430,32 @@ impl<S: Source> Encoder<'_, S> {
             return Err(Problem::TooDeep.into());
         }
         self.charge(charge::OBJECT, 0)?;
+        self.leave_room_for_longest(depth);
         self.head(tag, count);
         Ok(())
+    }
+
+    /// Before the whole value, if it may hold a long `Uint8Array`.
+    fn leave_room_for_longest(&mut self, depth: usize) {
+        if depth == 0 && self.says_longest {
+            self.message.push(tag::LONG_INSIDE);
+            self.longest = Some(Longest {
+                said_at: self.message.len(),
+                length: 0,
+            });
+            self.message.extend([0; 8]);
+        }
+    }
+
+    /// The content of a long one begins here.
+    fn may_be_longest(&mut self, length: usize) {
+        let at = self.message.len();
+        if let Some(longest) = self.longest.as_mut().filter(|it| it.length < length) {
+            longest.length = length;
+            // Both fit: no value is larger than `most`.
+            let said = [at as u32, length as u32].map(u32::to_le_bytes);
+            self.message[longest.said_at..][..8].copy_from_slice(said.as_flattened());
+        }
     }
 
     fn head(&mut self, tag: u8, number: u32) {

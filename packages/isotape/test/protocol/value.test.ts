@@ -11,6 +11,7 @@ import { MAX_VALUE_BYTES } from "../../src/protocol/names.ts";
 import { readValue, writeValue } from "../../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../../src/protocol/wire.ts";
 import { cases } from "./random.ts";
+import { assertSame } from "./same.ts";
 import { build, hex, vectors } from "./vectors.ts";
 
 const writer = new Writer();
@@ -42,27 +43,6 @@ function refusal(value: unknown): string {
     throw error;
   }
   assert.fail("was accepted");
-}
-
-function isInvalidDate(value: unknown): value is Date {
-  return types.isDate(value) && Object.getPrototypeOf(value) === Date.prototype && Number.isNaN(value.getTime());
-}
-
-/** Where both have an invalid date, `expected` gets that of `actual`. */
-function shareInvalidDates(actual: object, expected: object): void {
-  if (ArrayBuffer.isView(expected)) return;
-  for (const key of Object.keys(expected)) {
-    const [left, right] = [actual, expected].map((side) => Object.getOwnPropertyDescriptor(side, key)?.value as unknown);
-    if (isInvalidDate(left) && isInvalidDate(right)) Object.defineProperty(expected, key, { value: left });
-    else if (left instanceof Object && right instanceof Object) shareInvalidDates(left, right);
-  }
-}
-
-/** `deepEqual`, for which two invalid dates differ in Node 24.14.1, but not in 24.16.0. */
-function assertSame(actual: unknown, expected: unknown): void {
-  const sides = [{ value: actual }, { value: expected }] as const;
-  shareInvalidDates(...sides);
-  assert.deepEqual(...sides);
 }
 
 for (const { name, bytes, size, value } of vectors.values) {
