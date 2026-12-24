@@ -784,7 +784,7 @@ const result = await isotape.run({
   stops its process from reading can make small answers keep about 270 MiB for each process, and none of these options lowers
   that ([#198](https://github.com/rifty-labs/isotape/issues/198)). `maxProcesses` bounds how many processes there are.
 - **On Linux, [large bytes](#large-bytes) in the answers to one run take up to 64 MiB of a file in memory first,** on top of the numbers above and until the run ends.
-  They do not count toward the 4 MiB, and their calls are not in flight any more. What finds no room there is an answer like any other.
+  They do not count toward the 4 MiB. Calls that wait for room still wait until the program takes these answers. What finds no room there is an answer like any other.
 - **Answers of 4 MiB and more that go through the pipe go to the program one at a time,** also those of calls it made together: the next is sent
   when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
