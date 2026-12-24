@@ -285,7 +285,8 @@ Only on Linux: if macOS does not say what a worker has, the starter ends with an
   come one after the other. If the second write fails the starter keeps 1000 until a next start, and says `end-first`. The
   number helps also against memory that no number of a process shows, and that the kernel counts for nobody when it chooses: in a container
   with 256 MiB a child filled a file in memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
-- *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. It adds `RssAnon`,
+- *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. If the first thread
+  of a worker has ended, that file says nothing of memory, and the starter takes the one of another thread. It adds `RssAnon`,
   `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
   is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files
   it keeps at hand, is less than an eighth. It asks for that only if it has found one with so much. This helps where the kernel ends a

@@ -32,7 +32,7 @@ pub fn most_memory() -> io::Result<u64> {
 /// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
 /// may be full long before. A limit above what a container can see at all is not noticed.
 pub fn sees_limits() -> io::Result<()> {
-    sees_limits_of(&fs::read_to_string(OWN_GROUPS)?, Path::new(GROUPS))
+    sees_limits_of(&own_groups(Path::new(OWN_GROUPS))?, Path::new(GROUPS))
 }
 
 fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
@@ -73,9 +73,26 @@ pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
 /// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
 /// here, as it can in a file in memory that it does not map. Then only [`FirstToEnd`] helps.
 pub fn memory_of(process: u32) -> io::Result<u64> {
+    let folder = PathBuf::from(format!("/proc/{process}"));
+    match memory_in_status(&folder) {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+        result => return result,
+    }
+    // Its first thread has ended, and only that one is shown there. An honest worker ends with it, but others may go on
+    // in one that a program has taken over, with all the memory. Each of them shows it. One can end while we look.
+    fs::read_dir(folder.join("task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|thread| memory_in_status(&thread.path()).ok())
+        .ok_or(io::Error::from_raw_os_error(libc::ESRCH))
+}
+
+/// ESRCH if the thread has ended.
+fn memory_in_status(folder: &Path) -> io::Result<u64> {
     // The kernel gives as much as there is room for, and what is behind that is not asked for.
     let mut room = [0; 4096];
-    let length = File::open(format!("/proc/{process}/status"))?.read(&mut room)?;
+    let length = File::open(folder.join("status"))?.read(&mut room)?;
     let mut sum = 0;
     for name in ["RssAnon", "VmSwap", "VmPTE"] {
         sum += number(&room[..length], name).ok_or(io::Error::from_raw_os_error(libc::ESRCH))?;
@@ -121,9 +138,17 @@ fn is_any_short(all: &[Memory]) -> bool {
     all.iter().any(Memory::is_short)
 }
 
+/// Nothing if this kernel was built without groups: it has no such file, and nobody has a limit.
+fn own_groups(file: &Path) -> io::Result<String> {
+    match fs::read_to_string(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
 /// Of the machine, and of each group with a limit.
 fn memory() -> io::Result<Vec<Memory>> {
-    memory_in(&fs::read_to_string(OWN_GROUPS)?, Path::new(GROUPS))
+    memory_in(&own_groups(Path::new(OWN_GROUPS))?, Path::new(GROUPS))
 }
 
 fn memory_in(own: &str, root: &Path) -> io::Result<Vec<Memory>> {
@@ -366,6 +391,11 @@ mod tests {
         for own in ["", "1:cpu:/memory\n", "1:cpu:/memory\n0::/\n"] {
             assert_eq!(why(own), Ok(()), "{own}");
         }
+        assert_eq!(own_groups(Path::new("/nowhere/cgroup")).unwrap(), "");
+        assert!(
+            own_groups(&root).is_err(),
+            "a folder is there, and is no text"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

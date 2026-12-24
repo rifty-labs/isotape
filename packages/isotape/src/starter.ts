@@ -303,7 +303,7 @@ const gaps = {
 };
 const warned = new Set<string>();
 
-/** Once for each process of the service, however many starters say it: nothing is wrong with a run, and an operator has to know. */
+/** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
 function warn(gap: keyof typeof gaps, why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);

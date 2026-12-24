@@ -1020,9 +1020,10 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   warns you, and one above what your container can see, such as that of a whole pod, it does not notice.
 - **Which runs are lost may not be fair.** If another program of the machine takes more and more memory, your worker
   processes end before it, one after the other, maybe all. A program that has broken out of V8 can also hold memory
-  where no process shows it, and then those of other tenants may end before its own, again and again. If you want neither, give
-  the service a container of its own with a memory limit: then only what is in the container counts, and the rest of the
-  machine is safe from it.
+  where no process shows it, and then those of other tenants may end before its own, again and again. A container
+  with a memory limit keeps the rest of the machine safe from the service, but not the service from the rest: if the whole machine runs
+  out, its worker processes may still end first. So give all containers of a machine together no more than it has. Between the tenants
+  in one container nothing changes. To keep one from costing another its runs, give each a service in a container of its own.
 - **What the starter does not see:** memory that a worker process shares or could share. Shared bytes are such, and Linux
   would count them once for each run that reads them. A program that has broken out of V8 can hide memory
   there, and then only the first point helps. Also what a process takes within a quarter of a second.
@@ -1032,7 +1033,7 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** (`process.on('warning')`, by default on your service's error output)
   says that one of the two cannot be on this system or is weaker, and why. For example `/proc` may be read-only, or hide
   processes (`hidepid`), your service may have an `oom_score_adj` above 500, or its container a limit of cgroups v1. It comes once for
-  each kind. Programs run all the same.
+  each kind, and if you use isotape in several threads of Node, once in each. Programs run all the same.
 
 ### macOS
 

@@ -809,7 +809,25 @@ for piece in range(at, at + (100 << 30), 2 << 20):
     ctypes.c_char.from_address(piece).value
 time.sleep(10)
 '"#;
-    for (name, takes) in [("takes-memory", plain), ("hides-memory", hides)] {
+    // It takes the memory when its first thread has ended, and the kernel tells of a process what it knows of that thread.
+    #[cfg(target_os = "linux")]
+    let headless = r#"exec /usr/bin/python3 -I -c '
+import ctypes, threading, time
+def hold():
+    while ") Z " not in open("/proc/self/stat").read(): time.sleep(0.001)
+    held = bytearray(b"1") * (200 << 20)
+    time.sleep(10)
+threading.Thread(target=hold).start()
+ctypes.CDLL(None).syscall(SYS_exit, 0)
+'"#
+    .replace("SYS_exit", &libc::SYS_exit.to_string());
+    let cases = [
+        ("takes-memory", plain),
+        ("hides-memory", hides),
+        #[cfg(target_os = "linux")]
+        ("headless", headless.as_str()),
+    ];
+    for (name, takes) in cases {
         let script = script(name, &format!("read line || exit\n{takes}"));
         let mut starter = Starter::with(&script, &["180", level.file()]);
         let stays = starter.start(1);

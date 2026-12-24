@@ -126,7 +126,7 @@ struct Starter {
     workers: HashMap<u32, Child>,
     /// Has the kernel end workers before all others when no memory is left. None if that cannot be.
     first_to_end: Option<system::FirstToEnd>,
-    /// The most bytes a worker may have while the machine is short of memory. None if nobody can look.
+    /// The most bytes a worker may have while the machine is short of memory. None as long as the system has not said.
     most_memory: Option<u64>,
     /// What says whether it is, if not the system.
     level: Option<PathBuf>,
@@ -241,8 +241,7 @@ impl Starter {
 
     /// When the memory of the workers is looked at next. None if there is nothing to look at.
     fn looks_again_in(&self) -> Option<Duration> {
-        let looks = self.most_memory.is_some() && !self.workers.is_empty();
-        looks.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
+        (!self.workers.is_empty()).then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
     }
 
     /// Kills those that have too much while the machine is short of memory. This is for one that a program has taken over,
@@ -257,6 +256,10 @@ impl Starter {
     }
 
     fn end_those_with_too_much(&mut self) -> io::Result<()> {
+        let most = match self.most_memory {
+            Some(most) => most,
+            None => *self.most_memory.insert(system::most_memory()?),
+        };
         for (&number, worker) in &mut self.workers {
             if self.out_of_control.contains_key(&number) {
                 continue;
@@ -271,7 +274,7 @@ impl Starter {
                     )));
                 }
             };
-            if self.most_memory.is_none_or(|most| bytes <= most) {
+            if bytes <= most {
                 continue;
             }
             let is_short = system::is_short_of_memory(self.level.as_deref()).map_err(|error| {
