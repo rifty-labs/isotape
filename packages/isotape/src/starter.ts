@@ -296,7 +296,7 @@ const warned = new Set<string>();
 function warn(gap: keyof typeof gaps, why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
-  const what = `isotape: ${gaps[gap]}. The system said: ${why}. Give the service a memory limit of its own: docs/api.md, "Placement".`;
+  const what = `isotape: ${gaps[gap]}. The system said: ${why}. Give the service a memory limit of its own: docs/api.md, "When memory runs out".`;
   process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
 }
 

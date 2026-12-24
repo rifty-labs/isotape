@@ -13,7 +13,7 @@ const LEFT_MS = 1_000;
 /** Who killed it and why is not to be found out. */
 const OUT_OF_MEMORY =
   "Often the system does that because no memory is left, and it takes worker processes first. Lower the limits, or for runs " +
-  '`maxRuns`, or give the machine or its container more memory: docs/api.md, "Placement".';
+  '`maxRuns`, or give the machine or its container more memory: docs/api.md, "When memory runs out".';
 
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
 
