@@ -21,7 +21,8 @@
 //! too much the process is replaced: see [`too_much_code_left`].
 //!
 //! Everything here runs inside V8, maybe under its locks. So nothing is allocated, V8 is not
-//! called, and our one lock is held for a look-up only.
+//! called, and our one lock is held for a look-up only. The exception is [`who_left_the_most_code`]:
+//! V8 does not call it, so it may allocate under the lock. It is for the one time when the process is worn out.
 
 use std::cell::Cell;
 use std::collections::HashMap;

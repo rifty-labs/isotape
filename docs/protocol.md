@@ -164,7 +164,9 @@ tenants, the service gives each run of that one a process of its own until this 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants with runs in a
 process at a time have different ones. The worker adds up by it what a tenant's programs hold and what they have left. The
 service makes it from the tenant's name and a key that it chooses when it starts, 32 bits in all: so it needs no list of all
-that ever came, and a name says nothing about the number.
+that ever came, and a name says nothing about the number. Two names can give the same
+number, though hardly ever. If both tenants are in a process at a time, the second one gets the next free number there. So
+only such a tenant can have another number in another process, or when it has been away.
 
 **Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
 has read its `ended`, and `back` if that is to come, even if an answer to it is still being written: the worker drops what

@@ -82,7 +82,7 @@ fn what_programs_leave_behind_wears_the_process_out() {
         ..small()
     };
     let done = || Said::Ended(Outcome::Ok(common::model::Model::Number(1.0)));
-    // This one runs all the time and holds much more than any other. It has left nothing.
+    // This one runs all the time and holds memory. It has left nothing.
     let (said, neighbour) = mpsc::channel();
     let holds = "const m = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)); globalThis.all = [];
                  for (let i = 0; i < 1000; i++) all.push(new Intl.NumberFormat(['de', 'en', 'fr'][i % 3]));

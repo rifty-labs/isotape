@@ -269,7 +269,7 @@ export function nextStep<R extends Work, P extends Place>(
       if (other.isIdle) return { tenant, isAlone, instead: other.process };
       promised.add(other.process);
     }
-    // All behind it need the same process.
+    // All behind it wait too. Most need the same process. A run that gets its own does not, but it waits for its turn.
     if (rules.shared) return undefined;
   }
   return besideFirst(rules, waiting, promised);

@@ -112,7 +112,7 @@ export interface IsotapeOptions {
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
   |---|---|---|---|
-  | nobody | 1, and those that are [worn out](#placement) until their runs have ended | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+  | nobody | 1, and those that are [worn out](#placement) until their runs have ended; with `'shared-process'` also one for each run of a tenant that has left the most in one of these | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
   | one tenant | up to 9; with `'shared-process'` up to 33, all but 10 of them for 10 seconds at most unless other tenants leave more than it, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
@@ -1034,10 +1034,10 @@ next `input`.
   own one, some other tenant must have left more there than it: if nobody else leaves anything, more than half of all. That one then
   has up to `maxRunsPerTenant` processes of its own as well. All together stay within [the bound for all](#isotape). When the
   old process is gone, the same can happen again.
-- **Processes for one run hold no place in `maxProcesses`,** so nobody waits for them. Their tenant has at most
+- **Processes for one run hold no place in `maxProcesses`,** so no other tenant waits for the runs in them. Their tenant has at most
   `maxRunsPerTenant` runs at a time, as always: if it has those, its next run waits for one of its own, and the runs of others go ahead.
-  If there are as many processes as [there may ever be](#isotape) and a run may start, one of them is idle or about to be gone, and
-  the new one takes its place.
+  If there are as many processes as [there may ever be](#isotape) and a run may start, one of them is idle or about to be gone. The
+  new one waits until the system has ended that, and takes its place.
 - **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
