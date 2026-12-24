@@ -47,6 +47,7 @@ pub fn main() -> ExitCode {
             wrong_thread,
             fault,
             silent,
+            other_thread,
         ],
         named![
             it_cannot_open_files,
@@ -74,6 +75,7 @@ pub fn main() -> ExitCode {
             a_new_time_zone_file_is_nothing_to_it,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
+            the_log_names_the_call_of_another_thread,
             a_fault_ends_it_even_if_signals_were_blocked,
             a_fault_ends_it_even_if_signals_were_ignored,
             a_fault_is_not_told_to_another_process,
@@ -1547,4 +1549,40 @@ fn a_forbidden_call_is_named() {
     // Without stderr there is still the signal.
     let End { signal, stderr, .. } = run("silent", &[]);
     assert_eq!((signal, &stderr[..]), (Some(libc::SIGSYS), ""));
+}
+
+fn other_thread(_: &[String]) {
+    lock(&[]);
+    say(&std::process::id().to_string());
+    // Harms nobody if it is allowed, and no library makes it.
+    // SAFETY: has no requirement.
+    let thread = thread::spawn(|| unsafe { libc::getppid() });
+    // So the main thread is in another call when it hears of it.
+    thread.join().unwrap();
+}
+
+/// The line cannot name it, so it has the command that does. A new macOS may write its log in another way.
+///
+/// Only an administrator may read the log.
+fn the_log_names_the_call_of_another_thread() {
+    let end = run("other_thread", &[]);
+    assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
+    let (_, rest) = end.stderr.split_once("macOS logged which: sudo ").unwrap();
+    let (ask, _) = rest.split_once(". See macOS in docs/api.md").unwrap();
+    let process = end.stdout.trim_end();
+    assert!(ask.contains(&format!("({process}) deny")), "{ask}");
+    // Its name is there, too, unless many processes are refused something at the same time, as here.
+    // 39 is getppid.
+    let refusal = format!("({process}) deny(1) syscall-unix 39");
+    let mut said = String::new();
+    // It takes a moment until it is in the log. To ask takes about a second, so there is no pause.
+    for _ in 0..50 {
+        let log = Command::new("/bin/sh").args(["-c", ask]).output().unwrap();
+        assert!(log.status.success(), "{log:?}");
+        said = String::from_utf8_lossy(&log.stdout).into();
+        if said.contains(&refusal) {
+            return;
+        }
+    }
+    panic!("no {refusal:?} in {said:?}");
 }
