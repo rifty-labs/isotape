@@ -61,6 +61,10 @@ pub const V8_FLAGS: &[&str] = &[
     // the program that had dropped it still paid for it, and could be ended for what a neighbour keeps.
     // Cost: V8 opens and closes a piece for each such object. The store of pages for small objects stays.
     "--no-large-page-pool",
+    // A large array that becomes longer could grow where it is. V8 gives back the end of an array that was cut short in the
+    // same way as a whole one, and `heap.rs` tells them apart by where the object began.
+    // Cost: none now. This version of V8 has the code for it and never calls it. When V8 is updated: look again.
+    "--no-resize-large-object",
     // The same for WebAssembly: V8 compiles hot functions on the program's thread. On threads of V8's
     // own nobody would count the memory, which can be gigabytes, nor the time.
     // https://github.com/rifty-labs/isotape/issues/15

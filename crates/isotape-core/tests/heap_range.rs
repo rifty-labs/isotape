@@ -479,7 +479,7 @@ scenes! {
     fn an_array_cut_short_counts_in_full_until_it_is_gone() {
         // They lie side by side before they are cut: `slice` leaves no garbage between them.
         let program = Actor::start(64 * MIB, "let all = [];
-            const one = new Array(1 << 20).fill(1.5);
+            let one = new Array(1 << 20).fill(1.5);
             const garbage = () => { for (let i = 0; i < 100; i++) new Array(1 << 17).fill(1.5); };
             for (let i = 0; i < 20; i++) {
                 const some = Array.from({ length: 4 }, () => one.slice());
@@ -489,9 +489,11 @@ scenes! {
                 garbage();
             }
             await host.go();
-            all = [];
+            one = undefined;
+            // What lives for a while. V8 looks at the whole heap only when that has nearly filled it.
             for (;;) {
-                garbage();
+                all = [];
+                for (let i = 0; i < 30; i++) all.push(new Array(1 << 17).fill(1.5));
                 await host.go();
             }");
         // Another one, or nobody would miss the room.
