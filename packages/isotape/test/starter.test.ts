@@ -320,7 +320,7 @@ test("a worker with too much for a machine short of memory is ended with the run
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
 });
 
-test("many runs that read the same shared bytes do not end their worker, though the system counts them for each", onMac, async () => {
+test("many runs that read the same shared bytes do not end their worker, though the system counts them for each", onMac, async (t) => {
   // A pipe with a name, a new one for each time the starter asks. It asks when it has found a worker with too much.
   const [level, next] = [join(folder, "asked"), join(folder, "asked-next")];
   const pipeAt = (path: string) => execFileSync("/usr/bin/mkfifo", [path]);
@@ -338,6 +338,14 @@ test("many runs that read the same shared bytes do not end their worker, though 
     }
   })();
   const pool = new Pool(readPoolOptions({ placement: "shared-process" }), withLevel(level));
+  t.after(async () => {
+    await pool.close(true);
+    // One more answer waits for a question that nobody asks any more.
+    over = true;
+    const last = openSync(level, constants.O_RDONLY | constants.O_NONBLOCK);
+    await answers;
+    closeSync(last);
+  });
   const table = pool.shareBytes(() => new Uint8Array(64 << 20).fill(1));
   const code = `
     export default ({ table }, host) => {
@@ -354,12 +362,6 @@ test("many runs that read the same shared bytes do not end their worker, though 
   await until(() => asked >= 2);
   end.resolve(0);
   assert.deepEqual((await Promise.all(runs)).map(({ status }) => status), Array(12).fill("ok"));
-  await pool.close(false);
-  // One more answer waits for a question that nobody asks any more.
-  over = true;
-  const last = openSync(level, constants.O_RDONLY | constants.O_NONBLOCK);
-  await answers;
-  closeSync(last);
 });
 
 test("what had not begun when it died is rejected, and says why", time, async (t) => {
