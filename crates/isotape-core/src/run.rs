@@ -724,7 +724,6 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 #[cfg(test)]
 mod tests {
     use std::hint::black_box;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
@@ -1398,6 +1397,8 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         if !is_alone("a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others") {
             return;
         }
