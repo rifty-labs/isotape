@@ -64,7 +64,8 @@ export function groupOf(id: number): number | undefined {
 export function isKnown(id: number): boolean {
   try {
     return process.kill(id, 0);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     return false;
   }
 }
