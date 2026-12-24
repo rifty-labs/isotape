@@ -10,6 +10,7 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
+import { ANSWER_WINDOW } from "../src/protocol/index.ts";
 import { Session } from "../src/protocol/session.ts";
 import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
@@ -85,6 +86,17 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.ok(result.status === "lost");
   assert.match(result.reason, /\(too-many-calls\)/);
   // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
+  assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("answers that no program takes do not pile up in the service", time, async (t) => {
+  const run = open(t, "takes nothing");
+  let calls = 0;
+  const host = { ask: () => (calls++, new Uint8Array(ANSWER_WINDOW)) };
+  const result = await run({ host, limits: { hostCalls: 4 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  // The first went to the worker, and the others wait. Fewer if the calls came in one go.
   assert.ok(calls <= 5, `${calls} calls`);
 });
 

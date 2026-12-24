@@ -89,6 +89,13 @@ const attacks: Record<string, () => void> = {
       for (let id = 1; id < 1000; id++) setTimeout(call, id * 2, run, id);
     });
   },
+  /** Calls on and on, reads every answer, and never says that its program has taken one. */
+  "takes nothing": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      for (let id = 1; id < 1000; id++) setTimeout(call, id * 2, run, id);
+    });
+  },
   "noise": () => {
     send(Kind.hello, 0, writeHello);
     onStart(() => {

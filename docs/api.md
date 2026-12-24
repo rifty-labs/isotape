@@ -965,6 +965,10 @@ next `input`.
 - In `'shared-process'` one thread sends the [calls](#host-functions) of all programs that go on computing. It looks
   at them once a millisecond and waits for no program, so a tenant cannot keep back the calls of another. What it finds
   for a run is at most 64 KiB, and at most `hostCalls` calls.
+- [Answers of host functions](#host-functions) that a program does not take lie in its process up to 4 MiB and one answer
+  for each run, and the rest in your service, at most those of `hostCalls` calls for each run. A tenant can bring
+  this about with every run it has, so it has at most `maxRunsPerTenant` times that. Each run has its own 4 MiB: one
+  that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
