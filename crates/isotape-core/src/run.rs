@@ -1,13 +1,14 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
+use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
 
 use crate::clock::{self, Clock};
-use crate::codec::{self, Maker, NoRoom};
+use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, News, Stop};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
@@ -17,11 +18,10 @@ use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Program};
-use crate::shared_bytes::Shared;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 use crate::timers::{Callback, Timers};
-use crate::{Error, engine, guest_error, heap, host, pages, threads, wasm, watchdog};
+use crate::{Error, counts, engine, guest_error, heap, host, pages, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -125,7 +125,7 @@ impl Run {
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
     let account = Account::of(program.tenant);
-    let running = Running::accept(&program.limits, account, outlet)?;
+    let running = Running::accept(&program.limits, account, false, outlet)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(running, program)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -138,12 +138,14 @@ pub(crate) struct Running {
     pub(crate) output: SharedOutput,
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
+    is_setup: bool,
 }
 
 impl Running {
     pub(crate) fn accept(
         limits: &Limits,
         memory: Account,
+        is_setup: bool,
         outlet: impl Outlet,
     ) -> Result<Arc<Self>, Error> {
         limits.check()?;
@@ -154,6 +156,7 @@ impl Running {
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes)?,
             outlet: Box::new(outlet),
+            is_setup,
         }))
     }
 
@@ -172,7 +175,7 @@ impl Running {
         if let Some(finish) = self.control.finish() {
             let mut body = Vec::with_capacity(SMALL);
             let outcome = match finish.stopped {
-                Some(_) => no_result(&finish),
+                Some(_) => self.no_result(&finish),
                 None => outcome,
             };
             self.complete(Ended::other(&mut body, outcome), &finish);
@@ -209,7 +212,7 @@ impl Running {
 
     fn end(&self, finish: &Finish) {
         let mut body = Vec::with_capacity(SMALL);
-        let ended = Ended::other(&mut body, no_result(finish));
+        let ended = Ended::other(&mut body, self.no_result(finish));
         self.complete(ended, finish);
         self.say_end(body);
     }
@@ -231,19 +234,19 @@ impl Running {
         // Under a lock that all runs share.
         malloc::uncounted(|| self.outlet.ended(body));
     }
-}
 
-/// The outcome of a run that did not come to its end, or never got as far as its program.
-pub(crate) fn no_result(finish: &Finish) -> Outcome<'_> {
-    if let Some(thrown) = &finish.thrown {
-        return Outcome::Error(thrown.as_text());
-    }
-    match (finish.stopped, finish.usage) {
-        (Some(Stop::Cancelled), _) => Outcome::Cancelled,
-        // Only the input was there to fill the memory.
-        (_, None) => Outcome::InputTooLarge,
-        (Some(Stop::Limit(limit)), Some(_)) => Outcome::Limit(limit.on_the_wire()),
-        (None, Some(_)) => unreachable!("a program that ran to its end has a result"),
+    /// The outcome of a run that did not come to its end, or never got as far as its code.
+    pub(crate) fn no_result<'f>(&self, finish: &'f Finish) -> Outcome<'f> {
+        if let Some(thrown) = &finish.thrown {
+            return Outcome::Error(thrown.as_text());
+        }
+        match (finish.stopped, finish.usage) {
+            (Some(Stop::Cancelled), _) => Outcome::Cancelled,
+            // Only the input was there to fill the memory. A setup has none.
+            (_, None) if !self.is_setup => Outcome::InputTooLarge,
+            (Some(Stop::Limit(limit)), _) => Outcome::Limit(limit.on_the_wire()),
+            (None, _) => unreachable!("code that ran to its end has a result"),
+        }
     }
 }
 
@@ -252,7 +255,7 @@ pub(crate) const SMALL: usize = 512;
 
 /// The whole life of a run. `program` goes before `running`, and with that the outlet: whoever sees the
 /// outlet go knows that nothing of the program is left.
-fn on_thread(running: Arc<Running>, program: Program) {
+fn on_thread(running: Arc<Running>, mut program: Program) {
     let least = program.snapshot.as_ref().map(Snapshot::least_limits);
     if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
         // V8 ends the process if there is no room for a state, so that must not be tried.
@@ -266,7 +269,7 @@ fn on_thread(running: Arc<Running>, program: Program) {
     };
     isolate::guarded(&running, || {
         let mut isolate = RunIsolate::new(&program, running.clone());
-        let ended = in_isolate(&mut isolate.isolate, &program, &running);
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -278,7 +281,7 @@ fn on_thread(running: Arc<Running>, program: Program) {
 /// The message `ended`. `None` if the run was given up meanwhile.
 fn in_isolate(
     isolate: &mut v8::Isolate,
-    program: &Program,
+    program: &mut Program,
     running: &Arc<Running>,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
@@ -286,10 +289,9 @@ fn in_isolate(
     v8::scope!(let scope, isolate);
     let context = match program.snapshot {
         Some(_) => malloc::uncounted(|| {
-            v8::Context::from_snapshot(scope, 0, Default::default())
-                .expect("a snapshot has a context at index 0")
+            counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
         }),
-        None => v8::Context::new(scope, Default::default()),
+        None => counts::context(scope),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
     if malloc::too_much_left() || pages::too_much_code_left() {
@@ -309,10 +311,14 @@ fn in_isolate(
             .get_current_context()
             .set_temporal_host_system_utc_epoch_nanoseconds_callback(clock);
     }
-    scope.set_slot(Shared::new(&program.shared_bytes));
     scope.set_slot(Modules::new(&program.modules));
     let mut body = Vec::with_capacity(SMALL);
-    let input = program.input.value().read(&mut Maker { scope, control });
+    // Let go of here: it holds all shared bytes there were when it came.
+    let input = program.input.take();
+    let input = match input {
+        Some(input) => input.read(scope, control),
+        None => Ok(v8::undefined(scope).into()),
+    };
     let input = match input {
         Ok(input) => Some(input),
         Err(DecodeError::Violation(violation)) => running.outlet.broken(violation),
@@ -320,12 +326,22 @@ fn in_isolate(
             running.outlet.broken(Violation::UnknownObject)
         }
         Err(DecodeError::Sink(NoRoom::Heap | NoRoom::Buffers)) => None,
+        Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
+            let finish = control.finish()?;
+            let why = GuestError::ours("Error", unmappable("the input", &error));
+            let outcome = match finish.stopped {
+                Some(_) => running.no_result(&finish),
+                None => Outcome::Error(why.as_text()),
+            };
+            running.complete(Ended::other(&mut body, outcome), &finish);
+            return Some(body);
+        }
     };
     let arguments = input.and_then(|input| Some((input, host::install(scope, program, running)?)));
     let started = arguments.and_then(|arguments| Some((arguments, control.attach(handle)?)));
     let Some(((input, host), started)) = started else {
         let finish = control.finish()?;
-        running.complete(Ended::other(&mut body, no_result(&finish)), &finish);
+        running.complete(Ended::other(&mut body, running.no_result(&finish)), &finish);
         return Some(body);
     };
 
@@ -354,7 +370,7 @@ fn in_isolate(
     watchdog::forget(running);
     let finish = finish?;
     let ended = match written {
-        _ if finish.is_early() => Ended::other(&mut body, no_result(&finish)),
+        _ if finish.is_early() => Ended::other(&mut body, running.no_result(&finish)),
         Ok(ended) => ended,
         Err(End::Error(error)) => Ended::other(&mut body, Outcome::Error(error.as_text())),
         Err(End::TooLarge) => {
@@ -366,6 +382,14 @@ fn in_isolate(
     };
     running.complete(ended, &finish);
     Some(body)
+}
+
+/// `place` is where the program would have found them.
+pub(crate) fn unmappable(place: &str, error: &io::Error) -> String {
+    format!(
+        "The system could not give the program the shared bytes in {place}: {error}. Too many of them \
+         may be in use at once."
+    )
 }
 
 /// Why there is no value.
@@ -627,6 +651,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::allocator::Budget;
+    use crate::codec::Maker;
+    use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::{Limits, sys};
 
     struct Line(mpsc::Sender<&'static str>);
@@ -668,6 +694,7 @@ pub(crate) mod tests {
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes).unwrap(),
             outlet: Box::new(Line(said)),
+            is_setup: false,
         });
         (running, hears)
     }
@@ -716,7 +743,7 @@ pub(crate) mod tests {
             let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
             take(250 << 20);
             v8::scope!(let scope, &mut isolate.isolate);
-            let context = v8::Context::new(scope, Default::default());
+            let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
             sender.send(body(scope, &running.control)).unwrap();
         });
@@ -743,19 +770,45 @@ pub(crate) mod tests {
         });
         // A setup looks only at whether its end was early: it must not store what has not run.
         assert!(!began && finish.is_early());
-        assert!(matches!(no_result(&finish), Outcome::InputTooLarge));
-        let of_a_setup = crate::setup::early(&finish);
-        assert!(matches!(
-            of_a_setup,
-            Outcome::Limit(isotape_protocol::Limit::Memory)
-        ));
+        let (run, _) = running();
+        assert!(matches!(run.no_result(&finish), Outcome::InputTooLarge));
         let (began, finish) = with_6_mib_left(|scope, control| {
             let began = control.attach(scope.thread_safe_handle()).is_some();
             take(10 << 20);
             (began, control.finish().unwrap())
         });
-        let outcome = no_result(&finish);
+        let outcome = run.no_result(&finish);
         assert!(began && matches!(outcome, Outcome::Limit(isotape_protocol::Limit::Memory)));
+    }
+
+    /// A setup has no input, and the service takes no such answer for one.
+    #[test]
+    fn what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup() {
+        if !is_alone(
+            "run::tests::what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup",
+        ) {
+            return;
+        }
+        struct End(mpsc::Sender<Vec<u8>>);
+        impl Outlet for End {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self) {}
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body).unwrap();
+            }
+            fn broken(&self, _: Violation) -> ! {
+                unreachable!()
+            }
+        }
+        // As on the wire: the limit `memory`, and an input that is too large.
+        for (is_setup, outcome) in [(true, &[2, 0][..]), (false, &[4])] {
+            let (says_end, end) = mpsc::channel();
+            let limits = Limits::default();
+            Running::accept(&limits, Account::default(), is_setup, End(says_end))
+                .unwrap()
+                .lose();
+            assert!(end.recv().unwrap().starts_with(outcome), "{is_setup}");
+        }
     }
 
     /// The handles of an input count for the program: 8 MB for the first of these, 16 for the second. All
@@ -772,7 +825,13 @@ pub(crate) mod tests {
             let input = [&[10, 100][..], &part.repeat(100)].concat();
             assert!(with_6_mib_left(move |scope, control| {
                 let value = isotape_protocol::EncodedValue::at(&input, 0);
-                value.read(&mut Maker { scope, control }).is_ok() && !control.memory.is_over()
+                let shared_bytes = &SharedBytesById::default();
+                let mut maker = Maker {
+                    scope,
+                    control,
+                    shared_bytes,
+                };
+                value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
         }
         let modules = [("m".repeat(10_000_000).into(), "".into())];
@@ -797,6 +856,30 @@ pub(crate) mod tests {
         let (said, hears) = mpsc::channel();
         start(Program::new("export default 1"), Line(said)).unwrap();
         assert_eq!(hears.iter().collect::<Vec<_>>(), ["worn out", "ended"]);
+    }
+
+    /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
+    /// them. A copy it makes stands in one account, that of its `ArrayBuffer`s.
+    #[test]
+    fn shared_bytes_and_copies_of_them_are_no_working_memory() {
+        if !is_alone("run::tests::shared_bytes_and_copies_of_them_are_no_working_memory") {
+            return;
+        }
+        let bytes = SharedBytes::new(&vec![1; 64 << 20]).unwrap();
+        assert!(with_6_mib_left(move |scope, control| {
+            let array = shared_bytes::view(scope, &bytes).unwrap().unwrap();
+            let name = v8::String::new(scope, "shared").unwrap();
+            let global = scope.get_current_context().global(scope);
+            global.set(scope, name.into(), array.into());
+            let source = "shared.fill(2); globalThis.copy = shared.slice(); copy[copy.length - 1]";
+            let source = v8::String::new(scope, source).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = counts::script(scope, source, &origin).unwrap();
+            let last = script.run(scope).unwrap();
+            last.uint32_value(scope) == Some(2) && !control.memory.is_over()
+        }));
     }
 
     /// What `valueBytes` lets through fits: every element costs 40 bytes there and one handle here.

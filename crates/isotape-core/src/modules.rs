@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use isotape_protocol::Str;
 
 use crate::codec;
+use crate::counts;
 use crate::guest_error;
 use crate::malloc;
 use crate::ops::Handler;
@@ -132,7 +133,7 @@ fn compile<'s>(
         None,
     );
     let mut source = v8::script_compiler::Source::new(source, Some(&origin));
-    match v8::script_compiler::compile_module(caught, &mut source) {
+    match counts::module(caught, &mut source) {
         Some(module) => Ok(module),
         None => {
             let thrown = caught.exception().filter(|_| !caught.has_terminated());

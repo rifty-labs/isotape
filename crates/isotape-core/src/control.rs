@@ -334,7 +334,7 @@ mod tests {
         crate::engine::start(crate::engine::abort);
         let ends = |wall_time, cpu_time, stop: Option<Stop>| {
             let control = Control::new(wall_time, cpu_time, Account::default());
-            let isolate = &mut v8::Isolate::new(Default::default());
+            let isolate = &mut crate::counts::isolate(Default::default());
             control.attach(isolate.thread_safe_handle()).unwrap();
             control.fail(GuestError::ours("Error", "left a job".into()));
             if let Some(stop) = stop {

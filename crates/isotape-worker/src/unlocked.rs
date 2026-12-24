@@ -9,9 +9,7 @@ mod end;
 mod outbox;
 mod serve;
 
-use std::os::fd::BorrowedFd;
-
-use isotape_sandbox::Unavailable;
+use isotape_sandbox::{Closed, Unavailable};
 
 fn main() {
     let shared = std::env::args().any(|argument| argument == "--shared-process");
@@ -23,9 +21,9 @@ fn main() {
 /// # Safety
 ///
 /// That of [`isotape_sandbox::lock_down`].
-unsafe fn lock_if_there_is_one(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+unsafe fn lock_if_there_is_one(closed: Closed) -> Result<(), Unavailable> {
     // SAFETY: the caller promises the same.
-    match unsafe { isotape_sandbox::lock_down(keep) } {
+    match unsafe { isotape_sandbox::lock_down(closed) } {
         Err(Unavailable::Platform) => {
             eprintln!(
                 "isotape: THIS WORKER HAS NO SANDBOX. It is only for isotape's own tests: never give \

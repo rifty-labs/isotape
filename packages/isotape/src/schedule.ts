@@ -257,16 +257,16 @@ function besideFirst<R extends Work, P extends Place>(
 }
 
 /**
- * The worn-out processes that have to make room now, because a run of another tenant needs a place. From
- * then on they have seconds left, not all the time of their runs. Without this a tenant could wear out one process
- * after another, keep a long run in each, and so hold every place for as long as its limits allow.
+ * The worn-out processes that have to make room now, because a run of another tenant needs a place. From then on they
+ * have seconds left, not all the time of their runs. Without this a tenant could wear out one process after another,
+ * keep a long run in each, and so hold every place for as long as its limits allow.
  *
  * That is never taken back, whoever comes, ends or is cancelled later: else something that happens again and again could
  * put it off for ever.
  *
  * It is all of them, unless enough places are free or come free anyway for the one that waits and those ahead of it.
- * Who gets which is for `nextStep` to say, and depends on what ends first. A rule that spares some has to foresee that, and where it is
- * wrong somebody waits for one process after the other.
+ * Who gets which is for `nextStep` to say, and depends on what ends first. A rule that spares some has to foresee that,
+ * and where it is wrong somebody waits for one process after the other.
  *
  * In a shared process one place is for all, so it is one: the first to be idle of those without a run of the tenant that
  * waits. Nobody's own runs are ended if only the next one of the same tenant waits.

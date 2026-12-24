@@ -1,11 +1,10 @@
 # API reference
 
-This API is being built. `run`, `prepare` and `close` work from this repository; there is no package to install.
-Not there yet: `shareBytes` and `cacheDirectory`; the service refuses them with `ISOTAPE_BAD_OPTION`. In programs,
-`Atomics.waitAsync` does not work yet; an error says so. Also not
-there yet: isotape does not watch how much memory a worker process keeps or how far it grows, and starts none ahead
-of time; and it keeps the source texts of programs, but not their compiled form, so each run compiles its own. For a
-first look, read the [README](../README.md).
+This API is being built. All methods work from this repository; there is no package to install.
+Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
+does not work yet; an error says so. Also not there yet: isotape does not watch how much memory a worker process
+keeps or how far it grows, and starts none ahead of time; and it keeps the source texts of programs, but not their
+compiled form, so each run compiles its own. For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -59,7 +58,7 @@ export interface IsotapeOptions {
 }
 ```
 
-- The constructor starts nothing. The first `run`, `prepare` or `shareBytes` starts a process.
+- The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process.
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
@@ -81,11 +80,14 @@ export interface IsotapeOptions {
 - **Memory to plan for.** Programs hold at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32 ×
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
   worker process itself, idle ones included; the output a run has collected, up to `outputBytes`, and the
-  values it is sending, up to twice `valueBytes`; all shared bytes that a process has used and you have not
-  released; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
+  values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
+  released them and the last run that needs them has ended, so for a while the old and the new table if you
+  replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
   memory pages; the working memory of V8, up to 576 MiB for a program and rarely more than a few; and the
-  margin by which a program can pass its [limits](#limits). For prepared states see
-  [there](#prepared-environment).
+  margin by which a program can pass its [limits](#limits). An example: every run gets one handle of 64 MiB.
+  Your service holds 64 MiB, each of 64 processes a copy, together 4 GiB; and if 32 programs at once write
+  all over it, that is 2 GiB more, on top of the 8 GiB. isotape does not bound this: you choose what you share.
+  For prepared states see [there](#prepared-environment).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
@@ -100,8 +102,9 @@ export interface IsotapeOptions {
   that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
   wait too; only one that has just been started still takes runs until it is ready. While `maxProcesses` exist, a tenant
   that needs a new process because of a [program that does not stop](#limits), or because the old one is
-  [worn out](#placement), waits until the old one has ended, and no process of another tenant makes room for it alone. With
-  `maxProcesses` above `maxRuns`, as by default, there is always a place, and it does not wait for a worn-out one.
+  [worn out](#placement), waits until the old one has ended, and no process of another tenant makes room for it
+  alone. With `maxProcesses` above `maxRuns`, as by default, there is always a place, and it does not wait for a
+  worn-out one.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
@@ -141,6 +144,9 @@ export interface RunOptions {
   nothing will: a wrong option, an input that cannot cross or does not fit, no worker process, an instance
   already closed.
   Trying again is then safe.
+
+One case is outside this rule: if the system refuses to map [shared bytes](#shared-bytes) in the `input`, nothing of
+the program ran, and `run` resolves with an `'error'`.
 
 `run` reads and copies everything you pass, `input` and the `host` object included, before it returns its
 promise. Changing them afterwards has no effect, also when the run is still waiting. Only the `signal` stays
@@ -377,6 +383,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
   Repeat it only if they can bear a second call, and only once: a program that crashes its process does so
   every time.
+- An `'error'` whose message begins with `The system could not give the program the shared bytes in the input` is
+  your machine's, and nothing of the program ran: see [shared bytes](#shared-bytes). But a program can throw the same.
 - A program can throw anything. `name`, `message` and `stack` are always strings, and they and a `code`
   that is a string are cut at 8 192 UTF-16 units each; for a thrown value that is not an error, `name`
   is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
@@ -445,9 +453,11 @@ Whole numbers:
   the program may go on, but only inside its isolate.
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
-  the wall limit it has 30 seconds more while it has not read all of the `input` or of the prepared state.
+  the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
+  the prepared state.
 - **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
-  `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
+  `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
+  reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
   until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
@@ -505,7 +515,8 @@ Whole numbers:
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
   entries: isotape needs working memory for each while it builds it, and about that many numbers or
-  texts already pass what a program may hold, whatever its `heapMiB`. In parts of a million they fit. An answer
+  texts already pass what a program may hold, whatever its `heapMiB`. In parts of a million they fit. Two million small `Uint8Array`s pass it too, in whatever
+  parts: join them into one. An answer
   whose bytes do not fit `buffersMiB` makes that call reject with a `RangeError`; one that does not fit
   `heapMiB` ends the run with `'memory'`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or
@@ -681,9 +692,9 @@ const result = await isotape.run({
   `ISOTAPE_BAD_OPTION` with the least that works. Loading the copy happens before the program starts: it
   counts toward no time limit, and `usage` does not show it. V8 needs working memory for it, on top of those limits
   and for each run that starts. For a few large strings, arrays of whole numbers and `ArrayBuffer`s that is less
-  than 1 MiB. For many small things it goes by their number: for millions of small objects, arrays or numbers we
-  measured up to 4 times the size of the state while it loads, and up to twice the size, for small
-  `ArrayBuffer`s, that stay until the run ends or the program lets go of them.
+  than 1 MiB. For many small things it goes by their number. The most we measured while a state loads was 5.3 times
+  its size, for 4 million empty objects. The most that stayed afterwards was 2.1 times its size, for 260,000
+  `ArrayBuffer`s of one byte.
 - What setup computes from the clock or from randomness is the same in every run: a key from
   `crypto.getRandomValues` too, and every tenant can read it. The functions themselves (`Date.now`, `Math.random`,
   `performance.now`, `crypto.getRandomValues`) work afresh in each run, also where setup kept a reference. So
@@ -735,14 +746,30 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 - **Writes stay in the run.** The operating system copies a memory page when a program first writes to
   it. Nobody else sees the change, and the stored bytes never change.
 - **Once per run.** The same handle again in one run, in `input` or from a host function, gives the program
-  the same `Uint8Array`, with whatever it has done to it.
-- The bytes do not count toward `buffersMiB`. A program that writes all over them uses up to
-  `byteLength` more memory than its limits say, for each handle you give it, in whole memory pages; plan
-  for it. Make handles ahead of time, not one per host call.
+  the same `Uint8Array`, with whatever it has done to it. If it has given the buffer away with `transfer()`, that
+  array is empty for the rest of the run, and only there.
+- **The bytes count toward no limit of the run,** also where it has written to them: not toward `buffersMiB`, and
+  not toward the 256 MiB of [working memory](#limits) or the 2 GiB of all programs in a process. So a program that
+  writes all over them uses up to `byteLength` more memory than its limits say, once for each handle you give it,
+  in whole memory pages; plan for it. What it makes out of them, such as with `slice()`, counts toward
+  `buffersMiB`, as always.
+- **Make handles ahead of time,** not one for each host call. A process gets the bytes before the first
+  run there that needs them, and that run's time does not start until they are there. If a host function is the
+  first to return them, the program runs already: sending them counts toward its `wallMs`.
+- **Few large ones are better than many small ones.** On Linux each handle is an open file in every
+  process that has it, and each run maps each of its handles. Both have a bound in the system, often about 65,000
+  mappings for a process. If the system refuses a mapping, the run ends with `status: 'error'` before the
+  program starts, or the host call rejects with `HOST_FUNCTION_FAILED`; the message says why. If it refuses the
+  memory or the file for a copy, the process ends, and its runs are `'lost'`.
+- One handle holds at most 2032 MiB. `shareBytes` rejects more, and what is not a `Uint8Array`, with
+  `ISOTAPE_BAD_OPTION`.
 - A host function that returns a released handle has failed, as if its value could not cross.
 - `shareBytes` copies your array when you call it. Changing the array afterwards has no effect.
 - Only runs you give the handle to can read the bytes. Like an environment, a handle belongs to the
-  `Isotape` that made it.
+  `Isotape` that made it. Another one refuses it with `ISOTAPE_BAD_OPTION`, and a host function that returns it
+  has failed.
+- Call `release` when you need a handle no more. isotape does not notice that you have forgotten it: until
+  then your service and each process that has the bytes keep them, a process until it ends.
 - The program cannot return them by reference: a result is a copy and counts toward `valueBytes`.
 
 ## Calling the same function many times
@@ -942,7 +969,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; split an array or object of 16 million entries and more |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; no program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
@@ -956,13 +983,18 @@ Errors a program sees when a host call fails:
 | Class and `code` | When |
 |---|---|
 | `Error` with your `code` | the function threw `ErrorForGuest` |
-| `Error`, `HOST_FUNCTION_FAILED` | the function threw anything else, or returned a value that cannot cross |
+| `Error`, `HOST_FUNCTION_FAILED` | the function threw anything else, or returned a value that cannot cross; or the system refused to map the shared bytes in it, which is not in `hostErrors` |
 | `TypeError`, `VALUE_CANNOT_CROSS` | the argument cannot cross, or there was more than one |
 | `RangeError`, `VALUE_TOO_LARGE` | the argument alone is larger than `valueBytes`, or the bytes in the answer do not fit `buffersMiB` |
 
 ## What a run costs
 
-Counts, not times. They are the design; tests will assert them once the code exists.
+Counts, not times. Tests hold the steps in V8, the messages and most of the copies as exact numbers, so a change that
+raises one has to say why.
+
+In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
+nothing of them is used again. It compiles the program and each module it imports. A run without a prepared environment
+also compiles one short script of isotape's.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
@@ -972,7 +1004,7 @@ Counts, not times. They are the design; tests will assert them once the code exi
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
 | each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
-| `SharedBytes` in an input | none of its own | none; only pages the program writes to |
+| `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
 
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than

@@ -90,6 +90,7 @@ mod allocator;
 mod clock;
 mod codec;
 mod control;
+mod counts;
 mod encoding;
 mod engine;
 mod error;
@@ -124,7 +125,9 @@ mod watchdog;
 
 pub use control::STOP_GRACE;
 #[doc(hidden)]
-pub use engine::set_up as set_up_v8;
+pub use counts::{Counts, counts};
+#[doc(hidden)]
+pub use engine::{Identity, set_up as set_up_v8, v8_identity};
 pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version};
 pub use error::Error;
 pub use limits::{HEAP_CUSHION, Limits};
@@ -132,6 +135,6 @@ pub use outcome::GuestError;
 pub use program::{Answer, Input, Program};
 pub use run::{Outlet, Run, start};
 pub use setup::{Setup, prepare};
-pub use shared_bytes::SharedBytes;
+pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
 pub use text::Text;

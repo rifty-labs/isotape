@@ -4,10 +4,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
-use crate::isolate;
-use crate::malloc;
-use crate::platform;
 use crate::sys;
+use crate::{counts, isolate, malloc, platform};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -276,6 +274,29 @@ fn meaning(text: &[u8], after_header: bool) -> Meaning {
 /// ```
 pub fn v8_version() -> &'static str {
     v8::V8::get_version()
+}
+
+/// Which V8 this program is linked with, asked of V8 itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub version: &'static str,
+    /// Changes with the version, with pointer compression and with most flags.
+    pub cache_tag: u32,
+    /// What V8 grants when asked for a heap of 16 GiB: about 4 GiB with pointer compression.
+    pub heap_ceiling_bytes: usize,
+}
+
+/// V8 must have been started.
+#[doc(hidden)]
+pub fn v8_identity() -> Identity {
+    const ASKED: usize = 16 << 30;
+    let params = v8::CreateParams::default().heap_limits(0, ASKED);
+    let mut isolate = counts::isolate(params);
+    Identity {
+        version: v8_version(),
+        cache_tag: v8::script_compiler::cached_data_version_tag(),
+        heap_ceiling_bytes: isolate.get_heap_statistics().heap_size_limit(),
+    }
 }
 
 #[cfg(test)]

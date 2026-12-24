@@ -7,7 +7,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
-import { left } from "./garbage.ts";
+import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { workers } from "./processes.ts";
 
@@ -85,6 +85,73 @@ test("a state goes to each process once, and a run from it costs no message more
   assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "text", "text"]);
 });
 
+test("shared bytes go to each process once, and a run that has them costs no message more", time, async (t) => {
+  for (const placement of ["process-per-tenant", "shared-process"] as const) {
+    const { isotape, run } = open(t, { placement });
+    const take = watch(t);
+    const bytes = await isotape.shareBytes(new Uint8Array(1 << 20));
+    assert.deepEqual(take(), { sent: [], received: [], writes: 0, tenants: [] });
+    const options = { input: { bytes, again: [bytes] }, code: "export default ({ bytes }) => bytes.length" };
+    await run("a", options);
+    // They go before `start`, which waits for nothing else.
+    assert.deepEqual(take().sent, ["hello", "text", "bytes", "start"]);
+    await run("a", options);
+    assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+    await Promise.all([run("b", options), run("b", options)]);
+    const isShared = placement === "shared-process";
+    assert.deepEqual(take().sent.sort(), isShared ? ["start", "start"] : ["bytes", "hello", "start", "start", "text"]);
+    // An answer brings those that the process does not have, once.
+    const more = await isotape.shareBytes(new Uint8Array(1 << 20));
+    const get = { code: "export default (_, host) => Promise.all([host.get(), host.get()])", host: { get: () => [bytes, more, more] } };
+    await run("a", { ...get, limits: { valueBytes: 16 << 20 } });
+    assert.deepEqual(take().sent, ["text", "start", "bytes", "answer", "answer"]);
+    // One that cannot cross brings nothing.
+    const unsent = await isotape.shareBytes(new Uint8Array(1 << 20));
+    const code = "export default (_, host) => host.get().catch(() => 1)";
+    assert.equal((await run("a", { code, host: { get: () => [unsent, () => {}] } })).status, "ok");
+    assert.deepEqual(take().sent, ["text", "start", "answer"]);
+    // Released once in each.
+    bytes.release();
+    more.release();
+    await run("a");
+    await run("b");
+    const releases = isShared ? ["release", "release"] : ["release", "release", "release"];
+    assert.deepEqual(take().sent.sort(), [...releases, "start", "start", ...(isShared ? ["text"] : ["text", "text"])]);
+    t.mock.restoreAll();
+  }
+});
+
+test("large bytes have one place in the service on their way in, and three on their way out", time, async (t) => {
+  const { isotape, run } = open(t);
+  const large = 1 << 20;
+  /**
+   * What `work` takes for arrays, in times `large`. A copy needs a place, so the usual ways to make one all show. One
+   * made piece by piece, or in memory that is no array's, does not.
+   */
+  const places = async (work: () => Promise<unknown>) => {
+    // Now, so that none comes while `work` goes on and gives places back. V8 frees them on another thread after a
+    // collection, and waits for that before the next one.
+    collect();
+    collect();
+    const before = process.memoryUsage().arrayBuffers;
+    await work();
+    // Beside the bytes there is what the pipe is read into, 64 KiB at a time.
+    return Math.round((process.memoryUsage().arrayBuffers - before) / large);
+  };
+  const value = async (input: unknown) => {
+    const code = `export default (x) => (x.length === undefined ? new Uint8Array(${large}) : x.length)`;
+    const result = await run("a", { code, input });
+    return result.status === "ok" ? result.value : result;
+  };
+  await value([]);
+  const input = new Uint8Array(large);
+  // The message.
+  assert.equal(await places(async () => assert.equal(await value(input), large)), 1);
+  // The pieces that the pipe gives, the message they make, and an array of the caller's own.
+  assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 3);
+  assert.equal(await places(() => isotape.shareBytes(input)), 1);
+});
+
 test("a host call is one message each way, and calls overlap", time, async (t) => {
   const { run } = open(t);
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
@@ -124,13 +191,15 @@ test("a tenant with a run in the process keeps its number, however many others c
   for (const other of await Promise.all(others)) assert.equal(other.status, "cancelled");
   // The worker adds up what the programs of one tenant hold by this number.
   await run("a");
+  // The oldest of the others was forgotten in its place.
+  await run("other 0");
   end();
   await result;
-  assert.deepEqual(take().tenants, [1, 1]);
-  // Nothing runs, so all can be forgotten: the oldest goes for each new one.
+  assert.deepEqual(take().tenants, [1, 1, 10_003]);
+  // Nothing runs, so it can go too.
   await run("one more");
   await run("a");
-  assert.deepEqual(take().tenants, [10_003, 10_004]);
+  assert.deepEqual(take().tenants, [10_004, 10_005]);
 });
 
 test("a process keeps 8 MiB of texts; the one not used for longest leaves first and comes back", time, async (t) => {

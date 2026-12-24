@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::outcome::GuestError;
 use crate::run::Running;
-use crate::{malloc, wasm_size};
+use crate::{counts, malloc, wasm_size};
 
 /// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
 ///
@@ -158,7 +158,7 @@ pub(crate) fn evaluate<'s>(
     let name = v8::String::new(scope, "isotape")?.into();
     let origin =
         v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-    let result = v8::Script::compile(scope, source, Some(&origin))?.run(scope)?;
+    let result = counts::script(scope, source, &origin)?.run(scope)?;
     result.try_cast().ok()
 }
 

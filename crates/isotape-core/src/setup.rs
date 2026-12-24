@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 
-use crate::control::{Control, Finish, Stop};
+use crate::control::{Control, Finish};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
 use crate::malloc::{self, Account};
@@ -14,7 +14,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, engine, late_names, ops, threads, wasm, watchdog};
+use crate::{Error, counts, engine, late_names, ops, threads, wasm, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -67,7 +67,7 @@ impl Setup {
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
-    let running = Running::accept(&setup.limits, Account::default(), outlet)?;
+    let running = Running::accept(&setup.limits, Account::default(), true, outlet)?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(&setup, &running)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -115,7 +115,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     };
     let mut body = Vec::new();
     let outcome = match &left {
-        _ if finish.is_early() => early(&finish),
+        _ if finish.is_early() => running.no_result(&finish),
         Left::State => {
             let stored = engine::while_doing(CANNOT_KEEP, || {
                 let blob = isolate.into_blob();
@@ -156,14 +156,6 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     std::mem::forget(share);
 }
 
-/// As [`run::no_result`], but a setup has no input that could be too large.
-pub(crate) fn early(finish: &Finish) -> Outcome<'_> {
-    match finish.stopped {
-        Some(Stop::Limit(limit)) => Outcome::Limit(limit.on_the_wire()),
-        _ => run::no_result(finish),
-    }
-}
-
 /// V8 writes a state into a buffer that doubles when it is full, and its allocator ends the process
 /// without a word when asked for 2 GiB at once. So a state has to stay below 1 GiB. An object can take
 /// about twice as much there as on the heap; the few MiB below that are for V8's own.
@@ -195,9 +187,9 @@ fn evaluate(
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
-    let default = v8::Context::new(scope, Default::default());
+    let default = counts::context(scope);
     scope.set_default_context(default);
-    let context = v8::Context::new(scope, Default::default());
+    let context = counts::context(scope);
     // Programs find it at index 0.
     scope.add_context(context);
     let scope = &mut v8::ContextScope::new(scope, context);
