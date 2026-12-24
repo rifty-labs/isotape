@@ -331,15 +331,16 @@ scenes! {
     /// make V8's collections so slow that a busy machine can lose the thread for the time alone, see
     /// <https://github.com/rifty-labs/isotape/issues/60>, so the object here has numbers.
     fn what_grows_without_end_costs_no_thread() {
-        for code in [
-            "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i",
-            "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
-            "const all = []; for (;;) all.push([])",
-            "const all = []; for (let i = 0;; i++) all.push(i)",
+        for (heap, code) in [
+            (128, "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i"),
+            (128, "const all = new Map(); for (let i = 0;; i++) all.set(i, i)"),
+            // At its own limit V8 would collect garbage for longer than a program has to stop.
+            (512, "const all = []; for (;;) all.push([])"),
+            (128, "const all = []; for (let i = 0;; i++) all.push(i)"),
             // Calls beyond the 64 in flight wait on the heap.
-            "for (;;) host.go(1)",
+            (128, "for (;;) host.go(1)"),
         ] {
-            let program = Actor::start(128 * MIB, code);
+            let program = Actor::start(heap * MIB, code);
             let end = std::iter::repeat_with(|| program.waits()).find_map(Result::err);
             assert_eq!(end, Some(ended("memory")), "{code}");
             assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
@@ -352,11 +353,12 @@ scenes! {
             let fill = "const fill = (n) => Array.from({ length: n }, () => new Array(1000).fill(1.5));";
             Actor::start(64 * MIB, &format!("{fill} {body}; return 1")).end()
         };
-        // 46 MiB, 62 MiB, and ten times 27 MiB of which nine are garbage. The limit leaves 56 for what survives.
         let keep = |arrays| run(&format!("const all = fill({arrays}); for (let i = 0; i < 100; i++) fill(100); all.at(0)"));
-        assert_eq!(keep(6000), ended("1"));
+        // The limit leaves 56 MiB for what survives. A page of 256 KiB has 31 of these arrays, so this is 52 and 65.
+        assert_eq!(keep(6500), ended("1"));
         assert_eq!(keep(8100), ended("memory"));
-        let garbage = "let some; for (let i = 0; i < 10; i++) { some = undefined; some = fill(3500) }";
+        // 47 MiB that stay and 2 that change. Until V8 collects all garbage, more than 56 survive.
+        let garbage = "const all = fill(5800); let some; for (let i = 0; i < 300; i++) some = fill(300); all.at(0)";
         assert_eq!(run(garbage), ended("1"));
     }
 
