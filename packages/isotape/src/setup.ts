@@ -65,7 +65,7 @@ export class Setup implements ChildOwner {
 
   /** Ends it, whatever it is doing. */
   cancel(): void {
-    this.fail(new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed, and with it the setup."));
+    this.fail(cancelled());
   }
 
   /** Ends it for this reason. */
@@ -152,6 +152,11 @@ export class Setup implements ChildOwner {
         throw new Error(`A setup does not end with "${outcome.type}"`);
     }
   }
+}
+
+/** Why a setup ended that `close` has cancelled. */
+export function cancelled(): IsotapeError {
+  return new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed, and with it the setup.");
 }
 
 function title({ name, message }: ProgramError): string {

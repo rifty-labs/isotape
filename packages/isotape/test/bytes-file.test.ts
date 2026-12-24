@@ -354,6 +354,54 @@ test("one tenant may take all the room until its process ends, and the others ge
   assert.deepEqual(places, [1]);
 });
 
+test("a program that goes on costs the others of a shared process the way by the file, and nothing else", { ...time, ...needsFile }, async (t) => {
+  // So there are 50 MiB for all files.
+  system(t, 100 * MIB);
+  const seen = watchSteps(t);
+  const { run } = open(t, { placement: "shared-process" });
+  await run("a");
+  const runs: Run[] = [];
+  const { start } = WorkerProcess.prototype;
+  t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
+    start.call(this, run);
+    runs.push(run);
+  });
+  const [began, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<Uint8Array>()];
+  const limits = { cpuMs: 30_000, wallMs: 30_000 };
+  const isIt = "(x) => [x.length, x.every((byte) => byte === 7)]";
+  const get = () => (began.resolve(), answer.promise);
+  const beside = run("b", { code: `export default async (_, host) => (${isIt})(await host.get())`, host: { get }, limits });
+  await began.promise;
+  // It ignores its stop, so its thread goes on until the process ends. Its limit is processor time: by the other one it could
+  // be stopped before it gets there.
+  const code = "export default async (_, host) => { await host.get(); [].indexOf.call({ length: 2 ** 53 - 1 }, 1); }";
+  const large = { get: () => new Uint8Array(45 * MIB) };
+  assert.equal((await run("a", { code, host: large, limits: { cpuMs: 1000, wallMs: 30_000 } })).status, "limit");
+  const bytes = new Uint8Array(10 * MIB).fill(7);
+  const next = () => run("c", { code: `export default ${isIt}`, input: bytes, limits });
+  // In the next process, while the old one is still there. That one has 10 seconds left, so nothing is waited for before
+  // its last run has what it needs.
+  const inNext = next();
+  assert.deepEqual(runs.map(({ handed }) => handed), [1, 1, 1]);
+  assert.notEqual(runs[2]!.process, runs[0]!.process);
+  let inFile: number | undefined;
+  const { answer: give } = WorkerProcess.prototype;
+  t.mock.method(WorkerProcess.prototype, "answer", function (this: WorkerProcess, ...given: Parameters<typeof give>) {
+    give.apply(this, given);
+    inFile = given[0].places.length;
+  });
+  answer.resolve(bytes);
+  assert.deepEqual(valueOf(await beside), [10 * MIB, true]);
+  assert.equal(inFile, 0, "the answer has the place that the thread may still read");
+  assert.deepEqual(valueOf(await inNext), [10 * MIB, true]);
+  // With its last run the old process ends, and the room is free.
+  await until(() => bytesTaken() < 45 * MIB);
+  const places = watchPlaces(t);
+  assert.deepEqual(valueOf(await next()), [10 * MIB, true]);
+  assert.deepEqual(places, [1]);
+  assert.deepEqual(seen.wrong, []);
+});
+
 test("a run that its process hands back gets the same bytes in the next one", { ...time, ...needsFile }, async (t) => {
   const seen = watchSteps(t);
   const { run } = open(t, { placement: "shared-process" });
