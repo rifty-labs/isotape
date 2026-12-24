@@ -1,0 +1,13 @@
+# A machine of a user: Node and the package managers, no compiler, no Python, no Rust. Everything that needs the network
+# happens here. The tests then run without one.
+ARG BASE NODE
+FROM ${NODE} AS node
+RUN npm install --global --ignore-scripts --prefix /opt/pnpm pnpm@12.30.1 \
+ && npm install --global --ignore-scripts --prefix /opt/yarn4 @yarnpkg/cli-dist@4.19.0
+FROM ${BASE}
+# For the node images this changes nothing. Others get the same Node, built by the Node project.
+COPY --from=node /usr/local /usr/local
+COPY --from=node /opt /opt
+USER 1000:1000
+ENV HOME=/tmp
+WORKDIR /tmp

@@ -1,0 +1,14 @@
+#!/bin/sh
+# The first process on the old kernel.
+export PATH=/usr/local/bin:/usr/bin:/usr/sbin HOME=/tmp ONLY=npm
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmp /tmp
+chmod 1777 /tmp
+/busybox ip link set lo up
+uname -r
+setpriv --reuid=1000 --regid=1000 --clear-groups node --test --test-reporter=spec /clean/installs.test.ts
+echo "exit code: $?"
+echo o > /proc/sysrq-trigger
+sleep 10

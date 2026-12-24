@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Installs the packed packages on machines like those of users: in containers, without a network.
+#
+#   node packages/packaging/src/pack.ts --worker linux-x64=<file> && packages/packaging/clean/run.sh [row]...
+#
+# LIMITS holds more options for `docker run`.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# The oldest Node that packages/isotape/package.json allows, on Debian 12.
+DEBIAN=node:24.14.1-bookworm-slim@sha256:b506e7321f176aae77317f99d67a24b272c1f09f1d10f1761f2773447d8da26c
+ALPINE=node:24.14.1-alpine@sha256:8510330d3eb72c804231a834b1a8ebb55cb3796c3e4431297a24d246b8add4d5
+# The oldest glibc, 2.28, and a new one.
+OLD=almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+NEW=fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+
+packages=$(mktemp -d)
+trap 'rm -rf "$packages"' EXIT
+cp ../dist/*.tgz "$packages"
+chmod -R a+rX "$packages"
+
+# try <image> <node image> <test> [option of docker run]...
+# Only the tarballs and the tests go in: nothing of the workspace.
+try() {
+  local image test=$3
+  image=$(docker build --quiet --build-arg BASE="$1" --build-arg NODE="$2" .)
+  shift 3
+  # shellcheck disable=SC2086
+  docker run --rm --init --network none ${LIMITS:-} -v "$packages:/packages:ro" -v "$PWD:/clean:ro" "$@" "$image" \
+    node --test --test-reporter=spec "/clean/$test.test.ts"
+}
+
+# The same on Linux 4.18, in a virtual machine. Needs /dev/kvm.
+old_kernel() {
+  local machine user root
+  user=$(docker build --quiet --build-arg BASE="$OLD" --build-arg NODE="$DEBIAN" .)
+  machine=$(docker build --quiet old-kernel)
+  root=$(docker create "$user")
+  docker cp --quiet "$packages/." "$root:/packages"
+  docker cp --quiet . "$root:/clean"
+  docker export "$root" > "$packages/root.tar"
+  docker rm "$root" > /dev/null
+  # shellcheck disable=SC2086
+  docker run --rm --init --network none ${LIMITS:-} --device /dev/kvm \
+    -v "$packages/root.tar:/root.tar:ro" -v "$PWD/old-kernel/init:/guest-init:ro" "$machine" | tee "$packages/kernel.out"
+  # A machine has no exit code.
+  grep -q "^4\.18\." "$packages/kernel.out" && grep -q "^exit code: 0" "$packages/kernel.out"
+}
+
+row() {
+  case $1 in
+    installs) try "$DEBIAN" "$DEBIAN" installs ;;
+    refuses) try "$DEBIAN" "$DEBIAN" refuses ;;
+    musl) try "$ALPINE" "$ALPINE" musl ;;
+    old-glibc) try "$OLD" "$DEBIAN" installs -e ONLY=npm ;;
+    new-glibc) try "$NEW" "$DEBIAN" installs -e ONLY=npm ;;
+    old-kernel) old_kernel ;;
+    hardened) try "$DEBIAN" "$DEBIAN" sandbox --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:exec ;;
+    no-seccomp) try "$DEBIAN" "$DEBIAN" sandbox -e SECCOMP=refused --security-opt "seccomp=$PWD/no-seccomp.json" ;;
+    *) echo "There is no row $1." >&2; return 64 ;;
+  esac
+}
+
+[ $# -gt 0 ] || set -- installs refuses musl old-glibc new-glibc old-kernel hardened no-seccomp
+# All at once: they wait for the disk more than for a processor.
+declare -A running
+for name in "$@"; do
+  row "$name" > "$packages/$name.log" 2>&1 &
+  running[$name]=$!
+done
+failed=()
+for name in "$@"; do
+  wait "${running[$name]}" || failed+=("$name")
+  echo "== $name"
+  cat "$packages/$name.log"
+done
+[ ${#failed[@]} -eq 0 ] || { echo "failed: ${failed[*]}" >&2; exit 1; }

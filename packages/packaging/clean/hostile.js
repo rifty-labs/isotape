@@ -1,0 +1,48 @@
+// Hostile programs under the default sandbox. Copied into a project that has nothing but the installed package.
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { Isotape } from 'isotape';
+
+const isotape = new Isotape();
+const run = (code, more) => isotape.run({ tenant: 'attacker', code, ...more });
+
+const loop = await run('export default () => { for (;;); }', { limits: { cpuMs: 200 } });
+assert.equal(loop.status, 'limit');
+assert.equal(loop.limit, 'cpu');
+
+const memory = await run('export default () => { const all = []; for (;;) all.push(new Array(1000).fill(all.length)); }');
+assert.equal(memory.status, 'limit');
+assert.equal(memory.limit, 'memory');
+
+const way = "export default () => [].constructor.constructor('return [typeof process, typeof require]')()";
+const out = await run(way);
+assert.deepEqual(out.value, ['undefined', 'undefined']);
+
+if (process.platform === 'linux') {
+  /** How many filters on system calls a process is under. A container has one of its own already. */
+  const filters = (process) => {
+    const status = readFileSync(`/proc/${process}/status`, 'utf8');
+    // Linux before 5.9 says only whether there is one. Mode 2 is a filter.
+    const [, count] = /^Seccomp_filters:\s+(\d+)$/m.exec(status) ?? [];
+    return count === undefined ? Number(/^Seccomp:\s+2$/m.test(status)) : Number(count);
+  };
+  const inside = await run('export default (_, host) => host.look()', {
+    host: {
+      look: () => {
+        const workers = readdirSync('/proc').filter((id) => {
+          try {
+            return /^\d+$/.test(id) && readFileSync(`/proc/${id}/comm`, 'utf8').startsWith('isotape-worker');
+          } catch {
+            return false; // It has ended meanwhile.
+          }
+        });
+        return workers.map((id) => filters(id) - filters('self'));
+      },
+    },
+  });
+  assert.equal(inside.status, 'ok');
+  assert.ok(inside.value.length > 0 && inside.value.every((more) => more === 1), `filters: ${inside.value}`);
+}
+
+await isotape.close();
+console.log('hostile programs: held');
