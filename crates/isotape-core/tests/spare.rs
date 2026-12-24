@@ -200,6 +200,32 @@ scenes! {
         }
     }
 
+    /// A thread has only the state of its own run. If the last two runs had another one, it must make none, and above all not one
+    /// with its own state for them.
+    fn a_thread_makes_none_from_the_state_of_another_run() {
+        let [one, other] = ["globalThis.one = 1", "globalThis.one = 2"].map(state);
+        let run = || program("export default one").snapshot(&other);
+        let waits = |state: &Snapshot| waits(program("export default (_, { go }) => go()").snapshot(state));
+        let end = |(run, called): (Run, mpsc::Receiver<u32>)| {
+            let call = called.recv().unwrap();
+            run.answer(call, Answer::Value(common::input(&common::string("go"))));
+            drop(run);
+            assert!(called.recv().is_err());
+        };
+        let first = waits(&one);
+        until_there_is_one(|| cost(run()).2);
+        // This one has it, so the place is empty.
+        let has_it = waits(&other);
+        let before = counts();
+        end(first);
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, before.isolates_ahead);
+        end(has_it);
+        let (ended, cost, _) = cost(run());
+        ended.assert_value("2");
+        assert_eq!(cost, FOUND_ONE);
+    }
+
     /// Whoever drops what is there for the other kind each time pays for a load each time, and nobody has it.
     fn runs_with_and_without_a_state_that_take_turns_waste_nothing() {
         let state = state("globalThis.one = 1");
