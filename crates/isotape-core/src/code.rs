@@ -24,6 +24,8 @@
 //!
 //! **Not closed:** as in the range of the heaps, holes. A function of several steps needs them in one piece. And a program
 //! that never stops keeps all it has, which can be far more than its part: next to that, the parts of the others may not fit.
+//! On macOS the count can stay too high after a collection, see [`forget_closed`]: at most double, and only for steps that
+//! nobody has opened since.
 
 use std::ptr;
 use std::sync::Arc;
