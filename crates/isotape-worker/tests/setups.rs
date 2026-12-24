@@ -406,7 +406,7 @@ fn every_kind_of_view_reads_and_writes_its_own_buffer() {
              views.push({ owner: buffer });
            }
          }
-         // V8 keeps the bytes of small ones on its heap until somebody asks for the buffer.
+         // These have a buffer that nobody has asked for.
          const small = kinds.slice(1).map((Kind) => new Kind(8 / Kind.BYTES_PER_ELEMENT));
          globalThis.all = () => [...views.map((view) => view.owner?.view ??
            (ArrayBuffer.isView(view) ? view : byBuffer.get(view.buffer))), ...readers.map((read) => read())];
@@ -448,23 +448,46 @@ fn every_kind_of_view_reads_and_writes_its_own_buffer() {
 }
 
 /// V8 compiles code that does not look whether the buffer is still there, and has to throw it away when a program
-/// transfers one. That goes for views it loaded, and for those a program makes.
+/// transfers one. That goes for views it loaded, and for those a program makes, also for the only view of a buffer.
 #[test]
 fn hot_code_notices_that_a_buffer_was_transferred() {
-    let make = "const buffer = new ArrayBuffer(64); globalThis.at = { buffer, view: new DataView(buffer, 8), bytes: new Uint8Array(buffer, 8) }";
-    let hot = "const read = ({ view, bytes }) => { let sum = 0; for (let i = 0; i < 1000; i++) sum += view.getUint8(i & 3) + bytes[i & 3]; return sum };
-         const write = ({ bytes }) => { for (let i = 0; i < 1000; i++) bytes[i & 3] = 9; return bytes[0] };
-         at.bytes.fill(1);
-         let sum = 0;
-         for (let i = 0; i < 3000; i++) { sum += read(at); write(at); at.bytes.fill(1) }
-         const moved = at.buffer.transfer();
-         let threw;
-         try { read(at) } catch (error) { threw = error.name }
-         export default [sum, threw, write(at) === undefined, at.bytes.length, new Uint8Array(moved)[8]]";
-    let expected = "[6000000,\"TypeError\",true,0,1]";
-    assert_eq!(value_from(&state(make), hot), expected);
-    let own = format!("{make};\n{hot}");
-    assert_eq!(value_from(&state("1"), &own), expected);
+    for (view, bytes) in [
+        ("buffer", "buffer"),
+        ("buffer", "other"),
+        ("other", "buffer"),
+    ] {
+        let make = format!(
+            "const buffer = new ArrayBuffer(64), other = new ArrayBuffer(64);
+             globalThis.at = {{ buffer, other, view: new DataView({view}, 8), bytes: new Uint8Array({bytes}, 8) }}"
+        );
+        let hot = "const read = ({ view }) => { let sum = 0; for (let i = 0; i < 1000; i++) sum += view.getUint8(i & 3); return sum };
+             const write = ({ bytes }) => { for (let i = 0; i < 1000; i++) bytes[i & 3] = 9; return bytes[0] };
+             const all = [];
+             // The second time V8 compiles them after a transfer.
+             for (const at of [globalThis.at, make()]) {
+               for (let i = 0; i < 3000; i++) { read(at); write(at) }
+               all.push(at.view.byteLength, write(at));
+               at.buffer.transfer();
+               let threw;
+               try { read(at) } catch (error) { threw = error.name }
+               all.push(threw ?? 'reads', write(at) ?? 'gone', at.bytes.length);
+             }
+             export default all";
+        let shows = match (view, bytes) {
+            ("buffer", "buffer") => "\"TypeError\",\"gone\",0",
+            ("buffer", _) => "\"TypeError\",9,56",
+            _ => "\"reads\",\"gone\",0",
+        };
+        let expected = format!("[56,9,{shows},56,9,{shows}]");
+        let again = format!(
+            "const make = () => {{ {}; return at }};",
+            make.replace("globalThis.at", "const at")
+        );
+        let loaded = value_from(&state(&make), &format!("{again}\n{hot}"));
+        assert_eq!(loaded, expected, "{view} {bytes}");
+        let own = format!("{again}\nglobalThis.at = make();\n{hot}");
+        assert_eq!(value_from(&state("1"), &own), expected, "{view} {bytes}");
+    }
 }
 
 /// If the buffer itself leads to the view, V8 gets there before it has the address.

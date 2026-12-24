@@ -8,8 +8,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
-/// Whether each view that can still be reached points where its buffer says. Collects all garbage first, and gives
-/// small typed arrays memory outside the heap, so it is for an isolate that nobody needs afterwards.
+/// Whether each view that can still be reached points where its buffer says. Collects all garbage first, and changes
+/// the heap, so it is for an isolate that nobody needs afterwards.
 pub(crate) fn all_point_into_their_buffers(
     scope: &mut v8::PinScope<'_, '_>,
     context: v8::Local<v8::Context>,
@@ -108,7 +108,6 @@ unsafe extern "C" fn look_at(look: *const Look, object: v8::Local<'static, v8::O
     } else {
         look.in_typed_arrays
     };
-    // Typed arrays with their bytes on the heap have none any more, V8 has seen to that.
     // SAFETY: it is where another object of this kind has its address.
     if unsafe { read(&view, place) } != view.data() {
         look.all_do.set(false);
