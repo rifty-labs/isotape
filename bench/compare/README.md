@@ -26,9 +26,9 @@ node bench/compare/compare.ts show FILE    # print a result again
 ```
 
 **Every figure is a hint so far**, and each one says so where it stands. The harness does not look yet whether the
-machine is quiet. The first ones come from a shared GitHub runner:
-[`results/`](results/20261224T032149Z-linux-x64-7dc88b4.md). Do not quote them. `.github/workflows/compare.yml` takes
-new ones by hand.
+machine is quiet. The newest ones come from a shared GitHub runner:
+[`results/`](results/20261224T062432Z-linux-x64-7f06d2d.md). Do not quote them. They are a picture of one commit, 7f06d2d;
+other commits of isotape give others. `.github/workflows/compare.yml` takes new ones by hand.
 
 ## Who takes part
 
@@ -124,8 +124,8 @@ harness does not take them apart.
 | Bytes as input | They are copied through a pipe. Bytes that many programs read can go to a process once with `shareBytes`; here every program brings its own ([#120](https://github.com/rifty-labs/isotape/issues/120)) |
 | More active tenants than `maxProcesses` | Nearly every program waits until a process has started, and another has ended for it. Set `maxProcesses` to what your memory allows, or take `shared-process` |
 | Many tenants at once, and memory for each tenant | A process for each tenant, each with a V8 of its own. `shared-process` has one for all, and protects tenants less from each other: see the second table |
-| Many tenants at once with `shared-process`: the slowest programs | Not taken apart. More programs a second than the others, but the last of 100 waits longer |
-| Memory for a program that waits with `shared-process`, next to quickjs-wasi | An isolate of V8 with its context is larger than an instance of QuickJS |
+| Many tenants at once with `shared-process`: the slowest programs | Not taken apart. About as many programs a second as the others, but the last of 100 waits longer |
+| Memory for a program that waits with `shared-process` | An isolate of V8 with its context is larger than an instance of QuickJS. The little that is between it and isolated-vm is not taken apart |
 
 ## What the hostile programs do
 
