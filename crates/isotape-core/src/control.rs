@@ -304,7 +304,7 @@ impl Control {
         let worked = until.load(Ordering::Relaxed);
         if worked != 0 {
             let now = nanos(ThreadClock::of_this_thread().now());
-            collected.store(now - worked, Ordering::Release);
+            collected.store(now.saturating_sub(worked), Ordering::Release);
             until.store(0, Ordering::Release);
         }
     }
@@ -376,8 +376,8 @@ impl Control {
         (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
 
-    /// Ends the run, on its own thread. From here on nothing can stop it. `None` if it was given up:
-    /// its end has been reported then.
+    /// Ends the run, on its own thread. From here on nothing can stop it. `None` if its end was said
+    /// before, because the thread is late or was given up.
     pub(crate) fn finish(&self) -> Option<Finish> {
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;

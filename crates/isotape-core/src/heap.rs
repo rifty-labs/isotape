@@ -78,8 +78,8 @@ const LARGE_OBJECT: usize = PIECE / 2;
 struct Heap {
     /// Of the runs whose end was not said yet.
     claimed: usize,
-    /// Of the isolates that exist. Can hold a run more than `claimed`: its end was said, but its
-    /// isolate is still there.
+    /// Of the isolates that exist, but not that of [`warm_up`](crate::warm_up), which is small and has no
+    /// share. Can hold a run more than `claimed`: its end was said, but its isolate is still there.
     taken: usize,
     /// One bit for each [`Share`] that exists.
     slots: u64,
@@ -117,8 +117,8 @@ enum Leaving {
 }
 
 /// Runs begin in the order they were accepted, except that one may go before others if it leaves
-/// them what they need. So a run waits only for isolates of runs that had ended when it was
-/// accepted, and not for those that come after it.
+/// them what they need. So a run waits only for those that were accepted before it: mostly for the isolates
+/// of runs that had ended by then, but see `Claim::new` and [`Share::hold`].
 #[derive(Clone, Copy)]
 struct Place {
     turn: u64,

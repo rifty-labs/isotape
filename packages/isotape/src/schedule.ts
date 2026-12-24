@@ -4,7 +4,7 @@ import { Line } from "./line.ts";
 const HEAP_MIB = 3584;
 /** What V8 may take of it for one run beyond `heapMiB`. */
 const HEAP_MARGIN_MIB = 48;
-/** A worker ends a program that ignores its limit itself, after one second. This is for one that does not. */
+/** The worker itself ends a run that ignores its limit, after one second. This is for a worker that does not. */
 export const LATE_MS = 10_000;
 
 /** What counts of a run here. */

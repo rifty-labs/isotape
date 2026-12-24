@@ -151,7 +151,7 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
     assert.equal(worker.isLeaving, false);
   };
   const late = (ms: number) => look(ms, performance.now());
-  return { worker, run, early, late, gone: gone.promise };
+  return { worker, run, owner, early, late, gone: gone.promise };
 }
 
 test("a process that is never ready is ended after 30 seconds", time, async (t) => {
@@ -323,10 +323,13 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
 });
 
 test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
-  const { worker, run, gone } = lone(t, "worn out after an end");
+  const { worker, run, owner, gone } = lone(t, "worn out after an end");
+  // The two messages may come in one piece, and then nobody sees the time between them but the owner.
+  let wasLeaving: boolean | undefined;
+  owner.freed = () => (wasLeaving = worker.isLeaving);
   assert.equal((await run.result).status, "ok");
-  assert.equal(worker.isEnding, false);
   await gone;
+  assert.equal(wasLeaving, false);
 });
 
 test("the runs of a process that is worn out have all their time", time, async (t) => {

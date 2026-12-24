@@ -7,6 +7,9 @@ use std::thread;
 
 use crate::machine::{Machine, Ticks};
 
+/// `Instant` reads this one, too.
+pub const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
 pub fn facts() -> Result<Machine, String> {
     let cpuinfo = read("/proc/cpuinfo")?;
     let mut models = cpuinfo.lines().filter_map(|line| {
@@ -163,9 +166,8 @@ impl SharedBytes {
 
 #[cfg(test)]
 mod tests {
-    use std::process;
-
     use super::*;
+    use crate::tests::Scratch;
 
     /// A power profile turns boost off for each processor and leaves the setting for all alone.
     #[test]
@@ -184,25 +186,27 @@ mod tests {
 
     #[test]
     fn a_result_says_what_feeds_a_laptop() {
-        let directory = std::env::temp_dir().join(format!("isotape-supplies-{}", process::id()));
+        let directory = Scratch::new("supplies");
         for (supply, files) in [
-            ("BAT0", [("type", "Battery\n"), ("status", "Discharging\n")]),
-            ("AC", [("type", "Mains\n"), ("online", "0\n")]),
-            ("mouse", [("type", "Battery\n"), ("scope", "Device\n")]),
-            ("ucsi", [("type", "USB\n"), ("online", "1\n")]),
+            ("BAT0", "type Battery, status Discharging"),
+            ("AC", "type Mains, online 0"),
+            ("mouse", "type Battery, scope Device, status Full"),
+            ("ucsi", "type USB, online 1"),
         ] {
-            fs::create_dir_all(directory.join(supply)).unwrap();
-            for (file, text) in files {
-                fs::write(directory.join(supply).join(file), text).unwrap();
+            let supply = directory.0.join(supply);
+            fs::create_dir(&supply).unwrap();
+            for file in files.split(", ") {
+                let (file, text) = file.split_once(' ').unwrap();
+                fs::write(supply.join(file), format!("{text}\n")).unwrap();
             }
         }
-        let told = supplies(&directory);
-        fs::remove_dir_all(&directory).unwrap();
+        let told = supplies(&directory.0);
         assert_eq!(
             told,
             ", power_supply/AC/online 0, power_supply/BAT0/status Discharging"
         );
-        assert_eq!(supplies(&directory), "", "a machine without any");
+        let nowhere = directory.0.join("nowhere");
+        assert_eq!(supplies(&nowhere), "", "a machine without any");
     }
 
     #[test]

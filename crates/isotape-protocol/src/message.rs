@@ -101,7 +101,8 @@ pub struct SetupLimits {
 /// Everything a run needs.
 #[derive(Debug)]
 pub struct Start<'a> {
-    /// The same number for two runs of one tenant, different for two tenants.
+    /// The same number for two runs of one tenant that go on at a time, different for two tenants. A tenant with no run
+    /// may come back with another.
     pub tenant: u32,
     /// The id of a stored state to start from.
     pub environment: Option<u32>,
@@ -328,9 +329,9 @@ pub enum Outcome<'a> {
     Environment(&'a [u8]),
     /// The setup left something that cannot be stored. The text says what.
     CannotBeKept(&'a str),
-    /// Nothing of the run or the preparation has begun, and nothing will: it came after this
-    /// process had said that it is [leaving](crate::Session::leave) or [worn
-    /// out](crate::Session::wear_out). The service gives it to another process.
+    /// Nothing of the run or the preparation has begun, and nothing will: this process
+    /// has said that it is [leaving](crate::Session::leave), or V8 has no room for the types of one more program
+    /// here, see [`wear_out`](crate::Session::wear_out). The service gives it to another process.
     NotBegun,
 }
 

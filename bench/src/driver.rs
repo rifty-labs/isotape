@@ -1,7 +1,6 @@
 //! Starts engines, gives them turns and collects their samples.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::Duration;
 
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::Identity;
 use crate::machine::{ask, command};
+use crate::programs::Programs;
 use crate::scenarios::{Measure, Scenario};
 use crate::stats::median;
 use crate::sys;
@@ -34,20 +34,36 @@ pub const SIDES: &[Side] = &[
     side("bare V8 again", "bare", Some(0)),
     side("isotape-core", "isotape-core", Some(0)),
     side("bare V8, default flags", "bare-default-flags", Some(0)),
-    // There is no worker for other systems yet.
-    #[cfg(target_os = "linux")]
     side("bare V8 to its result", "bare-result", None),
-    #[cfg(target_os = "linux")]
     side("isotape from Node", CLIENT, Some(4)),
 ];
 
 /// The engine in `engine/client.ts`.
 const CLIENT: &str = "client";
 
-/// The version of Node, if a side runs in it.
-pub fn node() -> Result<Option<String>, String> {
-    let used = SIDES.iter().any(|side| side.engine == CLIENT);
-    used.then(|| ask("node", &["--version"])).transpose()
+/// The version of Node. Fails if it is not built for the processor that the harness is built for: a Mac translates
+/// the Intel build, which takes time, and the result would not show it.
+pub fn node() -> Result<String, String> {
+    let needed = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let install = format!("install Node 24.14.1 or newer for {needed}");
+    let ask = |args: &[&str]| {
+        ask("node", args).map_err(|error| {
+            format!("{error}. The harness measures isotape from Node, too: {install}")
+        })
+    };
+    let version = ask(&["--version"])?;
+    let processor = ask(&["-p", "process.arch"])?;
+    if processor != needed {
+        return Err(format!(
+            "the Node in PATH is for {processor}, and isotape is measured on {needed}: {install}, and put it \
+             first in PATH"
+        ));
+    }
+    Ok(version)
 }
 
 /// How much is measured. The same for every side.
@@ -80,7 +96,7 @@ pub struct Launch {
 /// One launch: every side in processes of its own, one side at a time, in turns. The other
 /// processes wait for their next command meanwhile. All of them are gone when this returns.
 pub fn launch(
-    program: &Path,
+    programs: &Programs,
     scenario: &Scenario,
     plan: &Plan,
     number: usize,
@@ -93,7 +109,7 @@ pub fn launch(
         for side in turns {
             for sample in 0..=plan.processes_per_turn {
                 let started = sys::now();
-                let mut engine = Engine::start(program, SIDES[side].engine, scenario)?;
+                let mut engine = Engine::start(programs, SIDES[side].engine, scenario)?;
                 let elapsed = engine.first_run(started)?;
                 let identity = engine.identity()?;
                 engine.finish()?;
@@ -108,7 +124,7 @@ pub fn launch(
     } else {
         let mut engines: Vec<Option<Engine>> = SIDES.iter().map(|_| None).collect();
         for &side in &turns[..SIDES.len()] {
-            let mut engine = Engine::start(program, SIDES[side].engine, scenario)?;
+            let mut engine = Engine::start(programs, SIDES[side].engine, scenario)?;
             engine.samples(plan.warm_up)?;
             engines[side] = Some(engine);
         }
@@ -205,17 +221,18 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(program: &Path, side: &str, scenario: &Scenario) -> Result<Self, String> {
+    pub fn start(programs: &Programs, side: &str, scenario: &Scenario) -> Result<Self, String> {
         let mut process = match side {
             CLIENT => {
                 let mut node = command("node");
                 node.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/client.ts"));
-                // Built together with the harness, so it has the same V8.
-                node.arg(program.with_file_name("isotape-worker"));
+                node.arg(programs.worker());
+                // Where `node` above has asked it: some tools pick the version of Node by the directory.
+                node.current_dir(env!("CARGO_MANIFEST_DIR"));
                 node
             }
             _ => {
-                let mut engine = command(program);
+                let mut engine = command(programs.harness());
                 engine.args(["engine", side]);
                 engine
             }
