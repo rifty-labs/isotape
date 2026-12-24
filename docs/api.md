@@ -848,8 +848,8 @@ next `input`.
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
-  [WebAssembly](#webassembly). When it is too much, the process takes no more runs, and those in it have all the time
-  of their limits, unless others need its place. If a run of another tenant waits and there are not places enough for it
+  [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
+  of their limits, unless others need its place. A run that was on its way to it begins there, or goes back to the queue. If a run of another tenant waits and there are not places enough for it
   and those ahead of it, all worn-out processes have 10 seconds left, and the runs that have not finished then are
   `'lost'`; with the default `wallMs` none is. In `'shared-process'` it is only one of them, because its place is for
   all: one without a run of the tenant that waits.

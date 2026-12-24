@@ -90,9 +90,9 @@ pub trait Outlet: Send + Sync + 'static {
     fn leaving(&self);
 
     /// Programs that are gone have left too much in V8 that it never gives back, so the process
-    /// has to be replaced. No program is lost: those that run go on for as long as they need, also the one
-    /// this comes for, and those that start end as "not begun". Without a deadline, unlike
-    /// [`leaving`](Self::leaving), which can still come after it. What there is of this kind: the types that
+    /// has to be replaced: start nothing more in it. No program is lost: those that run go on for as long as they
+    /// need, also the one this comes for. One that was started just before or is started all the same runs too, or
+    /// ends as "not begun". Without a deadline, unlike [`leaving`](Self::leaving), which can still come after it. What there is of this kind: the types that
     /// WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and tables
     /// in its working memory, such as those of `Intl` and of the functions that modules import.
     ///
@@ -273,7 +273,8 @@ impl Running {
         heap::leave(|| self.outlet.leaving());
     }
 
-    /// The program goes on, and nothing begins any more in this process.
+    /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
+    /// for no more.
     pub(crate) fn wear_out(&self) {
         heap::leave(|| self.outlet.worn_out());
     }
@@ -343,9 +344,11 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
             running.say_end(body);
         }
     });
-    // Not when the next one starts: maybe none does, and the process would keep it all.
+    // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
+    // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
+    // tenant could have the run of another handed back by one process after the other.
     if malloc::too_much_left() || pages::too_much_code_left() {
-        running.wear_out();
+        running.outlet.worn_out();
     }
     drop(share);
 }

@@ -127,8 +127,10 @@ way to it; but 10 seconds after `leaving` it ends in any case, and what has not 
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
 that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
-Then the worker says `worn-out`, maybe when no program runs any more. All is as after `leaving`, but no program is
-lost and the worker has no deadline: the runs that have begun have all the time of their limits. If others need its
+Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost, and
+the worker has no deadline: the runs that have begun have all the time of their limits. What was under way begins too,
+or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and for no more. The
+service ends the process as soon as nothing is left in it. If others need its
 place, the service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost later, `leaving` still comes, and the 10
 seconds begin then, if they have not begun already.
 
