@@ -148,7 +148,10 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #child: Child;
   /** Whether it was the spare one, which was started for nobody. */
   readonly #wasSpare: boolean;
-  /** Runs that have a place here: also ended ones whose answers are still being written. */
+  /**
+   * Runs that have a place here: also ended ones whose answers are still being written. Those whose `start` the pipe was
+   * given whole are in the order of that, and the worker gives out the heap in the same.
+   */
   readonly #runs = new Map<number, Run>();
   /** Programs that have ended and whose threads go on, by the ids of their runs. */
   readonly #staying = new Map<number, Staying>();
@@ -319,12 +322,16 @@ export class WorkerProcess implements ChildOwner, Place {
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
       this.#releaseTexts(run);
-      if (hasAll) return this.#setDeadline(run);
+      this.#runs.delete(id);
+      this.#runs.set(id, run);
+      // Others may have overtaken it, and its time did not count them.
+      if (this.#runs.size > 1 && !run.cancelled) run.deadline = Infinity;
+      if (hasAll) return this.#setDeadlines();
       // These can be large, and that they had to go first was a part of the wait.
       run.startedAt = performance.now();
-      this.#moved([run]);
+      this.#moved();
     });
-    this.#setDeadline(run);
+    this.#setDeadlines();
     if (!this.#awake) this.#child.keepsService(true);
     this.#awake = true;
   }
@@ -356,7 +363,7 @@ export class WorkerProcess implements ChildOwner, Place {
     if (frames === undefined) return;
     // Not after an answer: a large one must not delay it.
     this.#child.outbox.send(frames, [run.start]);
-    this.#moved([run]);
+    this.#moved();
   }
 
   /** It is to be forgotten here. No message that names it is on its way. */
@@ -390,17 +397,31 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   /** After each change of `startedAt` or `stoppedAt` in a run that stays: the process is idle at another time. */
-  #moved(runs: Iterable<Run>): void {
-    for (const run of runs) this.#setDeadline(run);
+  #moved(): void {
+    this.#setDeadlines();
     this.#owner.moved();
   }
 
-  /** Again after each step of the run. A worker that reads slowly must not put it off. */
-  #setDeadline(run: Run): void {
-    if (!this.#child.isReady) return;
-    const { cancelled, settled, start, request } = run;
-    const time = cancelled || settled ? 0 : request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
-    run.deadline = Math.min(run.deadline, performance.now() + time + LATE_MS);
+  /**
+   * Again after each step of a run. A worker that reads slowly must not put it off.
+   *
+   * The worker does not say when a run begins. It can wait there for those whose `start` it has read before, until the last
+   * of them is gone: docs/protocol.md, "Heap". If the thread of one goes on, the next begins up to 4 seconds later still
+   * (`LOST_AFTER` less `STOP_GRACE` in the worker). `LATE_MS` has room for that and for the second a stop takes.
+   */
+  #setDeadlines(): void {
+    if (!this.#child.isReady || this.#child.isEnding) return;
+    const now = performance.now();
+    // The latest that those before it are gone.
+    let begins = now;
+    for (const run of this.#runs.values()) {
+      const { cancelled, settled, start, request } = run;
+      const isStopped = cancelled || settled;
+      const time = request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
+      run.deadline = Math.min(run.deadline, (isStopped ? now : begins + time) + LATE_MS);
+      // One that is still on its way comes after all that are there.
+      if (start?.sent === true) begins = Math.max(begins, run.deadline);
+    }
   }
 
   #tenant(name: string): Tenant {
@@ -514,7 +535,7 @@ export class WorkerProcess implements ChildOwner, Place {
     const now = performance.now();
     this.since = now;
     for (const run of this.#runs.values()) run.startedAt = now;
-    this.#moved(this.#runs.values());
+    this.#moved();
   }
 
   message(message: WorkMessage): void {
@@ -566,7 +587,7 @@ export class WorkerProcess implements ChildOwner, Place {
     }
     if (message.stays) this.#staying.set(run.id, { tenant: run.request.tenant, since: performance.now() });
     if (run.unsent === 0) return this.#free(run);
-    this.#moved([run]);
+    this.#moved();
   }
 
   /** The thread of this run has ended after all, or will with the process. */
@@ -688,6 +709,8 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#freePlaces(run);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
+    // Those after it wait for one less.
+    this.#setDeadlines();
     const tenant = this.#tenants.get(run.request.tenant)!;
     tenant.runs--;
     this.#forgetUnused(tenant);

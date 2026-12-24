@@ -163,6 +163,11 @@ test("a run that every process hands back is given up after the third", time, as
   await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message: /^No worker process took the run: 3,/ });
 });
 
+test("what a run waited in its process is a part of what it waited", time, async (t) => {
+  const result = await open(t, "waited")();
+  assert.ok(result.status === "ok" && result.usage.waitedMs > 86_400_000);
+});
+
 test("a process may take runs after one that ended at a limit, and leave for that one then", time, async (t) => {
   const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 4, maxRunsPerTenant: 4 }), starterOf("leaves after an end"));
   t.after(() => pool.close(true));
@@ -241,6 +246,58 @@ test("a process that does not end its run is ended 10 seconds after the wall lim
     assert.equal(result.reason, "isotape ended the worker process. A program in it did not stop.");
     await gone;
   }
+});
+
+test("a run may wait in the worker for one that came before it, and that does not end the process", time, async (t) => {
+  const { worker, run: first, early, late, gone } = lone(t, "endless", { limits: { wallMs: 60_000 } });
+  const second = new Run(request({ limits: { wallMs: 5_000 } }), 1);
+  second.process = worker;
+  worker.start(second);
+  await until(() => first.deadline !== Infinity && second.deadline !== Infinity);
+  // The heap can be full until the first is gone, 60 seconds and what it takes to stop it.
+  early(68_000);
+  assert.ok(second.deadline > first.deadline);
+  // But it does not wait for ever.
+  worker.cancel(first);
+  assert.ok(second.deadline <= performance.now() + 25_000);
+  late(10_100);
+  assert.equal((await second.result).status, "lost");
+  await first.result;
+  await gone;
+});
+
+test("a run whose start others overtake on the way may wait for them, and that does not end the process", time, async (t) => {
+  // Larger than a pipe holds. The worker gives out the heap in the order in which it has read each `start` whole.
+  const { worker, run: first, early, late, gone } = lone(t, "endless", { input: new Uint8Array(10 << 20) });
+  const second = new Run(request({ limits: { wallMs: 60_000 } }), 1);
+  second.process = worker;
+  worker.start(second);
+  await until(() => second.start!.sent);
+  assert.equal(first.start!.sent, false);
+  await until(() => first.start!.sent && first.deadline !== Infinity);
+  early(68_000);
+  assert.ok(first.deadline > second.deadline);
+  // The second waits for nobody.
+  assert.ok(second.deadline <= performance.now() + 70_000);
+  late(85_100);
+  assert.equal((await first.result).status, "lost");
+  await second.result;
+  await gone;
+});
+
+test("a run has no time from one that came later and is still on its way", time, async (t) => {
+  const { worker, run: first, late, gone } = lone(t, "deaf");
+  // Larger than a pipe holds.
+  const second = new Run(request({ input: new Uint8Array(10 << 20), limits: { wallMs: 60_000 } }), 1);
+  second.process = worker;
+  worker.start(second);
+  await until(() => first.start!.sent && first.deadline !== Infinity);
+  assert.equal(second.start!.sent, false);
+  assert.ok(first.deadline <= performance.now() + 15_000);
+  late(15_100);
+  assert.equal((await first.result).status, "lost");
+  await second.result;
+  await gone;
 });
 
 /** The process of a setup is trusted, but V8 in it may fail in any way. */

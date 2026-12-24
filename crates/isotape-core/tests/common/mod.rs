@@ -46,6 +46,7 @@ pub struct Ended {
     pub truncated: bool,
     /// Its thread is not back.
     pub stays: bool,
+    pub waited_ms: f64,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -96,6 +97,7 @@ impl Ended {
             stderr,
             truncated: flags & 1 != 0,
             stays: flags & 2 != 0,
+            waited_ms: reader.f64(),
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
         };

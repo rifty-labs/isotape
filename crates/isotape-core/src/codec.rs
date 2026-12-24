@@ -16,6 +16,7 @@ use isotape_protocol::{
 use crate::control::Control;
 use crate::counts;
 use crate::file::BytesFile;
+use crate::heap;
 use crate::in_place::Message;
 use crate::malloc;
 use crate::shared_bytes::{self, SharedBytesById};
@@ -557,6 +558,18 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn string(&mut self, value: Str<'_>) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
+        let fits = match value {
+            Str::OneByte(bytes) => heap::fits(bytes.len()),
+            // V8 keeps one byte for each unit if that is enough for all of them.
+            Str::TwoByte(bytes) => {
+                heap::fits(bytes.len())
+                    || heap::fits(bytes.len() / 2)
+                        && bytes.as_chunks::<2>().0.iter().all(|unit| unit[1] == 0)
+            }
+        };
+        if !fits {
+            return Err(NoRoom::Heap);
+        }
         let value = string(self.scope, value, v8::NewStringType::Normal);
         Ok(value.ok_or(NoRoom::Heap)?.into())
     }

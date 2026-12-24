@@ -452,8 +452,8 @@ impl<S: Source> Encoder<'_, S> {
 }
 
 /// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing: two lengths, a flag
-/// and two times.
-const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
+/// and three times.
+const ENDED_TAIL: usize = 1 + 1 + 1 + 24;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> Vec<u16> {
