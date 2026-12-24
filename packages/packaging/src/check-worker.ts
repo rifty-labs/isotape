@@ -12,6 +12,7 @@ type Check = (file: string) => string[];
 const MOST: Readonly<Record<string, string>> = { GLIBC: "2.28", GCC: "8.0.0" };
 /** These come with glibc and with gcc's run-time library, which Node needs as well. */
 const LIBRARIES = /^(ld-linux-x86-64\.so\.2|lib(c|m)\.so\.6|lib(pthread|dl)\.so\.[02]|lib(rt|util|gcc_s)\.so\.1)$/;
+/** As in macos/build.sh. */
 const OLDEST_MACOS = "15.0";
 
 const linux: Check = (file) => {

@@ -6,7 +6,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
-export MACOSX_DEPLOYMENT_TARGET=15.0 # The oldest whose sandbox isotape knows.
+# The sandbox needs 15.8, but the worker starts on every 15: then it can say itself what is wrong.
+export MACOSX_DEPLOYMENT_TARGET=15.0
 export CARGO_TARGET_DIR=target/package CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 # Paths of this machine would end up in the program.
 export RUSTFLAGS="--remap-path-prefix=$PWD=/isotape --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
