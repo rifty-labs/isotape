@@ -807,8 +807,6 @@ next `input`.
 
 ### macOS
 
-The npm package does not run on macOS yet. This is what its worker process does there.
-
 macOS is the weaker one of the two platforms. The sandbox refuses the same things as on Linux: files,
 network, new programs, reading or signalling other processes. It is weaker in these points:
 
