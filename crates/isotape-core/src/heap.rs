@@ -1504,6 +1504,11 @@ mod tests {
         // Its limits were too small, and somebody still has its `Run`.
         let refused = large();
         refused.release();
+        // Else those who run would go on leaving room for a run that is not to come.
+        {
+            let heap = lock();
+            assert_eq!((heap.awaited, heap.claimed), (0, 0));
+        }
         assert_eq!(begins(&large()), Ok(()));
     }
 
