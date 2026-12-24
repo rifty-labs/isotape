@@ -275,7 +275,7 @@ Why like this:
 | | Writing | Reading |
 |---|---|---|
 | Service | value → message, once, and growth. Cutting copies nothing | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
-| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body, or straight to where shared bytes belong; growth, when the body has several frames. Then body → V8's heap, once |
+| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body has several frames. Then body → V8's heap, once. Shared bytes: below |
 
 On top of that:
 
@@ -291,6 +291,10 @@ On top of that:
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
   for each isolate.
+- **Shared bytes** are copied by the service when it is given them, and written to each process from that copy. The
+  worker takes them a frame at a time: pipe → room for one frame → where they stay, on Linux an anonymous file that
+  is then sealed. So they are never in its memory twice as a whole. A run maps them, once for each of them, and
+  copies nothing but the pages its program writes to.
 - **Output** is collected in a buffer of the run, outside the program's heap, and copied from there into
   `ended`.
 - **Bigints** go through a copy of their words: in the worker both ways, in the service when read, and as

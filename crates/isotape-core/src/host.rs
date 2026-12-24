@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use isotape_protocol::{Code, DecodeError, EncodeError, Violation, write_call};
 
-use crate::codec::{self, Maker, NoRoom, Walking};
+use crate::codec::{self, NoRoom, Walking};
 use crate::control::{Control, Stop};
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answer, Program};
-use crate::run::{End, Running};
+use crate::run::{End, Running, unmappable};
 use crate::text::Text;
 
 /// Lives in a slot of the isolate.
@@ -380,7 +380,7 @@ impl Calls {
         let control: &Control = &self.running.control;
         let ours = |error: GuestError| Ok(Err(error.to_exception(scope)));
         match answer {
-            Answer::Value(input) => match input.value().read(&mut Maker { scope, control }) {
+            Answer::Value(input) => match input.read(scope, control) {
                 Ok(value) => Ok(Ok(value)),
                 Err(DecodeError::Violation(violation)) => self.running.outlet.broken(violation),
                 Err(DecodeError::Sink(NoRoom::UnknownBytes)) => {
@@ -399,6 +399,15 @@ impl Calls {
                     ),
                     "VALUE_TOO_LARGE",
                 )),
+                Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
+                    let name = &self.names[call.function as usize];
+                    let place = format!("the answer of the host function \"{name}\"");
+                    ours(GuestError::with_code(
+                        "Error",
+                        unmappable(&place, &error),
+                        "HOST_FUNCTION_FAILED",
+                    ))
+                }
             },
             Answer::Error { message, code } => {
                 let error = codec::string(scope, message.as_str(), v8::NewStringType::Normal)

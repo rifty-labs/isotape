@@ -20,17 +20,26 @@ use crate::ops;
 use crate::outcome::Limit;
 use crate::program::Program;
 use crate::run::{RunState, Running};
+use crate::shared_bytes::Views;
 use crate::snapshot::Snapshot;
 use crate::sys::{self, Semaphore};
 
 /// What the callbacks below need. They get a raw pointer to it.
-struct Watched {
+pub(crate) struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
+    /// Memory that V8 points into and never frees.
+    pub(crate) views: Views,
+}
+
+/// Of the run whose isolate this is.
+pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
+    let watched = isolate.get_slot::<Rc<Watched>>();
+    watched.expect("every isolate of ours has it").clone()
 }
 
 /// Fields drop in this order: the isolate goes first, while everything it points into is
-/// still there.
+/// still there. The memory of shared bytes is given back with `watched`, and counts on that.
 pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     watched: Rc<Watched>,
@@ -73,6 +82,7 @@ impl RunIsolate {
         let watched = Rc::new(Watched {
             running,
             array_buffers,
+            views: Views::default(),
         });
         // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes
         // pointers into it invalid.
@@ -89,6 +99,7 @@ impl RunIsolate {
         }
         isolate.set_slot(ops::Rejected::default());
         isolate.set_slot(Walking::default());
+        isolate.set_slot(watched.clone());
         isolate.set_host_import_module_dynamically_callback(modules::import);
         Self {
             isolate,
