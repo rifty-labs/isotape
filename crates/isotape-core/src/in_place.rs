@@ -89,7 +89,8 @@ impl Place<'_> {
         });
         // SAFETY: the `len` bytes at `data` stay until `let_go` is called, which V8 does once, when nothing of
         // it uses them any more. They may be written to, and nobody else looks at them: the caller of
-        // `Message::new` promised it.
+        // `Message::new` promised it. Only we still read the message, until the whole value is made. No code of
+        // the program runs before that, see `Maker`.
         let store = unsafe {
             v8::ArrayBuffer::new_backing_store_from_ptr(
                 data.cast(),

@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+# One after the other: two at once would each open the same issue.
+concurrency:
+  group: new-v8
+
 jobs:
   look:
     runs-on: ubuntu-24.04

@@ -24,12 +24,12 @@ export function workerVersion(file: string): string | undefined {
 
 /** What is wrong with a worker that says this and goes out as `version`, with a list of contents that names this V8. */
 export function faultsOfVersions(said: string, version: string, listedV8: string | undefined): string[] {
-  const [, own, v8] = /^isotape-worker (\S+) \(V8 ([\d.]+)/.exec(said) ?? [];
+  const [, own, v8] = /^isotape-worker (\S+) \(V8 (\d+(?:\.\d+)+)-rusty\)$/.exec(said) ?? [];
   const wrong: string[] = [];
   if (own !== version) wrong.push(`it says "${said}", and Cargo.toml has version ${version}`);
   if (v8 === undefined || v8 !== listedV8) {
     wrong.push(
-      `it says "${said}", and the list of its contents has V8 ${listedV8}. The list and the notices are made from the ` +
+      `it says "${said}", and the list of its contents has ${listedV8 === undefined ? "no V8" : `V8 ${listedV8}`}. The list and the notices are made from the ` +
         "sources in the v8 crate: a V8 of another build needs its sources there too. See docs/v8-bump.md",
     );
   }
