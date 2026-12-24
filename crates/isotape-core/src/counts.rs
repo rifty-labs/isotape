@@ -29,7 +29,7 @@ pub struct Counts {
     /// [`BytesFile`](crate::BytesFile). One that is nearly all of its message is not: see
     /// [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
-    /// How often a program collected its garbage because isotape asked it to, since those of its tenant held much together.
+    /// How often a program began to collect its garbage because isotape asked it to, since those of its tenant held much together.
     /// V8 goes through the heap at least twice for that.
     pub collected_when_asked: u32,
 }
@@ -63,7 +63,7 @@ pub fn counts() -> Counts {
     }
 }
 
-pub(crate) fn collected_when_asked() {
+pub(crate) fn collects_when_asked() {
     COLLECTED_WHEN_ASKED.fetch_add(1, Relaxed);
 }
 

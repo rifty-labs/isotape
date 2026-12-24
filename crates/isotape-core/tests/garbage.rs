@@ -57,6 +57,15 @@ impl Actor {
     }
 
     fn with_heap(heap_bytes: usize, tenant: u32, body: &str) -> Self {
+        Self::of(heap_bytes, tenant, body, |program| program)
+    }
+
+    fn of(
+        heap_bytes: usize,
+        tenant: u32,
+        body: &str,
+        with: impl FnOnce(Program) -> Program,
+    ) -> Self {
         let long = Duration::from_secs(120);
         let program = Program::new(format!("export default async (_, host) => {{ {body} }}"))
             .tenant(tenant)
@@ -71,7 +80,7 @@ impl Actor {
                 ..Limits::default()
             });
         let (line, says) = mpsc::channel();
-        let run = isotape_core::start(program, Line(line)).unwrap();
+        let run = isotape_core::start(with(program), Line(line)).unwrap();
         Self { run, says }
     }
 
@@ -197,6 +206,36 @@ fn a_program_with_a_large_heap_is_passed_over() {
     second.go(other);
     second.assert_ends_with("1");
     assert_eq!(collected(), before + 1);
+}
+
+/// It hears that only after the collections, and has a second for it among strangers. Else its thread is lost, and with it
+/// the process: `Line::leaving`. The arrays, one inside the other, come in one step, so nobody asks for less of them. V8 cannot
+/// share the work of such a chain between its threads.
+#[test]
+fn a_program_that_is_stopped_while_it_collects_keeps_its_thread() {
+    let _alone = alone();
+    let beside = Actor::start(2, "await host.go(); return 1");
+    let call = beside.waits();
+    let before = collected();
+    let program = "const N = 3e6, chain = JSON.parse('['.repeat(N) + ']'.repeat(N));
+        for (;;) if (chain.length === 0) return 1";
+    let stopped = Actor::of(1024 * MIB, 1, program, Program::among_strangers);
+    while collected() == before {
+        assert!(!stopped.has_ended());
+        std::thread::yield_now();
+    }
+    stopped.run.cancel();
+    let Ok(Said::Ended(ended)) = stopped.says.recv() else {
+        panic!("it calls nothing")
+    };
+    assert!(
+        matches!(ended.outcome, Outcome::Cancelled),
+        "{:?}",
+        ended.outcome
+    );
+    assert_eq!(collected(), before + 1);
+    beside.go(call);
+    beside.assert_ends_with("1");
 }
 
 /// Its neighbour holds more than that all the time, and has nothing to collect.
