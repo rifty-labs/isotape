@@ -69,6 +69,8 @@ impl Input {
         self
     }
 
+    /// Makes the value for the program. No code of the program runs meanwhile, see [`Maker`]. After this it may
+    /// write to the message, so nothing reads that any more.
     pub(crate) fn read<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,

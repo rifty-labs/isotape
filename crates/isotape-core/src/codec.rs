@@ -456,6 +456,10 @@ const LONGEST_ARRAY: u32 = 32 * 1024 * 1024;
 ///
 /// Each value has a handle, 8 bytes outside the heap that count for the program. So those inside an array
 /// or an object end with it, and only that of the whole value stays.
+///
+/// **No code of the program may run in here.** With `in_place` it could write to the message while the rest of it is
+/// still read, and that is undefined behaviour. So properties are defined and never set, and nothing is called that
+/// the program can put something of its own in place of, such as a getter, a setter or a constructor.
 pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) scope: &'a mut v8::PinScope<'s, 'i>,
     pub(crate) control: &'a Control,

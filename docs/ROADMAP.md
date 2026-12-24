@@ -27,7 +27,8 @@ Stages 1 to 6 overlap; 0 comes first, 8 needs 2 to 5.
 - Prebuilt V8 with pointer compression exists for linux-x64 (glibc) and macOS only. Not for
   linux-arm64, musl or Windows; those have prebuilt V8 without it.
 - No prebuilt V8 with the V8 Sandbox; it needs a source build. Per the report it also rules
-  out the zero-copy shared buffer.
+  out the zero-copy shared buffer. For the same reason long bytes could not stay in the message they came in
+  ("Copies" in `docs/protocol.md`): with it, V8 takes for a buffer only memory inside its own sandbox.
 - First platforms: linux-x64 and macOS-arm64. linux-arm64 and Alpine later, without pointer
   compression (manager's default, the user may overturn).
 - Reference under Apache-2.0: `rivet-dev/agentos` went the same road (V8 in a Rust sidecar,
