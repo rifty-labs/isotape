@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{Ended, Outcome, program, small};
-use isotape_core::{Limits, Lost, Outlet, Program};
+use isotape_core::{Limits, Lost, Outlet, Program, has_spare, keep_a_spare};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -75,6 +75,7 @@ fn pairs(round: usize) -> String {
 /// named, also if the last bit was another one's.
 #[test]
 fn what_programs_leave_behind_wears_the_process_out() {
+    keep_a_spare();
     let limits = || Limits {
         cpu_time: Duration::from_secs(60),
         wall_time: Duration::from_secs(60),
@@ -101,7 +102,10 @@ fn what_programs_leave_behind_wears_the_process_out() {
             break;
         }
         assert_eq!(said, [done()]);
+        assert!(has_spare());
     }
+    // No run is to come any more.
+    assert!(!has_spare());
     // It goes on, and nobody has asked it to stop.
     assert!(neighbour.try_recv().is_err());
     holds.cancel();
@@ -111,5 +115,6 @@ fn what_programs_leave_behind_wears_the_process_out() {
         [Said::Ended(Outcome::Cancelled)]
     );
     // One may have been on its way, or have waited for the heap of the last one. It begins, and nothing is said twice.
-    assert_eq!(run(program("export default 1")), [done()]);
+    assert_eq!(run(program("export default 1").limits(limits())), [done()]);
+    assert!(!has_spare());
 }

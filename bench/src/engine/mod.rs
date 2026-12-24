@@ -12,6 +12,8 @@
 mod bare;
 mod isotape_core;
 
+pub use isotape_core::End;
+
 use std::hint::black_box;
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
