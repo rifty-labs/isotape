@@ -30,7 +30,7 @@ pub(crate) fn run(job: Job) -> io::Result<()> {
         .stack_size(STACK_BYTES)
         .spawn(move || {
             if let Err(error) = sys::guard_stack() {
-                engine::die(&format!("the system refused to guard a stack: {error}"));
+                engine::die(format_args!("the system refused to guard a stack: {error}"));
             }
             let (sender, jobs) = mpsc::channel::<Job>();
             let mut job = job;

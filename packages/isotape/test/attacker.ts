@@ -76,6 +76,11 @@ const attacks: Record<string, () => void> = {
       );
     });
   },
+  /** Ends a setup because its process holds too much. */
+  "full": () => {
+    send(Kind.hello, 0, writeHello);
+    on(Kind.prepare, (run) => ended(run, Uint8Array.of(2, 4)));
+  },
   /** Ends runs it has not read. */
   "early": () => {
     send(Kind.hello, 0, writeHello);
