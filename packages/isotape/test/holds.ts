@@ -9,7 +9,7 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
-import { toMakeRoom } from "../src/schedule.ts";
+import { type Place, type Rules, toMakeRoom, type Turns, type Work } from "../src/schedule.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -200,13 +200,39 @@ export function broken(pool: Pool): string[] {
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
-  const needed = toMakeRoom(state.options, turns, state.processes);
-  for (const process of processes) {
-    if (!process.isWornOut) continue;
-    must(process.leavingSince < Infinity === needed.has(process), "a worn-out process has a deadline for nothing, or none though its place is needed");
-  }
+  must(toMakeRoom(state.options, turns, state.processes).length === 0, "a worn-out process has to make room, and nothing tells it");
+  must(hasRoomToCome(state.options, turns, processes), "a run waits for a place, and a worn-out process of another tenant need not make room");
   must(processes.length + state.setups.size === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
+}
+
+/**
+ * Whether places come free for all that wait for one, as far as worn-out processes can give them. For a pool in which
+ * nothing can start. Apart from `toMakeRoom`: by counting, and not by who gets which.
+ */
+export function hasRoomToCome<R extends Work, P extends Place>(
+  { maxRuns, maxProcesses, maxRunsPerTenant, shared }: Rules,
+  { tenants, open }: Turns<R, P>,
+  processes: readonly P[],
+): boolean {
+  const places = processes.filter(({ successor }) => successor === undefined);
+  const busy = places.filter(({ idle, isEnding }) => !idle && !isEnding);
+  const staying = busy.filter(({ leavingSince }) => leavingSince === Infinity);
+  const worn = staying.filter(({ isWornOut }) => isWornOut);
+  const coming = places.length - staying.length;
+  const waiting = [...tenants.values()]
+    .filter(({ name, next, running }) => next !== undefined && running < maxRunsPerTenant && !open.has(shared ? "" : name))
+    .sort((a, b) => a.turn - b.turn);
+  // With more processes than runs, one that waits has a place, and waits for a run to end.
+  if (places.length < maxProcesses || maxProcesses > maxRuns) return true;
+  if (shared) {
+    const isHeld = waiting.some(({ name }) => worn.some(({ runs }) => [...runs].some(({ request }) => request.tenant !== name)));
+    return coming > 0 || !isHeld;
+  }
+  // One whose last process stays waits for that, and one whose last process goes gets a place like all others.
+  const needy = waiting.filter(({ name }) => !staying.some(({ domain }) => domain === name));
+  const last = needy.findLastIndex(({ name }) => !busy.some(({ domain }) => domain === name));
+  return worn.length === 0 || coming > last;
 }
 
 function isLeftOver({ state: { users, isReleased, isHeld }, holders }: State): boolean {
@@ -233,6 +259,7 @@ export function watchSteps(t: TestContext): Seen {
   const stuck = new WeakMap<WorkerProcess, Stuck>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
+  const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
   const seen: Seen = {
@@ -263,6 +290,9 @@ export function watchSteps(t: TestContext): Seen {
     }
     for (const process of pool.state.processes) {
       const { fullSince, runs, wasEnded } = process.state;
+      const since = leavingSince.get(process) ?? Infinity;
+      if (since < Infinity && process.leavingSince !== since) tell("the 10 seconds of a process have begun, and their end moves");
+      leavingSince.set(process, process.leavingSince);
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {

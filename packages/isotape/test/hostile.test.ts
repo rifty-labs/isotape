@@ -402,7 +402,7 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
   }
 }
 
-test("a process that is worn out keeps its time when the run that waited for its place is gone", time, async (t) => {
+test("a process that has to make room has its 10 seconds, also when the run that waited for its place is gone", time, async (t) => {
   const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("worn out"));
   t.after(async () => {
     const closed = pool.close(true);
@@ -416,10 +416,35 @@ test("a process that is worn out keeps its time when the run that waited for its
   await until(() => process.isWornOut);
   const controller = new AbortController();
   const other = pool.run(request({ tenant: "b", signal: controller.signal }));
-  assert.ok(process.leavingSince < Infinity);
+  const { leavingSince } = process;
+  assert.ok(leavingSince < Infinity);
   controller.abort();
   assert.equal((await other).status, "cancelled");
-  await until(() => process.leavingSince === Infinity);
+  // Else one who comes and goes could put off its end for ever.
+  void pool.run(request({ tenant: "b" }));
+  assert.equal(process.leavingSince, leavingSince);
+});
+
+test("a process that has to make room gets no other 10 seconds when a program in it does not stop", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("worn out"));
+  t.after(async () => {
+    const closed = pool.close(true);
+    process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  void pool.run(request({ limits: { wallMs: 100_000 }, signal: controller.signal }));
+  const process = [...pool.state.processes][0]!;
+  await until(() => process.isWornOut);
+  void pool.run(request({ tenant: "b" }));
+  const { leavingSince } = process;
+  assert.ok(leavingSince < Infinity);
+  // The worker answers with `leaving`.
+  controller.abort();
+  await until(() => !process.isWornOut);
+  assert.equal(process.leavingSince, leavingSince);
 });
 
 for (const count of [1, 2]) {

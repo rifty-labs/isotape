@@ -99,8 +99,8 @@ export interface IsotapeOptions {
   none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile. The process
   that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
   wait too; only one that has just been started still takes runs until it is ready. While `maxProcesses` exist, a tenant
-  that needs a new process because of a [program that does not stop](#limits) waits until the old one has ended, and no
-  process of another tenant makes room for it.
+  that needs a new process because of a [program that does not stop](#limits), or because the old one is
+  [worn out](#placement), waits until the old one has ended, and no process of another tenant makes room for it.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
@@ -777,10 +777,16 @@ next `input`.
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process takes no more runs, and those in it have all the time
-  of their limits. Only while a run of another tenant waits for a place and `maxProcesses` exist do they have 10
-  seconds, and those that do not finish are `'lost'`. So no tenant can wear out one process after another and hold
-  all places with a long run in each. With `maxProcesses` above `maxRuns`, as by default, there is always a place, and this never
-  happens.
+  of their limits, unless others need its place. Once `maxProcesses` exist and a run of another tenant needs a new
+  process, a worn-out one has 10 seconds left. isotape looks about once a second whether they are over, ends it then,
+  and the runs that have not finished are `'lost'`. **Once the 10 seconds have begun, their end never moves:** no run that
+  comes, ends or is cancelled later, and nothing a program does, puts it off or takes it back. So no tenant can wear out one process after another and hold all places with a long run in each.
+  In `'process-per-tenant'` as many processes have to make room as tenants need one and have none that is ending: first
+  those whose own tenant does not wait for the place, and of these the one that would be idle first. In
+  `'shared-process'` it is one for all. A tenant at `maxRunsPerTenant` does not count, and nobody's runs are ended for
+  the next one of the same tenant. The 10 seconds are for the runs in the process, not the longest that others wait:
+  who gets the place is still a matter of turns, and a new process has to start. With `maxProcesses` above `maxRuns`, as
+  by default, there is always a place, and none of this happens.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates

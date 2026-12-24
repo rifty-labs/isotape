@@ -160,11 +160,9 @@ export class WorkerProcess implements ChildOwner, Place {
     return this.#isWornOut;
   }
 
-  /** If it is worn out: whether others need its place. Then its runs have some seconds, and else all their time. Returns whether that is new. */
-  makeRoom(isNeeded: boolean): boolean {
-    if (!this.#isWornOut || isNeeded === this.#leavingSince < Infinity) return false;
-    this.#leavingSince = isNeeded ? performance.now() : Infinity;
-    return true;
+  /** It is worn out, and others need its place: from now on its runs have some seconds, whatever happens. */
+  makeRoom(): void {
+    this.#leavingSince = Math.min(this.#leavingSince, performance.now());
   }
 
   /** Whether it is about to be gone. One that is leaving may first go on with the runs it has. */

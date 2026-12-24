@@ -297,12 +297,11 @@ export class Pool implements Owner, StateOwner {
     return true;
   }
 
-  /** Whether that changed when a process is idle: then another run may start. */
+  /** Whether there was one that has to. Then it is idle at another time, and another run may start. */
   #makeRoom(): boolean {
     const needed = toMakeRoom(this.#options, this.#turns, this.#processes);
-    let isNew = false;
-    for (const process of this.#processes) if (process.makeRoom(needed.has(process))) isNew = true;
-    return isNew;
+    for (const process of needed) process.makeRoom();
+    return needed.length > 0;
   }
 
   #start(run: Run, instead: WorkerProcess | undefined): void {
