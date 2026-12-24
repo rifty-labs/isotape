@@ -125,7 +125,9 @@ impl Calls {
         if open.session.ended(self.run) {
             if goes_along {
                 held.push(Kind::Ended, self.run, &body);
-                self.worker.outbox.send_frames(self.run, &mut held.frames);
+                // Nothing stays behind: a thread that was given up may still call.
+                let mut frames = std::mem::take(&mut held.frames);
+                self.worker.outbox.send_frames(self.run, &mut frames);
             } else {
                 self.worker.outbox.send(Kind::Ended, self.run, &mut body);
             }
@@ -282,5 +284,28 @@ mod tests {
         (104..=106).for_each(call);
         line.waits();
         assert!(writes(&mut pipe).is_empty(), "nothing comes after the end");
+    }
+
+    /// The thread of a run that was given up may still call, and what went along with the end is not
+    /// sent again then.
+    #[test]
+    fn a_call_after_the_end_sends_nothing() {
+        for (waits, length) in [(false, MOST_HELD + 1), (true, 1)] {
+            let (worker, mut pipe) = worker();
+            let line = Line(Arc::new(Calls::new(worker, RUN)));
+            line.call(1, &mut vec![1]);
+            line.call(2, &mut vec![2]);
+            line.ended(vec![9]);
+            assert_eq!(
+                writes(&mut pipe).len(),
+                2,
+                "call 1, then call 2 and the end"
+            );
+            if waits {
+                line.waits();
+            }
+            line.call(3, &mut vec![3; length]);
+            assert_eq!(writes(&mut pipe), [[]; 0], "{length} bytes, waits: {waits}");
+        }
     }
 }

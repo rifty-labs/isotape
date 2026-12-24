@@ -542,8 +542,9 @@ const result = await isotape.run({
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
 - Calls start in the order the program made them. They may finish in any order.
-- **Calls made together arrive together.** The first is sent at once, the others when the program next waits
-  or ends. If it goes on computing instead, they are sent about a millisecond later.
+- **Small calls made together are sent together.** The first is sent at once, the others when the program next
+  waits or ends. If it goes on computing instead, they are sent about a millisecond later. An argument of more than
+  about 4 000 bytes is sent alone.
 - Functions run on your service's event loop. One that computes for a long time holds up every run.
 - They run without a `this`, and in the `AsyncLocalStorage` context of the call of `run` they belong to.
 - A function may call `isotape.run`, but the outer run keeps its place in `maxRuns` and
@@ -756,6 +757,9 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - In `'shared-process'` a [program that does not stop](#limits) costs others time: runs in the same process that have
   not begun go back to the queue, and wait there for another turn of their tenant.
+- In `'shared-process'` one thread sends the [calls](#host-functions) of all programs that go on computing. It looks
+  at them once a millisecond and waits for no program, so a tenant cannot keep back the calls of another. What it finds
+  for a run is at most 64 KiB, and at most `hostCalls` calls.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
@@ -902,7 +906,7 @@ also compiles one short script of isotape's.
 | the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them, and small ones take two writes in all | its argument and its answer, as above |
+| each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them. Small ones made together take two writes, or one more for each 64 KiB; those over `hostCalls` are sent later | its argument and its answer, as above |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
