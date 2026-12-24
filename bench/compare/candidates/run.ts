@@ -19,7 +19,10 @@ export function open(): Candidate {
           `JSON.parse(${JSON.stringify(JSON.stringify(input))})`
         : input.length <= PART
           ? "await service.part(0)"
-          : `new Uint8Array(${input.length}); for (let at = 0; at < input.length; at += ${PART}) input.set(await service.part(at), at)`;
+          : `new Uint8Array(${input.length}); await Promise.all(Array.from(
+              { length: ${Math.ceil(input.length / PART)} },
+              async (_, i) => input.set(await service.part(i * ${PART}), i * ${PART}),
+            ))`;
       const result = await runner.run({
         source: `const input = ${given}; return await (${program})(input, globalThis.host ?? {});`,
         hostFunctions: {
