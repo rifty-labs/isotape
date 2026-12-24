@@ -3,6 +3,7 @@
 mod driver;
 mod engine;
 mod machine;
+mod programs;
 mod report;
 mod scenarios;
 mod stats;
@@ -10,10 +11,11 @@ mod sys;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 
 use driver::{Engine, Plan, SIDES};
 use machine::{Load, Others, ask, ask_all, command, hand_on};
+use programs::Programs;
 use report::{Build, FORMAT, Limits, Measured, Report, Side};
 use scenarios::{Measure, Scenario};
 
@@ -23,7 +25,7 @@ Measures what isotape costs over bare V8. See bench/README.md.
 usage: cargo run -p isotape-bench                       measure everything and write a result
        cargo run -p isotape-bench -- try [scenario...]  a short run on any machine, never valid
        cargo run -p isotape-bench -- show FILE          print a result again
-       cargo run -p isotape-bench -- check              run every scenario once, no times";
+       cargo run -p isotape-bench -- check              build, then run every scenario once, no times";
 
 /// The V8 a result is about. All of them are measured.
 struct V8 {
@@ -169,13 +171,14 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             file.display()
         ));
     }
-    // Before the builds, which take minutes.
+    // Both before the builds, which take minutes.
+    let node = driver::node()?;
     complaints.extend(sys::obstacle()?);
     if strict && !complaints.is_empty() {
         return Err(complaints.join("; "));
     }
 
-    let programs: Vec<PathBuf> = BUILDS
+    let programs: Vec<Programs> = BUILDS
         .iter()
         .map(|v8| build(v8, v8.archive(&platform)?))
         .collect::<Result<_, _>>()?;
@@ -189,7 +192,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     let mut thrown_away = 0;
     let mut others_at_most = Others::default();
     let mut builds = Vec::new();
-    for (v8, program) in BUILDS.iter().zip(&programs) {
+    for (v8, programs) in BUILDS.iter().zip(&programs) {
         let mut identities = None;
         let mut measured = Vec::new();
         for scenario in &scenarios {
@@ -206,7 +209,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             let mut number = 0;
             while number < plan.launches {
                 let before = sys::ticks()?;
-                let launch = driver::launch(program, scenario, &plan, number)?;
+                let launch = driver::launch(programs, scenario, &plan, number)?;
                 let others = sys::ticks()?.others_since(&before);
                 let slowed_down = match sys::obstacle()? {
                     Some(obstacle) => Some(obstacle),
@@ -284,7 +287,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         commit: commit.clone(),
         platform: platform.clone(),
         rustc: ask("rustc", &["--version"])?,
-        node: driver::node()?,
+        node,
         machine: sys::facts()?,
         plan,
         limits: Limits::now(),
@@ -380,13 +383,21 @@ fn target_directory() -> PathBuf {
         .join("target/bench")
 }
 
-/// Builds the engines as isotape is released, with this V8, and gives the program. Each V8 has
-/// a target directory of its own, see [`driver::verify`].
-fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
+/// Without pointer compression the worker starts only if it is built with this: it cannot count what that V8
+/// takes from malloc.
+const UNCOUNTED: &str = "isotape-worker/uncounted-for-bench";
+
+fn cargo() -> std::ffi::OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
+}
+
+/// Builds the engines as isotape is released, with this V8. Each V8 has a target directory of its
+/// own, see [`driver::verify`].
+fn build(v8: &V8, archive: &Archive) -> Result<Programs, String> {
     let directory = target_directory().join(v8.name);
     eprintln!("building into {}", directory.display());
     let cargo = || {
-        let mut cargo = command(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        let mut cargo = command(cargo());
         hand_on(&mut cargo, &PROXIES);
         cargo
             .env("CARGO_TARGET_DIR", &directory)
@@ -404,29 +415,17 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
         return Err("cargo cannot remove the V8 it built before".into());
     }
     let mut features = v8.features.to_vec();
-    // The worker does not start this V8 by itself: it cannot count what it takes from malloc.
     if !v8.features.contains(&"ptrcomp") {
-        features.push("isotape-worker/uncounted-for-bench");
+        features.push(UNCOUNTED);
     }
-    let output = cargo()
-        .args(["build", "--locked", "--release", "--no-default-features"])
-        // The worker is the part of isotape that a service starts. Both have a feature of each name.
-        .args(["-p", env!("CARGO_PKG_NAME"), "-p", "isotape-worker"])
-        .args(["--features", &features.join(",")])
-        // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
-        .arg("--message-format=json-render-diagnostics")
-        .output()
-        .map_err(|error| format!("cannot start cargo: {error}"))?;
-    if !output.status.success() {
-        return Err("the build failed".into());
-    }
-    let messages = String::from_utf8_lossy(&output.stdout);
-    let mut programs = messages.lines().filter_map(|line| {
-        let message: serde_json::Value = serde_json::from_str(line).ok()?;
-        Some(PathBuf::from(message["executable"].as_str()?))
-    });
-    let program = programs.find(|program| program.ends_with(env!("CARGO_PKG_NAME")));
-    program.ok_or("cargo built no program".into())
+    let features = features.join(",");
+    let options = [
+        "--release",
+        "--no-default-features",
+        "--features",
+        &features,
+    ];
+    Programs::build(cargo(), &options)
 }
 
 /// Where cargo looks for settings. The repository has none, and git may ignore those in it.
@@ -448,20 +447,34 @@ fn cargo_settings(directories: impl IntoIterator<Item = PathBuf>) -> Option<Path
 
 fn show(file: &str) -> Result<(), String> {
     let text = fs::read_to_string(file).map_err(|error| format!("cannot read {file}: {error}"))?;
-    let report = Report::parse(&text)
-        .map_err(|error| format!("{file} is not a result of this harness: {error}"))?;
+    let report = Report::parse(&text).map_err(|error| format!("cannot show {file}: {error}"))?;
     print!("{report}");
     Ok(())
 }
 
-/// For CI: the engines of this very build do every scenario and agree on their V8. Says
-/// nothing about time.
+/// For CI: the engines do every scenario and agree on their V8. Says nothing about time.
+///
+/// They are built like the harness that runs here, by the same cargo in the same environment, so for the
+/// most part they are there already.
 fn check() -> Result<(), String> {
-    let program = std::env::current_exe().map_err(|error| error.to_string())?;
+    driver::node()?;
+    let mut cargo = Command::new(cargo());
+    cargo.current_dir(env!("CARGO_MANIFEST_DIR"));
+    let mut options = Vec::new();
+    if !cfg!(debug_assertions) {
+        options.push("--release");
+    }
+    if !cfg!(feature = "ptrcomp") {
+        options.extend(["--no-default-features", "--features", UNCOUNTED]);
+    }
+    let programs = Programs::build(cargo, &options)?;
+    for program in [programs.harness(), programs.worker()] {
+        println!("checking {}", program.display());
+    }
     let mut identities = Vec::new();
     for scenario in scenarios::all() {
         for side in SIDES {
-            let mut engine = Engine::start(&program, side.engine, &scenario)?;
+            let mut engine = Engine::start(&programs, side.engine, &scenario)?;
             match scenario.measure {
                 Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
                 _ => engine.samples(1).map(drop)?,
@@ -482,10 +495,10 @@ mod tests {
     use super::*;
 
     /// A new directory, gone again with all that is in it when the test ends.
-    struct Scratch(PathBuf);
+    pub struct Scratch(pub PathBuf);
 
     impl Scratch {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let name = format!("isotape-bench-{name}-{}", std::process::id());
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();

@@ -107,7 +107,8 @@ impl Report {
         struct Any {
             format: u32,
         }
-        let said = |error: serde_json::Error| error.to_string();
+        let said =
+            |error: serde_json::Error| format!("it is not a result of this harness: {error}");
         let Any { format } = serde_json::from_str(text).map_err(said)?;
         if format != FORMAT {
             return Err(format!(

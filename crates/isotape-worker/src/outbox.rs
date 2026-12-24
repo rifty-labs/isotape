@@ -214,8 +214,10 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::io::Read;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     use isotape_protocol::FrameReader;
 
@@ -261,6 +263,49 @@ mod tests {
         assert!(place((1, 1, whole)).unwrap() < place((1, 3, 1)).unwrap());
         assert!(place((2, 2, whole)).unwrap() < place((2, 5, 1)).unwrap());
         assert!(place((2, 5, 1)).unwrap() < place((2, 6, 1)).unwrap());
+    }
+
+    /// Counts the pieces of memory with room for [`HUGE`] bytes, more than any other test here takes at once.
+    struct Counting;
+
+    const HUGE: usize = 16 << 20;
+    static HUGE_PIECES: AtomicU32 = AtomicU32::new(0);
+
+    // SAFETY: every call goes to `System` unchanged, those with default methods by way of these two.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if layout.size() >= HUGE {
+                HUGE_PIECES.fetch_add(1, Relaxed);
+            }
+            // SAFETY: the caller keeps the contract of `alloc`, which is the same here.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            // SAFETY: `at` came from `System`, by the method above.
+            unsafe { System.dealloc(at, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// The pipe takes the beginning at once, and `write_out` sends the rest.
+    #[test]
+    fn a_message_goes_out_from_where_it_was_written() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
+        let outbox: &'static Outbox = Box::leak(Box::new(outbox));
+        std::thread::spawn(|| outbox.write_out());
+        let mut body = vec![7; HUGE];
+        let frames = HUGE.div_ceil(MAX_PAYLOAD);
+
+        let before = HUGE_PIECES.load(Relaxed);
+        outbox.send(Kind::Ended, 1, &mut body);
+        let whole = (HUGE + frames * HEADER_BYTES) as u64;
+        let arrived = io::copy(&mut theirs.take(whole), &mut io::sink()).unwrap();
+        assert_eq!(arrived, whole);
+        assert_eq!(HUGE_PIECES.load(Relaxed) - before, 0, "copies");
     }
 
     #[test]
