@@ -28,6 +28,7 @@ Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program]
 
 Your service needs Node 24 from 24.14.1 on, or 25.8.2 or newer. In some older versions a program can choose keys and strings that
 make your service slow, and isotape is not tested on the others. `new Isotape()` throws `ISOTAPE_UNSUPPORTED_NODE` on them.
+A Node from before April 2023, such as 18.15, cannot even load the package and fails with an error of its own: install a newer one.
 
 ## Isotape
 
