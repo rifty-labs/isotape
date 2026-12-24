@@ -2,13 +2,14 @@ import { EventEmitter } from "node:events"; // Not `{ addAbortListener }`: Node 
 import { makeEnvironment, type PreparedEnvironment, State } from "./environment.ts";
 import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
+import type { Keeper } from "./kept.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
 import { domainOf, handedBack, MOST_HANDED_BACK, nextStep, type Step, Turns } from "./schedule.ts";
-import { Setup } from "./setup.ts";
+import { cancelled, type Prepared, Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
@@ -27,11 +28,15 @@ export class Pool implements Owner, HeldOwner {
   readonly ids = new ObjectIds();
   readonly #options: PoolOptions;
   readonly #starter: Starter;
+  /** Only with `cacheDirectory`. */
+  readonly #keeper: Keeper | undefined;
   readonly #turns = new Turns<Run, WorkerProcess>();
   /** Until they are gone, so while others take their places there are more than `mostProcesses`. */
   readonly #processes = new Set<WorkerProcess>();
   /** In the order of `prepare`. The first `maxProcesses` have a process of their own, beside those; the others wait. */
   readonly #setups = new Set<Setup>();
+  /** Calls of `prepare` that have not settled. */
+  #preparing = 0;
   /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
   #spare: Spare | undefined;
   /** When the last one broke that nobody had yet, or that was not up yet. */
@@ -54,10 +59,13 @@ export class Pool implements Owner, HeldOwner {
   #updateSoon: NodeJS.Immediate | undefined;
   #timer: NodeJS.Timeout | undefined;
   #closing: PromiseWithResolvers<void> | undefined;
+  /** With `cancelRuns`. */
+  #isCancelled = false;
 
-  constructor(options: PoolOptions, starter: Starter) {
+  constructor(options: PoolOptions, starter: Starter, keeper?: Keeper) {
     this.#options = options;
     this.#starter = starter;
+    this.#keeper = keeper;
   }
 
   run(request: RunRequest): Promise<RunResult> {
@@ -100,16 +108,29 @@ export class Pool implements Owner, HeldOwner {
 
   async prepare(request: Prepare): Promise<PreparedEnvironment> {
     this.#mustBeOpen();
+    // From here on it is accepted, and `close` waits for it: it may read or write a file before and after its setup.
+    this.#preparing++;
+    try {
+      const setUp = () => this.#setUp(request);
+      const { bytes, output } = await (this.#keeper === undefined ? setUp() : this.#keeper.get(request, setUp));
+      if (this.#isCancelled) throw cancelled();
+      return makeEnvironment(new State(bytes, this), output);
+    } finally {
+      this.#preparing--;
+      this.update();
+    }
+  }
+
+  #setUp(request: Prepare): Promise<Prepared> {
     const setup = new Setup(this.#starter, request, () => {
       this.#setups.delete(setup);
       this.update();
     });
-    // Again: a hook of the service may have closed the pool meanwhile.
-    this.#mustBeOpen();
+    // Asked last: a hook of the service may have closed the pool meanwhile.
+    if (this.#isCancelled) throw cancelled();
     this.#setups.add(setup);
     this.update();
-    const { bytes, output } = await setup.result;
-    return makeEnvironment(new State(bytes, this), output);
+    return setup.result;
   }
 
   /** Starts nothing: a process gets them with the first run that needs them. */
@@ -134,6 +155,7 @@ export class Pool implements Owner, HeldOwner {
     const closing = Promise.withResolvers<void>();
     this.#closing ??= closing;
     if (cancelRuns) {
+      this.#isCancelled = true;
       this.#ask(() => {
         for (const run of [...this.#runs]) this.#cancel(run);
         for (const setup of this.#setups) setup.cancel();
@@ -309,7 +331,7 @@ export class Pool implements Owner, HeldOwner {
       this.#updating = false;
     }
     if (this.#closing !== undefined) this.#spare?.retire();
-    if (this.#runs.size + this.#processes.size + this.#setups.size === 0 && this.#spare === undefined) {
+    if (this.#runs.size + this.#processes.size + this.#setups.size + this.#preparing === 0 && this.#spare === undefined) {
       this.#closing?.resolve(this.#starter.close());
     }
     // Not now: what a run has just given should reach the service first.

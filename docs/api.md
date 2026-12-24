@@ -1,9 +1,8 @@
 # API reference
 
 This API is being built. All methods work from this repository; there is no package to install.
-Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
-does not work yet; an error says so. Also not there yet: isotape has no limit for the memory of a whole worker
-process, only a [last resort](#when-memory-runs-out). For a first look, read the [README](../README.md).
+Not there yet: in programs, `Atomics.waitAsync` does not work; an error says so. And isotape has no limit for the memory
+of a whole worker process, only a [last resort](#when-memory-runs-out). For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -59,7 +58,7 @@ export interface IsotapeOptions {
   readonly maxProcesses?: number;
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
-  /** A directory to keep prepared environments in between service starts. Default: not kept. */
+  /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
 }
 ```
@@ -176,10 +175,9 @@ export interface IsotapeOptions {
   It costs the memory of one idle worker process, and a start: if your service has pauses longer than `idleProcessMs`, each
   time two processes start where one may do. It does not keep your service from ending, and ends with `close()`, or when no
   run has begun for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
-- **`cacheDirectory`** saves the work of `prepare` across service starts. Whoever can write to that
-  directory controls your worker processes, because V8 does not verify what is stored there. isotape
-  refuses, with `ISOTAPE_CACHE_DIRECTORY_UNSAFE`, a directory that is not owned by the current user
-  or that others can write to. Do not fill it from a download, an upload or a shared cache.
+- **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
+  [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
+  processes.
 
 ## run
 
@@ -864,7 +862,8 @@ const result = await isotape.run({
   name run code ahead of every tenant. Data goes in the `input` of a run.
 - **Never put a secret there,** nor one customer's data. Every program can read all of it.
 - isotape neither accepts nor hands out stored states or compiled code as bytes. V8 trusts such bytes
-  blindly, so whoever could supply them would own the process. Each setup runs in a worker process of its
+  blindly, so whoever could supply them would own the process. That is why a [directory that keeps
+  them](#keep-it-for-the-next-start) has to be yours alone. Each setup runs in a worker process of its
   own, which never runs a program and ends with it. Setups do not wait for runs, nor runs for setups: there are
   up to `maxProcesses` more processes while setups run. Further setups wait, and start in the order of the calls.
 - `modules` are for the setup alone. An `import()` that runs later, in a function the setup left, looks in the
@@ -921,6 +920,68 @@ const result = await isotape.run({
 - An environment belongs to the `Isotape` that made it. Another one refuses it with `ISOTAPE_BAD_OPTION`.
 - `close()` lets setups finish, waiting ones too. With `cancelRuns: true` it ends all of them, and `prepare` rejects
   `ISOTAPE_CLOSED`.
+
+### Keep it for the next start
+
+With `cacheDirectory`, `prepare` writes what a setup left into a file. When your service starts again and calls
+`prepare` with the same setup, it reads that file, and your setup code does not run. No run gets faster by it.
+
+```ts
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { Isotape } from 'isotape';
+
+await using isotape = new Isotape({ cacheDirectory: join(homedir(), '.cache', 'price-service') });
+
+// The first start of the service runs this setup. Later ones read what it left.
+const environment = await isotape.prepare({
+  trustedCode: `
+    globalThis.prices = new Map(Array.from({ length: 10_000 }, (_, i) => ['article-' + i, i * 5]));
+  `,
+});
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  environment,
+  code: 'export default (article) => prices.get(article)',
+  input: 'article-250',
+}); // result.value is 1250
+```
+
+- **Whoever can write to this directory can run code of their own in your worker processes.** V8 believes every byte of a
+  state. isotape finds a file that is damaged, and cannot find one that somebody made on purpose. So fill the directory with
+  nothing: no download, no upload, no copy from another machine or a build cache. Let nothing else in your service write there.
+- **Give it a directory of its own.** isotape makes it if it is missing, for this user only (mode 700). At each `prepare` it
+  looks at the directory, at all those above it and at all links on the way, and rejects `ISOTAPE_CACHE_DIRECTORY_UNSAFE` if
+  - the directory belongs to another user, or its group or every user can write to it;
+  - one above it, or a link, belongs to someone who is neither this user nor root, or if others can write to one above it.
+    They could put another directory in its place. The sticky bit prevents that, so below `/tmp` is fine.
+
+  The message names the directory and what to do. Often it is `chmod go-w`: some systems, such as Ubuntu, let the group write to
+  every directory a user makes. A volume in Kubernetes often belongs to root and is open to all: mount it with an owner and mode
+  that fit, or change them in an init container.
+- **What isotape does not see:** access lists of macOS (`ls -le`) and of network file systems, and who else can write to the disk
+  by another way, such as another machine that has mounted it, or another container with the same user number.
+- **Programs cannot get there.** The file is written by your service, with what the process of the setup gave, and no program
+  ever runs in that process. A worker process has no access to files.
+- **The same setup** means the same `trustedCode`, `modules` and `limits`, and the same build of the worker, which isotape
+  recognizes by the hash of its program file. After an update of isotape each environment is prepared once more. isotape does
+  not know what else a setup depends on, such as a clock: if it is to be made anew, change its text, for example a comment.
+- **What the setup computed from the clock or from randomness stays the same over restarts too,** also a key from
+  `crypto.getRandomValues`. And what your setup leaves is on the disk then, readable for this user and root.
+- **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the setup
+  runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets any of it.
+- **What it takes.** `prepare` resolves when the file is written. The first start is a little slower for that. Later ones
+  read the file and hash it. When the worker's program file is another one than at the last time, as in a new container, isotape
+  also hashes that, 50 MB, once for each `Isotape`. The hashing runs on the thread of your service, 1 MiB at a time.
+- **How large it gets.** The files take up to 4 GiB together. When there are more, those go first that were not used for the
+  longest time. The one just written always stays, and it is no larger than its state, at most about 2 GiB. You may delete files
+  at any time. Several services of the same user can share a directory.
+- **If the file cannot be written,** for example because the disk is full, `prepare` still gives the environment. A warning with
+  the code `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output) has the reason. It
+  comes once for each `Isotape`. A path that cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
+- With a file there, `prepare` starts no process. So if worker processes cannot start on this machine, it is the first `run`
+  that says so.
 
 ## Shared bytes
 
@@ -1502,7 +1563,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_UNSUPPORTED_NODE` | this version of Node is too old | the message names it and the versions that work: install one of them |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
 | `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
-| `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
+| `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user owns `cacheDirectory`, could write to it, or could put another in its place | the message names the directory and what to change; or give the service [a directory of its own](#keep-it-for-the-next-start) |
 
 Errors a program sees when a host call fails:
 

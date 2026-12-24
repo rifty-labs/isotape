@@ -1,0 +1,494 @@
+/** What `prepare` keeps in `cacheDirectory`, and what it refuses to read there. */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import files from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Isotape, type PrepareOptions, type RunResult } from "isotape";
+import { Keeper } from "../src/kept.ts";
+import { readPrepareOptions } from "../src/options.ts";
+import type { Prepared } from "../src/setup.ts";
+import { open } from "./open.ts";
+import { workers } from "./processes.ts";
+import { watchStarts } from "./starts.ts";
+
+const time = { timeout: 60_000 };
+
+function valueOf(result: RunResult): unknown {
+  assert.ok(result.status === "ok", JSON.stringify(result));
+  return result.value;
+}
+
+/** A directory that goes with the test. In it nothing is there yet. */
+function place(t: TestContext): string {
+  const path = mkdtempSync(join(tmpdir(), "isotape-kept-"));
+  t.after(() => {
+    // A test may have taken the right to change it.
+    for (const name of readdirSync(path, { recursive: true, withFileTypes: true })) {
+      if (name.isDirectory()) chmodSync(join(name.parentPath, name.name), 0o700);
+    }
+    rmSync(path, { recursive: true });
+  });
+  return path;
+}
+
+const modeOf = (path: string) => (statSync(path).mode & 0o7777).toString(8);
+
+/** The only file there. */
+function fileIn(directory: string): string {
+  const names = readdirSync(directory);
+  assert.equal(names.length, 1, names.join());
+  assert.match(names[0]!, /^[0-9a-f]{64}\.state$/);
+  return join(directory, names[0]!);
+}
+
+const output = { stdout: "é\ud800", stderr: "two\n", truncated: true };
+/** More than is read in one go. */
+const bytes = Uint8Array.from({ length: 2_500_000 }, (_, i) => i * 7);
+
+/** Without worker processes: a file stands for the program of the worker, and `bytes` for a state. */
+function keeper(t: TestContext, over: { at?: string; mostBytes?: number } = {}) {
+  const at = over.at ?? place(t);
+  const directory = join(at, "kept");
+  const program = join(at, "program");
+  if (!existsSync(program)) writeFileSync(program, "one build of the worker");
+  const start = () => new Keeper(directory, program, over.mostBytes);
+  /** Whether it is kept. Each time as another start of the service sees it, if none is given. */
+  const get = async (
+    options: Partial<PrepareOptions> = {},
+    during: () => void = () => {},
+    service = start(),
+  ): Promise<"kept" | "set up"> => {
+    let how: "kept" | "set up" = "kept";
+    const prepared: Prepared = await service.get(
+      readPrepareOptions({ trustedCode: "one", ...options }),
+      async () => {
+        how = "set up";
+        during();
+        return { bytes, output };
+      },
+    );
+    assert.ok(Buffer.from(bytes).equals(prepared.bytes));
+    assert.deepEqual(prepared.output, output);
+    return how;
+  };
+  return { at, directory, program, start, get };
+}
+
+/** What the service is told while `then` goes on. */
+async function warningsOf(then: () => Promise<unknown>): Promise<(Error & { code?: string })[]> {
+  const heard: Error[] = [];
+  const listener = (warning: Error) => void heard.push(warning);
+  process.on("warning", listener);
+  await then();
+  // Node tells it in the next step.
+  await new Promise((resolve) => setImmediate(resolve));
+  process.off("warning", listener);
+  return heard;
+}
+
+test("the example of docs/api.md is a file, and does what it says", time, async (t) => {
+  const file = "../examples/kept-environment.ts";
+  const docs = readFileSync(new URL("../../../docs/api.md", import.meta.url), "utf8");
+  const example = readFileSync(new URL(file, import.meta.url), "utf8");
+  assert.ok(docs.includes(`\`\`\`ts\n${example}\`\`\`\n`));
+  const home = place(t);
+  const { HOME } = process.env;
+  process.env.HOME = home;
+  t.after(() => void (process.env.HOME = HOME));
+  const starts = watchStarts(t);
+  const run = t.mock.method(Isotape.prototype, "run");
+  await import(file);
+  // The setup, and the run.
+  assert.equal(starts.length, 2);
+  await import(`${file}?again`);
+  assert.equal(starts.length, 3);
+  for (const { result } of run.mock.calls) assert.equal(valueOf(await result!), 1250);
+  fileIn(join(home, ".cache/price-service"));
+});
+
+test("the next start of the service has the same environment without a setup, whatever programs did", time, async (t) => {
+  const cacheDirectory = join(place(t), "not/there");
+  const starts = watchStarts(t);
+  const options = {
+    trustedCode: "import { list } from 'list'; globalThis.list = list; globalThis.at = Math.random(); isotape.write('stdout', 'ready')",
+    modules: { list: "export const list = [1, 2, 3]" },
+  };
+  const spoil = "const seen = [at, ...list]; list.push(4); globalThis.at = 0; Array.prototype.map = 0; export default seen";
+  const seen: unknown[] = [];
+  for (const setups of [1, 0, 0]) {
+    const isotape = new Isotape({ cacheDirectory });
+    const before = starts.length;
+    const environment = await isotape.prepare(options);
+    assert.equal(starts.length - before, setups);
+    assert.deepEqual(environment.output, { stdout: "ready", stderr: "", truncated: false });
+    for (const tenant of ["a", "a", "b"]) seen.push(valueOf(await isotape.run({ tenant, environment, code: spoil })));
+    await isotape.close();
+  }
+  assert.equal(seen.length, 9);
+  for (const one of seen) assert.deepEqual(one, seen[0]);
+  // Nobody else can look inside.
+  assert.deepEqual([modeOf(join(cacheDirectory, "..")), modeOf(cacheDirectory), modeOf(fileIn(cacheDirectory))], ["700", "700", "600"]);
+  assert.deepEqual(workers(), []);
+});
+
+test("a setup that failed is not kept", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  for (let i = 0; i < 2; i++) await assert.rejects(isotape.prepare({ trustedCode: "throw 1" }), { code: "ISOTAPE_SETUP_FAILED" });
+  assert.deepEqual(readdirSync(cacheDirectory), []);
+});
+
+test("another setup is another environment", async (t) => {
+  const { directory, get } = keeper(t);
+  const others: Partial<PrepareOptions>[] = [
+    {},
+    { trustedCode: "two" },
+    { modules: { a: "b" } },
+    { modules: { b: "a" } },
+    { modules: { a: "", b: "" } },
+    { limits: { heapMiB: 127 } },
+    { limits: { buffersMiB: 127 } },
+    { limits: { cpuMs: 1 } },
+    { limits: { wallMs: 1 } },
+  ];
+  for (const other of others) assert.equal(await get(other), "set up", JSON.stringify(other));
+  for (const other of others) assert.equal(await get(other), "kept", JSON.stringify(other));
+  assert.equal(readdirSync(directory).length, others.length);
+  // The name of a file proves nothing.
+  const [one, two] = readdirSync(directory).map((name) => join(directory, name)) as [string, string];
+  const texts = [one, two].map((path) => readFileSync(path));
+  renameSync(one, two);
+  let setUps = 0;
+  for (const other of others) if ((await get(other)) === "set up") setUps++;
+  assert.equal(setUps, 2);
+  assert.deepEqual([one, two].map((path) => readFileSync(path).length), texts.map(({ length }) => length));
+});
+
+test("a file cut short or damaged anywhere is as good as none", async (t) => {
+  const { directory, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  const whole = readFileSync(file);
+  const { length } = whole;
+  // The mark, the hash, the length of the head, the head, and the state.
+  const places = [0, 7, 8, 39, 40, 43, 44, 100, 400, length - bytes.length, length - 1_500_000, length - 1];
+  for (const at of places) {
+    for (const flip of [1, 128]) {
+      const damaged = Buffer.from(whole);
+      damaged[at]! ^= flip;
+      writeFileSync(file, damaged);
+      assert.equal(await get(), "set up", `byte ${at}`);
+      assert.equal(await get(), "kept", `after byte ${at}`);
+    }
+  }
+  for (const left of [0, 1, 8, 40, 43, 44, 200, 1024 * 1024, length - 1]) {
+    truncateSync(file, left);
+    assert.equal(await get(), "set up", `${left} bytes left`);
+  }
+  for (const text of [Buffer.concat([whole, Buffer.of(0)]), Buffer.alloc(length), Buffer.concat([whole, whole])]) {
+    writeFileSync(file, text);
+    assert.equal(await get(), "set up");
+  }
+  // Larger than any can be. There is no memory for it.
+  truncateSync(file, 2 ** 40);
+  assert.equal(await get(), "set up");
+  // Nothing but the last one stays.
+  fileIn(directory);
+  assert.equal(await get(), "kept");
+});
+
+test("only the same build of the worker gets it, wherever it lies", async (t) => {
+  const { at, program, get } = keeper(t);
+  // A time that can be set again to the nanosecond.
+  utimesSync(program, 1, 1);
+  assert.equal(await get(), "set up");
+  // The same program as another file, as in a new container.
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  assert.equal(await get(), "kept");
+  // Another one that looks alike.
+  utimesSync(program, 1, 1);
+  assert.equal(await get(), "kept");
+  assert.equal(await get({ trustedCode: "two" }), "set up");
+  const look = () => {
+    const { ino, size, mtimeNs } = statSync(program, { bigint: true });
+    return [ino, size, mtimeNs];
+  };
+  const before = look();
+  const changed = () => statSync(program, { bigint: true }).ctimeNs;
+  // The clock of some systems for this goes in steps of milliseconds.
+  for (const then = changed(); changed() === then; ) {
+    writeFileSync(program, "two build of the worker");
+    utimesSync(program, 1, 1);
+  }
+  assert.deepEqual(look(), before);
+  assert.equal(await get({ trustedCode: "two" }), "set up");
+  assert.equal(await get(), "set up");
+  assert.equal(await get(), "kept");
+});
+
+test("the program of the worker is only read if it is another file than the last time", async (t) => {
+  const { at, program, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  const opened: string[] = [];
+  const { open } = files;
+  t.mock.method(files, "open", (path: string, ...more: [string]) => {
+    opened.push(path);
+    return open(path, ...more);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  assert.equal(await get(), "kept");
+  assert.equal(opened.length, 1);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  assert.equal(await get(), "kept");
+  assert.equal(opened.filter((path) => path === program).length, 1);
+});
+
+test("nothing is kept if the worker was replaced during the setup, and the service sees the new one", async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  const service = start();
+  // Each of another length: the clock for changes may not have moved on.
+  const replace = (name: string) => () => writeFileSync(program, `${name} build of the worker`);
+  // Before and after it has read the program.
+  assert.equal(await get({}, replace("second"), service), "set up");
+  assert.deepEqual(readdirSync(directory), []);
+  assert.equal(await get({}, () => {}, service), "set up");
+  const warnings = await warningsOf(async () => {
+    assert.equal(await get({ trustedCode: "two" }, replace("another"), service), "set up");
+  });
+  assert.deepEqual(warnings, []);
+  assert.equal(readdirSync(directory).length, 1);
+  assert.equal(await get({}, () => {}, service), "set up");
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  assert.equal(await get(), "kept");
+});
+
+test("a file that others could write or that is none is not read, and is replaced", async (t) => {
+  const { at, directory, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  for (const mode of [0o620, 0o602, 0o640, 0o604]) {
+    chmodSync(file, mode);
+    assert.equal(await get(), "set up", mode.toString(8));
+    assert.equal(modeOf(file), "600");
+  }
+  // The right text, by way of a link.
+  renameSync(file, join(at, "elsewhere"));
+  symlinkSync(join(at, "elsewhere"), file);
+  assert.equal(await get(), "set up");
+  assert.ok(statSync(join(at, "elsewhere")).isFile());
+  rmSync(file);
+  // Nobody ever writes to this one.
+  execFileSync("mkfifo", ["-m", "600", file]);
+  assert.equal(await get(), "set up");
+  assert.equal(await get(), "kept");
+});
+
+const unsafe = (path: string, message: RegExp) => ({
+  name: "IsotapeError",
+  code: "ISOTAPE_CACHE_DIRECTORY_UNSAFE",
+  message: new RegExp(`^\`cacheDirectory\` is ${JSON.stringify(path)}, ${message.source}`),
+});
+
+test("a directory that others can write to, or put another in its place, is refused", time, async (t) => {
+  const at = place(t);
+  const starts = watchStarts(t);
+  const refuses = async (cacheDirectory: string, message: RegExp) => {
+    const { isotape, run } = open(t, { cacheDirectory });
+    await assert.rejects(isotape.prepare({ trustedCode: "" }), unsafe(cacheDirectory, message));
+    return run;
+  };
+  const made = (name: string, mode: number) => {
+    const path = join(at, name);
+    mkdirSync(path, { recursive: true });
+    chmodSync(path, mode);
+    return path;
+  };
+  const [group, all, sticky] = [made("group", 0o770), made("all", 0o707), made("sticky", 0o1777)];
+  await refuses(group, /which can be written to by its group, with the mode 770\. .* Run: chmod go-w '.*\/group'\. Or give the service/);
+  await refuses(all, /which can be written to by every user, with the mode 707\. /);
+  // The sticky bit keeps others from changing what is there, not from adding files.
+  await refuses(sticky, /which can be written to by every user, with the mode 1777\. /);
+  // On the way there.
+  await refuses(join(group, "a/b"), /and ".*\/group" on the way there can be written to by its group, /);
+  assert.deepEqual(readdirSync(group), []);
+  const mine = made("mine", 0o755);
+  symlinkSync(mine, join(group, "link"));
+  await refuses(join(group, "link"), /and ".*\/group" on the way there /);
+  symlinkSync("group/link", join(at, "far"));
+  await refuses(join(at, "far/deep"), /and ".*\/group" on the way there /);
+  // Of another user. This one could not write there either.
+  if (process.getuid!() !== 0) await refuses("/", /which belongs to root\. .* Give the service a directory of its own/);
+  // As another user sees what is there.
+  const user = process.geteuid!();
+  const { geteuid } = process;
+  process.geteuid = () => user + 1;
+  t.after(() => void (process.geteuid = geteuid));
+  await refuses(join(mine, "kept"), new RegExp(`and ".*/isotape-kept-\\w+" on the way there belongs to another user, ${user}\\. `));
+  process.geteuid = geteuid;
+  assert.equal(starts.length, 0);
+  // Runs do not need it.
+  const run = await refuses(all, /which /);
+  assert.equal(valueOf(await run("a", { input: 1 })), 1);
+});
+
+test("a directory below a sticky one, or by way of a safe link, is fine", async (t) => {
+  const { at, directory, get } = keeper(t);
+  mkdirSync(join(at, "sticky/real"), { recursive: true });
+  chmodSync(join(at, "sticky"), 0o1777);
+  chmodSync(join(at, "sticky/real"), 0o755);
+  symlinkSync("./sticky/../sticky/real", directory);
+  assert.equal(await get(), "set up");
+  assert.equal(await get(), "kept");
+  fileIn(join(at, "sticky/real"));
+  rmSync(directory);
+  symlinkSync(join(at, "sticky/real"), directory);
+  assert.equal(await get(), "kept");
+});
+
+test("a path that is no directory, or cannot be used, is a wrong option", async (t) => {
+  const at = place(t);
+  writeFileSync(join(at, "file"), "");
+  symlinkSync("round", join(at, "round"));
+  const refuses = async (path: string, message: RegExp) => {
+    const { isotape } = open(t, { cacheDirectory: path });
+    await assert.rejects(isotape.prepare({ trustedCode: "" }), { name: "IsotapeError", code: "ISOTAPE_BAD_OPTION", message });
+  };
+  await refuses(join(at, "file"), /^`cacheDirectory` is ".*\/file", and that is not a directory\.$/);
+  await refuses(join(at, "file/below"), /^`cacheDirectory` is ".*\/file\/below", and ".*\/file" is not a directory\.$/);
+  await refuses(join(at, "a".repeat(300)), /^`cacheDirectory` is ".*a", and cannot be used: ENAMETOOLONG: /);
+  await refuses(join(at, "round"), /^`cacheDirectory` is ".*\/round", and leads through too many links\.$/);
+});
+
+test("a relative path is meant from where the service was when it made the Isotape", time, async (t) => {
+  const [before, at] = [process.cwd(), place(t)];
+  t.after(() => process.chdir(before));
+  process.chdir(at);
+  const { isotape } = open(t, { cacheDirectory: "kept" });
+  process.chdir(before);
+  await isotape.prepare({ trustedCode: "" });
+  fileIn(join(at, "kept"));
+});
+
+test("if it cannot be written the environment works, and a warning says so once", { ...time, skip: process.getuid!() === 0 }, async (t) => {
+  const cacheDirectory = place(t);
+  chmodSync(cacheDirectory, 0o500);
+  t.after(() => chmodSync(cacheDirectory, 0o700));
+  const { isotape, run } = open(t, { cacheDirectory });
+  const warnings = await warningsOf(async () => {
+    for (const x of [1, 2]) {
+      const environment = await isotape.prepare({ trustedCode: `globalThis.x = ${x}` });
+      assert.equal(valueOf(await run("a", { environment, code: "export default x" })), x);
+    }
+  });
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+  assert.match(warnings[0]!.message, /was not kept in `cacheDirectory`, so the next start prepares it again\. Error: EACCES: /);
+});
+
+test("if something is in the way of its file nothing else is left", async (t) => {
+  const { directory, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  rmSync(file);
+  mkdirSync(file);
+  const warnings = await warningsOf(async () => assert.equal(await get(), "set up"));
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+  assert.equal(fileIn(directory), file);
+});
+
+test("those not used for the longest time go when there are too many bytes", async (t) => {
+  // Room for two.
+  const { directory, get } = keeper(t, { mostBytes: bytes.length * 2.5 });
+  const file = async (trustedCode: string) => {
+    const before = readdirSync(directory);
+    assert.equal(await get({ trustedCode }), "set up");
+    return join(directory, readdirSync(directory).find((name) => !before.includes(name))!);
+  };
+  mkdirSync(directory, { mode: 0o700 });
+  // Not of isotape, or what a service has left that was killed.
+  writeFileSync(join(directory, "notes"), "mine");
+  utimesSync(join(directory, "notes"), 1, 1);
+  const left = join(directory, `${"a".repeat(64)}.state.${crypto.randomUUID()}.new`);
+  writeFileSync(left, bytes);
+  utimesSync(left, 2, 2);
+  // This one cannot be taken away like a file.
+  const odd = join(directory, `${"b".repeat(64)}.state`);
+  mkdirSync(odd);
+  utimesSync(odd, 1, 1);
+  const one = await file("one");
+  utimesSync(one, 3, 3);
+  const two = await file("two");
+  assert.deepEqual([left, one, two].map(existsSync), [false, true, true]);
+  utimesSync(two, 4, 4);
+  // To read it is to use it.
+  assert.equal(await get({ trustedCode: "one" }), "kept");
+  const three = await file("three");
+  assert.deepEqual([one, two, three].map(existsSync), [true, false, true]);
+  assert.ok(existsSync(join(directory, "notes")));
+  // The last one stays, however large.
+  const small = keeper(t, { at: join(directory, ".."), mostBytes: 1 });
+  const warnings = await warningsOf(async () => assert.equal(await small.get({ trustedCode: "two" }), "set up"));
+  assert.deepEqual(warnings, []);
+  assert.ok(existsSync(odd));
+  assert.equal(readdirSync(directory).length, 3);
+  assert.equal(await small.get({ trustedCode: "two" }), "kept");
+});
+
+test("many at once, of one service and another, keep one whole file", async (t) => {
+  const { at, directory, get } = keeper(t);
+  const other = keeper(t, { at });
+  const warnings = await warningsOf(() => Promise.all(Array.from({ length: 8 }, (_, i) => (i % 2 === 0 ? get() : other.get()))));
+  assert.deepEqual(warnings, []);
+  fileIn(directory);
+  assert.equal(await get(), "kept");
+});
+
+test("close waits for a prepare that looks for its file, or ends it", time, async (t) => {
+  const cacheDirectory = place(t);
+  const options = { trustedCode: "globalThis.x = 1" };
+  // Without a file, and then with one.
+  for (let i = 0; i < 2; i++) {
+    const patient = new Isotape({ cacheDirectory });
+    let isPrepared = false;
+    const prepared = patient.prepare(options).then(() => (isPrepared = true));
+    await patient.close();
+    assert.ok(isPrepared);
+    await prepared;
+    await assert.rejects(patient.prepare(options), { code: "ISOTAPE_CLOSED" });
+    fileIn(cacheDirectory);
+  }
+  const starts = watchStarts(t);
+  for (const one of [options, { trustedCode: "globalThis.x = 2" }]) {
+    const hasty = new Isotape({ cacheDirectory });
+    const cut = assert.rejects(hasty.prepare(one), { code: "ISOTAPE_CLOSED" });
+    await hasty.close({ cancelRuns: true });
+    await cut;
+  }
+  assert.equal(starts.length, 0);
+  fileIn(cacheDirectory);
+});
