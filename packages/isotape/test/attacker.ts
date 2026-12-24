@@ -125,7 +125,7 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     onStart((run) => {
       ended(run, ok);
-      setTimeout(send, 50, Kind.wornOut, 0);
+      send(Kind.wornOut, 0);
     });
   },
   /** Hands back a run when it is cancelled. */

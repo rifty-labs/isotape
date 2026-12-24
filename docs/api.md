@@ -858,19 +858,24 @@ next `input`.
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
-  [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
-  of their limits, unless others need its place. A run that was on its way to it begins there, or goes back to the queue. If a run of another tenant waits and there are not places enough for it
-  and those ahead of it, all worn-out processes have 10 seconds left, and the runs that have not finished then are
-  `'lost'`; with the default `wallMs` none is. In `'shared-process'` it is only one of them, because its place is for
-  all: one without a run of the tenant that waits.
-  **Once the 10 seconds have begun, their end never moves:** no run that comes, ends or is cancelled later, and nothing
-  a program does, puts it off or takes it back. isotape looks about once a second, so the process ends within about two
-  seconds after that, and a run that finishes before it does still counts. So no tenant can wear out one process after another and hold all places with a long run in each.
-  Who gets the places is still a matter of turns, and a new process has to start, so others may wait longer than that.
-  isotape does not foresee who gets which place, and counts all who are ahead in line, also one that waits for its own
-  runs to end. So a process may have to go although the run that waits would have had a place in time without it, even
-  if its tenant has an idle process. Nobody's runs are ended if only the next one of the same tenant waits. With `maxProcesses` above `maxRuns`, as by default, there
-  is always a place, and none of this happens.
+  [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the
+  time of their limits, unless others need its place. A run that was on its way to it begins there, or goes back
+  to the queue. If a run of another tenant waits and there are not places enough for it and those ahead of it,
+  all worn-out processes have 10 seconds left, and the runs that have not finished then are `'lost'`. In
+  `'shared-process'` it is only one of them, because its place is for all: of those without a run of the tenant
+  that waits, the one that will be idle first.
+  **With `maxProcesses` above `maxRuns`, as by default, there is always a place, and none of this happens.**
+  Otherwise a run can be lost also with a short `wallMs`: it may have been waiting for its share of the heap
+  when the 10 seconds began.
+  **Once the 10 seconds have begun, their end never moves:** no run that comes, ends or is cancelled later, and
+  nothing a program does, puts it off or takes it back. isotape looks about once a second, so the process ends
+  within about two seconds after that, and a run that finishes before it does still counts. So no tenant can
+  wear out one process after another and hold all places with a long run in each. Who gets the places is still a
+  matter of turns, and a new process has to start, so others may wait longer than that.
+  isotape does not foresee who gets which place. It counts the tenants ahead in line, but for those with a
+  process at work that still takes their runs, and also one that waits for its own runs to end. So a process may
+  have to go although the run that waits would have had a place in time without it, even if its tenant has an
+  idle process. Nobody's runs are ended if only the next one of the same tenant waits.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
