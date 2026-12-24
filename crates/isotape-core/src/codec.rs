@@ -121,7 +121,15 @@ impl<'s> Values<'_, 's, '_> {
         let Some(prototype) = object.get_prototype(self.scope) else {
             return refused("not a plain object");
         };
-        if prototype.is_null() || self.is_direct(prototype, Class::Object) {
+        if prototype.is_null() {
+            // An object of WebAssembly itself, a struct or an array, looks like an empty one from outside. V8 has
+            // no question for it, but this changes nothing for any other object, and fails for one of those.
+            if object.set_prototype(self.scope, prototype) != Some(true) {
+                return refused("a WebAssembly object");
+            }
+            return self.plain(object);
+        }
+        if self.is_direct(prototype, Class::Object) {
             return self.plain(object);
         }
         if let Ok(array) = value.try_cast::<v8::Array>()

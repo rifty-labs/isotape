@@ -285,6 +285,7 @@ impl Outlet for Service {
         eprintln!("a program did not stop");
         std::process::abort();
     }
+    fn worn_out(&self) {}
     fn ended(&self, body: Vec<u8>) {
         self.0.send(Said::Ended(Ended::read(&body))).unwrap();
     }
@@ -327,6 +328,10 @@ impl Outlet for Quiet {
     fn leaving(&self, _: Lost) {
         // Not on the thread of the test, which waits: a panic here would not end that.
         eprintln!("a program did not stop; such tests need a process of their own");
+        std::process::abort();
+    }
+    fn worn_out(&self) {
+        eprintln!("programs left too much behind; such tests need a process of their own");
         std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {

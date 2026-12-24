@@ -1,5 +1,6 @@
 //! The dear steps of a run. V8 is asked for each of them only here, so none goes uncounted: `clippy.toml`
-//! refuses its functions everywhere else in this crate. `tests/counts.rs` holds the numbers.
+//! refuses its functions everywhere else in this crate. `tests/counts.rs` holds the numbers. Waking a
+//! program for its answers is no step of V8's, and is counted where it is done.
 
 #![allow(clippy::disallowed_methods, reason = "this is the one place")]
 
@@ -16,6 +17,9 @@ pub struct Counts {
     pub contexts_from_a_state: u32,
     /// Source texts of ours and of programs. What a program compiles by itself, as with `eval`, is not in it.
     pub compiles: u32,
+    /// How often a program that goes on was handed answers of host functions. It is woken once each time,
+    /// for one answer as for many.
+    pub answers_handed: u32,
     /// `Uint8Array`s of 64 KiB or more that were copied out of a message. One that is nearly all of its
     /// message is not, if the program's limit has room for it: see [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
@@ -26,6 +30,7 @@ static ISOLATES_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static COMPILES: AtomicU32 = AtomicU32::new(0);
+static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
@@ -36,12 +41,17 @@ pub fn counts() -> Counts {
         contexts: CONTEXTS.load(Relaxed),
         contexts_from_a_state: CONTEXTS_FROM_A_STATE.load(Relaxed),
         compiles: COMPILES.load(Relaxed),
+        answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
     }
 }
 
 pub(crate) fn long_copy() {
     LONG_COPIES.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn answers_are_handed() {
+    ANSWERS_HANDED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn isolate(params: v8::CreateParams) -> v8::OwnedIsolate {

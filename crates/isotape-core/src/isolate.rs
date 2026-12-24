@@ -21,6 +21,7 @@ use crate::malloc;
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
+use crate::pages;
 use crate::program::Program;
 use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
@@ -56,6 +57,7 @@ pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
+    pages: pages::Owner,
     memory: malloc::Owner,
 }
 
@@ -97,6 +99,8 @@ impl RunIsolate {
 
         // Making an isolate and loading its state is no act of the program: see `Limits::heap_bytes`.
         let mut isolate = malloc::uncounted(|| make(params));
+        // Only now: what V8 reserves for an isolate is no buffer of the program.
+        let pages = pages::Owner::enter(array_buffers.clone());
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
             running,
@@ -108,6 +112,7 @@ impl RunIsolate {
         // pointers into it invalid.
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        isolate.add_gc_prologue_callback(collecting, data, v8::GCType::kGCTypeAll);
         // From the start: the order to stop may come from another thread in the middle of a collection,
         // and only this thread can add them.
         isolate.add_gc_prologue_callback(collection_begins, data, FULL_COLLECTION);
@@ -125,6 +130,7 @@ impl RunIsolate {
             isolate,
             watched,
             _snapshot: snapshot,
+            pages,
             memory,
         }
     }
@@ -159,7 +165,7 @@ impl RunIsolate {
     /// Leaves it as it is, until the process ends. What it holds counts for nobody any more, and nor
     /// does what comes on this thread.
     pub(crate) fn abandon(self) {
-        drop(self.memory);
+        drop((self.pages, self.memory));
         std::mem::forget((self.isolate, self.watched, self._snapshot));
     }
 }
@@ -187,16 +193,28 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     initial + HEAP_CUSHION
 }
 
+/// V8 calls this on the isolate's own thread before each collection of garbage.
+unsafe extern "C" fn collecting(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as in `near_heap_limit`.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    watched.array_buffers.collecting();
+}
+
 const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
 
-/// V8 calls this on the isolate's own thread before each full collection.
+/// The same before each full collection.
 unsafe extern "C" fn collection_begins(
     _: v8::UnsafeRawIsolatePtr,
     _: v8::GCType,
     _: v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
-    // SAFETY: `data` is the `Watched` of this isolate, which outlives it.
+    // SAFETY: as in `near_heap_limit`.
     let watched = unsafe { &*data.cast::<Watched>() };
     watched.running.control.collection_begins();
 }

@@ -64,6 +64,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         contexts: after.contexts - before.contexts,
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
         compiles: after.compiles - before.compiles,
+        answers_handed: after.answers_handed - before.answers_handed,
         long_copies: after.long_copies - before.long_copies,
     };
     (cost, pieces)
@@ -74,7 +75,7 @@ fn a_run_costs_what_is_written_here() {
     let plain = Counts {
         isolates: 1,
         contexts: 1,
-        // The script that closes what no limit counts, and the program.
+        // The script that prepares `WebAssembly`, and the program.
         compiles: 2,
         ..Counts::default()
     };
@@ -99,7 +100,7 @@ fn a_run_costs_what_is_written_here() {
         contexts_from_a_state: 1,
         // The state has the script's work in it.
         compiles: 1,
-        long_copies: 0,
+        ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));

@@ -26,6 +26,7 @@ use crate::{Error, isolate};
 /// # impl isotape_core::Outlet for End {
 /// #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 /// #     fn leaving(&self, _: isotape_core::Lost) {}
+/// #     fn worn_out(&self) {}
 /// #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
 /// #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
 /// # }
@@ -262,6 +263,7 @@ mod tests {
     impl Outlet for Nobody {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
         fn leaving(&self, _: Lost) {}
+        fn worn_out(&self) {}
         fn ended(&self, _: Vec<u8>) {}
         fn broken(&self, violation: Violation) -> ! {
             panic!("{violation}")

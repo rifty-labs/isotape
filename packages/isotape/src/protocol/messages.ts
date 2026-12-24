@@ -20,6 +20,7 @@ export const Kind = {
   call: 18,
   ended: 19,
   leaving: 20,
+  wornOut: 21,
 } as const;
 
 /** Raised with every change of the format; both sides must have the same. */
@@ -99,7 +100,7 @@ export type Outcome =
   | { readonly type: "environment"; readonly state: Uint8Array }
   /** Of a preparation: the setup left something that cannot be stored. */
   | { readonly type: "cannot-be-kept"; readonly message: string }
-  /** Nothing of it has begun, and nothing will: the process was leaving when it came. Give it to another. */
+  /** Nothing of it has begun, and nothing will: the process is leaving, or too worn out for one more. Give it to another. */
   | { readonly type: "not-begun" };
 
 export interface Ended {
@@ -203,6 +204,7 @@ export function readUnavailable(body: Buffer): Unavailable {
   return { what: what === 0 ? "sandbox" : "other", message };
 }
 
+/** `leaving` or `worn-out`. */
 export function readLeaving(body: Buffer): void {
   new Reader(body).end();
 }
