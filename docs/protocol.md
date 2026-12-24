@@ -197,7 +197,8 @@ service counts the numbers up and uses none again.
 | 0 | kill the worker, if it has not ended | `{"killed":n}` |
 | 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p}` and its pipes, or `{"refused":n,"error":errno}` |
 
-Every order has its answer, in the order they came. If one is missing for 30 seconds, the service kills the starter. Anything
+Every order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
+missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
 **Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a
@@ -221,16 +222,20 @@ After the start only the service and the worker have them.
 - The starter ends in any way: on Linux the system kills each worker (`PR_SET_PDEATHSIG`, set before the worker is a program,
   and again by itself). The service lets what they had said arrive and gives up their runs. The next start brings a new starter.
 
-**What it may not do**, and neither can what it starts. On Linux a filter on system calls refuses, with an error:
+**What it may not do**, and neither can what it starts. On Linux a filter on system calls refuses, with an error, the calls for:
 
-- the network: any new socket but pairs connected to each other;
+- the network: any new socket but pairs connected to each other, and of those none for datagrams;
 - opening a file for writing, and making, changing, moving or removing one by its name;
-- looking into another process or changing it, and any signal to one but SIGKILL;
+- tracing another process, reading or writing its memory, taking its descriptors, changing its limits, and any signal but
+  SIGKILL and SIGABRT;
 - mounting, other namespaces, other users, and what root could do to the machine.
 
+The list names what is refused, so a call nobody thought of is allowed. Known to stay open: it can start programs and read
+files, because the start of a worker is just that. Files show other processes of the same user too, with their environment:
+also that of the service, and the secrets in it. And it can change how much processor time those get.
+
 It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end
-of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. It can still read
-files and start programs, because the start of a worker is just that. `isotape-sandbox` has both lists.
+of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. `isotape-sandbox` has both lists.
 
 So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
 byte from the service, and says `hello` only after that. If the lock fails, it ends with everything unread.

@@ -1554,11 +1554,15 @@ fn started(_: &[String]) {
     let none = u64::MAX;
     // The system numbers processes below 2^22.
     let no_group = -(1_i64 << 23);
+    let own = u64::from(std::process::id());
     // The arguments would end in another error, if the call went through.
     let refused = [
         (libc::SYS_socket, [1, 1, 0, 0, 0, 0]),
         (libc::SYS_socket, [2, 1, 0, 0, 0, 0]),
         (libc::SYS_socketpair, [2, 1, 0, 0, 0, 0]),
+        // Datagrams, by both names: they could be sent to any socket that has a name.
+        (libc::SYS_socketpair, [1, 2, 0, 0, 0, 0]),
+        (libc::SYS_socketpair, [1, 3, 0, 0, 0, 0]),
         (libc::SYS_connect, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_bind, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_listen, [none, 0, 0, 0, 0, 0]),
@@ -1589,9 +1593,21 @@ fn started(_: &[String]) {
         (libc::SYS_setresuid, [none; 6]),
         (libc::SYS_keyctl, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_bpf, [none, 0, 0, 0, 0, 0]),
+        // The attributes of a file by its name, as newer kernels change them.
+        (463, [none, 0, 0, 0, 0, 0]),
+        (466, [none, 0, 0, 0, 0, 0]),
+        (467, [none, 0, 0, 0, 0, 0]),
+        (469, [none, 0, 0, 0, 0, 0]),
+        // Whom the kernel sends a signal when data comes, and which: F_SETOWN, F_SETSIG, F_SETOWN_EX.
+        (libc::SYS_fcntl, [none, 8, 0, 0, 0, 0]),
+        (libc::SYS_fcntl, [none, 10, 0, 0, 0, 0]),
+        (libc::SYS_fcntl, [none, 15, 0, 0, 0, 0]),
+        // Another signal than SIGABRT to a thread. No process has this number.
+        (libc::SYS_tgkill, [none, none, 15, 0, 0, 0]),
+        (libc::SYS_tgkill, [none, none, 9, 0, 0, 0]),
         // Another signal than SIGKILL, and one to a group. Never -1 here, which is every process of this user: if the
         // filter had a mistake, the test would end them all. No group has this number.
-        (libc::SYS_kill, [0, 0, 0, 0, 0, 0]),
+        (libc::SYS_kill, [own, 0, 0, 0, 0, 0]),
         (libc::SYS_kill, [no_group as u64, 9, 0, 0, 0, 0]),
         (libc::SYS_kill, [u64::from(no_group as u32), 9, 0, 0, 0, 0]),
         // The limits of another process.
@@ -1602,6 +1618,18 @@ fn started(_: &[String]) {
     let error = |number, args| call(number, args).map_err(|error| error.raw_os_error().unwrap());
     for (number, args) in refused {
         assert_eq!(error(number, args), Err(libc::EPERM), "{number} {args:x?}");
+    }
+    // What goes through, and ends in the error for its arguments: what Rust starts a program with, `abort`, and what
+    // else `fcntl` does.
+    for (number, args, why) in [
+        (libc::SYS_socketpair, [1, 5, 0, 0, 0, 0], libc::EFAULT),
+        (libc::SYS_tgkill, [none, none, 6, 0, 0, 0], libc::EINVAL),
+        (libc::SYS_fcntl, [none, 1, 0, 0, 0, 0], libc::EBADF),
+        (libc::SYS_fcntl, [none, 4, 0, 0, 0, 0], libc::EBADF),
+        (libc::SYS_fcntl, [none, 1030, 0, 0, 0, 0], libc::EBADF),
+        (libc::SYS_fcntl, [none, 1033, 0, 0, 0, 0], libc::EBADF),
+    ] {
+        assert_eq!(error(number, args), Err(why), "{number} {args:x?}");
     }
     for number in [libc::SYS_clone3, libc::SYS_openat2] {
         assert_eq!(error(number, [0; 6]), Err(libc::ENOSYS), "{number}");

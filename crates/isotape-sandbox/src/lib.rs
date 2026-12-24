@@ -204,14 +204,20 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// Locks the process that starts workers, until it ends, and every process it starts. It runs no guest
 /// code, so this is a second wall behind careful reading of its orders. It can no longer
 ///
-/// - use the network: it has the sockets it was given, and makes pairs that are connected to each other;
-/// - open a file for writing, or make, change, move or remove one by its name. It can read files, because the
-///   programs it starts need that to start;
-/// - look into another process of the same user, change it, or send it a signal other than SIGKILL;
+/// - use the network: it has the sockets it was given, and makes pairs that are connected to each other, but none for
+///   datagrams;
+/// - open a file for writing, or make, change, move or remove one by its name;
+/// - trace another process of the same user, read or write its memory by the calls for that, or send it a signal
+///   other than SIGKILL and SIGABRT;
 /// - mount anything, enter another namespace, or become another user.
 ///
-/// Such a call fails with an error. `src/linux/filter.rs` has the list. A worker inherits this and locks itself
-/// further with [`lock_down`]. The environment and the memory of this process are treated as there.
+/// Such a call fails with an error. `src/linux/filter.rs` has the list. It names what is refused, so a call nobody
+/// thought of is allowed. Known to stay open: it can start programs and read files, because the start of a worker is
+/// just that. Files show other processes of the same user too, with their environment, which may hold secrets of the
+/// service. And it can change how much processor time those get.
+///
+/// A worker inherits this and locks itself further with [`lock_down`]. From then on the kernel goes through both
+/// filters before each system call of the worker. The environment and the memory of this process are treated as there.
 /// The end of its parent does not end it: its orders say when it has to.
 ///
 /// # Errors

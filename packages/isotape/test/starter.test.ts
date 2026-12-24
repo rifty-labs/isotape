@@ -11,6 +11,7 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { type Asker, Starter } from "../src/starter.ts";
+import { open as openIsotape } from "./open.ts";
 import { needsStarter, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
@@ -104,6 +105,22 @@ test("one that does not answer for 30 seconds is ended, and not before", { ...ti
   assert.deepEqual(starters(), []);
 });
 
+test("an order without an answer is not forgotten because a later one has one", { ...time, ...needsStarter }, async (t) => {
+  // Two starts and a kill come, and only the starts get an answer. The ids are read by nobody.
+  const says = script("no-answer-to-kill", `head -c 24 >/dev/null; printf '{"started":1,"pid":1}\\n{"started":2,"pid":2}\\n' >&3; exec sleep 1000`);
+  const at = performance.now();
+  const now = t.mock.method(performance, "now", () => at);
+  const starter = new Starter(says);
+  const [first, second] = [note(), note()];
+  starter.start("one", first.asker).kill();
+  now.mock.mockImplementation(() => at + 20_000);
+  const later = starter.start("one", second.asker);
+  await until(() => later.pid !== undefined);
+  for (const ms of [31_000, 32_000]) starter.check(at + ms);
+  assert.match((await first.failed)[0], /It did not answer\./);
+  await starter.close();
+});
+
 test("the service looks for that while it waits for a worker", { ...time, ...needsStarter }, async (t) => {
   const { run } = open(t, script("silent-starter", "exec sleep 1000"));
   const { check } = Starter.prototype;
@@ -145,6 +162,52 @@ test("the end of a worker is heard even if nothing else keeps the service", time
   });
   // 13 is a promise that nobody will settle.
   assert.deepEqual([status, stdout], [0, "ISOTAPE_WORKER_START_FAILED\n"]);
+});
+
+test("`close` keeps the service until an idle worker is over that has ended with the starter", { ...time, ...needsStarter }, async () => {
+  // What it leaves behind has its output open for a moment, and nothing else keeps the service.
+  const worker = script("leaves-output", `sleep 1 & exec '${workerBinary()}' "$@"`);
+  const service = `
+    import { workerBinary } from "../src/binary.ts";
+    import { readPoolOptions, readRunOptions } from "../src/options.ts";
+    import { Pool } from "../src/pool.ts";
+    import { Starter } from "../src/starter.ts";
+    import { until } from "./processes.ts";
+    import { onStart } from "./starts.ts";
+    const starts = [];
+    onStart((start) => starts.push(start));
+    const starter = new Starter(workerBinary(), ${JSON.stringify(worker)});
+    const pool = new Pool(readPoolOptions({}), starter);
+    await pool.run(readRunOptions({ tenant: "a", code: "" }));
+    process.kill(starter.pid, "SIGKILL");
+    await until(() => starts.every(({ hasEnded }) => hasEnded));
+    await pool.close(false);
+    console.log("closed");
+  `;
+  const { status, stdout } = spawnSync(process.execPath, ["--input-type=module", "-e", service], {
+    cwd: import.meta.dirname,
+    timeout: 20_000,
+    encoding: "utf8",
+  });
+  // 13 is a promise that nobody will settle.
+  assert.deepEqual([status, stdout], [0, "closed\n"]);
+});
+
+test("before a tenant's first process, at most as many of others start as there may be, and as many setups", { ...time, ...needsStarter }, async (t) => {
+  const { isotape, run } = openIsotape(t, { maxProcesses: 2 });
+  const starts = watchStarts(t);
+  const greedy = [run("a")];
+  // From here on it follows no order, so that all stand in line.
+  const [starter] = starters();
+  process.kill(starter!, "SIGSTOP");
+  t.after(() => starters().includes(starter!) && process.kill(starter!, "SIGCONT"));
+  for (let i = 0; i < 10; i++) greedy.push(run("a"));
+  const setups = Array.from({ length: 10 }, () => isotape.prepare({ trustedCode: "" }));
+  const other = run("b");
+  assert.equal(starts.length, 4, "a process of a, two setups, and the one of b");
+  process.kill(starter!, "SIGCONT");
+  for (const { status } of await Promise.all([other, ...greedy])) assert.equal(status, "ok");
+  await Promise.all(setups);
 });
 
 test("a worker that was told to end for a reason keeps it when the starter dies first", { ...time, ...needsStarter }, async (t) => {

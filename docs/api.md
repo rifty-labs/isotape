@@ -791,6 +791,10 @@ next `input`.
 - On Linux one small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
   Should it be killed, all of them end with it. No program runs in it and no worker can reach it. Two `Isotape`s have
   one each.
+- The starter starts one worker after another. So the first process of a tenant may wait until those of others have
+  started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
+  the system needs to start so many programs. What runs in them, and how long, is no part of it. If the starter itself
+  does not answer for 30 seconds, isotape ends it, and with it the workers of all tenants.
 
 ## Life cycle
 
@@ -809,8 +813,9 @@ export interface CloseOptions {
   `close()`, and does not keep your service alive. If it ends, all its workers end: their runs
   resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
   run brings a new one. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
-  you no longer need keeps its starter until you `close` it. On macOS there is no starter yet: your service starts
-  each worker itself, and stands still for that.
+  you no longer need keeps its starter until you `close` it. If the starter is killed while your service is process 1 of a
+  container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`. On macOS
+  there is no starter yet: your service starts each worker itself, and stands still for that.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.

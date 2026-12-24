@@ -444,7 +444,6 @@ test("it does not keep the service from ending, and ends with it", time, async (
   const script = `
     import { Isotape } from "isotape";
     import { until, workers } from "./processes.ts";
-import { watchStarts } from "./starts.ts";
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
     await until(() => workers().length === 2);
