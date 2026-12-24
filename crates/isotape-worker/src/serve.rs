@@ -93,6 +93,13 @@ impl Outlet for Line {
         }
     }
 
+    fn worn_out(&self) {
+        let mut open = self.0.worker.lock();
+        if open.session.wear_out() {
+            self.0.worker.outbox.send_first(Kind::WornOut, 0);
+        }
+    }
+
     fn ended(&self, body: Vec<u8>) {
         self.0.ended(body);
     }
@@ -531,6 +538,7 @@ mod tests {
     impl Outlet for End {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
         fn leaving(&self, _: Lost) {}
+        fn worn_out(&self) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
         }

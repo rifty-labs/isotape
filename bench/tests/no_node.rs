@@ -25,6 +25,21 @@ fn a_node_for_another_processor_is_found_before_anything_is_built() {
     assert!(said.contains("the Node in PATH is for mips"), "{said}");
 }
 
+/// A result would only record its version, and isotape refuses to run on it.
+#[test]
+fn a_node_that_is_too_old_is_found_before_anything_is_built() {
+    for version in ["v22.22.2", "v24.14.0", "v25.8.1", "nonsense"] {
+        let programs = Programs::new("old-node");
+        programs.add("node", &format!("echo {version}"));
+        let said = refusal(&programs);
+        assert!(
+            said.contains(&format!("the Node in PATH is {version}")),
+            "{said}"
+        );
+        assert!(said.contains("24.14.1 on, or 25.8.2 or newer"), "{said}");
+    }
+}
+
 /// Volta, asdf and others pick the version of Node by the directory it is started in.
 #[test]
 fn the_node_that_is_measured_is_the_one_that_was_looked_at() {

@@ -1,0 +1,314 @@
+//! What a WebAssembly module will cost, told from its bytes before V8 compiles it.
+//!
+//! What V8 really takes is counted, see `malloc`. This is for a refusal the program can catch, before V8
+//! begins: once it has begun it cannot be refused, and it holds a lock of the process while it reads
+//! types. It leaves out what V8 needs only for a moment, such as to check the body of a function.
+//!
+//! The factors were measured with modules made of one kind of section, in V8 15.8, and rounded up.
+//! `tests/wasm.rs` in this crate has such a module for each.
+
+use std::hash::Hasher;
+
+/// What V8 keeps for any module.
+const MODULE: usize = 16 * 1024;
+
+/// What V8 keeps for each entry of a section, on top of [`per_byte`]. It also makes room for as
+/// many entries as the section claims to have, before it looks whether they are there.
+const ENTRY: usize = 64;
+
+/// The same for a segment of elements: V8 does not make room before, so it moves them as they grow.
+const SEGMENT: usize = 256;
+
+/// V8 refuses a section that claims more, before it makes room: `kV8Max…` in its
+/// `src/wasm/wasm-limits.h`.
+const MOST_ENTRIES: usize = 1_000_000;
+
+/// What V8 keeps for each byte of a section. The entries of most kinds can be tiny.
+fn per_byte(section: u8) -> usize {
+    match section {
+        TYPES => 48,
+        IMPORTS => 80,
+        FUNCTIONS => 100,
+        TABLES => 16,
+        MEMORIES => 32,
+        GLOBALS => 8,
+        EXPORTS => 12,
+        TAGS => 12,
+        // The bytes themselves. Large entries are the rule, tiny ones are counted.
+        _ => 1,
+    }
+}
+
+const CUSTOM: u8 = 0;
+const TYPES: u8 = 1;
+const IMPORTS: u8 = 2;
+const FUNCTIONS: u8 = 3;
+const TABLES: u8 = 4;
+const MEMORIES: u8 = 5;
+const GLOBALS: u8 = 6;
+const EXPORTS: u8 = 7;
+const ELEMENTS: u8 = 9;
+const TAGS: u8 = 13;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Size {
+    /// Bytes V8 keeps as long as the module lives.
+    pub(crate) kept: usize,
+    /// See [`type_weight`].
+    pub(crate) types: usize,
+}
+
+/// V8 keeps types for the whole process, and for ever: 40 for each and one for each byte of its
+/// definition.
+pub(crate) const fn type_weight(types: usize, bytes: usize) -> usize {
+    types.saturating_mul(40).saturating_add(bytes)
+}
+
+/// Never too little for a module that V8 accepts. For anything else V8 stops at the first error,
+/// and what it has read by then is counted. `types` gets all sections with types.
+pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
+    let mut size = Size {
+        kept: module.len().saturating_add(MODULE),
+        ..Size::default()
+    };
+    // The header has 8 bytes. V8 reads nothing if it is wrong.
+    let mut rest = Reader(module.get(8..).unwrap_or_default());
+    while let Some(id) = rest.byte() {
+        let Some(len) = rest.number() else { break };
+        // V8 reads a section that is longer than the module up to its end.
+        let section = rest.take(len as usize);
+        let factor = if id == CUSTOM {
+            custom(section)
+        } else {
+            let entries = Reader(section).number().unwrap_or(0) as usize;
+            let entries = entries.min(MOST_ENTRIES);
+            size.kept = size
+                .kept
+                .saturating_add(entries * if id == ELEMENTS { SEGMENT } else { ENTRY });
+            per_byte(id)
+        };
+        size.kept = size
+            .kept
+            .saturating_add(section.len().saturating_mul(factor));
+        if id == TYPES {
+            // With its length: the same bytes cut into other sections are other types, of another weight.
+            types.write_usize(section.len());
+            types.write(section);
+            let weight = type_weight(count_types(section), section.len());
+            size.types = size.types.saturating_add(weight);
+        }
+    }
+    size
+}
+
+/// V8 makes tables from the names of functions and from hints for the compiler. Others, such as
+/// what debuggers need, stay bytes.
+fn custom(section: &[u8]) -> usize {
+    let mut reader = Reader(section);
+    let len = reader.number().unwrap_or(0) as usize;
+    let name = reader.take(len);
+    if name == b"name" || name.starts_with(b"metadata.") {
+        8
+    } else {
+        1
+    }
+}
+
+/// How many types the section defines. If we do not understand it, as many as it could: the
+/// shortest definition has two bytes.
+fn count_types(section: &[u8]) -> usize {
+    read_types(section).unwrap_or(section.len() / 2)
+}
+
+/// See `DecodeTypeSection` in V8's `src/wasm/module-decoder-impl.h`.
+fn read_types(section: &[u8]) -> Option<usize> {
+    const GROUP: u8 = 0x4e;
+    const SUBTYPE: u8 = 0x50;
+    const FINAL_SUBTYPE: u8 = 0x4f;
+    const FUNCTION: u8 = 0x60;
+    const STRUCT: u8 = 0x5f;
+    const ARRAY: u8 = 0x5e;
+
+    let mut reader = Reader(section);
+    let groups = reader.number()?;
+    let mut types = 0;
+    for _ in 0..groups {
+        let members = if reader.0.first() == Some(&GROUP) {
+            reader.byte();
+            reader.number()?
+        } else {
+            1
+        };
+        for _ in 0..members {
+            let mut kind = reader.byte()?;
+            if kind == SUBTYPE || kind == FINAL_SUBTYPE {
+                for _ in 0..reader.number()? {
+                    reader.number()?;
+                }
+                kind = reader.byte()?;
+            }
+            match kind {
+                FUNCTION => {
+                    // Parameters, then results.
+                    for _ in 0..2 {
+                        for _ in 0..reader.number()? {
+                            reader.value_type()?;
+                        }
+                    }
+                }
+                STRUCT => {
+                    for _ in 0..reader.number()? {
+                        reader.value_type()?;
+                        reader.byte()?;
+                    }
+                }
+                ARRAY => {
+                    reader.value_type()?;
+                    reader.byte()?;
+                }
+                _ => return None,
+            }
+            types += 1;
+        }
+    }
+    reader.0.is_empty().then_some(types)
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        let (first, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(*first)
+    }
+
+    /// An unsigned LEB128 number of at most 32 bits. V8 takes no more than 5 bytes either.
+    fn number(&mut self) -> Option<u32> {
+        let mut number = 0;
+        for shift in (0..35).step_by(7) {
+            let byte = self.byte()?;
+            number |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return u32::try_from(number).ok();
+            }
+        }
+        None
+    }
+
+    /// As many of the next `len` bytes as there are.
+    fn take(&mut self, len: usize) -> &'a [u8] {
+        let (taken, rest) = self.0.split_at(len.min(self.0.len()));
+        self.0 = rest;
+        taken
+    }
+
+    fn value_type(&mut self) -> Option<()> {
+        const REF: u8 = 0x64;
+        const REF_NULL: u8 = 0x63;
+        if matches!(self.byte()?, REF | REF_NULL) {
+            // The number of a type, or one byte for a type that has a name.
+            self.number()?;
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::DefaultHasher;
+
+    use super::*;
+
+    fn module(sections: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        for (id, section) in sections {
+            bytes.push(*id);
+            let mut len = section.len();
+            while len > 127 {
+                bytes.push(len as u8 | 0x80);
+                len >>= 7;
+            }
+            bytes.push(len as u8);
+            bytes.extend_from_slice(section);
+        }
+        bytes
+    }
+
+    #[test]
+    fn types_of_all_kinds_are_counted() {
+        for (section, count) in [
+            (&b"\x00"[..], 0),
+            (b"\x01\x60\x00\x00", 1),
+            (b"\x02\x60\x02\x7f\x64\x00\x01\x7e\x5f\x00", 2),
+            // A group of a struct with two fields and a final subtype of it.
+            (
+                b"\x01\x4e\x02\x50\x00\x5f\x02\x7f\x00\x63\x70\x01\x4f\x01\x00\x5e\x78\x01",
+                2,
+            ),
+            (b"\x02\x4e\x00\x5e\x7f\x00", 1),
+        ] {
+            assert_eq!(read_types(section), Some(count), "{section:x?}");
+        }
+        // A form we do not know, a section that ends too early, and one that ends too late.
+        assert_eq!(count_types(b"\x01\x5d\x00\x00\x00\x00"), 3);
+        assert_eq!(count_types(b"\x05\x5f\x00\x5f\x00"), 2);
+        assert_eq!(count_types(b"\x01\x5f\x00\x5f\x00"), 2);
+    }
+
+    fn size(module: &[u8]) -> Size {
+        of(module, &mut DefaultHasher::new())
+    }
+
+    #[test]
+    fn every_section_with_types_counts() {
+        let types: (u8, &[u8]) = (TYPES, b"\x01\x5f\x00");
+        let twice = module(&[types, (FUNCTIONS, b"\x00"), types]);
+        assert_eq!(size(&twice).types, 2 * type_weight(1, 3));
+        // And they are known again by their bytes, whatever is around them.
+        let known_as = |module: &[u8]| {
+            let mut hasher = DefaultHasher::new();
+            of(module, &mut hasher);
+            hasher.finish()
+        };
+        let once = module(&[types]);
+        assert_eq!(
+            known_as(&once),
+            known_as(&module(&[types, (CUSTOM, b"\x01x")]))
+        );
+        assert_ne!(known_as(&once), known_as(&twice));
+        assert_ne!(
+            known_as(&once),
+            known_as(&module(&[(TYPES, b"\x01\x5e\x7f\x00")]))
+        );
+        // The same bytes cut in two are not the same types, and can count for far less.
+        let whole = module(&[(TYPES, b"\x04\x5f\x00\x5f\x00\x5f\x00\x5f\x00")]);
+        let cut = module(&[
+            (TYPES, b"\x04\x5f\x00"),
+            (TYPES, b"\x5f\x00\x5f\x00\x5f\x00"),
+        ]);
+        assert_ne!(known_as(&whole), known_as(&cut));
+    }
+
+    #[test]
+    fn what_a_section_claims_to_have_is_counted() {
+        // One million functions, and not one is there. V8 does not make room for more.
+        let claimed = |section: &[u8]| size(&module(&[(FUNCTIONS, section)])).kept / ENTRY;
+        assert!(claimed(b"\xc0\x84\x3d") >= MOST_ENTRIES);
+        assert!(claimed(b"\xff\xff\xff\xff\x0f") < MOST_ENTRIES + 1000);
+    }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        for bytes in [
+            &b""[..],
+            b"\0asm",
+            b"\0asm\x01\0\0\0\x01",
+            b"\0asm\x01\0\0\0\x01\xff\xff\xff\xff\xff\xff",
+            b"\0asm\x01\0\0\0\x01\xff\xff\xff\xff\x0f\x01",
+            b"\0asm\x01\0\0\0\x0a\x03\xff\xff\xff",
+        ] {
+            size(bytes);
+        }
+    }
+}

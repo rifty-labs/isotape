@@ -46,6 +46,9 @@ impl Outlet for Line {
     fn leaving(&self, _: Lost) {
         panic!("a program did not stop");
     }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
+    }
     fn ended(&self, body: Vec<u8>) {
         self.0.send(Said::Ended(Ended::read(&body))).unwrap();
     }
@@ -185,6 +188,26 @@ fn an_id_nobody_sent_is_a_mistake_of_the_service() {
         let run = Going::start(program.input(array_of(&[2], &by_id)));
         let said = run.1.recv().unwrap();
         assert!(matches!(said, Said::Broken(Violation::UnknownObject)));
+    }
+}
+
+/// A large module is what they are for. What the program changes, it changes for itself.
+#[test]
+fn a_webassembly_module_can_be_shared_bytes() {
+    // `(func (export "f") (result i32) i32.const 7)`; the 7 is the last byte but one.
+    let module = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x07\x05\x01\x01f\0\0\x0a\x06\x01\x04\0\x41\x07\x0b";
+    let bytes = SharedBytes::new(module).unwrap();
+    let program = Program::new(
+        "export default ([b]) => {
+           const f = () => new WebAssembly.Instance(new WebAssembly.Module(b)).exports.f();
+           const first = f();
+           b[b.length - 2] = 8;
+           return [first, f()];
+         }",
+    )
+    .input(array_of(&[1], &by_id([(1, &bytes)])));
+    for _ in 0..2 {
+        assert_value(&program, "[7,8]");
     }
 }
 

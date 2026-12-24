@@ -1,11 +1,10 @@
 # API reference
 
 This API is being built. All methods work from this repository; there is no package to install.
-Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `WebAssembly`,
-resizable `ArrayBuffer`s and `Atomics.waitAsync` do not work yet; an error says so. Also not there yet: isotape does
-not watch how much memory a worker process keeps or how far it grows; and it keeps the
-source texts of programs, but not their compiled form, so each run compiles its own. For a first look, read the
-[README](../README.md).
+Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
+does not work yet; an error says so. Also not there yet: isotape does not watch how much memory a worker process
+has in all or how far it grows; and it keeps the source texts of programs, but not their compiled form, so each run
+compiles its own. For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
 [values](#values) · [results](#results) · [limits](#limits) · [host functions](#host-functions) ·
@@ -27,7 +26,7 @@ Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program]
 `MiB` is 1,048,576 bytes. Every `Ms` option is milliseconds.
 
 Your service needs Node 24 from 24.14.1 on, or 25.8.2 or newer. In some older versions a program can choose keys and strings that
-make your service slow.
+make your service slow, and isotape is not tested on the others. `new Isotape()` throws `ISOTAPE_UNSUPPORTED_NODE` on them.
 
 ## Isotape
 
@@ -61,7 +60,7 @@ export interface IsotapeOptions {
 
 - The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process.
 - The numbers are whole numbers, up to 2³¹−1.
-- The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
+- The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option, `ISOTAPE_UNSUPPORTED_NODE` if Node is too old, and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
   Apple silicon. It throws `ISOTAPE_BROKEN_INSTALL` where there is one and the package with it was not installed.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
@@ -107,8 +106,10 @@ export interface IsotapeOptions {
   none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile. The process
   that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
   wait too; only one that has just been started still takes runs until it is ready. A tenant that needs
-  a new process because of a [program that does not stop](#limits) gets the spare one, if there is one. If not, and
-  `maxProcesses` exist, it waits until the old one has ended, and no process of another tenant makes room for it.
+  a new process because of a [program that does not stop](#limits), or because the old one is
+  [worn out](#placement), gets the spare one, if there is one. If not, and `maxProcesses` exist, it waits until the
+  old one has ended, and in `'process-per-tenant'` no process of another tenant makes room for it alone. With
+  `maxProcesses` above `maxRuns`, as by default, there is always a place, and it does not wait for a worn-out one.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
@@ -446,7 +447,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
 export interface Limits {
   /** JavaScript objects, strings and compiled JavaScript. Default 128. */
   readonly heapMiB?: number;
-  /** Bytes in `ArrayBuffer`s and WebAssembly memories, which live outside the heap. Default 128. */
+  /** Bytes in `ArrayBuffer`s, resizable ones too, and WebAssembly memories, which live outside the heap. Default 128. */
   readonly buffersMiB?: number;
   /** Processor time. Default 1 000. */
   readonly cpuMs?: number;
@@ -466,7 +467,7 @@ Whole numbers:
 | Limit | Allowed | When a program reaches it |
 |---|---|---|
 | `heapMiB` | 8 to 2048 | the run ends, `limit: 'memory'` |
-| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` holds at most 2032 MiB | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
+| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` that is not resizable holds at most 2032 MiB | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
 | `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
@@ -486,7 +487,9 @@ Whole numbers:
   `cpuMs` and `wallMs` are for your code. What V8 then takes to store the state and to try it comes on top.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
-  operations, such as filling an enormous array, do not react. After one second the run reports its limit
+  operations, such as filling an enormous array, do not react, nor does a loop inside WebAssembly whose
+  instructions take long: `memory.fill` of many megabytes, or `memory.grow` again and again after it was
+  refused. After one second the run reports its limit
   all the same. Until its thread is back, the program may go on, but only inside its isolate, and a run that comes to
   its process after that waits. If the thread is not back 5 seconds after the stop, or is known to be stuck before that,
   the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds to finish;
@@ -500,12 +503,16 @@ Whole numbers:
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
   the prepared state.
-- **Memory limits are checked as memory is taken.** One very large allocation can leave V8 no way to stop
-  the program alone. The run still reports `'memory'`, and its process ends as above. The same goes for
+- **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
+  `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
+  reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
   until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
+- **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
+  WebAssembly memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until
+  the program lets go of it.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -537,12 +544,19 @@ Whole numbers:
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
-  program that asked for it has ended.
-- V8 also holds memory that is not counted, such as compiled WebAssembly. A process that grows far
+  program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
+  for it, with one exception: V8 has one list of the kinds of functions that WebAssembly modules import, for the whole
+  process, and when it is full it makes a longer one. The run that adds the next kind is charged for all of that until
+  it ends, 100 MiB or more once programs have imported millions of kinds. If it needs much working memory itself, it
+  can end with `'memory'` for what other programs did, and passes if you repeat it. When programs have left more than
+  256 MiB, isotape replaces the process; for the runs in it
+  see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
+  576 inside one of V8's functions.
+- V8 also holds memory that is not counted. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
   `'lost'`.
-- `cpuMs` counts the thread the program runs on. Compiling its JavaScript happens there and counts. V8's own
+- `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
@@ -714,10 +728,14 @@ const result = await isotape.run({
   these names in the setup, and do not freeze or seal what V8 adds them to: `globalThis`, `Date.prototype`,
   `Iterator`, `Iterator.prototype`, and `Error`. V8 would add its own all the same, so a program could still reach
   the real one, or V8 would fail. `prepare` finds this and names it.
+- Setup can use resizable `ArrayBuffer`s, 128 at a time, like a program. It cannot leave one: V8 does not store all
+  views of them right, and a program could then write outside of the buffer. Create it on first use, or keep
+  `buffer.transferToFixedLength()`. One that the setup has transferred may stay: it holds nothing any more.
 - **What cannot be kept:** objects of `Intl` such as `new Intl.NumberFormat()`; a `FinalizationRegistry` with an
-  object that is gone; timers still waiting; an `import()` of a module that has not finished; a changed or deleted
-  `Error.stackTraceLimit`; an `ArrayBuffer` that leads to a `DataView` of itself, such as
-  `buffer.view = new DataView(buffer)`, while `{ buffer, view }` is fine. Do those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in
+  object that is gone; timers still waiting; an `import()` of a module that has not finished; a
+  resizable `ArrayBuffer`; a changed or deleted `Error.stackTraceLimit`; an `ArrayBuffer` that leads to a `DataView`
+  of itself, such as `buffer.view = new DataView(buffer)`, which V8 gets right only in some cases, while
+  `{ buffer, view }` is fine. Do those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in
   `ArrayBuffer`s, and correspondingly less of both.
   `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
 - **A setup with any of these rejects `ISOTAPE_SETUP_FAILED`,** and so does one that throws, reaches a limit or
@@ -850,7 +868,7 @@ next `input`.
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
 | [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
-| Cost | a process per active tenant, and a [spare one](#isotape) | one process |
+| Cost | a process per active tenant, and a [spare one](#isotape) | one process, and old ones that take no more runs until theirs have ended |
 
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
@@ -859,6 +877,30 @@ next `input`.
   its work allows. On macOS it is the one browsers use there, and
   [weaker](#macos) than on Linux. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
+- **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
+  keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
+  and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
+- **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
+  [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the
+  time of their limits, unless others need its place. A run that was on its way to it begins there, or goes back
+  to the queue as after a program that does not stop, see below. If a run of another tenant waits, that tenant
+  is not at `maxRunsPerTenant`, and there are not places enough for it and those ahead of it, all worn-out
+  processes have 10 seconds left, and the runs that have not finished then are `'lost'`. In
+  `'shared-process'` it is only one of them, because its place is for all: of those without a run of the tenant
+  that waits, the one that will be idle first.
+  **With `maxProcesses` above `maxRuns`, as by default, there is always a place, and none of this happens.**
+  Otherwise a run can be lost also with a short `wallMs`: it may have been waiting for its share of the heap
+  when the 10 seconds began.
+  **Once the 10 seconds have begun, their end never moves:** no run that comes, ends or is cancelled later, and
+  nothing a program does, puts it off or takes it back. isotape looks about once a second, so the process ends
+  within about two seconds after that, unless the [starter](#life-cycle) is late, and a run that finishes before it
+  does still counts. So no tenant can
+  wear out one process after another and hold all places with a long run in each. Who gets the places is still a
+  matter of turns, and a new process has to start, so others may wait longer than that.
+  isotape does not foresee who gets which place. It counts the tenants ahead in line, but for those with a
+  process at work that still takes their runs, and also one that waits for its own runs to end. So a process may
+  have to go although the run that waits would have had a place in time without it, even if its tenant has an
+  idle process. Nobody's runs are ended if only the next one of the same tenant waits.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
@@ -1017,6 +1059,33 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 | `TextEncoder`, `TextDecoder` | UTF-8 only; another encoding is a `RangeError` |
 | `isotape` | see below |
 
+### WebAssembly
+
+It works as in a browser, with these differences:
+
+- **Compiled code and what V8 needs to compile it** count toward the 256 MiB of working memory, see
+  [Limits](#limits). isotape looks at a module before V8 does: one that is too large to keep is refused with a
+  `RangeError`. What it takes to check, compile and optimize it shows only while V8 is at it. If that passes the
+  bound, the run ends with `limit: 'memory'`, also during `WebAssembly.validate`. **Machine code counts until the program ends, also
+  of modules that are gone:** compile a module once and make instances of it, not the same module again and again.
+- **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types. One
+  more is a `RangeError` that says which. Attempts count: `WebAssembly.validate` as compiling, a module or an
+  instance that failed, and those that are gone. The types of a module count each time it is compiled. A
+  `WebAssembly.Tag` counts as 25 types, so a program that defines nothing else can make 1,008.
+- **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A
+  memory without a `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
+- **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a
+  promise. Hot functions are optimized there too.
+- **`WebAssembly.promising` and `WebAssembly.Suspending` throw** an `Error`: isotape cannot suspend WebAssembly
+  yet. `compileStreaming` and `instantiateStreaming` do not exist, as there is no `Response`.
+- Types stay in the process after the program has ended, and so does the code V8 makes for calls from
+  WebAssembly to JavaScript that run often, and a note for each pair of an imported signature and a number of
+  parameters of the function given for it. When there is too much of any, isotape replaces the process; for the runs
+  in it see [Placement](#placement). Until then the types of earlier programs can take about 1 MiB from the heap of a run that
+  uses WebAssembly.
+- An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
+  value that can leave the program: a result or an argument with one in it is a `TypeError`.
+
 There is no `require`, `process`, `Buffer`, `fetch`, `URL` or file system. Bring what your programs need
 in a [prepared environment](#prepared-environment) or as a host function. `eval` and `new Function` work;
 they give a program no more than it has.
@@ -1061,6 +1130,7 @@ export type IsotapeErrorCode =
   | 'ISOTAPE_CLOSED'
   | 'ISOTAPE_WORKER_START_FAILED'
   | 'ISOTAPE_SANDBOX_UNAVAILABLE'
+  | 'ISOTAPE_UNSUPPORTED_NODE'
   | 'ISOTAPE_UNSUPPORTED_PLATFORM'
   | 'ISOTAPE_BROKEN_INSTALL'
   | 'ISOTAPE_CACHE_DIRECTORY_UNSAFE';
@@ -1076,6 +1146,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
 | `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
+| `ISOTAPE_UNSUPPORTED_NODE` | this version of Node is too old | the message names it and the versions that work: install one of them |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
 | `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |

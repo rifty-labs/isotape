@@ -66,6 +66,7 @@ twice that.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
 | 20 | `leaving` | 0 | |
+| 21 | `worn-out` | 0 | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -80,7 +81,7 @@ string, or `2` and a double. The outcomes:
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
-| 8 | not begun | nothing of it has begun or will | both, after `leaving` |
+| 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
@@ -139,6 +140,15 @@ moment, for either.
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
 | `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
 
+**Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
+that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
+Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost,
+and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
+begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
+for no more. The service ends the process as soon as nothing is left in it. If others need its place, the
+service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost
+later, `leaving` still comes, and the 10 seconds begin then, if they have not begun already.
+
 **Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
 has read its `ended`, even if an answer to it is still being written: the worker drops what comes for a run that has
 ended. The id comes again only after some four billion runs in this process, long after such an answer. A service that
@@ -156,8 +166,8 @@ program may have been there. The worker ends loudly if a `prepare` comes after a
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
 **A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape, for V8 and how it was built, and for the native functions a state can refer to; and two numbers of 8
-bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+of isotape, for V8, how it was built and its flags, and for the native functions a state can refer to; and two numbers
+of 8 bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
 bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
 are no protection.
@@ -182,7 +192,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving`; a second `leaving`; `unavailable` after a `call`, `ended` or `leaving`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -350,10 +360,11 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
 - `valueBytes` is at most 1 GiB. Past 2²³ names in one object V8 is slower by orders of magnitude for each
   further one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
 - Many names with one hash would be slow too, and only Node's secret hash seed keeps a guest from finding
-  them. The service needs Node 24.14.1 or newer. In 24.0.0 to 24.4.0 the seed does not protect ordinary
-  names (CVE-2025-27209). In 24 before 24.14.1 and 25 before 25.8.2 it does not protect strings that look
-  like array indexes (CVE-2026-21717). As keys the latter did not slow the reader in any version measured,
-  22.22.1 to 26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
+  them. The service needs Node 24.14.1 or newer, in the 25 line 25.8.2, and the client refuses any
+  other. In 24.0.0 to 24.4.0 the seed does not protect ordinary names (CVE-2025-27209). In 24 before
+  24.14.1 and 25 before 25.8.2 it does not protect strings that look like array indexes
+  (CVE-2026-21717). As keys the latter did not slow the reader in any version measured, 22.22.1 to
+  26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
 - The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
   of its words exists beside it, one bigint at a time.
 
