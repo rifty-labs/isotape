@@ -656,6 +656,9 @@ const result = await isotape.run({
   then compute until its time is over, and the answers wait in your service meanwhile. With the default of 64 calls and
   files of 16 MiB that is up to 1 GiB for one run, and 32 GiB for the default `maxRuns` of 32. With `hostCalls: 4` it is 64 MiB
   and 2 GiB. When the run ends, in whatever way, they are gone.
+- **Answers of 4 MiB and more go to the program one at a time,** also those of calls it made together: the next is sent
+  when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
+  a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
