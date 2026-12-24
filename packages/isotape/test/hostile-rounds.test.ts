@@ -214,7 +214,9 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   await pool.close(false);
 }
 
-test("a worker taken over reaches no other run, and none stays open", limit(120_000), async (t) => {
+// Nearly all of its work is done in the workers. Each is a Node of its own, and most runs cost one. It takes up to 95
+// seconds in CI. The limit is for a hang.
+test("a worker taken over reaches no other run, and none stays open", limit(300_000), async (t) => {
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(12);
   const seen = watchSteps(t);
