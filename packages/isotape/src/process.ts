@@ -295,7 +295,7 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   #lateness(now: number): string | undefined {
-    if (now - this.#leavingSince > LATE_MS) return "A program in it did not stop.";
+    if (now - this.#leavingSince > LATE_MS) return "It had lost a program, and its other runs did not end in time.";
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     return undefined;

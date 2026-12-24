@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::{Ended, Job, LONG, Message, Model, Outcome, Service, show, string};
+use service::{End, Ended, Job, LONG, Message, Model, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 const NEXT: &str = "
@@ -55,16 +55,33 @@ fn hostile_job(job: &Job) -> Ended {
     first
 }
 
-/// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
-/// finishes, and the next one is handed back.
-fn lost(wall_ms: u32, source: &str) -> Ended {
-    lost_job(&Job {
-        wall_ms,
-        ..Job::script(source)
-    })
+/// Why the process ends, from the list in docs/protocol.md.
+const OUT_OF_MEMORY: &[&str] = &["out-of-memory: "];
+const ARRAY_TOO_LONG: &[&str] = &["array-too-long: "];
+const STACK_FULL: &[&str] = &["stack-full: "];
+const DID_NOT_STOP: &[&str] = &["did-not-stop: "];
+/// For a program that is told to stop at its heap limit and goes on filling the heap, in a function of
+/// V8's own. It depends on the machine what is over first: the memory, or its time to stop.
+const FULL_OR_LATE: &[&str] = &["out-of-memory: ", "did-not-stop: "];
+
+#[track_caller]
+fn assert_lost(end: &End, code: i32, whys: &[&str]) {
+    let said = whys.iter().find(|why| end.said.contains(**why));
+    end.assert_said(code, said.unwrap_or(&whys[0]));
 }
 
-fn lost_job(job: &Job) -> Ended {
+/// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
+/// finishes, and the next one is handed back. The process says one of `whys`.
+fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
+    let job = Job {
+        wall_ms,
+        ..Job::script(source)
+    };
+    lost_job(&job, whys)
+}
+
+/// The same for `job`.
+fn lost_job(job: &Job, whys: &[&str]) -> Ended {
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -83,9 +100,7 @@ fn lost_job(job: &Job) -> Ended {
     service
         .end_of(beside)
         .assert_value(r#"["waited","undefined"]"#);
-    service
-        .close()
-        .assert_said(0, "a program did not stop when told, or V8 could not go on");
+    assert_lost(&service.close(), 0, whys);
     first
 }
 
@@ -193,9 +208,30 @@ fn a_thread_that_goes_on_after_its_limit_has_an_end() {
     service.leaving();
     service.answer(&call, &string("go on"));
     service.end_of(beside).assert_value("\"finished\"");
-    service
-        .end()
-        .assert_said(1, "a program did not stop when told, or V8 could not go on");
+    assert_lost(&service.end(), 1, DID_NOT_STOP);
+}
+
+/// One line is for one process. The program that was lost first is why the others have to go.
+#[test]
+fn of_two_lost_programs_the_first_is_the_reason() {
+    let mut service = Service::new();
+    let second = service.start(&Job {
+        host: &["wait"],
+        wall_ms: 5000,
+        ..Job::new(
+            "export default async (_, host) => {
+               await host.wait();
+               [].indexOf.call({ length: 2 ** 53 - 1 }, 1);
+             }",
+        )
+    });
+    let call = service.call_of(second);
+    let first = service.start(&Job::script("'a'.repeat(2 ** 28).split('')"));
+    service.end_of(first).assert_limit("memory");
+    service.leaving();
+    service.answer(&call, &string("go on"));
+    service.end_of(second).assert_limit("wall");
+    assert_lost(&service.close(), 0, ARRAY_TOO_LONG);
 }
 
 /// Without the compiler flags in `engine.rs` this fails about one time in four, not always:
@@ -247,10 +283,16 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
     for source in [
         "new Array(2 ** 28).fill(0)",
         "Array.from({ length: 2 ** 30 })",
-        "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
         "JSON.parse('[' + '[],'.repeat(1e7) + '0]').length",
     ] {
-        lost(LONG, source).assert_limit("memory");
+        lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
+    }
+    // A single piece that does not fit.
+    for source in [
+        "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length",
+        "Array(2 ** 26).join('abcd').split('b').length",
+    ] {
+        lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
     }
 }
 
@@ -259,6 +301,7 @@ fn a_leaked_program_keeps_what_it_wrote() {
     let report = lost(
         LONG,
         "isotape.write('stdout', 'before'); new Array(2 ** 28).fill(0)",
+        FULL_OR_LATE,
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
@@ -274,6 +317,7 @@ fn running_out_of_heap_inside_a_write_ends_the_run() {
          const long = 'ab'.repeat(2 ** 27), a = [];
          for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
          isotape.write('stdout', long)",
+        OUT_OF_MEMORY,
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
@@ -284,12 +328,10 @@ fn running_out_of_heap_inside_a_write_ends_the_run() {
 /// and the process ends at once. https://github.com/rifty-labs/isotape/issues/11
 #[test]
 fn an_array_longer_than_v8_can_make_loses_the_program_and_not_its_neighbours() {
-    for source in [
-        "'a'.repeat(2 ** 28).split('')",
-        "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')",
-    ] {
-        lost(LONG, source).assert_limit("memory");
-    }
+    lost(LONG, "'a'.repeat(2 ** 28).split('')", ARRAY_TOO_LONG).assert_limit("memory");
+    // This one does not get that far: V8 keeps the list outside the heap first, and may not take so much.
+    let source = "JSON.parse('[' + '1,'.repeat(2 ** 28 - 20) + '1]')";
+    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
 }
 
 /// V8 follows exported names from module to module, and to other names of the same module, without
@@ -328,11 +370,12 @@ fn a_full_stack_loses_the_program_and_not_its_neighbours() {
                     .zip(texts.iter().map(String::as_str)),
             );
             let last = modules.last().unwrap().0;
-            lost_job(&Job {
+            let code = format!("import {{ x0 }} from '{last}'");
+            let job = Job {
                 modules: &modules,
-                ..Job::new(&format!("import {{ x0 }} from '{last}'"))
-            })
-            .assert_limit("memory");
+                ..Job::new(&code)
+            };
+            lost_job(&job, STACK_FULL).assert_limit("memory");
         }
     };
     thread::scope(|scope| {
@@ -461,7 +504,7 @@ fn nothing_beside_a_lost_program_waits_without_an_end() {
     for run in (1..last).filter(|&run| run <= 12) {
         service.end_of(run).assert_limit("wall");
     }
-    service.end().assert_said(1, "V8 could not go on");
+    assert_lost(&service.end(), 1, ARRAY_TOO_LONG);
 }
 
 // What V8 takes outside the heap: the marks are 256 and 512 MiB, see `malloc.rs` in the core. The
@@ -505,7 +548,7 @@ fn a_call_that_takes_far_too_much_outside_the_heap_loses_the_program_and_not_its
         // In one step, from almost nothing past the ceiling.
         "'\\u1e9b\\u0323'.repeat(1 << 27).normalize('NFKD').length",
     ] {
-        lost_job(&outside_the_heap(source)).assert_limit("memory");
+        lost_job(&outside_the_heap(source), OUT_OF_MEMORY).assert_limit("memory");
     }
 }
 
@@ -909,6 +952,7 @@ fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
     let report = lost(
         SHORT,
         "isotape.write('stdout', 'before'); [].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
+        DID_NOT_STOP,
     );
     report.assert_limit("wall");
     assert_eq!(report.stdout, b"before");

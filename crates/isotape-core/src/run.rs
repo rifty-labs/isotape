@@ -12,6 +12,7 @@ use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, News, Stop};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
+use crate::lost::Lost;
 use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
@@ -73,7 +74,8 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// Four kinds of program do this. One fills the heap or the stack inside a single call of V8's
     /// own code, such as `JSON.parse` of a very long text. One takes more than 512 MiB
-    /// [outside the heap](crate::Limits::heap_bytes) in such a call. One asks for an array that is too
+    /// [outside the heap](crate::Limits::heap_bytes) in such a call, or any more once it was told to stop
+    /// and all programs together hold 3 GiB. One asks for an array that is too
     /// long for V8. And one is busy in such calls after it was told to stop, for 0.9 seconds of
     /// processor time without full collections of garbage, or for
     /// [`LOST_AFTER`](crate::LOST_AFTER), or [`STOP_GRACE`](crate::STOP_GRACE) if it runs
@@ -87,7 +89,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// anything else here, and on a thread that neither uses V8 nor waits for one that does. In a
     /// build that does not count what V8 takes from `malloc`, it may hold the lock of that too: do not
     /// allocate before that, and have the thread ready.
-    fn leaving(&self);
+    fn leaving(&self, why: Lost);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
     /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
@@ -237,26 +239,26 @@ impl Running {
     pub(crate) fn give_up(&self) {
         match self.control.give_up() {
             GivenUp::Finished => {}
-            GivenUp::Overdue(_hold) => self.leave(),
+            GivenUp::Overdue(_hold) => self.leave(Lost::DidNotStop),
             GivenUp::Now(finish) => {
-                self.leave();
+                self.leave(Lost::DidNotStop);
                 self.end(&finish);
             }
         }
     }
 
     /// Its thread cannot go on.
-    pub(crate) fn lose(&self) {
+    pub(crate) fn lose(&self, why: Lost) {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
-        self.leave();
+        self.leave(why);
         if let GivenUp::Now(finish) = self.control.give_up() {
             self.end(&finish);
         }
     }
 
-    fn leave(&self) {
-        heap::leave(|| self.outlet.leaving());
+    fn leave(&self, why: Lost) {
+        heap::leave(|| self.outlet.leaving(why));
     }
 
     fn end(&self, finish: &Finish) {
@@ -710,7 +712,7 @@ mod tests {
         fn call(&self, _: u32, _: &mut Vec<u8>) {
             unreachable!("nothing runs");
         }
-        fn leaving(&self) {
+        fn leaving(&self, _: Lost) {
             // The stack can be full once more after the report. Then this comes again, and the test
             // has gone on.
             _ = self.0.send("leaving");
@@ -725,7 +727,7 @@ mod tests {
 
     fn lose_with(stack_left: usize) {
         if sys::stack_left() < stack_left {
-            isolate::lose_this_thread("this is a test");
+            isolate::lose_this_thread(Lost::OutOfMemory);
         }
         lose_with(black_box(stack_left));
         // So that the call is not the last thing here and needs a frame of its own.
@@ -836,7 +838,7 @@ mod tests {
         struct End(mpsc::Sender<Vec<u8>>);
         impl Outlet for End {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
-            fn leaving(&self) {}
+            fn leaving(&self, _: Lost) {}
             fn ended(&self, body: Vec<u8>) {
                 self.0.send(body).unwrap();
             }
@@ -856,7 +858,7 @@ mod tests {
                 Grace::USUAL,
             )
             .unwrap()
-            .lose();
+            .lose(Lost::OutOfMemory);
             assert!(end.recv().unwrap().starts_with(outcome), "{is_setup}");
         }
     }
@@ -1013,7 +1015,7 @@ mod tests {
             isolate::guarded(&running, || {
                 running.control.finish().unwrap();
                 running.say_end(Vec::new());
-                isolate::lose_this_thread("this is a test");
+                isolate::lose_this_thread(Lost::OutOfMemory);
             });
         }))
         .unwrap();
@@ -1047,7 +1049,8 @@ mod tests {
             self.said.send(Said::Called(self.name, call)).unwrap();
             (self.when_called)();
         }
-        fn leaving(&self) {
+        fn leaving(&self, why: Lost) {
+            assert_eq!(why, Lost::DidNotStop);
             self.said.send(Said::Leaving(self.name)).unwrap();
         }
         fn ended(&self, body: Vec<u8>) {
@@ -1129,7 +1132,7 @@ mod tests {
             fn waits(&self) {
                 take(600 << 20);
             }
-            fn leaving(&self) {
+            fn leaving(&self, _: Lost) {
                 self.0.send(Said::Leaving("takes")).unwrap();
             }
             fn ended(&self, body: Vec<u8>) {
@@ -1262,7 +1265,7 @@ mod tests {
         let given_up = late.control.give_up();
         assert!(late.finish().is_none());
         process.says_nothing();
-        late.leave();
+        late.leave(Lost::DidNotStop);
         drop(given_up);
         process.says(Said::Ended("next", NOT_BEGUN));
     }

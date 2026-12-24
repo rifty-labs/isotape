@@ -13,7 +13,7 @@ default = ["ptrcomp"]
 # Without it no program runs, see `allow_uncounted_malloc`.
 ptrcomp = ["v8/v8_enable_pointer_compression"]
 # On macOS: stand-ins take the place of what V8's archive names of Apple's frameworks, so that none is
-# loaded. Only for a program that uses no such framework itself: its calls would end in the stand-ins.
+# linked. Only for a program that uses no such framework itself: its calls would end in the stand-ins.
 without-apple-frameworks = []
 
 [dependencies]

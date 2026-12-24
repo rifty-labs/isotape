@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use common::{Ended, Outcome, prepare, program, small};
-use isotape_core::{Limits, Outlet, Program, Setup};
+use isotape_core::{Limits, Lost, Outlet, Program, Setup};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -26,7 +26,7 @@ impl Outlet for Line {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         let next = Line {
             name: "next",
             said: self.said.clone(),

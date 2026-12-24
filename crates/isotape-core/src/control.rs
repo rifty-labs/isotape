@@ -554,16 +554,6 @@ mod tests {
         assert!(!control.is_stopped());
     }
 
-    /// Whoever is marked is left out when all together hold too much, see `malloc::stop_largest`.
-    #[test]
-    fn no_other_has_to_go_for_what_a_stopped_program_holds() {
-        let control = endless();
-        assert!(!control.memory.is_over());
-        control.stop(Stop::Cancelled);
-        assert!(control.memory.is_over());
-        assert_eq!(control.finish().unwrap().stopped, Some(Stop::Cancelled));
-    }
-
     #[test]
     fn a_run_ends_once() {
         let control = endless();

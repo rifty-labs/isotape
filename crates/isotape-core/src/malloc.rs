@@ -604,6 +604,29 @@ mod tests {
         assert_eq!(hostile.iter().filter(|it| it.is_over()).count(), 2);
     }
 
+    #[test]
+    fn nobody_has_to_go_for_what_a_stopped_program_holds() {
+        use std::time::Duration;
+
+        use crate::control::{Control, Stop};
+
+        let cancelled = Control::new(Duration::MAX, Duration::MAX, Account::of(7));
+        // As above, without `TOTAL`.
+        cancelled
+            .memory
+            .held
+            .store(240 * MIB * 2, Ordering::Relaxed);
+        let others: Vec<Account> = (0..8).map(|_| Account::of(8)).collect();
+        for account in &others {
+            account.held.store(230 * MIB * 2, Ordering::Relaxed);
+        }
+        cancelled.stop(Stop::Cancelled);
+        let running: Vec<&Account> = others.iter().chain([&*cancelled.memory]).collect();
+        stop_until_the_rest_fits(&running);
+        assert!(!others.iter().any(Account::is_over));
+        assert_eq!(cancelled.finish().unwrap().stopped, Some(Stop::Cancelled));
+    }
+
     /// The count of small blocks is right on average, and never by luck of their size.
     #[test]
     fn small_blocks_count_for_what_they_hold() {

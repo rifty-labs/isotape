@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
+use crate::lost::Lost;
 use crate::sys;
 use crate::{counts, isolate, malloc};
 
@@ -114,11 +115,7 @@ pub fn start(die: fn(&str) -> !) {
             ));
         }
         // SAFETY: V8's threads have only just started and print nothing.
-        unsafe {
-            sys::take_c_output(printed, || {
-                isolate::lose_this_thread("V8 was asked for an array that is too long")
-            })
-        };
+        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
     });
 }
 

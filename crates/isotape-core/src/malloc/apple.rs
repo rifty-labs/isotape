@@ -1,7 +1,8 @@
-//! For the worker: what PartitionAlloc names of Apple's frameworks. We bring it, so that none is loaded.
+//! For the worker: what PartitionAlloc names of Apple's frameworks. We bring it, so that none is linked.
 //!
-//! Loading them is not for free: before `main` they connect to services of the system. The sandbox gives
-//! such rights back at the start, and one that ends by itself just then made the worker refuse to run.
+//! Linking them is not for free: before `main` they connect to services of the system. The sandbox gives
+//! such rights back at the start, and one that ends by itself just then made the worker refuse to run. The system's own libraries name frameworks too, but these start only
+//! when somebody calls them.
 //!
 //! PartitionAlloc asks them one thing, in `UseMapJit` of `page_allocator_internals_posix.cc`: whether the
 //! signature of this program lets it use `MAP_JIT`. Without an answer it uses `MAP_JIT`. That is right

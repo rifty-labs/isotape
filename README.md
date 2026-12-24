@@ -265,7 +265,7 @@ pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler bui
 hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
 Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside
 another one, such as that of a coding agent. On a Mac, one test needs core dumps, and writes one of several GB
-for a moment: run `sudo chmod 1777 /cores` first.
+for a moment: run `sudo chmod 1777 /cores` first. Another reads the log of the system, which only an administrator can.
 
 ```sh
 cargo test                    # the Rust crates, against real V8
