@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
 import { hash } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { after, test, type TestContext } from "node:test";
 import { FrameReader } from "../src/protocol/frame.ts";
@@ -736,10 +738,22 @@ test("the longest array is copied once in the service, there and back, and not i
     copied.push(from.length);
     return set.call(this, from, at);
   });
+  let written = 0;
+  const { writeSync } = fs;
+  t.mock.method(fs, "writeSync", (...args: Parameters<typeof writeSync>) => {
+    const bytes = writeSync(...args);
+    written += bytes;
+    return bytes;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
   const isOnce = (array: Uint8Array, what: string) => {
     const all = copied.reduce((sum, bytes) => sum + bytes, 0);
     assert.ok(all >= LENGTH && all < LENGTH + 10_000, `${what}: ${all} bytes are copied`);
-    // The pipe gives 64 KiB at a time, and other runs have their turn in between.
+    // The pipe gives 64 KiB at a time. The event loop may take 32 such pieces before other runs have their turn.
     assert.ok(Math.max(...copied) <= 2 ** 16, what);
     assert.ok(array.length === LENGTH && array.buffer.byteLength === LENGTH && made.includes(array.buffer), what);
     assert.ok(array.every((byte) => byte === 1), what);
@@ -760,8 +774,11 @@ test("the longest array is copied once in the service, there and back, and not i
   isOnce(argument!, "an argument");
 
   // Into the file, by the system, or into the message where there is none.
+  copied = [];
+  written = 0;
   const there = await run("a", { code: "export default (x) => x.length", input, limits });
   assert.ok(there.status === "ok" && there.value === LENGTH);
-  const all = copied.reduce((sum, bytes) => sum + bytes, 0);
-  assert.ok(all < 10_000 || (all >= LENGTH && all < LENGTH + 10_000), `an input: ${all} bytes are copied`);
+  const all = copied.reduce((sum, bytes) => sum + bytes, written);
+  assert.ok(all >= LENGTH && all < LENGTH + 10_000, `an input: ${all} bytes are copied`);
+  assert.equal(written, process.platform === "linux" ? LENGTH : 0);
 });

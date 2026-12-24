@@ -479,7 +479,6 @@ One tag byte, then the content. The kinds are the table "Values" in [api.md](api
 | 11 | object | varint count, then for each entry the key (a string without tag, at most 16,383 units) and the value |
 | 12 | shared bytes | varint id. Only to the worker |
 | 13 | `Uint8Array` in [the file](#the-file) | `u32` where it begins there, a multiple of 8; `u32` length, 65,536 or more; then bytes 0, up to an offset in the body that has the same remainder by 8 as the length. Only to a worker with a file |
-
 | 14 | [the longest bytes](#the-longest-bytes) | `u32` where their content begins in the body, a multiple of 8; `u32` length, 65,536 or more; then the value. Both 0: there are none. Only to the service, and only in front of the whole value |
 
 A **string** is a varint `units × 2 + wide`. Not wide: one byte a unit, Latin-1. Wide: if this offset in
@@ -512,7 +511,8 @@ once, a piece at a time, and not a second time as a whole.
 - Among several, the first of the longest. The others are copied out of the message, as short ones are.
 - **It is said by the hostile side.** Memory is made only for a place inside the `total` that was allowed, and the place of
   the bytes in the message is not made then: both together have at most 7 bytes more than the message. When the value is read, a `Uint8Array`
-  of this length must begin at this place, or the message is `bad-field`.
+  of this length must begin at this place, or the message is refused: with `bad-field`, or with the name of whatever does not
+  fit first, for what is left of the message is read without the bytes that were taken out.
 - If the pipe cuts the message within its first bytes, before the length, the service takes the message as a whole and copies the bytes out of it.
 
 ### Size
@@ -581,7 +581,8 @@ On top of that:
   system hands out page by page. In the service it starts with 64 KiB; in the worker the core can
   give one that has room. In the service a small message is copied once more when it begins in a slab and
   does not fit into the rest of it.
-- **A message to the service of 4 MiB or more** is made in pages of 2 MiB, for the reason given for long bytes in the file below.
+- **Room for 4 MiB or more in a message to the service:** the worker asks Linux for pages of 2 MiB, for the reason given for
+  long bytes in the file below. That is one system call more, each time such room is made. A system that refuses gives small pages.
 - **The worker reads the pipe through a buffer of 16 KiB.** What it asks of the pipe in smaller pieces is
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **Long bytes that come in the message stay there.** A `Uint8Array` of 64 KiB or more is given to the program where it lies, if the rest
@@ -619,7 +620,7 @@ A small message costs the service no buffer of its own: messages are written int
 all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
 each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
-32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
+40 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.

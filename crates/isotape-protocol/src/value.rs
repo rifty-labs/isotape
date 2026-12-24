@@ -361,10 +361,11 @@ impl<S: Source> Encoder<'_, S> {
                 Ok(())
             }
             Shape::Bytes(length) => {
-                self.charge(charge::BYTES, length)?;
                 if length >= ALIGNED_FROM {
+                    // First, or the room that is made for the content is too small by this.
                     self.leave_room_for_longest(depth);
                 }
+                self.charge(charge::BYTES, length)?;
                 self.head(tag::BYTES, length as u32);
                 if length >= ALIGNED_FROM {
                     put_padding(self.message, ALIGNMENT);
