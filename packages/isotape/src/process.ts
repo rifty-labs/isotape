@@ -117,7 +117,10 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #child: Child;
   /** Whether it was the spare one, which was started for nobody. */
   readonly #wasSpare: boolean;
-  /** Runs that have a place here: also ended ones whose answers are still being written. */
+  /**
+   * Runs that have a place here: also ended ones whose answers are still being written. Those whose `start` the pipe was
+   * given whole are in the order of that, and the worker gives out the heap in the same.
+   */
   readonly #runs = new Map<number, Run>();
   /** Of all tenants, the longest unused first. Those that a run on its way names are not in it, and do not count. */
   readonly #texts = new Set<Text>();
@@ -287,6 +290,10 @@ export class WorkerProcess implements ChildOwner, Place {
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
       this.#releaseTexts(run);
+      this.#runs.delete(id);
+      this.#runs.set(id, run);
+      // Others may have overtaken it, and its time did not count them.
+      if (this.#runs.size > 1 && !run.cancelled) run.deadline = Infinity;
       if (hasAll) return this.#setDeadlines();
       // These can be large, and that they had to go first was a part of the wait.
       run.startedAt = performance.now();
@@ -365,8 +372,8 @@ export class WorkerProcess implements ChildOwner, Place {
   /**
    * Again after each step of a run. A worker that reads slowly must not put it off.
    *
-   * The worker does not say when a run begins. It can wait there for those that came before it, until the last of them is
-   * gone: docs/protocol.md, "Heap".
+   * The worker does not say when a run begins. It can wait there for those whose `start` it has read before, until the last
+   * of them is gone: docs/protocol.md, "Heap".
    */
   #setDeadlines(): void {
     if (!this.#child.isReady || this.#child.isEnding) return;

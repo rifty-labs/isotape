@@ -118,7 +118,8 @@ until `ended` has arrived, and lets runs wait that do not fit. In the worker a s
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
-the order of the `start` messages, so a run waits only for runs whose `start` came before its own. Mostly those had
+the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
+own. A long one can be overtaken on the way. Mostly those had
 ended by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
 state also waits for what the pages of that state waste. Neither is known to the service, so a run can wait until the
 last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
