@@ -600,17 +600,4 @@ mod tests {
         assert!(one.form(&own()).is_some());
         assert!(!MAKING.lock().unwrap().contains(&100));
     }
-
-    /// Or a run of anybody could wait for the heap until the form is made.
-    #[test]
-    #[cfg(feature = "ptrcomp")]
-    fn no_form_is_made_while_the_heap_is_more_than_half_taken() {
-        let text = KeptText::from("export default 7");
-        let share = heap::Share::take(1800 << 20).unwrap();
-        for _ in 0..3 {
-            run(&text, 200);
-        }
-        assert!(text.form(&own()).is_none());
-        drop(share);
-    }
 }

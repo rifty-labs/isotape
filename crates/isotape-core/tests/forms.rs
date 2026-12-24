@@ -145,3 +145,34 @@ fn a_program_with_a_form_reaches_its_limits_as_before() {
     end("").assert_value("1");
     assert_eq!(counts().forms_used, before + 3);
 }
+
+/// Or a run of anybody could wait for the heap until the form is made.
+#[test]
+#[cfg(feature = "ptrcomp")]
+fn no_form_is_made_while_the_heap_is_more_than_half_taken() {
+    let _alone = alone();
+    let waits = "await new Promise((resolve) => setTimeout(resolve, 1e6)); export default 1";
+    let limits = Limits {
+        heap_bytes: 1800 << 20,
+        wall_time: std::time::Duration::from_secs(120),
+        ..Limits::default()
+    };
+    let isolates = counts().isolates;
+    let neighbour = common::start(Program::new(waits).limits(limits)).unwrap();
+    let code = KeptText::from("export default 7");
+    let run = || {
+        let before = counts().forms_made;
+        let program = Program::new(code.clone()).limits(small());
+        common::try_run(program).unwrap().assert_value("7");
+        counts().forms_made - before
+    };
+    // Its isolate has to be there: its share is taken before.
+    while counts().isolates == isolates {
+        std::thread::yield_now();
+    }
+    assert_eq!([run(), run(), run()], [0, 0, 0]);
+    neighbour.cancel();
+    neighbour.end();
+    neighbour.gone();
+    assert_eq!([run(), run(), run()], [0, 1, 0]);
+}
