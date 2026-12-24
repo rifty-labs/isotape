@@ -85,10 +85,10 @@ test("npm, the worker of another version forced on it: the error names both vers
 
   const project = newProject(manager("npm"), other.url);
   const overrides = { "@isotape/linux-x64-gnu": "99.0.0" };
-  project.write("package.json", JSON.stringify({ name: "app", private: true, type: "module", overrides }));
+  project.write("package.json", JSON.stringify({ name: "app", private: true, overrides }));
   await project.does("npm", "install", "isotape");
-  project.write("try.js", TRY);
-  const said = await project.does("node", "try.js", "run");
+  project.write("try.mjs", TRY);
+  const said = await project.does("node", "try.mjs", "run");
   assert.match(said, /^ISOTAPE_BROKEN_INSTALL: isotape (\S+) needs the package @isotape\/linux-x64-gnu \1, and found 99\.0\.0 in /);
   assert.match(said, /overrides the version/);
 });
@@ -102,8 +102,8 @@ test("a client and a worker that speak another protocol: a run is refused, and t
   const other = text.replace("const PROTOCOL_VERSION = 1;", "const PROTOCOL_VERSION = 2;");
   assert.notEqual(other, text);
   writeFileSync(file, other);
-  project.write("try.js", TRY);
-  const said = await project.does("node", "try.js", "run");
+  project.write("try.mjs", TRY);
+  const said = await project.does("node", "try.mjs", "run");
   assert.match(said, /^ISOTAPE_WORKER_START_FAILED: /);
   assert.match(said, /different releases of isotape; install both from the same one/);
 });
