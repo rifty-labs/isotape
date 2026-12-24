@@ -209,7 +209,7 @@ class Round {
 
   /** As the pool does it. Whether there was one that has to. */
   makeRoom(): boolean {
-    const needed = toMakeRoom(this.rules, this.turns, new Set(this.processes));
+    const needed = toMakeRoom(this.rules, this.turns, this.processes);
     if (needed.length === 0) return false;
     const { shared, maxProcesses } = this.rules;
     const staying = this.processes.filter(({ idle, isEnding, leavingSince }) => !idle && !isEnding && leavingSince === Infinity);
@@ -218,7 +218,10 @@ class Round {
     const waiting = this.tenants().filter(({ isAtMost, process }) => !isAtMost && (process === undefined || process.idle));
     const isForOthers = ({ runs }: Process) => waiting.some(({ name }) => runs.every(({ request }) => request.tenant !== name));
     if (shared) assert.ok(needed.length === 1 && isForOthers(needed[0]!), "in a shared process one is enough, without a run of the one that waits");
-    else assert.ok(needed.some(isForOthers), "a process has to make room for the next run of its own tenant");
+    else {
+      assert.ok(needed.some(isForOthers), "a process has to make room for the next run of its own tenant");
+      assert.deepEqual(needed, staying.filter(({ isWornOut }) => isWornOut), "some worn-out processes have to make room, and others need not");
+    }
     for (const process of needed) {
       assert.ok(process.isWornOut && !process.idle && process.leavingSince === Infinity, "one has to make room that does already, or need not");
       process.leavingSince = this.now;
@@ -670,6 +673,22 @@ test("no worn-out process has to make room while a place comes free for each tha
   // The idle process is for one of them.
   assert.deepEqual(wornOut(rules, processes, ["a", "x"], ["a"]).since(), [0]);
   assert.deepEqual(wornOut(rules, processes, ["x", "a"], ["a"]).since(), [0]);
+});
+
+test("a tenant that waits for its own process to go needs no other, whatever that process goes for", () => {
+  const rules = { maxRuns: 4, maxRunsPerTenant: 2, maxProcesses: 2, shared: false };
+  const { round, all, since } = wornOut(rules, [[["a", 50_000]], [["b", 50_000]]], []);
+  // A program in it did not stop.
+  all[0]!.isWornOut = false;
+  all[0]!.leavingSince = 0;
+  // The place that comes is for the first.
+  round.come("x");
+  round.come("a");
+  round.makeRoom();
+  assert.deepEqual(since(), [0, Infinity]);
+  round.come("y");
+  round.makeRoom();
+  assert.deepEqual(since(), [0, 0]);
 });
 
 /** By what becomes of it, and not by who has to make room. */
