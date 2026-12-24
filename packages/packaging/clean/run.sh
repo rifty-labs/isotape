@@ -12,9 +12,9 @@ cd "$(dirname "$0")"
 # The oldest Node that packages/isotape/package.json allows, on Debian 12.
 DEBIAN=node:24.14.1-bookworm-slim@sha256:b506e7321f176aae77317f99d67a24b272c1f09f1d10f1761f2773447d8da26c
 ALPINE=node:24.14.1-alpine@sha256:8510330d3eb72c804231a834b1a8ebb55cb3796c3e4431297a24d246b8add4d5
-# Nodes that are too old: the oldest that can load the package, as docs/api.md says, and two that many services still have.
+# Nodes that are too old. The first has the fewest functions: the package must not need more only to load.
 OLD_NODES=(
-  node:18.16.0-bookworm-slim@sha256:9b8c679284cc0fcffa3d4bfceae5f210850a6706c06217c81a5038fdf72e1846
+  node:16.20.2-bookworm-slim@sha256:89061680359f5d9103d24f0066e2c96a8018c24d5c4fe8eb8d59d16dd4ab64ba
   node:20.20.2-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
   node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
 )

@@ -53,7 +53,7 @@ first example of the packed README and a few hostile programs.
 | `musl` | Alpine with `gcompat` | the error names glibc |
 | `old-glibc`, `new-glibc` | see above | runs |
 | `old-kernel` | see above. Needs `/dev/kvm` | runs |
-| `old-node` | Debian 12 with Node 18.16.0, the oldest that can load the package, 20 and 22 | the error names the version and the ones that work |
+| `old-node` | Debian 12 with Node 16, 20 and 22 | the error names the version and the ones that work |
 | `hardened` | no capabilities, no new privileges, read-only files | runs |
 | `no-seccomp` | a container that forbids `seccomp` | `ISOTAPE_SANDBOX_UNAVAILABLE` names it |
 
