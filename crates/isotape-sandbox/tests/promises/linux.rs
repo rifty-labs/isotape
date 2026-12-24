@@ -925,6 +925,8 @@ fn arguments(_: &[String]) {
     // Bad addresses and descriptors make sure that what goes through does nothing.
     let none = u64::MAX;
     let refused = [
+        // Only `close_inherited` calls it, before the lock.
+        (libc::SYS_close_range, [none, none, 0, 0, 0, 0]),
         // An address, even if only in one half.
         (libc::SYS_sendto, [none, 0, 0, 0, 1, 0]),
         (libc::SYS_sendto, [none, 0, 0, 0, HIGH, 0]),
@@ -1024,11 +1026,6 @@ fn arguments(_: &[String]) {
     // memory to run a program from (16).
     exactly(&[1, 2, 8], (0..32).map(|bit| 1 << bit), |flag| {
         (libc::SYS_memfd_create, [none, flag, 0, 0, 0, 0])
-    });
-    // Whole tables only (0), without a copy of the table for this thread (2).
-    exactly(&[0], (0..32).map(|bit| 1 << bit).chain([0]), |flags| {
-        let last = u32::MAX.into();
-        (libc::SYS_close_range, [last, last, flags, 0, 0, 0])
     });
     // To send MSG_DONTWAIT, MSG_NOSIGNAL; to receive MSG_DONTWAIT, MSG_WAITALL,
     // MSG_CMSG_CLOEXEC. Not MSG_OOB (1).

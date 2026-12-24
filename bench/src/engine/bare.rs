@@ -18,7 +18,7 @@ pub struct Bare {
 
 /// For [`now`], which V8 calls without a pointer to `Bare`.
 static STARTED: OnceLock<Instant> = OnceLock::new();
-static SHARED: OnceLock<SharedBytes> = OnceLock::new();
+static SHARED: OnceLock<Vec<SharedBytes>> = OnceLock::new();
 
 impl Side for Bare {
     const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
@@ -87,7 +87,7 @@ impl Side for Bare {
             .get(scope, key.into())
             .expect("reading an export runs no code");
         if let Some(shared) = SHARED.get() {
-            let arrays = map_all(scope, shared, program.shared);
+            let arrays = map_all(scope, &shared[..program.shared as usize]);
             let function = result.cast::<v8::Function>();
             let this = v8::undefined(scope).into();
             result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
@@ -128,8 +128,8 @@ impl Bare {
     fn with_flags(scenario: &Scenario, flags: &[&str]) -> Self {
         isotape_core::set_up_v8(flags);
         STARTED.get_or_init(Instant::now);
-        if let Some(shared) = &scenario.shared_bytes {
-            SHARED.get_or_init(|| SharedBytes::new(&vec![1; shared.len]));
+        if scenario.shared_bytes.is_some() {
+            SHARED.get_or_init(|| scenario.each_shared(SharedBytes::new));
         }
         assert!(
             scenario.snapshot.is_none() || !scenario.has_clock,
@@ -185,13 +185,12 @@ fn now(
 
 fn map_all<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    shared: &SharedBytes,
-    count: u32,
+    shared: &[SharedBytes],
 ) -> v8::Local<'s, v8::Array> {
     let arrays = v8::Array::new(scope, 0);
-    for index in 0..count {
-        let array = map(scope, shared);
-        arrays.set_index(scope, index, array.into());
+    for (index, bytes) in shared.iter().enumerate() {
+        let array = map(scope, bytes);
+        arrays.set_index(scope, index as u32, array.into());
     }
     arrays
 }

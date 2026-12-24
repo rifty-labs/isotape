@@ -1,8 +1,8 @@
 import { workerBinary } from "./binary.ts";
 import type { PreparedEnvironment } from "./environment.ts";
-import type { SharedBytes } from "./later.ts";
-import { notYet, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
+import { copyBytes, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
 import { Pool } from "./pool.ts";
+import type { SharedBytes } from "./shared-bytes.ts";
 import type { CloseOptions, IsotapeOptions, PrepareOptions, RunOptions, RunResult } from "./types.ts";
 
 /** Starts worker processes, runs programs in them, ends them. A service needs one. */
@@ -28,9 +28,9 @@ export class Isotape {
     return this.#pool.prepare(readPrepareOptions(options));
   }
 
-  /** Not built yet: rejects. */
-  shareBytes(_bytes: Uint8Array): Promise<SharedBytes> {
-    return Promise.reject(notYet("`shareBytes`"));
+  /** Stores a copy of the bytes, which programs then read without one of their own. */
+  async shareBytes(bytes: Uint8Array): Promise<SharedBytes> {
+    return this.#pool.shareBytes(() => copyBytes(bytes));
   }
 
   /** Takes no more runs, lets accepted ones finish or cancels them, and ends the processes. */

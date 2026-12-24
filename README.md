@@ -1,8 +1,8 @@
 # isotape
 
-> **This API is being built.** There is no package to install. The first three examples below run from this
-> repository; `shareBytes` does not exist yet, and each run compiles its program anew. The text is what the
-> code is being written to, and now is the right moment to say that something reads badly.
+> **This API is being built.** There is no package to install. The examples below run from this repository, and
+> each run compiles its program anew. The text is what the code is being written to, and now is the right moment
+> to say that something reads badly.
 
 isotape runs JavaScript you did not write and do not trust, from inside your Node service. You give it
 a program; you get back its result, its error, or the limit it reached.
@@ -179,7 +179,8 @@ const environment = await isotape.prepare({
   `,
 });
 
-// Stored once. Each run sees the bytes as its own: a write is visible to that run only.
+// Stored once here, and once in each worker process that uses them. Each run sees the bytes as its own:
+// a write is visible to that run only.
 // Pages a run writes to are copied, and that memory comes on top of its limits.
 const cities = await isotape.shareBytes(await readFile('cities.json'));
 
@@ -272,8 +273,11 @@ cargo test                    # the Rust crates, against real V8
 cargo run -- --version        # the worker, and the V8 inside it
 pnpm install
 cargo build -p isotape-worker # the npm package runs this one
-pnpm typecheck && pnpm test   # the npm package, and the first examples above
+pnpm typecheck && pnpm test   # the npm package, and the examples above
 ```
+
+The examples are files in `packages/isotape/examples`. Start them there, because one of them reads `cities.json`:
+`node own-runtime.ts`.
 
 CI also runs the two checks below. The second one also fails on an `unsafe` block without a
 `// SAFETY:` comment.
