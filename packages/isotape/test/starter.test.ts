@@ -139,7 +139,7 @@ test("one that does not answer for 30 seconds is ended, and not before", time, a
 
 test("an order without an answer is not forgotten because a later one has one", time, async (t) => {
   // Two starts and a kill come, and only the starts get an answer. The ids are read by nobody.
-  const says = script("no-answer-to-kill", `head -c 24 >/dev/null; printf '{"started":1,"pid":1}\\n{"started":2,"pid":2}\\n' >&3; exec sleep 1000`);
+  const says = script("no-answer-to-kill", `head -c 24 >/dev/null; printf '{"started":1,"pid":1}\\n{"started":2,"pid":2}\\n' >&3; ${stays}`);
   const at = performance.now();
   const now = t.mock.method(performance, "now", () => at);
   const starter = new Starter(says);
@@ -154,7 +154,7 @@ test("an order without an answer is not forgotten because a later one has one", 
 });
 
 test("the service looks for that while it waits for a worker", time, async (t) => {
-  const { run } = open(t, script("silent-starter", "exec sleep 1000"));
+  const { run } = open(t, script("silent-starter", stays));
   const { check } = Starter.prototype;
   t.mock.method(Starter.prototype, "check", function (this: Starter, now: number) {
     check.call(this, now + 30_000);
