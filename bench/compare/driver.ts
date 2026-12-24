@@ -289,6 +289,9 @@ export class Places {
 /** `busy` are the places for services at work. This one leaves its place when it only waits for what comes later. */
 export async function attack(tools: Tools, side: Side, { work, alone, stopped }: Attack, busy: Places): Promise<Damage> {
   const leave = await busy.take();
+  const service = Service.of(tools, side);
+  // It is up once it has answered this. Only then has it the memory that it has without the program.
+  await service.ask({ hold: 0, settleMs: 0 });
   const secret = randomUUID();
   const file = join(CACHE, `secret-${secret.slice(0, 8)}`);
   writeFileSync(file, secret);
@@ -301,9 +304,6 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped }:
   const inputs = { "reads it": { at: file }, connects: { at: (server.address() as AddressInfo).port } };
   const input = alone in inputs ? inputs[alone as keyof typeof inputs] : work.input;
 
-  const service = Service.of(tools, side);
-  // It is up once it has answered this. Only then has it the memory that it has without the program.
-  await service.ask({ hold: 0, settleMs: 0 });
   const peak = new Peak(service.pid, TOO_MUCH_MIB);
   // No hostile program ends its process like this. A machine without memory does it, and that is no outcome. isotape says
   // "ended with signal", secure-exec "exited with signal", the harness "ended:".

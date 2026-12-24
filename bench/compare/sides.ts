@@ -87,6 +87,7 @@ export const sides = (commit: string): readonly Side[] => {
       process: "the service's process",
       call: `\`QuickJS.create({ memoryLimit: ${BYTES}, interruptHandler })\``,
       docs: readme("quickjs-wasi"),
+      warmUpMs: 5_000,
     },
     {
       name: "quickjs-emscripten",
@@ -96,6 +97,7 @@ export const sides = (commit: string): readonly Side[] => {
       process: "the service's process",
       call: `\`runtime.setMemoryLimit(${BYTES})\`, \`setMaxStackSize(327680)\`, \`setInterruptHandler\``,
       docs: readme("quickjs-emscripten"),
+      warmUpMs: 5_000,
     },
     {
       name: "`run`",

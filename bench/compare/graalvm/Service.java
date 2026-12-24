@@ -9,7 +9,7 @@ import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -56,23 +56,28 @@ public final class Service {
         .build());
   }
 
-  /** `UNTRUSTED` lets no lists, maps or buffers of the host through, so values cross as JSON text. */
+  /**
+   * `UNTRUSTED` lets no lists, maps or buffers of the host through, so values cross as JSON text, and bytes as a text
+   * with a character for each. The host could write to a buffer of the guest, too, but only eight bytes a call: slower.
+   */
   static final Source GLUE = Source.create("js", """
-      (program, text, bytes, names, call, done, failed) => {
+      (program, text, isBytes, names, call, done, failed) => {
         const host = {};
         for (const name of names === "" ? [] : names.split(",")) {
           host[name] = (value) => new Promise((resolve) => call(name, JSON.stringify(value), (answer) => resolve(JSON.parse(answer))));
         }
         const fail = (error) => failed(String(error));
         try {
-          const input = bytes === undefined ? JSON.parse(text) : new Uint8Array(bytes);
+          let input;
+          if (isBytes) {
+            input = new Uint8Array(text.length);
+            for (let i = 0; i < text.length; i++) input[i] = text.charCodeAt(i);
+          } else input = JSON.parse(text);
           Promise.resolve(program(input, host)).then((value) => done(JSON.stringify(value) ?? "null"), fail);
         } catch (error) {
           fail(error);
         }
       }""");
-  static final Source UNDEFINED = Source.create("js", "undefined");
-  static final Source BUFFER = Source.create("js", "(length) => new ArrayBuffer(length)");
 
   /**
    * The programs seen before. GraalVM's guide to embedding: "To keep the code cache of a cached source alive between
@@ -115,8 +120,8 @@ public final class Service {
     boolean ended = false;
     try {
       Value program = context.eval(sourceOf(job.program));
-      Value bytes = context.eval(UNDEFINED);
-      if (Work.isBytes(job.input)) bytes = bufferOf(context, Work.bytes(job.input));
+      boolean isBytes = Work.isBytes(job.input);
+      String text = isBytes ? new String(Work.bytes(job.input), StandardCharsets.ISO_8859_1) : job.input.toString();
       ProxyExecutable call = arguments -> {
         Value resolve = arguments[2];
         resolve.pin();
@@ -126,7 +131,7 @@ public final class Service {
       };
       ProxyExecutable done = arguments -> outcome.complete(arguments[0].asString());
       ProxyExecutable failed = arguments -> outcome.completeExceptionally(new Failed(arguments[0].asString()));
-      context.eval(GLUE).executeVoid(program, job.input.toString(), bytes, String.join(",", job.host), call, done, failed);
+      context.eval(GLUE).executeVoid(program, text, isBytes, String.join(",", job.host), call, done, failed);
       while (!outcome.isDone()) {
         Runnable turn = turns.poll(job.timeMs, TimeUnit.MILLISECONDS);
         if (turn == null) throw new Failed("no result in time");
@@ -144,22 +149,6 @@ public final class Service {
     } finally {
       if (!ended) context.close(true);
     }
-  }
-
-  /**
-   * `UNTRUSTED` has one way for bytes: the guest makes a buffer, and the host writes to it, eight bytes a call. Entered
-   * once, so that not every call enters the context.
-   */
-  static Value bufferOf(Context context, byte[] bytes) {
-    Value buffer = context.eval(BUFFER).execute(bytes.length);
-    var from = java.nio.ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-    context.enter();
-    try {
-      for (int at = 0; at < bytes.length; at += 8) buffer.writeBufferLong(ByteOrder.LITTLE_ENDIAN, at, from.getLong(at));
-    } finally {
-      context.leave();
-    }
-    return buffer;
   }
 
   // ---- What the harness asks for, as in `service.ts` -----------------------------------------------------------------
@@ -327,7 +316,8 @@ public final class Service {
     var there = Work.waiting(1);
     Job waiting = Work.job(Work.WAITING, "neighbour");
     var neighbour = CALLERS.submit(() -> time(new Job("neighbour", waiting.program, waiting.input, waiting.host, 60_000), Work.WAITING.get("expected")));
-    there.await();
+    // One that has ended already has failed, and says why.
+    while (!there.await(20, TimeUnit.MILLISECONDS)) if (neighbour.isDone()) neighbour.get();
     var answer = new JsonObject();
     long timeMs = work.get("timeMs").getAsLong();
     // The whole service stands still if a thread that has nothing to do does not wake.

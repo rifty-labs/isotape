@@ -40,7 +40,7 @@ export function memory(pid: number): number {
 
 function filters(pid: number | "self"): number {
   const count = /^Seccomp_filters:\s+(\d+)$/m.exec(read(`/proc/${pid}/status`))?.[1];
-  if (count === undefined) throw new Error(`Linux does not say how many filters on system calls process ${pid} has`);
+  if (count === undefined) throw new Error(`Linux does not say how many filters on system calls process ${pid} has, or it has ended`);
   return Number(count);
 }
 /** Whether the process has a filter on system calls of its own. All of a container can have one, the harness too. */

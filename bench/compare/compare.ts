@@ -50,10 +50,26 @@ const TIMES = 5;
 
 const git = (...args: string[]) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
 
+/** Cargo takes a `build.rs` or a program in `src/bin` without being told, and rustup `rust-toolchain`. As in `bench/`. */
+const BUILT_WITH = [
+  ":(top,glob)**/*.rs",
+  ":(top)rust-toolchain",
+  ...["target", "node_modules", ".cache"].map((folder) => `:(exclude,top,glob)**/${folder}/**`),
+];
+
 /** What is here, if it is a commit and nothing else. */
 function cleanCommit(): string {
   if (git("status", "--porcelain", "--untracked-files=normal", "--", ".", ":!bench/compare/results") !== "") {
     throw new Error("There are local changes, and a result has to name its commit. Commit them and start again.");
+  }
+  const ignored = git("ls-files", "--others", "--ignored", "--exclude-standard", "--", ...BUILT_WITH);
+  if (ignored !== "") throw new Error(`Git ignores ${ignored}, but cargo can build with it, and it is not in the commit. Move it away and start again.`);
+  const hidden = git("ls-files", "-v", "--", ":/").split("\n").find((line) => !line.startsWith("H "));
+  if (hidden !== undefined) {
+    throw new Error(
+      `Git is told not to look for changes in ${hidden.slice(2)}. "git update-index --really-refresh" and ` +
+        `"git sparse-checkout disable" undo that. core.ignoreStat must be off.`,
+    );
   }
   return git("rev-parse", "HEAD");
 }
@@ -131,6 +147,10 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
   const all = measures(SPEEDS);
   const atOnce = short ? CHECKED_AT_ONCE : 1;
 
+  // First, because a Linux that cannot tell it stops the run.
+  const candidates = sides.filter((side) => side.candidate !== undefined);
+  const places = await inTurn(candidates.map((side) => () => named("where programs run", side, place(tools, side))), atOnce);
+
   const cells = all.map(() => sides.map((): Cell[] => []));
   const takes: (() => Promise<void>)[] = [];
   for (let start = 0; start < starts; start++) {
@@ -147,8 +167,6 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
   }
   await inTurn(takes, atOnce);
 
-  const candidates = sides.filter((side) => side.candidate !== undefined);
-  const places = await inTurn(candidates.map((side) => () => named("where programs run", side, place(tools, side))), atOnce);
   const everybody = [NOTHING, ...candidates];
   const busy = new Places(short ? CHECKED_AT_ONCE : ATTACKED_AT_ONCE);
   const damages = ATTACKS.map(() => everybody.map((): Damage[] => []));
