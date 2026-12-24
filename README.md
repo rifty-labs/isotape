@@ -227,7 +227,7 @@ In both placements a program cannot:
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
   release) and the shared bytes you give it;
 - open files or network connections, or start other programs: the worker process is in an operating system
-  sandbox;
+  sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
 - call anything of yours but the functions in `host`;
 - change what another run sees: globals, prepared environments and shared bytes are private to each run.
