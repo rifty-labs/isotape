@@ -347,12 +347,12 @@ test("a directory that others can write to, or put another in its place, is refu
   await refuses(join(at, "far/deep"), /and leads to or through ".*\/group", which /);
   // Of another user. This one could not write there either.
   if (process.getuid!() !== 0) await refuses("/", /which belongs to root\. .* Give the service a directory of its own/);
-  // As another user sees what is there.
+  // As another user sees what is there. On macOS more than the test's own directory belongs to this one.
   const user = process.geteuid!();
   const { geteuid } = process;
   process.geteuid = () => user + 1;
   t.after(() => void (process.geteuid = geteuid));
-  await refuses(join(mine, "kept"), new RegExp(`and leads to or through ".*/isotape-kept-\\w+", which belongs to another user, ${user}\\. `));
+  await refuses(join(mine, "kept"), new RegExp(`and leads to or through ".+", which belongs to another user, ${user}\\. `));
   process.geteuid = geteuid;
   assert.equal(starts.length, 0);
   // Runs do not need it.
