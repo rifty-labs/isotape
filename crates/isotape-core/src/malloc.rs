@@ -159,6 +159,18 @@ pub(crate) fn held_by_all() -> usize {
     TOTAL.load(Ordering::Relaxed)
 }
 
+/// For tests: does `body` as a program that is lost at the next block it asks for, however small.
+#[cfg(test)]
+pub(crate) fn without_room(account: &Arc<Account>, body: impl FnOnce()) {
+    // Not in `TOTAL`, which other tests look at.
+    account
+        .held
+        .store((LOSE_AT + SMALL_MORE) * 2, Ordering::Relaxed);
+    let _owner = Owner::enter(account.clone());
+    body();
+    account.held.store(0, Ordering::Relaxed);
+}
+
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
 /// others are within bounds. Returns whether they do.
 ///

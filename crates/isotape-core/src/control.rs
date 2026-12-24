@@ -210,6 +210,10 @@ impl Control {
     pub(crate) fn new(wall_time: Duration, cpu_time: Duration, memory: Account) -> Self {
         /// About 136 years. The clock can count that far from now.
         const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
+        let news = Condvar::new();
+        // On macOS its first use takes memory. Under our lock the program could be lost for that, and the lock
+        // with it.
+        news.notify_all();
         Self {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
@@ -217,7 +221,7 @@ impl Control {
             grace: Grace::USUAL,
             worked: Worked::default(),
             state: Mutex::default(),
-            news: Condvar::new(),
+            news,
             is_stopped: AtomicBool::new(false),
         }
     }
@@ -552,6 +556,25 @@ mod tests {
         assert_eq!(control.finish().unwrap().stopped, None);
         control.stop(Stop::Cancelled);
         assert!(!control.is_stopped());
+    }
+
+    /// Lost while it holds the lock, a program would keep it, and the watchdog and whoever cancels would
+    /// wait for ever. If this fails, the process aborts; with `--nocapture` it says `out-of-memory: outside
+    /// any program`.
+    #[test]
+    fn a_run_takes_no_memory_while_it_holds_its_lock() {
+        crate::engine::start(crate::engine::abort);
+        // Each has a `Condvar` that nobody has used. The first use of a lock may take memory: nobody waits
+        // for it then.
+        let (waits, stops) = (endless(), endless());
+        drop((waits.lock(), stops.lock()));
+        crate::malloc::without_room(&waits.memory, || {
+            waits.wait(Some(Instant::now() + Duration::from_millis(1)));
+        });
+        crate::malloc::without_room(&stops.memory, || {
+            stops.stop_in(&mut stops.lock(), Stop::Cancelled, Instant::now());
+        });
+        assert!(stops.is_stopped());
     }
 
     #[test]
