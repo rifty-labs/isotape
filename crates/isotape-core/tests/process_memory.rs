@@ -92,7 +92,7 @@ fn nobody_stops_for_what_the_service_keeps_in_the_process() {
     );
     let ended = run(program(&code).input(input).limits(limits()));
     ended.assert_value("300");
-    assert!(LOOKS.load(Ordering::Relaxed) >= 4);
+    assert!(LOOKS.load(Ordering::Relaxed) >= 2);
 
     // And the bound is there: nobody knows of this.
     // SAFETY: a new private mapping, which nothing else uses.
@@ -115,6 +115,6 @@ fn nobody_stops_for_what_the_service_keeps_in_the_process() {
     let mut both = [hears.recv().unwrap(), hears.recv().unwrap()];
     drop(run);
     both.sort();
-    // The program has done nothing, so there is nobody to choose. All go, and nothing begins here any more.
-    assert_eq!(both, ["process-memory", "worn out by 7"]);
+    // The program has done nothing, so there is nobody to choose and nobody to name. All go, and nothing begins here any more.
+    assert_eq!(both, ["process-memory", "worn out by 0"]);
 }

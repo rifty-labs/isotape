@@ -115,6 +115,9 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// `by`: the [`tenant`](Program::tenant) whose programs have left the most of that kind, all together. Not always
     /// that of the last program: a tenant can see to it that somebody else brings the last bit.
+    ///
+    /// Also comes when all programs had to stop because of the [memory of the process](crate::bound_process). Then `by` is the
+    /// tenant whose program had to go first, or 0 if nobody is known to have filled it.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did

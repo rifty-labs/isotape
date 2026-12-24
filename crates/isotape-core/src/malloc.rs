@@ -292,7 +292,7 @@ impl Account {
     /// The program is gone. What is left are tables of V8 that it was the first to fill, such as
     /// those of `Intl`. No other program is charged for what is there already. Machine code is not among them: most of it is
     /// gone, and `pages` counts the rest.
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let before = self.held.fetch_or(1, Ordering::Relaxed);
         TOTAL.fetch_sub(before / 2, Ordering::Relaxed);
         let left = before / 2 - self.code.load(Ordering::Relaxed);
@@ -309,6 +309,12 @@ impl Account {
 
 fn left() -> usize {
     LEFT.load(Ordering::Relaxed).max(0).cast_unsigned()
+}
+
+/// How much room `block` has, which `malloc` returned and nobody has freed: what was asked for, rounded up. 0 in a build
+/// that does not count.
+pub(crate) fn size(block: *mut c_void) -> usize {
+    source::size(block)
 }
 
 /// What running programs hold, and what those have left that are gone.
@@ -1381,6 +1387,9 @@ mod tests {
                 black_box(libc::realloc(block, size)).expose_provenance()
             })
         }
+        fn assert_holds_none(account: &Account, size: usize) {
+            assert_eq!((account.held(), account.holes.held()), (0, 0), "{size}");
+        }
         /// All of `size`, or nearly.
         fn assert_holds(account: &Account, size: usize) {
             let held = account.held();
@@ -1397,7 +1406,7 @@ mod tests {
                 let blocks = take(size);
                 assert_holds(account, size);
                 give(blocks);
-                assert_eq!(account.held(), 0, "{size}");
+                assert_holds_none(&account, size);
             });
             // On a thread of V8, while it runs.
             as_program(|account| {
@@ -1412,19 +1421,19 @@ mod tests {
                     send.send(blocks).unwrap();
                     other.join().unwrap();
                 });
-                assert_eq!(account.held(), 0, "{size}");
+                assert_holds_none(&account, size);
             });
             // After it has ended, by nobody and by another program.
             let (blocks, account) = as_program(|_| take(size));
             assert_holds(&account, size);
             give(blocks);
-            assert_eq!(account.held(), 0, "{size}");
+            assert_holds_none(&account, size);
             let (blocks, account) = as_program(|_| take(size));
             as_program(|other| {
                 give(blocks);
-                assert_eq!(other.held(), 0, "{size}");
+                assert_holds_none(other, size);
             });
-            assert_eq!(account.held(), 0, "{size}");
+            assert_holds_none(&account, size);
             // Across the size, up and down, by itself.
             as_program(|account| {
                 let mut blocks = take(size);
@@ -1433,16 +1442,16 @@ mod tests {
                     assert_holds(account, size);
                 }
                 give(blocks);
-                assert_eq!(account.held(), 0, "{size}");
+                assert_holds_none(&account, size);
             });
             // And by another program: then they are its own.
             let (blocks, account) = as_program(|_| take(size));
             as_program(|other| {
                 let blocks = resize(blocks, first - 1);
-                assert_eq!(account.held(), 0, "{size}");
+                assert_holds_none(&account, size);
                 assert_holds(other, first - 1);
                 give(blocks);
-                assert_eq!(other.held(), 0, "{size}");
+                assert_holds_none(other, size);
             });
         }
     }

@@ -11,8 +11,8 @@ mod service;
 
 use std::collections::HashMap;
 
-use service::hostile::{NEXT, NEXT_RESULT};
-use service::{Call, Ended, Job, Message, Model, Service, command};
+use service::hostile::{DID_NOT_STOP, NEXT, NEXT_RESULT, assert_lost};
+use service::{Call, Ended, Job, Message, Model, Service, command, string};
 
 fn job(tenant: u32, code: &str) -> Job<'_> {
     Job {
@@ -152,6 +152,89 @@ fn whoever_leaves_holes_goes_and_not_the_neighbour() {
     service.answer(&call, &Model::Undefined);
     service.end_of(neighbour).assert_value("\"done\"");
     goes_on(service);
+}
+
+/// `malloc` adds a few bytes to each block, so of 512 bytes it takes the next larger place, with those of 520. It adds
+/// fewer for `slice`, which fills its buffer itself.
+const KEEPS_ANOTHER_SIZE: &str = "export default async (slices) => {
+    const kept = [], from = new ArrayBuffer(8192);
+    for (const size of [384, 512, 768, 1024, 1536, 2048, 3072, 4096]) {
+      const all = [], step = Math.floor(16000 / size);
+      for (let n = 0; n < 100 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
+      for (let i = 0; i < all.length; i += step) all[i].transfer(0);
+      for (let i = 0; i < all.length; i += step) kept.push(slices ? from.slice(0, size + 8) : new ArrayBuffer(size + 8));
+      for (const one of all) if (!one.detached) one.transfer(0);
+    }
+    await new Promise(() => setTimeout(() => {}, 100_000));
+  }";
+
+#[test]
+fn a_program_that_keeps_holes_with_another_size_goes_alone() {
+    for slices in [0.0, 1.0] {
+        let mut service = with_little_room();
+        let neighbour = service.start(&job(2, WAITS));
+        let call = service.call_of(neighbour);
+        let hostile = service.start(&Job {
+            input: Model::Number(slices),
+            ..job(1, KEEPS_ANOTHER_SIZE)
+        });
+        service.end_of(hostile).assert_limit("process-memory");
+        service.answer(&call, &Model::Undefined);
+        service.end_of(neighbour).assert_value("\"done\"");
+        goes_on(service);
+    }
+}
+
+/// It was told to stop, does not hear it, and has its memory until the process ends. The others have the seconds that
+/// they always have then: nobody of them ends for memory that somebody else is about to give back.
+#[test]
+fn nobody_goes_for_what_a_stopped_program_still_holds() {
+    // More than 400 MiB between its blocks.
+    let hangs = "export default async (_, host) => {
+        const kept = [];
+        for (const size of [700, 850, 1000, 1200, 1500, 1750, 2000]) {
+          const all = [], step = Math.floor(16000 / size);
+          for (let n = 0; n < 75 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
+          for (let i = 0; i < all.length; i++) if (i % step) all[i].transfer(0); else kept.push(all[i]);
+        }
+        await host.meet();
+        [].indexOf.call({ length: 2 ** 53 - 1 }, 1);
+        return kept.length;
+      }";
+    let works = "export default async (_, host) => {
+        await host.meet();
+        const until = Date.now() + 1500;
+        while (Date.now() < until);
+        return 'done';
+      }";
+    let mut service = with_little_room();
+    let neighbour = service.start(&job(2, works));
+    let neighbours = service.call_of(neighbour);
+    // With what this one may have, all fit: 640 MiB. When it is gone there are 384.
+    let makes_room = service.start(&Job {
+        buffers_mib: 256,
+        ..job(3, WAITS)
+    });
+    let last = service.call_of(makes_room);
+    let hostile = service.start(&job(1, hangs));
+    let call = service.call_of(hostile);
+    // So long that the worker says when the program gets it. It hangs from then on.
+    service.answer(&call, &string(&"a".repeat(3 << 20)));
+    let taken = service.next();
+    assert!(
+        matches!(taken, Message::Taken(run, _) if run == hostile),
+        "{taken:?}"
+    );
+    service.answer(&last, &Model::Undefined);
+    service.end_of(makes_room).assert_value("\"done\"");
+
+    let ended = service.end_of(hostile);
+    ended.assert_limit("process-memory");
+    assert!(ended.stays);
+    service.leaving();
+    service.answer(&neighbours, &Model::Undefined);
+    service.end_of(neighbour).assert_value("\"done\"");
+    assert_lost(&service.close(), 0, DID_NOT_STOP);
 }
 
 /// One program fills and another keeps, both of one tenant. Many short ones fill, and each is gone before the next.

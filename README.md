@@ -245,8 +245,8 @@ Nothing else in your code changes between the two.
 
 ## Before you go live
 
-isotape bounds what a whole worker process takes, whatever a program does inside V8: [6.4 GiB with the
-defaults](docs/api.md#isotape), and what to do on a machine with less stands there. Many processes together can still take more than there
+isotape bounds what a whole worker process takes, whatever a program does inside V8: [about 6.4 GiB with the
+defaults](docs/api.md#isotape), and what you share with it. What to do on a machine with less stands there. Many processes together can still take more than there
 is, and code that has broken out of V8 is bound by no limit in its process. On Linux
 the system then ends a worker process first, and your service usually goes on, if you have done all of this:
 
@@ -291,7 +291,7 @@ What a serious bug in V8 could still do depends on the placement. [Such bugs are
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and two tenants together can [do it with buffers](docs/api.md#limits) |
+| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and two tenants together, one of them maybe without knowing, can [do it with buffers](docs/api.md#limits) |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:

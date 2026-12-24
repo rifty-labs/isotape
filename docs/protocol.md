@@ -163,12 +163,12 @@ begins too, or ends as "not begun" if the types are used up: V8 has room for tho
 for no more. The service ends the process as soon as nothing is left in it. If a program is lost
 later, `leaving` still comes, and the 10 seconds begin then.
 
-It also says so when it has stopped all its runs because the whole process has too much memory and nobody is left who has more
-than its part, see `docs/api.md`, "Limits".
+It also says so when it has stopped all its runs because the whole process has too much memory: no
+program is left whose end would help, or eight have ended one by one and it was not enough. See `docs/api.md`, "Limits".
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. For the memory of the whole process
-it is the one whose program had to go first, or else the one that has let go the most of its buffers. Where the process is for all
+it is the one whose program had to go first. 0 is no tenant: nobody is known to have done it. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants with runs in a

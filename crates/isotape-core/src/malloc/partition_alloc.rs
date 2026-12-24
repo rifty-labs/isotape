@@ -92,9 +92,12 @@ fn next() -> &'static Dispatch {
     unsafe { &*NEXT.load(Ordering::Acquire) }
 }
 
-/// How much room the block has: what was asked for, rounded up. The same until it is freed.
+/// How much room the block has: what was asked for, rounded up. The same until it is freed. 0 if nothing leads here, which
+/// [`allow_uncounted_malloc`](crate::allow_uncounted_malloc) lets pass.
 pub(super) fn size(block: *mut c_void) -> usize {
-    match next().size_estimate {
+    // SAFETY: as in `next`, if it is there.
+    let next = unsafe { NEXT.load(Ordering::Acquire).as_ref() };
+    match next.and_then(|next| next.size_estimate) {
         // SAFETY: the callers pass blocks that `malloc` has returned and that are not freed yet.
         Some(estimate) => unsafe { estimate(block, ptr::null()) },
         None => 0,

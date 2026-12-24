@@ -97,15 +97,17 @@ while the machine is full, and one tenant whose runs may take half of it can bri
 This is a backstop against a worker that was taken over, and not against one that hides memory, which takes one call:
 neither number has pages that a process holds and has made inaccessible (#101). A lack of memory alone ends nobody: that
 would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
-keeps itself (#57), and has to stay below this one.
+keeps itself (#57). It is to stay below this one where the machine has enough memory; `docs/api.md` says how much that is.
 
-**A whole process may take what the limits of its programs add up to, and a fixed part.** The worker asks the system what
+## 2026-12-24 A whole process may take what the limits of its programs add up to, and a fixed part
+
+The worker asks the system what
 it has, and stops programs when more than 512 MiB and their `buffersMiB` cannot be explained. A fixed number alone was tried first, and is
 wrong: twenty honest caches that had become small left 2 GiB between their blocks. So a program may use its own share for
 gaps, and the sum that users plan with stays the same. Who has to go is decided by tenant, by what it is above its share, and not by
 who has asked last, which a hostile tenant could turn against a neighbour. The price: two tenants who split the work are
-both within their share, and then all runs of the process go. That the worker may ask is one descriptor of its own
-`/proc/self/status`, opened before the lock, and `pread64` for that alone (#57).
+both within their share, and then all runs of the process go. That a locked worker may ask costs one descriptor on Linux,
+of its own `/proc/self/status`, opened before the lock, and `pread64` for that alone. On macOS a process may ask for its own footprint (#57).
 
 ## 2026-12-24 Long bytes go to a worker by a file in memory, and are copied out of it
 

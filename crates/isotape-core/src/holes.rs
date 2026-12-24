@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const RUN: usize = 64 * 1024;
 
 /// Two blocks of more do not fit into a run. One that is alone in it leaves nothing behind.
-const LARGEST: usize = RUN / 2;
+pub(crate) const LARGEST: usize = RUN / 2;
 
 /// A program that has never held more than this in blocks up to [`LARGEST`] is forgotten when it ends.
 const LITTLE: usize = 1024 * 1024;
@@ -32,7 +32,8 @@ const LITTLE: usize = 1024 * 1024;
 /// How many sizes `malloc` tells apart up to [`LARGEST`]. See [`class`].
 const CLASSES: usize = 72;
 
-/// Which blocks lie together: 16 bytes more each up to 256, then four steps for each power of two.
+/// Which blocks lie together, by the room they have, see [`malloc::size`](crate::malloc::size): 16 bytes more each up to
+/// 256, then four steps for each power of two.
 /// `GetIndexForNeutralBuckets` in `partition_alloc/bucket_lookup.h`. If a new V8 does it otherwise, this is less exact
 /// and nothing else. `None` if a block of this size is alone.
 fn class(size: usize) -> Option<usize> {
@@ -92,6 +93,17 @@ impl Holes {
         if let Some(class) = class(size) {
             self.held[class].fetch_sub(bytes, Ordering::Relaxed);
         }
+    }
+
+    /// Bytes it had at once and has not any more, all sizes.
+    pub(crate) fn let_go(&self) -> usize {
+        let sizes = self.most.iter().zip(&self.held);
+        sizes
+            .map(|(most, held)| {
+                let held = held.load(Ordering::Relaxed);
+                most.load(Ordering::Relaxed).saturating_sub(held)
+            })
+            .sum()
     }
 }
 
@@ -213,6 +225,12 @@ mod tests {
     const MIB: usize = 1024 * 1024;
 
     impl Holes {
+        /// Bytes in all sizes together.
+        pub(crate) fn held(&self) -> usize {
+            let sizes = self.held.iter();
+            sizes.map(|held| held.load(Ordering::Relaxed)).sum()
+        }
+
         /// Takes blocks of `size`, `bytes` in all, and keeps one of each `RUN` if it `keeps`.
         fn fill(&self, size: usize, bytes: usize) {
             for _ in 0..bytes / size {
@@ -254,6 +272,42 @@ mod tests {
         assert_eq!(class(5 * 1024), class(4 * 1024 + 1));
         assert_ne!(class(5 * 1024), class(5 * 1024 + 1));
         assert_eq!(class(LARGEST + 1), None);
+    }
+
+    /// Against the `malloc` that we have: blocks for which it has the same place have one number. It shows no places, only the
+    /// room in them, and that is a little less from `calloc` than from `malloc`. So one place follows after the other as the
+    /// room grows, in both.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn blocks_that_get_the_same_place_have_one_number() {
+        fn from_malloc(size: usize) -> *mut std::ffi::c_void {
+            // SAFETY: takes any size.
+            unsafe { libc::malloc(size) }
+        }
+        fn from_calloc(size: usize) -> *mut std::ffi::c_void {
+            // SAFETY: as above.
+            unsafe { libc::calloc(size, 1) }
+        }
+        fn rooms(get: fn(usize) -> *mut std::ffi::c_void) -> Vec<usize> {
+            let mut rooms = Vec::new();
+            for asked in 1..LARGEST {
+                let block = get(asked);
+                rooms.push(crate::malloc::size(block));
+                // SAFETY: it has just come from there.
+                unsafe { libc::free(block) };
+            }
+            rooms.dedup();
+            rooms
+        }
+        assert!(crate::malloc::install());
+        let [malloc, calloc] = [rooms(from_malloc), rooms(from_calloc)];
+        println!("{malloc:?}\n{calloc:?}");
+        for room in calloc {
+            // The least that has room for as much is the same place.
+            let same = malloc.iter().find(|other| **other >= room).unwrap();
+            assert!(same - room <= 8, "{same} {room}");
+            assert_eq!(class(*same), class(room), "{same} {room}");
+        }
     }
 
     /// The program of <https://github.com/rifty-labs/isotape/issues/57> beside ones that do much more.

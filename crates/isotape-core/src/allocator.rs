@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+use crate::holes;
 use crate::malloc::{self, Account};
 use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
@@ -192,9 +193,20 @@ impl Budget {
         if data.is_null() {
             self.release(len);
         } else {
-            self.account.holes.add(len, len);
+            let room = room(data, len);
+            self.account.holes.add(room, room);
         }
         data
+    }
+}
+
+/// What a buffer of `len` takes in fact. `malloc` adds some bytes to each block, not the same everywhere, and those decide
+/// with which others it lies together. Large ones lie alone.
+fn room(data: *mut c_void, len: usize) -> usize {
+    if len > holes::LARGEST {
+        len
+    } else {
+        malloc::size(data)
     }
 }
 
@@ -231,9 +243,10 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
         budget.allocate(len, |size| unsafe { libc::malloc(size) })
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
+        let room = room(data, len);
         // SAFETY: V8 passes back exactly what `allocate*` returned, once, with its length.
         unsafe { libc::free(data) };
-        budget.account.holes.take_off(len, len);
+        budget.account.holes.take_off(room, room);
         budget.release(len);
     }
     unsafe extern "C" fn drop_handle(budget: *const Budget) {

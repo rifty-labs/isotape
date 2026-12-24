@@ -137,12 +137,8 @@ fn look_at_all(watched: &mut Watched, process: Option<(Step, Instant)>) -> Found
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
     let mut next = malloc::stop_largest(&counts).then_some(now + OFTEN);
     let step = process.map_or(Step::Nothing, |(step, _)| step);
-    // If nobody is above its part, the only way is that all go.
-    let all_go = step == Step::All || step == Step::One && !process::stop_one(&accounts, now);
-    let worn_out = watched.runs.first().filter(|_| all_go).map(|run| {
-        let by = process::stop_all(&accounts);
-        (run.clone(), by.unwrap_or(run.tenant()))
-    });
+    let by = process::act(step, &accounts);
+    let worn_out = watched.runs.first().cloned().zip(by);
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
