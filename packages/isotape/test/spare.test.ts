@@ -387,6 +387,8 @@ async function crowded(t: TestContext, { maxProcesses = 3, binary = workerBinary
   /** From now on it is to have a process that takes no other. */
   const handBackTwice = () => {
     waiting.handed = 2;
+    // It comes back to the queue, as from a process.
+    pool.state.turns.wait(waiting);
     pool.update();
   };
   return { ...all, beside, next, waiting, handBackTwice };
