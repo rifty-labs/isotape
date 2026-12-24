@@ -194,12 +194,12 @@ export class Pool implements Owner, HeldOwner {
   leaving(process: WorkerProcess): void {
     const { open } = this.#turns;
     if (open.get(process.domain) === process) open.delete(process.domain);
-    // Here and not with its runs: they may all be cancelled.
-    if (process.isSpareStart) this.#spareBrokeAt = performance.now();
     this.update();
   }
 
   gone(process: WorkerProcess): void {
+    // Here and not with its runs: they may all be cancelled.
+    if (process.isSpareStart) this.#spareBrokeAt = performance.now();
     this.#processes.delete(process);
     const { predecessor, successor } = process;
     if (successor !== undefined) {

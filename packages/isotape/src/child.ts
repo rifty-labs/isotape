@@ -7,13 +7,13 @@ import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 
 /** How long a worker may take to be ready, from when the system has started it. The starter has its own time for that. */
 const START_MS = 30_000;
-/** How long one that nobody can kill any more has to end by itself. */
-const LEFT_MS = 1_000;
 /**
  * The same for the spare one, whose lead is worth no more than this: a tenant that was given it, or would be, has a
  * process of its own started then. A busy machine takes seconds for a good one too, so this is not shorter.
  */
-const SPARE_START_MS = 5000;
+const SPARE_START_MS = 5_000;
+/** How long one that nobody can kill any more has to end by itself. */
+const LEFT_MS = 1_000;
 
 /** Who killed it and why is not to be found out. */
 const OUT_OF_MEMORY =

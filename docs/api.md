@@ -1168,7 +1168,7 @@ export interface CloseOptions {
   free. If the run had already ended, its result stands.
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
-  handed to it go to a new process. Nothing has to be reset.
+  handed to it go to a new process, and so do those of a [spare one](#isotape) that never was up. Nothing has to be reset.
 - **Your service dies**, or is killed. The starter and the operating system then end the worker processes, programs
   included. A program cannot prevent that, not even one that broke V8. [On macOS](#macos) this needs the starter: if it is
   killed at the same moment, a program that broke V8 can live on.

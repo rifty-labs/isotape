@@ -19,7 +19,7 @@ import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
 import type { Run } from "../src/run.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
-import { isKnown, until, workers } from "./processes.ts";
+import { isKnown, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -523,6 +523,30 @@ test("one that broke counts for that while also if its tenant has cancelled all 
       await spare();
     });
   }
+});
+
+test("the while after one that hung begins when it is gone, however late that is", time, async (t) => {
+  // First, so that the starter goes on before the pool closes, also if the test fails.
+  t.after(() => starters().forEach((starter) => process.kill(starter, "SIGCONT")));
+  const { pass } = clock(t);
+  const { run, started, spare, hasSpare } = open(t, {}, ahead("silent"));
+  await run("a");
+  const hangs = await spare();
+  const result = run("b");
+  const [starter] = starters();
+  process.kill(starter!, "SIGSTOP");
+  pass(6000);
+  pass(1000);
+  assert.equal(hangs.kills, 1);
+  pass(11_000);
+  assert.ok(!hangs.hasEnded);
+  process.kill(starter!, "SIGCONT");
+  assert.equal((await result).status, "ok");
+  pass(9000);
+  await quiet();
+  assert.ok(!hasSpare() && started.length === 3);
+  pass(1000);
+  await spare();
 });
 
 test("a run that was sent does not begin again, whatever its process says of itself then", time, async (t) => {
