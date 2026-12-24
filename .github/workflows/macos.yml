@@ -108,7 +108,7 @@ jobs:
           cat "$RUNNER_TEMP/refusal"
           grep "virtual Mac" "$RUNNER_TEMP/refusal"
           ! grep "building into" "$RUNNER_TEMP/refusal"
-      # The log of macOS is gone with this machine, and only it has the right name of a forbidden call.
+      # The log of macOS is gone with this machine, and only it knows which call was forbidden.
       - name: What the sandbox refused
         if: failure()
         run: log show --last 30m --predicate 'eventMessage CONTAINS "deny(1) syscall-"'
