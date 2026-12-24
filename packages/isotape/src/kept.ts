@@ -61,7 +61,7 @@ export class Keeper {
     this.#mostBytes = mostBytes;
   }
 
-  /** Begins nothing more that takes long: no file, and no look at the whole program of the worker. */
+  /** What takes long is not begun any more: to read a file, to write one, to hash the program of the worker. Each asks first. */
   cancel(): void {
     this.#isCancelled = true;
   }
@@ -98,10 +98,11 @@ export class Keeper {
   }
 
   async #find(file: string, key: string, worker: string): Promise<Prepared | undefined> {
+    if (this.#isCancelled) return undefined;
     try {
       const found = await read(file);
       if (found === undefined || found.head.key !== key) return undefined;
-      if (found.head.worker !== worker && (this.#isCancelled || found.head.build !== (await this.#build(worker)))) return undefined;
+      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
       return { bytes: found.state, output: found.head.output };
     } catch (error) {
       // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
@@ -119,8 +120,9 @@ export class Keeper {
     }
   }
 
-  /** The hash of the program file that `worker` stands for. Undefined if it is not there any more. */
+  /** The hash of the program file that `worker` stands for. Undefined if it is not there any more, or not worth it. */
   #build(worker: string): Promise<string | undefined> {
+    if (this.#isCancelled) return Promise.resolve(undefined);
     if (this.#hashed?.worker !== worker) {
       // It stays, and the caller's context must not.
       const hashed = (this.#hashed = { worker, build: inNoContext(() => hashOf(this.#worker, worker)) });

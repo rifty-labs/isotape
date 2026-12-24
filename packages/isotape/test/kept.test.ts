@@ -250,7 +250,7 @@ test("only the same build of the worker gets it, wherever it lies", async (t) =>
 });
 
 /** Puts `instead` in the place of a function of `node:fs/promises`, until the test ends. */
-function replaceInFiles<Name extends "open" | "mkdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
+function replaceInFiles<Name extends "open" | "mkdir" | "stat">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
   const { [name]: before } = files;
   files[name] = instead;
   syncBuiltinESMExports();
@@ -641,6 +641,30 @@ test("a worker that was replaced and came back is not taken for the other one", 
   assert.equal(await get(), "set up");
 });
 
+test("the hash is of the file that was opened, also if the path leads back before it is read", async (t) => {
+  const { at, directory, program, get } = keeper(t);
+  rmSync(program);
+  for (const name of ["one", "two"]) writeFileSync(join(at, name), `build ${name} of the worker`);
+  const install = (name: string) => {
+    rmSync(program, { force: true });
+    symlinkSync(name, program);
+  };
+  install("one");
+  const { open } = files;
+  let isOpened = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== program || isOpened) return open(path, ...more);
+    isOpened = true;
+    install("two");
+    const handle = await open(path, ...more);
+    install("one");
+    return handle;
+  });
+  assert.equal(await get(), "set up");
+  assert.ok(isOpened);
+  assert.deepEqual(readdirSync(directory), []);
+});
+
 test("where every file has the mode of the mount, a warning says that nothing is kept", async (t) => {
   const { directory, get } = keeper(t);
   const { open } = files;
@@ -656,11 +680,11 @@ test("where every file has the mode of the mount, a warning says that nothing is
   assert.deepEqual(readdirSync(directory), []);
 });
 
-test("a service that is told to end writes no file that it has not begun, and reads no program of the worker", async (t) => {
-  const { at, directory, program, start, get } = keeper(t);
+test("a service that is told to end writes no file that waits for another one", async (t) => {
+  const { directory, program, start, get } = keeper(t);
   const service = start();
-  const [begun, goOn] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-  const { open } = files;
+  const [begun, waits, goOn] = [Promise.withResolvers<void>(), Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const { open, stat } = files;
   const opened: string[] = [];
   replaceInFiles(t, "open", async (path, ...more) => {
     opened.push(String(path));
@@ -672,25 +696,77 @@ test("a service that is told to end writes no file that it has not begun, and re
   });
   const one = get({ trustedCode: "one" }, () => {}, service);
   await begun.promise;
+  // The second look at the worker comes right before the file is asked for.
+  let looks = 0;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (path === program && ++looks === 2) setImmediate(waits.resolve);
+    return info;
+  }) as unknown as typeof stat);
   const two = get({ trustedCode: "two" }, () => {}, service);
+  await waits.promise;
   service.cancel();
   goOn.resolve();
   assert.deepEqual(await Promise.all([one, two]), ["set up", "set up"]);
   assert.equal(opened.filter((path) => path.endsWith(".new")).length, 1);
   fileIn(directory);
-  // With a file, and the worker as in a new container.
+});
+
+test("a service that is told to end opens nothing any more: no kept file, and no program of the worker", async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  // As in a new container, so that the program would have to be read.
   copyFileSync(program, join(at, "copy"));
   renameSync(join(at, "copy"), program);
+  const { open } = files;
+  const opened: string[] = [];
+  let service = start();
+  let cancelsAt = "";
+  replaceInFiles(t, "open", (path, ...more) => {
+    opened.push(String(path));
+    if (path === cancelsAt) service.cancel();
+    return open(path, ...more);
+  });
+  const file = fileIn(directory);
+  // Before it looks for its file.
+  const getting = get({}, () => {}, service);
+  service.cancel();
+  assert.equal(await getting, "set up");
+  assert.deepEqual(opened, []);
+  // While it reads that file.
+  service = start();
+  cancelsAt = file;
+  assert.equal(await get({}, () => {}, service), "set up");
+  assert.deepEqual(opened, [file]);
+  // In the setup, which calls hooks of the service.
   opened.length = 0;
-  const next = start();
-  next.cancel();
-  // As the pool does it then.
-  const closed = () => {
-    throw new Error("closed");
+  rmSync(file);
+  service = start();
+  assert.equal(await get({}, () => service.cancel(), service), "set up");
+  assert.deepEqual(opened, [file]);
+  assert.deepEqual(readdirSync(directory), []);
+});
+
+test("a setup that fails while the worker's program cannot be read either gives only its own error", async (t) => {
+  const { program, start } = keeper(t);
+  const { open } = files;
+  const failed = Promise.withResolvers<void>();
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== program) return open(path, ...more);
+    setImmediate(failed.resolve);
+    throw Object.assign(new Error("EIO: made for this test"), { code: "EIO", syscall: "open" });
+  });
+  const unhandled = t.mock.fn();
+  process.on("unhandledRejection", unhandled);
+  t.after(() => process.off("unhandledRejection", unhandled));
+  const broken = async () => {
+    throw new Error("the setup's own");
   };
-  await assert.rejects(next.get(readPrepareOptions({ trustedCode: "one" }), closed), /closed/);
-  assert.equal(opened.length, 1);
-  assert.ok(!opened.includes(program));
+  await assert.rejects(start().get(readPrepareOptions({ trustedCode: "" }), broken), /the setup's own/);
+  await failed.promise;
+  // Node tells it in the next step.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(unhandled.mock.callCount(), 0);
 });
 
 test("a file that cannot be written does not keep the service from writing the next one", async (t) => {

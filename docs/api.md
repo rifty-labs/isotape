@@ -961,9 +961,8 @@ const result = await isotape.run({
 
   The message names the directory and what to do. Often it is `chmod go-w`: some systems, such as Ubuntu, let the group write
   to every directory a user makes. A volume in Kubernetes often belongs to root and is open to all: mount it with an owner and
-  mode that fit, or change them in an init container. A network file system may give every file the mode of its mount: files
-  need 600. If others could write there until now, first delete the `.state` files in the directory: isotape cannot tell
-  whether they are its own.
+  mode that fit, or change them in an init container. If others could write there until now, first delete the `.state`
+  files in the directory: isotape cannot tell whether they are its own.
 - **What isotape does not see:** access lists of macOS (`ls -le`) and of network file systems, and who else can write to the disk
   by another way, such as another machine that has mounted it, or another container with the same user number.
 - **Programs cannot get there.** The file is written by your service, with what the process of the setup gave, and no program
@@ -989,7 +988,8 @@ const result = await isotape.run({
   than its state, at most about 2 GiB. You may delete files at any time. Several services of the same user can share a directory.
   While they write at the same time, the files can be over the 4 GiB by one file for each service, until one of them writes again.
 - **If the file cannot be written,** `prepare` still gives the environment, and leaves nothing of the file. isotape does not look
-  at how much room there is: on a full disk nothing new is kept until you make room. You see it by a warning with the code
+  at how much room there is: on a full disk nothing new is kept until you make room. Nor is anything kept where a network file
+  system gives every file the mode of its mount, unless that is 600. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output), once for each `Isotape`:
   ``isotape: a prepared environment was not kept in `cacheDirectory`, so the next start prepares it again. Error: ENOSPC: …``.
   A path that cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
