@@ -186,7 +186,7 @@ impl Snapshot {
                 }
                 // The limit `memory`, or no room for the input.
                 [2, 0, ..] | [4, ..] => needs.heap_bytes += needs.heap_bytes / 16,
-                _ => return Err(DOES_NOT_RUN.into()),
+                _ => return Err(format!("{DOES_NOT_RUN}.")),
             }
         }
     }
@@ -203,7 +203,7 @@ impl Snapshot {
             .limits(limits);
         let (says, said) = mpsc::channel();
         run::start(empty, Proof(says)).map_err(|error| error.to_string())?;
-        end_of(&said).ok_or_else(|| DOES_NOT_RUN.into())
+        end_of(&said).map_err(lost)
     }
 
     /// Starts from the state once, as a run does, and measures it.
@@ -333,26 +333,34 @@ fn build_with(format: &str, names: &[&str], flags: &[&str]) -> [u8; 16] {
     mark
 }
 
-const DOES_NOT_RUN: &str = "An empty program does not run from what the setup left.";
+const DOES_NOT_RUN: &str = "An empty program does not run from what the setup left";
 
 /// Of a run whose outlet is a [`Proof`], when its thread is done with it: that says the end first, and takes
-/// down the isolate after that. `None` if V8 lost the thread. That one keeps what it has for good, and no other
+/// down the isolate after that. Or why V8 lost the thread. That one may keep what it has for good, and no other
 /// run begins.
-fn end_of(said: &mpsc::Receiver<Said>) -> Option<Vec<u8>> {
+fn end_of(said: &mpsc::Receiver<Said>) -> Result<Vec<u8>, Lost> {
     let mut end = None;
     // Until the outlet is gone, which goes last.
     for said in said {
         match said {
             Said::Ended(body) => end = Some(body),
-            Said::Leaving => return None,
+            Said::Leaving(why) => return Err(why),
         }
     }
-    Some(end.expect("a run says how it ended"))
+    Ok(end.expect("a run says how it ended"))
+}
+
+/// Says that no program runs from the state, and why.
+fn lost(why: Lost) -> String {
+    let reason = why.reason();
+    // Without the name for programs.
+    let words = reason.split_once(": ").map_or(reason, |(_, words)| words);
+    format!("{DOES_NOT_RUN}: {words}.")
 }
 
 enum Said {
     Ended(Vec<u8>),
-    Leaving,
+    Leaving(Lost),
 }
 
 /// The empty program calls nothing; only its end is of interest, and whether its thread comes back.
@@ -361,9 +369,9 @@ struct Proof(mpsc::Sender<Said>);
 impl Outlet for Proof {
     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 
-    fn leaving(&self, _: Lost) {
+    fn leaving(&self, why: Lost) {
         // If nobody waits any more there is nobody to tell.
-        let _ = self.0.send(Said::Leaving);
+        let _ = self.0.send(Said::Leaving(why));
     }
 
     fn worn_out(&self, _: u32) {}
@@ -457,21 +465,33 @@ mod tests {
         assert!(Arc::get_mut(&mut snapshot.state).is_some());
     }
 
-    /// Its thread never lets go of the outlet, so whoever waits for that waits for ever.
+    /// Its thread never lets go of the outlet, so whoever waits for that waits for ever. And whatever end it said, also one
+    /// after which a larger run is tried, it does not count: the thread may still have the state.
     #[test]
     fn nobody_waits_for_the_thread_of_a_run_that_is_lost() {
-        for is_lost_first in [true, false] {
-            let (says, said) = mpsc::channel();
-            let kept = Proof(says);
-            if is_lost_first {
-                kept.leaving(Lost::OutOfMemory);
+        // A value, the limit `memory`, and no room for the input.
+        for end in [&[0][..], &[2, 0], &[4]] {
+            for is_lost_first in [true, false] {
+                let (says, said) = mpsc::channel();
+                let kept = Proof(says);
+                if is_lost_first {
+                    kept.leaving(Lost::OutOfMemory);
+                }
+                kept.ended(end.to_vec());
+                if !is_lost_first {
+                    kept.leaving(Lost::OutOfMemory);
+                }
+                assert_eq!(end_of(&said), Err(Lost::OutOfMemory), "{end:?}");
+                drop(kept);
             }
-            kept.ended(vec![0]);
-            if !is_lost_first {
-                kept.leaving(Lost::OutOfMemory);
-            }
-            assert!(end_of(&said).is_none());
-            drop(kept);
         }
+    }
+
+    #[test]
+    fn why_no_program_runs_from_a_state_is_said_in_words() {
+        assert_eq!(
+            lost(Lost::OutOfMemory),
+            "An empty program does not run from what the setup left: V8 had no memory left to go on with a program."
+        );
     }
 }

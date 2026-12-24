@@ -1221,7 +1221,7 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   See [Before you go live](../README.md#before-you-go-live).
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** (`process.on('warning')`, by default on your service's error output)
   says that one of the two cannot be on this system or is weaker, and why. For example `/proc` may be read-only, or hide
-  processes (`hidepid`, or `ProtectProc=` in a systemd unit), your service may have an `oom_score_adj` above 500, or its container a limit of cgroups v1. It comes once for
+  processes (`hidepid`, or `ProtectProc=` in a systemd unit), your service may have an `oom_score_adj` above 500, or it or its container a limit of cgroups v1. It comes once for
   each kind, and if you use isotape in several threads of Node, once in each. Programs run all the same.
 
 ### macOS
