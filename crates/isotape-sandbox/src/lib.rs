@@ -161,7 +161,8 @@
 //!
 //! What an owned process can do there and not on Linux:
 //!
-//! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
+//! - **It can outlive the process that started it.** Nothing on macOS ties the two. So whoever starts it has to
+//!   end it: isotape's starter does, as long as nobody kills that one too.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
 //! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
 //!   processes are in each. The kernel does not ask the rules about this.

@@ -188,7 +188,7 @@ test("a worker with more memory than any may have is ended, with a reason that i
     };
   `;
   const wait = () => new Promise<never>(() => {});
-  const result = await pool.run(readRunOptions({ tenant: "a", code, functions: { wait }, limits: { buffersMiB: 1000 } }));
+  const result = await pool.run(readRunOptions({ tenant: "a", code, host: { wait }, limits: { buffersMiB: 1000 } }));
   assert.ok(result.status === "lost", JSON.stringify(result));
   assert.match(
     result.reason,

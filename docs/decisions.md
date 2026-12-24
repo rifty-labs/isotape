@@ -48,4 +48,13 @@ docs/protocol.md has the list. Cost: a call that a later kernel adds is allowed 
 it here. No guest and no byte of one is ever under this list alone: a worker reads nothing before
 its own is on.
 
-On macOS `spawn` stays until the part for it is built.
+## 2026-12-24 On macOS the starter has no lock, and looks at the memory of its workers
+
+A sandbox there is inherited and cannot be put on twice, so a locked starter could start no worker that
+locks itself. It runs without one: it reads orders of the service, and nothing of a guest. Neither does the kernel
+end its children with it, so a worker that was taken over outlives a starter that is killed. `ptrace` would tie the
+two, but a traced worker stops at every signal until the starter lets it go on, crash reports and debuggers change,
+and the starter would hold a right over the guests' memory. Whether that is worth it is open until it is tried on a
+real Mac. Memory: no limit set ahead works, so the starter looks, and kills above half of the machine's memory. That is a backstop
+against a worker that was taken over. The limit for users to plan with is one the worker keeps itself (#57), and
+has to stay below this one.

@@ -189,10 +189,11 @@ Why like this:
 
 ## The starter
 
-On Linux the service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
+The service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
-give another one.
+give another one. They alone also give a third argument, `start <program> <MiB>`: the most memory a worker may have,
+see "Memory" below. One that is no number ends the starter with a line that says so, and so does any on Linux.
 
 **Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
 service counts the numbers up and uses none again.
@@ -212,7 +213,13 @@ way one Node hands a socket to another. Node confirms each, and only then the st
 Node's own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could
 not take one, for want of descriptors, the worker is killed.
 
-`{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived.
+`{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
+`"memory":bytes` too if the starter killed the worker for having that much.
+
+**Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
+(`ri_phys_footprint` of `proc_pid_rusage`, one call for each), and kills one with more than half of the machine's memory.
+The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
+On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
 parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
@@ -224,7 +231,9 @@ After the start only the service and the worker have them.
 
 - The service ends in any way: the orders end, and the starter kills all workers and exits.
 - The starter ends in any way: on Linux the system kills each worker (`PR_SET_PDEATHSIG`, set before the worker is a program,
-  and again by itself). The service lets what they had said arrive and gives up their runs. The next start brings a new starter.
+  and again by itself). On macOS nothing does: the service closes the input of each worker, which ends it, and its other
+  pipes a second later, because a worker that a program has taken over need not end. The service lets what they had said
+  arrive and gives up their runs. The next start brings a new starter.
 
 **What it may not do**, and neither can what it starts. On Linux a filter on system calls refuses, with an error:
 
@@ -240,9 +249,9 @@ files and start programs, because the start of a worker is just that. `isotape-s
 So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
 byte from the service, and says `hello` only after that. If the lock fails, it ends with everything unread.
 
-**On macOS** there is no starter yet, and the service starts each worker itself, with `spawn` of Node. The system
-chooses between the two, not what fails: on Linux a starter that cannot run is an error. A sandbox cannot be put on
-twice there, so a starter would have none, or its workers could not put on theirs.
+**On macOS** the starter refuses itself nothing of this list. What a process starts there inherits its sandbox, and a
+sandbox cannot be put on twice: its workers could not put on theirs. Only the environment is erased, and there is no
+core dump. It also stays the only one that can end a worker that was taken over.
 
 ## Values
 
