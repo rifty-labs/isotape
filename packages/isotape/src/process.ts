@@ -115,6 +115,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   readonly #owner: Owner;
   readonly #child: Child;
+  /** Whether it was the spare one, which was started for nobody. */
+  readonly #wasSpare: boolean;
   /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
   /** Of all tenants, the longest unused first. Those that a run on its way names are not in it, and do not count. */
@@ -142,6 +144,7 @@ export class WorkerProcess implements ChildOwner, Place {
   constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare) {
     this.domain = domain;
     this.#owner = owner;
+    this.#wasSpare = spare !== undefined;
     this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
   }
 
@@ -608,7 +611,8 @@ export class WorkerProcess implements ChildOwner, Place {
       if (!run.settled) {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
-        else run.reject(this.#child.refusal(reason));
+        // Without a spare one it would have had a process of its own. It gets that now, and any error is from there.
+        else if (!this.#wasSpare) run.reject(this.#child.refusal(reason));
       }
       this.#free(run);
     }

@@ -89,7 +89,8 @@ sends more. Greeting and version keep their place in every future version, so th
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
 If `hello` does not come within about 30 seconds of its start, the
-service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
+does so after about 5 seconds, and gives the runs to a process started for them.
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes

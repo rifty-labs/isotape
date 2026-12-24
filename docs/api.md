@@ -121,7 +121,9 @@ export interface IsotapeOptions {
   process and the others wait for a start.
   There is none before your first run. isotape starts one when the first runs in the process of each tenant have ended or
   have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later at the
-  earliest.
+  earliest. One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended. If a
+  tenant had it by then, or if it breaks before it is up, the runs of that tenant get a process started for them, and only
+  if that one does not start either do they reject.
   Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
   being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
   there were no spare process. It costs them that time, never a place.
@@ -1152,8 +1154,8 @@ export interface CloseOptions {
   once and not for each worker. On macOS the starter is needed to end
   the workers. The starter never sees a program, an input or a result, stays until
   `close()`, and does not keep your service alive. If it ends, all its workers end ([on macOS](#macos) with one exception): their runs
-  resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
-  run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
+  resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet (those in a [spare one](#isotape) that
+  was not up yet go on in a new process), and the next run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
   you no longer need keeps its starter until you `close` it. If the starter is killed while your service is process 1 of a
   container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has

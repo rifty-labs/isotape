@@ -9,6 +9,11 @@ import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 const START_MS = 30_000;
 /** How long one that nobody can kill any more has to end by itself. */
 const LEFT_MS = 1_000;
+/**
+ * The same for the spare one, whose lead is worth no more than this: a tenant that was given it, or would be, has a
+ * process of its own started then. A busy machine takes seconds for a good one too, so this is not shorter.
+ */
+const SPARE_START_MS = 5000;
 
 /** Who killed it and why is not to be found out. */
 const OUT_OF_MEMORY =
@@ -216,7 +221,8 @@ export class Child implements Asker {
     const { fullSince = Infinity } = this.outbox;
     // Until it has an id the starter is late, and not this one.
     const isStarted = this.#worker?.pid !== undefined;
-    if (isStarted && !this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
+    const startMs = this.#whom === "later" ? SPARE_START_MS : START_MS;
+    if (isStarted && !this.#ready && now - this.#startedAt > startMs) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     return undefined;
   }
