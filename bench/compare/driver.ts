@@ -12,7 +12,7 @@ import { end, filtered, memory, Peak, tree } from "./processes.ts";
 import type { Answer, AttackResult, Command, CrowdTimes, GreedyTimes, Times } from "./service.ts";
 import { CACHE, environment, HERE, ROOT, type Tools } from "./setup.ts";
 import type { Side } from "./sides.ts";
-import { type Attack, CROWD, GREEDY, HEAP_MIB, HELD, type Speed } from "./work.ts";
+import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, type Speed } from "./work.ts";
 
 /** Figures by name, or why there are none. */
 export type Cell = { readonly [figure: string]: number } | { readonly none: string };
@@ -138,7 +138,7 @@ async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: n
     return { time: median(each) / 1e6 };
   }
   const each: number[] = [];
-  for (let i = 0; i < samples; i++) {
+  for (let i = 0; i < warmUp + samples; i++) {
     const started = process.hrtime.bigint();
     await withService(start(), async (service) => {
       await send(service, 1);
@@ -148,20 +148,20 @@ async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: n
     });
     await sleep(pauseMs);
   }
-  return { time: median(each) };
+  return { time: median(each.slice(warmUp)) };
 }
 
-const crowdMeasure: Measure = {
-  title: `${CROWD.tenants} tenants, ${CROWD.atOnce} small programs at once`,
+const crowdMeasure = (many: (typeof CROWDS)[number]): Measure => ({
+  title: `${many.tenants} tenants, ${many.atOnce} small programs at once`,
   figures: { rate: "programs a second", p99: "ms", busy: "ms", stop: "ms" },
   async take(tools, side, short) {
     if (side.candidate === undefined) return NO_SERVICE;
-    const crowd = short ? { ...CROWD, rounds: 1 as 10 } : CROWD;
+    const crowd = short ? { ...many, rounds: 1 as 10 } : many;
     const answer = await withService(Service.of(tools, side), (service) => service.ask({ crowd }));
     const { each, elapsed, busy, stop } = answer as CrowdTimes;
     return { rate: (each.length / elapsed) * 1000, p99: quantile(each, 0.99), busy, stop };
   },
-};
+});
 
 const greedyMeasure: Measure = {
   title: `The small program of one tenant while another starts ${GREEDY.programs} endless loops, ${GREEDY.work.timeMs} ms allowed each`,
@@ -200,7 +200,7 @@ const memoryMeasure: Measure = {
 
 export const measures = (speeds: readonly Speed[]): readonly Measure[] => [
   ...speeds.map(speedMeasure),
-  crowdMeasure,
+  ...CROWDS.map(crowdMeasure),
   greedyMeasure,
   memoryMeasure,
 ];

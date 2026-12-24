@@ -47,11 +47,19 @@ const STARTS = 6;
 
 const git = (...args: string[]) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
 
-async function measure(): Promise<void> {
+/** What is here, if it is a commit and nothing else. */
+function cleanCommit(): string {
   if (git("status", "--porcelain", "--", ".", ":!bench/compare/results") !== "") {
     throw new Error("There are local changes, and a result has to name its commit. Commit them and start again.");
   }
+  return git("rev-parse", "HEAD");
+}
+
+async function measure(): Promise<void> {
+  const commit = cleanCommit();
   const report = await run(STARTS, (line) => console.error(line));
+  // Every service reads its files anew.
+  if (cleanCommit() !== commit) throw new Error("The commit changed while it was measured. Leave the folder alone and start again.");
   const name = `${report.at.replace(/[-:]/g, "").slice(0, 15)}Z-linux-x64-${report.commit}`;
   mkdirSync(join(HERE, "results"), { recursive: true });
   const file = join(HERE, "results", name);

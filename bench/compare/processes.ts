@@ -38,8 +38,9 @@ export function memory(pid: number): number {
   return sum;
 }
 
-/** Whether a filter on system calls holds for the process. */
-export const filtered = (pid: number) => /^Seccomp:\s+2$/m.test(read(`/proc/${pid}/status`));
+const filters = (pid: number | "self") => Number(/^Seccomp_filters:\s+(\d+)$/m.exec(read(`/proc/${pid}/status`))?.[1]);
+/** Whether the process has a filter on system calls of its own. All of a container can have one, the harness too. */
+export const filtered = (pid: number) => filters(pid) > filters("self");
 
 /**
  * The most memory a process has had, as Linux keeps it. Looks again and again, because that goes with the process. Ends

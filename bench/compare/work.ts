@@ -137,8 +137,14 @@ export const SPEEDS: readonly Speed[] = [
   speed("32 MiB of bytes as input", readBytes(32), { warmUp: 3, samples: 10 }),
 ];
 
-/** Many tenants, each with the small program, so many programs at once. */
-export const CROWD = { tenants: 64, atOnce: 16, rounds: 10 } as const;
+/**
+ * Many tenants, each with the small program, so many programs at once. isotape keeps 64 processes by default, one for
+ * each tenant, so there is a line with more tenants than that.
+ */
+export const CROWDS = [
+  { tenants: 64, atOnce: 16, rounds: 10 },
+  { tenants: 100, atOnce: 16, rounds: 10 },
+] as const;
 
 /** Waits until the harness has looked at the memory, or at the neighbour. */
 export const WAITING = work("waiting", "async (input, host) => { await host.wait(null); return input + 1; }", 1, 2, {

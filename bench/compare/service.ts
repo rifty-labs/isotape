@@ -9,13 +9,13 @@ import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Candidate, HostFunction, Job } from "./candidate.ts";
-import { type Bytes, CROWD, GREEDY, SMALL, WAITING, type Work } from "./work.ts";
+import { type Bytes, type CROWDS, type GREEDY, SMALL, WAITING, type Work } from "./work.ts";
 
 /** What the harness asks for. */
 export type Command =
   /** Runs it so many times without a clock, then with one. */
   | { readonly speed: Work; readonly newTenant: boolean; readonly pauseMs: number; readonly warmUp: number; readonly samples: number }
-  | { readonly crowd: typeof CROWD }
+  | { readonly crowd: (typeof CROWDS)[number] }
   | { readonly greedy: typeof GREEDY }
   /** Starts so many programs, each of another tenant, that wait. Answers when all of them do. */
   | { readonly hold: number }
@@ -162,7 +162,7 @@ async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer
 }
 
 /** `atOnce` callers, each of which starts the next program as soon as it has a result. */
-async function crowd({ tenants, atOnce, rounds }: typeof CROWD): Promise<CrowdTimes> {
+async function crowd({ tenants, atOnce, rounds }: (typeof CROWDS)[number]): Promise<CrowdTimes> {
   const jobs = Array.from({ length: tenants }, (_, i) => jobOf(SMALL, `tenant-${i}`));
   const round = async (programs: number) => {
     const each: number[] = [];
