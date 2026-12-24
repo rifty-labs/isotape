@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,4 +11,9 @@ export function releaseVersion(cargo = readFileSync(join(REPOSITORY, "Cargo.toml
   const version = section?.match(/^version = "([^"]+)"$/m)?.[1];
   if (version === undefined) throw new Error("Cargo.toml has no version in [workspace.package].");
   return version;
+}
+
+/** What a worker says of itself. Only on its own system. */
+export function workerVersion(file: string): string | undefined {
+  return execFileSync(file, ["--version"], { encoding: "utf8" }).match(/^isotape-worker (\S+)/)?.[1];
 }

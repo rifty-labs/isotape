@@ -287,32 +287,98 @@ fn no_form_is_made_while_the_heap_is_more_than_half_taken() {
     assert_eq!([run(), run(), run()], [0, 1, 0]);
 }
 
-/// All that one tenant can cost another by a form: a run that finds no room on the heap waits until it is made.
-/// `docs/api.md` says so under Placement.
+/// Does `then` where the end of the run is said: before the forms are made.
+struct Then<F>(mpsc::Sender<Vec<u8>>, Mutex<Option<F>>);
+
+impl<F: FnOnce() + Send + 'static> Outlet for Then<F> {
+    fn call(&self, _: u32, _: &mut Vec<u8>) {
+        unreachable!("the program has no host functions");
+    }
+    fn leaving(&self, _: Lost) {
+        panic!("the program stops");
+    }
+    fn ended(&self, body: Vec<u8>) {
+        let then = self.1.lock().unwrap().take();
+        then.expect("a run ends once")();
+        self.0.send(body).expect("the test waits");
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("the program has no input: {violation}");
+    }
+}
+
+/// All that one tenant can cost another by forms: a run that finds no room on the heap waits until those of one run
+/// are made. `docs/api.md` says so under Placement.
 #[test]
 #[cfg(feature = "ptrcomp")]
-fn a_neighbour_waits_for_one_form_at_most() {
+fn a_neighbour_without_room_waits_for_the_forms_of_one_run() {
     let _alone = alone();
-    let program = |code: &KeptText, tenant, heap_mib: usize| {
+    let of = |tenant, heap_mib: usize, code: &KeptText| {
         let limits = Limits {
             heap_bytes: heap_mib << 20,
             ..Limits::default()
         };
         Program::new(code.clone()).tenant(tenant).limits(limits)
     };
-    let one = KeptText::from("export default 1");
-    // No more than half of the heap, so a form is made after the second run.
-    common::try_run(program(&one, 1, 1700)).unwrap();
+    let texts = [
+        "import one from 'one'; export default one",
+        "export default 1",
+    ];
+    let [code, module] = texts.map(KeptText::from);
+    // No more than half of the heap, so forms are made after the second run.
+    let first = || of(1, 1700, &code).module("one", module.clone());
+    common::try_run(first()).unwrap();
     let before = counts().forms_made;
-    let running = common::start(program(&one, 1, 1700)).unwrap();
-    running.end().assert_value("1");
-    // There is no room for this one before the isolate of the other is gone, and with it the work on the form.
-    let neighbour = common::start(program(&KeptText::from("export default 2"), 2, 1900)).unwrap();
+    let (sender, end) = mpsc::channel();
+    let (started, neighbour) = mpsc::channel();
+    let other = of(2, 1900, &KeptText::from("export default 2"));
+    let then = move || {
+        assert_eq!(counts().forms_made, before);
+        started.send(common::start(other).unwrap()).unwrap();
+    };
+    let outlet = Then(sender, Mutex::new(Some(then)));
+    let run = isotape_core::start(first(), outlet).unwrap();
+    // There is no room for it before the isolate of the other is gone, and with it the work on the forms.
+    let neighbour = neighbour.recv().unwrap();
     neighbour.end().assert_value("2");
-    assert_eq!(counts().forms_made, before + 1);
-    running.gone();
+    assert_eq!(counts().forms_made, before + 2);
     neighbour.gone();
-    // It is there now. Nobody waits for it again.
-    common::try_run(program(&one, 1, 1700)).unwrap();
-    assert_eq!(counts().forms_made, before + 1);
+    assert!(end.recv().is_ok());
+    drop(run);
+    // They are there now. Nobody waits for them again.
+    common::try_run(first()).unwrap();
+    assert_eq!(counts().forms_made, before + 2);
+}
+
+/// Modules can share what makes their forms large, so the bound of the heap does not hold for all of them together.
+#[test]
+fn forms_that_are_large_together_are_made_in_several_runs() {
+    let _alone = alone();
+    // Each has the same 3 MB of names on the heap, and in its form.
+    let text = long_names(100_000, 30);
+    let modules: Vec<KeptText> = (0..12).map(|_| text.as_str().into()).collect();
+    let code: String = (0..modules.len())
+        .map(|n| format!("import 'm{n}';"))
+        .collect();
+    let code = KeptText::from(format!("{code} export default 1"));
+    let limits = Limits {
+        heap_bytes: 256 << 20,
+        cpu_time: std::time::Duration::from_secs(20),
+        wall_time: std::time::Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let made = || {
+        let before = counts().forms_made;
+        let mut program = Program::new(code.clone()).limits(limits.clone());
+        for (n, module) in modules.iter().enumerate() {
+            program = program.module(format!("m{n}"), module.clone());
+        }
+        common::try_run(program).unwrap().assert_value("1");
+        counts().forms_made - before
+    };
+    assert_eq!(made(), 0);
+    let second = made();
+    assert!((5..=8).contains(&second), "{second}");
+    let rest = (0..4).map(|_| made()).sum::<u32>();
+    assert_eq!(second + rest, 13);
 }

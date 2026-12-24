@@ -1,12 +1,12 @@
 /** A service with more tenants than processes, whose runs are cancelled, refused and lost at any moment. */
 import assert from "node:assert/strict";
-import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions, type SharedBytes } from "isotape";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
-import { workers } from "./processes.ts";
+import { signalIfThere, workers } from "./processes.ts";
+import { onStart } from "./starts.ts";
 import { cases, limit, Random } from "./protocol/random.ts";
 
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
@@ -102,7 +102,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     if (random.below(3) === 0) setTimeout(() => controller.abort(), random.below(40));
   };
   const cancel = () => random.pick(controllers.slice(-8))?.abort();
-  // The pool starts a process in the middle of a step.
+  // The pool asks for a process in the middle of a step.
   const inside = () => {
     if (random.below(3) > 0) return;
     if (hasStates && random.below(3) === 0) random.pick([() => prepare(), release])();
@@ -110,7 +110,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     else if (random.below(2) === 0) cancel();
     else run(random.below(4));
   };
-  subscribe("child_process", inside);
+  const stop = onStart(inside);
   const { start } = Session.prototype;
   Session.prototype.start = function (message) {
     if (random.below(isHeavy ? 3 : 25) === 0) throw new Error("too large");
@@ -140,8 +140,8 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
       const worker = workers()[0];
       if (worker !== undefined) {
         const signal = random.pick(["SIGKILL", "SIGSTOP", "SIGSTOP"] as const);
-        process.kill(worker, signal);
-        if (signal === "SIGSTOP") setTimeout(() => workers().includes(worker) && process.kill(worker, "SIGCONT"), isHeavy ? 100 : 20);
+        signalIfThere(worker, signal);
+        if (signal === "SIGSTOP") setTimeout(() => workers().includes(worker) && signalIfThere(worker, "SIGCONT"), isHeavy ? 100 : 20);
       }
     }
     if (random.below(5) === 0) await sleep(random.below(8));
@@ -149,7 +149,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     if (random.below(8) === 0 && workers().length > maxProcesses * (hasStates ? 2 : 1)) seen.wrong.push("more processes live than may");
   }
   await isotape.close({ cancelRuns: random.below(2) === 0 });
-  unsubscribe("child_process", inside);
+  stop();
   Session.prototype.start = start;
   await Promise.all(results);
   assert.deepEqual(workers(), []);

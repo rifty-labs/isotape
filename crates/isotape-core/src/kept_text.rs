@@ -41,7 +41,7 @@ impl<T: Into<Text>> From<T> for KeptText {
 /// program. So a form is never looked up. It hangs on its text, and only this module puts it there.
 #[derive(Default)]
 struct Form {
-    /// Where the last run had started from that used the form, or came to a result without one.
+    /// Where the last run that came to a result without a form had started from.
     last: Option<Base>,
     kept: Option<(Base, Arc<[u8]>)>,
     is_being_made: bool,
@@ -57,6 +57,11 @@ pub(crate) struct Base(Option<Weak<Vec<u8>>>);
 impl Base {
     pub(crate) fn of(snapshot: Option<&Snapshot>) -> Self {
         Self(snapshot.map(Snapshot::address))
+    }
+
+    /// Whether a run can still start from it.
+    fn is_there(&self) -> bool {
+        (self.0.as_ref()).is_none_or(|state| state.strong_count() > 0)
     }
 }
 
@@ -90,18 +95,17 @@ impl KeptText {
     }
 
     pub(crate) fn form(&self, base: &Base) -> Option<Arc<[u8]>> {
-        let mut form = self.lock();
-        let (_, bytes) = form.kept.as_ref().filter(|(from, _)| from == base)?;
-        let bytes = bytes.clone();
-        // Or runs that take turns between two states would make a new form each second time.
-        form.last = Some(base.clone());
-        Some(bytes)
+        let form = self.lock();
+        let (made_from, bytes) = form.kept.as_ref()?;
+        (made_from == base).then(|| bytes.clone())
     }
 
     /// A run came to a result without a form. Whether to make one now: then [`keep`](Self::keep) has to follow.
     pub(crate) fn wants_form(&self, base: &Base) -> bool {
         let mut form = self.lock();
-        let has_one = form.kept.as_ref().is_some_and(|(from, _)| from == base);
+        // Also one from another state, as long as that is there. Or runs from two states could have forms made for
+        // ever, each in place of the other.
+        let has_one = (form.kept.as_ref()).is_some_and(|(from, _)| from == base || from.is_there());
         let came_before = form.last.as_ref() == Some(base);
         form.last = Some(base.clone());
         let wants = came_before && !has_one && !form.is_being_made && !form.is_given_up;
@@ -160,7 +164,7 @@ mod tests {
     #[test]
     fn a_form_is_only_for_the_state_it_was_made_from() {
         let text = KeptText::from("1");
-        let ((_one, one), (_two, two)) = (other(), other());
+        let ((_one, one), (two_is_there, two)) = (other(), other());
         // Turns between two states never make one.
         for _ in 0..3 {
             assert!(!text.wants_form(&one));
@@ -171,17 +175,16 @@ mod tests {
         assert_eq!(text.form(&one), None);
         assert_eq!(text.form(&OWN), None);
         assert!(text.form(&two).is_some());
-        // A new state takes the place of the old one.
-        assert!(!text.wants_form(&one));
+        // Nobody takes its place while the other state is there.
+        for _ in 0..3 {
+            assert!(!text.wants_form(&one));
+        }
+        assert!(text.form(&two).is_some());
+        drop(two_is_there);
         assert!(text.wants_form(&one));
         text.keep(&one, Some(b"one"));
         assert_eq!(text.form(&two), None);
         assert!(text.form(&one).is_some());
-        // Turns between one that has a form and one that has none leave it.
-        for _ in 0..3 {
-            assert!(!text.wants_form(&two));
-            assert!(text.form(&one).is_some());
-        }
     }
 
     #[test]

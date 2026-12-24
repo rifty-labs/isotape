@@ -9,6 +9,7 @@ import { deepStrictEqual } from "node:assert/strict";
 import { createInterface } from "node:readline";
 import { copyBytes, readPoolOptions, readPrepareOptions, readRunOptions } from "../../../packages/isotape/src/options.ts";
 import { Pool } from "../../../packages/isotape/src/pool.ts";
+import { Starter } from "../../../packages/isotape/src/starter.ts";
 import type { RunOptions } from "../../../packages/isotape/src/types.ts";
 
 /** What this needs of `Scenario` in `scenarios.rs`. */
@@ -32,7 +33,7 @@ const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const scenario = JSON.parse((await lines.next()).value!) as Scenario;
 const { measure } = scenario;
 
-const open = () => new Pool(readPoolOptions({}), worker);
+const open = () => new Pool(readPoolOptions({}), new Starter(worker));
 const pool = open();
 const environment =
   scenario.snapshot === null ? undefined : await pool.prepare(readPrepareOptions({ trustedCode: scenario.snapshot }));

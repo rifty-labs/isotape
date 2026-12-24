@@ -255,9 +255,12 @@ static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// Forms are made only if no more than this is on the heap, without the area for small new objects, which has
 /// [16 MiB](crate::Limits::young_heap_bytes) at most. V8 cannot be stopped while it makes a form, and neither the length
 /// of the text nor the time of the run says how long that takes: a text of 28 KB can give its functions names of a
-/// million parts, which is quickly done, and V8 writes each part. But it writes only what is on the heap, and each object once. So this
-/// bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is, not what the program
-/// added: a form can get to strings that were there before, in a state or an input.
+/// million parts, which is quickly done, and V8 writes each part. But it writes only what is on the heap, and each object
+/// once for a form. So this bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is, not
+/// what the program added: a form can get to strings that were there before, in a state or an input.
+///
+/// Modules can share such strings, and each form has its own copy. So once the forms made after one run have more than
+/// this together, no other is made.
 const MOST_ON_THE_HEAP: usize = 16 << 20;
 
 /// Garbage included. New objects too, if they are large: V8 has no fixed bound for those.
@@ -293,13 +296,19 @@ pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32) {
         // Under a lock that all runs share.
         malloc::uncounted(|| making.push(tenant));
     }
+    let mut written = 0;
     for (text, script) in compiled {
+        if written > MOST_ON_THE_HEAP {
+            break;
+        }
         if !text.wants_form(&base) {
             continue;
         }
         v8::scope!(let scope, scope);
         let form = counts::form(&v8::Local::new(scope, script));
-        text.keep(&base, form.as_deref().map(|form| &**form));
+        let form = form.as_deref().map(|form| &**form);
+        written += form.map_or(0, <[u8]>::len);
+        text.keep(&base, form);
     }
     lock().retain(|&other| other != tenant);
 }
