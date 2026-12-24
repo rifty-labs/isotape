@@ -41,12 +41,9 @@ pub const SIDES: &[Side] = &[
 /// The engine in `engine/client.ts`.
 const CLIENT: &str = "client";
 
-/// The version of Node, if a side runs in it. Fails if it is not built for the processor that the harness is
+/// The version of Node. Fails if it is not built for the processor that the harness is
 /// built for: a Mac translates the Intel build, which takes time, and the result would not show it.
-pub fn node() -> Result<Option<String>, String> {
-    if !SIDES.iter().any(|side| side.engine == CLIENT) {
-        return Ok(None);
-    }
+pub fn node() -> Result<String, String> {
     let needed = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "x64",
@@ -66,7 +63,7 @@ pub fn node() -> Result<Option<String>, String> {
              first in PATH"
         ));
     }
-    Ok(Some(version))
+    Ok(version)
 }
 
 /// How much is measured. The same for every side.
@@ -230,6 +227,8 @@ impl Engine {
                 let mut node = command("node");
                 node.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/client.ts"));
                 node.arg(programs.worker());
+                // Where `node` above has asked it: some tools pick the version of Node by the directory.
+                node.current_dir(env!("CARGO_MANIFEST_DIR"));
                 node
             }
             _ => {
