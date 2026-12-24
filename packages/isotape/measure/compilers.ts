@@ -124,34 +124,21 @@ for (const tenants of [1, 4].filter((count) => String(count) === PART)) {
   }
 }
 
-if (PART !== "guests") process.exit();
-console.log("\nA guest that makes new hot functions for ever, 2 s of wall time, heap far from full:");
-for (const [side, binary] of [["off", OFF], ["on", ON]] as const) {
-  for (let i = 0; i < 3; i++) {
-    const { pool, run } = open(binary, 1);
-    await run({ tenant: "a", code: "export default 1" });
-    await sleep(300);
-    const before = used();
-    const result = await run({ tenant: "a", code: compiles(0), limits: { cpuMs: 60_000, wallMs: 2000, heapMiB: 1024 } });
-    await sleep(50);
-    console.log(`| ${side} | ${result.status} ${"limit" in result ? result.limit : ""} | cpuMs ${result.status === "lost" ? "?" : result.usage.cpuMs.toFixed(0)} | all threads ${used() - before} |`);
-    await pool.close(true);
-  }
-}
-
+if (PART.startsWith("full")) {
 console.log("\nThe same with a heap that is almost full (64 MiB), how the runs ended:");
-for (const [side, binary] of [["off", OFF], ["on", ON]] as const) {
+for (const [side, binary] of ([["off", OFF], ["on", ON]] as const).filter(([side]) => PART === `full-${side}`)) {
   const { pool, run } = open(binary, 2);
   const ends = new Map<string, number>();
   let beside = 0;
-  for (let i = 0; i < (TRY ? 1 : 25); i++) {
-    for (let arrays = 196; arrays <= 218; arrays += 2) {
-      const result = await run({ tenant: "a", code: compiles(arrays), limits: { cpuMs: 60_000, wallMs: 500, heapMiB: 64 } });
+  for (let i = 0; i < (TRY ? 1 : 8); i++) {
+    for (let arrays = 216; arrays <= 246; arrays += 2) {
+      const result = await run({ tenant: "a", code: compiles(arrays), limits: { cpuMs: 60_000, wallMs: 1500, heapMiB: 64 } });
       const end = "limit" in result ? `limit ${result.limit}` : result.status;
       ends.set(end, (ends.get(end) ?? 0) + 1);
     }
     if ((await run({ tenant: "b", code: "export default 1" })).status === "ok") beside++;
   }
-  console.log(`| ${side} | ${[...ends].map(([end, count]) => `${end}: ${count}`).join(", ")} | another tenant beside it: ${beside} of 25 ok |`);
+  console.log(`| ${side} | ${[...ends].map(([end, count]) => `${end}: ${count}`).join(", ")} | another tenant beside it: ${beside} of 8 ok |`);
   await pool.close(true);
+}
 }
