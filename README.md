@@ -60,7 +60,7 @@ Four things to know:
   name two of them can both have, would put them in one process.
 - **Limits are always on.** With nothing set, a program gets 128 MiB for objects, 128 MiB for binary data,
   1 second of processor time and 10 seconds from its start. Too much binary data throws a `RangeError` inside
-  the program; reaching any of the other three ends the run.
+  the program, or gives −1 from WebAssembly's `memory.grow`; reaching any of the other three ends the run.
 - **The program starts with nothing.** It has the JavaScript language, `console`, timers and
   [a few basics](docs/api.md#what-a-program-finds). It has no files, no network, no `require`, and nothing of
   your service.
@@ -248,9 +248,9 @@ In both placements a program cannot:
 - run in your service's process;
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
   release) and the shared bytes you give it. The process around it can take more memory, and isotape
-  [does not bound that yet](docs/api.md#limits): for hostile code, give your service a memory limit of its own, such as
-  that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
-  service too;
+  [does not bound that yet](docs/api.md#limits): for hostile code, put one memory limit around your service and its worker
+  processes together, such as that of a container they run in. That protects the rest of the machine. If a worker process
+  fills it, the system can end your service too;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
@@ -279,8 +279,8 @@ What isotape does **not** protect against:
 
 Holes are found in V8 again and again, and Chrome gets the fix first. isotape takes V8 ready-built from the
 [`v8` crate](https://crates.io/crates/v8). We follow its newest version, but the V8 in it is behind Chrome: by weeks, and at
-times by months. Even for the same version of V8, Chrome has fixes that the newest crate does not. They are public by then.
-So expect that somebody knows a hole that is still open here.
+times by months. Even within one line of V8, such as 15.8, Chrome has fixes that the newest crate does not. They are public
+by then. So expect that somebody knows a hole that is still open here.
 
 That is why V8 is not the only barrier. Behind it stand two more:
 
@@ -305,7 +305,8 @@ Chrome.
 
 ## More
 
-Every option, default, error and edge: [`docs/api.md`](docs/api.md).
+Every option, default, error and edge: [`docs/api.md`](docs/api.md). How to report a hole in private:
+[`SECURITY.md`](SECURITY.md).
 
 The goal of the project is in [`GOAL.md`](GOAL.md), the state of the work in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), the rules for coding agents in [`AGENTS.md`](AGENTS.md). `prototype/`

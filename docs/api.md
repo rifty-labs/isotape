@@ -540,9 +540,9 @@ Whole numbers:
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
-  isotape does not bound this yet. If you run hostile code, give the service a memory limit of its own, such
-  as that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
-  service too, so let something start it again.
+  isotape does not bound this yet. If you run hostile code, put one memory limit around your service and its
+  worker processes together, such as that of a container they run in. That protects the rest of the machine. If a worker
+  process fills it, the system can end your service too, so let something start it again.
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`.
@@ -556,7 +556,7 @@ Whole numbers:
   see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
   576 inside one of V8's functions.
 - V8 also holds memory that is not counted, and isotape has no limit yet for the memory of a whole process. What is
-  said above about a memory limit for your service goes for this too.
+  said above about a memory limit around your service and its workers goes for this too.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
@@ -903,8 +903,8 @@ next `input`.
   [weaker](#macos) than on Linux. Also, code that has broken out of V8 can use up the memory of a Mac: it can hide it from
   the [last resort](#macos) there. On Linux a memory limit of your container stops that. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
-- **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** V8 always has
-  holes, also published ones that [isotape does not have the fix for yet](../README.md#when-v8-has-a-hole). It suits programs
+- **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** Holes are
+  found in V8 again and again, and [isotape gets the fixes later than Chrome](../README.md#when-v8-has-a-hole). It suits programs
   you would also run side by side in one process of your own: your own team's rules, or one customer per service instance.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,

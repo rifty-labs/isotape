@@ -33,9 +33,10 @@ A red test is not made to fit. It says that V8 behaves differently, and the comm
 A new crate often has the V8 of the one before, and a new V8 can take months: V8 15.2 was the newest on crates.io from
 1 August to 2 December 2026.
 
-**Also with the newest crate, and within the same version of V8, fixes are missing.** Chrome goes on mending a version after
-rusty_v8 has taken it. The crates of 2 and 8 December have V8 as it was on 7 November; on 24 December the branch it came from
-had fixes for dozens of published holes more (#151, which also says how to look again). The daily job does not see this.
+**Also with the newest crate, and within the same line of V8, such as 15.8, fixes are missing.** Chrome goes on mending a
+line after rusty_v8 has taken it, and only the last numbers of the version change. The crates of 2 and 8 December have V8 as
+it was on 7 November; on 24 December the branch it came from had fixes for dozens of published holes more (#151, which also
+says how to look again). The daily job does not see this.
 
 **Nobody has tried any of what follows.** It is what one can read in rusty_v8, and no promise that it works or how long it
 takes. [GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of
@@ -46,7 +47,7 @@ can use a V8 that we have built. There are three places to take the fix from:
 
 | From | Good | Bad |
 |---|---|---|
-| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same version of V8 with the fixes made for it since | it ends when Chrome stops mending that version |
+| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same line of V8, with the fixes made for it since | it ends when Chrome stops mending that line |
 | `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
 | one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
 
