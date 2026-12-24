@@ -541,7 +541,8 @@ Whole numbers:
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
   isotape does not bound this yet. If you run hostile code, give the service a memory limit of its own, such
-  as that of a container.
+  as that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
+  service too, so let something start it again.
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`.
@@ -554,8 +555,8 @@ Whole numbers:
   256 MiB, isotape replaces the process; for the runs in it
   see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
   576 inside one of V8's functions.
-- V8 also holds memory that is not counted, and isotape has no limit yet for the memory of a whole process. The memory
-  limit for your service, advised above for hostile code, covers this too.
+- V8 also holds memory that is not counted, and isotape has no limit yet for the memory of a whole process. What is
+  said above about a memory limit for your service goes for this too.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event

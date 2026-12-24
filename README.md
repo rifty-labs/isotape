@@ -245,11 +245,12 @@ Nothing else in your code changes between the two.
 
 In both placements a program cannot:
 
-- run in your service's process, or crash it;
+- run in your service's process;
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
   release) and the shared bytes you give it. The process around it can take more memory, and isotape
   [does not bound that yet](docs/api.md#limits): for hostile code, give your service a memory limit of its own, such as
-  that of a container;
+  that of a container. That protects the rest of the machine. If a worker process fills it, the system can end your
+  service too;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
