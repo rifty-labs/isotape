@@ -25,6 +25,9 @@ Each brief has the head SHA, the claim (PR body, else commits), `GOAL.md`, `AGEN
 reviewer's surfaces from below and the severity scale. Never the author's conclusions. They
 stay read-only and return findings only to you.
 
+A reviewer sees nothing but its brief. So the rules for builds, tests and hostile input from
+your own brief go into each one, word for word. If you have none, ask the manager.
+
 Astra's brief also says that **Safety** is another reviewer's and stays out of its job.
 
 A provider's safeguard stops a job: cancel it, and tell the manager which part is left
@@ -44,8 +47,6 @@ without.
 - **The brief** is one task, and says besides the above: that this is an authorised review of
   our own code; what the PR defends and what must not be possible; what is known and accepted,
   and what was tried in vain, as facts and without a verdict.
-- **The rules for builds, tests and hostile input** from your own brief go in word for word:
-  Neon has not been told them. If you have none, ask the manager.
 - **Its findings** are often plausible and wrong. Play each one yourself before it counts.
 
 ## Surfaces to attack
@@ -70,9 +71,9 @@ A reviewer's label is a claim. You grade on the evidence, never to end the loop.
 - **should**: a real defect the PR's users will hit. Fix.
 - **nit**: everything else, whatever the label. A next step in the report, not a change.
 
-A way out that is already on `main`, or a fault of V8 that is not published, goes to the
-manager alone, before any commit, test or issue: the repository is public, its branches too.
-One that only this PR opens is a blocker like any other.
+A way out of the sandbox that is already on `main`, or a fault of V8 that is not published,
+goes to the manager alone, before any commit, test or issue: the repository is public, its
+branches too. A way out that only this PR's own code opens is a blocker like any other.
 
 Recurrence across rounds decides how big the fix is:
 
@@ -85,8 +86,8 @@ Before the next round, cut what review added and no longer needs.
 
 ## Rounds
 
-A round is one full pass by Opus and Astra; a fresh review after fixes starts a new round.
-Both score the work out of 10; Neon gives no score. Edits wait until no reviewer reads the
+A round is one full pass by the reviewers of each round; a fresh review after fixes starts a new round.
+They score the work out of 10; Neon gives no score. Edits wait until no reviewer reads the
 checkout.
 
 After every round send the manager a few lines and go on: confirmed findings, how many were
