@@ -1,6 +1,6 @@
 ---
 name: isotape-review
-description: Outside review of a PR by Claude and Astra reviewers, and by Neon for hostile programs, limits and `unsafe`; this thread verifies, fixes and repeats until they are satisfied. Use when the manager or the author starts a review of a PR.
+description: Outside review of a PR by reviewers from different providers; this thread verifies, fixes and repeats until they are satisfied. Use when the manager or the author starts a review of a PR.
 ---
 
 # isotape-review
@@ -25,33 +25,35 @@ Each brief has the head SHA, the claim (PR body, else commits), `GOAL.md`, `AGEN
 reviewer's surfaces from below and the severity scale. Never the author's conclusions. They
 stay read-only and return findings only to you.
 
+Astra's brief also says that **Safety** is another reviewer's and stays out of its job.
+
 A provider's safeguard stops a job: cancel it, and tell the manager which part is left
-unread. That scope does not go to the same provider again in other words.
+unread. That part does not go to the same provider again in other words. The rest may, once,
+with the stopped part named as left out.
 
 ### Neon
 
 Astra's provider declines hostile programs, limits, a taken-over worker, `unsafe` and
-lifetimes, so Neon is the second reviewer for those. A PR that touches none of them goes
+lifetimes, so Neon is the second reviewer for **Safety**. A PR that touches nothing of it goes
 without.
 
-- **When.** Once per PR, beside the Opus of the round you expect to be the last. Again only if
-  its finding changed the code it read. A PR whose rounds are over still gets it before the
-  merge.
+- **When.** Once per PR, beside the Opus of the round you expect to be the last. A fix for
+  its finding starts a new round, and Neon reads again only if the fix changed the code it
+  read. A PR whose rounds are over still gets it before the merge.
 - **Where.** `role: review`, `isolation: worktree`.
 - **The brief** is one task, and says besides the above: that this is an authorised review of
-  our own code; what the PR defends and what must not be possible; what is known and accepted;
-  what was tried in vain. It asks for each `unsafe` block of the diff against its
-  `// SAFETY:` comment, and for `'shared-process'`: can one tenant make others wait, pay or
-  lose their run?
-- **The machine's rules** for builds, tests and hostile input go into the brief word for word:
-  Neon has not been told them.
+  our own code; what the PR defends and what must not be possible; what is known and accepted,
+  and what was tried in vain, as facts and without a verdict.
+- **The rules for builds, tests and hostile input** from your own brief go in word for word:
+  Neon has not been told them. If you have none, ask the manager.
 - **Its findings** are often plausible and wrong. Play each one yourself before it counts.
 
 ## Surfaces to attack
 
 1. **Safety.** Every `unsafe` block against its `// SAFETY:` comment; lifetimes of V8
    handles and isolates; which thread touches what; every byte read from the protocol or the
-   guest; what a hostile guest does to each limit.
+   guest; what a hostile guest does to each limit, and a worker it has taken over to the
+   service. In `'shared-process'`: can one tenant make others wait, pay or lose their run?
 2. **Speed.** The hot path the PR touches: copies, host round trips, deserializations,
    allocations, locks. A speed claim without before and after from one quiet machine is not
    a claim.
@@ -68,8 +70,9 @@ A reviewer's label is a claim. You grade on the evidence, never to end the loop.
 - **should**: a real defect the PR's users will hit. Fix.
 - **nit**: everything else, whatever the label. A next step in the report, not a change.
 
-A way out of the sandbox, or a fault of V8 that is not published, goes to the manager alone:
-the repository is public, its issues, commits and branches too.
+A way out that is already on `main`, or a fault of V8 that is not published, goes to the
+manager alone, before any commit, test or issue: the repository is public, its branches too.
+One that only this PR opens is a blocker like any other.
 
 Recurrence across rounds decides how big the fix is:
 
@@ -83,10 +86,13 @@ Before the next round, cut what review added and no longer needs.
 ## Rounds
 
 A round is one full pass by Opus and Astra; a fresh review after fixes starts a new round.
-Both score the work out of 10; Neon gives no score. Edits wait until no reviewer reads the checkout.
+Both score the work out of 10; Neon gives no score. Edits wait until no reviewer reads the
+checkout.
 
 After every round send the manager a few lines and go on: confirmed findings, how many were
 in your own fixes, a class that came back, CI, rounds you expect.
 
-Done when the latest pass of each reviewer raises no blocker or should you confirm, Neon has
-read what it takes, and CI is green on that head. Report the clean head SHA, the scores per round, and the nits left.
+Done when a round on the final head raises no blocker or should you confirm, Neon has read
+what it takes, and CI is green on that head. If a part stays unread because a reviewer was
+stopped or out of reach, say which: the manager decides on the merge. Report the clean head
+SHA, the scores per round, and the nits left.
