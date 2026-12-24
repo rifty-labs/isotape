@@ -85,9 +85,8 @@ const SMALL_MORE: usize = 64 * MIB;
 /// over. Only once in a process it is more, 17 of them, 952 bytes: that is when the list has outgrown the
 /// place V8 has for 16. So all together pass their bounds by 56 bytes for each thread, and that.
 ///
-/// What V8 does for an interrupt meanwhile, such as a collection, has another state and gets nothing. One
-/// thing has not: when V8 drops code of WebAssembly, it notes which of it is on this stack, a small block
-/// for each function, and gives them back at once.
+/// What V8 does for an interrupt meanwhile, such as a collection, has another state and gets nothing. Only
+/// dropping code of WebAssembly has not, and `--no-wasm-code-gc` keeps V8 from that.
 ///
 /// When the wait is over, the program is lost at the next block as before.
 const WAITER: usize = 64;
