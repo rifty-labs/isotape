@@ -19,7 +19,7 @@ use isotape_protocol::{
     SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
 };
 
-use isotape_sandbox::{Closed, close_inherited};
+use isotape_sandbox::{close_inherited, lock_down};
 
 use crate::calls::{Calls, Late};
 use crate::end::{end, exit, get_ready, say_lost};
@@ -109,9 +109,6 @@ impl Outlet for Line {
     }
 }
 
-/// [`isotape_sandbox::lock_down`], but for the program in `unlocked.rs`.
-pub type Lock = unsafe fn(Closed) -> Result<(), isotape_sandbox::Unavailable>;
-
 /// What the service wants the process for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum For {
@@ -135,7 +132,7 @@ impl For {
     }
 }
 
-pub fn serve(lock_down: Lock, whom: For) -> ! {
+pub fn serve(whom: For) -> ! {
     allow_reports();
     get_ready();
     std::panic::set_hook(Box::new(|panic| {
