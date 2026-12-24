@@ -3,7 +3,7 @@
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `WebAssembly`,
 resizable `ArrayBuffer`s and `Atomics.waitAsync` do not work yet; an error says so. Also not there yet: isotape does
-not watch how much memory a worker process keeps or how far it grows, and starts none ahead of time; and it keeps the
+not watch how much memory a worker process keeps or how far it grows; and it keeps the
 source texts of programs, but not their compiled form, so each run compiles its own. For a first look, read the
 [README](../README.md).
 
@@ -83,10 +83,12 @@ export interface IsotapeOptions {
   collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
   that a process has used, until you have released them and the last run that needs them has ended, so
   for a while the old and the new table if you replace one; the shared bytes that runs write to, up to
-  `byteLength` for each handle in each run, in whole memory pages; and the margin by which a
-  program can pass its [limits](#limits). An example: every run gets one handle of 64 MiB. Your service holds 64 MiB,
-  each of 64 processes a copy, together 4 GiB; and if 32 programs at once write all over it, that is 2 GiB
-  more, on top of the 8 GiB. isotape does not bound this: you choose what you share.
+  `byteLength` for each handle in each run, in whole memory pages; the margin by which a
+  program can pass its [limits](#limits); and all that a program which does not stop still holds after its run
+  has ended, shared bytes too, also released ones, for [15 seconds at most](#limits). An example: every run gets
+  one handle of 64 MiB. Your service holds 64 MiB, each of 64 processes a copy, together 4 GiB; and if 32 programs
+  at once write all over it, that is 2 GiB more, on top of the 8 GiB. isotape does not bound this: you choose what
+  you share.
   For prepared states see [there](#prepared-environment).
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
@@ -105,8 +107,23 @@ export interface IsotapeOptions {
   process of another tenant makes room for it.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
-  to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
+  to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
+- **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
+  wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
+  it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
+  process and the others wait for a start.
+  There is none before your first run. isotape starts one when the first runs in the process of each tenant have ended or
+  have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later at the
+  earliest.
+  Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
+  being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
+  there were no spare process. It costs them that time, never a place.
+  It counts toward `maxProcesses`: while as many tenants have a process, there is no spare one. When it ends in the last
+  place, a run that needs that place waits a moment until it is gone, and so do the runs behind that one in line.
+  It costs the memory of one idle worker process, and a start: if your service has pauses longer than `idleProcessMs`, each
+  time two processes start where one may do. It does not keep your service from ending, and ends with `close()`, or when no
+  run has begun for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
 - **`cacheDirectory`** saves the work of `prepare` across service starts. Whoever can write to that
   directory controls your worker processes, because V8 does not verify what is stored there. isotape
   refuses, with `ISOTAPE_CACHE_DIRECTORY_UNSAFE`, a directory that is not owned by the current user
@@ -151,8 +168,8 @@ promise. Changing them afterwards has no effect, also when the run is still wait
 connected.
 
 When `run` settles, the program has stopped: none of its code runs any more. The one exception is a
-program that V8 cannot stop, see [limits](#limits): it may stay busy until its process ends, 10 seconds later at the
-latest. It cannot call your functions any more, nor write output.
+program that V8 cannot stop, see [limits](#limits): it may stay busy until its process ends, 15 seconds after the
+stop at the latest. It cannot call your functions any more, nor write output.
 
 `tenant` is any non-empty string: an account id, a session id. Two calls with the same string say
 "these two may share a process". It has to be unique across your whole service: if agents are numbered
@@ -445,8 +462,15 @@ Whole numbers:
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
   operations, such as filling an enormous array, do not react. After one second the run reports its limit
-  all the same, and its process takes no new runs: the next ones go to a new process. The others in it have 10
-  seconds to finish; those that do not are `'lost'`. Until then the program may go on, but only inside its isolate.
+  all the same. Until its thread is back, the program may go on, but only inside its isolate, and a run that comes to
+  its process after that waits. If the thread is not back 5 seconds after the stop, or is known to be stuck before that,
+  the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds to finish;
+  those that do not are `'lost'`. So a stopped program can keep a processor and all its memory, with the
+  [shared bytes](#shared-bytes) it was given, for 15 seconds at most.
+- **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
+  another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
+  taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
+  `'shared-process'` nobody waits for such a thread, see [Placement](#placement).
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
@@ -765,8 +789,14 @@ next `input`.
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
-- In `'shared-process'` a [program that does not stop](#limits) costs others time: runs in the same process that have
-  not begun go back to the queue, and wait there for another turn of their tenant.
+- **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
+  its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
+  one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue, and wait
+  there for another turn of their tenant; one that three processes in a row hand back is rejected with
+  `ISOTAPE_WORKER_START_FAILED`. A tenant can do this again and again, and a program with a large full heap can
+  do it without meaning to. Each time costs the others the start of a process. If `maxProcesses`
+  is not larger than `maxRuns`, all places can be taken by old processes. Then all wait until one of them has ended, 10
+  seconds at most each time, and a tenant can repeat that too. With the default options there is always a place.
 - In `'shared-process'` one thread sends the [calls](#host-functions) of all programs that go on computing. It looks
   at them once a millisecond and waits for no program, so a tenant cannot keep back the calls of another. What it finds
   for a run is at most 64 KiB, and at most `hostCalls` calls.
@@ -806,7 +836,7 @@ export interface CloseOptions {
 }
 ```
 
-- **Start.** Processes start when needed. An idle worker process does not keep your service alive.
+- **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.

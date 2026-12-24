@@ -13,8 +13,10 @@ mod serve;
 use isotape_sandbox::{Closed, Unavailable};
 
 fn main() {
-    let shared = std::env::args().any(|argument| argument == "--shared-process");
-    serve::serve(lock_if_there_is_one, shared)
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let options: Vec<&str> = args.iter().map(String::as_str).collect();
+    let whom = serve::For::read(&options).expect("options that `isotape-worker serve` takes");
+    serve::serve(lock_if_there_is_one, whom)
 }
 
 /// Where isotape has a sandbox this takes it, and refuses to go on if it fails.
