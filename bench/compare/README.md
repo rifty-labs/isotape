@@ -51,9 +51,12 @@ Each file in `candidates/` is one of them, and all there is between it and the h
   line of the program that computes, that can be a part of the difference.
 - isolated-vm makes an isolate, a context and a script synchronously, as its example does. It has asynchronous ways,
   too, which leave the event loop more time.
-- A text seen before is compiled again by isotape and bare V8 for every run; isotape keeps only the text, for each
-  tenant. With isolated-vm and quickjs-wasi the harness hands in what the first run has compiled, to all tenants, so the
-  first program of a new tenant has it, too.
+- Every side can start a text seen before from what V8 or QuickJS compiled earlier. isotape keeps that when a tenant's
+  second run of the text in one process has ended, and only for this tenant. A process that has ended has taken it
+  along, and none is made while more than half of the process's heap is taken: with many tenants isotape compiles more
+  often. With isolated-vm and quickjs-wasi the harness hands in what the first run has compiled, to all tenants, so
+  the first program of a new tenant has it, too. The newest hints are from before isotape did this: in them it
+  compiled for every run, and so did bare V8.
 - Every program gets a fresh isolate, or the candidate's equal of one. Nothing of an earlier run is there.
 - Limits: 128 MiB for objects and 128 MiB for `ArrayBuffer`s. isolated-vm and quickjs-wasi have one number for both;
   they get 128 MiB.
@@ -118,7 +121,7 @@ not take them apart.
 
 | Line | Why |
 |---|---|
-| A small program, also before the endless loops start; with a prepared environment next to quickjs-wasi, the only other one that can | The input and the result cross to another process and back, and isotape compiles the program for every run; the others have compiled it before. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
+| A small program, also before the endless loops start; with a prepared environment next to quickjs-wasi, the only other one that can | The input and the result cross to another process and back, and in these hints isotape still compiled the program for every run; the others had compiled it before. That is not all of the difference: isolated-vm in a Node of its own crosses, too. An isolate made before it is needed is planned ([#68](https://github.com/rifty-labs/isotape/issues/68)) |
 | The first program of a new tenant | With `shared-process` the same as for the small program. By default a tenant gets a process of its own. One stands ready; whoever comes before the next one does waits for a start. A small process of isotape's starts them, one after another, and the service's event loop takes over their pipes. It is at work longer for that than with isolated-vm in the service, and its longest stop is longer than with quickjs-wasi, too: not taken apart |
 | Event loop at work, next to isolated-vm in a Node of its own | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it |
 | Longest stop of the event loop, next to isolated-vm in a Node of its own: the small program with `shared-process`, new tenants one right after another, and many tenants at once | Not taken apart |
