@@ -28,7 +28,8 @@ try() {
   image=$(docker build --quiet --build-arg BASE="$1" --build-arg NODE="$2" .)
   shift 3
   # shellcheck disable=SC2086
-  docker run --rm --init --network none ${LIMITS:-} -v "$packages:/packages:ro" -v "$PWD:/clean:ro" "$@" "$image" \
+  # On two processors: with many, the C library is through with its questions before the sandbox closes.
+  docker run --rm --init --network none --cpuset-cpus 0,1 ${LIMITS:-} -v "$packages:/packages:ro" -v "$PWD:/clean:ro" "$@" "$image" \
     node --test --test-reporter=spec "/clean/$test.test.ts"
 }
 

@@ -12,6 +12,12 @@ assert.equal(loop.limit, 'cpu', JSON.stringify(loop));
 const memory = await run('export default () => { const all = []; for (;;) all.push(new Array(1000).fill(all.length)); }');
 assert.equal(memory.limit, 'memory', JSON.stringify(memory));
 
+// Many at once. With more threads the C library asks the system other questions, and the sandbox has to know them all.
+const many = await Promise.all(
+  Array.from({ length: 24 }, (_, i) => run(`export default () => { const end = Date.now() + 300; while (Date.now() < end) 'x'.repeat(${i}); return ${i}; }`)),
+);
+assert.deepEqual(many.map((result) => result.value), [...many.keys()], JSON.stringify(many.find(({ status }) => status !== 'ok')));
+
 const way = "export default () => [].constructor.constructor('return [typeof process, typeof require]')()";
 const out = await run(way);
 assert.deepEqual(out.value, ['undefined', 'undefined']);
