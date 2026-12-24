@@ -140,7 +140,7 @@ export class Setup implements ChildOwner {
             ];
           case "process-memory":
             return [
-              "The process of the setup held too much memory, though the setup passed no limit of its own. " +
+              "The process of the setup held too much memory as a whole, and none of its `limits` is the reason. " +
                 "Let the setup do less at once.",
             ];
           case "cpu":

@@ -834,6 +834,23 @@ pub(crate) mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn the_last_words_need_no_more_stack_than_there_is() {
+        says_why_or_is_lost(
+            "run::tests::the_last_words_need_no_more_stack_than_there_is",
+            || engine::broken("", 0, "a check failed"),
+        );
+    }
+
+    /// The same for what V8 prints and does not hand to us.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nor_do_words_v8_prints() {
+        says_why_or_is_lost("run::tests::nor_do_words_v8_prints", || {
+            engine::printed(b"# Fatal error in a test, with a byte that is no text: \xff");
+        });
+    }
+
+    #[cfg(feature = "ptrcomp")]
+    fn says_why_or_is_lost(name: &str, fail: fn()) {
         thread_local! {
             static OURS: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
         }
@@ -843,24 +860,22 @@ pub(crate) mod tests {
                 std::thread::park();
             }
         }
-        fn die_with(stack_left: usize) {
+        fn fail_with(stack_left: usize, fail: fn()) {
             if sys::stack_left() < stack_left {
-                engine::die("a check failed");
+                return fail();
             }
-            die_with(black_box(stack_left));
+            fail_with(black_box(stack_left), fail);
             black_box(());
         }
-        if !is_alone_and_dies_by(
-            "run::tests::the_last_words_need_no_more_stack_than_there_is",
-            say_so,
-        ) {
+        if !is_alone_and_dies_by(name, say_so) {
             return;
         }
-        // The first that is heard keeps its locks: a process says this once.
-        for stack_left in (0..100_000).step_by(400) {
+        // The first that is heard keeps its locks: a process says this once. Below 6000 in small steps, because only
+        // few places on the way are bad ones to end at.
+        for stack_left in (0..6000).step_by(16).chain((6000..100_000).step_by(400)) {
             let hears = on_a_thread(move |running| {
                 OURS.set(Some(running.clone()));
-                die_with(stack_left);
+                fail_with(stack_left, fail);
             });
             match hears.recv().unwrap() {
                 "leaving" => assert_eq!(hears.recv(), Ok("ended"), "{stack_left}"),
@@ -882,9 +897,11 @@ pub(crate) mod tests {
             return;
         }
         let hears = on_a_thread(|running| {
-            malloc::holding(&running.control.memory, (512 << 20) - (128 << 10), || {
-                drop(RunIsolate::new(&Program::new(""), running.clone()));
-            });
+            let isolate =
+                malloc::holding(&running.control.memory, (512 << 20) - (128 << 10), || {
+                    RunIsolate::new(&Program::new(""), running.clone())
+                });
+            drop(isolate);
             running.outlet.worn_out();
         });
         assert_eq!(hears.recv(), Ok("worn out"));

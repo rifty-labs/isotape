@@ -64,7 +64,7 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, and this one had passed no limit of its own. */
+  /** `'process-memory'`: the programs of its process held too much together, and this one was chosen to stop. By itself that says nothing against it. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Names of your host functions that had not answered when your service was told of the limit. */
   readonly waitingFor: readonly string[];

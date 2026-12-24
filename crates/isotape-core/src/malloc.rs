@@ -903,8 +903,8 @@ mod tests {
         assert_eq!(cancelled.finish().unwrap().stopped, Some(Stop::Cancelled));
     }
 
-    /// The watchdog marks a program and stops it a moment later. Until then it can come to its end by itself, or be
-    /// lost, and says the same.
+    /// The watchdog marks a program and stops it a moment later. Until then it can come to its end by itself, be
+    /// lost, or find no room for an answer or on its heap, and says the same. Only you can stop it for another reason.
     #[test]
     fn a_program_that_goes_for_all_says_so_however_it_ends() {
         use std::time::Duration;
@@ -912,7 +912,7 @@ mod tests {
         use crate::control::{Control, GivenUp, Stop};
 
         // As above, without `TOTAL`.
-        let programs: Vec<Control> = (0..10)
+        let programs: Vec<Control> = (0..12)
             .map(|_| Control::new(Duration::MAX, Duration::MAX, Account::of(7)))
             .collect();
         for program in &programs {
@@ -921,13 +921,20 @@ mod tests {
         let running: Vec<&Account> = programs.iter().map(|program| &*program.memory).collect();
         stop_until_the_rest_fits(&running);
         let (go, stay): (Vec<_>, Vec<_>) = programs.iter().partition(|it| it.memory.is_over());
-        assert_eq!(go.len(), 2);
+        let [ends, is_lost, has_no_room, is_cancelled] = go[..] else {
+            panic!("{} go", go.len());
+        };
         let why = Some(Stop::Limit(Limit::ProcessMemory));
-        assert_eq!(go[0].finish().unwrap().stopped, why);
-        let GivenUp::Now(finish) = go[1].give_up() else {
+        assert_eq!(ends.finish().unwrap().stopped, why);
+        let GivenUp::Now(finish) = is_lost.give_up() else {
             panic!("it has ended");
         };
         assert_eq!(finish.stopped, why);
+        has_no_room.stop(Stop::Limit(Limit::Memory));
+        assert_eq!(has_no_room.finish().unwrap().stopped, why);
+        is_cancelled.stop(Stop::Cancelled);
+        let finish = is_cancelled.finish().unwrap();
+        assert_eq!(finish.stopped, Some(Stop::Cancelled));
         // V8 had no room for one that was within all bounds: its own heap is full.
         let GivenUp::Now(finish) = stay[0].give_up() else {
             panic!("it has ended");

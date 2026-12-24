@@ -333,7 +333,7 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, and this one had passed no limit of its own. */
+  /** `'process-memory'`: the programs of its process held too much together, and this one was chosen to stop. By itself that says nothing against it. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Names of your host functions that had not answered when your service was told of the limit. */
   readonly waitingFor: readonly string[];
@@ -388,7 +388,7 @@ export interface Usage {
 }
 ```
 
-Where to look first, without reading a message:
+Where to look first, without reading a message. The first line that fits counts:
 
 | `status` | Look at | Suggested answer to the customer |
 |---|---|---|
@@ -396,9 +396,8 @@ Where to look first, without reading a message:
 | `'error'`, `hostErrors` empty | the program | 422 with `error.message` |
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'` with `limit: 'process-memory'` | the programs of its process together, in `'shared-process'` those of all tenants: see below | 503 |
-| `'limit'`, `waitingFor` empty | the program | 422 with `limit` |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one had been called and had not answered | 504, and log `waitingFor` |
-| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it | 422 with `limit` |
+| any other `'limit'` | the program; with `'memory'` also whether an answer of yours was too large for it, and one [rare case](#limits) with WebAssembly that others cause | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -407,7 +406,7 @@ These are hints, not proof. A program can call your function with an argument it
 call open and wait for the time to run out. Do not bill anybody on them.
 
 - `'limit'` with `'process-memory'` blames nobody: the programs of a process share a [bound](#limits), they had passed
-  it together, and this one was stopped although it had passed none of its own. In `'shared-process'` that can be
+  it together, and this one was chosen to stop, for no limit of its own. In `'shared-process'` that can be
   another tenant's doing; in the default placement they were all this tenant's. A repeat may well succeed, if your
   functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
   `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.

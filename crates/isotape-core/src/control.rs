@@ -270,6 +270,11 @@ impl Control {
         if !matches!(state.phase, Phase::Running) {
             return false;
         }
+        // Whoever finds no room takes it for the program's own fault. Its account may have said before that it is not.
+        let why = match why {
+            Stop::Limit(Limit::Memory) => Stop::Limit(self.memory.limit().unwrap_or(Limit::Memory)),
+            why => why,
+        };
         // Before the start nobody watches it.
         let worked = state.started.map(|started| self.worked(started.clock));
         let worked = worked.unwrap_or_default();
