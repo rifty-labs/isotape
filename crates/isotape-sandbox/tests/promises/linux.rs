@@ -1595,6 +1595,8 @@ fn started(_: &[String]) {
         (libc::SYS_setresuid, [none; 6]),
         (libc::SYS_keyctl, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_bpf, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_quotactl, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_quotactl_fd, [none, 0, 0, 0, 0, 0]),
         // The attributes of a file by its name, as newer kernels change them.
         (463, [none, 0, 0, 0, 0, 0]),
         (466, [none, 0, 0, 0, 0, 0]),

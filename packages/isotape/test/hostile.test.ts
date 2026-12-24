@@ -85,6 +85,13 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.ok(calls <= 5, `${calls} calls`);
 });
 
+test("a process that closes its input is ended at once", time, async (t) => {
+  const result = await open(t, "closes its input")();
+  assert.ok(result.status === "lost" && result.alone);
+  // And not for being late.
+  assert.match(result.reason, /^The worker process ended with signal SIGKILL\./);
+});
+
 test("endless text on the error output", time, async (t) => {
   const result = await open(t, "noise")();
   assert.ok(result.status === "lost");

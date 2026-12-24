@@ -6,6 +6,8 @@ import { signalIfThere, until, workers } from "./processes.ts";
 export class Start {
   /** Undefined until the starter has said it. */
   asked: Asked | undefined;
+  /** How many have arrived. */
+  pipes = 0;
   /** How often the service gave the order to kill it. */
   kills = 0;
   exit: { readonly code: number | null; readonly signal: string | null } | undefined;
@@ -33,7 +35,10 @@ Starter.prototype.start = function (whom, asker) {
   const seen = new Start();
   for (const listener of [...listeners]) listener(seen);
   const heard: Asker = {
-    piped: (name, pipe) => asker.piped(name, pipe),
+    piped: (name, pipe) => {
+      seen.pipes++;
+      asker.piped(name, pipe);
+    },
     ended: (code, signal) => {
       seen.exit = { code, signal };
       asker.ended(code, signal);
