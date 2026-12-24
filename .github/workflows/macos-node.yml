@@ -19,6 +19,12 @@ on:
   push:
     branches: [main]
     paths: *paths
+  # By macos-newest.yml.
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -35,7 +41,7 @@ env:
 jobs:
   test:
     # The oldest that isotape accepts.
-    runs-on: macos-15
+    runs-on: ${{ inputs.os || 'macos-15' }}
     timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: 0

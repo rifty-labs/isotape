@@ -11,6 +11,14 @@
 ;
 ; Found by running V8 and the worker's tests under a profile that allows nothing, on macOS 15, 26
 ; and 27, and adding what they cannot do without.
+;
+; When an honest worker ends for a call that is not here:
+; 1. Take the name of the call from `target` in the log of macOS. The line on stderr has the command, and can
+;    itself name the wrong call.
+; 2. Look what an owned process could do with it. Add it with a reason, or refuse it without the signal as
+;    `socket` is, if the library does well with an error.
+; 3. A name that older versions do not know goes into `(when (defined? 'name) ...)`.
+; 4. Add a test that makes the call, and the number of a system call to `OPEN` in `tests/promises/macos.rs`.
 
 (version 1)
 (deny default)

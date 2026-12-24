@@ -780,9 +780,8 @@ next `input`.
 macOS is the weaker one of the two platforms. The sandbox refuses the same things as on Linux: files,
 network, new programs, reading or signalling other processes. It is weaker in these points:
 
-- Apple calls the interface deprecated and does not document it. A new version of macOS may break it.
-  At each start of a worker process isotape tries out that files and sockets are refused, and does not run
-  if they are not. It does not try every rule. macOS 15.8 is the oldest version it accepts.
+- Apple calls the interface deprecated and does not document it. A new version of macOS may break it: see
+  [versions of macOS](#versions-of-macos).
 - It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
   rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
 - If a program has broken out of V8 *and* your service dies, or the thread of Node its `Isotape` is in ends, the
@@ -795,6 +794,27 @@ network, new programs, reading or signalling other processes. It is weaker in th
 
 As on Linux, a program that has broken out of V8 can run machine code of its own, use processor time and
 memory, and learn whether a process with a given number exists.
+
+#### Versions of macOS
+
+macOS 15.8 is the oldest version isotape accepts. The tests of the sandbox and of the worker process run on
+macOS 15, 26 and 27, as GitHub offers them. The rest of the tests run on 15 for every change, and on 27 once a
+week, because a system can change while isotape does not.
+
+A newer version is not refused. At each start of a worker process isotape tries out that files and sockets are
+refused and that threads work, and `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not. It does not try every
+rule. A call that a new version of the system makes only later, for example for a large piece of memory, still
+ends the worker process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of
+V8 looks the same. `reason` then has `the sandbox forbids`, the call, and a command such as this one:
+
+```sh
+sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
+```
+
+4711 is the number of the process. macOS tells it of a forbidden call, but not which of its threads made it, so the call in
+`reason` can be the wrong one. The log of macOS has the right one, behind `"target"`. Only an administrator can
+read that log, so isotape does not do it for you. If this happens with programs you trust, please open an
+[issue](https://github.com/rifty-labs/isotape/issues) with the `"target"` and your version of macOS.
 
 ## Life cycle
 
