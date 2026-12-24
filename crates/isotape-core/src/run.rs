@@ -86,9 +86,10 @@ pub trait Outlet: Send + Sync + 'static {
     /// hold the lock of `malloc` too: do not allocate before that, and have the thread ready.
     fn leaving(&self);
 
-    /// The last call but for [`leaving`](Self::leaving). `body` is a complete message `ended`. None
-    /// of the program runs any more, or it did not stop within [`STOP_GRACE`](crate::STOP_GRACE).
-    /// Its share of the heap may be given to the next run.
+    /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
+    /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
+    /// and [`call`](Self::call) and [`waits`](Self::waits) from its thread: ignore these two. Its share
+    /// of the heap may be given to the next run.
     fn ended(&self, body: Vec<u8>);
 
     /// The input or an answer is not what the protocol says. That is a bug in the service, not of
