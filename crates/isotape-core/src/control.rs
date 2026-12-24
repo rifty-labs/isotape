@@ -12,7 +12,7 @@ use crate::counts;
 use crate::heap::Hold;
 use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
-use crate::program::{Answer, Program};
+use crate::program::{Answered, Program};
 use crate::sys::ThreadClock;
 use crate::watchdog;
 
@@ -84,6 +84,7 @@ pub(crate) struct Control {
     /// What V8 holds for the run outside its heap.
     pub(crate) memory: Arc<Account>,
     grace: Grace,
+    accepted: Instant,
     worked: Worked,
     state: Mutex<State>,
     /// An answer came, or the order to stop.
@@ -101,7 +102,16 @@ struct State {
     thrown: Option<GuestError>,
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
-    answers: VecDeque<(u32, Answer)>,
+    answers: VecDeque<Answered>,
+}
+
+/// `wall` and `cpu` are 0 if no guest code has run.
+#[derive(Default)]
+struct Times {
+    /// From when the run was accepted to when guest code began to run, if it did.
+    waited: Duration,
+    wall: Duration,
+    cpu: Duration,
 }
 
 /// When guest code began to run, by both clocks.
@@ -168,8 +178,9 @@ pub(crate) struct Finish {
     pub(crate) stopped: Option<Stop>,
     /// What left a job, if nothing stopped the run.
     pub(crate) thrown: Option<GuestError>,
-    /// `None` if no guest code has run.
-    pub(crate) usage: Option<Usage>,
+    /// Whether guest code has run.
+    pub(crate) has_begun: bool,
+    pub(crate) usage: Usage,
 }
 
 impl Finish {
@@ -190,6 +201,15 @@ pub(crate) enum Look {
     Finished,
 }
 
+/// Why [`Control::finish`] has nothing to say: the end of the run was said before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// The thread was still awaited, and now it is back.
+    Back,
+    /// It was given up, and the process is about to end.
+    Lost,
+}
+
 /// What [`Control::give_up`] found.
 pub(crate) enum GivenUp {
     /// The thread is back, or was given up before.
@@ -201,7 +221,7 @@ pub(crate) enum GivenUp {
 
 /// Why [`Control::wait`] returned.
 pub(crate) enum News {
-    Answers(VecDeque<(u32, Answer)>),
+    Answers(VecDeque<Answered>),
     /// The time it was given has come.
     Due,
     Stopped,
@@ -222,6 +242,7 @@ impl Control {
             cpu_time: cpu_time.min(NEVER),
             memory: Arc::new(memory),
             grace: Grace::USUAL,
+            accepted: Instant::now(),
             worked: Worked::default(),
             state: Mutex::default(),
             news,
@@ -390,33 +411,40 @@ impl Control {
         (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
 
-    /// Ends the run, on its own thread. From here on nothing can stop it. `None` if its end was said
-    /// before, because the thread is late or was given up.
-    pub(crate) fn finish(&self) -> Option<Finish> {
+    fn times(&self, state: &State) -> Times {
+        let Some(started) = state.started else {
+            return Times {
+                waited: self.accepted.elapsed(),
+                ..Times::default()
+            };
+        };
+        Times {
+            waited: started.at - self.accepted,
+            wall: started.wall(),
+            cpu: started.cpu(),
+        }
+    }
+
+    /// Ends the run, on its own thread. From here on nothing can stop it.
+    pub(crate) fn finish(&self) -> Result<Finish, Late> {
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
         let mut state = self.lock();
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match (std::mem::replace(&mut state.phase, Phase::Finished), usage) {
-            (Phase::Finished, _) => return None,
-            (Phase::Overdue(_, hold), _) => {
+        let times = self.times(&state);
+        let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
+            Phase::Finished => return Err(Late::Lost),
+            Phase::Overdue(_, hold) => {
                 _hold = hold;
-                return None;
+                return Err(Late::Back);
             }
-            (Phase::Stopped { why, .. }, _) => Some(why),
+            Phase::Stopped { why, .. } => Some(why),
             // The watchdog was not quick enough.
-            (Phase::Running, _) if let Some(limit) = self.memory.limit() => {
-                Some(Stop::Limit(limit))
-            }
-            (Phase::Running, Some((wall, _))) if wall >= self.wall_time => {
-                Some(Stop::Limit(Limit::Wall))
-            }
-            (Phase::Running, Some((_, cpu))) if cpu >= self.cpu_time => {
-                Some(Stop::Limit(Limit::Cpu))
-            }
-            (Phase::Running, _) => None,
+            Phase::Running if let Some(limit) = self.memory.limit() => Some(Stop::Limit(limit)),
+            Phase::Running if times.wall >= self.wall_time => Some(Stop::Limit(Limit::Wall)),
+            Phase::Running if times.cpu >= self.cpu_time => Some(Stop::Limit(Limit::Cpu)),
+            Phase::Running => None,
         };
-        Some(state.finish(stopped, usage))
+        Ok(state.finish(stopped, times))
     }
 
     /// The end of a run that was stopped and whose thread is still busy. `None` if it is back. Keeps
@@ -426,8 +454,8 @@ impl Control {
         let Phase::Stopped { why, told } = state.phase else {
             return None;
         };
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let finish = state.finish(Some(why), usage);
+        let times = self.times(&state);
+        let finish = state.finish(Some(why), times);
         state.phase = Phase::Overdue(told, hold);
         Some(finish)
     }
@@ -435,7 +463,7 @@ impl Control {
     /// Ends a run whose thread will not.
     pub(crate) fn give_up(&self) -> GivenUp {
         let mut state = self.lock();
-        let usage = state.started.map(|started| (started.wall(), started.cpu()));
+        let times = self.times(&state);
         let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
             Phase::Finished => return GivenUp::Finished,
             Phase::Overdue(_, hold) => return GivenUp::Overdue(hold),
@@ -444,11 +472,11 @@ impl Control {
             Phase::Running => Stop::Limit(self.memory.limit().unwrap_or(Limit::Memory)),
         };
         self.is_stopped.store(true, Ordering::Relaxed);
-        GivenUp::Now(state.finish(Some(stopped), usage))
+        GivenUp::Now(state.finish(Some(stopped), times))
     }
 
     /// Gives the program what host functions answered. Dropped if the run is over.
-    pub(crate) fn answer(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
+    pub(crate) fn answer(&self, answers: impl IntoIterator<Item = Answered>) {
         let mut state = self.lock();
         if matches!(state.phase, Phase::Running) {
             state.answers.extend(answers);
@@ -488,7 +516,7 @@ impl Control {
 }
 
 impl State {
-    fn finish(&mut self, stopped: Option<Stop>, usage: Option<(Duration, Duration)>) -> Finish {
+    fn finish(&mut self, stopped: Option<Stop>, times: Times) -> Finish {
         self.phase = Phase::Finished;
         // They may be large, and nobody takes them any more.
         self.answers = VecDeque::new();
@@ -497,10 +525,12 @@ impl State {
         Finish {
             stopped,
             thrown,
-            usage: usage.map(|(wall, cpu)| Usage {
-                wall_ms: ms(wall),
-                cpu_ms: ms(cpu),
-            }),
+            has_begun: self.started.is_some(),
+            usage: Usage {
+                waited_ms: ms(times.waited),
+                wall_ms: ms(times.wall),
+                cpu_ms: ms(times.cpu),
+            },
         }
     }
 }
@@ -508,6 +538,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::Answer;
 
     fn endless() -> Control {
         Control::new(Duration::MAX, Duration::MAX, Account::default())
@@ -604,7 +635,7 @@ mod tests {
     fn a_run_ends_once() {
         let control = endless();
         assert!(matches!(control.give_up(), GivenUp::Now(_)));
-        assert!(control.finish().is_none());
+        assert!(matches!(control.finish(), Err(Late::Lost)));
         assert!(matches!(control.give_up(), GivenUp::Finished));
     }
 
@@ -651,7 +682,7 @@ mod tests {
         assert!(matches!(control.look(after + LOST_AFTER), Look::Stuck));
         assert!(matches!(control.give_up(), GivenUp::Overdue(_)));
         assert!(matches!(control.look(after + LOST_AFTER), Look::Finished));
-        assert!(control.finish().is_none());
+        assert!(matches!(control.finish(), Err(Late::Lost)));
     }
 
     #[test]
@@ -659,7 +690,7 @@ mod tests {
         let control = started(Grace::USUAL);
         control.stop(Stop::Cancelled);
         assert!(control.overdue(Hold::new()).is_some());
-        assert!(control.finish().is_none());
+        assert!(matches!(control.finish(), Err(Late::Back)));
         let late = Instant::now() + LOST_AFTER;
         assert!(matches!(control.look(late), Look::Finished));
         assert!(matches!(control.give_up(), GivenUp::Finished));
@@ -696,11 +727,16 @@ mod tests {
     fn stopping_and_answers_end_a_wait() {
         let control = endless();
         std::thread::scope(|threads| {
-            threads.spawn(|| control.answer([(7, Answer::Failed)]));
+            let answer = Answered {
+                call: 7,
+                answer: Answer::Failed,
+                bytes: 0,
+            };
+            threads.spawn(|| control.answer([answer]));
             let News::Answers(answers) = control.wait(None) else {
                 panic!("no answers");
             };
-            assert_eq!(answers[0].0, 7);
+            assert_eq!(answers[0].call, 7);
             threads.spawn(|| control.stop(Stop::Cancelled));
             assert!(matches!(control.wait(None), News::Stopped));
         });

@@ -10,7 +10,7 @@ use common::{
 use isotape_protocol::{
     Answer, Code, EncodeError, Ended, ErrorText, Header, Kind, Limit, Outcome, Session,
     SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames, write_call, write_hello,
-    write_unavailable,
+    write_taken, write_unavailable, write_worn_out,
 };
 use serde_json::{Value as Json, json};
 use vectors::{hex, list, model, vectors};
@@ -215,18 +215,29 @@ fn write(message: &Json) -> Vec<u8> {
                 "not-begun" => Ended::other(to, Outcome::NotBegun),
                 other => panic!("{other} is no outcome"),
             };
+            let ended = match message["stays"].as_bool() {
+                Some(true) => ended.staying(),
+                _ => ended,
+            };
             ended.finish(
                 &hex(&str(&message["stdout"])),
                 &hex(&str(&message["stderr"])),
                 message["truncated"].as_bool().unwrap(),
                 Usage {
+                    waited_ms: message["waitedMs"].as_f64().unwrap(),
                     wall_ms: message["wallMs"].as_f64().unwrap(),
                     cpu_ms: message["cpuMs"].as_f64().unwrap(),
                 },
             );
             body
         }
-        "leaving" | "worn-out" => Vec::new(),
+        "worn-out" => write_worn_out(message["tenant"].as_u64().unwrap() as u32),
+        "leaving" | "back" => Vec::new(),
+        "taken" => {
+            let mut body = Vec::new();
+            write_taken(&mut body, u32(&message["bytes"]));
+            body
+        }
         other => panic!("{other} does not go to the service"),
     }
 }
@@ -270,6 +281,7 @@ fn error_texts_are_cut_between_characters() {
             code: Code::None,
         });
         let usage = Usage {
+            waited_ms: f64::NEG_INFINITY,
             wall_ms: f64::NAN,
             cpu_ms: -1.0,
         };
@@ -283,7 +295,7 @@ fn error_texts_are_cut_between_characters() {
     assert_eq!(body(&(a(8191) + "😀"))[..5], [1, 0, 0xfe, 0x7f, b'a']);
     assert_eq!(body(&(a(8190) + "😀"))[..7], [1, 0, 0x81, 0x80, 1, 0, b'a']);
     assert!(
-        body("").ends_with(&[0; 16]),
+        body("").ends_with(&[0; 24]),
         "a time is never NaN or below 0"
     );
 }

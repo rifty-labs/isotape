@@ -6,6 +6,7 @@ use std::sync::Arc;
 use isotape_protocol::{Outcome, PREPARE_OUTPUT_BYTES};
 
 use crate::control::{Control, Finish, Grace};
+use crate::heap::{Held, Room};
 use crate::isolate::{self, RunIsolate};
 use crate::kept_text::KeptText;
 use crate::limits::Limits;
@@ -69,7 +70,14 @@ impl Setup {
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
     let account = Account::default();
-    let running = Running::accept(&setup.limits, account, true, outlet, Grace::USUAL)?;
+    let running = Running::accept(
+        &setup.limits,
+        Held::default(),
+        account,
+        true,
+        outlet,
+        Grace::USUAL,
+    )?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(&setup, &running)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -98,8 +106,12 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         return;
     };
     let ended = isolate::guarded(running, || {
-        let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone());
-        let ended = evaluate(&mut isolate.isolate, setup, running);
+        let room = Room::make(&share);
+        let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone(), share.clone());
+        let ended = evaluate(&mut isolate.isolate, setup, running, |isolate| {
+            drop(room);
+            share.run(isolate);
+        });
         (isolate, ended)
     });
     let (mut isolate, ended) = ended;
@@ -156,6 +168,10 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     std::mem::forget(share);
 }
 
+/// What the objects of a state can have at most, see [`cannot_be_stored`].
+pub(crate) const MOST_IN_OBJECTS: usize = MOST / 2;
+const MOST: usize = 1008 * 1024 * 1024;
+
 /// V8 writes a state into a buffer that doubles when it is full, and its allocator ends the process
 /// without a word when asked for 2 GiB at once. So a state has to stay below 1 GiB. An object can take
 /// about twice as much there as on the heap; the few MiB below that are for V8's own.
@@ -166,7 +182,6 @@ fn cannot_be_stored(isolate: &mut RunIsolate) -> Option<Left> {
 }
 
 fn is_too_large(isolate: &mut RunIsolate) -> Option<Left> {
-    const MOST: usize = 1008 * 1024 * 1024;
     let size = |isolate: &mut RunIsolate| {
         isolate.used_heap_bytes().saturating_mul(2) + isolate.array_buffer_bytes()
     };
@@ -184,11 +199,13 @@ fn is_too_large(isolate: &mut RunIsolate) -> Option<Left> {
     })
 }
 
-/// Runs the setup. `None` if its end was said meanwhile, because the thread was late.
+/// Runs the setup. `None` if its end was said meanwhile, because the thread was late. `is_made`: V8 has all it
+/// starts from.
 fn evaluate(
     isolate: &mut v8::Isolate,
     setup: &Setup,
     running: &Arc<Running>,
+    is_made: impl FnOnce(&v8::Isolate),
 ) -> Option<(Finish, Left)> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
@@ -198,6 +215,7 @@ fn evaluate(
     let context = counts::context(scope);
     // Programs find it at index 0.
     scope.add_context(context);
+    is_made(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     let added_late = wasm::prepare_snapshot(scope)
         .and_then(|()| ops::install(scope))
@@ -207,7 +225,7 @@ fn evaluate(
 
     let nothing = Left::State;
     let Some(started) = control.attach(handle) else {
-        return Some((control.finish()?, nothing));
+        return Some((control.finish().ok()?, nothing));
     };
     watchdog::add(running, started);
     // It shares its process with nobody, so its clocks need not be coarse.
@@ -268,7 +286,8 @@ mod tests {
                 array_buffer_bytes: 1010 << 20,
                 ..Limits::default()
             };
-            let mut isolate = RunIsolate::for_setup(&limits, running.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::for_setup(&limits, running.clone(), share);
             {
                 v8::scope!(let scope, &mut isolate.isolate);
                 let context = counts::context(scope);
@@ -285,7 +304,7 @@ mod tests {
                 malloc::without_room(&running.control.memory, || cannot_be_stored(&mut isolate));
             isolate.abandon();
             if matches!(left, Some(Left::CannotBeKept(_))) {
-                running.outlet.worn_out();
+                running.outlet.worn_out(0);
             }
         });
         assert_eq!(hears.recv(), Ok("worn out"));

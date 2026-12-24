@@ -65,9 +65,11 @@ nobody has written to costs next to nothing.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code |
 | 20 | `leaving` | 0 | |
-| 21 | `worn-out` | 0 | |
+| 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
+| 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts |
+| 23 | `back` | run | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -85,11 +87,15 @@ string, or `2` and a double. The outcomes:
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
-sends more. Greeting and version keep their place in every future version, so that two releases that
+sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
+and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
 If `hello` does not come within about 30 seconds of its start, the
-service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
+does so after about 5 seconds, and the runs go to a process started for them. They do that only if it never said `hello`:
+what comes after that, also `unavailable`, may come from a program that owns the process. Both times count from when the starter
+says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
@@ -109,25 +115,33 @@ lost a program waits with its line and never sends `leaving`. It still ends 10 s
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
 it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
-until `ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+until `ended` has arrived and the answers under way to the run are written, and lets runs wait that do not fit. In the worker a share comes back when the isolate
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
-the order of the `start` messages, so a run waits only for runs that had ended before its own `start` was read. A
-`cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
+the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
+own. A long `start` can be overtaken on its way, so those can also be runs that were sent later. Mostly they have ended
+by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
+state also waits for what the pages of that state waste. Neither is known to the service, so a run can wait until the
+last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
+the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
 ends loudly.
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
-limit. Mostly its thread comes back: V8 was collecting garbage, or the machine was busy. Until then no run begins
-whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
+limit, and says that the thread goes on. Mostly it comes back: V8 was collecting garbage, or the machine was busy. Then
+the worker says `back`, with the id of the run. Until then no run begins whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
 seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
 it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
-it and ends it as "not begun". The service gives a run to another process then, and rejects it with
-`ISOTAPE_WORKER_START_FAILED` if that was the third in a row. The service
+it and ends it as "not begun", and the service gives it to another process, which nobody notices. After the second
+time that is a process that is given nothing else, so the service takes a third for a mistake. The service
 ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
+For a thread that is lost `back` never comes. Until `back`, or until the process has ended, the service counts the
+program toward `maxRunsPerTenant` of its tenant. A process that says neither `back` nor `leaving` within 10 seconds of
+such an `ended` is late. One that says `leaving` is late 10 seconds after that or 15 after the `ended`, whichever comes first. By default the
+service looks once a second. It ends a process that is still late when it looks again, half a second later or more: normally within 2 seconds.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
@@ -145,13 +159,23 @@ that WebAssembly modules define, the code V8 makes for calls from WebAssembly to
 Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost,
 and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
-for no more. The service ends the process as soon as nothing is left in it. If others need its place, the
-service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost
-later, `leaving` still comes, and the 10 seconds begin then, if they have not begun already.
+for no more. The service ends the process as soon as nothing is left in it. If a program is lost
+later, `leaving` still comes, and the 10 seconds begin then.
+
+`worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
+of them together. It may have no program there any more, and the last bit may be another one's. Where the process is for all
+tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
+
+**Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants with runs in a
+process at a time have different ones. The worker adds up by it what a tenant's programs hold and what they have left. The
+service makes it from the tenant's name and a key that it chooses when it starts, 32 bits in all: so it needs no list of all
+that ever came, and a name says nothing about the number. Two names can give the same
+number, though hardly ever. If both tenants are in a process at a time, the second one gets the next free number there. So,
+just as rarely, a tenant has another number in another process, or when it has been away.
 
 **Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
-has read its `ended`, even if an answer to it is still being written: the worker drops what comes for a run that has
-ended. The id comes again only after some four billion runs in this process, long after such an answer. A service that
+has read its `ended`, and `back` if that is to come, even if an answer to it is still being written: the worker drops what
+comes for a run that has ended. The id comes again only after some four billion runs in this process, long after such an answer. A service that
 uses ids again sooner first has to write to its end what is still on its way to the old run, answers and a `cancel`. Else
 the `cancel` stops the new run, and an answer reaches it or, if it has no such call, ends the process with `unknown-call`.
 
@@ -165,11 +189,12 @@ read.
 program may have been there. The worker ends loudly if a `prepare` comes after anything but `hello`, or anything
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
-**A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape, for V8, how it was built and its flags, and for the native functions a state can refer to; and two numbers
-of 8 bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+**A state** is 48 bytes of isotape's, then V8's. The 48 are the 8 bytes `isotape\0`; 8 that stand for the version
+of isotape and of this format, for V8, how it was built and its flags, and for the native functions a state can refer to; and four
+numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, and the addresses
+that takes. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
-bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
+bytes or gives them out. The 48 bytes find a mistake, such as a worker that was replaced while the service ran. They
 are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
@@ -180,6 +205,14 @@ are no protection.
 - A message that names an object goes after the one that brought it.
 - `release` goes after every message that names the object.
 
+**Answers wait in the service.** The worker reads on whatever its programs do, and a program that computes takes no
+answers. No limit of the run counts those that wait beside it, and in a shared process they would take the memory of all
+tenants. So the service sends a run no more answers while 4 MiB of them were sent and not `taken`; the last one may go
+beyond. The rest wait in the order the host functions finished, and a call whose answer waits is still in flight. The
+worker says `taken` once a program was given 2 MiB, so a run whose answers have less than that in all never causes this message. What it has not
+said is always less than the window: the next answer never waits for a word that does not come. The window is each run's
+own, and nobody else waits for it. When the run is cancelled or has ended, what waits is dropped.
+
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
 Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
 What waits before that can still be overtaken.
@@ -188,11 +221,11 @@ What each side holds the other to, before it acts on a message:
 
 | The service (`Session` in `session.ts`) | |
 |---|---|
-| `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole |
+| `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole; for `back`, of none whose thread went on |
 | `unknown-call` | the run was not given that function |
-| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
+| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -472,7 +505,9 @@ On top of that:
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
 - **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
   that goes along. Both only up to 4096 bytes.
-- **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
+- **An answer that waits in the service** is copied once more if the buffer it was written into is more than an eighth
+  longer: a small one, which shares its buffer with others, and a large one whose buffer grew beyond it.
+- **A state**, in the setup's process: V8's own bytes → one buffer with the 48 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
   for each isolate.
@@ -493,7 +528,7 @@ writing a value, a `call` or an `ended` into a buffer with room allocates nothin
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
-A run without host calls is one message each way, a host call one each way. A call whose run has ended gets no answer.
+A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.
 A tenant's first run of a text in a process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program

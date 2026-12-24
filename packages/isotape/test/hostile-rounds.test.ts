@@ -149,7 +149,12 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
         if (!isRight) wrong.push(`${token} gets the error ${name}: ${message}, ${code}, ${stack}`);
       }
       if (result.status === "cancelled" && !controller.signal.aborted) wrong.push(`${token} was not cancelled by anybody`);
-      if (result.status === "lost" && !/^[\x20-\x7e]{1,500}$/.test(result.reason)) wrong.push(`${token}: odd reason`);
+      if (result.status === "lost") {
+        // What isotape says, and behind it the line of the worker, which may be as long as docs/api.md says for `reason`.
+        const [, ours = "", its = ""] = /^(.*?)(?: Its last line: (.*))?$/s.exec(result.reason)!;
+        const isRight = /^[\x20-\x7e]{1,500}$/.test(ours) && /^[\x20-\x7e]{0,300}$/.test(its);
+        if (!isRight) wrong.push(`${token}: odd reason: ${JSON.stringify(result.reason.slice(0, 2000))}`);
+      }
       const { stdout, stderr } = result.output;
       const hasOutput = result.status !== "lost" && result.status !== "cancelled";
       if ((hasOutput || stdout + stderr !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {
@@ -192,7 +197,8 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     await sleep(50);
     if (wrong.length > 0) return;
     if (!isDeepStrictEqual(before, [open, counts.calls, pool.state.processes.size])) continue;
-    const isDone = ({ idle, isReady, state }: WorkerProcess) => idle && isReady && !state.wasEnded;
+    // One with a program that did not stop has an end too: until then that program has a place of its tenant.
+    const isDone = ({ idle, isReady, state }: WorkerProcess) => idle && isReady && !state.wasEnded && state.staying.size === 0;
     if (open > 0 && [...pool.state.processes].every(isDone)) throw new Error(`${open} runs do not end, and no process has them`);
     const later = performance.now() + 60_000;
     for (const process of [...pool.state.processes]) {
@@ -208,7 +214,9 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   await pool.close(false);
 }
 
-test("a worker taken over reaches no other run, and none stays open", limit(120_000), async (t) => {
+// Nearly all of its work is done in the workers. Each is a Node of its own, and most runs cost one. It takes up to 95
+// seconds in CI. The limit is for a hang.
+test("a worker taken over reaches no other run, and none stays open", limit(300_000), async (t) => {
   const { ISOTAPE_SEED } = process.env;
   const { count } = cases(12);
   const seen = watchSteps(t);

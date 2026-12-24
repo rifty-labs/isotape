@@ -6,7 +6,9 @@ use std::time::Duration;
 use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
+use crate::heap::{self, Claim, Held};
 use crate::limits::Limits;
+use crate::malloc::Account;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
@@ -27,15 +29,19 @@ pub struct Snapshot {
     state: Arc<Vec<u8>>,
 }
 
-/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as two numbers
+/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as four numbers
 /// of 8 bytes. V8 wants its own part aligned, so this is a multiple of 16.
-const HEAD: usize = 32;
+const HEAD: usize = 48;
+
+/// Another number for each change of what stands there. A service can be updated while it runs.
+const FORMAT: &str = "2";
 
 /// What a state takes in every run before the program starts.
 #[derive(Clone, Copy)]
 struct Needs {
     heap_bytes: usize,
     array_buffer_bytes: usize,
+    held: Held,
 }
 
 impl Needs {
@@ -71,7 +77,7 @@ impl Snapshot {
     ///
     /// # Errors
     ///
-    /// [`Error::ForeignState`] if another version of isotape stored it.
+    /// [`Error::ForeignState`] if another version of isotape stored it, or its numbers cannot be true.
     ///
     /// # Safety
     ///
@@ -82,7 +88,12 @@ impl Snapshot {
         if state.len() <= HEAD || state[..16] != build(&ops::names(), V8_FLAGS) {
             return Err(Error::ForeignState);
         }
-        Ok(Self { state })
+        let snapshot = Self { state };
+        if !snapshot.held().can_be() {
+            // A run would wait for that much for ever.
+            return Err(Error::ForeignState);
+        }
+        Ok(snapshot)
     }
 
     /// Starts from V8's bytes as a program does, and measures what that takes. Gives the state with
@@ -118,14 +129,26 @@ impl Snapshot {
         Needs {
             heap_bytes: number(16),
             array_buffer_bytes: number(24),
+            held: Held {
+                bytes: number(32),
+                addresses: number(40),
+            },
         }
     }
 
     /// Only while there is no clone of it.
     fn set_needs(&mut self, needs: Needs) {
         let state = Arc::get_mut(&mut self.state).expect("nobody else has it yet");
-        state[16..24].copy_from_slice(&(needs.heap_bytes as u64).to_le_bytes());
-        state[24..32].copy_from_slice(&(needs.array_buffer_bytes as u64).to_le_bytes());
+        let numbers = [
+            needs.heap_bytes,
+            needs.array_buffer_bytes,
+            needs.held.bytes,
+            needs.held.addresses,
+        ];
+        let (places, _) = state[16..HEAD].as_chunks_mut();
+        for (place, number) in places.iter_mut().zip(numbers) {
+            *place = (number as u64).to_le_bytes();
+        }
     }
 
     pub(crate) fn least_limits(&self) -> LeastLimits {
@@ -155,26 +178,32 @@ impl Snapshot {
                     Limits::MAX_HEAP_BYTES / MIB
                 ));
             }
-            let empty = Program::new("export default 0")
-                .snapshot(self)
-                .limits(limits);
-            let (says_end, end) = mpsc::channel();
-            run::start(empty, Proof(says_end)).map_err(|error| error.to_string())?;
-            let ended = end.recv().expect("a run says how it ended");
-            match ended[..] {
+            match self.run_empty(limits)?[..] {
                 // A value.
                 [0, ..] => {
-                    // Until its thread is done with it the run has a clone.
-                    let _ = end.recv();
                     self.set_needs(needs);
                     return Ok(());
                 }
-                // The limit `memory`, or no room for the input. V8 may have lost the thread over it: then
-                // the next one does not begin.
+                // The limit `memory`, or no room for the input.
                 [2, 0, ..] | [4, ..] => needs.heap_bytes += needs.heap_bytes / 16,
-                _ => return Err("An empty program does not run from what the setup left.".into()),
+                _ => return Err(format!("{DOES_NOT_RUN}.")),
             }
         }
+    }
+
+    pub(crate) fn held(&self) -> Held {
+        self.needs().held
+    }
+
+    /// The message `ended` of an empty program that starts from the state. Nothing of its run is left then, so
+    /// it has no clone of this any more.
+    fn run_empty(&self, limits: Limits) -> Result<Vec<u8>, String> {
+        let empty = Program::new("export default 0")
+            .snapshot(self)
+            .limits(limits);
+        let (says, said) = mpsc::channel();
+        run::start(empty, Proof(says)).map_err(|error| error.to_string())?;
+        end_of(&said).map_err(lost)
     }
 
     /// Starts from the state once, as a run does, and measures it.
@@ -185,6 +214,15 @@ impl Snapshot {
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
             // SAFETY: the isolate is gone when this function returns, `self` is not.
             .snapshot_blob(unsafe { self.startup_data() });
+        // Not known yet how much room this takes.
+        heap::empty_the_store();
+        let account = Arc::new(Account::default());
+        // Only to see what is opened. It goes after the isolate.
+        let share = Claim::new(Limits::MIN_HEAP_BYTES, Held::default())
+            .map_err(|error| error.to_string())?
+            .take(&account, || false)
+            .ok_or("The process is about to end.")?;
+        let _inside = share.enter();
         let mut isolate = counts::isolate_from_a_state(params);
         // Only now, as for a run. The buffers come with the context.
         let _pages = pages::Owner::enter(array_buffers.clone());
@@ -201,6 +239,7 @@ impl Snapshot {
             // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
             heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
             array_buffer_bytes: array_buffers.used(),
+            held: share.held(caught),
         };
         // After the measuring, since it changes the heap. It goes through all objects a few times, so not for nothing.
         if needs.array_buffer_bytes > 0 && !views::all_point_into_their_buffers(caught, context) {
@@ -269,6 +308,10 @@ const START_ROOM: usize = 2 * MIB;
 /// Stands for what a state depends on: the format, V8, how it was built and its flags, and the native functions it
 /// refers to by their place in a list. When a service is updated while it runs, its next process may be another program.
 fn build(names: &[&str], flags: &[&str]) -> [u8; 16] {
+    build_with(FORMAT, names, flags)
+}
+
+fn build_with(format: &str, names: &[&str], flags: &[&str]) -> [u8; 16] {
     let mut mark = *b"isotape\0\0\0\0\0\0\0\0\0";
     // The one way in which our builds of V8 differ. Its version does not tell.
     let pointers = if cfg!(feature = "ptrcomp") {
@@ -276,7 +319,8 @@ fn build(names: &[&str], flags: &[&str]) -> [u8; 16] {
     } else {
         ""
     };
-    let texts = [env!("CARGO_PKG_VERSION"), v8::V8::get_version(), pointers];
+    let version = env!("CARGO_PKG_VERSION");
+    let texts = [version, format, v8::V8::get_version(), pointers];
     // FNV-1a.
     let hash = texts
         .into_iter()
@@ -289,19 +333,51 @@ fn build(names: &[&str], flags: &[&str]) -> [u8; 16] {
     mark
 }
 
-/// The empty program calls nothing; only its end is of interest.
-struct Proof(mpsc::Sender<Vec<u8>>);
+const DOES_NOT_RUN: &str = "An empty program does not run from what the setup left";
+
+/// Of a run whose outlet is a [`Proof`], when its thread is done with it: that says the end first, and takes
+/// down the isolate after that. Or why V8 lost the thread. That one may keep what it has for good, and no other
+/// run begins.
+fn end_of(said: &mpsc::Receiver<Said>) -> Result<Vec<u8>, Lost> {
+    let mut end = None;
+    // Until the outlet is gone, which goes last.
+    for said in said {
+        match said {
+            Said::Ended(body) => end = Some(body),
+            Said::Leaving(why) => return Err(why),
+        }
+    }
+    Ok(end.expect("a run says how it ended"))
+}
+
+/// Says that no program runs from the state, and why.
+fn lost(why: Lost) -> String {
+    let reason = why.reason();
+    // Without the name for programs.
+    let words = reason.split_once(": ").map_or(reason, |(_, words)| words);
+    format!("{DOES_NOT_RUN}: {words}.")
+}
+
+enum Said {
+    Ended(Vec<u8>),
+    Leaving(Lost),
+}
+
+/// The empty program calls nothing; only its end is of interest, and whether its thread comes back.
+struct Proof(mpsc::Sender<Said>);
 
 impl Outlet for Proof {
     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 
-    fn leaving(&self, _: Lost) {}
+    fn leaving(&self, why: Lost) {
+        // If nobody waits any more there is nobody to tell.
+        let _ = self.0.send(Said::Leaving(why));
+    }
 
-    fn worn_out(&self) {}
+    fn worn_out(&self, _: u32) {}
 
     fn ended(&self, body: Vec<u8>) {
-        // If nobody waits any more there is nobody to tell.
-        let _ = self.0.send(body);
+        let _ = self.0.send(Said::Ended(body));
     }
 
     fn broken(&self, violation: Violation) -> ! {
@@ -327,14 +403,26 @@ mod tests {
         assert_ne!(super::build(&ours, &V8_FLAGS[1..]), build(&ours));
     }
 
-    /// The first guess is enough for every state tried, so this test makes it smaller. The state is
-    /// large enough that V8 stops the run, as in earnest, and not the process.
     #[test]
-    fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
-        let (says_end, end) = mpsc::channel();
+    fn the_mark_of_a_build_changes_with_the_format() {
+        let names = ops::names();
+        assert_ne!(build_with("1", &names, V8_FLAGS), build(&names, V8_FLAGS));
+    }
+
+    /// Large enough that V8 stops a run that has too little heap for it, as in earnest, and not the process.
+    fn large() -> Snapshot {
+        let (says, said) = mpsc::channel();
         let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
-        crate::prepare(crate::Setup::new(source), Proof(says_end)).unwrap();
-        let ended = end.recv().unwrap();
+        let limits = Limits {
+            wall_time: Duration::MAX,
+            cpu_time: Duration::MAX,
+            ..Limits::default()
+        };
+        crate::prepare(crate::Setup::new(source).limits(limits), Proof(says)).unwrap();
+        // Not `end_of`: the isolate of a setup that failed stays, and its outlet with it.
+        let Ok(Said::Ended(ended)) = said.recv() else {
+            panic!("a setup says how it ended");
+        };
         // The outcome, the length of the state as a varint, and the state.
         assert_eq!(ended[0], 6);
         // Room was made for all of it at once: growth would copy the state once more.
@@ -344,11 +432,66 @@ mod tests {
             (ended[1..at].iter().rev()).fold(0, |n, byte| n << 7 | usize::from(byte & 0x7f));
         let state = Arc::new(ended[at..at + length].to_vec());
         // SAFETY: this process has just stored it.
-        let mut snapshot = unsafe { Snapshot::from_state(state) }.unwrap();
+        unsafe { Snapshot::from_state(state) }.unwrap()
+    }
+
+    /// The first guess is enough for every state tried, so this test makes it smaller.
+    #[test]
+    fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
+        let mut snapshot = large();
         let mut needs = snapshot.needs();
         needs.heap_bytes -= 2 * START_ROOM;
         snapshot.set_needs(needs);
         snapshot.prove_needs().unwrap();
         assert!(snapshot.needs().heap_bytes > needs.heap_bytes);
+    }
+
+    /// The needs are written into the state when a run has shown what they are. Runs that a limit ended came before
+    /// it, and their threads take down their isolates after they have said the end.
+    #[test]
+    fn a_run_that_was_too_small_has_let_go_of_the_state_when_its_end_is_known() {
+        let mut snapshot = large();
+        let mut needs = snapshot.needs();
+        needs.heap_bytes -= 2 * START_ROOM;
+        snapshot.set_needs(needs);
+        let least = needs.least_limits();
+        let limits = Limits {
+            heap_bytes: least.heap_mib as usize * MIB,
+            array_buffer_bytes: least.buffers_mib as usize * MIB,
+            ..Limits::default()
+        };
+        let ended = snapshot.run_empty(limits).unwrap();
+        assert!(matches!(ended[..], [2, 0, ..] | [4, ..]), "{ended:?}");
+        assert!(Arc::get_mut(&mut snapshot.state).is_some());
+    }
+
+    /// Its thread never lets go of the outlet, so whoever waits for that waits for ever. And whatever end it said, also one
+    /// after which a larger run is tried, it does not count: the thread may still have the state.
+    #[test]
+    fn nobody_waits_for_the_thread_of_a_run_that_is_lost() {
+        // A value, the limit `memory`, and no room for the input.
+        for end in [&[0][..], &[2, 0], &[4]] {
+            for is_lost_first in [true, false] {
+                let (says, said) = mpsc::channel();
+                let kept = Proof(says);
+                if is_lost_first {
+                    kept.leaving(Lost::OutOfMemory);
+                }
+                kept.ended(end.to_vec());
+                if !is_lost_first {
+                    kept.leaving(Lost::OutOfMemory);
+                }
+                assert_eq!(end_of(&said), Err(Lost::OutOfMemory), "{end:?}");
+                drop(kept);
+            }
+        }
+    }
+
+    #[test]
+    fn why_no_program_runs_from_a_state_is_said_in_words() {
+        assert_eq!(
+            lost(Lost::OutOfMemory),
+            "An empty program does not run from what the setup left: V8 had no memory left to go on with a program."
+        );
     }
 }

@@ -21,6 +21,8 @@ export const Kind = {
   ended: 19,
   leaving: 20,
   wornOut: 21,
+  taken: 22,
+  back: 23,
 } as const;
 
 /** Raised with every change of the format; both sides must have the same. */
@@ -37,6 +39,20 @@ export const ENDED_ROOM = 4 * (MAX_ERROR_TEXT * 2 + 8) + 64;
 /** The most a `Call` holds beside the value. */
 export const CALL_ROOM = 10;
 
+/** The most a `taken` holds. */
+export const TAKEN_ROOM = 5;
+
+/**
+ * A run gets no more answers while so many bytes of them are on their way to its worker or wait there: a program that
+ * computes takes none, and no limit of the run counts them.
+ */
+export const ANSWER_WINDOW = 4 * 1024 * 1024;
+/**
+ * The least a worker says at once that a program has taken. It must be less than the window: what is not said yet
+ * would hold up the next answer for ever.
+ */
+export const TAKEN_STEP = ANSWER_WINDOW / 2;
+
 export interface SetupLimits {
   readonly heapMiB: number;
   readonly buffersMiB: number;
@@ -52,7 +68,7 @@ export interface RunLimits extends SetupLimits {
 
 /** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 export interface Start {
-  /** Any number that is the same for two runs of one tenant that go on at a time, and different for two tenants. */
+  /** The same for all runs of one tenant, and different for two tenants with runs at a time. */
   readonly tenant: number;
   /** The id of the program's text. */
   readonly code: number;
@@ -111,6 +127,10 @@ export interface Ended {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly truncated: boolean;
+  /** The program did not stop, and its thread goes on. */
+  readonly stays: boolean;
+  /** In the process, until its code began to run or was given up. */
+  readonly waitedMs: number;
   readonly wallMs: number;
   readonly cpuMs: number;
 }
@@ -207,9 +227,26 @@ export function readUnavailable(body: Buffer): Unavailable {
   return { what: what === 0 ? "sandbox" : "other", message };
 }
 
-/** `leaving` or `worn-out`. */
 export function readLeaving(body: Buffer): void {
   new Reader(body).end();
+}
+
+/** The number of the tenant whose programs have left the most. */
+export function readWornOut(body: Buffer): number {
+  const reader = new Reader(body);
+  const tenant = reader.varint();
+  reader.end();
+  return tenant;
+}
+
+/** How many bytes of answers the program has taken since the last time. */
+export function readTaken(body: Buffer): number {
+  const reader = new Reader(body);
+  const bytes = reader.varint();
+  reader.end();
+  // Less would let a worker keep the service busy with nothing.
+  if (bytes < TAKEN_STEP) throw new ProtocolError("bad-field");
+  return bytes;
 }
 
 export function readCall(body: Buffer, valueBytes: number): Call {
@@ -226,11 +263,14 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const outcome = readOutcome(reader, valueBytes);
   const stdout = reader.bytes();
   const stderr = reader.bytes();
-  const truncated = reader.bool();
+  const flags = reader.u8();
+  if (flags > 3) throw new ProtocolError("bad-field");
+  const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   reader.end();
-  return { outcome, stdout, stderr, truncated, wallMs, cpuMs };
+  const truncated = (flags & 1) !== 0;
+  return { outcome, stdout, stderr, truncated, stays: (flags & 2) !== 0, waitedMs, wallMs, cpuMs };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

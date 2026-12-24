@@ -122,6 +122,50 @@ pub(crate) fn too_much_left() -> bool {
     LEFT.load(Ordering::Relaxed) > MOST_LEFT && !SAID.swap(true, Ordering::Relaxed)
 }
 
+/// The tenant whose programs have left the most, those that are gone all together. `None` if nothing is left.
+///
+/// Looks at the whole table, so it is for the one time when the process is worn out. In return, neither the end of
+/// a program nor a `free` has to add anything up by tenant.
+pub(crate) fn who_left_the_most() -> Option<u32> {
+    // The locks of the table may be waited for by others, and a program must not be lost with one.
+    uncounted(|| {
+        let mut tenants = HashMap::new();
+        // Has room for a whole shard: nothing may be allocated under its lock.
+        let mut found = Vec::with_capacity(SLOTS);
+        for shard in &TABLE.shards {
+            shard.with(|entries| {
+                for entry in entries.slots.iter().filter(|entry| entry.address != 0) {
+                    // SAFETY: the entry holds a count of its account, and goes only under this lock.
+                    let account = unsafe { &*entry.owner };
+                    if account.is_closed() {
+                        // Not freed yet: `freed` takes the entry out before that.
+                        let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
+                        found.push((account.tenant, weight(scatter(entry.address), size)));
+                    }
+                }
+            });
+            for (tenant, bytes) in found.drain(..) {
+                *tenants.entry(tenant).or_default() += bytes;
+            }
+        }
+        most(tenants)
+    })
+}
+
+/// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
+pub(crate) fn most(tenants: impl IntoIterator<Item = (u32, usize)>) -> Option<u32> {
+    let most = tenants
+        .into_iter()
+        .max_by_key(|&(tenant, amount)| (amount, tenant));
+    most.map(|(tenant, _)| tenant)
+}
+
+/// Whose program runs on this thread. 0 if none does.
+pub(crate) fn tenant() -> u32 {
+    // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
+    unsafe { owner::get().as_ref() }.map_or(0, Account::tenant)
+}
+
 /// What one program holds.
 #[derive(Default)]
 pub(crate) struct Account {
@@ -173,9 +217,25 @@ impl Account {
         before.is_ok()
     }
 
+    /// Its program has to stop. Called under V8's locks.
+    pub(crate) fn stop(&self) {
+        if self.set_over(OVER_ITS_OWN) {
+            watchdog::wake();
+        }
+    }
+
     /// Its program was told to stop. Nobody else has to go for what it still holds.
     pub(crate) fn mark(&self) {
         self.set_over(OVER_ITS_OWN);
+    }
+
+    pub(crate) fn tenant(&self) -> u32 {
+        self.tenant
+    }
+
+    /// Whether its program is gone.
+    fn is_closed(&self) -> bool {
+        !self.held.load(Ordering::Relaxed).is_multiple_of(2)
     }
 
     fn held(&self) -> usize {
@@ -446,9 +506,33 @@ struct Entries {
     slots: [Entry; SLOTS],
 }
 
-// SAFETY: `inner` is reached only through `Table::with`, by one thread at a time. The pointers in it are
+// SAFETY: `inner` is reached only through `Shard::with`, by one thread at a time. The pointers in it are
 // counted references to `Account`s, which are `Sync`.
 unsafe impl Sync for Shard {}
+
+impl Shard {
+    /// `body` must not allocate, free or panic.
+    fn with<R>(&self, body: impl FnOnce(&mut Entries) -> R) -> R {
+        let mut tries = 0u32;
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            tries += 1;
+            if tries.is_multiple_of(64) {
+                thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        // SAFETY: `locked` was false and is now true, set by us. `body` does not allocate, free or
+        // panic, so it neither comes back here nor leaves the lock behind.
+        let result = body(unsafe { &mut *self.inner.get() });
+        self.locked.store(false, Ordering::Release);
+        result
+    }
+}
 
 /// Which blocks belong to whom.
 struct Table {
@@ -484,7 +568,7 @@ impl Table {
     /// Writes a block down. False if there is no room.
     fn enter(&self, entry: Entry) -> bool {
         let scattered = scatter(entry.address);
-        self.with(scattered, |entries| {
+        self.shards[shard(scattered)].with(|entries| {
             let is_in = entries.insert(home(scattered), entry);
             if is_in {
                 let filter = self.filter(scattered);
@@ -503,7 +587,7 @@ impl Table {
     /// Takes a block out. `None` if it is not in.
     fn leave(&self, address: usize) -> Option<*const Account> {
         let scattered = scatter(address);
-        self.with(scattered, |entries| {
+        self.shards[shard(scattered)].with(|entries| {
             let owner = entries.remove(home(scattered), address)?;
             let filter = self.filter(scattered);
             let count = filter.load(Ordering::Relaxed);
@@ -518,28 +602,6 @@ impl Table {
 
     fn filter(&self, scattered: u64) -> &AtomicU8 {
         &self.filter[shard(scattered)][home(scattered) / (SLOTS / PLACES)]
-    }
-
-    fn with<R>(&self, scattered: u64, body: impl FnOnce(&mut Entries) -> R) -> R {
-        let shard = &self.shards[shard(scattered)];
-        let mut tries = 0u32;
-        while shard
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            tries += 1;
-            if tries.is_multiple_of(64) {
-                thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-        // SAFETY: `locked` was false and is now true, set by us. `body` does not allocate, free or
-        // panic, so it neither comes back here nor leaves the lock behind.
-        let result = body(unsafe { &mut *shard.inner.get() });
-        shard.locked.store(false, Ordering::Release);
-        result
     }
 }
 
@@ -788,10 +850,14 @@ pub(crate) fn install() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::tests::is_alone;
 
-    /// Programs of other tests move `TOTAL` at the same time, by a few MiB.
+    /// In a process of its own: with this much in `TOTAL`, a program of another test would have to stop, or be lost.
     #[test]
     fn whoever_holds_the_most_goes_until_all_fit() {
+        if !is_alone("malloc::tests::whoever_holds_the_most_goes_until_all_fit") {
+            return;
+        }
         let accounts: [Account; 5] = Default::default();
         let running = accounts.each_ref();
         for (account, mib) in accounts.iter().zip([200, 250, 256, 100, 240]) {
@@ -862,12 +928,36 @@ mod tests {
         drop(owner);
         assert_eq!(account.held(), 150 * MIB);
         has_left(0);
+    }
 
-        // Nothing of all this stays: the programs of other tests would find the process worn out.
-        for account in &running {
-            account.take_off(account.held());
-            account.close();
+    #[test]
+    fn the_one_who_left_the_most_is_named_and_not_who_holds_the_most() {
+        if !crate::run::tests::is_alone(
+            "malloc::tests::the_one_who_left_the_most_is_named_and_not_who_holds_the_most",
+        ) {
+            return;
         }
+        let hold = |tenant: u32, mib: usize| {
+            let owner = Owner::enter(Arc::new(Account::of(tenant)));
+            (black_box(vec![1_u8; mib * MIB]), owner)
+        };
+        assert_eq!(who_left_the_most(), None);
+        let (_most, going_on) = hold(9, 100);
+        assert_eq!(who_left_the_most(), None, "it goes on");
+        // Two programs of 7, together more than the one of 8.
+        let [first, second, other] = [(7, 20), (7, 20), (8, 30)].map(|(tenant, mib)| {
+            let (block, owner) = hold(tenant, mib);
+            drop(owner);
+            block
+        });
+        assert_eq!(who_left_the_most(), Some(7));
+        // What is given back counts no more.
+        drop(first);
+        assert_eq!(who_left_the_most(), Some(8));
+        drop((second, other));
+        assert_eq!(who_left_the_most(), None);
+        drop(going_on);
+        assert_eq!(who_left_the_most(), Some(9));
     }
 
     #[test]

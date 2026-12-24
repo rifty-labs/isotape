@@ -11,12 +11,13 @@ use std::thread::{self, Thread};
 use std::time::Duration;
 
 use isotape_core::{
-    Answer, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup, SharedBytes,
-    SharedBytesById, SharedBytesInParts, Snapshot, Text,
+    Answer, Answered, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup,
+    SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
     self as protocol, ALIGNED_FROM, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare,
     Session, SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello, write_unavailable,
+    write_worn_out,
 };
 
 use isotape_sandbox::{close_inherited, lock_down};
@@ -79,6 +80,10 @@ impl Outlet for Line {
         self.0.let_go();
     }
 
+    fn taken(&self, bytes: u32) {
+        self.0.taken(bytes);
+    }
+
     fn leaving(&self, why: Lost) {
         // First of all, and without a lock: the lost thread may hold one of V8's, and others may
         // wait for it with one of ours. In a build that does not count, it may also hold
@@ -89,19 +94,27 @@ impl Outlet for Line {
         say_lost(why);
         let mut open = self.0.worker.lock();
         if open.session.leave() {
-            self.0.worker.outbox.send_first(Kind::Leaving, 0);
+            self.0
+                .worker
+                .outbox
+                .send_first(Kind::Leaving, 0, Vec::new());
         }
     }
 
-    fn worn_out(&self) {
+    fn worn_out(&self, by: u32) {
         let mut open = self.0.worker.lock();
         if open.session.wear_out() {
-            self.0.worker.outbox.send_first(Kind::WornOut, 0);
+            let body = write_worn_out(by);
+            self.0.worker.outbox.send_first(Kind::WornOut, 0, body);
         }
     }
 
     fn ended(&self, body: Vec<u8>) {
         self.0.ended(body);
+    }
+
+    fn back(&self) {
+        self.0.back();
     }
 
     fn broken(&self, violation: Violation) -> ! {
@@ -333,10 +346,16 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 };
             }
             ToWorker::Answer { call, answer } => {
+                let len = body.len() as u32;
                 // SAFETY: `bytes` is of this body, which has not changed since. The answer goes to its run by
                 // `give`, once, and nothing here looks at `body` after this.
                 let answer = unsafe { in_message(&body, bytes, answer, &objects.shared_bytes) };
-                answers.push((id, call, answer));
+                let answer = Answered {
+                    call,
+                    answer,
+                    bytes: len,
+                };
+                answers.push((id, answer));
             }
             ToWorker::Cancel => {
                 if let Some(run) = worker.lock().runs.get(&id) {
@@ -358,20 +377,20 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
     }
 }
 
-/// Gives runs their answers: the run, the call in it and what the function answered. An id does not go to
+/// Gives runs their answers. An id does not go to
 /// another run meanwhile: the service uses it again only after it has read the end of the first one, so
 /// that start comes with a later read of the pipe than these answers.
-fn give(worker: &Worker, answers: &mut Vec<(u32, u32, Answer)>) {
+fn give(worker: &Worker, answers: &mut Vec<(u32, Answered)>) {
     if answers.is_empty() {
         return;
     }
     // Those for one run stay in their order.
-    answers.sort_by_key(|&(run, ..)| run);
+    answers.sort_by_key(|&(run, _)| run);
     let open = worker.lock();
     let mut answers = answers.drain(..).peekable();
-    while let Some(&(id, ..)) = answers.peek() {
-        let of_run = iter::from_fn(|| answers.next_if(|&(run, ..)| run == id));
-        let mut of_run = of_run.map(|(_, call, answer)| (call, answer));
+    while let Some(&(id, _)) = answers.peek() {
+        let of_run = iter::from_fn(|| answers.next_if(|&(run, _)| run == id));
+        let mut of_run = of_run.map(|(_, answer)| answer);
         if let Some(run) = open.runs.get(&id) {
             run.answer_all(&mut of_run);
         }
@@ -577,7 +596,7 @@ mod tests {
             self.0.send(Vec::new()).unwrap();
         }
         fn leaving(&self, _: Lost) {}
-        fn worn_out(&self) {}
+        fn worn_out(&self, _: u32) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
         }
@@ -618,7 +637,7 @@ mod tests {
             self.0.send(Said::Call(call)).unwrap();
         }
         fn leaving(&self, _: Lost) {}
-        fn worn_out(&self) {}
+        fn worn_out(&self, _: u32) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(Said::Ended(body)).unwrap();
         }
@@ -717,7 +736,12 @@ mod tests {
         for _ in 0..6 {
             assert_eq!(said.recv().unwrap(), [], "a call");
         }
-        let of_both = |call| [1, 2].map(|run| (run, call, Answer::Failed));
+        let failed = |call| Answered {
+            call,
+            answer: Answer::Failed,
+            bytes: 2,
+        };
+        let of_both = |call| [1, 2].map(|run| (run, failed(call)));
         let mut answers = [1, 2, 3].into_iter().flat_map(of_both).collect();
         let before = isotape_core::counts().answers_handed;
         give(&worker, &mut answers);

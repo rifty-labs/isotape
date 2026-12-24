@@ -239,6 +239,14 @@ impl Semaphore {
 /// What the system sends a thread that touches closed memory.
 pub(super) const FAULTS: [libc::c_int; 1] = [libc::SIGSEGV];
 
+/// Whether the address of a fault is the one the thread used, for a fault with this `si_code`. For an
+/// address that cannot exist, x86 gives 0 and another code: that is no null pointer.
+pub(super) fn is_address_real(code: libc::c_int) -> bool {
+    // Nothing is mapped there. The crate `libc` does not have it.
+    const SEGV_MAPERR: libc::c_int = 1;
+    code == SEGV_MAPERR
+}
+
 /// The low end of this thread's stack, and its size.
 pub(super) fn own_stack() -> io::Result<(*mut c_void, usize)> {
     let check = |error| match error {

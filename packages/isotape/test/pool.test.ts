@@ -11,6 +11,7 @@ import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
+import type { Run } from "../src/run.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
@@ -192,6 +193,32 @@ test("runs whose heaps do not fit into one process wait", time, async (t) => {
   assert.ok(small!.status === "ok" && small!.usage.waitedMs >= 300);
 });
 
+// docs/api.md, "Placement": also the wait of a tenant that has done nothing has an end, with that of a run there.
+test("in a shared process a run without heap holds back those of others that would fit, until a run has ended", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  const started: string[] = [];
+  const { start } = WorkerProcess.prototype;
+  t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
+    started.push(run.request.tenant);
+    start.call(this, run);
+  });
+  const limits = { wallMs: 20_000, heapMiB: 2048 };
+  const first = await held("a", limits);
+  const next = held("a", limits);
+  const neighbour = run("b");
+  // Whether a run may start is decided as soon as it is there.
+  await new Promise(setImmediate);
+  assert.deepEqual(started, ["a"]);
+  first.end();
+  assert.equal((await neighbour).status, "ok");
+  assert.deepEqual(started, ["a", "a", "b"]);
+  // It has not waited for this one, which goes on.
+  const second = await next;
+  assert.equal(await Promise.race([second.result, "goes on"]), "goes on");
+  second.end();
+  assert.deepEqual([(await first.result).status, (await second.result).status], ["ok", "ok"]);
+});
+
 test("a new tenant gets the place of the longest idle process", time, async (t) => {
   const { run } = open(t, { maxProcesses: 2 });
   await run("a");
@@ -348,16 +375,16 @@ test("a tenant whose programs do not stop takes no second place from the others"
   await run("c");
   const warm = workers();
   const beside = await held("a");
-  const deaf = await run("a", { code: DEAF, limits: { wallMs: 100, cpuMs: 100 } });
+  // Processor time, or on a busy machine it could be stopped before it gets there.
+  const deaf = await run("a", { code: DEAF, limits: { cpuMs: 100 } });
   assert.equal(deaf.status, "limit");
-  const next = run("a");
-  // These go on in their processes. The next run of `a` waits until its last process is gone.
+  // Its last process still has a run. The next one gets a new one, and `b` and `c` go on in theirs.
+  assert.equal((await run("a")).status, "ok");
   assert.equal((await run("b")).status, "ok");
   assert.equal((await run("c")).status, "ok");
   assert.deepEqual(workers().filter((id) => warm.includes(id)), warm);
   beside.end();
   assert.equal((await beside.result).status, "ok");
-  assert.equal((await next).status, "ok");
   assert.deepEqual(workers().filter((id) => warm.includes(id)), warm);
 });
 
@@ -637,7 +664,8 @@ test("a process that is to end and still has a run is not taken for room", time,
   await run("a");
   const beside = await held("b");
   // V8 cannot stop this, so its process gets no new runs. After some seconds it is ended with all it runs.
-  const deaf = await run("b", { code: DEAF, limits: { wallMs: 100, cpuMs: 100 } });
+  // Processor time, or on a busy machine it could be stopped before it gets there.
+  const deaf = await run("b", { code: DEAF, limits: { cpuMs: 100 } });
   assert.equal(deaf.status, "limit");
   assert.equal((await run("c")).status, "ok");
   beside.end();
