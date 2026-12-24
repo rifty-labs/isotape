@@ -767,7 +767,7 @@ for _ in range(3):
 time.sleep(10)
 '"#;
     for (name, takes) in [("takes-memory", plain), ("hides-memory", hides)] {
-        let script = script(name, &format!("read line\n{takes}"));
+        let script = script(name, &format!("read line || exit\n{takes}"));
         let mut starter = Starter::with(&script, &["180", level.file()]);
         let stays = starter.start(1);
         // The first one has little, and is left alone at each level.

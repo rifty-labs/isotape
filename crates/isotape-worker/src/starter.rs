@@ -136,7 +136,8 @@ struct Starter {
 }
 
 impl Starter {
-    /// Returns when the service has closed the orders, or the socket: it closes both when it ends, one after the other.
+    /// Returns when the service has closed the orders, or the socket: it closes both when it ends, one after the other. On
+    /// macOS a closed socket is an error, see `CLOSED`.
     fn work(&mut self, mut orders: File, mut ended: UnixStream) -> Result<(), String> {
         let mut buffer = [0; 4096];
         let mut length = 0;

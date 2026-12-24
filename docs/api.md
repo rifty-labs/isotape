@@ -942,7 +942,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
   container holds, if you set one.
 - **Code that has broken out of V8 can hide memory from this,** with one call. So this helps against code that takes much
   without care, not against code that knows of it. No program inside V8 can. But code that runs natively in
-  the worker process can put memory where no number of the system's shows it, and so fill the memory of the machine
+  the worker process can put memory where neither of the two numbers isotape asks for shows it, and so fill the memory of the machine
   until the system or you step in ([#101](https://github.com/rifty-labs/isotape/issues/101)). If your service has to
   exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.
 - **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
