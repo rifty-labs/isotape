@@ -78,7 +78,8 @@ fn number<T: Integer>(name: &CStr) -> io::Result<T> {
 ///
 /// Of two numbers the larger one. The first is that of the Activity Monitor, with compressed pages. A process can take
 /// pages out of it, and still use them, by saying that it needs them no more (`MADV_FREE_REUSABLE`). The second counts
-/// those too, but no compressed ones: no test here shows that, it would have to fill the machine. Neither has what a process has sent to itself in a Mach message and not received.
+/// those too, but no compressed ones: no test here shows that, it would have to fill the machine. Neither has pages that
+/// the process holds and cannot reach at the moment, such as those it made inaccessible.
 /// And both count a page once for each place it is mapped at, such as shared bytes once for each run that reads them.
 pub fn memory_of(process: u32) -> io::Result<u64> {
     // SAFETY: all zeros is a valid value, and with this flavor the kernel writes at most its size.

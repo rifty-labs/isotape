@@ -249,9 +249,10 @@ with 64 MiB of shared bytes that 1, 4 and 12 runs only read, a worker seems to h
 Macs with 14 GiB the level rose when one process really held 7 to 8 GiB. Of `ri_phys_footprint` and `ri_resident_size`
 the larger one counts: a process can take pages out of the first and go on using them (`MADV_FREE_REUSABLE`), and the
 second has no compressed ones. So one that has much of both kinds can hold up to twice what counts, by the kernel's
-source; the sum of the two would count most pages twice. Neither has memory that a process has sent to itself in a Mach
-message and not received (#101). While the service stands still and has not read what the starter said about many
-starts, the starter waits for it and does not look.
+source; the sum of the two would count most pages twice. Neither has a page that the process holds and cannot reach at
+the moment: one it made inaccessible (`mprotect`), mapped again and did not touch, or sent to itself in a Mach message.
+All of them come back whole, so code that has broken out of V8 can hide memory in this way (#101). While the service
+stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
 On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
 
