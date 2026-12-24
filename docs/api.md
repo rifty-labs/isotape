@@ -731,7 +731,8 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   array is empty for the rest of the run, and only there.
 - The bytes do not count toward `buffersMiB`. A program that writes all over them uses up to
   `byteLength` more memory than its limits say, for each handle you give it, in whole memory pages; plan
-  for it. What it makes out of them, such as with `slice()`, counts as always.
+  for it. What it makes out of them, such as with `slice()`, counts as always. On macOS they count for each run toward
+  what [a whole process](#placement) may have.
 - **Make handles ahead of time,** not one for each host call. A process gets the bytes before the first
   run there that needs them, and that run's time does not start until they are there. If a host function is the
   first to return them, the program runs already: sending them counts toward its `wallMs`.
@@ -805,11 +806,13 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
-- **On a Mac with little memory** the runs of one process can together reach half of the machine's memory. isotape then
-  [ends the process](#macos). In `'shared-process'` every tenant's runs in it resolve `'lost'` then, and nothing keeps the
-  same tenants from bringing it about again. With the default limits a run may take 256 MiB and a tenant may have 8 at
-  once, so two tenants are enough on a Mac with 8 GB. There, set `maxRuns`, `heapMiB` and `buffersMiB` so
-  that `maxRuns` times the sum of the two stays well below half of the memory.
+- **On a Mac** isotape [ends a process](#macos) that has more than half of the machine's memory, and honest runs can reach
+  that together. In `'shared-process'` every tenant's runs in it resolve `'lost'` then, and nothing keeps the same tenants
+  from bringing it about again. So set `maxRuns` and the limits such that all runs of a process stay well below
+  half. Add up for each run its `heapMiB`, its `buffersMiB` and the `byteLength` of every handle of
+  [shared bytes](#shared-bytes) it uses, and each handle once more for the process. macOS counts shared bytes again for
+  each run, also if it only reads them. Two examples: with the default limits 16 runs may take 4 GiB, half of a Mac with
+  8 GB; and 32 runs that read the same 512 MiB count as more than 16 GiB, half of one with 32 GB.
 - One small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.
@@ -835,8 +838,8 @@ network, new programs, reading or signalling other processes. It is weaker in th
   kernel ends every worker with the starter.
 - **The starter has no lock of its own**, because a process that starts from inside a sandbox cannot set up its own.
   It runs no program and reads nothing a program has written. On Linux it is locked as far as its work allows.
-- **Memory of a process that is out of control.** The starter looks at the memory of each worker four times a second
-  and ends one that has more than half of what the machine has. Its runs resolve `'lost'`, and the reason says "It was
+- **Memory of a process that is out of control.** The starter looks at the memory of each worker four times a second,
+  but not while your service stands still with many starts under way, and ends one that has more than half of what the machine has. Its runs resolve `'lost'`, and the reason says "It was
   out of control". This is a last resort, not a limit to plan with: use [`limits`](#limits) for that, and let those of
   all runs that one process has at the same time stay well below half of the machine, [together](#placement). A
   process can have more for a moment, and many processes together can have more than the machine has. On Linux nobody
@@ -847,8 +850,8 @@ network, new programs, reading or signalling other processes. It is weaker in th
   exclude that, run it on Linux in a container with a memory limit, or on macOS in a virtual machine.
 - **Too many files open.** If your service has no room for the pipes of a new worker process (`ulimit -n`), only that
   process fails to start, as on Linux. isotape has to try that ahead here, because Node would close its connection to the
-  starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it, and all worker
-  processes of that `Isotape` end: their runs resolve `'lost'`, and the reason names the limit.
+  starter otherwise. If other code of yours, or another `Isotape`, takes the last files in the milliseconds
+  after that, Node does close it, and all worker processes of that `Isotape` end: their runs resolve `'lost'`, and the reason names the limit.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
@@ -1024,8 +1027,8 @@ In the worker process, small calls made together are copied once more, all but t
 together, and so is a small end of the run right after them.
 
 A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. On
-macOS it also opens and closes `/dev/null` 11 times before a start, and at most 20 times for each of many at once, see
-[macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
+macOS it also opens and closes `/dev/null` 11 times before a start, and at most 20 times for each of many in one turn of
+the event loop, see [macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
 three times and writes a short answer to each. A run in a process that is there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.

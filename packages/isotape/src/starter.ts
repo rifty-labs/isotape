@@ -178,11 +178,11 @@ class StarterProcess {
 
   /**
    * Throws if there is none. Each of many starts in one turn would try for all before it again, so from the second on it
-   * tries for twice as much as it needs.
+   * tries for twice as much as it needs. No pipe arrives before the turn is over.
    */
   #findRoom(files: number): void {
     if (files <= this.#room) return;
-    if (this.#room === 0) process.nextTick(() => (this.#room = 0));
+    if (this.#room === 0) setImmediate(() => (this.#room = 0)).unref();
     this.#room = roomFor(files, this.#room === 0 ? files : 2 * files);
   }
 
@@ -285,9 +285,13 @@ function roomFor(least: number, most: number): number {
   }
 }
 
-/** No limit of a program: those hold in the worker, and end it before. */
+/** No limit of a program: those hold in the worker, but nobody adds them up. */
 function outOfControl(bytes: number): string {
-  return `It was out of control: it took ${Math.round(bytes / 2 ** 20)} MiB of memory, more than any worker process may have on this machine.`;
+  const mib = Math.round(bytes / 2 ** 20);
+  return (
+    `It was out of control: it took ${mib} MiB of memory, more than any worker process may have on this machine. ` +
+    "If no program has broken out, its runs had too much together: their limits, and shared bytes once for each run."
+  );
 }
 
 function nameOf(signal: number | null): NodeJS.Signals | null {

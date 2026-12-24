@@ -3,6 +3,8 @@
 use std::ffi::c_int;
 use std::time::Duration;
 
+use crate::end::end;
+
 /// How often it looks how much memory each worker has.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 
@@ -21,12 +23,13 @@ pub fn most_memory() -> Option<u64> {
             0,
         )
     };
-    assert_eq!(result, 0, "macOS does not say how much memory it has");
+    if result != 0 {
+        end("macOS does not say how much memory the machine has");
+    }
     // Or no worker would have a bound, and nobody would hear of it.
-    assert!(
-        memory_of(std::process::id()).is_some(),
-        "macOS does not say how much memory a process has"
-    );
+    if memory_of(std::process::id()).is_none() {
+        end("macOS does not say how much memory a process has");
+    }
     Some(bytes / 2)
 }
 

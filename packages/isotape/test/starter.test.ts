@@ -13,6 +13,7 @@ import { Child } from "../src/child.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { type Asker, Starter } from "../src/starter.ts";
+import { left } from "./garbage.ts";
 import { open as openIsotape } from "./open.ts";
 import { starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
@@ -69,6 +70,16 @@ test("one that cannot live is an error with a name each time, and nothing takes 
     assert.deepEqual(workers(), []);
     await pool.close(false);
   }
+});
+
+test("a start that failed keeps nothing of the run", time, async (t) => {
+  const { pool } = open(t, join(folder, "nothing"));
+  const refused = async () => {
+    const host = { wait: () => {} };
+    await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "", host })), { code: "ISOTAPE_WORKER_START_FAILED" });
+    return new WeakRef(host.wait);
+  };
+  assert.equal(await left([await refused()]), 0);
 });
 
 test("where the system refuses its lock, the error is that of the sandbox", time, async (t) => {
@@ -281,7 +292,7 @@ test("a worker with more memory than any may have is ended with the runs of all 
     assert.ok(result.status === "lost", JSON.stringify(result));
     assert.match(
       result.reason,
-      /^isotape ended the worker process\. It was out of control: it took \d+ MiB of memory, more than any worker process may have on this machine\.$/,
+      /^isotape ended the worker process\. It was out of control: it took \d+ MiB of memory, more than any worker process may have on this machine\. If no program has broken out, /,
     );
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
@@ -405,11 +416,14 @@ test("many starts at once look for room a few times, not each for all", onlyMacL
   const starter = new Starter(workerBinary(), script("ends-at-once", "exit 0"));
   const { mock } = t.mock.method(fs, "openSync");
   syncBuiltinESMExports();
-  const notes = Array.from({ length: 32 }, () => {
+  const notes = [];
+  for (let i = 0; i < 32; i++) {
     const { asker, ended } = note();
     starter.start("one", asker);
-    return ended;
-  });
+    notes.push(ended);
+    // As when many requests have come to the service: each is a callback of its own, in the same turn.
+    await new Promise<void>((resolve) => process.nextTick(resolve));
+  }
   const opened = mock.calls.length;
   mock.restore();
   syncBuiltinESMExports();

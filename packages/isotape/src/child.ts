@@ -126,12 +126,13 @@ export class Child implements Asker {
     if (unavailable !== undefined) this.#unavailable = { what: "sandbox", message: unavailable };
     // One that was told to end for a reason of its own keeps that.
     if (this.#why === undefined) this.#failure = reason;
+    this.ended(null, "SIGKILL");
+    if (this.#gone) return;
     // On Linux the system has killed it. On macOS nobody does: it ends by itself when its pipe closes, unless a program
     // has taken it over. What it had said still counts, and what it says after a moment does not. If the service stood
     // still meanwhile, what had come is read first.
     const close = () => Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
     setTimeout(() => setImmediate(close), LEFT_MS).unref();
-    this.ended(null, "SIGKILL");
   }
 
   get #hasRun(): boolean {
