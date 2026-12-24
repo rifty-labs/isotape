@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - ".github/workflows/packaging.yml" # Makes the packages, also when it is called from here.
       - "packages/packaging/src/**"
       - "packages/packaging/notices/**"
 
@@ -47,7 +48,13 @@ jobs:
           path: packages/packaging/dist
       - run: rustup toolchain install
       - name: Checksums, contents, and whether the tarballs fit together
-        run: node packages/packaging/src/release-files.ts | tee packages/packaging/dist/ORDER
+        run: node packages/packaging/src/release-files.ts
+      # The first command is the one of `hand-in`. What has no checksum, it would not notice.
+      - name: Each file of the release has its checksum
+        working-directory: packages/packaging/dist
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          diff <(printf '%s\n' ORDER *.tgz *.cdx.json | sort) <(cut -c 67- SHA256SUMS | sort)
       # Not on a pull request: npm refuses a version that is out already, and most changes come after a release.
       - name: What npm would publish
         if: github.event_name != 'pull_request'

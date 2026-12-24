@@ -335,6 +335,54 @@ pub(crate) fn lose_in_malloc() -> ! {
     }
 }
 
+/// Whether V8 has this thread in `Atomics.wait`, or in what WebAssembly has like it.
+///
+/// Can be called inside `malloc`: V8 made this for profilers that interrupt a thread anywhere, so it neither
+/// allocates nor waits for a lock. It goes on to walk the stack, also where no frame is asked for, and that
+/// it must not do here: `NO_STACK` keeps it from the first step.
+pub(crate) fn is_in_atomics_wait() -> bool {
+    /// `v8::RegisterState`: `pc`, `sp`, `fp`, `lr`, and a pointer that may be null.
+    #[repr(C)]
+    struct Registers([usize; 5]);
+    /// V8 reads the stack only from `sp` up to where it was entered. From here up there is nothing.
+    /// With 0 every address was on the stack for it, and it read at 0.
+    const NO_STACK: Registers = Registers([0, usize::MAX, 0, 0, 0]);
+    /// `v8::SampleInfo`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Sample {
+        _frames: [usize; 4],
+        state: u16,
+        _embedder: [u16; 3],
+    }
+    /// Of `v8::StateTag`. V8 promises that the numbers stay.
+    const ATOMICS_WAIT: u16 = 7;
+    unsafe extern "C" {
+        // The `v8` crate does not have these. Should V8 rename them, this does not link.
+        #[link_name = "_ZN2v87Isolate13TryGetCurrentEv"]
+        fn current() -> *mut c_void;
+        #[link_name = "_ZN2v87Isolate14GetStackSampleERKNS_13RegisterStateEPPvmPNS_10SampleInfoE"]
+        fn sample(
+            isolate: *mut c_void,
+            registers: *const Registers,
+            frames: *mut *mut c_void,
+            limit: usize,
+            sample: *mut Sample,
+        );
+    }
+    // SAFETY: reads a variable of this thread.
+    let isolate = unsafe { current() };
+    let mut of_us = Sample::default();
+    if !isolate.is_null() {
+        // SAFETY: the isolate is entered on this thread, so nobody else takes it down meanwhile. While this thread
+        // does, or makes it, it runs no program and has no context, and V8 stops before it looks at one. V8 only
+        // reads the registers, finds no address between `sp` and the end of the stack, so it reads none, writes no
+        // frame, as there is room for none, and fills the sample.
+        unsafe { sample(isolate, &NO_STACK, ptr::null_mut(), 0, &mut of_us) };
+    }
+    of_us.state == ATOMICS_WAIT
+}
+
 /// No program is at fault, so there is nobody to report to.
 fn die_outside(why: Lost) -> ! {
     engine::die(&format!("{}: outside any program", why.name()))

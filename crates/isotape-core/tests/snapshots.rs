@@ -135,6 +135,22 @@ fn a_setup_has_no_more_resizable_buffers_than_a_program_can() {
 }
 
 #[test]
+fn wait_async_is_closed_for_the_setup_and_for_its_programs() {
+    let snapshot = state(
+        "globalThis.early = Atomics.waitAsync;
+         try { early() } catch (e) { early.why = e.message }",
+    );
+    let program = Program::new(
+        "const { value: _, ...how } = Object.getOwnPropertyDescriptor(Atomics, 'waitAsync');
+         export default [early === Atomics.waitAsync, early.why, early.name, early.length, how]",
+    );
+    assert_value(
+        &program.snapshot(&snapshot),
+        r#"[true,"Atomics.waitAsync is not available in isotape yet","waitAsync",4,{"writable":true,"enumerable":false,"configurable":true}]"#,
+    );
+}
+
+#[test]
 fn a_stack_tells_the_setup_from_the_program() {
     let snapshot = state("globalThis.f = function f() { throw new Error('no') }");
     let ended = try_run(Program::new("export default f()").snapshot(&snapshot)).unwrap();

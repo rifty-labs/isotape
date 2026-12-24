@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
+use isotape_protocol::{Outcome, PREPARE_OUTPUT_BYTES};
 
 use crate::control::{Control, Finish, Grace};
 use crate::isolate::{self, RunIsolate};
@@ -139,11 +139,12 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
                 Ok(state) => {
                     // Room for all that follows it too. Growth would copy the state once more.
                     body.reserve_exact(state.len() + PREPARE_OUTPUT_BYTES as usize + run::SMALL);
-                    let ended = Ended::other(&mut body, Outcome::Environment(state));
-                    running.complete(ended, &finish);
+                    let outcome = Outcome::Environment(state);
+                    running.complete_without_value(&mut body, outcome, &finish);
                 }
                 Err(why) => {
-                    running.complete(Ended::other(&mut body, Outcome::CannotBeKept(why)), &finish)
+                    let outcome = Outcome::CannotBeKept(why);
+                    running.complete_without_value(&mut body, outcome, &finish);
                 }
             }
             return running.say_end(body);
@@ -151,7 +152,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         Left::Failed(error) => Outcome::Error(error.as_text()),
         Left::CannotBeKept(why) => Outcome::CannotBeKept(why),
     };
-    running.complete(Ended::other(&mut body, outcome), &finish);
+    running.complete_without_value(&mut body, outcome, &finish);
     running.say_end(body);
     isolate.abandon();
     std::mem::forget(share);
