@@ -12,7 +12,7 @@ pub(crate) enum Limit {
     Cpu,
     /// [`Limits::wall_time`](crate::Limits::wall_time).
     Wall,
-    /// None of its own: the programs of the process held too much together.
+    /// The programs of the process held too much together, and this one was chosen to stop.
     ProcessMemory,
 }
 

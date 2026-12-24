@@ -1,6 +1,6 @@
 use crate::{
     EncodeError, EncodedValue, Frame, Source, Str, Violation, frames,
-    wire::{Reader, put_bytes, put_text, put_varint, varint_len},
+    wire::{ALIGNMENT, Reader, put_bytes, put_text, put_varint, varint_len},
     write_value,
 };
 
@@ -228,7 +228,7 @@ fn read_start(mut reader: Reader<'_>) -> Result<ToWorker<'_>, Violation> {
         modules: reader.list(2, |reader| Ok((reader.string()?, reader.varint()?)))?,
         host: reader.list(1, Reader::string)?,
         input: {
-            reader.even()?;
+            reader.align(ALIGNMENT)?;
             EncodedValue::new(reader)
         },
     }))

@@ -243,7 +243,7 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   const full = start("full");
   await assert.rejects(full.setup.result, {
     code: "ISOTAPE_SETUP_FAILED",
-    message: /^The process of the setup held too much memory, though the setup passed no limit of its own\. /,
+    message: /^The process of the setup held too much memory as a whole, and none of its `limits` is the reason\. /,
   });
   await Promise.all([unlocked.gone, early.gone, full.gone]);
 });

@@ -603,7 +603,7 @@ fn a_worker_whose_pipe_did_not_arrive_is_ended() {
 fn a_worker_whose_pipes_cannot_be_sent_is_ended_and_no_other() {
     let mut starter = Starter::new(YES);
     let stays = starter.start(1);
-    let (_waits, full) = UnixStream::pair().unwrap();
+    let (mut takes, full) = UnixStream::pair().unwrap();
     fill(&full);
     starter.allow_descriptors(64);
     starter.order(START, 2);
@@ -611,7 +611,9 @@ fn a_worker_whose_pipes_cannot_be_sent_is_ended_and_no_other() {
     assert_eq!(starter.line(), r#"{"ended":2,"code":null,"signal":9}"#);
     assert!(starter.descriptors.is_empty());
     assert!(!matches!(stays.state(), None | Some('Z')));
-    drop((_waits, full));
+    // To close both ends may not be enough: another test that starts a program at this moment has copies of them in its
+    // child, until that runs the program. What is read is no longer on its way, whoever has the socket.
+    assert_eq!(takes.read(&mut [0; 2]).unwrap(), 1);
     starter.start(3);
 }
 

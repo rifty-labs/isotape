@@ -82,7 +82,8 @@ export interface IsotapeOptions {
   worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
   with their compiled forms up to five times the space the texts count for, and those of the runs at work; for each tenant one
   run that has ended, whose heap and buffers stay until its compiled forms are made; the output a run has collected, up to
-  `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
+  `outputBytes`, and the values it is sending, up to twice `valueBytes`; the rest of a message whose large
+  `Uint8Array` the program keeps, up to a sixteenth of that; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
   memory pages; the working memory of V8, up to 576 MiB for a program and rarely more than a few; the
@@ -333,7 +334,7 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, and this one had passed no limit of its own. */
+  /** `'process-memory'`: the programs of its process held too much together, and this one was chosen to stop. By itself that says nothing against it. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Names of your host functions that had not answered when your service was told of the limit. */
   readonly waitingFor: readonly string[];
@@ -388,7 +389,7 @@ export interface Usage {
 }
 ```
 
-Where to look first, without reading a message:
+Where to look first, without reading a message. The first line that fits counts:
 
 | `status` | Look at | Suggested answer to the customer |
 |---|---|---|
@@ -396,9 +397,8 @@ Where to look first, without reading a message:
 | `'error'`, `hostErrors` empty | the program | 422 with `error.message` |
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'` with `limit: 'process-memory'` | the programs of its process together, in `'shared-process'` those of all tenants: see below | 503 |
-| `'limit'`, `waitingFor` empty | the program | 422 with `limit` |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one had been called and had not answered | 504, and log `waitingFor` |
-| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it | 422 with `limit` |
+| any other `'limit'` | the program; with `'memory'` also whether an answer of yours was too large for it, and one [rare case](#limits) with WebAssembly that others cause | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -407,7 +407,7 @@ These are hints, not proof. A program can call your function with an argument it
 call open and wait for the time to run out. Do not bill anybody on them.
 
 - `'limit'` with `'process-memory'` blames nobody: the programs of a process share a [bound](#limits), they had passed
-  it together, and this one was stopped although it had passed none of its own. In `'shared-process'` that can be
+  it together, and this one was chosen to stop, for no limit of its own. In `'shared-process'` that can be
   another tenant's doing; in the default placement they were all this tenant's. A repeat may well succeed, if your
   functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
   `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.
@@ -1263,6 +1263,9 @@ short script of isotape's.
 
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
+In the worker process a `Uint8Array` of 64 KiB or more costs no copy beyond the one out of the pipe, if the rest of the
+whole message it comes in is at most a sixteenth of its size. With an input, the names of modules and host functions are
+in that message too. So give large bytes alone, or with little beside them.
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
 

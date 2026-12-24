@@ -1,6 +1,7 @@
 //! V8 itself: started once per process, never shut down.
 
 use std::cell::Cell;
+use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
@@ -177,8 +178,8 @@ fn set_late_flag() {
     unsafe { freeze_flags() };
 }
 
-/// The process cannot go on.
-pub(crate) fn die(why: &str) -> ! {
+/// The process cannot go on. `why` is written here, because that takes memory, and a stack for it.
+pub(crate) fn die(why: impl Display) -> ! {
     // V8 can fail anywhere on the stack. If there is too little left to say why, the thread is lost, and the process
     // ends for that.
     malloc::reach_ahead();
@@ -187,7 +188,7 @@ pub(crate) fn die(why: &str) -> ! {
         let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
         let why = match *doing {
             Some(doing) => format!("{doing}: {why}"),
-            None => why.into(),
+            None => why.to_string(),
         };
         match DIE.get() {
             Some(die) => die(&why),
@@ -216,8 +217,8 @@ pub(crate) fn abort(why: &str) -> ! {
 
 /// V8 found itself broken: one of its own checks failed. Its memory may be corrupt, so nothing of it
 /// may run any more.
-fn broken(_: &str, _: i32, message: &str) {
-    malloc::uncounted(|| die(&format!("V8 failed a check of its own: {message}")));
+pub(crate) fn broken(_: &str, _: i32, message: &str) {
+    die(format_args!("V8 failed a check of its own: {message}"));
 }
 
 /// V8 ends the process when a program asks for an array longer than V8 can make, such as
@@ -237,7 +238,7 @@ fn broken(_: &str, _: i32, message: &str) {
 /// The lost thread may hold a lock of V8 that others wait for. So whoever hears of
 /// [`Outlet::leaving`](crate::Outlet::leaving) has to end the process within a bounded time, whatever
 /// the other runs do.
-fn printed(text: &[u8]) -> sys::Printer {
+pub(crate) fn printed(text: &[u8]) -> sys::Printer {
     thread_local! {
         static AFTER_HEADER: Cell<bool> = const { Cell::new(false) };
     }
@@ -245,9 +246,9 @@ fn printed(text: &[u8]) -> sys::Printer {
     match meaning(text, after_header) {
         Meaning::None => sys::Printer::GoesOn,
         Meaning::TooLong => sys::Printer::IsLost,
-        Meaning::Fatal => {
-            malloc::uncounted(|| die(&format!("V8 says: {}", String::from_utf8_lossy(text))))
-        }
+        Meaning::Fatal => die(fmt::from_fn(|f| {
+            write!(f, "V8 says: {}", String::from_utf8_lossy(text))
+        })),
     }
 }
 
