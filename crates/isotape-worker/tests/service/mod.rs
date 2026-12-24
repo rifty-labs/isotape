@@ -463,15 +463,6 @@ impl Service {
             .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
     }
 
-    /// Whether the worker says that it is leaving. If not, it ended without a word.
-    pub fn leaves(&mut self) -> bool {
-        match self.messages.recv() {
-            Ok(Message::Leaving) => true,
-            Ok(other) => panic!("{other:?}"),
-            Err(_) => false,
-        }
-    }
-
     /// The first message that `wanted` takes. The others are kept, in their order.
     #[track_caller]
     fn wait<T>(&mut self, wanted: impl Fn(Message) -> Result<T, Message>) -> T {
