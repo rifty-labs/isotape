@@ -618,11 +618,12 @@ Whole numbers:
 - **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as
   `JSON.parse` of a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it
   passes the limit and does not come to its end soon after, V8 has no way to stop the program alone. The run still
-  reports `'memory'`, and its process ends as above. Nobody waits the 5 seconds if such a program goes on taking memory and
-  leaves the other programs of the process less than their `heapMiB`: the process takes no new runs from then on, and the
-  others in it have their 10 seconds to finish. The same goes for
+  reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
-  until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
+  until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`.
+  Nobody waits the 5 seconds for a program that goes on taking memory after it was stopped, for whatever reason, if it has
+  more than its part and the others in the process could soon find less than their `heapMiB`: then the process takes no new
+  runs from that moment, and the others in it have 10 seconds to finish. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a

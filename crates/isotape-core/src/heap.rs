@@ -759,16 +759,16 @@ impl Share {
         held
     }
 
-    /// Whether the program is stopped, has more than its share and still takes more, while the others have too little left of
-    /// theirs. Asked once after each collection of garbage.
+    /// Whether the program is stopped, has more than its share and has taken more since, while the others have too little
+    /// left of theirs. Asked once after each collection of garbage.
     ///
     /// V8 opens pages while it collects garbage, and nobody can refuse them. A program that is stopped may go on inside a
     /// call of V8's own code, and V8 takes no limit below what is on the heap and a quarter more. With a large heap that is
     /// more than [`SPARE`]. [`HEAP_CUSHION`] is for what the others that are stopped at the same time open until their
     /// next count.
     ///
-    /// A program that has more than its share and takes no more is about to end, and then all it has is free again. Without its
-    /// thread nothing of it would be.
+    /// A program that has more than its share and has taken no more since its stop is about to end, and then all it has is
+    /// free again. Without its thread nothing of it would be.
     fn goes_on_taking(&self) -> bool {
         if !self.account.is_over() {
             return false;
@@ -778,7 +778,13 @@ impl Share {
             self.had_after_stop.set(Some(has));
             return false;
         };
-        has > had && has > self.addresses + self.more.get() && lock().is_short(HEAP_CUSHION)
+        let is_short = || lock().is_short(HEAP_CUSHION);
+        if has <= had || has <= self.addresses + self.more.get() || !is_short() {
+            return false;
+        }
+        // That can be pages of programs that have ended, and nobody loses a thread for those.
+        empty_the_store();
+        is_short()
     }
 
     /// After a collection of garbage. Whether the program has what it may.
@@ -1656,6 +1662,42 @@ mod tests {
         program.known_addresses.set(program.addresses);
         STEPS.store((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
         assert!(!program.goes_on_taking(), "it has no more than its share");
+    }
+
+    #[test]
+    fn nobody_is_lost_for_pages_that_v8_would_give_back() {
+        if !is_alone("heap::tests::nobody_is_lost_for_pages_that_v8_would_give_back") {
+            return;
+        }
+        {
+            let mut isolate = counts::isolate(v8::CreateParams::default());
+            v8::scope!(let scope, &mut isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let source = "const all = [];
+                for (let i = 0; i < 8000; i++) all.push(new Array(1000).fill(1.5));";
+            let source = v8::String::new(scope, source).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = counts::script(scope, source, &origin).unwrap();
+            script.run(scope).unwrap();
+        }
+        assert!(nobodys() > 20 * MIB, "V8 keeps the pages");
+        let program = share(64 * MIB, Held::default());
+        let share = program.addresses;
+        program.account.stop();
+        program.known_addresses.set(share);
+        program.charge(share);
+        assert!(!program.goes_on_taking());
+        program.known_addresses.set(share + PIECE);
+        // The others leave enough, but not beside what V8 keeps.
+        let others = ROOM - share - HEAP_CUSHION - 10 * MIB;
+        STEPS.fetch_add(((share + others) / PIECE) as u64, Ordering::Relaxed);
+        assert!(lock().is_short(HEAP_CUSHION));
+        assert!(!program.goes_on_taking());
+        STEPS.fetch_add((11 * MIB / PIECE) as u64, Ordering::Relaxed);
+        assert!(program.goes_on_taking());
     }
 
     /// V8 may find a place in the pages it has after its last collection, and not ask us again.
