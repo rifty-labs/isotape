@@ -20,13 +20,16 @@ on:
   push:
     branches: [main]
     paths: *paths
+  # release.yml makes its packages here, so that they are built and tried like any others.
+  workflow_call:
 
 permissions:
   contents: read
 
 # A new push to a PR cancels its older run. Runs of main each have their own group.
 concurrency:
-  group: packaging-${{ github.event.pull_request.number || github.run_id }}
+  # Called by release.yml the name of the workflow is "Release": the two do not cancel each other.
+  group: packaging-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 defaults:
@@ -62,6 +65,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.14.1
+          package-manager-cache: false
       - run: ${{ matrix.script }}
       # As a tarball: an artifact forgets which files may be executed.
       - run: tar -czf worker.tgz -C target/package/${{ matrix.system }} isotape-worker
@@ -90,6 +94,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.14.1
+          package-manager-cache: false
       - run: pnpm install --frozen-lockfile
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -144,6 +149,7 @@ jobs:
         with:
           node-version: 24.14.1
           architecture: ${{ matrix.node }}
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packages
