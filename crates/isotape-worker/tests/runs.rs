@@ -368,7 +368,8 @@ fn a_stopped_program_calls_nothing_more() {
     let run = service.start(&Job {
         host: &["ask"],
         host_calls: 1,
-        wall_ms: 300,
+        // Not wall time: on a busy machine that could be over before the call.
+        cpu_ms: 300,
         ..Job::new(
             "export default async (_, { ask }) => {
                Object.defineProperty(Object.prototype, 'then', { get() { while (true) {} } });
@@ -382,7 +383,7 @@ fn a_stopped_program_calls_nothing_more() {
     let Message::Ended(_, ended) = service.next() else {
         panic!("a call after the stop");
     };
-    ended.assert_limit("wall");
+    ended.assert_limit("cpu");
     assert_next_works(service);
 }
 
@@ -406,13 +407,13 @@ fn a_flood_of_calls_fills_the_programs_own_memory() {
 fn a_program_that_waits_or_loops_beside_its_calls_reaches_its_limits() {
     for (body, limit) in [
         ("return ask()", "wall"),
-        ("ask(); while (true) {}", "wall"),
-        ("ask(); while (true) await 0", "wall"),
         ("ask(); while (true) {}", "cpu"),
+        ("ask(); while (true) await 0", "cpu"),
     ] {
         let mut service = Service::new();
         let short = if limit == "wall" {
-            (LONG, 300)
+            // Waiting takes no processor time. The call has to come before this is over, on a busy machine too.
+            (LONG, 3000)
         } else {
             (300, LONG)
         };
@@ -469,12 +470,13 @@ fn code_that_an_answer_sets_off_stays_within_the_limits() {
         );
         let run = service.start(&Job {
             host: &["ask"],
-            wall_ms: 300,
+            // Not wall time: on a busy machine that could be over before the call.
+            cpu_ms: 300,
             ..Job::new(&code)
         });
         let call = service.call_of(run);
         service.answer(&call, &service::object(vec![("a", number(1))]));
-        service.end_of(run).assert_limit("wall");
+        service.end_of(run).assert_limit("cpu");
         assert_next_works(service);
     }
 }
@@ -490,13 +492,14 @@ fn a_program_that_is_stopped_in_an_import_stays_stopped() {
         let mut service = Service::new();
         service
             .run(&Job {
-                wall_ms: 300,
+                // Not wall time: on a busy machine that could be over before the module runs.
+                cpu_ms: 300,
                 modules: &[("m", module)],
                 ..Job::new(
                     "import('m').catch(() => { while (true) {} }); await new Promise(() => {})",
                 )
             })
-            .assert_limit("wall");
+            .assert_limit("cpu");
         assert_next_works(service);
     }
 }

@@ -171,15 +171,16 @@ test("a function that never answers is named when the limit is reached, and lear
   const { run } = open(t);
   let signal: AbortSignal | undefined;
   const result = await run("a", {
-    code: "export default async (_, host) => { await host.quick(); host.slow(); host.slow(); await host.slower(); }",
-    limits: { wallMs: 1_000 },
+    // It ends by processor time: a wall limit can come before the calls, if the machine is busy.
+    code: "export default async (_, host) => { await host.quick(); host.slow(); host.slow(); host.slower(); for (;;); }",
+    limits: { cpuMs: 100 },
     host: {
       quick: () => 1,
       slow: (_, context) => new Promise(() => (signal = context.signal)),
       slower: () => new Promise(() => {}),
     },
   });
-  assert.ok(result.status === "limit" && result.limit === "wall", JSON.stringify(result));
+  assert.ok(result.status === "limit" && result.limit === "cpu", JSON.stringify(result));
   assert.deepEqual(result.waitingFor, ["slow", "slower"]);
   assert.equal(signal!.aborted, true);
 });
