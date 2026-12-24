@@ -860,7 +860,7 @@ next `input`.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the
   time of their limits, unless others need its place. A run that was on its way to it begins there, or goes back
-  to the queue. If a run of another tenant waits and there are not places enough for it and those ahead of it,
+  to the queue as after a program that does not stop, see below. If a run of another tenant waits and there are not places enough for it and those ahead of it,
   all worn-out processes have 10 seconds left, and the runs that have not finished then are `'lost'`. In
   `'shared-process'` it is only one of them, because its place is for all: of those without a run of the tenant
   that waits, the one that will be idle first.

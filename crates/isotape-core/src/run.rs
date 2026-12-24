@@ -100,7 +100,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
     /// that modules import.
     ///
-    /// Can come after `ended`: how much is left shows only when the isolate is gone.
+    /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
+    /// is too much of more than one kind.
     fn worn_out(&self);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -1019,8 +1020,8 @@ pub(crate) mod tests {
     }
 
     /// Whether this is a process for the test `name` alone, a path from the root of the crate. If not, runs it
-    /// in one: nothing begins any more in a process that has lost a thread or is worn out, and other tests of
-    /// this one want to run programs.
+    /// in one: nothing begins any more in a process that has lost a thread or used up V8's types, and other
+    /// tests of this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {

@@ -100,7 +100,7 @@ export type Outcome =
   | { readonly type: "environment"; readonly state: Uint8Array }
   /** Of a preparation: the setup left something that cannot be stored. */
   | { readonly type: "cannot-be-kept"; readonly message: string }
-  /** Nothing of it has begun, and nothing will: the process was leaving or worn out when it came. Give it to another. */
+  /** Nothing of it has begun, and nothing will: the process is leaving, or too worn out for one more. Give it to another. */
   | { readonly type: "not-begun" };
 
 export interface Ended {
