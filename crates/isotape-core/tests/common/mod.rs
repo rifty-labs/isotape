@@ -254,6 +254,19 @@ pub fn string(text: &str) -> Model {
     Model::String(model::units(text))
 }
 
+/// An array of long bytes that are in the file, each as where it begins and how long it is.
+pub fn put_places(body: &mut Vec<u8>, places: &[(u32, u32)]) {
+    body.extend([10, places.len() as u8]);
+    for &(at, len) in places {
+        body.push(13);
+        body.extend(at.to_le_bytes());
+        body.extend(len.to_le_bytes());
+        while body.len() % 8 != len as usize % 8 {
+            body.push(0);
+        }
+    }
+}
+
 pub fn input(value: &Model) -> Input {
     let message = model::encode(value, u32::MAX).unwrap();
     Input::in_message(&Arc::new(message), 0)

@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::io::Seek;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -34,12 +36,15 @@ const CLOSES_IN_CHILDREN: libc::c_int = 0;
 
 const KILL: u32 = 0;
 const START: u32 = 1;
+const NO_FILE: u32 = u32::MAX;
 
 struct Starter {
     process: Child,
     orders: Option<ChildStdin>,
     socket: Option<UnixStream>,
     text: Vec<u8>,
+    /// What it has said about the memory there is.
+    total: Option<u64>,
     /// Arrived, and the line about them not yet read.
     descriptors: Vec<OwnedFd>,
 }
@@ -110,6 +115,7 @@ impl Starter {
             process,
             socket: Some(socket),
             text: Vec::new(),
+            total: None,
             descriptors: Vec::new(),
         }
     }
@@ -135,16 +141,25 @@ impl Starter {
     }
 
     fn order(&mut self, what: u32, number: u32) {
-        let order = [what.to_le_bytes(), number.to_le_bytes()].concat();
+        self.order_with(what, number, NO_FILE);
+    }
+
+    fn order_with(&mut self, what: u32, number: u32, file: u32) {
+        let order = [what, number, file].map(u32::to_le_bytes).concat();
         self.orders.as_mut().unwrap().write_all(&order).unwrap();
     }
 
-    /// The next line. Empty if the starter closed the socket.
+    /// The next line, but for that about all memory. Empty if the starter closed the socket.
     fn line(&mut self) -> String {
         loop {
             if let Some(end) = self.text.iter().position(|&byte| byte == b'\n') {
-                let line = self.text.drain(..=end).collect();
-                return String::from_utf8(line).unwrap().trim_end().into();
+                let line = String::from_utf8(self.text.drain(..=end).collect()).unwrap();
+                if let Some(total) = line.strip_prefix(r#"{"total":"#) {
+                    let total = total.trim_end().strip_suffix('}').unwrap().parse();
+                    assert_eq!(self.total.replace(total.unwrap()), None, "it is said once");
+                    continue;
+                }
+                return line.trim_end().into();
             }
             if self.receive() == 0 {
                 return String::new();
@@ -214,15 +229,27 @@ impl Starter {
     }
 
     fn id(&mut self, number: u32) -> u32 {
+        let (id, has_file) = self.id_and_file(number);
+        assert!(!has_file, "a file nobody gave");
+        id
+    }
+
+    /// Also whether the worker has the file.
+    fn id_and_file(&mut self, number: u32) -> (u32, bool) {
         let line = self.line();
-        let id = line.strip_prefix(&format!(r#"{{"started":{number},"pid":"#));
-        let id = id.and_then(|rest| rest.strip_suffix('}'));
-        id.unwrap_or_else(|| panic!("{line}")).parse().unwrap()
+        let rest = line.strip_prefix(&format!(r#"{{"started":{number},"pid":"#));
+        let rest = rest.and_then(|rest| rest.strip_suffix('}')?.split_once(r#","file":"#));
+        let (id, file) = rest.unwrap_or_else(|| panic!("{line}"));
+        (id.parse().unwrap(), file.parse().unwrap())
     }
 
     /// What it says about a worker it has started, and the answers Node gives by itself.
     fn started(&mut self, number: u32) -> Worker {
         let id = self.id(number);
+        self.pipes_of(number, id)
+    }
+
+    fn pipes_of(&mut self, number: u32, id: u32) -> Worker {
         let pipes = ["stdin", "stdout", "stderr"].map(|name| {
             let pipe = self.pipe(number, name);
             self.answer("NODE_HANDLE_ACK");
@@ -469,6 +496,116 @@ fn a_worker_has_its_own_three_pipes_and_nothing_else() {
             assert!(what.starts_with("socket:"), "{number} is {what}");
             assert!(seen.insert(what), "two workers have the same pipe");
         }
+    }
+}
+
+/// A file in memory without a name, as the service makes it. This process has it open for writing.
+#[cfg(target_os = "linux")]
+fn file_in_memory() -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+        .open("/dev/shm")
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_has_the_file_of_the_service_for_reading_only() {
+    // The shell has the script open, too: see above.
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/up.sh");
+    let mut starter = Starter::new(script);
+    let files = [file_in_memory(), file_in_memory()];
+    let (mut seen, mut workers) = (Vec::new(), Vec::new());
+    for (number, file) in [(1, &files[0]), (2, &files[1])] {
+        starter.order_with(START, number, file.as_raw_fd() as u32);
+        let (id, has_file) = starter.id_and_file(number);
+        assert!(has_file);
+        let mut worker = starter.pipes_of(number, id);
+        worker.waiting("stdout").read_exact(&mut [0; 3]).unwrap();
+        let mut descriptors = worker.descriptors();
+        descriptors.retain(|_, what| what != script);
+        let numbers: Vec<_> = descriptors.keys().copied().collect();
+        assert_eq!(numbers, [0, 1, 2, 3], "{descriptors:?}");
+        let its = fs::metadata(format!("/proc/{id}/fd/3")).unwrap();
+        assert_eq!(its.ino(), file.metadata().unwrap().ino());
+        let flags = fs::read_to_string(format!("/proc/{id}/fdinfo/3")).unwrap();
+        let flags = flags.lines().find_map(|line| line.strip_prefix("flags:"));
+        let flags = i32::from_str_radix(flags.unwrap().trim(), 8).unwrap();
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+        let to_end_first = fs::read_to_string(format!("/proc/{id}/oom_score_adj")).unwrap();
+        assert_eq!(to_end_first.trim(), "1000");
+        seen.push(its.ino());
+        // Nobody else gets it.
+        starter.order(START, number + 10);
+        let another = starter.started(number + 10);
+        // The end of one would be told between the lines that this test waits for.
+        workers.extend([worker, another]);
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
+/// The service makes its files by it, so it has to know before the first worker has one.
+#[cfg(target_os = "linux")]
+#[test]
+fn how_much_memory_there_is_comes_before_the_first_worker() {
+    let mut starter = Starter::with(YES, &["400"]);
+    starter.start(1);
+    assert_eq!(starter.total, Some(800 << 20));
+    let mut starter = Starter::new(YES);
+    starter.start(1);
+    // That of the machine, or of a group that this test is in.
+    let machine = fs::read_to_string("/proc/meminfo").unwrap();
+    let machine = machine.split_whitespace().nth(1).unwrap().parse::<u64>();
+    assert!((1..=machine.unwrap() << 10).contains(&starter.total.unwrap()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_starts_without_a_file_that_cannot_be_given() {
+    let name = std::env::temp_dir().join(format!("isotape-named-{}", std::process::id()));
+    fs::write(&name, "x").unwrap();
+    let named = File::open(&name).unwrap();
+    let (socket, _other) = UnixStream::pair().unwrap();
+    let numbers = [
+        named.as_raw_fd() as u32,
+        socket.as_raw_fd() as u32,
+        // Nothing is open there.
+        1 << 20,
+        NO_FILE - 1,
+    ];
+    let mut starter = Starter::new(WORKER);
+    // The end of one would be told between the lines that this test waits for.
+    let mut workers = Vec::new();
+    for (number, file) in (1..).zip(numbers) {
+        starter.order_with(START, number, file);
+        let (id, has_file) = starter.id_and_file(number);
+        assert!(!has_file, "{number}");
+        let mut worker = starter.pipes_of(number, id);
+        worker.greets();
+        workers.push(worker);
+    }
+    fs::remove_file(name).unwrap();
+}
+
+/// With the lock of the starter and its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_with_the_file_locks_itself_and_works() {
+    let mut starter = Starter::new(WORKER);
+    for (number, what) in [(1, 1), (2, 2), (3, 3)] {
+        let file = file_in_memory();
+        starter.order_with(what, number, file.as_raw_fd() as u32);
+        let (id, has_file) = starter.id_and_file(number);
+        assert!(has_file);
+        let mut worker = starter.pipes_of(number, id);
+        worker.greets();
+        drop(worker.pipes.remove("stdin"));
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"ended":{number},"code":0,"signal":null}}"#)
+        );
     }
 }
 
@@ -1176,11 +1313,11 @@ fn many_orders_in_one_write_are_all_followed() {
     const COUNT: u32 = 600;
     let mut starter = Starter::new(YES);
     let orders: Vec<u8> = (1..=COUNT)
-        .flat_map(|number| [KILL, number])
+        .flat_map(|number| [KILL, number, NO_FILE])
         .flat_map(u32::to_le_bytes)
         .collect();
     // Cut where no order ends.
-    let (first, rest) = orders.split_at(4099);
+    let (first, rest) = orders.split_at(4102);
     for part in [first, rest] {
         starter.orders.as_mut().unwrap().write_all(part).unwrap();
     }

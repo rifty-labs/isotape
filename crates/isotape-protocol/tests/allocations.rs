@@ -83,6 +83,9 @@ impl Sink for Nowhere {
     fn shared_bytes(&mut self, _: u32) -> Result<(), ()> {
         Ok(())
     }
+    fn bytes_in_file(&mut self, _: u32, _: u32) -> Result<(), ()> {
+        Ok(())
+    }
     fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<(), DecodeError<()>> {
         while elements.next(self)?.is_some() {}
         Ok(())
