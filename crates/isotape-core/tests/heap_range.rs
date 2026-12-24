@@ -476,6 +476,56 @@ scenes! {
     }
 
     /// What is on the heap may be garbage. V8 collects it before a program is stopped for a large object.
+    /// V8 gives back the end, but nobody finds room there for a large object.
+    fn an_array_cut_short_counts_in_full_until_it_is_gone() {
+        // They lie side by side before they are cut.
+        let program = Actor::start(64 * MIB, "let all = [];
+            const garbage = () => { for (let i = 0; i < 100; i++) new Array(1 << 17).fill(1.5); };
+            for (let i = 0; i < 20; i++) {
+                const some = Array.from({ length: 4 }, () => new Array(1 << 20).fill(1.5));
+                garbage();
+                for (const it of some) it.length = 1;
+                all.push(some);
+                garbage();
+            }
+            await host.go();
+            all = [];
+            for (;;) {
+                garbage();
+                await host.go();
+            }");
+        // Another one, or nobody would miss the room.
+        let other = Actor::start(16 * MIB, "await host.go()");
+        other.waits().unwrap();
+        let call = program.waits().unwrap();
+        let (shares, _) = isotape_core::heap_sums();
+        assert!(shares >= 500 * MIB, "{shares}");
+        assert!(isotape_core::heap_range().1 < 128 * MIB);
+        check_the_count(0);
+        program.go(call);
+        // When V8 collects all of its garbage is its own affair.
+        for _ in 0..100 {
+            let call = program.waits().unwrap();
+            if isotape_core::heap_sums().0 == (64 + 48 + 16 + 48) * MIB {
+                return;
+            }
+            program.go(call);
+        }
+        panic!("it still counts");
+    }
+
+    /// The arrays had 3.7 GiB. What they leave free is enough for all that comes after them.
+    fn a_program_alone_uses_what_its_arrays_leave_free() {
+        let run = Actor::start(128 * MIB, "const all = [];
+            for (let i = 0; i < 900; i++) {
+                all.push(new Array(1 << 20).fill(1));
+                all[i].length = 1;
+            }
+            for (let i = 0; i < 80_000; i++) all.push(new Array(100).fill(1.5));
+            return all.length");
+        assert_eq!(run.end(), ended("80900"));
+    }
+
     fn garbage_does_not_count_against_a_large_object() {
         let program = Actor::start(
             64 * MIB,
@@ -618,8 +668,10 @@ scenes! {
         let state = "globalThis.all = [];
             for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));";
         let state = state_of(state);
-        let neighbour = Actor::start(1900 * MIB, &format!("{IN_PIECES} {} await host.go(); return all.length",
-            "for (let i = 0; i < 115; i++) all.push(new Array(1 << 20).fill(1.5));"));
+        // `slice`, as `fill` makes a second array of each, and what that leaves free counts too.
+        let neighbour = Actor::start(1900 * MIB, "const one = new Array(1 << 20).fill(1.5), all = [one];
+            for (let i = 1; i < 225; i++) all.push(one.slice());
+            await host.go(); return all.length");
         let call = neighbour.waits().unwrap();
         let runs = [(); 2].map(|()| Actor::of(program(620 * MIB, "return all.length").snapshot(&state)));
         for run in &runs {
@@ -719,21 +771,28 @@ scenes! {
     /// anybody can tell it what to do then. That costs the run and not the process.
     fn a_state_that_finds_no_place_costs_one_run() {
         let state = state_of("globalThis.text = 'ab'.repeat(240 << 20); text.indexOf('c')");
-        let holes = "const pins = []; let all = [];
-            const add = size => {
-                all.push(new Array(size).fill(1.5));
-                pins.push(new Array(16_800).fill(1.5));
-            };
-            for (let i = 0; i < 720; i++) add(1 << 17);
-            await host.go();
+        // One program leaves holes, and another keeps small arrays between them. What lies free behind arrays of its own
+        // would count for the first one, and there would be no room for the run to begin.
+        let holes = "const one = new Array(1 << 20).fill(1.5), two = new Array(1_100_000).fill(1.5);
+            let all = [];
+            for (let i = 0; i < 95; i++) { all.push(one.slice()); await host.go(); }
             all = [];
-            for (;;) { add(1 << 19); await host.go(); }";
+            for (;;) { all.push(two.slice()); await host.go(); }";
+        let between = "const all = []; for (;;) { all.push(new Array(16_800).fill(1.5)); await host.go(); }";
         let neighbour = Actor::start(16 * MIB, "await host.go(); return 'still here'");
         let call = neighbour.waits().unwrap();
-        // One after another. Together they fill 3240 MiB.
+        let between = Actor::start(64 * MIB, between);
+        let mut go_between = between.waits().unwrap();
+        // One after another. Together they fill 2400 MiB.
         let mut programs = [(); 3].map(|()| {
-            let program = Actor::start(920 * MIB, holes);
-            let call = program.waits().unwrap();
+            let program = Actor::start(860 * MIB, holes);
+            let mut call = program.waits().unwrap();
+            for _ in 1..95 {
+                between.go(go_between);
+                go_between = between.waits().unwrap();
+                program.go(call);
+                call = program.waits().unwrap();
+            }
             (program, call)
         });
         let mut all_go_on = || {

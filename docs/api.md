@@ -634,7 +634,9 @@ Whole numbers:
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
-  number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
+  number each take 1.3 GiB if they were long before. What lies free behind such arrays is of little use to other programs in
+  the process. So it counts as if the program still had it, until these arrays are gone or the program uses it again.
+  `slice` makes one that takes only what it needs. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
@@ -1266,12 +1268,16 @@ next `input`.
   its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
   The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
   one tenant must not delay another, use `'process-per-tenant'`.
-- isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
-  in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
-  process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
-  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. A run
+- isotape keeps each program to its part of the 4 GiB, with one gap: programs that together may take nearly all of it can
+  leave what is free in many small pieces. Any program there that then needs a larger piece, for a single array or string, ends with
+  `'memory'` within its own limits, and its process ends as after any program that cannot be stopped. A run
   whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
   its process ends in the same way.
+  - In 40 000 runs of ordinary programs (JSON, `Map`, long texts, sorting, tables of numbers), up to 20 at a time in one process, none
+    ended like this. The largest free piece was never less than 611 MiB.
+  - Programs that all do their worst come further. 20 with a `heapMiB` of 128 left a piece of 377 MiB, enough for any of
+    them. 11 with 256 left 24 MiB, and 5 with 640 left 14.
+  - What helps: the default placement, where a tenant can do this only to itself, or a `heapMiB` of 128 and less.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
   made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
   half, so others wait only if the rest has no room for them: many runs that begin meanwhile, or one with a very large

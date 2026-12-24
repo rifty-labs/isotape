@@ -23,15 +23,15 @@
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
-//! | V8 closes the end of a large object that was cut short | Its last step stays open, and [`close`] remembers whose that is. |
+//! | V8 closes the end of a large object that was cut short | Its last step stays open, and [`close`] remembers whose that is. The end counts as open, and for that program, until this step is closed or the program uses the end again: see [`OWNERS`]. |
 //!
 //! The shares grow in two places only, [`Claim::take`] and [`Share::hold`], and both look at the whole sum.
 //!
 //! Machine code is not in this range, see [`Claim`].
 //!
-//! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for a
-//! large object although there is enough in all: seen for 8 MiB, with 2.5 GiB open. That one is then lost, with the
-//! limit `memory`.
+//! **Not closed:** programs whose shares take most of the range can leave it full of holes, if they drop large objects and
+//! keep small ones between them. Then one that needs a large piece finds none although there is enough in all. It is lost,
+//! with the limit `memory`.
 //!
 //! The functions V8 calls here run under its locks. They allocate nothing, do not call V8, and hold our
 //! lock for a few steps only.
@@ -41,7 +41,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::allocator::Refusal;
@@ -631,6 +631,38 @@ impl Share {
         true
     }
 
+    /// The program needs `next` on top of what it has. If that is more than there is and the program is alone, nobody
+    /// misses what lies behind its arrays, and that no longer counts. See [`OWNERS`].
+    fn lets_go_of_ends(&self, next: usize) {
+        if ENDS[self.slot].load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let is_room = open_or_promised(STEPS.load(Ordering::Relaxed)) + next <= ROOM;
+        if is_room && self.hold(next) {
+            return;
+        }
+        let heap = lock();
+        let is_alone = heap.slots == 1 << self.slot && heap.queue.is_empty();
+        drop(heap);
+        if !is_alone {
+            return;
+        }
+        let marked = self.marked.take();
+        let mut ends = 0;
+        for owner in &OWNERS[marked.clone()] {
+            let mark = owner.load(Ordering::Relaxed);
+            if slot_of(mark) == Some(self.slot) {
+                ends += without_ends(owner, mark);
+            }
+        }
+        self.marked.set(marked);
+        let known = self.known_addresses.get();
+        self.known_addresses
+            .set(known.saturating_sub(ends as usize * PIECE));
+        self.charge(self.known_addresses.get() + self.since.get());
+        less_is_open(ends);
+    }
+
     /// Asks V8 what is on the heap. `isolate` was made after [`enter`](Self::enter).
     pub(crate) fn held(&self, isolate: &mut v8::Isolate) -> Held {
         self.spaces(isolate).0
@@ -669,7 +701,8 @@ impl Share {
 
     /// Finds out what the program has. Some of that can have been nobody's.
     fn measure(&self, isolate: &mut v8::Isolate) -> Held {
-        let (held, code) = self.spaces(isolate);
+        let (mut held, code) = self.spaces(isolate);
+        held.addresses += ENDS[self.slot].load(Ordering::Relaxed) * PIECE;
         self.known_bytes.set(held.bytes);
         self.known_code.set(code);
         self.known_addresses.set(held.addresses);
@@ -693,9 +726,11 @@ impl Share {
         } else {
             0
         };
+        self.lets_go_of_ends(next);
         // Here too.
         let mut is_held = self.hold(next);
-        let lacks = (held.addresses + next).saturating_sub(self.addresses + self.more.get());
+        let lacks =
+            (self.known_addresses.get() + next).saturating_sub(self.addresses + self.more.get());
         let heap = lock();
         let (is_short, is_awaited) = (heap.is_short(lacks), !heap.queue.is_empty());
         drop(heap);
@@ -720,11 +755,15 @@ impl Share {
 impl Drop for Share {
     fn drop(&mut self) {
         // V8 keeps pages for others. From here on they are nobody's.
+        let mut ends = 0;
         for owner in &OWNERS[self.marked.take()] {
             let mark = owner.load(Ordering::Relaxed);
             if slot_of(mark) == Some(self.slot) {
-                disown(owner, mark);
+                ends += disown(owner, mark);
             }
+        }
+        if ends > 0 {
+            less_is_open(ends);
         }
         self.charge(0);
         let mut heap = lock();
@@ -796,8 +835,9 @@ impl Drop for Inside {
 /// Where the range starts. 0 until V8 has reserved it.
 static START: AtomicUsize = AtomicUsize::new(0);
 
-/// How many steps of it are open, by whom and for whatever, plus 2^32 times those that isolates which are being
-/// made may still open. One number, so that what such an isolate opens goes from one to the other at once.
+/// How many steps of it are open, by whom and for whatever, or count as open, see [`OWNERS`]; plus 2^32 times those that
+/// isolates which are being made may still open. One number, so that what such an isolate opens goes from one to the other
+/// at once.
 static STEPS: AtomicU64 = AtomicU64::new(0);
 
 /// What the shares are charged of the steps that are open, in bytes. All together, and never more than the shares have.
@@ -821,8 +861,22 @@ fn open_or_promised(steps: u64) -> usize {
 /// That a large object is there we know of a piece longer than one step, and of one whose end V8 has given back because
 /// the object was cut short: see [`mark`]. A step that was opened alone is a [`single`]: a large object, or a page for
 /// small ones. Such a page can have come to another program since. A large object cannot: `--no-large-page-pool`.
-static OWNERS: [AtomicU16; RANGE_BYTES / PIECE] =
-    [const { AtomicU16::new(0) }; RANGE_BYTES / PIECE];
+///
+/// **Ends.** The upper half says how many steps right behind this one the same program had for large objects, and V8 has
+/// closed. They count as open and are charged to the program until V8 closes this step too, or the program opens them
+/// again. Mostly that is the end of an array that was cut short. Others can use it, but nobody finds room there for a large
+/// object. If that cost nothing, a program could make many large arrays, cut each short and keep it, and so take the whole
+/// range with a small heap.
+///
+/// It can also be an array that is gone and lay behind another: V8 closes both in the same way.
+static OWNERS: [AtomicU32; RANGE_BYTES / PIECE] =
+    [const { AtomicU32::new(0) }; RANGE_BYTES / PIECE];
+
+/// For each slot the steps that count as open only for that.
+static ENDS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+
+/// One step behind, in [`OWNERS`].
+const BEHIND: u32 = 1 << 16;
 
 /// For each slot what its program has in the steps that are marked, see [`weight`].
 static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -837,20 +891,24 @@ const _: () = assert!(
 );
 
 /// A step of a large object. `bytes` of it are open, or more.
-fn mark(slot: usize, bytes: usize) -> u16 {
-    ((bytes / PAGE) as u16) << 8 | (slot as u16 + 1)
+fn mark(slot: usize, bytes: usize) -> u32 {
+    ((bytes / PAGE) as u32) << 8 | (slot as u32 + 1)
 }
 
 /// A step that was opened alone.
-fn single(slot: usize) -> u16 {
-    IS_SINGLE << 8 | (slot as u16 + 1)
+fn single(slot: usize) -> u32 {
+    IS_SINGLE << 8 | (slot as u32 + 1)
 }
 
 /// In place of the pages. A step has 64 at most.
-const IS_SINGLE: u16 = 0xff;
+const IS_SINGLE: u32 = 0xff;
 
-fn slot_of(mark: u16) -> Option<usize> {
-    usize::from(mark & 0xff).checked_sub(1)
+fn is_single(mark: u32) -> bool {
+    mark % BEHIND >> 8 == IS_SINGLE
+}
+
+fn slot_of(mark: u32) -> Option<usize> {
+    ((mark & 0xff) as usize).checked_sub(1)
 }
 
 /// The units of [`MARKED`]: steps of large objects, and steps that were opened alone. 1 is a page in the former that we
@@ -859,32 +917,85 @@ const LARGE: u64 = 1 << 20;
 const SINGLE: u64 = 1 << 40;
 
 /// What the step counts in [`MARKED`].
-fn weight(mark: u16) -> u64 {
-    match mark >> 8 {
+fn weight(mark: u32) -> u64 {
+    match mark % BEHIND >> 8 {
         IS_SINGLE => SINGLE,
         pages => LARGE + u64::from(pages),
     }
 }
 
-fn own(owner: &AtomicU16, mark: u16) {
+/// The steps behind it that counted as open and no longer do.
+fn own(owner: &AtomicU32, mark: u32) -> u64 {
     // The system can have refused a piece here after we have counted it.
-    disown(owner, owner.load(Ordering::Relaxed));
+    let ends = disown(owner, owner.load(Ordering::Relaxed));
     if let Some(slot) = slot_of(mark) {
         MARKED[slot].fetch_add(weight(mark), Ordering::Relaxed);
     }
     owner.store(mark, Ordering::Relaxed);
+    ends
 }
 
 /// Whoever takes the mark away takes it off the count, so that happens once. Nothing if `mark` is no longer there:
 /// another thread may have closed the piece, and a third opened one in its place.
-fn disown(owner: &AtomicU16, mark: u16) {
+///
+/// The steps behind it that counted as open and no longer do. The caller takes them off [`STEPS`].
+fn disown(owner: &AtomicU32, mark: u32) -> u64 {
     let Some(slot) = slot_of(mark) else {
-        return;
+        return 0;
     };
     let taken = owner.compare_exchange(mark, 0, Ordering::Relaxed, Ordering::Relaxed);
-    if taken.is_ok() {
-        MARKED[slot].fetch_sub(weight(mark), Ordering::Relaxed);
+    if taken.is_err() {
+        return 0;
     }
+    MARKED[slot].fetch_sub(weight(mark), Ordering::Relaxed);
+    let ends = mark / BEHIND;
+    if ends > 0 {
+        ENDS[slot].fetch_sub(ends as usize, Ordering::Relaxed);
+    }
+    ends.into()
+}
+
+/// `count` more steps behind this one go on counting as open, if it is a step of the program in `slot`. How many do.
+fn keep_ends(owner: &AtomicU32, slot: usize, count: u64) -> u64 {
+    // Never more than the range has: two programs that take turns with a page could add them up without end.
+    let kept = |mark| count.min(OWNERS.len() as u64 - u64::from(mark / BEHIND));
+    let more = |mark| (slot_of(mark) == Some(slot)).then(|| mark + kept(mark) as u32 * BEHIND);
+    let before = owner.try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+    let kept = before.map_or(0, kept);
+    if kept > 0 {
+        ENDS[slot].fetch_add(kept as usize, Ordering::Relaxed);
+    }
+    kept
+}
+
+/// The program in `slot` has opened these steps. Those that counted as open already do so once, and what is left of
+/// them lies behind the last one now.
+fn use_ends(slot: usize, opened: &Range<usize>) {
+    let Some(before) = opened.start.checked_sub(1).map(|at| &OWNERS[at]) else {
+        return;
+    };
+    let mark = before.load(Ordering::Relaxed);
+    if mark / BEHIND == 0 || opened.is_empty() || slot_of(mark) != Some(slot) {
+        return;
+    }
+    let ends = without_ends(before, mark);
+    let left = ends.saturating_sub(opened.len() as u64);
+    less_is_open(ends - keep_ends(&OWNERS[opened.end - 1], slot, left));
+}
+
+/// The steps behind it that counted as open and no longer do. Nothing if `mark` is no longer there: then V8 closes this
+/// step just now, and with it the count of what is behind it.
+fn without_ends(owner: &AtomicU32, mark: u32) -> u64 {
+    let ends = mark / BEHIND;
+    let (Some(slot), 1..) = (slot_of(mark), ends) else {
+        return 0;
+    };
+    let taken = owner.compare_exchange(mark, mark % BEHIND, Ordering::Relaxed, Ordering::Relaxed);
+    if taken.is_err() {
+        return 0;
+    }
+    ENDS[slot].fetch_sub(ends as usize, Ordering::Relaxed);
+    ends.into()
 }
 
 /// V8 has reserved `len` addresses for no program.
@@ -910,8 +1021,12 @@ pub fn heap_sums() -> (usize, usize) {
 /// Where the range starts and how much of it is open. For tests.
 #[doc(hidden)]
 pub fn heap_range() -> (usize, usize) {
-    let open = STEPS.load(Ordering::Relaxed) & 0xffff_ffff;
-    (START.load(Ordering::Relaxed), open as usize * PIECE)
+    let open = (STEPS.load(Ordering::Relaxed) & 0xffff_ffff) as usize * PIECE;
+    let ends: usize = ENDS.iter().map(|it| it.load(Ordering::Relaxed)).sum();
+    (
+        START.load(Ordering::Relaxed),
+        open.saturating_sub(ends * PIECE),
+    )
 }
 
 /// The steps of the range that these addresses begin in.
@@ -937,7 +1052,9 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
     // SAFETY: `Inside` keeps the share alive while the pointer is set, and only this thread sets it.
     let program = unsafe { INSIDE.get().as_ref() };
     if let Some(share) = program.filter(|share| share.is_running()) {
-        if !share.may_open(owners.len() * PIECE) {
+        let len = owners.len() * PIECE;
+        share.lets_go_of_ends(len);
+        if !share.may_open(len) {
             return Some(false);
         }
     } else {
@@ -947,20 +1064,23 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
         // More than what is taken off is there: this thread has promised it.
         STEPS.fetch_add(count.wrapping_sub(promised << 32), Ordering::Relaxed);
     }
-    if let Some(share) = program {
-        share.marks_steps(steps);
-    }
-    match (program, owners) {
-        (Some(share), [owner]) => own(owner, single(share.slot)),
-        (Some(share), [full @ .., last]) => {
-            for owner in full {
-                own(owner, mark(share.slot, PIECE));
-            }
+    let Some(share) = program else {
+        return Some(true);
+    };
+    let ends = match owners {
+        [] => 0,
+        [owner] => own(owner, single(share.slot)),
+        [full @ .., last] => {
+            let ends = full.iter().map(|owner| own(owner, mark(share.slot, PIECE)));
             // V8 has rounded `len` up to whole steps, so this one may hold next to nothing.
-            own(last, mark(share.slot, 0));
+            ends.sum::<u64>() + own(last, mark(share.slot, 0))
         }
-        _ => {}
+    };
+    if ends > 0 {
+        less_is_open(ends);
     }
+    use_ends(share.slot, &steps);
+    share.marks_steps(steps);
     Some(true)
 }
 
@@ -972,16 +1092,31 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
     let Some(closed) = steps(start, len) else {
         return false;
     };
-    let count = closed.len() as u64;
-    for owner in &OWNERS[closed] {
-        disown(owner, owner.load(Ordering::Relaxed));
-    }
-    let left = start % PIECE;
     // SAFETY: as in `may_open`.
-    if let Some(share) = unsafe { INSIDE.get().as_ref() }.filter(|_| left != 0)
-        && let Some(cut) = steps(start - left, PIECE)
-    {
-        own(&OWNERS[cut.start], mark(share.slot, left));
+    let program = unsafe { INSIDE.get().as_ref() };
+    let before = closed.start.checked_sub(1).map(|at| &OWNERS[at]);
+    let mut count = closed.len() as u64;
+    // Of these, what the program had for large objects, and what was behind that already. Not pages for small ones: V8 may
+    // have kept those, and then nobody was charged for them.
+    let mut ends = 0;
+    for owner in &OWNERS[closed] {
+        let mark = owner.load(Ordering::Relaxed);
+        let behind = disown(owner, mark);
+        count += behind;
+        if program.is_some_and(|share| slot_of(mark) == Some(share.slot)) {
+            ends += behind + u64::from(!is_single(mark));
+        }
+    }
+    if let (Some(share), Some(before)) = (program, before) {
+        let left = start % PIECE;
+        if left != 0 {
+            let behind = own(before, mark(share.slot, left));
+            count += behind;
+            ends += behind;
+        }
+        if ends > 0 {
+            count -= keep_ends(before, share.slot, ends);
+        }
     }
     less_is_open(count);
     true
@@ -1288,10 +1423,127 @@ mod tests {
         assert_eq!((heap_range().1, addresses(0)), (0, 0));
     }
 
+    /// The end that V8 has closed goes on counting for the program, until what is left of the array is gone.
+    #[test]
+    fn an_array_cut_short_counts_in_full_until_it_is_gone() {
+        if !is_alone("heap::tests::an_array_cut_short_counts_in_full_until_it_is_gone") {
+            return;
+        }
+        let program = program();
+        let _inside = program.enter();
+        let counts = || STEPS.load(Ordering::Relaxed);
+        let ends = || ENDS[program.slot].load(Ordering::Relaxed);
+        let at = |step: usize| RANGE_BYTES + step * PIECE;
+        assert_eq!(may_open(at(0), 8 * PIECE), Some(true));
+        // Inside of a step, twice, and where one begins.
+        assert!(close(at(5) + PAGE, 3 * PIECE - PAGE));
+        assert_eq!((counts(), ends(), heap_range().1), (8, 2, 6 * PIECE));
+        assert!(close(at(5), PAGE));
+        assert!(close(at(2), 3 * PIECE));
+        assert_eq!((counts(), ends(), heap_range().1), (8, 6, 2 * PIECE));
+        // Another program uses some of the end, and gives it back. That changes nothing here.
+        let other = share(64 * MIB, Held::default());
+        INSIDE.set(Rc::as_ptr(&other));
+        assert_eq!(may_open(at(2), PIECE), Some(true));
+        assert_eq!((counts(), ends()), (9, 6));
+        assert!(close(at(2), PIECE));
+        INSIDE.set(Rc::as_ptr(&program));
+        assert_eq!((counts(), ends()), (8, 6));
+        // What the program uses again counts once.
+        assert_eq!(may_open(at(2), PIECE), Some(true));
+        assert_eq!((counts(), ends()), (8, 5));
+        assert_eq!(may_open(at(3), 2 * PIECE), Some(true));
+        assert_eq!((counts(), ends(), heap_range().1), (8, 3, 5 * PIECE));
+        // One behind the other, and the first is gone first.
+        assert!(close(at(0), 2 * PIECE));
+        assert_eq!((counts(), ends()), (6, 3));
+        assert!(close(at(3), 2 * PIECE));
+        assert_eq!((counts(), ends()), (6, 5));
+        assert!(close(at(2), PIECE));
+        assert_eq!((counts(), ends(), heap_range().1), (0, 0, 0));
+        assert_eq!(MARKED[program.slot].load(Ordering::Relaxed), 0);
+    }
+
+    /// V8 may have kept such pages, of this program or of another, and nobody is charged for those.
+    #[test]
+    fn pages_that_are_closed_count_for_nobody() {
+        if !is_alone("heap::tests::pages_that_are_closed_count_for_nobody") {
+            return;
+        }
+        let program = program();
+        let _inside = program.enter();
+        for step in 0..3 {
+            assert_eq!(may_open(RANGE_BYTES + step * PIECE, PIECE), Some(true));
+        }
+        for step in [1, 2] {
+            assert!(close(RANGE_BYTES + step * PIECE, PIECE));
+        }
+        assert_eq!(STEPS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_program_alone_uses_the_whole_range_whatever_it_cuts() {
+        if !is_alone("heap::tests::a_program_alone_uses_the_whole_range_whatever_it_cuts") {
+            return;
+        }
+        let first = program();
+        let inside = first.enter();
+        first.has_begun.set(true);
+        let mut cut = 0;
+        let mut cuts_one = || {
+            let start = RANGE_BYTES + cut * 100 * PIECE;
+            let is_there = may_open(start, 100 * PIECE) == Some(true);
+            if is_there {
+                close(start + PAGE, 100 * PIECE - PAGE);
+                cut += 1;
+                // As after a collection of garbage.
+                let ends = ENDS[first.slot].load(Ordering::Relaxed);
+                first.known_addresses.set((ends + cut) * PIECE);
+                first.since.set(0);
+            }
+            is_there
+        };
+        let second = share(64 * MIB, Held::default());
+        assert_eq!((0..150).filter(|_| cuts_one()).count(), 138);
+        drop(second);
+        assert_eq!((0..20).filter(|_| cuts_one()).count(), 20);
+        drop((inside, first));
+    }
+
+    #[test]
+    fn ends_go_with_their_program() {
+        if !is_alone("heap::tests::ends_go_with_their_program") {
+            return;
+        }
+        let first = program();
+        let inside = first.enter();
+        assert_eq!(may_open(RANGE_BYTES, 8 * PIECE), Some(true));
+        assert!(close(RANGE_BYTES + PAGE, 8 * PIECE - PAGE));
+        assert_eq!(STEPS.load(Ordering::Relaxed), 8);
+        drop((inside, first));
+        assert_eq!((STEPS.load(Ordering::Relaxed), nobodys()), (1, PIECE));
+        assert!(close(RANGE_BYTES, PIECE));
+        assert_eq!(STEPS.load(Ordering::Relaxed), 0);
+    }
+
+    /// Two programs that take turns with a page behind a third one's step cannot add up more than there is.
+    #[test]
+    fn ends_are_never_more_than_the_range() {
+        let slot = SLOTS - 1;
+        let owner = AtomicU32::new(single(slot));
+        let all = OWNERS.len() as u64;
+        assert_eq!(keep_ends(&owner, slot, all - 1), all - 1);
+        assert_eq!(keep_ends(&owner, slot, 5), 1);
+        assert_eq!(keep_ends(&owner, slot, 5), 0);
+        assert_eq!(keep_ends(&owner, 0, 5), 0);
+        assert_eq!(disown(&owner, owner.load(Ordering::Relaxed)), all);
+        assert_eq!(ENDS[slot].load(Ordering::Relaxed), 0);
+    }
+
     /// The piece was closed and given to another program after its mark was read.
     #[test]
     fn a_program_that_goes_leaves_a_newer_mark_alone() {
-        let first = AtomicU16::new(7);
+        let first = AtomicU32::new(7);
         disown(&first, 5);
         assert_eq!(first.load(Ordering::Relaxed), 7);
     }
