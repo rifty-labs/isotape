@@ -837,6 +837,27 @@ mod tests {
         }));
     }
 
+    /// Pages cost the program nothing, but each array that shows them does, like any other array.
+    #[test]
+    fn what_v8_keeps_for_each_view_of_shared_bytes_counts() {
+        if !is_alone("what_v8_keeps_for_each_view_of_shared_bytes_counts") {
+            return;
+        }
+        // Empty ones, because the system gives no process that many descriptors and mappings.
+        let all: Vec<_> = (0..40_000)
+            .map(|_| SharedBytes::new(&[]).unwrap())
+            .collect();
+        let (before, after) = with_6_mib_left(move |scope, control| {
+            let before = control.memory.is_over();
+            for bytes in &all {
+                v8::scope!(let scope, scope);
+                shared_bytes::view(scope, bytes).unwrap().unwrap();
+            }
+            (before, control.memory.is_over())
+        });
+        assert!(!before && after);
+    }
+
     /// What `valueBytes` lets through fits: every element costs 40 bytes there and one handle here.
     #[test]
     fn a_long_result_takes_one_handle_for_each_element() {

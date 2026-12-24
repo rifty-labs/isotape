@@ -219,6 +219,10 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 has_work |= begins;
                 has_setup |= begins && is_setup;
                 if kind == Kind::Bytes {
+                    // They do not go to `malloc`, but one rule for every message is easier to keep.
+                    if header.total > LARGEST_MESSAGE {
+                        end(&Violation::TooLarge.to_string());
+                    }
                     match arriving.take(&mut reader, &header) {
                         Ok(None) => {}
                         Ok(Some(bytes)) => {
