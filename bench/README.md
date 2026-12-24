@@ -13,16 +13,18 @@ runs, and that a virtual Mac is refused.
 cargo run -p isotape-bench
 ```
 
-Needs linux-x64 or macOS-arm64, Node 24.14.1 or newer, a commit without local changes, no `config.toml` for cargo
-(`~/.cargo/config.toml`, or `.cargo/config.toml` in the repository or above it), and a quiet machine: close
-everything else first, plug a laptop in, and turn Low Power Mode off. It builds isotape as it is released, once
-with pointer compression in V8 and once without, measures all scenarios for some minutes, prints the table and
-writes it to `results/`.
+Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24 from 24.14.1 on, or 25.8.2 or newer, built for
+the same processor, a commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or
+`.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first, plug a
+laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
+agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
+scenarios for some minutes, prints the table and writes it to `results/`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
 cargo run -p isotape-bench -- try empty        # one scenario
 cargo run -p isotape-bench -- show FILE.json   # print a result again
+cargo run -p isotape-bench -- check            # build, then run every scenario once, no times
 ```
 
 A GitHub-hosted runner will not do: a process of the runner's own wakes up whenever isolates or processes are
@@ -54,7 +56,7 @@ The numbers here are invented:
   `bare V8` has the same flags, so the overhead leaves their price out. The last line gives it: bare V8 takes
   0.5 ms longer with isotape's flags than with V8's own settings. A minus means that the flags save time.
 
-On Linux two more lines follow:
+Two more lines follow:
 
 ```text
     bare V8 to its result       4.800 ms
@@ -96,12 +98,12 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
 | `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
-| `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a tenant, which starts its worker process | The end of the process. From Node also the start of Node, which a service has behind it |
+| `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a new `Isotape`, which starts the process that starts workers, and then the worker. A service pays for the first of these once | The end of the process. From Node also the start of Node, which a service has behind it |
 
 What the baseline does:
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
-- V8 is set up by the same code of `isotape-core` as for isotape: flags, platform, locale, and where V8 takes
+- V8 is set up by the same code of `isotape-core` as for isotape: flags, threads, locale, and where V8 takes
   random numbers from. The heap sizes come from there, too. So the two cannot drift apart. Two of the flags
   make a program wait while V8 compiles its hot functions, for safety. Both sides pay for that, so **the
   overhead does not show it**.
@@ -109,20 +111,25 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
-- Known gap: the line does not show what three more flags cost, because no scenario does what they change.
+- Known gap: the line does not show what the other flags cost, because no scenario does what makes them matter.
   `--no-incremental-marking` matters to a program that runs long enough, or has enough `ArrayBuffer`s, for V8 to
-  collect garbage in its whole heap, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
+  collect garbage in its whole heap, `--no-track-array-buffer-views` to one that transfers an `ArrayBuffer`, or grows a
+  WebAssembly memory, and then goes on with views of others, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales. For the first there is a hint from shared GitHub runners with 2 processors, not a
   figure of this harness (#54): wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It
-  also makes some programs take more memory (#56).
-- It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
-  does without what isotape adds for programs that import modules, wait for promises or fail: a table of
-  modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
+  also makes some programs take more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
+  comes after V8 has started and is in no list, make a program wait while V8 checks and compiles its modules.
+- It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. What
+  isotape does beyond that is overhead. For every program: it puts its globals in place, reads the input, makes
+  the object with the host functions, checks the export, and writes a message with the result, the output and
+  the times. For programs that import modules, wait for promises or fail: a table of modules, a loop for timers
+  and answers, a look at rejected promises, errors with a place.
 - From Node it is the same baseline. Node, the pipes, the messages, the second process and the sandbox are all
   overhead of isotape. The worker is built together with the harness, and says itself which V8 it runs.
-- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
-  `WebAssembly`. isotape has all of them, and they are part of its overhead.
+- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, nothing that counts
+  or bounds what `WebAssembly` and resizable buffers take. isotape has all of them, and they are part of its
+  overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
   less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
 - It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a
@@ -147,11 +154,17 @@ What the baseline does:
   to 5 minutes for the machine to cool down. On Linux it only writes down how the processors are set (driver,
   governor, preference, highest frequency in kHz, boost), under the names these settings have in
   `/sys/devices/system/cpu`, and whether a laptop was plugged in at the end of the run and what its battery
-  did, as `/sys/class/power_supply` has it. Look at that yourself before you use a result.
+  did, as `/sys/class/power_supply` has it. A charger that Linux lists only as USB is not named; then the
+  battery says whether it is charging. Look at that yourself before you use a result.
 - **The build it says.** Compilers, git and the measured processes get none of your environment variables but
   the few they need to start, so `RUSTFLAGS` or `V8_FORCE_DEBUG` in your shell changes nothing. The build also
   gets the settings for a proxy. It fails if the V8 it downloads is not the one whose hash is in
   `src/main.rs`; the hash is in the result.
+- **The sources it says.** Cargo goes by the times of files: a source dated before the last build, as `cp -a` or
+  `rsync -a` can bring it, is not built again. So a measurement removes what was built of isotape and of the
+  harness, builds both, and the new harness takes over from the one that `cargo run` started. Only what comes
+  before that, the look at the machine and the build itself, can still be old, and so can all that `check`
+  runs. `touch` the files if you have copied them that way.
 - **The V8 it says.** Every measuring process asks its own V8 for the version, for a tag that changes with
   version, pointer compression and most flags, and for a heap of 16 GiB. With pointer compression V8 grants
   about 4. The run stops if two sides with the same flags differ or if the answer does not fit the build. The
@@ -166,6 +179,11 @@ What the baseline does:
 the V8 version, its features and flags, the processor, the operating system, how much was measured and what
 counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
 of their own. `src/report.rs` describes the fields; `src/format-3.json` is an example with invented numbers.
+
+Up to #102 a debug build of the harness started the engines; now it is a release build. Its own work counts in one
+place: in `first-run`, on every line but `isotape from Node`, the clock starts just before the harness starts the
+process. Do not compare those lines with figures from before. All other times are taken inside the engines, which
+have always been release builds.
 
 ## Add to it
 

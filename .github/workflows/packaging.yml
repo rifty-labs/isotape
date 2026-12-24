@@ -1,0 +1,160 @@
+# The npm packages: built as they are shipped, packed, and installed on machines like those of users. Publishes nothing.
+name: Packaging
+
+on:
+  pull_request:
+    paths: &paths
+      - "packages/**"
+      - "crates/**"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "README.md" # The first example is taken from it.
+      - "LICENSE"
+      - "docs/api.md" # In the package.
+      - ".github/workflows/packaging.yml"
+  push:
+    branches: [main]
+    paths: *paths
+  # release.yml makes its packages here, so that they are built and tried like any others.
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Runs of main each have their own group.
+concurrency:
+  # Called by release.yml the name of the workflow is "Release": the two do not cancel each other.
+  group: packaging-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  worker:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x64
+            runner: ubuntu-24.04
+            script: packages/packaging/linux/build.sh
+            symbols: isotape-worker.debug
+            v8: 9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375
+          - system: darwin-arm64
+            runner: macos-15
+            script: packages/packaging/macos/build.sh
+            symbols: isotape-worker.dSYM
+            v8: b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab
+    name: worker for ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      # The prebuilt V8 for this platform; see ci.yml.
+      RUSTY_V8_ARCHIVE_SHA256: ${{ matrix.v8 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+          package-manager-cache: false
+      - run: ${{ matrix.script }}
+      # As a tarball: an artifact forgets which files may be executed.
+      - run: tar -czf worker.tgz -C target/package/${{ matrix.system }} isotape-worker
+      - run: tar -czf symbols.tgz -C target/package/${{ matrix.system }} ${{ matrix.symbols }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker-${{ matrix.system }}
+          path: worker.tgz
+          if-no-files-found: error
+      # To read a crash report of exactly this build with.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-${{ matrix.system }}
+          path: symbols.tgz
+          if-no-files-found: error
+
+  pack:
+    needs: worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: worker-*
+          path: workers
+      - run: for folder in workers/*; do tar -xzf "$folder/worker.tgz" -C "$folder"; done
+      - run: >
+          node packages/packaging/src/pack.ts
+          --worker linux-x64=workers/worker-linux-x64/isotape-worker
+          --worker darwin-arm64=workers/worker-darwin-arm64/isotape-worker
+      - name: The packed types fit the examples of the README
+        run: node packages/packaging/src/check-types.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: packages/packaging/dist/*.tgz
+          if-no-files-found: error
+
+  install:
+    needs: pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages/packaging/dist
+      - run: packages/packaging/clean/run.sh
+
+  # The systems that have no containers, and two without a worker, where the error has to say so.
+  elsewhere:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, expect: runs }
+          # Node for Intel on Apple silicon.
+          - { runner: macos-15, node: x64, expect: refuses }
+          - { runner: ubuntu-24.04-arm, expect: refuses }
+          - { runner: windows-2025, expect: refuses }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+          architecture: ${{ matrix.node }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packed
+      - run: node --test packages/packaging/clean/runner.test.ts
+        env:
+          PACKED: packed
+          EXPECT: ${{ matrix.expect }}

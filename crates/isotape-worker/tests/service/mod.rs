@@ -9,6 +9,8 @@
 #[path = "../../../isotape-core/tests/common/mod.rs"]
 pub mod run_end;
 
+pub mod hostile;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -45,6 +47,7 @@ pub enum Message {
     Call(Call),
     Ended(u32, Ended),
     Leaving,
+    WornOut,
 }
 
 #[derive(Debug)]
@@ -541,12 +544,18 @@ impl Service {
         })
     }
 
+    /// Waits until the worker says that it is leaving. For after the end of the lost run: on a busy machine
+    /// that can come before the worker knows that the program is lost. Another run waits until it does, and is
+    /// handed back only after the word. If nothing is lost it just runs, so this has an end then, too.
     #[track_caller]
     pub fn leaving(&mut self) {
+        let next = self.start(&Job::new("export default 'nothing was lost'"));
         self.wait(|message| match message {
             Message::Leaving => Ok(()),
+            Message::Ended(id, ended) if id == next => panic!("it is not leaving: {ended:?}"),
             other => Err(other),
         });
+        assert_eq!(self.end_of(next).outcome, Outcome::NotBegun);
     }
 
     #[track_caller]
@@ -605,6 +614,10 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
         20 => {
             assert_eq!((id, body.len()), (0, 0));
             Message::Leaving
+        }
+        21 => {
+            assert_eq!((id, body.len()), (0, 0));
+            Message::WornOut
         }
         other => panic!("no message to the service has the kind {other}"),
     }

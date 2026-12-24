@@ -21,6 +21,7 @@ use crate::malloc;
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
+use crate::pages;
 use crate::program::Program;
 use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
@@ -47,6 +48,7 @@ pub(crate) struct RunIsolate {
     pub(crate) isolate: v8::OwnedIsolate,
     watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
+    pages: pages::Owner,
     memory: malloc::Owner,
 }
 
@@ -88,6 +90,8 @@ impl RunIsolate {
 
         // Making an isolate and loading its state is no act of the program: see `Limits::heap_bytes`.
         let mut isolate = malloc::uncounted(|| make(params));
+        // Only now: what V8 reserves for an isolate is no buffer of the program.
+        let pages = pages::Owner::enter(array_buffers.clone());
         isolate.set_oom_error_handler(out_of_memory);
         let watched = Rc::new(Watched {
             running,
@@ -98,6 +102,7 @@ impl RunIsolate {
         // pointers into it invalid.
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        isolate.add_gc_prologue_callback(collecting, data, v8::GCType::kGCTypeAll);
         // From the start: the order to stop may come from another thread in the middle of a collection,
         // and only this thread can add them.
         isolate.add_gc_prologue_callback(collection_begins, data, FULL_COLLECTION);
@@ -115,6 +120,7 @@ impl RunIsolate {
             isolate,
             watched,
             _snapshot: snapshot,
+            pages,
             memory,
         }
     }
@@ -149,7 +155,7 @@ impl RunIsolate {
     /// Leaves it as it is, until the process ends. What it holds counts for nobody any more, and nor
     /// does what comes on this thread.
     pub(crate) fn abandon(self) {
-        drop(self.memory);
+        drop((self.pages, self.memory));
         std::mem::forget((self.isolate, self.watched, self._snapshot));
     }
 }
@@ -177,16 +183,28 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     initial + HEAP_CUSHION
 }
 
+/// V8 calls this on the isolate's own thread before each collection of garbage.
+unsafe extern "C" fn collecting(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as in `near_heap_limit`.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    watched.array_buffers.collecting();
+}
+
 const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
 
-/// V8 calls this on the isolate's own thread before each full collection.
+/// The same before each full collection.
 unsafe extern "C" fn collection_begins(
     _: v8::UnsafeRawIsolatePtr,
     _: v8::GCType,
     _: v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
-    // SAFETY: `data` is the `Watched` of this isolate, which outlives it.
+    // SAFETY: as in `near_heap_limit`.
     let watched = unsafe { &*data.cast::<Watched>() };
     watched.running.control.collection_begins();
 }
@@ -308,6 +326,54 @@ pub(crate) fn lose_in_malloc() -> ! {
     loop {
         thread::sleep(Duration::MAX);
     }
+}
+
+/// Whether V8 has this thread in `Atomics.wait`, or in what WebAssembly has like it.
+///
+/// Can be called inside `malloc`: V8 made this for profilers that interrupt a thread anywhere, so it neither
+/// allocates nor waits for a lock. It goes on to walk the stack, also where no frame is asked for, and that
+/// it must not do here: `NO_STACK` keeps it from the first step.
+pub(crate) fn is_in_atomics_wait() -> bool {
+    /// `v8::RegisterState`: `pc`, `sp`, `fp`, `lr`, and a pointer that may be null.
+    #[repr(C)]
+    struct Registers([usize; 5]);
+    /// V8 reads the stack only from `sp` up to where it was entered. From here up there is nothing.
+    /// With 0 every address was on the stack for it, and it read at 0.
+    const NO_STACK: Registers = Registers([0, usize::MAX, 0, 0, 0]);
+    /// `v8::SampleInfo`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Sample {
+        _frames: [usize; 4],
+        state: u16,
+        _embedder: [u16; 3],
+    }
+    /// Of `v8::StateTag`. V8 promises that the numbers stay.
+    const ATOMICS_WAIT: u16 = 7;
+    unsafe extern "C" {
+        // The `v8` crate does not have these. Should V8 rename them, this does not link.
+        #[link_name = "_ZN2v87Isolate13TryGetCurrentEv"]
+        fn current() -> *mut c_void;
+        #[link_name = "_ZN2v87Isolate14GetStackSampleERKNS_13RegisterStateEPPvmPNS_10SampleInfoE"]
+        fn sample(
+            isolate: *mut c_void,
+            registers: *const Registers,
+            frames: *mut *mut c_void,
+            limit: usize,
+            sample: *mut Sample,
+        );
+    }
+    // SAFETY: reads a variable of this thread.
+    let isolate = unsafe { current() };
+    let mut of_us = Sample::default();
+    if !isolate.is_null() {
+        // SAFETY: the isolate is entered on this thread, so nobody else takes it down meanwhile. While this thread
+        // does, or makes it, it runs no program and has no context, and V8 stops before it looks at one. V8 only
+        // reads the registers, finds no address between `sp` and the end of the stack, so it reads none, writes no
+        // frame, as there is room for none, and fills the sample.
+        unsafe { sample(isolate, &NO_STACK, ptr::null_mut(), 0, &mut of_us) };
+    }
+    of_us.state == ATOMICS_WAIT
 }
 
 /// No program is at fault, so there is nobody to report to.

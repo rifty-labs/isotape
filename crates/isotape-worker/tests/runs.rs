@@ -185,13 +185,14 @@ fn calls_made_together_keep_their_order_whatever_their_size() {
 }
 
 /// A program may compute for long after its calls. Nothing it called may wait for that, nor what
-/// another program called. The worker makes no difference here between programs of one tenant and of two.
+/// another program called, of another tenant here.
 #[test]
 fn calls_go_out_while_programs_go_on() {
     for goes_on in ["while (true) {}", "while (true) await 0"] {
         let mut service = Service::new();
-        let start = |service: &mut Service, first: &str| {
+        let start = |service: &mut Service, tenant, first: &str| {
             service.start(&Job {
+                tenant,
                 host: &["ask"],
                 ..Job::new(&format!(
                     "export default async (_, {{ ask }}) => {{
@@ -207,10 +208,10 @@ fn calls_go_out_while_programs_go_on() {
                 assert_eq!(service.call_of(run).value, number(value));
             });
         };
-        let waits = start(&mut service, "await Promise.all([ask(1), ask(2)]);");
+        let waits = start(&mut service, 1, "await Promise.all([ask(1), ask(2)]);");
         let calls = [(); 2].map(|()| service.call_of(waits));
         // Whoever sends the calls of this one has looked at the first one before.
-        let other = start(&mut service, "");
+        let other = start(&mut service, 2, "");
         hears(&mut service, other, &[3, 4, 5]);
         for call in &calls {
             service.answer(call, &number(0));
@@ -225,45 +226,84 @@ fn calls_go_out_while_programs_go_on() {
     }
 }
 
-/// Answers for several runs come in one write, some for a run that is stopped just before.
+/// Answers for several runs come in one write, some for a run that is stopped just before. Each program
+/// gets its own, in the order they came.
 #[test]
 fn answers_that_come_together_reach_their_runs() {
     let mut service = Service::new();
     let job = Job {
         host: &["ask"],
-        ..Job::new("export default (_, { ask }) => Promise.all([ask(), ask(), ask()])")
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               const came = [];
+               const calls = Array.from({ length: 8 }, () => ask());
+               await Promise.all(calls.map(async (call, i) => came.push([i, await call])));
+               return came.join(' ');
+             }",
+        )
     };
-    let runs = [(); 3].map(|()| service.start(&job));
+    // So many that a sort which does not keep the order of equals would show.
+    let runs = [(); 6].map(|()| service.start(&job));
     let looping = service.start(&Job {
         host: &["ask"],
         ..Job::new("export default (_, { ask }) => { ask('x'.repeat(5000)); ask('x'.repeat(5000)); while (true) {} }")
     });
     let lost = [(); 2].map(|()| service.call_of(looping));
-    let calls = runs.map(|run| [(); 3].map(|()| service.call_of(run)));
+    let calls = runs.map(|run| [(); 8].map(|()| service.call_of(run)));
     for calls in &calls {
-        assert_eq!([0, 1, 2].map(|i| calls[i].call), [1, 2, 3]);
+        assert_eq!(
+            calls.each_ref().map(|call| call.call),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
+    // Not the order of the calls.
+    let order = [5, 0, 7, 2, 1, 6, 4, 3];
     service.at_once(|service| {
         service.cancel(looping);
         for call in &lost {
             service.answer(call, &number(0));
         }
-        for i in 0..3 {
+        for i in order {
             for (run, calls) in calls.iter().enumerate() {
                 service.answer(&calls[i], &number((run * 10 + i) as u32));
             }
         }
     });
     for (run, id) in runs.into_iter().enumerate() {
-        let [a, b, c] = [0, 1, 2].map(|i| run * 10 + i);
-        let ended = service.end_of(id);
-        ended.assert_value(&format!("[{a},{b},{c}]"));
+        let came = order.map(|i| format!("{i},{}", run * 10 + i)).join(" ");
+        service.end_of(id).assert_value(&format!("{came:?}"));
     }
     assert!(matches!(
         service.end_of(looping).outcome,
         Outcome::Cancelled
     ));
     assert_next_works(service);
+}
+
+/// So a program wakes once for all of them. No program can tell, but a `cancel` in the same write shows it:
+/// it comes before the answer then, though the answer was written first.
+#[test]
+fn an_answer_is_given_once_all_that_came_with_it_was_read() {
+    let mut service = Service::new();
+    let waiting = service.start(&Job {
+        host: &["ask"],
+        ..Job::new("export default async (_, { ask }) => { await ask(); return 'too early'; }")
+    });
+    let call = service.call_of(waiting);
+    let one = Job::new("export default 1");
+    let code = service.text(one.code);
+    let mut others = Vec::new();
+    service.at_once(|service| {
+        service.answer(&call, &number(0));
+        // Work for the thread that reads. Meanwhile the program would end if it had its answer.
+        others.extend((0..20).map(|_| service.start_text(code, &one)));
+        service.cancel(waiting);
+    });
+    assert_eq!(service.end_of(waiting).outcome, Outcome::Cancelled);
+    for run in others {
+        service.end_of(run).assert_value("1");
+    }
+    service.close().assert_quiet();
 }
 
 /// The arguments in flight share `valueBytes`, so that no more waits in the service.
@@ -791,16 +831,31 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
     service.close().assert_said(1, "truncated");
 }
 
-/// `malloc` ends the process without a word when it is asked for 2 GiB at once.
+/// `malloc` ends the process without a word when it is asked for 2 GiB at once. So the header is enough,
+/// whatever the kind.
 #[test]
 fn a_message_too_large_for_malloc_is_refused_by_name() {
     let total: u32 = (2032 << 20) + 1;
-    for kind in [Kind::Text, Kind::Bytes] {
-        let mut service = Service::new();
-        // The first of many frames: kind, length, id, total.
-        let mut frame = [kind as u8, 0, 1, 0, 1, 0, 0, 0].to_vec();
+    for kind in [
+        Kind::Hello,
+        Kind::Start,
+        Kind::Answer,
+        Kind::Cancel,
+        Kind::Prepare,
+        Kind::Text,
+        Kind::Bytes,
+        Kind::Environment,
+        Kind::Release,
+    ] {
+        eprintln!("{kind:?}");
+        let mut service = match kind {
+            Kind::Hello => Service::silent(service::command()),
+            _ => Service::new(),
+        };
+        // The header of the first of many frames: kind, length, id, total. Nothing of the payload comes.
+        let id = u8::from(kind != Kind::Hello);
+        let mut frame = [kind as u8, 0, 1, 0, id, 0, 0, 0].to_vec();
         frame.extend(total.to_le_bytes());
-        frame.push(0);
         service.write(&frame);
         service.close().assert_said(1, "too-large");
     }

@@ -9,7 +9,9 @@ export type IsotapeErrorCode =
   | 'ISOTAPE_CLOSED'
   | 'ISOTAPE_WORKER_START_FAILED'
   | 'ISOTAPE_SANDBOX_UNAVAILABLE'
+  | 'ISOTAPE_UNSUPPORTED_NODE'
   | 'ISOTAPE_UNSUPPORTED_PLATFORM'
+  | 'ISOTAPE_BROKEN_INSTALL'
   | 'ISOTAPE_CACHE_DIRECTORY_UNSAFE';
 
 /** What `run`, `prepare`, `shareBytes` and the constructor fail with. */

@@ -66,6 +66,7 @@ twice that.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
 | 20 | `leaving` | 0 | |
+| 21 | `worn-out` | 0 | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -80,7 +81,7 @@ string, or `2` and a double. The outcomes:
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
-| 8 | not begun | nothing of it has begun or will | both, after `leaving` |
+| 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
@@ -91,17 +92,19 @@ service kills the process, and the runs it was meant for reject with `ISOTAPE_WO
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
-between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, Linux
-kills it: the worker asked for this at its start. macOS has nothing like it, and such a process may live on.
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the
+end of the service still ends it, by way of [the starter](#the-starter).
 
-**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of only
-`TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
-their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop (see "Leaving"). A setup
-is sent to one without it. `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its
-`hello` the worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process.
-No code runs in that isolate, and messages are taken meanwhile. Descriptor 2 is for people, one line about why the
-process ends. The service reads it
-as hostile text, and kills a process that writes more than 64 KiB there.
+**The process** is started by [the starter](#the-starter) as `isotape-worker serve`: this protocol in on descriptor 0
+and out on 1, an environment of only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of
+several tenants in one process: their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop
+(see "Leaving"). `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its `hello` the
+worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process. No code
+runs in that isolate, and messages are taken meanwhile. A setup is sent only to a process with neither option.
+
+Descriptor 2 is for people, one line about why the process ends. The service reads it as hostile text, and kills a
+process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has
+lost a program waits with its line and never sends `leaving`. It still ends 10 seconds later.
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
 it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
@@ -120,7 +123,8 @@ seconds since, full collections of garbage not counted, is lost, and its process
 it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
-it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service
+it and ends it as "not begun". The service gives a run to another process then, and rejects it with
+`ISOTAPE_WORKER_START_FAILED` if that was the third in a row. The service
 ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 
@@ -133,7 +137,22 @@ moment, for either.
 | `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it needed more working memory there than a program may hold, or was told to stop and needed more than all of the process may hold, see `docs/api.md` |
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
-| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
+| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
+
+**Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
+that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
+Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost,
+and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
+begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
+for no more. The service ends the process as soon as nothing is left in it. If others need its place, the
+service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost
+later, `leaving` still comes, and the 10 seconds begin then, if they have not begun already.
+
+**Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
+has read its `ended`, even if an answer to it is still being written: the worker drops what comes for a run that has
+ended. The id comes again only after some four billion runs in this process, long after such an answer. A service that
+uses ids again sooner first has to write to its end what is still on its way to the old run, answers and a `cancel`. Else
+the `cancel` stops the new run, and an answer reaches it or, if it has no such call, ends the process with `unknown-call`.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
@@ -146,8 +165,8 @@ program may have been there. The worker ends loudly if a `prepare` comes after a
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
 **A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape, for V8 and how it was built, and for the native functions a state can refer to; and two numbers of 8
-bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+of isotape, for V8, how it was built and its flags, and for the native functions a state can refer to; and two numbers
+of 8 bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
 bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
 are no protection.
@@ -172,7 +191,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving`; a second `leaving`; `unavailable` after a `call`, `ended` or `leaving`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -196,6 +215,8 @@ Why like this:
 - **Ids for objects, not hashes.** The service must know anyway which process has what. A number costs
   a byte or two instead of 32, nothing hashes the source at every run, and there is no collision to
   argue about.
+- **A text belongs to one tenant.** Where several share a process, each has its own message `text`, also for the same
+  source. If they shared it, the first run of one would be quicker when another had run that program before.
 - **A text is a message of its own**, not a part of the first `start` that needs it. Otherwise all other
   runs of the same code would wait until the large input behind it had arrived.
 - **The input is written at the call of `run`**, when no process is known yet, and later put behind the
@@ -205,6 +226,101 @@ Why like this:
   back.
 - **An answer that cannot be sent becomes `failed`**: the program must not learn what your function
   returned, and the call must not wait forever.
+
+## The starter
+
+The service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
+started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
+and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
+give another one. They alone also say `start <program> <MiB> <file>`, which stands in for half of the machine's memory
+and for the system's level, see "Memory" below; the file may be left out. MiB that are no number end the starter with a
+line that says so, and so do any on Linux.
+
+**Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
+service counts the numbers up and uses none again.
+
+| | Order | Answer |
+|---|---|---|
+| 0 | kill the worker, if it has not ended | `{"killed":n}` |
+| 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p}` and its pipes, or `{"refused":n,"error":errno}` |
+
+Every order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
+missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
+else than these orders, such as the number of a worker that is there, ends it with a line that says why.
+
+A starter that cannot lock itself says `{"unavailable":"…"}`, with what the system lacks, and ends without an answer to any
+order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`.
+
+**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line
+each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends the
+service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the way one
+Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are Node's
+own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could not take
+one, for want of descriptors, the worker is killed; also if the system refuses to send one, because the processes of the
+user have too many on the way. The service sees that a pipe is missing. On macOS Node closes the whole socket if it has no descriptor left, and the starter ends,
+with all workers. So the service opens a file there for each of the three pipes before a start, to keep their place, and
+tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
+
+`{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
+`"memory":bytes` too if the starter killed the worker for having that much. If macOS does not say what a worker has, the
+starter ends with an error, and its workers with it.
+
+**Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
+(`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
+system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
+one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
+with 64 MiB of shared bytes that 1, 4 and 12 runs only read, a worker seems to have 143, 337 and 858 MiB. On GitHub's
+Macs with 14 GiB the level rose when one process really held 6.75 to 7.75 GiB. Of `ri_phys_footprint` and `ri_resident_size`
+the larger one counts: a process can take pages out of the first and go on using them (`MADV_FREE_REUSABLE`), and the
+second has no compressed ones. So one that has much of both kinds can hold up to twice what counts, by the kernel's
+source; the sum of the two would count most pages twice. Neither has a page that the process holds and cannot reach at
+the moment: one it made inaccessible (`mprotect`), mapped again and did not touch, or sent to itself in a Mach message.
+All of them come back whole, so code that has broken out of V8 can hide memory in this way (#101). While the service
+stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
+The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
+On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
+
+**Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
+parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
+
+**Descriptors.** A worker inherits its own three pipes and nothing else: all others close by themselves where a program starts.
+After the start only the service and the worker have them.
+
+**Ends.** All workers end with the starter, and it ends with the service:
+
+- The service ends in any way: the orders end, and the starter kills all workers and exits.
+- The starter ends in any way: on Linux the system kills each worker (`PR_SET_PDEATHSIG`, set before the worker is a program,
+  and again by itself). On macOS nothing does: the service closes the input of each worker, which ends it, and its other
+  pipes a second later, because a worker that a program has taken over need not end. The service lets what they had said
+  arrive and gives up their runs. The next start brings a new starter.
+
+**What is refused to it**, and to what it starts. On Linux a filter on system calls answers these with an error:
+
+- the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+- opening a file for writing, and the calls that make, change, move or remove one by its name;
+- the calls that trace another process, read or write its memory, take its descriptors or change its limits, and those that
+  send it a signal, but for SIGKILL and SIGABRT;
+- the calls for shared memory, semaphores and message queues with a key or a name;
+- the calls for mounting, other namespaces and other users;
+- those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
+  name, its log, swap, accounting, quotas and access to devices by port.
+
+This is a promise about these calls and not about what else leads to the same: a list of what is refused cannot give that.
+Known to stay open: it can start programs and read files, because the start of a worker is just that. Files show other
+processes of the same user too, with their environment and, where the system allows it, their memory: also those of the
+service, and the secrets in them. Through `ioctl` it can have the system send others a signal about a descriptor. And it
+can change how much processor time they get.
+
+It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end
+of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. `isotape-sandbox` has both lists.
+
+So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
+byte from the service, and says `hello` only after that. If the lock fails, it says `hello` and `unavailable`, and ends
+with everything unread.
+
+**On macOS** the starter refuses itself nothing of this list. What a process starts there inherits its sandbox, and a
+sandbox cannot be put on twice: its workers could not put on theirs. Only the environment is erased, and there is no
+core dump. It also stays the only one that can end a worker that was taken over.
 
 ## Values
 
@@ -266,10 +382,11 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
 - `valueBytes` is at most 1 GiB. Past 2²³ names in one object V8 is slower by orders of magnitude for each
   further one; by the charges, no value within 1 GiB has so many. The service allows no larger limit.
 - Many names with one hash would be slow too, and only Node's secret hash seed keeps a guest from finding
-  them. The service needs Node 24.14.1 or newer. In 24.0.0 to 24.4.0 the seed does not protect ordinary
-  names (CVE-2025-27209). In 24 before 24.14.1 and 25 before 25.8.2 it does not protect strings that look
-  like array indexes (CVE-2026-21717). As keys the latter did not slow the reader in any version measured,
-  22.22.1 to 26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
+  them. The service needs Node 24.14.1 or newer, in the 25 line 25.8.2, and the client refuses any
+  other. In 24.0.0 to 24.4.0 the seed does not protect ordinary names (CVE-2025-27209). In 24 before
+  24.14.1 and 25 before 25.8.2 it does not protect strings that look like array indexes
+  (CVE-2026-21717). As keys the latter did not slow the reader in any version measured, 22.22.1 to
+  26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
 - The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
   of its words exists beside it, one bigint at a time.
 
@@ -327,8 +444,8 @@ writing a value, a `call` or an `ended` into a buffer with room allocates nothin
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
-A run without host calls is one message each way, a host call one each way. The first run of a text in a
-process adds one there, with nothing to wait for.
+A run without host calls is one message each way, a host call one each way. A call whose run has ended gets no answer.
+A tenant's first run of a text in a process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
 waits, so that calls made together are two writes if they may all be in flight at once, are together below
@@ -355,6 +472,8 @@ calls, cancel, a stored state, and damage at the end.
 
 `tests/pipe.rs` of `isotape-worker` sends damaged sessions to the real worker while programs run in it: it
 goes on, or ends with the error's name.
+
+`tests/starter.rs` of `isotape-worker` plays the service for the starter, with orders that are none among them.
 
 `hostile-rounds.test.ts` puts a worker that breaks the protocol at random behind the real service, a process for each
 tenant. Every result and host call says which run it was made for, and the test counts what the service holds.

@@ -11,7 +11,29 @@ Use it when your customers write functions for your product, or when an AI agent
 run. Such code may loop forever, eat all memory, or try to read what is not its own. Your service has to
 survive that and still answer quickly.
 
+## Install
+
+```sh
+npm install isotape
+```
+
+(Not yet: nothing is published.) It needs one of
+
+- **Linux on x64** with glibc 2.28 and kernel 4.18 or newer: Debian 10, Ubuntu 20.04, RHEL 8 and what came after them.
+  Alpine has another C library and does not work, with `gcompat` neither. Docker's default settings are enough;
+- **macOS 15.8** or newer on Apple silicon;
+
+and Node 24 from 24.14.1 on, or 25.8.2 or newer. With an older Node a program can choose strings that make your
+service slow (CVE-2025-27209, CVE-2026-21717), so `new Isotape()` refuses it.
+
+There is no compiler, no install script and no download but from your registry. The worker comes in a package of its own
+for each system. It takes about 50 MB: 40 for V8, the JavaScript engine of Chrome and Node, 11 for its tables of languages
+and time zones, and 1 for isotape itself. These are optional packages, so do not install with `--omit=optional`; and if
+you bundle your service, leave `isotape` out of the bundle.
+
 ## A first program
+
+Save this as `first-program.mjs` and run `node first-program.mjs`:
 
 ```ts
 import { Isotape } from 'isotape';
@@ -237,7 +259,7 @@ What a serious bug in V8 could still do depends on the placement:
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | no | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
+| End other tenants' runs | not directly, but it can use up the memory of the machine; on a Mac it can also hide that from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
@@ -260,8 +282,8 @@ holds the experiment this grew from; it is not the product. MIT license.
 
 ## Build and test
 
-Needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer and
-pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. The tests run
+Needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer (in
+the 25 line 25.8.2) and pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. The tests run
 hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
 Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside
 another one, such as that of a coding agent. On a Mac, one test needs core dumps, and writes one of several GB

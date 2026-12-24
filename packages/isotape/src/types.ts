@@ -120,7 +120,7 @@ export interface Usage {
 export interface Limits {
   /** JavaScript objects, strings and compiled JavaScript. Default 128. */
   readonly heapMiB?: number;
-  /** Bytes in `ArrayBuffer`s and WebAssembly memories, which live outside the heap. Default 128. */
+  /** Bytes in `ArrayBuffer`s, resizable ones too, and WebAssembly memories, which live outside the heap. Default 128. */
   readonly buffersMiB?: number;
   /** Processor time. Default 1 000. */
   readonly cpuMs?: number;

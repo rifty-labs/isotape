@@ -10,7 +10,7 @@ use crate::limits::Limits;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, Lost, counts, uncounted};
+use crate::{Error, Lost, V8_FLAGS, counts, pages, views, wasm};
 
 const MIB: usize = 1024 * 1024;
 
@@ -74,7 +74,7 @@ impl Snapshot {
     /// nobody else could change them since. V8 trusts them blindly: whoever writes them owns this
     /// process. What is checked here finds a mistake, not an attack.
     pub unsafe fn from_state(state: Arc<Vec<u8>>) -> Result<Self, Error> {
-        if state.len() <= HEAD || state[..16] != build(&ops::names()) {
+        if state.len() <= HEAD || state[..16] != build(&ops::names(), V8_FLAGS) {
             return Err(Error::ForeignState);
         }
         Ok(Self { state })
@@ -94,7 +94,7 @@ impl Snapshot {
             );
         }
         let mut state = Vec::with_capacity(HEAD + blob.len());
-        state.extend(build(&ops::names()));
+        state.extend(build(&ops::names(), V8_FLAGS));
         state.resize(HEAD, 0);
         state.extend(blob);
         let mut snapshot = Self {
@@ -181,17 +181,32 @@ impl Snapshot {
             // SAFETY: the isolate is gone when this function returns, `self` is not.
             .snapshot_blob(unsafe { self.startup_data() });
         let mut isolate = counts::isolate_from_a_state(params);
+        // Only now, as for a run. The buffers come with the context.
+        let _pages = pages::Owner::enter(array_buffers.clone());
         v8::scope!(let scope, &mut isolate);
         let context =
             counts::context_from_a_state(scope).ok_or("V8 cannot load what it stored.")?;
+        if array_buffers.had_paged_buffer() {
+            return Err(RESIZABLE.into());
+        }
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let caught, scope);
-        uncounted::close_rest(caught).ok_or("V8 cannot finish what it loaded.")?;
-        Ok(Needs {
+        wasm::open_in_snapshot(caught).ok_or("V8 cannot finish what it loaded.")?;
+        let needs = Needs {
             // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
             heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
             array_buffer_bytes: array_buffers.used(),
-        })
+        };
+        // After the measuring, since it changes the heap. It goes through all objects a few times, so not for nothing.
+        if needs.array_buffer_bytes > 0 && !views::all_point_into_their_buffers(caught, context) {
+            return Err(
+                "An `ArrayBuffer` that the setup left leads to a `DataView` of itself, by a property, its class or its \
+                 prototype, for instance `buffer.view = new DataView(buffer)`. V8 cannot load that. Keep the two side by \
+                 side, as in `{ buffer, view }`, or create the `DataView` on first use."
+                    .into(),
+            );
+        }
+        Ok(needs)
     }
 
     /// # Safety
@@ -205,6 +220,19 @@ impl Snapshot {
         bytes.into()
     }
 }
+
+/// V8 stores a typed array that is out of bounds as if it had no memory. When a program that loaded it makes
+/// the buffer larger again, the array is in bounds, and begins at address 0: the program reads and writes at
+/// addresses it chooses, or crashes there. `SerializeJSTypedArray` in V8's `src/snapshot/serializer.cc` and `PostProcessNewJSReceiver` in
+/// `deserializer.cc`.
+///
+/// So no buffer that can still change its size gets into a state, whatever its views. Each has pages of its own,
+/// also an empty one, and V8 reserves them when it loads it: [`Snapshot::load`] sees that, however well the setup
+/// has hidden the buffer. What V8 adds only when a program starts, `SharedArrayBuffer` and `WebAssembly.Memory`, no setup
+/// can have, and it would be seen in the same way. A buffer of a fixed size never brings a view back into bounds.
+const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. V8 does not store all views of one right, and a \
+     program could then write outside of it. Create it on first use instead, or keep a copy of a fixed size: \
+     `buffer.transferToFixedLength()`.";
 
 /// Some of V8's own objects are only a shell around one in C++. V8 stores the shell with a null pointer
 /// and says nothing, and a program that touches the object ends its process. All such shells are of one
@@ -233,9 +261,9 @@ fn has_lost_contents(blob: &[u8]) -> bool {
 /// begun. Measured: up to 1.2 MiB. A first guess for [`Snapshot::prove_needs`].
 const START_ROOM: usize = 2 * MIB;
 
-/// Stands for what a state depends on: the format, V8 and how it was built, and the native functions it
+/// Stands for what a state depends on: the format, V8, how it was built and its flags, and the native functions it
 /// refers to by their place in a list. When a service is updated while it runs, its next process may be another program.
-fn build(names: &[&str]) -> [u8; 16] {
+fn build(names: &[&str], flags: &[&str]) -> [u8; 16] {
     let mut mark = *b"isotape\0\0\0\0\0\0\0\0\0";
     // The one way in which our builds of V8 differ. Its version does not tell.
     let pointers = if cfg!(feature = "ptrcomp") {
@@ -247,7 +275,7 @@ fn build(names: &[&str]) -> [u8; 16] {
     // FNV-1a.
     let hash = texts
         .into_iter()
-        .chain(names.iter().copied())
+        .chain(names.iter().chain(flags).copied())
         .flat_map(|text| text.bytes().chain([0]))
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -264,6 +292,8 @@ impl Outlet for Proof {
 
     fn leaving(&self, _: Lost) {}
 
+    fn worn_out(&self) {}
+
     fn ended(&self, body: Vec<u8>) {
         // If nobody waits any more there is nobody to tell.
         let _ = self.0.send(body);
@@ -278,15 +308,18 @@ impl Outlet for Proof {
 mod tests {
     use super::*;
 
-    /// A state calls them by their place, so in another order it would call the wrong ones.
+    /// A state calls the functions by their place, so in another order it would call the wrong ones. And V8 stores and
+    /// loads by its flags: without one of them a `DataView` comes out wrong.
     #[test]
-    fn the_mark_of_a_build_changes_with_its_functions() {
+    fn the_mark_of_a_build_changes_with_its_functions_and_flags() {
+        let build = |names: &[&str]| super::build(names, V8_FLAGS);
         let ours = ops::names();
         assert!(ours.starts_with(&ops::GLOBALS));
         let mut others = ours.clone();
         others.swap(0, 1);
         assert_ne!(build(&others), build(&ours));
         assert_ne!(build(&ours[1..]), build(&ours));
+        assert_ne!(super::build(&ours, &V8_FLAGS[1..]), build(&ours));
     }
 
     /// The first guess is enough for every state tried, so this test makes it smaller. The state is

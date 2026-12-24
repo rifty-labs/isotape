@@ -21,7 +21,12 @@
 //!         unreachable!("the program has no host functions");
 //!     }
 //!     fn leaving(&self, why: Lost) {
+//!         // Enough here, where `main` returns after this one program. A service that goes on has to
+//!         // end the process itself: the documentation of `Outlet::leaving` says how.
 //!         eprintln!("this process has to end soon: {}", why.reason());
+//!     }
+//!     fn worn_out(&self) {
+//!         eprintln!("the next programs need a new process");
 //!     }
 //!     fn ended(&self, body: Vec<u8>) {
 //!         self.0.send(body).expect("somebody waits");
@@ -52,11 +57,15 @@
 //!
 //! # What a program finds
 //!
-//! The JavaScript language without `WebAssembly` and resizable buffers, and what "What a program
-//! finds" in `docs/api.md` lists: `console`, timers, `queueMicrotask`, `performance`,
-//! `crypto.getRandomValues`, `TextEncoder`, `TextDecoder`, and `isotape` with `write`,
-//! `onUnhandledRejection` and `onMissingImport`. The time zone and the locale are those of the
-//! process.
+//! The JavaScript language with `WebAssembly`, and what "What a program finds" in `docs/api.md`
+//! lists: `console`, timers, `queueMicrotask`, `performance`, `crypto.getRandomValues`, `TextEncoder`,
+//! `TextDecoder`, and `isotape` with `write`, `onUnhandledRejection` and `onMissingImport`. The time
+//! zone and the locale are those of the process.
+//!
+//! WebAssembly is compiled on the program's thread. A program can make 256 modules and 16,384 instances and
+//! define about 26,000 types or 1,008 tags, and gets a `RangeError` for one more. Attempts that fail count too.
+//! `WebAssembly.promising` and `Suspending` throw: we cannot suspend it yet. V8 keeps types until the process
+//! ends, see [`Outlet::worn_out`].
 //!
 //! ```
 //! # use std::sync::mpsc;
@@ -65,6 +74,7 @@
 //! # impl Outlet for End {
 //! #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 //! #     fn leaving(&self, _: Lost) {}
+//! #     fn worn_out(&self) {}
 //! #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
 //! #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
 //! # }
@@ -95,6 +105,7 @@ mod heap;
 mod host;
 mod inspect;
 mod isolate;
+mod late_names;
 mod limits;
 mod lost;
 // Without a way to count, most of it has no use: see `malloc/none.rs`.
@@ -104,6 +115,8 @@ mod modules;
 mod ops;
 mod outcome;
 mod output;
+mod pages;
+mod platform;
 mod program;
 mod run;
 mod setup;
@@ -113,7 +126,9 @@ mod sys;
 mod text;
 mod threads;
 mod timers;
-mod uncounted;
+mod views;
+mod wasm;
+mod wasm_size;
 mod watchdog;
 
 pub use control::{LOST_AFTER, STOP_GRACE};

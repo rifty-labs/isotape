@@ -1,0 +1,65 @@
+//! What V8 asks of its surroundings: threads, tasks and pages of memory.
+
+use std::ffi::c_void;
+
+use v8::PagePermission;
+
+use crate::pages;
+
+struct Platform;
+
+pub(crate) fn new() -> v8::SharedRef<v8::Platform> {
+    // 0 threads means V8 picks a number that suits the machine.
+    v8::new_custom_platform(0, false, false, Platform).make_shared()
+}
+
+impl v8::PlatformImpl for Platform {
+    // V8's tasks for the thread of an isolate, such as a collection of garbage while the
+    // program is idle. We have never run them: a program lives too short for that. They must
+    // not run here, which can be any thread.
+    fn post_task(&self, _isolate: *mut c_void, _task: v8::Task) {}
+    fn post_non_nestable_task(&self, _isolate: *mut c_void, _task: v8::Task) {}
+    fn post_delayed_task(&self, _isolate: *mut c_void, _task: v8::Task, _seconds: f64) {}
+    fn post_non_nestable_delayed_task(&self, _: *mut c_void, _task: v8::Task, _seconds: f64) {}
+    fn post_idle_task(&self, _isolate: *mut c_void, _task: v8::IdleTask) {}
+
+    fn wrap_page_allocator(&self) -> bool {
+        true
+    }
+
+    fn on_allocate_pages(&self, len: usize, _align: usize, permission: PagePermission) -> bool {
+        permission != PagePermission::NoAccess || pages::may_reserve(len)
+    }
+
+    fn on_pages_allocated(&self, start: *mut c_void, len: usize, permission: PagePermission) {
+        match permission {
+            PagePermission::NoAccess => pages::reserved(start.addr(), len),
+            PagePermission::NoAccessWillJitLater => pages::reserved_for_code(start.addr(), len),
+            _ => {}
+        }
+    }
+
+    fn on_free_pages(&self, start: *mut c_void, _len: usize) {
+        pages::freed(start.addr());
+    }
+
+    fn on_set_permissions(
+        &self,
+        start: *mut c_void,
+        len: usize,
+        permission: PagePermission,
+    ) -> bool {
+        permission != PagePermission::ReadWrite || pages::may_open(start.addr(), len)
+    }
+    fn on_recommit_pages(
+        &self,
+        start: *mut c_void,
+        len: usize,
+        permission: PagePermission,
+    ) -> bool {
+        if permission == PagePermission::ReadWriteExecute {
+            pages::code_opened(start.addr(), len);
+        }
+        true
+    }
+}

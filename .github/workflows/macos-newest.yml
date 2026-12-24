@@ -59,7 +59,8 @@ jobs:
 
           - **Rust or npm package**: a line with "the sandbox forbids" in the log of the run means that macOS or a
             library in it makes a call the sandbox does not know. The step "What the sandbox refused" has its
-            number, and sometimes its name, behind the number of the process. The head of
+            number, and sometimes its name, behind the number of the process. A job that ran out of time may not
+            have that step: then start the workflow again by hand. The head of
             \`crates/isotape-sandbox/src/macos/profile.sb\` says how to go on from there.
           - **List of images**: GitHub has a new image of macOS, or dropped one. Bring \`macos.yml\`,
             \`macos-newest.yml\` and "macOS" in \`docs/api.md\` up to date.

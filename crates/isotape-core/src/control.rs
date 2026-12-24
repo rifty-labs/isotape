@@ -211,9 +211,11 @@ impl Control {
         /// About 136 years. The clock can count that far from now.
         const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
         let news = Condvar::new();
-        // On macOS its first use takes memory. Under our lock the program could be lost for that, and the lock
+        // Its first use takes memory there. Under our lock the program could be lost for that, and the lock
         // with it.
-        news.notify_all();
+        if cfg!(target_os = "macos") {
+            news.notify_all();
+        }
         Self {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
@@ -239,6 +241,8 @@ impl Control {
     /// of it may run.
     pub(crate) fn attach(&self, isolate: v8::IsolateHandle) -> Option<Instant> {
         let clock = ThreadClock::of_this_thread();
+        // Uses the lock in the handle once before it is used under ours: see `new`.
+        isolate.is_execution_terminating();
         let mut state = self.lock();
         if !matches!(state.phase, Phase::Running) || self.memory.is_over() {
             return None;
@@ -308,7 +312,7 @@ impl Control {
         let worked = until.load(Ordering::Relaxed);
         if worked != 0 {
             let now = nanos(ThreadClock::of_this_thread().now());
-            collected.store(now - worked, Ordering::Release);
+            collected.store(now.saturating_sub(worked), Ordering::Release);
             until.store(0, Ordering::Release);
         }
     }
@@ -380,8 +384,8 @@ impl Control {
         (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
 
-    /// Ends the run, on its own thread. From here on nothing can stop it. `None` if it was given up:
-    /// its end has been reported then.
+    /// Ends the run, on its own thread. From here on nothing can stop it. `None` if its end was said
+    /// before, because the thread is late or was given up.
     pub(crate) fn finish(&self) -> Option<Finish> {
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
@@ -564,17 +568,26 @@ mod tests {
     #[test]
     fn a_run_takes_no_memory_while_it_holds_its_lock() {
         crate::engine::start(crate::engine::abort);
-        // Each has a `Condvar` that nobody has used. The first use of a lock may take memory: nobody waits
-        // for it then.
-        let (waits, stops) = (endless(), endless());
-        drop((waits.lock(), stops.lock()));
+        // Each has a `Condvar` that nobody has used, and V8's handle a `Mutex`. The first use of ours may
+        // take memory: nobody waits for it then.
+        let (waits, stops, fails) = (endless(), endless(), endless());
+        drop(waits.lock());
+        let isolates = [&stops, &fails].map(|control| {
+            let isolate = crate::counts::isolate(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            isolate
+        });
         crate::malloc::without_room(&waits.memory, || {
             waits.wait(Some(Instant::now() + Duration::from_millis(1)));
         });
         crate::malloc::without_room(&stops.memory, || {
             stops.stop_in(&mut stops.lock(), Stop::Cancelled, Instant::now());
         });
-        assert!(stops.is_stopped());
+        let thrown = GuestError::ours("Error", "thrown".into());
+        crate::malloc::without_room(&fails.memory, || fails.fail(thrown));
+        assert!(stops.is_stopped() && fails.is_stopped());
+        // The last one made goes first.
+        isolates.into_iter().rev().for_each(drop);
     }
 
     #[test]

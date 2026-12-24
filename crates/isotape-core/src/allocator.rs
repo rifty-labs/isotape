@@ -4,9 +4,10 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::malloc;
+use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
 // V8 can be built to keep small typed arrays on its heap and to move them out when a program
 // asks for `.buffer`. If the allocator refuses then, V8 gives up on the isolate instead of
@@ -24,9 +25,18 @@ pub(crate) struct Budget {
     /// How far V8 is with a request that was refused, one of the values below. Only the
     /// isolate's own thread asks for memory, so it is atomic only for `Sync`.
     refusal: AtomicU8,
+    /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
+    paged_buffers: AtomicUsize,
+    addresses: AtomicUsize,
+    /// Whether there ever was one, also if it is gone.
+    had_paged_buffer: AtomicBool,
+    /// Addresses for machine code of WebAssembly that were reserved while the program ran and not given back
+    /// yet. See `pages`, which changes these two under a lock.
+    pub(crate) code: AtomicUsize,
+    pub(crate) is_gone: AtomicBool,
 }
 
-/// The last request was granted, or refused for good.
+/// The last request was granted, or refused for good, or V8 has collected garbage since.
 const NONE: u8 = 0;
 /// V8 collects garbage and asks again, perhaps several times.
 const RETRYING: u8 = 1;
@@ -39,11 +49,16 @@ impl Budget {
             limit,
             used: AtomicUsize::new(0),
             refusal: AtomicU8::new(NONE),
+            paged_buffers: AtomicUsize::new(0),
+            addresses: AtomicUsize::new(0),
+            had_paged_buffer: AtomicBool::new(false),
+            code: AtomicUsize::new(0),
+            is_gone: AtomicBool::new(false),
         })
     }
 
     /// V8 announces its last collection of garbage. Whether that is for a request that was
-    /// refused, rather than for the heap. True once per request: what V8 announces while it
+    /// refused, rather than for the heap. True once per refusal: what V8 announces while it
     /// is at it is about the heap again.
     pub(crate) fn is_last_try(&self) -> bool {
         self.refusal
@@ -56,27 +71,70 @@ impl Budget {
     }
 
     fn reserve(&self, len: usize) -> bool {
+        if len > LARGEST_BUFFER {
+            self.refused();
+            return false;
+        }
+        self.charge(len)
+    }
+
+    /// Counts `len` bytes more, or refuses them.
+    pub(crate) fn charge(&self, len: usize) -> bool {
         // Buffers are freed on V8's own threads, so the count is atomic. It guards no other
         // memory, so relaxed ordering is enough.
-        let granted = len <= LARGEST_BUFFER
-            && self
-                .used
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    let total = used.checked_add(len)?;
-                    (total <= self.limit).then_some(total)
-                })
-                .is_ok();
-        let refusal = if granted || self.refusal.load(Ordering::Relaxed) == LAST_TRY {
+        let granted = add_up_to(&self.used, len, self.limit);
+        if granted {
+            self.refusal.store(NONE, Ordering::Relaxed);
+        } else {
+            self.refused();
+        }
+        granted
+    }
+
+    /// A request was refused. V8 may collect garbage and ask again, unless this was the last try.
+    pub(crate) fn refused(&self) {
+        let refusal = if self.refusal.load(Ordering::Relaxed) == LAST_TRY {
             NONE
         } else {
             RETRYING
         };
         self.refusal.store(refusal, Ordering::Relaxed);
+    }
+
+    /// V8 collects garbage. What it announces next is about a refused request only if that is refused once
+    /// more: V8 asks after each collection, and announces the last one right after a refusal. When the heap
+    /// is full, a collection comes in between. So a request V8 has given up can not be taken for one it is at.
+    pub(crate) fn collecting(&self) {
+        let _ = self
+            .refusal
+            .compare_exchange(RETRYING, NONE, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release(&self, len: usize) {
+        self.used.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    /// Counts one more buffer in pages of its own, with `len` addresses.
+    pub(crate) fn reserve_addresses(&self, len: usize) -> bool {
+        if !add_up_to(&self.paged_buffers, 1, MAX_BUFFERS) {
+            return false;
+        }
+        let granted = add_up_to(&self.addresses, len, MAX_RESERVED);
+        if granted {
+            self.had_paged_buffer.store(true, Ordering::Relaxed);
+        } else {
+            self.paged_buffers.fetch_sub(1, Ordering::Relaxed);
+        }
         granted
     }
 
-    fn release(&self, len: usize) {
-        self.used.fetch_sub(len, Ordering::Relaxed);
+    pub(crate) fn had_paged_buffer(&self) -> bool {
+        self.had_paged_buffer.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn release_addresses(&self, len: usize) {
+        self.paged_buffers.fetch_sub(1, Ordering::Relaxed);
+        self.addresses.fetch_sub(len, Ordering::Relaxed);
     }
 
     fn allocate(&self, len: usize, get: impl FnOnce(usize) -> *mut c_void) -> *mut c_void {
@@ -90,6 +148,15 @@ impl Budget {
         }
         data
     }
+}
+
+/// Adds `more` to `count` unless that would pass `limit`. Whether it did.
+fn add_up_to(count: &AtomicUsize, more: usize, limit: usize) -> bool {
+    count
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            count.checked_add(more).filter(|total| *total <= limit)
+        })
+        .is_ok()
 }
 
 /// An allocator for one isolate, bounded by `budget`.
@@ -156,6 +223,20 @@ mod tests {
         }
         assert!(!budget.reserve(11));
         assert!(budget.reserve(10));
+        assert!(!budget.is_last_try());
+    }
+
+    #[test]
+    fn a_request_v8_has_given_up_is_forgotten() {
+        let budget = Budget::new(10);
+        assert!(!budget.reserve(11));
+        budget.collecting();
+        assert!(!budget.is_last_try());
+        // V8 is still at it.
+        assert!(!budget.reserve(11));
+        assert!(budget.is_last_try());
+        budget.collecting();
+        assert!(!budget.reserve(11));
         assert!(!budget.is_last_try());
     }
 

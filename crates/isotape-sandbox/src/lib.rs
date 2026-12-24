@@ -161,7 +161,8 @@
 //!
 //! What an owned process can do there and not on Linux:
 //!
-//! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
+//! - **It can outlive the process that started it.** Nothing on macOS ties the two. So whoever starts it has to
+//!   end it: isotape's starter does, as long as nobody kills that one too.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
 //! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
 //!   processes are in each. The kernel does not ask the rules about this.
@@ -275,6 +276,67 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
     unsafe { system::lock_down(&closed.kept) }
 }
 
+/// Locks the process that starts workers, until it ends, and every process it starts. It runs no guest
+/// code, so this is a second wall behind careful reading of its orders. An error is now the answer to
+///
+/// - the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+/// - opening a file for writing, and the calls that make, change, move or remove one by its name;
+/// - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and
+///   those that send it a signal, but for SIGKILL and SIGABRT;
+/// - the calls for shared memory, semaphores and message queues with a key or a name;
+/// - the calls for mounting, other namespaces and other users;
+/// - those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
+///   name, its log, swap, accounting, quotas and access to devices by port.
+///
+/// `src/linux/filter.rs` has the list. It names what is refused, so this is a promise about these calls and not about
+/// what else leads to the same. Known to stay open: it can start programs and read files, because the start of a
+/// worker is just that. Files show other processes of the same user too, with their environment and, where the system
+/// allows it, their memory: also those of the service. Through `ioctl` it can have the system send others a signal
+/// about a descriptor. And it can change how much processor time they get.
+///
+/// A worker inherits this and locks itself further with [`lock_down`]. From then on the kernel goes through both
+/// filters before each system call of the worker. The environment and the memory of this process are treated as there.
+/// The end of its parent does not end it: its orders say when it has to.
+///
+/// **On macOS none of this list is refused.** What a process starts there inherits its sandbox and cannot put on
+/// another one, so a worker could not lock itself any more. Only the environment is erased, and there is no core dump.
+///
+/// ```standalone_crate,ignore-darwin,ignore-aarch64-unknown-linux
+/// use std::io::{stderr, stdin, stdout};
+/// use std::os::fd::AsFd;
+/// use std::process::Command;
+///
+/// let (input, output, errors) = (stdin(), stdout(), stderr());
+/// // SAFETY: this program uses no other descriptor that it was started with, and nothing has looked
+/// // at the environment.
+/// let closed = unsafe {
+///     isotape_sandbox::close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()])
+/// };
+/// // SAFETY: this program uses no environment from here on.
+/// let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_starter(closed) });
+/// if let Err(unavailable) = locked {
+///     eprintln!("{unavailable}");
+///     std::process::exit(1);
+/// }
+/// // It can start programs, but neither it nor they can listen on the network.
+/// assert!(Command::new("/bin/true").status()?.success());
+/// assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`lock_down`].
+///
+/// # Safety
+///
+/// As [`lock_down`].
+pub unsafe fn lock_starter(closed: Closed) -> Result<(), Unavailable> {
+    drop(closed);
+    // SAFETY: the contract is the same.
+    unsafe { system::lock_starter() }
+}
+
 /// Why the process could not be locked down. The text says what the system lacks and what to
 /// do; it is meant for the `ISOTAPE_SANDBOX_UNAVAILABLE` error of the API.
 #[derive(Debug)]
@@ -317,7 +379,8 @@ impl fmt::Display for Unavailable {
             ),
             Self::NotAlone => f.write_str(
                 "the descriptors the worker inherited have to be closed before it starts a \
-                 thread. This is a mistake in isotape, please report it",
+                 thread. Either the system loads a library into every program that starts one, on \
+                 Linux by /etc/ld.so.preload, or this is a mistake in isotape: then please report it",
             ),
             Self::NotMainThread => f.write_str(
                 "it has to be set up on the main thread of the worker. This is a mistake in \

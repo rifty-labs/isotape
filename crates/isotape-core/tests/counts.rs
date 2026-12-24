@@ -73,7 +73,7 @@ fn a_run_costs_what_is_written_here() {
     let plain = Counts {
         isolates: 1,
         contexts: 1,
-        // The script that closes what no limit counts, and the program.
+        // The script that prepares `WebAssembly`, and the program.
         compiles: 2,
         ..Counts::default()
     };
@@ -111,4 +111,14 @@ fn a_run_costs_what_is_written_here() {
     let text = "export default 'x'.repeat(2 ** 20 + 1)";
     let (_, pieces) = cost(program(text), &format!("{:?}", "x".repeat(LARGE + 1)));
     assert_eq!(pieces, 1, "writing a result");
+
+    // Byte arrays the same.
+    let large = Model::Bytes(vec![0; LARGE + 1]);
+    let bytes = common::show(&large);
+    let takes = |code: &str| program(code).input(common::input(&large));
+    let (_, pieces) = cost(takes("export default (x) => x.length"), "1048577");
+    assert_eq!(pieces, 0, "reading bytes");
+    let code = "export default new Uint8Array(2 ** 20 + 1)";
+    let (_, pieces) = cost(program(code), &bytes);
+    assert_eq!(pieces, 1, "writing bytes");
 }

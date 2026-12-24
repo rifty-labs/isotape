@@ -1,4 +1,5 @@
-import { Child, NOTE_KEPT, type ChildOwner, type WorkMessage } from "./child.ts";
+import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
+import { NOTE_KEPT } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { cannotCross } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
@@ -6,6 +7,7 @@ import { SEND_MS } from "./process.ts";
 import type { Ended, Prepare, ProgramError } from "./protocol/index.ts";
 import { outputOf } from "./run.ts";
 import { LATE_MS } from "./schedule.ts";
+import type { Starter } from "./starter.ts";
 import type { Output } from "./types.ts";
 
 /** For what V8 does after the code has ended: to store the state, load it, and start from it. */
@@ -26,7 +28,7 @@ export class Setup implements ChildOwner {
   #resolve!: (prepared: Prepared) => void;
   #reject!: (error: unknown) => void;
 
-  readonly #binary: string;
+  readonly #starter: Starter;
   readonly #request: Prepare;
   readonly #onGone: () => void;
   /** Undefined while it waits. */
@@ -36,8 +38,8 @@ export class Setup implements ChildOwner {
   deadline = Infinity;
 
   /** Waits for `start`. `onGone` is called when it has no process any more, or will have none; `result` is settled then. */
-  constructor(binary: string, request: Prepare, onGone: () => void) {
-    this.#binary = binary;
+  constructor(starter: Starter, request: Prepare, onGone: () => void) {
+    this.#starter = starter;
     this.#request = request;
     this.#onGone = onGone;
     this.result = new Promise((resolve, reject) => {
@@ -48,7 +50,7 @@ export class Setup implements ChildOwner {
 
   start(): void {
     // No program wrote its last line, and all of it helps.
-    const child = (this.#child = new Child(this.#binary, "one", this, NOTE_KEPT));
+    const child = (this.#child = new Child(this.#starter, "one", this, NOTE_KEPT));
     try {
       this.#message = child.outbox.send(child.session.prepare(this.#request).frames, []);
     } catch (error) {
@@ -84,7 +86,7 @@ export class Setup implements ChildOwner {
   }
 
   message(message: WorkMessage): void {
-    // `leaving` comes before the end of a setup that did not stop when told.
+    // `leaving` comes before or after the end of a setup that did not stop when told, and changes nothing here.
     if (message.type !== "ended") return;
     if (this.#message?.sent !== true) throw new Error("It has not been given the setup yet");
     const { outcome } = message;

@@ -5,8 +5,10 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunOptions, RunResult } from "isotape";
+import { Session } from "../src/protocol/session.ts";
 import { open } from "./open.ts";
-import { isKnown, until, workers } from "./processes.ts";
+import { isKnown, starters, until, workers } from "./processes.ts";
+import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
@@ -45,10 +47,11 @@ test("a process killed in the middle of a run loses it, and the next run gets a 
 
 test("a process killed while idle is not noticed", time, async (t) => {
   const { run } = open(t);
+  const starts = watchStarts(t);
   await run("a");
-  const worker = kill();
-  // Until this process, its parent, has looked.
-  await until(() => !isKnown(worker));
+  kill();
+  // Until this process has heard of it. The system may forget a worker before that: this is not its parent.
+  await until(() => starts[0]!.hasEnded);
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -103,12 +106,17 @@ test("cancel during a loop, during a call, and as the run ends", time, async (t)
 
 test("a run cancelled before it is sent, and after that but before the process is ready", time, async (t) => {
   const { run } = open(t);
-  for (const tenant of ["not sent", "sent"]) {
+  const starts = watchStarts(t);
+  const cancels = t.mock.method(Session.prototype, "cancel");
+  for (const [i, tenant] of ["not sent", "sent"].entries()) {
     const controller = new AbortController();
     const result = run(tenant, { signal: controller.signal, code: "for (;;);" });
-    if (tenant === "sent") await new Promise((resolve) => setImmediate(resolve));
+    const start = starts.at(-1)!;
+    // It is sent as soon as the worker's pipes are there, and the worker is not ready then.
+    if (tenant === "sent") await until(() => start.pipes === 3, () => new Promise((resolve) => setImmediate(resolve)));
     controller.abort();
     assert.equal((await result).status, "cancelled");
+    assert.equal(cancels.mock.callCount(), i, "how many cancels the workers were told");
   }
 });
 
@@ -281,11 +289,12 @@ test("a run that is lost with its process says what the process was lost to", ti
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
   const script = `
     import { Isotape } from "isotape";
-    import { workers } from "./processes.ts";
+    import { starters, workers } from "./processes.ts";
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
-    void isotape.run({ tenant: "b", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
-    setTimeout(() => console.log(workers().join()), 200);
+    const code = "export default (_, host) => { host.begins(); for (;;); }";
+    const host = { begins: () => console.log([...starters(), ...workers()].join()) };
+    void isotape.run({ tenant: "b", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
@@ -293,7 +302,101 @@ test("the worker processes end with the service, also one with a program in a lo
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const ids = line.toString().trim().split(",").map(Number);
-  assert.equal(ids.length, 2);
+  // There may be one more, that stands ready.
+  assert.ok(ids.length >= 3);
   service.kill("SIGKILL");
   await until(() => !ids.some(isKnown));
+});
+
+test("the workers end with the service, not later with programs it has started at the same time", time, async (t) => {
+  // Such a program would keep the service's end of a pipe open if it got a copy.
+  const script = `
+    import { spawn } from "node:child_process";
+    import { Isotape } from "isotape";
+    import { starters, workers } from "./processes.ts";
+    const others = [];
+    const other = () => others.push(spawn("/bin/sleep", ["90"], { stdio: "ignore", detached: true }).pid);
+    const isotape = new Isotape();
+    other();
+    const runs = ["a", "b", "c"].map((tenant) => (other(), isotape.run({ tenant, code: "export default 1" })));
+    other();
+    await Promise.all(runs);
+    const begun = Promise.withResolvers();
+    const code = "export default async (_, host) => { await host.begun(); for (;;); }";
+    void isotape.run({ tenant: "a", code, host: { begun: begun.resolve }, limits: { cpuMs: 60000, wallMs: 60000 } });
+    other();
+    await begun.promise;
+    console.log(JSON.stringify([[...starters(), ...workers()], others]));
+  `;
+  const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: import.meta.dirname,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const [line] = (await once(service.stdout, "data")) as [Buffer];
+  const [ours, others] = JSON.parse(line.toString()) as [number[], number[]];
+  // They live longer than this test may take, so the numbers are still theirs.
+  t.after(() => others.filter(isKnown).forEach((other) => process.kill(other)));
+  // One may have been started ahead.
+  assert.ok(ours.length >= 4);
+  service.kill("SIGKILL");
+  await until(() => !ours.some(isKnown));
+  assert.deepEqual(others.map(isKnown), others.map(() => true));
+});
+
+const lost = "The process that starts the workers ended with signal SIGKILL.";
+
+test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", time, async (t) => {
+  const { run, held, busy } = open(t);
+  const waits = await held("a");
+  const loops = busy("b", 50_000);
+  const beside = await held("b");
+  const [starter] = starters();
+  const before = workers();
+  process.kill(starter!, "SIGKILL");
+  for (const result of await Promise.all([waits.result, loops, beside.result])) {
+    assert.ok(result.status === "lost");
+    // No program is to blame, also not one that was alone.
+    assert.deepEqual([result.alone, result.reason], [false, lost]);
+  }
+  // Only the system says so: they are not our children. On Linux it has killed them, on macOS their input was closed.
+  await until(() => !before.some(isKnown));
+  assert.equal((await run("a")).status, "ok");
+  assert.equal(starters().length, 1);
+  assert.notEqual(starters()[0], starter);
+});
+
+test("if the starter dies with many workers, Node does not warn the service of a leak", time, async (t) => {
+  const warnings: Error[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const { held, run } = open(t);
+  // One more than Node allows to listen for the same.
+  const runs = await Promise.all(Array.from({ length: 11 }, (_, i) => held(`${i}`)));
+  process.kill(starters()[0]!, "SIGKILL");
+  for (const { result } of runs) assert.equal((await result).status, "lost");
+  assert.equal((await run("a")).status, "ok");
+  assert.deepEqual(warnings, []);
+});
+
+test("the starter dies while nothing runs: no run hears of it", time, async (t) => {
+  const { run } = open(t);
+  const starts = watchStarts(t);
+  await run("a");
+  const [starter] = starters();
+  // One that is started after this has another starter.
+  const before = [...starts];
+  process.kill(starter!, "SIGKILL");
+  await until(() => before.every(({ hasEnded }) => hasEnded));
+  assert.equal((await run("a")).status, "ok");
+});
+
+test("`close` leaves no process, also none that starts workers", time, async (t) => {
+  const { isotape, run } = open(t);
+  await run("a");
+  const all = [...starters(), ...workers()];
+  assert.ok(all.length >= 2);
+  await isotape.close();
+  assert.deepEqual(all.filter(isKnown), []);
+  assert.deepEqual(starters(), []);
 });

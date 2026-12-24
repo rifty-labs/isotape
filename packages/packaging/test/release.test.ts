@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { faultsOfPackage } from "../src/release-files.ts";
+import { versionOfV8 } from "../src/sbom.ts";
+
+const WORKER = "@isotape/linux-x64-gnu";
+const NOTICES = { "THIRD-PARTY-NOTICES.txt": "V8 and ICU", "rust-standard-library.html": "Rust" };
+const main = {
+  name: "isotape",
+  version: "1.2.3",
+  optionalDependencies: { "@isotape/linux-x64-gnu": "1.2.3", "@isotape/darwin-arm64": "1.2.3" },
+};
+const worker = { name: WORKER, version: "1.2.3" };
+
+function faults(name: string, manifest: object, files: Readonly<Record<string, string>> = {}): string {
+  const all: Readonly<Record<string, string>> = { ...files, "package.json": JSON.stringify(manifest) };
+  return faultsOfPackage(name, "1.2.3", (path) => all[path], NOTICES).join("\n");
+}
+
+test("a package that fits has no faults", () => {
+  assert.equal(faults("isotape", main), "");
+  assert.equal(faults(WORKER, worker, NOTICES), "");
+});
+
+test("no package of a release has scripts or a dependency that nobody named, and each is of its version", () => {
+  for (const [name, manifest, files] of [["isotape", main, {}], [WORKER, worker, NOTICES]] as const) {
+    // npm installs peers too.
+    for (const field of ["dependencies", "peerDependencies", "bundleDependencies", "bundledDependencies"]) {
+      assert.match(faults(name, { ...manifest, [field]: { other: "1.0.0" } }, files), new RegExp(`has ${field}`));
+    }
+    assert.match(faults(name, { ...manifest, optionalDependencies: { other: "1.0.0" } }, files), /optionalDependencies/);
+    assert.match(faults(name, { ...manifest, scripts: { install: "x" } }, files), /has scripts/);
+    assert.match(faults(name, { ...manifest, version: "1.2.4" }, files), /1\.2\.4/);
+  }
+});
+
+test("a platform package without one of its two notices, or with others, is no release", () => {
+  for (const file of Object.keys(NOTICES)) {
+    const { [file as keyof typeof NOTICES]: _, ...rest } = NOTICES;
+    assert.ok(faults(WORKER, worker, rest).includes(file));
+    assert.ok(faults(WORKER, worker, { ...NOTICES, [file]: "ICU" }).includes(file));
+  }
+});
+
+test("the list of what is in a worker names V8 by its own version, which programs that know its holes look for", () => {
+  const header = "#define V8_MAJOR_VERSION 15\n#define V8_MINOR_VERSION 8\n#define V8_BUILD_NUMBER 62\n#define V8_PATCH_LEVEL 23\n";
+  assert.equal(versionOfV8(header), "15.8.62.23");
+  assert.throws(() => versionOfV8("#define V8_MAJOR_VERSION 15\n"), /V8_MINOR_VERSION/);
+});

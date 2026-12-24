@@ -32,6 +32,9 @@ impl Outlet for Line {
     fn leaving(&self, why: Lost) {
         self.said.send(Said::Leaving(self.program, why)).unwrap();
     }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
+    }
     fn ended(&self, body: Vec<u8>) {
         let ended = Ended::read(&body);
         self.said.send(Said::Ended(self.program, ended)).unwrap();
@@ -65,7 +68,7 @@ fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
         // V8 does not look for the stop.
         (
             "[].indexOf.call({ length: 2 ** 53 - 1 }, 1)",
-            "wall",
+            "cpu",
             &[Lost::DidNotStop],
         ),
     ];
@@ -78,14 +81,15 @@ fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
         .enumerate()
         .map(|(program, (way, limit, _))| {
             let code = format!("export default async (_, host) => {{ await host.go(); {way} }}");
-            let long = Duration::from_secs(120);
             let started = Program::new(code).host_function("go").limits(Limits {
                 heap_bytes: 64 << 20,
-                wall_time: match limit {
-                    "wall" => Duration::from_secs(3),
-                    _ => long,
+                // On a busy machine this goes on while a program waits for its turn.
+                wall_time: Duration::from_secs(120),
+                // Enough to fill the heap many times. A program that goes on for longer has gone wrong.
+                cpu_time: match limit {
+                    "cpu" => Duration::from_secs(1),
+                    _ => Duration::from_secs(15),
                 },
-                cpu_time: long,
                 ..small()
             });
             let said = said.clone();

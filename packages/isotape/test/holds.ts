@@ -10,10 +10,12 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
+import { type Place, type Rules, toMakeRoom, type Turns, type Work } from "../src/schedule.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
-const TEXT_BYTES = 8 * 1024 * 1024;
+const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
+const TEXT_BYTES = 64 * 1024 * 1024;
 const LATE_MS = 10_000;
 const SEND_MS = 30_000;
 
@@ -122,7 +124,7 @@ export function broken(pool: Pool): string[] {
   const now = performance.now();
   for (const process of processes) {
     const { heapMiB, isReady, leavingSince } = process;
-    const { runs, texts, textBytes, held, wasEnded, session, outbox } = process.state;
+    const { runs, tenants, texts, textBytes, held, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
     const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
     must(heap === heapMiB && heap <= HEAP_MIB, `the runs of a process have ${heap} MiB, and ${heapMiB} are counted`);
@@ -169,19 +171,40 @@ export function broken(pool: Pool): string[] {
       const most = limits.valueBytes + (kind === Kind.call ? CALL_ROOM : limits.outputBytes + ENDED_ROOM);
       must(bytes <= most, "a message that arrives in pieces has more room than the limits of its run");
     }
-    let bytes = 0;
     const named = new Map(own.flatMap(({ texts }) => texts).map((text) => [text, 0]));
-    for (const { texts } of own) for (const text of texts) named.set(text, named.get(text)! + 1);
-    for (const text of texts.values()) {
-      bytes += text.size;
-      must(text.unsent === (named.get(text) ?? 0), "a text is kept for a run that is not there, or not for one that is");
-      named.delete(text);
+    for (const { texts, request } of own) {
+      for (const text of texts) {
+        named.set(text, named.get(text)! + 1);
+        must(tenants.get(request.tenant) === text.tenant, "a run has a text that was sent for another tenant");
+      }
+    }
+    let bytes = 0;
+    let kept = 0;
+    const ids = new Set<number>();
+    for (const [name, tenant] of tenants) {
+      must(tenant.name === name, "a tenant is known by another name");
+      const running = own.filter(({ request }) => request.tenant === name).length;
+      must(tenant.runs === running, "a tenant has other runs than are counted");
+      must(tenant.texts.size + running > 0, "a tenant is known and has no text and no run");
+      let bytesOf = 0;
+      let keptOf = 0;
+      for (const [key, text] of tenant.texts) {
+        ids.add(text.id);
+        bytesOf += text.size;
+        must(text.key === key && text.tenant === tenant, "a tenant has a text of another, or by another name");
+        must(text.unsent === (named.get(text) ?? 0), "a text is kept for a run that is not there, or not for one that is");
+        must(texts.has(text) === (text.unsent === 0), "a text is in the store and on its way, or neither");
+        named.delete(text);
+        if (text.unsent === 0) [keptOf, kept] = [keptOf + text.size, kept + 1];
+      }
+      bytes += keptOf;
+      must(bytesOf === tenant.textBytes, "the texts of a tenant have another size than is counted");
+      must(keptOf <= TENANT_TEXT_BYTES, "a tenant has more than its part of the store");
     }
     must(named.size === 0, "a run waits to be sent, and its text is not there");
+    must(kept === texts.size, "a text is in the store, and its tenant does not have it");
     must(bytes === textBytes, "the texts have another size than is counted");
-    // A run that waits to be sent brings what it needs, and makes room when it goes out.
-    must(bytes <= TEXT_BYTES || own.some(({ texts }) => texts.length > 0), "texts stay beyond the store");
-    const ids = new Set([...texts.values()].map(({ id }) => id));
+    must(bytes <= TEXT_BYTES, "texts stay beyond the store");
     const heldIds = new Set([...held.keys()].map(({ id }) => id));
     let left = 0;
     const answers = new Map<number, number>();
@@ -203,18 +226,45 @@ export function broken(pool: Pool): string[] {
       if (kind === Kind.start) must(runs.get(id)?.settled !== true, "a settled run waits to be sent");
     }
     must(own.every(({ id, unsent }) => unsent === (answers.get(id) ?? 0)), "a run has other answers on their way");
-    // The store let go of them when the pipe had a part. Few runs do that: a cancelled one, whose text began to go
-    // out later, and one that is refused. Those keep no place, so many refused in a row could leave more than this for
-    // a moment; it takes messages of 2 GiB, and the rounds do not refuse so many.
-    must(left <= 2 * TEXT_BYTES, "texts that nothing names wait for the pipe, and more and more of them");
+    // The store let go of them when the pipe had a part. Only runs that were cancelled while the pipe had no message in
+    // part leave such texts: later a cancelled run keeps its place, and its texts. All of them were in the store at that
+    // moment, so they are no more than fits there. Before the next such moment, the pipe has been given all of them.
+    const store = state.options.shared ? TEXT_BYTES : TENANT_TEXT_BYTES;
+    must(left <= store, "texts that nothing names wait for the pipe, and more and more of them");
   }
 
   // The pool as a whole.
   if (state.isUpdatingSoon) return wrong;
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
+  must(toMakeRoom(state.options, turns, state.processes).length === 0, "a worn-out process has to make room, and nothing tells it");
+  must(hasRoomToCome(state.options, turns, processes), "a run waits for a place, and a worn-out process of another tenant need not make room");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
+}
+
+/**
+ * Whether there are places for all that need one, or will be within seconds, as far as worn-out processes hold them. For a
+ * pool in which nothing can start.
+ */
+export function hasRoomToCome<R extends Work, P extends Place>(
+  { maxRuns, maxProcesses, maxRunsPerTenant, shared }: Rules,
+  { tenants, open }: Turns<R, P>,
+  processes: readonly P[],
+): boolean {
+  const busy = processes.filter(({ idle, isEnding }) => !idle && !isEnding);
+  const staying = busy.filter(({ leavingSince }) => leavingSince === Infinity);
+  const worn = staying.filter(({ isWornOut }) => isWornOut);
+  const waiting = [...tenants.values()].filter(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
+  // With more processes than runs, one that waits has a place, and waits for a run to end.
+  if (maxProcesses > maxRuns) return true;
+  if (shared) {
+    const isHeld = waiting.some(({ name }) => worn.some(({ runs }) => [...runs].every(({ request }) => request.tenant !== name)));
+    return staying.length < maxProcesses || open.has("") || !isHeld;
+  }
+  // The others wait for their own.
+  const needy = waiting.filter(({ name }) => !busy.some(({ domain }) => domain === name));
+  return worn.length === 0 || maxProcesses - staying.length >= needy.length;
 }
 
 function neededBy({ request: { environment }, sharedBytes = new Set() }: Run): Held[] {
@@ -243,10 +293,13 @@ export function watchSteps(t: TestContext): Seen {
   const pools = new Set<Pool>();
   const released = new Map<Held, Pool>();
   const stuck = new WeakMap<WorkerProcess, Stuck>();
+  /** The texts of each process when it was last seen, by their ids. */
+  const textIds = new Map<WorkerProcess, { readonly pool: Pool; readonly ids: readonly number[] }>();
   /** Whose each process of the system is, from when it was given to a tenant. */
   const owners = new WeakMap<Child, WorkerProcess>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
+  const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
   const seen: Seen = {
@@ -283,8 +336,21 @@ export function watchSteps(t: TestContext): Seen {
       released.delete(held);
       if (pool.ids.isUsed(held.id)) tell("a state or shared bytes are let go, and their id is not free");
     }
+    for (const [process, { pool: owner, ids }] of textIds) {
+      if (owner !== pool || processes.has(process)) continue;
+      textIds.delete(process);
+      // Another has none of them so soon: each id taken is the next higher one.
+      if (ids.some((id) => pool.ids.isUsed(id))) tell("a process is gone, and the ids of its texts are not free");
+    }
+    for (const process of processes) {
+      const ids = [...process.state.tenants.values()].flatMap(({ texts }) => [...texts.values()].map(({ id }) => id));
+      textIds.set(process, { pool, ids });
+    }
     for (const process of pool.state.processes) {
       const { fullSince, runs, wasEnded } = process.state;
+      const since = leavingSince.get(process) ?? Infinity;
+      if (since < Infinity && process.leavingSince !== since) tell("the 10 seconds of a process have begun, and their end moves");
+      leavingSince.set(process, process.leavingSince);
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {

@@ -1,7 +1,7 @@
 //! isotape's core, called from Rust as a consumer would.
 
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use isotape_core::{
     Input, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
@@ -27,6 +27,10 @@ impl Outlet for End {
     fn leaving(&self, why: Lost) {
         // A panic would end only the thread that reports, and `run` would wait for ever.
         eprintln!("{}", why.reason());
+        std::process::abort();
+    }
+    fn worn_out(&self) {
+        eprintln!("the programs leave too much behind to go on in this process");
         std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
@@ -75,7 +79,7 @@ impl Side for IsotapeCore {
         program
     }
 
-    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
         let (end, ended) = mpsc::channel();
         drop(isotape_core::start(program.clone(), End(end)).expect("the program can start"));
         let body = ended.recv().expect("every run has an end");

@@ -27,6 +27,7 @@ export class Outbox {
   readonly #turns: Entry[] = [];
   #scheduled = false;
   #closed = false;
+  #writing = false;
   /** Since when the pipe has taken nothing, in the time of `performance.now()`. */
   fullSince: number | undefined;
 
@@ -55,6 +56,14 @@ export class Outbox {
     if (entry.waitsFor === 0) this.#turns.push(entry);
     this.#writeSoon();
     return entry;
+  }
+
+  /**
+   * Whether the pipe may have a part of a message and not the rest. Also in the middle of a write, when a hook of the
+   * service may run: only after it is it known whether the pipe is full.
+   */
+  get isBusy(): boolean {
+    return this.#writing || this.fullSince !== undefined;
   }
 
   /** Takes a message back. False if the pipe has been given some of it. */
@@ -93,6 +102,7 @@ export class Outbox {
     this.#scheduled = false;
     const pipe = this.#pipe;
     if (this.#closed || pipe === undefined) return;
+    this.#writing = true;
     pipe.cork();
     while (this.#turns.length > 0 && !pipe.writableNeedDrain) {
       const entry = this.#turns.shift()!;
@@ -102,6 +112,7 @@ export class Outbox {
     }
     pipe.uncork();
     if (pipe.writableNeedDrain) this.fullSince ??= performance.now();
+    this.#writing = false;
   };
 
   #done(entry: Entry): void {
