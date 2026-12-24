@@ -592,9 +592,10 @@ fn a_worker_gets_nothing_of_the_environment_of_the_service() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_worker_with_too_much_memory_is_ended_and_no_other() {
+    // It takes 200 MiB and no more, and ends by itself if nobody ends it.
     let script = script(
         "takes-memory",
-        "read line\nexec /bin/dd if=/dev/zero of=/dev/null bs=200m",
+        "read line\nexec /bin/dd if=/dev/zero of=/dev/null bs=200m count=1000",
     );
     let mut starter = Starter::with(&script, &["100"]);
     let stays = starter.start(1);

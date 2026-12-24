@@ -11,7 +11,7 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { type Asker, Starter } from "../src/starter.ts";
-import { isKnown, starters, until, workers } from "./processes.ts";
+import { starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -30,14 +30,6 @@ function script(name: string, text: string): string {
   writeFileSync(file, `#!/bin/sh\n${text}\n`);
   chmodSync(file, 0o755);
   return file;
-}
-
-/** On macOS nobody ends a program that does not care for its pipes when the starter was killed. */
-function endThoseLeft(t: TestContext, starts: readonly { readonly pid: number | undefined }[]): void {
-  t.after(() => {
-    if (process.platform !== "darwin") return;
-    for (const { pid } of starts) if (pid !== undefined && isKnown(pid)) process.kill(pid, "SIGKILL");
-  });
 }
 
 /** Notes what becomes of a worker. */
@@ -155,10 +147,9 @@ test("the end of a worker is heard even if nothing else keeps the service", time
 
 test("a worker that was told to end for a reason keeps it when the starter dies first", time, async (t) => {
   const now = join(folder, "now");
-  const speaks = script("speaks", `while [ ! -e '${now}' ]; do sleep 0.05; done; echo This is no message of the protocol; exec sleep 1000`);
+  const speaks = script("speaks", `while [ ! -e '${now}' ]; do sleep 0.05; done; echo This is no message of the protocol; exec sleep 60`);
   const { run } = open(t, workerBinary(), speaks);
   const starts = watchStarts(t);
-  endThoseLeft(t, starts);
   const rejected = assert.rejects(run(), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /^A worker process could not start\. isotape ended the worker process\. /,
@@ -196,10 +187,9 @@ test("a worker with more memory than any may have is ended, with a reason that i
 });
 
 test("what had not begun when it died is rejected, and says why", time, async (t) => {
-  // A worker that is never up.
-  const { pool, run } = open(t, workerBinary(), script("silent", "exec sleep 1000"));
+  // A worker that is never up. On macOS it lives on for that minute: nobody is left who could end it.
+  const { pool, run } = open(t, workerBinary(), script("silent", "exec sleep 60"));
   const starts = watchStarts(t);
-  endThoseLeft(t, starts);
   const setup = pool.prepare(readPrepareOptions({ trustedCode: "" }));
   const refused = {
     code: "ISOTAPE_WORKER_START_FAILED",
