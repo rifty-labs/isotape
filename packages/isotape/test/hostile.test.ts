@@ -506,6 +506,7 @@ test("a process that is never ready takes no more runs than may run at once, and
   const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 3 }), starterOf("silent"));
   t.after(() => pool.close(true));
   const starts = t.mock.method(WorkerProcess.prototype, "start");
+  const asked = watchStarts(t);
   const run = (tenant: string, over: Partial<RunOptions> = {}) => {
     const result = pool.run(request({ tenant, ...over }));
     result.catch(() => {});
@@ -526,6 +527,7 @@ test("a process that is never ready takes no more runs than may run at once, and
   assert.equal(tenants(), "aaa");
   const late = async () => {
     const [process] = pool.state.processes;
+    await until(() => asked.at(-1)!.pid !== undefined);
     for (const ms of [30_100, 30_700]) process!.check(performance.now() + ms);
     await until(() => !pool.state.processes.has(process!));
   };
