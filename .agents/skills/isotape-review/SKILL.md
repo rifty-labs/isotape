@@ -86,9 +86,9 @@ Before the next round, cut what review added and no longer needs.
 
 ## Rounds
 
-A round is one full pass by the reviewers of each round; a fresh review after fixes starts a new round.
-They score the work out of 10; Neon gives no score. Edits wait until no reviewer reads the
-checkout.
+A round is one full pass by the reviewers whose "When" is each round; a fresh review after
+fixes starts a new round. They score the work out of 10; Neon gives no score. Edits wait until
+no reviewer reads the checkout.
 
 After every round send the manager a few lines and go on: confirmed findings, how many were
 in your own fixes, a class that came back, CI, rounds you expect.
