@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
 use common::{Ended, Outcome};
-use isotape_core::{Limits, Outlet, Program, Run};
+use isotape_core::{Limits, Lost, Outlet, Program, Run};
 use isotape_protocol::Violation;
 
 /// Each test needs the whole heap.
@@ -27,8 +27,11 @@ impl Outlet for Line {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         unreachable!("every program stops");
+    }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
         // A test that has failed does not hear it.

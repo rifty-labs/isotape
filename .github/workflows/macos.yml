@@ -16,6 +16,12 @@ on:
       - "!**/*.md"
   push:
     branches: [main]
+  # By macos-newest.yml, for one image.
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -32,6 +38,7 @@ env:
 jobs:
   # Needs no Mac, so it does not run on one.
   lint:
+    if: ${{ !inputs.os }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -51,8 +58,8 @@ jobs:
       fail-fast: false
       matrix:
         # From the oldest that isotape accepts to the newest there is, all arm64. The label of the last is
-        # that of its Xcode.
-        os: [macos-15, macos-26, xcode-27]
+        # that of its Xcode. A new one goes into macos-newest.yml, too, and into "macOS" in docs/api.md.
+        os: ${{ fromJSON(inputs.os && format('["{0}"]', inputs.os) || '["macos-15", "macos-26", "xcode-27"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -83,20 +90,25 @@ jobs:
           cargo test --locked -p isotape-sandbox -p isotape-worker
           --features isotape-worker/unlocked-for-tests
       # The rest differs little between versions of macOS: a PR runs it on the oldest, main on all.
-      # isotape-protocol has nothing that differs between systems at all; ci.yml tests it.
-      - if: matrix.os == 'macos-15' || github.event_name == 'push'
+      # isotape-protocol has nothing that differs between systems at all: ci.yml tests it, and once a week
+      # macos-node.yml, which has the Node it needs.
+      - if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
         run: cargo test --locked -p isotape-core -p isotape-bench
       # As in ci.yml: how deep a stack is depends on the compiler.
       - name: What loses programs, in a release build too
-        if: matrix.os == 'macos-15' || github.event_name == 'push'
+        if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
         run: cargo test --locked --release -p isotape-core -p isotape-worker
       - name: The scenarios of the bench harness run once
-        if: matrix.os == 'macos-15' || github.event_name == 'push'
+        if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
         run: cargo run --locked -p isotape-bench -- check
       - name: The bench harness refuses this virtual Mac before it builds anything
-        if: matrix.os == 'macos-15' || github.event_name == 'push'
+        if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
         run: |
           if cargo run --locked -p isotape-bench 2> "$RUNNER_TEMP/refusal"; then exit 1; fi
           cat "$RUNNER_TEMP/refusal"
           grep "virtual Mac" "$RUNNER_TEMP/refusal"
           ! grep "building into" "$RUNNER_TEMP/refusal"
+      # The log of macOS is gone with this machine, and only it knows which call was forbidden.
+      - name: What the sandbox refused
+        if: failure()
+        run: log show --last 30m --predicate 'eventMessage CONTAINS "deny(1) syscall-"'

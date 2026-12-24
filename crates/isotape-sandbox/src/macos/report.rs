@@ -3,7 +3,8 @@
 //!
 //! macOS sends the signal to the process and not to the thread. The main thread gets it, whichever thread
 //! did it, and the other one goes on for a moment, with an error in its hands. So the line can only name
-//! what the main thread was doing.
+//! what the main thread was doing. The log of macOS has the right name, but only an administrator may read
+//! it, which a service is often not. So the line gives the command that asks for it.
 //!
 //! The sandbox has refused the act before anything here runs. So this file is about finding mistakes,
 //! not about safety: a guest that owns the process may replace the handler, and gets nothing for it.
@@ -83,7 +84,11 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         }
         line.text(b" (number ");
         line.number(call.unsigned_abs(), 10);
-        line.text(b") or on another thread. The log of macOS names it; arguments");
+        // What comes last may be cut off: the service shows the first 300 characters.
+        line.text(b") or on another thread. macOS logged which: ");
+        line.text(b"sudo log show --last 1h --predicate 'eventMessage CONTAINS \"(");
+        line.number(this as u64, 10);
+        line.text(b") deny\"'. See macOS in docs/api.md; arguments");
         // The first one is overwritten by the answer.
         for argument in &registers[1..6] {
             line.text(b" 0x");

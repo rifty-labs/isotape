@@ -61,7 +61,8 @@ export interface IsotapeOptions {
 - The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process.
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
-  `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists.
+  `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
+  Apple silicon.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
   the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
   the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for
@@ -412,6 +413,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
   show them on a page.
 - A `SyntaxError` has the position of the mistake in `stack`.
+- A line of `stack` may name a function and its module but no position, as in `at f (main.js)`. That
+  happens when the program has used up its stack: its position is not known then.
 - `output` has everything written until the end, whatever the status. For `'lost'` it may be
   incomplete, or empty.
 - For a run cancelled before it started, `wallMs` and `cpuMs` are 0.
@@ -419,8 +422,12 @@ call open and wait for the time to run out. Do not bill anybody on them.
   end of the run, so a busy event loop makes it inexact. A function that kept the loop busy past the limit and then
   answered is missing, unless another call of it is open: an empty list does not prove that your functions were
   quick. And one that was called but had not begun is named.
-- `reason` ends with the last line the worker process wrote about itself. A program that broke V8 can write
-  one too, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
+- `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
+  others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
+  then the same in words. `out-of-memory` is also a program
+  that took too much working memory. One that filled its heap can be behind the first and the last. No text of a program is
+  in it. But a program that broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not
+  plain ASCII becomes `?`.
 
 ## Limits
 
@@ -503,13 +510,16 @@ Whole numbers:
   1000 more than is allowed. Split such a function. Large JSON is another: one array of more than about 8
   million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one `JSON.stringify`,
   passes the bound, because V8 holds a list twice while it grows. Do it in parts.
-- **The programs in one process share a bound too**, 2 GiB of working memory. Past it, programs end with
-  `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
-  whoever took the last of it. In the default placement all programs of a process are one tenant's.
+- **The programs in one process share a bound too**, 2 GiB of working memory. What a program still holds after
+  it was told to stop is left out. Past the bound, programs end with `'memory'` until the others fit: those of
+  the tenant who holds the most at that moment, the largest first, whoever took the last of it. In the default
+  placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
-  bound, and one of the eight ends. A program that has to end for this and still asks for memory when all
-  hold more than 3 GiB (64 MiB more if it asks for small pieces) cannot go on, and the process ends as above.
+  bound, and one of the eight ends.
+- **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
+  as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
+  why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.
@@ -882,14 +892,11 @@ next `input`.
 
 ### macOS
 
-The npm package does not run on macOS yet. This is what its worker process does there.
-
 macOS is the weaker one of the two platforms. The sandbox refuses the same things as on Linux: files,
 network, new programs, reading or signalling other processes. It is weaker in these points:
 
-- Apple calls the interface deprecated and does not document it. A new version of macOS may break it.
-  At each start of a worker process isotape tries out that files and sockets are refused, and does not run
-  if they are not. It does not try every rule. macOS 15.8 is the oldest version it accepts.
+- Apple calls the interface deprecated and does not document it. A new version of macOS may break it: see
+  [versions of macOS](#versions-of-macos).
 - It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
   rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
 - If a program has broken out of V8 *and* your service dies, or the thread of Node its `Isotape` is in ends, the
@@ -902,6 +909,35 @@ network, new programs, reading or signalling other processes. It is weaker in th
 
 As on Linux, a program that has broken out of V8 can run machine code of its own, use processor time and
 memory, and learn whether a process with a given number exists.
+
+#### Versions of macOS
+
+macOS 15.8 is the oldest version isotape accepts. When the code changes, the tests of the sandbox and of the
+worker process run on macOS 15, 26 and 27, as GitHub offers them. All tests run on 27 once a week, because a
+system can change while isotape does not.
+
+A newer version is not refused. At each start of a worker process isotape tries out that files and sockets are
+refused and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
+`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call that
+a new version of the system makes only later, for example for a large piece of memory, still ends the worker
+process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks the same.
+`reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and a command such
+as this one:
+
+```sh
+sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
+```
+
+4711 is the number of the process. Take only this number from `reason`, and the command from here: a program that
+has broken out of V8 can write that line too, and what follows `sudo` can do anything. If the process ended more
+than an hour ago, ask for more than `1h`, such as `1d`.
+
+macOS tells the process of a forbidden call, but not which of its threads made it, so the call in `reason` can be
+the wrong one. The log of macOS has the right one, but only an administrator can read it, so isotape does not do it
+for you. If this happens with programs you trust, please open an
+[issue](https://github.com/rifty-labs/isotape/issues) with your version of macOS and everything the command
+prints; look through it first, it has paths of your machine. There is more than one refusal, because each
+worker process tries its sandbox out at the start.
 
 ## Life cycle
 
@@ -953,7 +989,7 @@ The whole JavaScript language with `Intl` and `WebAssembly`, and these:
 
 | Global | Notes |
 |---|---|
-| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep and the first 100 entries of each, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
+| `console` | `log`, `info`, `debug` go to `output.stdout`; `warn`, `error` to `output.stderr`, with an end of line after each call. Objects are printed readably, not exactly as Node prints them: at most four levels deep, and of each object the first 100 elements or entries and the first 100 properties, a getter as `[Getter/Setter]`, a proxy as `[Proxy]`. Printing never runs code of the program |
 | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | no minimum delay: 0 means the next turn. An interval's next call never overlaps the one before, but does not wait for what an `async` callback awaits. At most 10 000 wait at a time, one more is a `RangeError` |
 | `queueMicrotask` | an exception in the callback ends the run with that error; it is not a rejection |
 | `performance.now()`, `performance.timeOrigin` | counted from the start of the program, or of the setup while that runs. For programs in `'shared-process'` in steps of 0.1 ms, as are the timers and `Temporal.Now`, to make timing attacks on other tenants harder |
@@ -1003,7 +1039,7 @@ run. A setup that does not want programs to have them deletes the global after t
 declare const isotape: {
   /** Append to the output exactly these bytes, or this text as UTF-8. */
   write(stream: 'stdout' | 'stderr', data: Uint8Array | string): void;
-  /** Called with each rejection that would end the run, instead of ending it. Not if the result itself is rejected. The last handler set counts. */
+  /** Called with each rejection that would end the run, instead of ending it: whenever the waiting microtasks have run, with every promise that was rejected and that nobody handles. The promise that is the result is not among them; its rejection is the error of the run. It is the result from when the exported function returns it, or from when the module has run to its end and exports it. If it was rejected earlier, the handler may have been called with it. The last handler set counts. */
   onUnhandledRejection(handler: (reason: unknown, promise: Promise<unknown>) => void): void;
   /** Called when `import()` names a module that is not in `modules`, before its promise rejects. If it throws, the promise rejects with that instead. The last handler set counts. */
   onMissingImport(handler: (name: string) => void): void;
@@ -1045,7 +1081,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the operating system refused the sandbox | the message names the missing feature; allow it for this service |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in | the message has the reason and, if something helps, what: such as a setting of the container or a newer macOS |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system | the message lists the supported ones |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
 

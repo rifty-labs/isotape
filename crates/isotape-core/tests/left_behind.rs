@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{Ended, Outcome, program, small};
-use isotape_core::{Limits, Outlet, Program};
+use isotape_core::{Limits, Lost, Outlet, Program};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -22,7 +22,7 @@ impl Outlet for Line {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         eprintln!("a program was lost");
         std::process::abort();
     }

@@ -410,7 +410,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::run::tests::is_alone;
-    use crate::{Outlet, Program};
+    use crate::{Lost, Outlet, Program};
 
     const PAGE: usize = 1 << 16;
 
@@ -510,8 +510,11 @@ pub(crate) mod tests {
         fn call(&self, _: u32, _: &mut Vec<u8>) {
             unreachable!("no host functions");
         }
-        fn leaving(&self) {
+        fn leaving(&self, _: Lost) {
             panic!("a program did not stop");
+        }
+        fn worn_out(&self) {
+            panic!("the process should go on");
         }
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();

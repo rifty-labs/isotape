@@ -3,7 +3,9 @@
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use isotape_core::{Input, Limits, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot};
+use isotape_core::{
+    Input, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
+};
 use isotape_protocol::Violation;
 
 use super::Side;
@@ -22,9 +24,13 @@ impl Outlet for End {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no scenario has host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, why: Lost) {
         // A panic would end only the thread that reports, and `run` would wait for ever.
-        eprintln!("a program did not stop, or V8 could not go on with it");
+        eprintln!("{}", why.reason());
+        std::process::abort();
+    }
+    fn worn_out(&self) {
+        eprintln!("the programs leave too much behind to go on in this process");
         std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {

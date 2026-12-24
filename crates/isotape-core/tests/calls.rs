@@ -5,7 +5,7 @@ mod common;
 use std::sync::mpsc;
 
 use common::Ended;
-use isotape_core::{Answer, Outlet, Program};
+use isotape_core::{Answer, Lost, Outlet, Program};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -24,8 +24,11 @@ impl Outlet for Line {
     fn waits(&self) {
         self.0.send(Said::Waits).unwrap();
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         panic!("a program did not stop");
+    }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
         Ended::read(&body).assert_value("1");
