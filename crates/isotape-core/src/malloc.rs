@@ -867,7 +867,9 @@ mod tests {
                 // SAFETY: plain use of the C functions: every block is freed once.
                 let blocks = [(); 1000].map(|()| black_box(unsafe { libc::malloc(100) }));
                 // SAFETY: as above.
-                blocks.map(|block| unsafe { libc::free(block) });
+                blocks
+                    .iter()
+                    .for_each(|&block| unsafe { libc::free(block) });
             };
             round();
             let before = source::stats();
@@ -894,7 +896,9 @@ mod tests {
                 // SAFETY: plain use of the C functions: every block is freed once.
                 let blocks = [(); 300].map(|()| black_box(unsafe { libc::malloc(size) }));
                 // SAFETY: as above.
-                blocks.map(|block| unsafe { libc::free(block) });
+                blocks
+                    .iter()
+                    .for_each(|&block| unsafe { libc::free(block) });
             }
             source::stats().keeps as usize
         })
