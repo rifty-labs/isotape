@@ -111,14 +111,7 @@ pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<(), Unavailable> {
         return Err(Unavailable::NotMainThread);
     }
     let environment = environment()?;
-    let no_core = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `no_core` is alive.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
-        return Err(failed("to forbid core dumps")(io::Error::last_os_error()));
-    }
+    forbid_core_dumps()?;
     report::install().map_err(failed("a handler for SIGSYS"))?;
     // The C library connects to the system's log when it first has a complaint, and leaves the connection
     // open. An owned process could write to it. The library connects only once, so it does that here, before
@@ -136,6 +129,28 @@ pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<(), Unavailable> {
     unsafe { erase(environment) };
     ports::none_left()?;
     check::run()
+}
+
+/// See [`crate::lock_starter`]. No rules: what this process starts would inherit them, and could not lock itself.
+pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
+    let environment = environment()?;
+    forbid_core_dumps()?;
+    // SAFETY: the caller promises that nobody else uses the environment.
+    unsafe { erase(environment) };
+    Ok(())
+}
+
+/// Nor by what this process starts.
+fn forbid_core_dumps() -> Result<(), Unavailable> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `none` is alive.
+    match unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } {
+        0 => Ok(()),
+        _ => Err(failed("to forbid core dumps")(io::Error::last_os_error())),
+    }
 }
 
 fn failed(what: &'static str) -> impl Fn(io::Error) -> Unavailable {

@@ -72,4 +72,18 @@ kernel adds is allowed until somebody adds it here, and each system call of a wo
 both lists. No guest and no byte of one is ever under this list alone: a worker reads nothing before
 its own is on.
 
-On macOS `spawn` stays until the part for it is built.
+## 2026-12-24 On macOS the starter has no lock, and looks at the memory of its workers
+
+A sandbox there is inherited and cannot be put on twice, so a locked starter could start no worker that
+locks itself. It runs without one: it reads orders of the service, and nothing of a guest. Neither does the kernel
+end its children with it, so a worker that was taken over outlives a starter that is killed. `ptrace` would tie the
+two, but a traced worker stops at every signal until the starter lets it go on, crash reports and debuggers change,
+and the starter would hold a right over the guests' memory. Whether that is worth it is open until it is tried on a
+real Mac. Memory: no limit set ahead works, so the starter looks, and kills above half of the machine's memory, but only
+while the system reports that it is short of it. Both numbers macOS gives for a process count shared bytes again for each
+run that reads them, so without the second condition honest runs would end their worker. The price: they still can
+while the machine is full, and one tenant whose runs may take half of it can bring that about for all in its process.
+This is a backstop against a worker that was taken over, and not against one that hides memory, which takes one call:
+neither number has pages that a process holds and has made inaccessible (#101). A lack of memory alone ends nobody: that
+would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
+keeps itself (#57), and has to stay below this one.
