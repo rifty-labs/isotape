@@ -11,7 +11,7 @@ use crate::machine::{LOAD_LIMIT, Load, Machine, OTHERS_LIMIT, Others};
 use crate::stats::{Comparison, median};
 
 /// One file in `bench/results`. The overheads are not in it: they follow from the samples.
-/// Files stay readable: `format-2.json` is one with invented numbers, and a test fails when the
+/// Files stay readable: `format-3.json` is one with invented numbers, and a test fails when the
 /// fields no longer fit it.
 #[derive(Serialize, Deserialize)]
 pub struct Report {
@@ -97,7 +97,7 @@ pub struct Side {
     pub launches: Vec<f64>,
 }
 
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 impl Report {
     /// Reads a file that was written before, or says why it cannot be shown.
@@ -396,7 +396,7 @@ mod tests {
         assert!(lines[4].contains("overhead +2.000 ms (1.50x)"), "{text}");
     }
 
-    const EXAMPLE: &str = include_str!("format-2.json");
+    const EXAMPLE: &str = include_str!("format-3.json");
 
     #[test]
     fn the_format_has_the_fields_its_number_stands_for() {

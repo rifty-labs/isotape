@@ -30,13 +30,19 @@ export interface Text {
 /** The name of a text in the store: itself if it is short, a number made of it if not. So none is taken for another. */
 type TextKey = string | bigint;
 
-/** Numbers from 1 to 2^32-1 that name one thing at a time, in all processes. */
+/** Numbers from 1 to `most` that name one thing at a time. Then they start anew, without those in use. */
 export class ObjectIds {
+  readonly #most: number;
   readonly #used = new Set<number>();
   #last = 0;
 
+  /** Another `most` than what the protocol has room for is for tests. */
+  constructor(most = 0xffff_ffff) {
+    this.#most = most;
+  }
+
   take(): number {
-    do this.#last = (this.#last % 0xffff_ffff) + 1;
+    do this.#last = (this.#last % this.#most) + 1;
     while (this.#used.has(this.#last));
     this.#used.add(this.#last);
     return this.#last;

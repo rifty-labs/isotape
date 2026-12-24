@@ -410,10 +410,12 @@ impl<S: Source> Encoder<'_, S> {
         const LARGE: usize = 1 << 20;
         /// More than a tag, a number, a byte to an even offset and [`ENDED_TAIL`] take.
         const HEAD: usize = 32;
+        /// For small values that follow a large one. Without it the first of them would double the message.
+        const SPARE: usize = 1024;
         let next = content + HEAD;
         let size = self.message.len();
         if size + next > LARGE && self.message.capacity() - size < next {
-            let bytes = size.max(next).min(self.room as usize + next);
+            let bytes = size.max(content + SPARE).min(self.room as usize + next);
             self.source.make_room(self.message, bytes);
         }
     }

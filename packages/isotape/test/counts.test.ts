@@ -7,6 +7,7 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
+import { ObjectIds } from "../src/process.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
 import { workers } from "./processes.ts";
@@ -200,6 +201,13 @@ test("a tenant with a run in the process keeps its number, however many others c
   await run("one more");
   await run("a");
   assert.deepEqual(take().tenants, [10_004, 10_005]);
+});
+
+test("a number in use is not given again when the numbers start anew", () => {
+  const ids = new ObjectIds(3);
+  assert.deepEqual([ids.take(), ids.take(), ids.take()], [1, 2, 3]);
+  ids.free(2);
+  assert.equal(ids.take(), 2);
 });
 
 test("a process keeps 8 MiB of texts; the one not used for longest leaves first and comes back", time, async (t) => {
