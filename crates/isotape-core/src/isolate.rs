@@ -16,6 +16,7 @@ use crate::control::Stop;
 use crate::counts;
 use crate::engine;
 use crate::limits::{HEAP_CUSHION, Limits};
+use crate::lost::Lost;
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
@@ -204,11 +205,12 @@ pub(crate) fn guarded<R>(running: &Arc<Running>, body: impl FnOnce() -> R) -> R 
 
 /// V8 calls this when an allocation failed for good.
 unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
-    lose_this_thread("V8 is out of memory");
+    lose_this_thread(Lost::OutOfMemory);
 }
 
-/// The run whose thread cannot go on, on its way to [`report_lost`].
-static LOST: AtomicPtr<Running> = AtomicPtr::new(ptr::null_mut());
+/// The run whose thread cannot go on, on its way to [`report_lost`]: one place for each reason.
+static LOST: [AtomicPtr<Running>; Lost::ALL.len()] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; Lost::ALL.len()];
 static HANDED_OVER: Semaphore = Semaphore::new();
 static READY: Barrier = Barrier::new(2);
 
@@ -232,18 +234,18 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
         })?;
     // A thread allocates while it starts, and once a stack is full that may be impossible.
     READY.wait();
-    sys::catch_overflows(hand_over)
+    sys::catch_overflows(|| hand_over(Lost::StackFull))
 }
 
-/// Runs in a signal handler, so it only passes on whose thread this is. Can come twice for one
-/// thread: [`lose_this_thread`] is no safer from the end of the stack than others.
-fn hand_over() {
+/// Runs in a signal handler, so it only passes on whose thread this is, and why it is lost. Can come
+/// twice for one thread: [`lose_this_thread`] is no safer from the end of the stack than others.
+fn hand_over(why: Lost) {
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),
         None => nobody(),
     };
-    while LOST
+    while LOST[why as usize]
         .compare_exchange(
             ptr::null_mut(),
             running,
@@ -268,16 +270,23 @@ fn nobody() -> *mut Running {
 fn report_lost() {
     loop {
         HANDED_OVER.wait();
-        let running = LOST.swap(ptr::null_mut(), Ordering::Acquire);
-        if running.is_null() {
-            continue;
+        for why in Lost::ALL {
+            let running = LOST[why as usize].swap(ptr::null_mut(), Ordering::Acquire);
+            if running.is_null() {
+                continue;
+            }
+            if running == nobody() {
+                die_outside(why);
+            }
+            // SAFETY: `hand_over` made it of an `Arc` and left it to us.
+            unsafe { Arc::from_raw(running) }.lose(why);
         }
-        if running == nobody() {
-            engine::die("the stack is full, outside any program");
-        }
-        // SAFETY: `hand_over` made it of an `Arc` and left it to us.
-        unsafe { Arc::from_raw(running) }.lose();
     }
+}
+
+/// No program is at fault, so there is nobody to report to.
+fn die_outside(why: Lost) -> ! {
+    engine::die(&format!("{}: outside any program", why.name()))
 }
 
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end
@@ -285,12 +294,12 @@ fn report_lost() {
 /// ends for this reason. Another thread reports: here the stack may be nearly full, and then this one
 /// would keep every lock it takes. If it is not the thread of a run, there is nobody to report to,
 /// and the process ends for the reason `why`.
-pub(crate) fn lose_this_thread(why: &str) -> ! {
+pub(crate) fn lose_this_thread(why: Lost) -> ! {
     let is_a_runs = RUNNING.try_with(|running| running.borrow().is_some());
     if !is_a_runs.unwrap_or(false) {
-        engine::die(&format!("{why}, outside any program"));
+        die_outside(why);
     }
-    hand_over();
+    hand_over(why);
     loop {
         thread::park();
     }

@@ -309,7 +309,7 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
   late(10_100);
   const result = await run.result;
   assert.ok(result.status === "lost");
-  assert.equal(result.reason, "isotape ended the worker process. A program in it did not stop.");
+  assert.equal(result.reason, "isotape ended the worker process. It had lost a program, and its other runs did not end in time.");
   await gone;
 });
 

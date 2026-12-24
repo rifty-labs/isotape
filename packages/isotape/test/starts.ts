@@ -1,6 +1,6 @@
 import type { TestContext } from "node:test";
 import { type Asked, type Asker, Starter } from "../src/starter.ts";
-import { until } from "./processes.ts";
+import { signalIfThere, until, workers } from "./processes.ts";
 
 /** A worker the service has asked for. */
 export class Start {
@@ -73,4 +73,20 @@ export function watchStarts(t: TestContext, then: (start: Start) => void = () =>
     }),
   );
   return all;
+}
+
+/**
+ * Kills all worker processes, and resolves when the service has heard of the end of each: `starts` has them all. It looks
+ * for more until then: when one is gone and another not yet, a spare one may start. And one whose end was not heard of may
+ * still be given a run.
+ */
+export async function endAll(starts: readonly Start[]): Promise<void> {
+  const killed = new Set<number>();
+  await until(() => {
+    for (const worker of workers()) {
+      signalIfThere(worker, "SIGKILL");
+      killed.add(worker);
+    }
+    return [...killed].every((id) => starts.some(({ pid, hasEnded }) => pid === id && hasEnded));
+  });
 }

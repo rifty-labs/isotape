@@ -60,7 +60,10 @@ export function starters(all = processes()): number[] {
   return all.filter(({ program, parent }) => program === "isotape-worker" && parent === process.pid).map(({ id }) => id);
 }
 
-/** The ids of the worker processes started for this one that have not ended. */
+/**
+ * The ids of the worker processes started for this one that have not ended. One of them may be the spare one, which
+ * starts by itself while a tenant has a process and there is a place for another. To be rid of all, see `endAll`.
+ */
 export function workers(): number[] {
   const all = processes();
   const parents = HAS_STARTER ? starters(all) : [process.pid];
