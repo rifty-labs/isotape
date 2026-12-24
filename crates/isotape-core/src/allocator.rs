@@ -28,6 +28,8 @@ pub(crate) struct Budget {
     /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
     paged_buffers: AtomicUsize,
     addresses: AtomicUsize,
+    /// Whether there ever was one, also if it is gone.
+    had_paged_buffer: AtomicBool,
     /// Addresses for machine code of WebAssembly that were reserved while the program ran and not given back
     /// yet. See `pages`, which changes these two under a lock.
     pub(crate) code: AtomicUsize,
@@ -49,6 +51,7 @@ impl Budget {
             refusal: AtomicU8::new(NONE),
             paged_buffers: AtomicUsize::new(0),
             addresses: AtomicUsize::new(0),
+            had_paged_buffer: AtomicBool::new(false),
             code: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
         })
@@ -117,10 +120,16 @@ impl Budget {
             return false;
         }
         let granted = add_up_to(&self.addresses, len, MAX_RESERVED);
-        if !granted {
+        if granted {
+            self.had_paged_buffer.store(true, Ordering::Relaxed);
+        } else {
             self.paged_buffers.fetch_sub(1, Ordering::Relaxed);
         }
         granted
+    }
+
+    pub(crate) fn had_paged_buffer(&self) -> bool {
+        self.had_paged_buffer.load(Ordering::Relaxed)
     }
 
     pub(crate) fn release_addresses(&self, len: usize) {

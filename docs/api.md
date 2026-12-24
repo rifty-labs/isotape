@@ -654,11 +654,13 @@ const result = await isotape.run({
   these names in the setup, and do not freeze or seal what V8 adds them to: `globalThis`, `Date.prototype`,
   `Iterator`, `Iterator.prototype`, and `Error`. V8 would add its own all the same, so a program could still reach
   the real one, or V8 would fail. `prepare` finds this and names it.
-- Setup can have 128 resizable `ArrayBuffer`s at a time, like a program. One more is a `RangeError`.
+- Setup can use resizable `ArrayBuffer`s, 128 at a time, like a program. It cannot leave one: V8 does not store all
+  views of them right, and a program could then write outside of the buffer. Create it on first use, or keep
+  `buffer.transferToFixedLength()`.
 - **What cannot be kept:** objects of `Intl` such as `new Intl.NumberFormat()`; a `FinalizationRegistry` with an
-  object that is gone; timers still waiting; an `import()` of a module that has not finished; an
-  `ArrayBuffer` with a `maxByteLength` of 4 GiB or more; a changed or deleted `Error.stackTraceLimit`. Do those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in
-  `ArrayBuffer`s, and correspondingly less of both.
+  object that is gone; timers still waiting; an `import()` of a module that has not finished; a
+  resizable `ArrayBuffer`; a changed or deleted `Error.stackTraceLimit`. Do those on first use too. Nor can more than
+  504 MiB of objects, or 1008 MiB in `ArrayBuffer`s, and correspondingly less of both.
   `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
 - **A setup with any of these rejects `ISOTAPE_SETUP_FAILED`,** and so does one that throws, reaches a limit or
   ends its process. isotape looks for what it knows, V8 refuses what else it cannot store, often by ending the
