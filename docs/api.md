@@ -81,7 +81,8 @@ export interface IsotapeOptions {
 - **Memory to plan for.** Programs take at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32
   × 256 MiB = 8 GiB. On top come each worker process itself, idle ones included; the output a run has
   collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`; all shared bytes
-  that a process has used and you have not released; the shared bytes that runs write to, up to
+  that a process has used, until you have released them and the last run that needs them has ended, so
+  for a while the old and the new table if you replace one; the shared bytes that runs write to, up to
   `byteLength` for each handle in each run, in whole memory pages; and the margin by which a
   program can pass its [limits](#limits). An example: every run gets one handle of 64 MiB. Your service holds 64 MiB,
   each of 64 processes a copy, together 4 GiB; and if 32 programs at once write all over it, that is 2 GiB

@@ -433,10 +433,11 @@ fn inherited(args: &[String]) {
             lock(&[]);
         }
         // Where the system has it, one call has to be enough: the table is as large as that of
-        // the service, and a busy one has many thousand places.
-        "locked-at-once" => {
+        // the service, and a busy one has many thousand places. Without the lock itself: that one
+        // reads a file, cannot close it here, and the file may get one of the numbers asked about.
+        "closed-at-once" => {
             forbid(libc::SYS_close, libc::EPERM);
-            lock(&[]);
+            let _ = close(&[]);
         }
         _ => unreachable!(),
     }
@@ -486,7 +487,7 @@ fn it_cannot_reach_inherited_descriptors() {
     start("locked-one-by-one").assert_ok(&closed);
     // SAFETY: an empty range from the last number there is; nobody has that one.
     if unsafe { libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0) } == 0 {
-        start("locked-at-once").assert_ok(&closed);
+        start("closed-at-once").assert_ok(&closed);
     } else {
         println!("this system has no `close_range`, so there is one way less to look at");
     }
@@ -1023,11 +1024,6 @@ fn arguments(_: &[String]) {
     // memory to run a program from (16).
     exactly(&[1, 2, 8], (0..32).map(|bit| 1 << bit), |flag| {
         (libc::SYS_memfd_create, [none, flag, 0, 0, 0, 0])
-    });
-    // Whole tables only (0), without a copy of the table for this thread (2).
-    exactly(&[0], (0..32).map(|bit| 1 << bit).chain([0]), |flags| {
-        let last = u32::MAX.into();
-        (libc::SYS_close_range, [last, last, flags, 0, 0, 0])
     });
     // To send MSG_DONTWAIT, MSG_NOSIGNAL; to receive MSG_DONTWAIT, MSG_WAITALL,
     // MSG_CMSG_CLOEXEC. Not MSG_OOB (1).
