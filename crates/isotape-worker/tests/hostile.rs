@@ -1787,19 +1787,22 @@ fn nothing_runs_after_an_exception_that_left_a_job() {
             "(function next() { queueMicrotask(next) })()",
             "Promise.reject(new Error('later'))",
         ] {
-            let mut service = Service::new();
-            service.start(&Job {
+            let code = format!(
+                "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
+            );
+            let job = Job {
                 host: &["record"],
-                ..Job::new(&format!(
-                    "export default (_, host) => {{ {thrown} {then}; return new Promise(() => {{}}) }}"
-                ))
-            });
+                ..Job::new(&code)
+            };
+            announce(&job);
+            let mut service = Service::new();
+            service.start(&job);
             let first = service.next();
             let Message::Ended(_, ended) = first else {
-                panic!("{first:?}: {thrown} {then}");
+                panic!("{first:?}");
             };
             ended.assert_error("Error: left");
-            assert_eq!(ended.stdout, b"", "{thrown} {then}");
+            assert_eq!(ended.stdout, b"");
         }
     }
 }
