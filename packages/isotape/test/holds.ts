@@ -3,7 +3,7 @@
  * break without any run showing it at once: more processes than allowed, a place given out twice, a run that is lost.
  */
 import type { TestContext } from "node:test";
-import { bytesTaken } from "../src/bytes-file.ts";
+import { bytesTaken, type Place } from "../src/bytes-file.ts";
 import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
@@ -139,11 +139,13 @@ export function broken(pool: Pool): string[] {
     }
   }
 
-  // The files. A place is of one run, in the file of the process that has the run, and no process has the file of another.
+  // The files. A place is of one run, in the file of the process that has the run or its thread, and no process has the
+  // file of another.
   const files = new Set<number>();
   let inFiles = 0;
-  for (const { runs, file } of [...processes.map(({ state }) => state), ...(spare === undefined ? [] : [{ runs: new Map<number, Run>(), file: spare.state.child.file }])]) {
-    const owned = [...runs.values()].flatMap(({ places }) => places);
+  const none = { runs: new Map<number, Run>(), staying: new Map<number, { readonly places: readonly Place[] }>() };
+  for (const { runs, staying, file } of [...processes.map(({ state }) => state), ...(spare === undefined ? [] : [{ ...none, file: spare.state.child.file }])]) {
+    const owned = [...runs.values(), ...staying.values()].flatMap(({ places }) => places);
     if (file === undefined) {
       must(owned.length === 0, "a run has places in a file that is not there");
       continue;

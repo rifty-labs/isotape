@@ -37,6 +37,8 @@ const runs = new Map<number, Run>();
 const over: Run[] = [];
 /** Those of them whose threads go on. */
 const staying: number[] = [];
+/** The long bytes each run was given, and where in the file: until its end is said, or its thread is back. */
+const places = new Map<number, { readonly at: number; readonly bytes: Uint8Array }[]>();
 const texts = new Map<number, string>();
 let tenant: string | undefined;
 /** What the service calls it. */
@@ -144,6 +146,8 @@ function call(run: Run, over: Call = {}): void {
 /** `outcome` writes the outcome; then come output with the run's token, and times. */
 function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false): void {
   runs.delete(run.id);
+  // A second end does not count: with the first one the places may be another run's.
+  if (!stays || over.includes(run)) places.delete(run.id);
   over.push(run);
   if (stays) staying.push(run.id);
   send(Kind.ended, run.id, (writer) => {
@@ -288,7 +292,13 @@ function wearOut(): void {
 }
 
 function comeBack(): void {
-  send(Kind.back, staying.splice(random.below(staying.length), 1)[0]!);
+  const [id] = staying.splice(random.below(staying.length), 1);
+  // It could have read there until now.
+  for (const { at, bytes } of places.get(id!) ?? []) {
+    if (Buffer.compare(inFile(at, bytes.length), bytes) !== 0) wrong("the bytes of a program that goes on are not there any more");
+  }
+  places.delete(id!);
+  send(Kind.back, id!);
 }
 
 function act(run: Run): void {
@@ -312,7 +322,11 @@ function inFile(at: number, length: number): Uint8Array {
 input.on("data", (chunk: Buffer) =>
   reader.receive(chunk, () => Infinity, (kind, id, body) => {
     const message = new Reader(body);
-    message.file = inFile;
+    message.file = (at, length) => {
+      const bytes = inFile(at, length);
+      if (!over.some((run) => run.id === id)) places.set(id, [...(places.get(id) ?? []), { at, bytes }]);
+      return bytes;
+    };
     switch (kind) {
       case Kind.text:
         texts.set(id, message.string(0));

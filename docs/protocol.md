@@ -441,26 +441,15 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 **Places.** Each array has a place of its own, from the start of a page of 4096 bytes. The service
 
 - writes the bytes first and sends the message after that;
-- keeps the place until the `ended` of the run has arrived, or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
+- keeps the place until no thread of the worker reads there any more: until the `ended` of the run has arrived and, if that says that the thread goes on, its `back` too; or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
 - never makes the file shorter while the worker lives: the system ends a process that reads behind the end of a file;
 - writes all long bytes of a message there or none, and makes the file longer only if there is room for all;
 - overwrites nothing for secrecy. The bytes of a run stay until those of a later run of the worker are written over them, or the worker ends;
 - closes the file when the worker has ended and its pipes are read to the end. Until then its last words can hand a run back, whose
   input the service reads from there. Then the system frees the memory, and the next worker may have the room.
 
-**The worker looks after it has copied.** The `ended` of a run whose thread does not come back in time is said without
-that thread, and it may still be copying when the service writes the bytes of another run to the place. So it copies
-at most 1 MiB, then looks whether its run was stopped, and if so throws the bytes away. No program has
-seen them by then, and V8 has not either: the array is made after the last look. The look finds every such case, by this order:
-
-1. the run is marked as stopped;
-2. after that the worker writes its `ended`;
-3. after that the service reads it, and writes to the place;
-4. the thread reads some of these new bytes;
-5. after that, held there by an acquire fence, it looks at the mark of step 1.
-
-To read what another process may be writing is a data race for an ordinary copy. The worker loads 8 bytes at a time,
-each load atomic and relaxed, which on the machines isotape runs on is an ordinary load.
+So nobody writes to a place while a thread reads it, and the worker copies it like any other memory. A thread that is lost
+never says `back`, and its places are kept until the process is gone: 15 seconds after the `ended` at most, see "Leaving".
 
 **How large.** All files of a service together have at most 256 MiB, at most half of `/dev/shm`, and at most an eighth of the memory
 there is: the kernel counts their pages for the group of whoever writes them first, which is the service, and so toward the limit of

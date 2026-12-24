@@ -1,7 +1,8 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -570,6 +571,70 @@ test("a program that goes on takes a place of its tenant until its thread is bac
   assert.equal(pool.state.turns.tenants.get("a")!.next, undefined);
   controllers[1].abort();
   assert.equal((await third!).status, "cancelled");
+});
+
+/** Where long bytes go by a file in memory. */
+const needsFile = { ...time, skip: process.platform !== "linux" && "here all bytes go by the pipe" };
+
+test("the places of a program that goes on are nobody else's until its thread is back or its process gone", needsFile, async (t) => {
+  for (const name of ["comes back", "goes on"]) {
+    const pool = new Pool(readPoolOptions({}), starterOf(name));
+    t.after(() => pool.close(true));
+    const seen = watchSteps(t);
+    // The first worker of a service tells whether there are files.
+    assert.equal((await pool.run(request())).status, "limit");
+    const run = (signal?: AbortSignal) => pool.run(request({ tenant: "b", input: new Uint8Array(100_000), ...(signal && { signal }) }));
+    assert.equal((await run()).status, "limit");
+    const worker = [...pool.state.processes].find(({ domain }) => domain === "b")!;
+    const { file, staying } = worker.state;
+    const places = () => file!.state.places.map(({ at }) => at);
+    assert.deepEqual([staying.size, places()], [1, [0]]);
+    const stop = new AbortController();
+    const second = run(stop.signal);
+    assert.deepEqual(places(), [0, 102_400]);
+    await until(() => [...worker.runs].every(({ start }) => start!.sent));
+    stop.abort();
+    if (name === "comes back") {
+      assert.equal((await second).status, "cancelled");
+      await until(() => staying.size === 0);
+    } else {
+      await until(() => worker.isLeaving);
+      assert.deepEqual(places(), [0, 102_400]);
+      worker.end();
+      assert.equal((await second).status, "lost");
+      await until(() => !pool.state.processes.has(worker));
+    }
+    assert.deepEqual(places(), []);
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  }
+});
+
+test("an input that cannot be read back rejects its own run, and no other one hangs", needsFile, async (t) => {
+  const pool = new Pool(readPoolOptions({}), starterOf("leaves"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  await assert.rejects(pool.run(request()));
+  const { readSync } = fs;
+  t.mock.method(fs, "readSync", (...given: Parameters<typeof readSync>) => {
+    if ((given[1] as Uint8Array).length === 100_000) throw Object.assign(new Error("no memory"), { code: "ENOMEM" });
+    return readSync(...given);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const [long, short] = [new Uint8Array(100_000), undefined].map((input) => pool.run(request({ tenant: "b", input })));
+  await assert.rejects(long!, (error: Error & { code: string }) => {
+    assert.equal(error.code, "ISOTAPE_WORKER_START_FAILED");
+    assert.match(error.message, /its input could not be read again/);
+    assert.equal((error.cause as Error).message, "no memory");
+    return true;
+  });
+  // Every process hands it back.
+  await assert.rejects(short!, { message: /^No worker process took the run/ });
+  assert.deepEqual(seen.wrong, []);
 });
 
 test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {

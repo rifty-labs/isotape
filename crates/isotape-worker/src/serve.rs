@@ -517,8 +517,9 @@ impl Objects {
         let value = Input::in_message(body, at).shared_bytes(&self.shared_bytes);
         match &self.file {
             // SAFETY: the service writes a place before it names it, and never makes the file shorter. It uses the place
-            // again after it has read the end of the run, which the worker says after `Outlet::ended` was called. All
-            // this is in docs/protocol.md, "The file", and nobody else writes to this pipe.
+            // again after it has read the end of the run, and `back` too if that says that the thread goes on. The worker
+            // says these after `Outlet::ended` and `Outlet::back` were called. All this is in docs/protocol.md, "The
+            // file", and nobody else writes to this pipe.
             Some(file) => unsafe { value.file(file) },
             None => value,
         }

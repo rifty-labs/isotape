@@ -108,4 +108,5 @@ to 256 MiB of memory, or an eighth of what there is, that stays with the workers
 `/proc`, which they cannot with a pipe; a worker that was taken over can read the inputs of earlier runs in it; and
 without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has no such files and keeps the pipe.
 The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
-it. To give programs the file itself and copy nothing is a step of its own.
+it. And a place in it is used again only when no thread reads there any more, so the bytes of a program that does not stop
+stay until its thread is back or its process has ended. To give programs the file itself and copy nothing is a step of its own.
