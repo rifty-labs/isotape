@@ -496,6 +496,15 @@ impl Service {
         })
     }
 
+    /// Waits until the thread of a run that has ended is back.
+    #[track_caller]
+    pub fn back(&mut self, run: u32) {
+        self.wait(|message| match message {
+            Message::Back(id) if id == run => Ok(()),
+            other => Err(other),
+        });
+    }
+
     /// `None` if the worker ends first.
     pub fn end_of_if_alive(&mut self, run: u32) -> Option<Ended> {
         loop {

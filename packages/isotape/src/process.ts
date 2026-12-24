@@ -1,6 +1,8 @@
 // Not `{ hash }`: Node before 20.12 has none, and would fail here instead of in `checkNode`, which says what to do.
 import * as crypto from "node:crypto";
+import type { BytesFile, Place as FilePlace } from "./bytes-file.ts";
 import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
+import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
@@ -21,7 +23,7 @@ const TEXT_OVERHEAD = 4096;
 
 /**
  * What the host functions of one run return goes by the pipe once it has had this much of the file: the places come free
- * only at the end of the run, and one program must not take them all.
+ * only at the end of the run or later, and one program must not take them all.
  */
 const ANSWERS_IN_FILE = 64 * 1024 * 1024;
 
@@ -58,6 +60,8 @@ interface Staying {
   readonly tenant: string;
   /** When its end came. */
   readonly since: number;
+  /** What the run had of the file. The thread may still read there. */
+  readonly places: FilePlace[];
 }
 
 export interface Text {
@@ -582,7 +586,7 @@ export class WorkerProcess implements ChildOwner, Place {
     const { type } = message.outcome;
     if (type === "no-room" || type === "not-begun") return this.#sentAway(run, type === "no-room");
     run.end(message);
-    if (message.stays) this.#staying.set(run.id, { tenant: run.request.tenant, since: performance.now() });
+    if (message.stays) this.#staying.set(run.id, { tenant: run.request.tenant, since: performance.now(), places: [] });
     if (run.unsent === 0) return this.#free(run);
     this.#moved();
   }
@@ -598,8 +602,9 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** The thread of this run has ended after all, or will with the process. */
   #back(id: number): void {
-    const { tenant } = this.#staying.get(id)!;
+    const { tenant, places } = this.#staying.get(id)!;
     this.#staying.delete(id);
+    if (places.length > 0) this.#child.file!.free(places);
     // Else the run still has its place, and gives up all with that.
     if (!this.#runs.has(id)) this.#owner.back(tenant);
     if (this.idle) this.sleep();
@@ -699,23 +704,40 @@ export class WorkerProcess implements ChildOwner, Place {
     return places.map(({ at }) => at);
   };
 
-  /** Its worker uses them no more: it has said that the run is over, or has never been sent it, or is gone. */
-  #freePlaces(run: Run): void {
+  /**
+   * The run is over, or its worker was never sent it, or is gone. If its thread is `staying`, that may still read there: then
+   * the places are kept until `#back`, which also comes when the process is gone.
+   */
+  #freePlaces(run: Run, staying?: Staying): void {
     if (run.places.length === 0) return;
     const file = this.#child.file!;
     // Another process may get the run, and has another file.
-    if (!run.settled) run.request.input.long.forEach((long, i) => (long.bytes = file.read(run.places[i]!)));
-    file.free(run.places);
+    if (!run.settled) this.#readInput(run, file);
+    if (staying === undefined) file.free(run.places);
+    else staying.places.push(...run.places);
     run.places = [];
     run.answersInFile = 0;
   }
 
+  /** Rejects the run if that fails, because the service has no memory for it. The other runs must go on. */
+  #readInput(run: Run, file: BytesFile): void {
+    try {
+      run.request.input.long.forEach((long, i) => (long.bytes = file.read(run.places[i]!)));
+    } catch (cause) {
+      const message =
+        "The worker process did not begin the run, and its input could not be read again for the next one. " +
+        "Nothing of the program ran, so you can call `run` again. Often this means that the service has no memory left.";
+      run.reject(new IsotapeError("ISOTAPE_WORKER_START_FAILED", message, { cause }));
+    }
+  }
+
   /**
-   * Gives up the run's place. One that is not settled goes back to the queue. `isFull`: whether those that are left may have
-   * no room for another one.
+   * Gives up the run's place. One that is not settled goes back to the queue, or is rejected if its input is lost. `isFull`:
+   * whether those that are left may have no room for another one.
    */
   #free(run: Run, isFull = false): void {
-    this.#freePlaces(run);
+    const isOver = run.settled;
+    this.#freePlaces(run, this.#staying.get(run.id));
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
     this.#isFull = isFull && !this.idle;
@@ -726,12 +748,12 @@ export class WorkerProcess implements ChildOwner, Place {
       this.idleSince = performance.now();
       this.isNew = false;
     }
-    if (!run.settled) {
+    if (!isOver) {
       // It may wait for long, and would keep all that waited here with it. Nor does this process keep the run and its input.
       this.#child.outbox.withdraw(run.start!);
       run.start = undefined;
       run.texts = [];
-      this.#owner.handBack(run, !this.isSpareStart);
+      if (!run.settled) this.#owner.handBack(run, !this.isSpareStart);
     }
     this.#owner.freed(this, run, this.#staying.has(run.id));
     if (this.idle && this.isLeaving) this.end();
