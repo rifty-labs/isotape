@@ -141,6 +141,7 @@ pub fn serve(lock_down: Lock, whom: For) -> ! {
     // Before V8 starts its threads. They open files, and one closed under them would let them close shared
     // bytes later that got its number.
     // SAFETY: nothing here has opened a descriptor yet, and the process uses no other it was started with.
+    // Nothing has looked at the environment.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
     // The lock forbids this change later.
@@ -303,7 +304,7 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             ToWorker::Start(start) => {
                 let mut program = program(&body, &start, &objects);
                 if shared {
-                    program = program.coarse_clock();
+                    program = program.among_strangers();
                 }
                 // The run may end before it is in the map: its end waits for the lock.
                 let mut open = worker.lock();

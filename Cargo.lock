@@ -305,6 +305,7 @@ version = "0.0.0"
 dependencies = [
  "isotape-core",
  "libc",
+ "mach2",
  "v8",
 ]
 

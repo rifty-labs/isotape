@@ -40,7 +40,8 @@ pub(crate) fn start() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Watches `run`, whose guest code is about to start, until it is [`forget`]-ed or given up.
+/// Watches `run`, whose guest code is about to start, until its thread is back, see
+/// [`forget`], or given up.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     let mut watched = lock();
     watched.runs.push(run.clone());
@@ -80,11 +81,18 @@ fn watch() {
                     .0
             }
             Some(_) => {
+                let mut overdue = Vec::new();
                 let mut stuck = Vec::new();
                 let mut next: Option<Instant> = None;
+                let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
                 watched.runs.retain(|run| match run.control.look(now) {
                     Look::Later(at) => {
-                        next = Some(next.map_or(at, |next| next.min(at)));
+                        look_at(at);
+                        true
+                    }
+                    Look::Overdue(at) => {
+                        look_at(at);
+                        overdue.push(run.clone());
                         true
                     }
                     Look::Stuck => {
@@ -96,8 +104,12 @@ fn watch() {
                 watched.wakes = next;
                 // Reporting takes locks of others, who may be waiting for ours.
                 drop(watched);
+                // First: this may keep the process from one more run that would be handed back.
                 for run in stuck {
                     run.give_up();
+                }
+                for run in overdue {
+                    run.say_overdue();
                 }
                 lock()
             }

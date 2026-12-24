@@ -12,7 +12,7 @@ mod service;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::{Ended, Job, LONG, Message, Outcome, Service, string};
+use service::{Ended, Job, LONG, Message, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 const NEXT: &str = "
@@ -36,8 +36,21 @@ fn hostile(wall_ms: u32, source: &str) -> Ended {
 fn hostile_job(job: &Job) -> Ended {
     let mut service = Service::new();
     let first = service.run(job);
-    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
-    service.close().assert_quiet();
+    let next = service.run(&Job::script(NEXT));
+    let end = service.close();
+    let value = match &next.outcome {
+        Outcome::Ok(value) => show(value),
+        _ => String::new(),
+    };
+    assert_eq!(
+        value,
+        NEXT_RESULT,
+        "after {:?} with {}, which ended as {:?}: {next:?} {end:?}",
+        job.code,
+        show(&job.input),
+        first.outcome
+    );
+    end.assert_quiet();
     first
 }
 
@@ -63,14 +76,16 @@ fn lose(job: &Job) -> Option<Ended> {
     });
     let call = service.call_of(beside);
     let first = service.start(job);
-    if !service.leaves() {
+    let Some(first) = service.end_of_if_alive(first) else {
         let end = service.end();
         assert_eq!((end.code, &*end.said), (Some(1), ""));
         return None;
-    }
-    let first = service.end_of(first);
+    };
+    // On a busy machine the end may come before the worker knows that the program is lost. A run waits
+    // until it does.
     let next = service.run(&Job::script(NEXT));
     assert_eq!(next.outcome, Outcome::NotBegun);
+    service.leaving();
     service.answer(&call, &string("waited"));
     service
         .end_of(beside)
@@ -161,8 +176,10 @@ fn garbage_just_below_the_heap_limit_reaches_the_wall_time() {
 /// V8 does not look for the stop inside a function of its own, and each call here takes several times
 /// longer than a program gets to stop, on any machine. The process ends for it, though this service
 /// never closes the pipe.
+///
+/// Its limit is processor time, or on a busy machine it could be stopped before it gets there.
 #[test]
-fn a_thread_that_goes_on_after_the_wall_time_has_an_end() {
+fn a_thread_that_goes_on_after_its_limit_has_an_end() {
     let mut service = Service::new();
     let beside = service.start(&Job {
         host: &["wait"],
@@ -176,13 +193,11 @@ fn a_thread_that_goes_on_after_the_wall_time_has_an_end() {
     });
     let call = service.call_of(beside);
     let endless = service.start(&Job {
-        wall_ms: SHORT,
+        cpu_ms: SHORT,
         ..Job::script("while (true) [].indexOf.call({ length: 2 ** 33 }, 1, 2 ** 33 - 2 ** 30)")
     });
-    // First this, and then the end: whoever hears of the end may start the next run at once.
-    let first = service.next();
-    assert!(matches!(first, Message::Leaving), "{first:?}");
-    service.end_of(endless).assert_limit("wall");
+    service.end_of(endless).assert_limit("cpu");
+    service.leaving();
     service.answer(&call, &string("go on"));
     service.end_of(beside).assert_value("\"finished\"");
     service
@@ -1075,7 +1090,9 @@ fn console_runs_no_guest_code() {
             "Error.prepareStackTrace = trap;
              const e = new Error('m'); set(e, 'name'); set(e, 'cause'); set(e, 'stack');
              log([e, set(new Error('n'), 'message')])",
-            "[ [m], [Error: <an error whose message cannot be read without running its code>] ]",
+            "[ [m] { stack: [Getter/Setter], name: [Getter/Setter], cause: [Getter/Setter] }, \
+             [Error: <an error whose message cannot be read without running its code>] \
+             { message: [Getter/Setter] } ]",
         ),
         // Ours are native, and V8 enters native functions also where it stops JavaScript.
         (
@@ -1121,6 +1138,42 @@ fn console_stays_within_the_limits() {
             ..Job::script(&source)
         });
         ended.assert_limit(limit);
+        if source.contains("1n") {
+            // Not the `n` after digits that never came.
+            assert_eq!(String::from_utf8_lossy(&ended.stdout), "\n");
+        }
+    }
+
+    // Only V8 can read these, and it would copy them first, which there is no room for.
+    let ended = hostile(
+        LONG,
+        "console.log(new String('x'.repeat(2 ** 28)), [new String('x'.repeat(10001))]);
+         new TextDecoder(' '.repeat(2 ** 28) + 'utf-8').encoding",
+    );
+    ended.assert_value("\"utf-8\"");
+    assert_eq!(
+        String::from_utf8_lossy(&ended.stdout),
+        "[String: <268435456 characters>] [ [String: <10001 characters>] ]\n"
+    );
+
+    // V8 lists nothing for a line that is full, also if the last word just fitted.
+    for (printed, begin) in [
+        ("[e]", "[ [E"),
+        ("[e]", "[ [Error: xxx]"),
+        ("f", "[Function: f]"),
+    ] {
+        let ended = hostile_job(&Job {
+            heap_mib: 16,
+            output_bytes: begin.len() as u32,
+            ..Job::script(&format!(
+                "const e = new Error('xxx'), f = () => 1;
+                 for (let i = 0; i < 400000; i++) {{ e[i] = i; f[i] = i }}
+                 console.log({printed}); 1"
+            ))
+        });
+        ended.assert_value("1");
+        assert!(ended.truncated, "{begin}");
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), begin);
     }
 }
 
@@ -1434,15 +1487,6 @@ fn limits_go_on_after_an_exception_that_left_a_job() {
         ))
     });
     ended.assert_limit("memory");
-    // Busy for longer than a program has to stop once it reached a limit.
-    let ended = hostile(
-        LONG,
-        &format!(
-            "{LEFT} const parse = JSON.parse.bind(null, '[' + '0,'.repeat(2 ** 20) + '0]');
-             for (let i = 0; i < 500; i++) queueMicrotask(parse)"
-        ),
-    );
-    ended.assert_error("Error: left");
 }
 
 /// As after an exception in a timer: no other JavaScript of the program runs, and it asks the service
