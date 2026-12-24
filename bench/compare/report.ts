@@ -64,7 +64,7 @@ const damageRow = (name: string, place: string, all: readonly Damage[], warning?
 const placeOf = ({ process, filtered, secluded }: Place) =>
   `${process}${filtered ? ", with a filter on system calls" : ""}${secluded ? `${filtered ? " and" : ", with"} namespaces of its own` : ""}`;
 
-/** The two parts, in Markdown: a table for each thing that is measured, and one for each hostile program. */
+/** In Markdown, the parts that were taken: a table for each thing that is measured, and one for each hostile program. */
 export function show(report: Report): string {
   const { sides, speed, places, attacks } = report;
   const candidates = sides.slice(sides.length - places.length);
@@ -85,10 +85,27 @@ export function show(report: Report): string {
         ],
       )}`,
   );
-  const times = attacks[0]?.alone.length ?? 0;
+  const cost = `## What it costs
+
+The middle of ${report.starts} starts, and in brackets the least and the most.
+
+${costs.join("\n\n")}
+`;
+  const protection = `## What it protects from
+
+Each hostile program ran ${attacks[0]?.alone.length} times with each. Where the outcome was not always the same, the table counts.
+
+${damages.join("\n\n")}
+`;
+  const other =
+    attacks.length === 0
+      ? "**Only what each costs.** What each protects from was not taken in this run.\n\n"
+      : speed.length === 0
+        ? "**Only what each protects from.** What each costs was not taken in this run.\n\n"
+        : "";
   return `# isotape and others, ${report.at.slice(0, 10)}
 
-**Every figure here is a ${HINT}, not a measurement to quote**: it was not taken on a quiet machine. The README of
+${other}**Every figure here is a ${HINT}, not a measurement to quote**: it was not taken on a quiet machine. The README of
 \`bench/compare\` says how each one is used, and what each line means.
 
 Commit ${report.commit}, ${report.node}, ${report.machine}.
@@ -101,16 +118,5 @@ Node's documentation says: "The \`node:vm\` module is not a security mechanism. 
 its SECURITY.md: "Node.js trusts the code it is asked to run." Workers are such code. Both are here to show what they cost
 and what they let through.
 
-## What it costs
-
-The middle of ${report.starts} starts, and in brackets the least and the most.
-
-${costs.join("\n\n")}
-
-## What it protects from
-
-Each hostile program ran ${times} times with each. Where the outcome was not always the same, the table counts.
-
-${damages.join("\n\n")}
-`;
+${[...(speed.length > 0 ? [cost] : []), ...(attacks.length > 0 ? [protection] : [])].join("\n")}`;
 }

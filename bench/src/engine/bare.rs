@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::Side;
-use crate::scenarios::{self, Scenario};
+use crate::scenarios::{self, Measure, Scenario};
 use crate::sys::{self, SharedBytes};
 
 pub struct Bare {
@@ -21,6 +21,12 @@ pub struct Program {
     program: scenarios::Program,
     /// For a known program: what V8 compiled of it in the first run.
     form: Option<OnceCell<Vec<u8>>>,
+}
+
+/// What a program runs in. None has yet.
+struct Fresh {
+    context: v8::Global<v8::Context>,
+    isolate: v8::OwnedIsolate,
 }
 
 /// For [`now`], which V8 calls without a pointer to `Bare`.
@@ -48,18 +54,12 @@ impl Side for Bare {
     }
 
     fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
-        (self.run_to_its_end(program).0, None)
+        (self.run_to_its_end(self.fresh(), program).0, None)
     }
 }
 
 impl Bare {
-    /// The result, and the moment it was there. The isolate went after that.
-    ///
-    /// It does not look for what only isotape refuses, such as a module without a default export or a
-    /// rejected promise that nobody waits for: isotape runs the same program, and fails there.
-    fn run_to_its_end(&self, program: &Program) -> (Option<String>, Duration) {
-        let Program { program, form } = program;
-        let known = form.as_ref().and_then(OnceCell::get);
+    fn fresh(&self) -> Fresh {
         let mut params = v8::CreateParams::default()
             .set_max_young_generation_size_in_bytes(self.limits.young_heap_bytes())
             .set_max_old_generation_size_in_bytes(self.limits.old_heap_bytes());
@@ -67,8 +67,28 @@ impl Bare {
             params = params.snapshot_blob(snapshot.into());
         }
         let mut isolate = v8::Isolate::new(params);
+        let context = {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            v8::Global::new(scope, context)
+        };
+        Fresh { context, isolate }
+    }
+
+    /// The result, and the moment it was there. The isolate went after that.
+    ///
+    /// It does not look for what only isotape refuses, such as a module without a default export or a
+    /// rejected promise that nobody waits for: isotape runs the same program, and fails there.
+    fn run_to_its_end(&self, fresh: Fresh, program: &Program) -> (Option<String>, Duration) {
+        let Program { program, form } = program;
+        let known = form.as_ref().and_then(OnceCell::get);
+        // In this order: the isolate has to go last.
+        let Fresh {
+            mut isolate,
+            context,
+        } = fresh;
         v8::scope!(let scope, &mut isolate);
-        let context = v8::Context::new(scope, Default::default());
+        let context = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context);
         if self.has_clock {
             install_clock(scope);
@@ -149,8 +169,13 @@ impl Bare {
 }
 
 /// The baseline for isotape as a service sees it. The service has its result before the isolate is taken
-/// down, so here the time ends there, too.
-pub struct UntilResult(Bare);
+/// down, so here the time ends there, too. And as isotape makes an isolate before there is a run for it, this one does so
+/// too where it has the time: in the pause of [`Measure::RunAfterPause`].
+pub struct UntilResult {
+    bare: Bare,
+    makes_ahead: bool,
+    ahead: Option<Fresh>,
+}
 
 impl Side for UntilResult {
     const FLAGS: &'static [&'static str] = Bare::FLAGS;
@@ -158,16 +183,30 @@ impl Side for UntilResult {
     type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
-        Self(Bare::start(scenario))
+        Self::of(Bare::start(scenario), scenario)
     }
 
     fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
-        self.0.program(scenario, program)
+        self.bare.program(scenario, program)
     }
 
     fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
-        let (result, ended) = self.0.run_to_its_end(program);
+        let fresh = self.ahead.take().unwrap_or_else(|| self.bare.fresh());
+        let (result, ended) = self.bare.run_to_its_end(fresh, program);
+        if self.makes_ahead {
+            self.ahead = Some(self.bare.fresh());
+        }
         (result, Some(ended))
+    }
+}
+
+impl UntilResult {
+    fn of(bare: Bare, scenario: &Scenario) -> Self {
+        Self {
+            bare,
+            makes_ahead: matches!(scenario.measure, Measure::RunAfterPause),
+            ahead: None,
+        }
     }
 }
 
@@ -311,6 +350,28 @@ mod tests {
     #[should_panic(expected = "the program did not run to its end")]
     fn a_program_that_throws_is_not_taken_for_one_without_a_result() {
         run("throw 1; export default undefined");
+    }
+
+    /// Else isotape, which has done so, would look faster than bare V8.
+    #[test]
+    fn after_a_pause_the_isolate_is_there_before_the_run() {
+        LazyLock::force(&SIDE);
+        for (id, is_ready) in [("empty", false), ("empty-after-pause", true)] {
+            let scenario = scenarios::all().into_iter().find(|one| one.id == id);
+            let scenario = scenario.unwrap();
+            let bare = Bare {
+                limits: Default::default(),
+                has_clock: false,
+                snapshot: None,
+            };
+            let mut side = UntilResult::of(bare, &scenario);
+            let program = side.program(&scenario, &scenario.program);
+            // The second run takes what the first has made.
+            for _ in 0..2 {
+                side.run(&program);
+                assert_eq!(side.ahead.is_some(), is_ready, "{id}");
+            }
+        }
     }
 
     /// isotape reads none. A file the baseline reads for each isolate would hide overhead.

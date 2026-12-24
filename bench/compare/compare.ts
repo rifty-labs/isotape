@@ -12,6 +12,8 @@ import { ATTACKS, SPEEDS } from "./work.ts";
 const USAGE = `What isotape and others cost, and what each protects from. See bench/compare/README.md.
 
 usage: node bench/compare/compare.ts             measure everything and write a result
+       node bench/compare/compare.ts cost        only what each costs: the first part of a result
+       node bench/compare/compare.ts protection  only what each protects from: the second part
        node bench/compare/compare.ts check       run everything once and check the results, no figures
        node bench/compare/compare.ts check NAME… the same for these alone; the names are the files in candidates/
        node bench/compare/compare.ts own         run only isotape and bare V8, without the others and hostile programs
@@ -28,6 +30,7 @@ export interface Report {
   readonly node: string;
   readonly starts: number;
   readonly sides: readonly { readonly name: string; readonly version: string; readonly call: string; readonly docs: string; readonly warning?: string | undefined }[];
+  /** Empty if only the other part was taken. */
   readonly speed: readonly {
     readonly title: string;
     readonly figures: Readonly<Record<string, string>>;
@@ -35,6 +38,7 @@ export interface Report {
     readonly cells: readonly (readonly Cell[])[];
   }[];
   readonly places: readonly Place[];
+  /** Empty if only the other part was taken. */
   readonly attacks: readonly {
     readonly title: string;
     /** Without any protection, one for each time. */
@@ -75,12 +79,15 @@ function cleanCommit(): string {
   return git("rev-parse", "HEAD");
 }
 
-async function measure(): Promise<void> {
+/** The two parts of a result. Together they can take longer than a job on GitHub may. */
+type Part = "cost" | "protection";
+
+async function measure(part?: Part): Promise<void> {
   const commit = cleanCommit();
-  const report = await run(STARTS, (line) => console.error(line));
+  const report = await run(STARTS, (line) => console.error(line), [], part);
   // Every service reads its files anew.
   if (cleanCommit() !== commit) throw new Error("The commit changed while it was measured. Leave the folder alone and start again.");
-  const name = `${report.at.replace(/[-:]/g, "").slice(0, 15)}Z-linux-x64-${report.commit}`;
+  const name = `${report.at.replace(/[-:]/g, "").slice(0, 15)}Z-linux-x64-${report.commit}${part ? `-${part}` : ""}`;
   mkdirSync(join(HERE, "results"), { recursive: true });
   const file = join(HERE, "results", name);
   writeFileSync(`${file}.json`, `${JSON.stringify(report, null, 1)}\n`);
@@ -157,7 +164,7 @@ const named = <T>(title: string, side: Side, work: Promise<T>): Promise<T> =>
     throw new Error(`${side.name}, "${title}": ${error}`, { cause: error });
   });
 
-async function run(starts: number, say: (line: string) => void, only: readonly string[] = []): Promise<Report> {
+async function run(starts: number, say: (line: string) => void, only: readonly string[] = [], part?: Part): Promise<Report> {
   const short = starts === 1;
   const tools = await setUp(!short);
   const commit = git("rev-parse", "--short", "HEAD");
@@ -165,7 +172,8 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
   const unknown = only.find((name) => !every.some(({ candidate }) => candidate === name));
   if (unknown !== undefined) throw new Error(`There is no candidates/${unknown}.ts.`);
   const sides = only.length === 0 ? every : every.filter(({ candidate }) => candidate !== undefined && only.includes(candidate));
-  const all = measures(SPEEDS);
+  const all = part === "protection" ? [] : measures(SPEEDS);
+  const hostiles = part === "cost" ? [] : ATTACKS;
   const atOnce = short ? CHECKED_AT_ONCE : 1;
 
   // First, because a Linux that cannot tell it stops the run.
@@ -191,9 +199,9 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
 
   const everybody = [NOTHING, ...candidates];
   const busy = new Places(ATTACKED_AT_ONCE);
-  const damages = ATTACKS.map(() => everybody.map((): Damage[] => []));
+  const damages = hostiles.map(() => everybody.map((): Damage[] => []));
   const hostile = Array.from({ length: short ? 1 : TIMES }, (_, time) =>
-    ATTACKS.flatMap((each, a) =>
+    hostiles.flatMap((each, a) =>
       everybody.map((side, s) => async () => {
         say(`time ${time + 1}, ${each.title}: ${side.name}`);
         const damage = await named(each.title, side, attack(tools, side, each, busy));
@@ -209,7 +217,7 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
   ).flat();
   await inTurn(hostile, SERVICES_AT_ONCE);
   emptyTemporary();
-  const attacks = ATTACKS.map(({ title }, a) => {
+  const attacks = hostiles.map(({ title }, a) => {
     const [alone, ...damage] = damages[a] as [Damage[], ...Damage[][]];
     return { title, alone, damage };
   });
@@ -231,6 +239,7 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
 
 const [command, file, ...rest] = process.argv.slice(2);
 if (command === undefined) await measure();
+else if ((command === "cost" || command === "protection") && file === undefined) await measure(command);
 else if (command === "check") await check(process.argv.slice(3));
 else if (command === "own" && file === undefined) await own();
 else if (command === "show" && file !== undefined && rest.length === 0) {

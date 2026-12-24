@@ -46,7 +46,7 @@ isotape's core with and without that, from one caller with pauses to four caller
 how long a run takes to its result, how many runs a second there are, how many had to make their isolate themselves, and
 how many isolates were made for nothing. It works on any machine, so the times are never valid; the counts are.
 `isotape-core` in the table of scenarios is without it, so that both sides do the same work. `isotape from Node` has it, as
-a service does: some of its runs find one.
+a service does: of runs that come right after each other some find one, and after a pause each does.
 
 ## Read a line
 
@@ -90,7 +90,8 @@ Three other endings:
   There may be one, smaller than the spread. This is not the same as "no overhead".
 - **no result: bare V8 measured twice differs from itself**: bare V8 is measured against itself in every
   scenario. If that shows a difference, the method failed there, and nothing is said about isotape.
-- **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong.
+- **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong. For
+  `isotape from Node` in runs right after each other there is a known reason, see [After a pause](#after-a-pause).
 
 Compare the two sides of one scenario. Do not compare lines of two results: another day, another commit, or
 another machine is another run. Figures for macOS are figures for macOS: they say nothing about Linux, nor the
@@ -113,13 +114,38 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `empty` | An isolate and a context from nothing | |
 | `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | What the first run in a process costs on top. Every run is one of a program that is new: from Node its text is sent each time |
+| `empty-after-pause`, `function-after-pause` | `empty` and `function`, each run 10 ms after the last one has given its result, see [below](#after-a-pause) | The pause, and what an engine does in it |
 | `function-again` | The same function when the process has run it many times. Both sides start from what V8 compiled before (its code cache) | Making the code cache, once for a program: isotape does it when a run has ended |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
 | `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a new `Isotape`, which starts the process that starts workers, and then the worker. A service pays for the first of these once | The end of the process. From Node also the start of Node, which a service has behind it |
 
-What the baseline does:
+### After a pause
+
+How long a run takes from Node depends on what came just before it. A worker process makes one isolate
+[before there is a run for it](#isolates-made-ahead), and it does so when a run has ended. So there are two lines for a user of isotape:
+
+- **`empty`, `function`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
+  starts differ more from each other here, and the spread is larger. `bare V8 to its result` makes every isolate within its
+  time here, so **the overhead of `isotape from Node` can come out too small**. That holds for every scenario
+  without a pause but `snapshot` and `first-run`, for which none is made ahead. In `native-call` and `shared-bytes` often only one
+  of the two runs that are subtracted finds an isolate ready, so there it can come out too small or too large. Do not quote
+  these two lines from Node until [#242](https://github.com/rifty-labs/isotape/issues/242) is done. The fair
+  comparison is the one after a pause.
+- **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
+  for it.
+
+**This makes no program run faster than in bare V8.** The work is the same, a part of it is only done earlier, and whoever uses V8
+directly can do that, too. So in these two scenarios `bare V8 to its result` also makes its isolate in the pause, and the overhead
+of `isotape from Node` is what isotape costs beside that. What isotape itself adds to a new context, such as its
+globals, is done in the pause, too, and so is not in that overhead. Do not compare `isotape from Node` with the first line,
+`bare V8`: that one makes its isolate when the run comes, as `isotape-core` does here.
+
+All sides pause: a processor that has slept is slower at first, and that must not look like overhead.
+With many runs at once nearly every one makes its own isolate, and no scenario here shows that: see [Isolates made ahead](#isolates-made-ahead).
+
+### What the baseline does
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
 - V8 is set up by the same code of `isotape-core` as for isotape: flags, threads, locale, where V8 takes

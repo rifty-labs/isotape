@@ -142,7 +142,8 @@ async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: n
   const scenario = JSON.stringify({
     id: work.id,
     title: work.id,
-    measure: newTenant ? "new_process" : "run",
+    // isotape makes the next isolate in the pause, so the baseline does, too. Neither does so for a prepared environment.
+    measure: newTenant ? "new_process" : work.prepared === undefined ? "run_after_pause" : "run",
     snapshot: work.prepared ?? null,
     has_clock: false,
     shared_bytes: null,
@@ -160,7 +161,12 @@ async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: n
   if (!newTenant) {
     const each = await withService(start(), async (service) => {
       await send(service, warmUp);
-      return (await service.line(String(samples))) as number[];
+      const each: number[] = [];
+      for (let i = 0; i < samples; i++) {
+        await sleep(pauseMs);
+        each.push(...((await service.line("1")) as number[]));
+      }
+      return each;
     });
     return { time: median(each) / 1e6 };
   }
