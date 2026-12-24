@@ -1,7 +1,7 @@
 import type { Buffer } from "node:buffer";
 import { ProtocolError } from "./errors.ts";
-import { readValue, type SharedBytesId, writeValue } from "./value.ts";
-import { Reader, type Writer } from "./wire.ts";
+import { readLongest, readValueOfWorker, type SharedBytesId, writeValue } from "./value.ts";
+import { type Apart, type Longest, Reader, type Writer } from "./wire.ts";
 
 /** What a message is. The numbers are the wire's; docs/protocol.md has the table. */
 export const Kind = {
@@ -251,17 +251,32 @@ export function readTaken(body: Buffer): number {
   return bytes;
 }
 
-export function readCall(body: Buffer, valueBytes: number): Call {
-  const reader = new Reader(body);
+/** Where the longest `Uint8Array` of a message is, if it is known from the first bytes of it. */
+export function findLongest(kind: number, first: Buffer): Longest | undefined {
+  const reader = new Reader(first);
+  try {
+    if (kind === Kind.call) {
+      reader.varint();
+      reader.varint();
+    } else if (kind !== Kind.ended || reader.u8() !== 0) return undefined;
+    return readLongest(reader);
+  } catch {
+    // They are not all there, or wrong: whoever reads the whole message finds out.
+    return undefined;
+  }
+}
+
+export function readCall(body: Buffer, valueBytes: number, apart?: Apart): Call {
+  const reader = new Reader(body, apart);
   const call = reader.varint();
   const fn = reader.varint();
-  const { value, size } = readValue(reader, valueBytes);
+  const { value, size } = readValueOfWorker(reader, valueBytes);
   reader.end();
   return { call, fn, value, size };
 }
 
-export function readEnded(body: Buffer, valueBytes: number): Ended {
-  const reader = new Reader(body);
+export function readEnded(body: Buffer, valueBytes: number, apart?: Apart): Ended {
+  const reader = new Reader(body, apart);
   const outcome = readOutcome(reader, valueBytes);
   const stdout = reader.bytes();
   const stderr = reader.bytes();
@@ -285,7 +300,7 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
 function readOutcome(reader: Reader, valueBytes: number): Outcome {
   switch (reader.u8()) {
     case 0:
-      return { type: "ok", value: readValue(reader, valueBytes).value };
+      return { type: "ok", value: readValueOfWorker(reader, valueBytes).value };
     case 1:
       return { type: "error", error: readProgramError(reader) };
     case 2: {

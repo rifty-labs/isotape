@@ -10,6 +10,10 @@ import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 import { pattern, patternOf, Random } from "./protocol/random.ts";
+import { writeWorkerValue } from "./protocol/worker-value.ts";
+
+/** From so many bytes on an array has its place named in front of the value. */
+const LONG = 64 * 1024;
 
 const [, , seed] = process.argv;
 const { ppid } = process;
@@ -115,7 +119,11 @@ function valueOf(run: Run, fn?: number, length = random.below(12) === 0 ? 200_00
   return { value, seed, size: readValue(new Reader(writer.finish().subarray(HEADER_BYTES)), Infinity).size };
 }
 
-const write = (writer: Writer, value: unknown) => writeValue(writer, value, () => undefined);
+/** With where its long bytes are in front, or without. */
+function write(writer: Writer, value: unknown): void {
+  if (random.below(4) === 0) writeValue(writer, value, () => undefined);
+  else writeWorkerValue(writer, value);
+}
 
 interface Call {
   readonly id?: number;
@@ -224,6 +232,16 @@ const attacks: ((run: Run) => void)[] = [
     for (let i = 0; i <= run.hostCalls; i++) call(run);
   },
   (run) => send(Kind.call, run.id, (writer) => (writer.varint(nextCall++), writer.varint(0), write(writer, new Uint8Array(run.valueBytes)))),
+  // Its long bytes are not where it says.
+  (run) => {
+    const { value } = valueOf(run, 0, LONG);
+    const lie = random.pick([{ at: 8 }, { at: 2 ** 32 - 8 }, { length: 2 * LONG }, { length: LONG - 8 }]);
+    send(Kind.call, run.id, (writer) => {
+      writer.varint(nextCall++);
+      writer.varint(0);
+      writeWorkerValue(writer, value, (longest) => ({ ...longest, ...lie }));
+    });
+  },
   // Each fits, all together do not. At once, or the first has its answer before the next one is there.
   (run) => {
     for (let i = 0; i < 3; i++) call(run, { length: run.valueBytes >> 1, anyway: true });
