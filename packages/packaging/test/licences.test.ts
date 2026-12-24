@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { faults, noticeFile, readV8Notices } from "../src/licences.ts";
+import { faults, noticeFile, noticesInFiles, readV8Notices } from "../src/licences.ts";
 import { newer, versionInLock } from "../src/new-v8.ts";
 import { REPOSITORY } from "../src/version.ts";
 
@@ -24,12 +24,25 @@ test("the notices are about the V8 of Cargo.lock, and each text is there", () =>
   }
 });
 
-test("code of others in V8's own files, which have no folder of their own, is named too", () => {
-  const texts = readV8Notices().inside.flatMap(({ texts }) => texts);
-  const all = texts.map((text) => readFileSync(join(REPOSITORY, "packages/packaging/notices", noticeFile(text)), "utf8")).join();
-  for (const holder of ["Radford M. Neal", "The Go Authors", "Dart project authors", "Deepmind Technologies", "2010-2011 Google", "2008 Apple"]) {
-    assert.ok(all.includes(holder), holder);
-  }
+test("the notices in the middle of source files are found: each once, with the years it has, wherever it stands", () => {
+  const bsd = "Redistribution and use in source and binary forms are permitted.";
+  const found = noticesInFiles([
+    `// Copyright 2016 the V8 project authors.\n// ${bsd}\n\n#include "a.h"\n// No notice.\n`,
+    `// Copyright 2016 the V8 project authors.\n//  ${bsd}\n\nint b;\n`,
+    `// Copyright 2013 the V8 project authors.\n// ${bsd}\n`,
+    `int c;\n/* From PyTorch.\n * Copyright (c) 2016 Facebook\n *\n * ${bsd}\n */\nint d;\n`,
+    "// Copyright 2009 The Go Authors.\n// license that can be found in the LICENSE file [1].\n",
+    "// Copyright 2013 Google\n// Licensed under the Apache License, Version 2.0\n",
+    "// Copyright 2024 Arm\n// Under the Apache License or:\n// Redistributions of source code must retain it.\n",
+    "// This copyright is only mentioned.\n",
+  ]);
+  assert.deepEqual(found, [
+    `Copyright 2016 the V8 project authors.\n${bsd}`,
+    `Copyright 2013 the V8 project authors.\n${bsd}`,
+    `From PyTorch.\nCopyright (c) 2016 Facebook\n\n${bsd}`,
+    "Copyright 2009 The Go Authors.\nlicense that can be found in the LICENSE file [1].",
+    "Copyright 2024 Arm\nUnder the Apache License or:\nRedistributions of source code must retain it.",
+  ]);
 });
 
 test("a new v8 crate: by number and not by date, no withdrawn one, no preview", () => {

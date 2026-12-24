@@ -44,10 +44,10 @@ Nothing to do if they are green. If one is red, begin here.
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
-- [ ] **Code of others inside V8's own files.** Run
-      `grep -rIhoE "Copyright.*" v8/src v8/include third_party | sort -u` in the folder of the old crate and in that of
-      the new one, under `~/.cargo/registry/src`, and compare. A new holder whose code is in the worker, and whose licence
-      is in no text yet, needs a text `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`.
+- [ ] **Licences that are only a link.** Packing takes each notice in V8's files, but not a text it only links to. Run
+      `grep -rnIE -A8 "Copyright.*(Authors|authors)" v8/src v8/include | grep -E "LICENSE file.*\[|https?://.*LICENSE"` in the
+      folder of the new crate, under `~/.cargo/registry/src`. Today that is Go and Dart. Another one needs a text
+      `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.

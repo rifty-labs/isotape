@@ -4,8 +4,8 @@
 // V8 with its libraries, whose texts the `v8` crate leaves out. Those are in `notices/`, taken by `take-notices.ts` from
 // the sources of one version of the crate. Another version, or a library nobody has looked at, is an error.
 //
-// V8 also has code of others in the middle of its own files, which no folder shows. Those texts, `by-hand/…`, are found
-// and written by hand: docs/v8-bump.md.
+// V8 and its libraries also have notices in the middle of their files, for code of others or for one file. Those are taken
+// from the sources in the crate. Where such a notice only links to its licence, the text is `by-hand/…`: docs/v8-bump.md.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -91,6 +91,33 @@ export function librariesOfV8(crate: string): string[] {
   );
 }
 
+/** The comments with a copyright and its terms, each once and without the signs of a comment. */
+export function noticesInFiles(files: Iterable<string>): string[] {
+  const found = new Map<string, string>();
+  for (const file of files) {
+    for (const [comment] of file.matchAll(/\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*\n?)+/gm)) {
+      if (!/copyright/i.test(comment) || !/redistribut|permission|licen[sc]e/i.test(comment)) continue;
+      // Apache's licence wants its text, which is there, and no line of each file.
+      if (/Apache License/.test(comment) && !/Redistributions? |Permission is hereby/.test(comment)) continue;
+      const lines = comment.split("\n").map((line) => line.replace(/^\s*(\/\/+|\/\*+|\*+(?!\/))? ?/, "").replace(/\s*\*+\/\s*$/, ""));
+      const text = lines.map((line) => line.trimEnd()).join("\n").trim();
+      const words = text.replace(/\s+/g, " ");
+      if (!found.has(words)) found.set(words, text);
+    }
+  }
+  return [...found.values()];
+}
+
+/** The sources of V8 and of its libraries in the crate, without what only their tests use. */
+function* sources(crate: string, notices: V8Notices): Generator<string> {
+  for (const folder of ["v8/src", "v8/include", ...notices.inside.flatMap(({ folders }) => folders).filter((one) => one !== "v8")]) {
+    for (const file of readdirSync(join(crate, folder), { recursive: true, encoding: "utf8" }).sort()) {
+      if (!/\.(c|cc|cpp|h|hh|hpp|inc|S|tq)$/.test(file) || /(^|\/)tests?\/|_(unit)?test\./.test(file)) continue;
+      yield readFileSync(join(crate, folder, file), "utf8");
+    }
+  }
+}
+
 /** What is wrong with `notices/v8.json` for this crate. */
 export function faults(notices: V8Notices, version: string, libraries: readonly string[]): string[] {
   const wrong: string[] = [];
@@ -120,6 +147,8 @@ export function thirdPartyNotices(system: string): string {
   for (const { name, licence, texts } of notices.inside) {
     part(name, licence, texts.map((text) => readFileSync(join(NOTICES, noticeFile(text)), "utf8").trimEnd()));
   }
+  const inFiles = noticesInFiles(sources(dirname(v8.manifest_path), notices));
+  part("Notices in single files of V8 and of its libraries", "as each says", inFiles);
   for (const { name, version, license, repository, manifest_path } of crates) {
     if (name === "v8") continue; // Above.
     const folder = dirname(manifest_path);

@@ -32,7 +32,8 @@ jobs:
           read -r version date <<< "$found"
           title="New V8: the crate \`v8\` $version"
           # Closed ones count too: somebody has decided about this version.
-          known=$(gh issue list --state all --limit 1000 --json title --jq '.[].title')
+          # Only those of this workflow: anybody can open an issue with such a title.
+          known=$(gh issue list --author app/github-actions --state all --limit 1000 --json title --jq '.[].title')
           if grep -qxF -- "$title" <<< "$known"; then echo "There is an issue about $version."; exit 0; fi
           gh issue create --title "$title" --body "Published on $date. Holes in V8 are why this comes first: see GOAL.md, I7.
 

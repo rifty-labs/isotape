@@ -25,8 +25,10 @@ export function faultsOfPackage(
   const wrong: string[] = [];
   const manifest = JSON.parse(read("package.json") ?? "{}");
   if (manifest.name !== name || manifest.version !== version) wrong.push(`${name} ${version} is ${manifest.name} ${manifest.version}`);
-  if (manifest.scripts !== undefined) wrong.push(`${name} has scripts`);
-  if (manifest.dependencies !== undefined) wrong.push(`${name} has dependencies, and their licences are in no notice`);
+  // npm installs peers too.
+  for (const field of ["scripts", "dependencies", "peerDependencies", "bundleDependencies"]) {
+    if (manifest[field] !== undefined) wrong.push(`${name} has ${field}`);
+  }
   const main = name === "isotape";
   const expected = main ? Object.fromEntries(platforms.map((platform) => [platform, version])) : undefined;
   if (JSON.stringify(manifest.optionalDependencies) !== JSON.stringify(expected)) {

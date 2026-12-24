@@ -24,7 +24,10 @@ test("a package that fits has no faults", () => {
 
 test("no package of a release has scripts or a dependency that nobody named, and each is of its version", () => {
   for (const [name, manifest, files] of [["isotape", main, {}], [WORKER, worker, NOTICES]] as const) {
-    assert.match(faults(name, { ...manifest, dependencies: { other: "1.0.0" } }, files), /has dependencies/);
+    // npm installs peers too.
+    for (const field of ["dependencies", "peerDependencies", "bundleDependencies"]) {
+      assert.match(faults(name, { ...manifest, [field]: { other: "1.0.0" } }, files), new RegExp(`has ${field}`));
+    }
     assert.match(faults(name, { ...manifest, optionalDependencies: { other: "1.0.0" } }, files), /optionalDependencies/);
     assert.match(faults(name, { ...manifest, scripts: { install: "x" } }, files), /has scripts/);
     assert.match(faults(name, { ...manifest, version: "1.2.4" }, files), /1\.2\.4/);

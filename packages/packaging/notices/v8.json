@@ -36,12 +36,6 @@
       "texts": ["third_party/libc++abi/src/LICENSE.TXT"]
     },
     {
-      "name": "libunwind, of LLVM",
-      "folders": ["third_party/libunwind"],
-      "licence": "Apache-2.0 WITH LLVM-exception",
-      "texts": ["third_party/libunwind/src/LICENSE.TXT"]
-    },
-    {
       "name": "libc, of LLVM",
       "folders": ["third_party/llvm-libc", "v8/third_party/llvm-libc"],
       "licence": "Apache-2.0 WITH LLVM-exception",
@@ -70,8 +64,6 @@
     { "name": "rapidhash", "folders": ["v8/third_party/rapidhash-v8"], "licence": "BSD-2-Clause", "texts": ["v8/third_party/rapidhash-v8/LICENSE"] },
     { "name": "SipHash", "folders": ["v8/third_party/siphash"], "licence": "CC0-1.0", "texts": ["v8/third_party/siphash/LICENSE"] },
     { "name": "The UTF-8 decoder of Bjoern Hoehrmann", "folders": ["v8/third_party/utf8-decoder"], "licence": "MIT", "texts": ["v8/third_party/utf8-decoder/LICENSE"] },
-    { "name": "The C API of WebAssembly", "folders": ["v8/third_party/wasm-api"], "licence": "Apache-2.0", "texts": ["v8/third_party/wasm-api/LICENSE"] },
-    { "name": "JsonCpp", "folders": ["v8/third_party/jsoncpp"], "licence": "MIT", "texts": ["v8/third_party/jsoncpp/LICENSE"] },
     {
       "name": "The inspector protocol of Chromium",
       "folders": ["v8/third_party/inspector_protocol"],
@@ -79,20 +71,15 @@
       "texts": ["v8/third_party/inspector_protocol/LICENSE"]
     },
     { "name": "Valgrind's header for its clients", "folders": ["v8/third_party/valgrind"], "licence": "BSD-style, of Valgrind", "texts": ["v8/third_party/valgrind/LICENSE"] },
-    { "name": "RE2", "folders": ["v8/third_party/re2"], "licence": "BSD-3-Clause", "texts": ["v8/third_party/re2/LICENSE"] },
-    { "name": "The JIT interface of VTune", "folders": ["v8/third_party/vtune"], "licence": "BSD-3-Clause OR GPL-2.0-only; isotape takes the first", "texts": ["v8/third_party/vtune/LICENSE"] },
-    { "name": "Xsum by Radford M. Neal, in V8's Math.sumPrecise", "folders": [], "licence": "MIT", "texts": ["by-hand/xsum"] },
     { "name": "Parts of Go, in V8's BigInt", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/go"] },
-    { "name": "Parts of Dart, in V8's BigInt", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/dart"] },
-    { "name": "Parts of PyTorch, in simdutf", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/simdutf-isadetection"] },
-    {
-      "name": "Parts of WebKit and Blink, in V8's inspector",
-      "folders": [],
-      "licence": "BSD-3-Clause",
-      "texts": ["by-hand/inspector-google", "by-hand/inspector-apple"]
-    }
+    { "name": "Parts of Dart, in V8's BigInt", "folders": [], "licence": "BSD-3-Clause", "texts": ["by-hand/dart"] }
   ],
   "outside": {
+    "v8/third_party/jsoncpp": "V8's own tests",
+    "v8/third_party/re2": "nothing we build uses it, and the crate has only its build files",
+    "v8/third_party/vtune": "only in builds with v8_enable_vtunejit or v8_enable_vtunetracemark, both off",
+    "v8/third_party/wasm-api": "only in the library wee8, which is not built",
+    "third_party/libunwind": "only on Fuchsia and Android; elsewhere the system has its own",
     "v8/third_party/fadec": "only in builds with the V8 Sandbox, which the prebuilt V8 is not",
     "v8/third_party/disarm": "only in builds with the V8 Sandbox, which the prebuilt V8 is not",
     "third_party/googletest": "V8's own tests",

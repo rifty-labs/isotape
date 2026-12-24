@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { rustNotices, thirdPartyNotices } from "./licences.ts";
-import { releaseVersion, REPOSITORY } from "./version.ts";
+import { releaseVersion, REPOSITORY, workerVersion } from "./version.ts";
 
 const HERE = join(REPOSITORY, "packages/packaging");
 const DIST = join(HERE, "dist");
@@ -54,6 +54,7 @@ function mainPackage(): void {
 function platformPackage(system: string, file: string): void {
   const worker = WORKER_PACKAGES[system];
   if (worker === undefined) throw new Error(`There is no platform package for ${system}.`);
+  // The worker of another system cannot be asked here. check-worker.ts did, where it was built.
   const said = system === `${process.platform}-${process.arch}` ? workerVersion(file) : version;
   if (said !== version) throw new Error(`${file} is version ${said}, and this release is ${version}.`);
   const [os, cpu] = system.split("-") as [string, string];
@@ -82,11 +83,6 @@ function platformPackage(system: string, file: string): void {
     // Yarn keeps packages in archives, and a program has to be a file.
     preferUnplugged: true,
   });
-}
-
-/** What the worker itself says. */
-function workerVersion(file: string): string | undefined {
-  return execFileSync(file, ["--version"], { encoding: "utf8" }).match(/^isotape-worker (\S+)/)?.[1];
 }
 
 function copy(folder: string, ...files: string[]): void {

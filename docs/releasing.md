@@ -61,8 +61,9 @@ names the system. With Node for Intel on a Mac with Apple silicon, it says to in
 
 ## Versions
 
-The version stands in one place: `[workspace.package]` in `Cargo.toml`. The worker is built with it, `pack.ts` writes it
-into all packages, and refuses a worker that says another one.
+The version stands in one place: `[workspace.package]` in `Cargo.toml`. The worker is built with it, and `pack.ts` writes
+it into all packages. `check-worker.ts` refuses a worker that says another one, on the system where it was built. `pack.ts`
+asks again, but only the worker for the system it runs on: it believes any other file you give it.
 
 A client and a worker of two releases do not fit. Three things keep them apart:
 
@@ -82,9 +83,9 @@ Each platform package has two files: `THIRD-PARTY-NOTICES.txt`, with V8, its lib
 libraries are missing in the `v8` crate, so they are in `packages/packaging/notices`; packing fails if they are about
 another version, or if V8 has a library that is not named.
 
-V8 also has code of others in the middle of its own files, such as Go's in its BigInt. No folder shows it and **nothing
-fails if one is missing**: the texts `by-hand__*.txt` were found by reading, and each new V8 needs that again
-([v8-bump.md](v8-bump.md)).
+V8 and its libraries also have notices in the middle of their files, for code of others or for one file. Packing takes
+them from the sources in the crate. Some only link to their licence, as for Go's code in V8's BigInt. Those texts are
+`by-hand__*.txt`, and **nothing fails if one is missing**: each new V8 needs a look ([v8-bump.md](v8-bump.md)).
 
 No package has a dependency that is not named here: `release-files.ts` fails if one gets any, or if a platform package
 has other notices than these.
@@ -115,7 +116,9 @@ order matters.
    `hand-in` asks for it and stops if the repository is not public.
 2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`.
 3. In the settings of the repository:
-   - `main` is protected: changes only by a pull request that somebody has approved. **Today it is not.**
+   - `main` is protected: changes only by a pull request that somebody else has approved. **Today it is not.** GitHub lets
+     nobody approve their own. A single maintainer asks for the pull request and green checks only, and then nothing but
+     the next two barriers stands behind a stolen account.
    - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
      bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
      self-review; a single one approves their own start.
