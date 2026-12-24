@@ -301,7 +301,7 @@ scenes! {
     /// An isolate that waits for a run is made after these programs, and has no share. A run with other limits finds the
     /// range short.
     fn a_spare_isolate_goes_when_a_run_needs_the_room() {
-        isotape_core::keep_a_spare();
+        isotape_core::keep_a_spare(|_| std::process::abort());
         fill_with_pages_of_ended_programs();
         assert!(isotape_core::has_spare());
         let next = Actor::start(2048 * MIB, "return 1");
@@ -311,9 +311,42 @@ scenes! {
         assert_eq!(isotape_core::counts().spares_dropped, 1);
     }
 
+    /// 25 MiB in 50 MiB of addresses. The isolate that has the state already knows as much about them as one that loads it.
+    fn a_run_counts_what_a_state_wastes_if_it_was_there_before() {
+        let state = state_of("globalThis.all = [];
+            for (let i = 0; i < 190; i++) all.push(new Array(16_800).fill(1.5));");
+        // Garbage, so that V8 collects it all, and the program is counted.
+        let code = "for (let i = 0; i < 40; i++) new Array(1 << 20).fill(1.5); await host.go(); return all.length";
+        let nobodys = || {
+            let run = Actor::of(program(120 * MIB, code).snapshot(&state));
+            let call = run.waits().unwrap();
+            let sums = isotape_core::heap_sums();
+            run.go(call);
+            assert_eq!(run.end(), ended("190"));
+            run.gone();
+            sums.1
+        };
+        nobodys();
+        let without = nobodys();
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        nobodys();
+        nobodys();
+        for _ in 0..3 {
+            assert!(isotape_core::has_spare());
+            let before = isotape_core::counts();
+            let with = nobodys();
+            isotape_core::has_spare();
+            let after = isotape_core::counts();
+            assert_eq!(after.isolates_ahead - before.isolates_ahead, 1);
+            assert_eq!(after.isolates_from_a_state - before.isolates_from_a_state, 1);
+            // Not to the page: V8 collects when it likes.
+            assert!(with.abs_diff(without) < 16 * MIB, "{with} and not {without}");
+        }
+    }
+
     /// The same for the run that got it: it is better off with the room than with the isolate.
     fn a_run_lets_go_of_its_spare_isolate_if_it_needs_the_room() {
-        isotape_core::keep_a_spare();
+        isotape_core::keep_a_spare(|_| std::process::abort());
         fill_with_pages_of_ended_programs();
         let beside = Actor::start(512 * MIB, "await host.go(); return 1");
         let call = beside.waits().unwrap();

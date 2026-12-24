@@ -468,8 +468,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     };
     isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
-            Some(Spare { context, blank }) => {
-                share.has_isolate();
+            Some(spare) => {
+                let (context, blank) = spare.give_to(&share);
                 let isolate = RunIsolate::from_blank(blank, running.clone(), share.clone());
                 (isolate, Start::Open(context))
             }
@@ -502,10 +502,10 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     }
     drop(share);
     // Not on the thread of a program that had to be stopped, whatever for.
-    if program.snapshot.is_some() || !running.control.has_ended_by_itself() {
+    if !running.control.has_ended_by_itself() {
         return None;
     }
-    spare::reserve()
+    spare::reserve(program.snapshot.as_ref())
 }
 
 /// How far the isolate of a run is when it gets it.

@@ -106,7 +106,7 @@ impl Side for IsotapeCore {
 }
 
 /// Takes the state from the message `ended` and hands it back in, as the service does.
-fn prepare(source: &str) -> Snapshot {
+pub fn prepare(source: &str) -> Snapshot {
     let (end, ended) = mpsc::channel();
     drop(isotape_core::prepare(Setup::new(source), End(end)).expect("the setup can start"));
     let body = ended.recv().expect("every setup has an end");

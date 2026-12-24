@@ -1254,15 +1254,22 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
-- In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, whoever's
+- **What isolates made ahead hold.** Each process keeps [one](#what-a-run-costs), in both placements. Without an environment that is 1 to 3 MB. With one
+  it is 1 to 2 times what isotape stores of it, up to 32 MiB, so at worst about 64 MiB times `maxProcesses`: 4 GiB for 64 processes. It takes
+  runs from an environment of that size in every process within the same half minute, and 15 to 30 seconds after the last of them the
+  memory is free again. A lower `maxProcesses` lowers the total. These sizes were measured on one machine: take them as a hint.
+- In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, and the same environment or none, whoever's
   it is. So a tenant can keep that gain from the others, for as long as it likes: if it always comes first, if its runs have other limits or
   have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are processors is enough. One that
   sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
-  themselves, as without it, and wait for nothing more.
+  themselves, as without it, and wait for nothing more. Nor do they wait while an environment is loaded ahead for another tenant: that has a
+  thread of its own, and begins only if every run that isotape can still accept there has its room beside it.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
   stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
   trying which `heapMiB` and `buffersMiB` theirs had. It cannot learn that way whose runs they were, nor their code, `input` or results.
+  The environment tells as much: a run that begins sooner than it takes to load its environment tells the tenant that somebody started
+  from the same one within the last 30 seconds.
   With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
   one tenant. But all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
@@ -1687,18 +1694,27 @@ three times and writes a short answer to each. A run in a process that is there 
 
 A new isolate loads the prepared state once.
 
-**An isolate made ahead.** A worker process keeps one isolate ready, with its context and isotape's script, for the next run
-without a prepared environment. That run then makes none of these, and its program begins sooner. No program has run in
+**An isolate made ahead.** A worker process keeps one isolate ready for the next run: with its context and isotape's script, or
+with a [prepared environment](#prepared-environment) loaded. That run then does none of this, and its program begins sooner. No program has run in
 that isolate. `wallMs` and `cpuMs` begin with the program, as always.
 
-- It is made when a run has ended and its result is on its way, if the last two such runs that came to the process had the same `heapMiB` and
-  `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
+- It is made when a run has ended and its result is on its way, if the last two runs that came to the process had the same `heapMiB` and
+  `buffersMiB`, and the same environment or none. It serves one run that is the same in these three. So runs that always change there get
+  none. Runs with an environment and runs without one are looked at apart. If both come to a process in turns, one of the two
+  kinds finds its isolate.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
   wait for a host function or a timer need none. If no other program is at work there, one is made even with a single processor.
   Programs in other processes do not count there. So with a process per tenant one is made on a full machine too: in a test most runs
   were still sooner then, but the slowest ones could take longer.
 - While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
+- **With an environment it takes more, and saves more.** It holds 1 to 2 times what isotape stores of the environment. What that saves
+  depends on what is in it: 1 to 4 ms for 1.4 MiB, 6 to 46 ms for 17 MiB. These are hints from one shared machine. So:
+  - An environment of which isotape stores more than 32 MiB is not loaded ahead. Each run loads it, as without this isolate.
+  - The isolate goes 15 to 30 seconds after it was made if no run has come for it. The same time holds between the two runs
+    before it: one now and then causes no loading ahead.
+  - `release()` of the environment takes it along.
+  - The worst case for all processes together is under [Placement](#placement).
 - A run that finds none, or one that is still being made, makes its own and does not wait for it.
 - **It helps a service with gaps between its runs, not a burst.** There is one in a process, and none is made while the programs of
   that process keep the processors busy. So when many runs come to one process at once, nearly all make their own: 99 to 100 of 100 in a

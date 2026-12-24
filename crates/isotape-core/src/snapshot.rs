@@ -1,5 +1,6 @@
 //! A stored state: what a setup left, in V8's own format, and what a program needs to start from it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use crate::malloc::Account;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, Lost, V8_FLAGS, counts, pages, views, wasm};
+use crate::{Error, Lost, V8_FLAGS, counts, pages, spare, views, wasm};
 
 const MIB: usize = 1024 * 1024;
 
@@ -27,6 +28,25 @@ const MIB: usize = 1024 * 1024;
 pub struct Snapshot {
     /// [`HEAD`] bytes of ours, then V8's.
     state: Arc<Vec<u8>>,
+    /// `None` if no isolate may be made ahead from it: it is still being proved, or this clone is such an isolate's.
+    named: Option<Arc<Named>>,
+}
+
+/// Another number for each state that programs start from, never used again. It goes with the last clone that a program could
+/// start from, and takes along what was made ahead from the state.
+struct Named(u64);
+
+impl Named {
+    fn new() -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Arc::new(Self(NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        spare::state_is_gone(self.0);
+    }
 }
 
 /// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as four numbers
@@ -73,6 +93,24 @@ impl Snapshot {
         Arc::downgrade(&self.state)
     }
 
+    /// Which state it is, if an isolate may be made ahead from it. Two that a setup has stored with the same content are two.
+    pub(crate) fn number(&self) -> Option<u64> {
+        self.named.as_ref().map(|named| named.0)
+    }
+
+    /// The same bytes for an isolate that no run waits for. It does not count as one that programs could start from.
+    pub(crate) fn for_a_spare(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            named: None,
+        }
+    }
+
+    /// What is stored, in bytes.
+    pub(crate) fn len(&self) -> usize {
+        self.state.len()
+    }
+
     /// Takes the state out of the message `ended` of a setup.
     ///
     /// # Errors
@@ -88,7 +126,10 @@ impl Snapshot {
         if state.len() <= HEAD || state[..16] != build(&ops::names(), V8_FLAGS) {
             return Err(Error::ForeignState);
         }
-        let snapshot = Self { state };
+        let snapshot = Self {
+            state,
+            named: Some(Named::new()),
+        };
         if !snapshot.held().can_be() {
             // A run would wait for that much for ever.
             return Err(Error::ForeignState);
@@ -115,6 +156,7 @@ impl Snapshot {
         state.extend(blob);
         let mut snapshot = Self {
             state: Arc::new(state),
+            named: None,
         };
         snapshot.set_needs(snapshot.load()?);
         snapshot.prove_needs()?;
@@ -444,6 +486,58 @@ mod tests {
         snapshot.set_needs(needs);
         snapshot.prove_needs().unwrap();
         assert!(snapshot.needs().heap_bytes > needs.heap_bytes);
+    }
+
+    /// What a state needs is measured with an empty program. Should V8 ever want more for an isolate that no run waits for, the
+    /// thread is not lost for that: the run makes its own.
+    #[test]
+    fn a_state_that_does_not_fit_ahead_costs_only_that_isolate() {
+        if !run::tests::is_alone(
+            "snapshot::tests::a_state_that_does_not_fit_ahead_costs_only_that_isolate",
+        ) {
+            return;
+        }
+        struct Calls(mpsc::Sender<u32>);
+        impl Outlet for Calls {
+            fn call(&self, call: u32, _: &mut Vec<u8>) {
+                self.0.send(call).unwrap();
+            }
+            fn leaving(&self, why: Lost) {
+                panic!("{why:?}");
+            }
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                unreachable!("our own input: {violation}")
+            }
+        }
+        let mut snapshot = large();
+        let mut needs = snapshot.needs();
+        needs.heap_bytes -= 2 * START_ROOM;
+        snapshot.set_needs(needs);
+        let limits = Limits {
+            heap_bytes: needs.least_limits().heap_mib as usize * MIB,
+            ..Limits::default()
+        };
+        crate::keep_a_spare(|_| std::process::abort());
+        // One goes on while two with too little come.
+        let (calls, called) = mpsc::channel();
+        let waits = Program::new("export default (_, { go }) => go().catch(() => 0)");
+        let waits = waits.host_function("go").snapshot(&snapshot);
+        let waits = run::start(waits, Calls(calls)).unwrap();
+        let call = called.recv().unwrap();
+        for _ in 0..2 {
+            let ended = snapshot.run_empty(limits.clone()).unwrap();
+            assert!(matches!(ended[..], [2, 0, ..] | [4, ..]), "{ended:?}");
+        }
+        assert_eq!(counts::counts().isolates_ahead, 0);
+        waits.answer(call, crate::Answer::Failed);
+        drop(waits);
+        assert!(called.recv().is_err());
+        assert!(!spare::has_spare());
+        let counts = counts::counts();
+        assert_eq!((counts.isolates_ahead, counts.spares_dropped), (1, 1));
+        assert_eq!(snapshot.run_empty(Limits::default()).unwrap()[0], 0);
     }
 
     /// The needs are written into the state when a run has shown what they are. Runs that a limit ended came before
