@@ -18,10 +18,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use isotape_sandbox::close_inherited;
+use isotape_sandbox::{close_inherited, lock_starter};
 
 use crate::end::{end, exit};
-use crate::serve::Lock;
 
 /// Of an order: what to do, and the number of the worker, each 4 bytes with the lowest first.
 const ORDER_BYTES: usize = 8;
@@ -39,7 +38,7 @@ const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
 /// Ends all workers then. `for_tests` stands in for what the system says about memory: the MiB a worker may have while
 /// the machine is short of it, and a file with the system's level.
-pub fn start(lock_down: Lock, program: OsString, for_tests: &[&str]) -> ! {
+pub fn start(program: OsString, for_tests: &[&str]) -> ! {
     let most_memory = match for_tests.first() {
         None => system::most_memory(),
         Some(_) if system::most_memory().is_none() => {
@@ -76,7 +75,7 @@ pub fn start(lock_down: Lock, program: OsString, for_tests: &[&str]) -> ! {
     // SAFETY: this process uses no other descriptors.
     let closed = unsafe { close_inherited(&keep) };
     // SAFETY: this process has one thread, and uses no environment.
-    if let Err(unavailable) = closed.and_then(|closed| unsafe { lock_down(closed) }) {
+    if let Err(unavailable) = closed.and_then(|closed| unsafe { lock_starter(closed) }) {
         let why = unavailable.to_string();
         let _ = send(
             &service,

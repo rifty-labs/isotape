@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use isotape_protocol::Usage;
 
+use crate::counts;
 use crate::heap::Hold;
 use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
@@ -443,6 +444,7 @@ impl Control {
         let mut state = self.lock();
         if matches!(state.phase, Phase::Running) {
             state.answers.extend(answers);
+            counts::answers_are_handed();
             // Before that the program would wake to find the lock taken, and sleep once more.
             drop(state);
             self.news.notify_all();
