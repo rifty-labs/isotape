@@ -398,7 +398,7 @@ Where to look first, without reading a message. The first line that fits counts:
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'` with `limit: 'process-memory'` | the programs of its process together, in `'shared-process'` those of all tenants: see below | 503 |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one had been called and had not answered | 504, and log `waitingFor` |
-| any other `'limit'` | the program; with `'memory'` also whether an answer of yours was too large for it, and one [rare case](#limits) with WebAssembly that others cause | 422 with `limit` |
+| any other `'limit'` | the program; with `'memory'` also whether an answer of yours was too large for it, and see below for two rare cases | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -411,6 +411,10 @@ call open and wait for the time to run out. Do not bill anybody on them.
   another tenant's doing; in the default placement they were all this tenant's. A repeat may well succeed, if your
   functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
   `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.
+- `'limit'` with `'memory'` is the program's own doing, but for two rare cases, in which it can be that of any program in
+  the process, and a repeat may succeed. Others have imported millions of kinds of functions into WebAssembly, see
+  [Limits](#limits). Or they hold all of the 512 MiB that a process has for machine code, and a regular expression finds
+  no room for its own.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it. Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
