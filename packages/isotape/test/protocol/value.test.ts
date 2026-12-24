@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { test, type TestContext } from "node:test";
 import { isDeepStrictEqual, types } from "node:util";
 import { setFlagsFromString } from "node:v8";
@@ -239,7 +241,7 @@ test("a built-in object that claims to be a plain one is refused where it would 
     "a Map": new Map([[1, 2]]),
     "a Set": new Set([1]),
     "a Promise": Promise.resolve(),
-    "an instance of Object": new Date(5),
+    "not a plain object": new Date(5),
   };
   for (const [what, value] of Object.entries(kinds)) {
     assert.match(refusal({ a: Object.setPrototypeOf(value, Object.prototype) }), new RegExp(`^\`a\` is ${what}\\.`));
@@ -253,11 +255,36 @@ test("a built-in object that claims to be a plain one is refused where it would 
     () => new Map().keys(),
     () => new Set().values(),
     () => steps(),
+    () => {
+      const error = new Error("x");
+      delete error.stack;
+      delete (error as Partial<Error>).message;
+      return error;
+    },
   ]) {
-    assert.match(refusal([Object.setPrototypeOf(make(), Object.prototype)]), /^`\[0\]` is an instance of Object\./);
-    assert.match(refusal([Object.setPrototypeOf(make(), null)]), /^`\[0\]` is not a plain object\./);
+    for (const prototype of [Object.prototype, null, runInNewContext("Object.prototype")]) {
+      assert.match(refusal([Object.setPrototypeOf(make(), prototype)]), /^`\[0\]` is not a plain object\./);
+    }
   }
+  // As docs/api.md says: to ask every object with properties would cost the hot path.
+  const tagged = Object.assign(new Map([[1, 2]]), { tag: 5 });
+  assert.deepEqual(decode(encode(Object.setPrototypeOf(tagged, Object.prototype))), { tag: 5 });
   assert.deepEqual(decode(encode([{}, Object.create(null), runInNewContext("({})")])), [{}, {}, {}]);
+});
+
+test("a pointer of a native addon is refused, not sent as an empty object", async (t) => {
+  // Only native code makes one. The handle of a listening server has one.
+  const server = createServer().listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const pointer = (server as unknown as { _handle: { _externalStream: object } })._handle._externalStream;
+  assert.ok(types.isExternal(pointer));
+  assert.match(refusal({ pointer }), /^`pointer` is not a plain object\./);
+});
+
+test("an array crosses from a realm whose arrays inherit from nothing", () => {
+  const array = runInNewContext("Object.setPrototypeOf(Array.prototype, null); [1, 2]");
+  assert.deepEqual(decode(encode(array)), [1, 2]);
 });
 
 test("an array that inherits from another array is an instance, not a plain one", () => {

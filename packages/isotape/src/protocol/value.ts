@@ -90,7 +90,7 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
   if (Array.isArray(value)) {
     // The prototype of all arrays is an array itself, also in another realm. One that inherits from it
     // is some class of the service.
-    if (prototype !== Array.prototype && !(Array.isArray(prototype) && isRoot(Object.getPrototypeOf(prototype)))) {
+    if (prototype !== Array.prototype && !(Array.isArray(prototype) && isPlain(Object.getPrototypeOf(prototype)))) {
       throw refused(path, `is ${describe(value)}`);
     }
     return writeElements(writer, value, shared, path);
@@ -149,14 +149,16 @@ function isBuiltIn(value: object): boolean {
   );
 }
 
-/** The other objects whose content is not in their properties, as far as Node can tell them. */
+/** More objects whose content is not in their properties. Node has no such question for the rest. */
 function isOpaque(value: object): boolean {
   return (
     types.isWeakMap(value) ||
     types.isWeakSet(value) ||
     types.isMapIterator(value) ||
     types.isSetIterator(value) ||
-    types.isGeneratorObject(value)
+    types.isGeneratorObject(value) ||
+    types.isNativeError(value) ||
+    types.isExternal(value)
   );
 }
 
@@ -196,7 +198,7 @@ function writeEntries(writer: Writer, value: object, shared: SharedBytesId, path
   if (depth === MAX_DEPTH) throw tooDeep(path);
   const keys = Object.getOwnPropertyNames(value);
   // A `Map` that was given the prototype of plain objects would arrive as `{}`. Asked only of an object
-  // without properties: of every object, it would be 13 more questions to V8 on the hot path.
+  // without properties: of every object, it would be 15 more questions to V8 on the hot path.
   if (keys.length === 0 && (isBuiltIn(value) || isOpaque(value))) throw refused(path, `is ${describe(value)}`);
   if (Object.getOwnPropertySymbols(value).length > 0) {
     throw new ValueError(show(path), "has a symbol as a key. Only string keys cross.");
@@ -379,6 +381,8 @@ function describe(value: object): string {
   if (types.isMap(value)) return "a Map";
   if (types.isSet(value)) return "a Set";
   if (types.isPromise(value)) return "a Promise";
+  // A built-in one that looks plain: "an instance of Object" would not say what is wrong with it.
+  if (isPlain(Object.getPrototypeOf(value))) return "not a plain object";
   for (let at = Object.getPrototypeOf(value); at !== null && !types.isProxy(at); at = Object.getPrototypeOf(at)) {
     const constructor: unknown = Object.getOwnPropertyDescriptor(at, "constructor")?.value;
     if (typeof constructor !== "function" || types.isProxy(constructor)) continue;

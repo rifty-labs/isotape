@@ -272,12 +272,13 @@ are three exceptions, because to look for them would cost a check of every eleme
 
 - Properties given to an array, a `Date` or a `Uint8Array`, such as `index` on the result of `match`, stay
   behind without an error, also those with a symbol as key.
-- In your service a getter at an array index is read, and must not change the value it belongs to. In the
-  program it is refused.
-- In your service a built-in object, such as a `Map`, that was given both `Object.prototype` as its prototype
-  and properties of its own crosses as a plain object with these properties. Without properties it is refused,
-  and in the program always. Node cannot tell a `WeakRef` or `FinalizationRegistry` without its own prototype
-  from a plain object: such a one arrives as `{}`.
+- In your service a getter at an array index is read, and must not change the value it belongs to. A hole for
+  which `Array.prototype` has an element arrives as that element. In the program both are refused.
+- An object whose prototype was taken away or replaced by `Object.prototype` can pass for a plain one. It then
+  arrives as a plain object with its own properties only, often `{}`. A `Map`, `Date` and most other built-in
+  objects are still refused, but not all: an array iterator, a `FinalizationRegistry` or an `Intl` object
+  passes, as does an instance of a class. In your service a `WeakRef` passes too, and any built-in object may
+  pass if it has properties of its own.
 
 A refusal names the place: `` `orders[3].total` is a Map. Only plain values cross; convert it first ``.
 

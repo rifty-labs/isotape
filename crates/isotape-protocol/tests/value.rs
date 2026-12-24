@@ -155,12 +155,12 @@ fn a_refusal_names_the_place() {
         "{cut}"
     );
     // Two units a character: the cut falls between characters, and says so.
-    let long = "\u{20000}".repeat(300);
-    let cut = text(object(vec![(long.as_str(), map())]));
-    assert!(
-        cut.starts_with(&format!("`{}…` is a Map", "\u{20000}".repeat(200))),
-        "{cut}"
-    );
+    for first in ["", "a"] {
+        let long = format!("{first}{}", "\u{20000}".repeat(300));
+        let cut = text(object(vec![(long.as_str(), map())]));
+        let shown: String = long.chars().take(200).collect();
+        assert!(cut.starts_with(&format!("`{shown}…` is a Map")), "{cut}");
+    }
 }
 
 /// The limit is on the size, to the byte, and a value that fails leaves nothing behind.

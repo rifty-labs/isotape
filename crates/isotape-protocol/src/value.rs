@@ -453,9 +453,9 @@ const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> Vec<u16> {
-    // A character has at most two units. What this cuts in two is beyond the other cut.
+    // A character has at most two units.
     const MOST: usize = 2 * (MAX_PATH + 1);
-    match Reader::at(message, at).string() {
+    let mut key: Vec<u16> = match Reader::at(message, at).string() {
         Ok(Str::OneByte(bytes)) => bytes.iter().take(MOST).map(|&byte| byte.into()).collect(),
         Ok(Str::TwoByte(bytes)) => bytes
             .as_chunks()
@@ -465,7 +465,12 @@ fn key_at(message: &[u8], at: usize) -> Vec<u16> {
             .map(|&unit| u16::from_le_bytes(unit))
             .collect(),
         Err(_) => vec![u16::from(b'?')],
+    };
+    // Half a character, left by this cut, would make a name look like a key to be quoted.
+    if key.len() == MOST && matches!(key.last(), Some(0xd800..=0xdbff)) {
+        key.pop();
     }
+    key
 }
 
 /// Where a value goes when a message is read: V8's heap, in the worker.
