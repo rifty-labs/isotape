@@ -120,7 +120,7 @@ impl Last {
         self.came_again = self.fits.replace(fits) == Some(fits);
     }
 
-    fn to_make(&self) -> Option<Fits> {
+    fn that_came_again(&self) -> Option<Fits> {
         self.fits.filter(|_| self.came_again)
     }
 }
@@ -179,7 +179,7 @@ impl State {
         } else {
             [stated, plain]
         };
-        (kinds.into_iter().filter_map(Last::to_make))
+        (kinds.into_iter().filter_map(Last::that_came_again))
             .find(|fits| fits.state.is_none() || fits.state == state)
     }
 
