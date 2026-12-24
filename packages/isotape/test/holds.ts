@@ -229,7 +229,7 @@ export function broken(pool: Pool): string[] {
     // out later, and one that is refused. Those keep no place, so many refused in a row could leave more than this for
     // a moment; it takes messages of 2 GiB, and the rounds do not refuse so many.
     const store = state.options.shared ? TEXT_BYTES : TENANT_TEXT_BYTES;
-    must(left <= 2 * store, "texts that nothing names wait for the pipe, and more and more of them");
+    must(left <= store, "texts that nothing names wait for the pipe, and more and more of them");
   }
 
   // The pool as a whole.
