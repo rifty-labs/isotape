@@ -175,13 +175,14 @@ impl Snapshot {
     /// Starts from the state once, as a run does, and measures it.
     fn load(&self) -> Result<Needs, String> {
         let array_buffers = Budget::new(usize::MAX);
-        let _pages = pages::Owner::enter(array_buffers.clone());
         let params = v8::CreateParams::default()
             .external_references(ops::external_references())
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
             // SAFETY: the isolate is gone when this function returns, `self` is not.
             .snapshot_blob(unsafe { self.startup_data() });
         let mut isolate = counts::isolate_from_a_state(params);
+        // Only now, as for a run. The buffers come with the context.
+        let _pages = pages::Owner::enter(array_buffers.clone());
         v8::scope!(let scope, &mut isolate);
         let context =
             counts::context_from_a_state(scope).ok_or("V8 cannot load what it stored.")?;
@@ -211,8 +212,8 @@ impl Snapshot {
 }
 
 /// V8 stores a typed array that is out of bounds as if it had no memory. When a program that loaded it makes
-/// the buffer larger again, the array is in bounds, and begins at address 0: the program reads and writes where
-/// it wants. `SerializeJSTypedArray` in V8's `src/snapshot/serializer.cc` and `PostProcessNewJSReceiver` in
+/// the buffer larger again, the array is in bounds, and begins at address 0: the program reads and writes at
+/// addresses it chooses, or crashes there. `SerializeJSTypedArray` in V8's `src/snapshot/serializer.cc` and `PostProcessNewJSReceiver` in
 /// `deserializer.cc`.
 ///
 /// So no buffer that can still change its size gets into a state, whatever its views. Each has pages of its own,

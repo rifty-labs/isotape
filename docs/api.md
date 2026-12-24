@@ -524,7 +524,8 @@ Whole numbers:
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
   for it. When programs have left more than 256 MiB, isotape replaces the process; for the runs in it
-  see [Placement](#placement). Those may leave more before they end, each up to the 256 MiB it may hold.
+  see [Placement](#placement). Those may leave more before they end, each up to what it may hold: 256 MiB, or
+  576 inside one of V8's functions.
 - V8 also holds memory that is not counted. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
@@ -702,7 +703,7 @@ const result = await isotape.run({
   the real one, or V8 would fail. `prepare` finds this and names it.
 - Setup can use resizable `ArrayBuffer`s, 128 at a time, like a program. It cannot leave one: V8 does not store all
   views of them right, and a program could then write outside of the buffer. Create it on first use, or keep
-  `buffer.transferToFixedLength()`.
+  `buffer.transferToFixedLength()`. One that the setup has transferred may stay: it holds nothing any more.
 - **What cannot be kept:** objects of `Intl` such as `new Intl.NumberFormat()`; a `FinalizationRegistry` with an
   object that is gone; timers still waiting; an `import()` of a module that has not finished; a
   resizable `ArrayBuffer`; a changed or deleted `Error.stackTraceLimit`. Do those on first use too. Nor can more than

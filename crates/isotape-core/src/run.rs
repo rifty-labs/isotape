@@ -920,7 +920,8 @@ pub(crate) mod tests {
         }));
     }
 
-    /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone.
+    /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
+    /// one has left: maybe no other comes.
     #[test]
     fn code_that_stays_wears_the_process_out() {
         if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
@@ -928,13 +929,19 @@ pub(crate) mod tests {
         }
         let filled = on_a_thread(|_| {
             let _pages = pages::Owner::enter(Budget::new(0));
-            pages::reserved_for_code(0x50 << 36, 65 << 20);
+            pages::reserved_for_code(0x50 << 36, pages::MOST_CODE_LEFT);
         });
         // Until its thread has let go of everything.
         assert_eq!(filled.iter().count(), 0);
-        let (said, hears) = mpsc::channel();
-        start(Program::new("export default 1"), Line(said)).unwrap();
-        assert_eq!(hears.iter().collect::<Vec<_>>(), ["ended", "worn out"]);
+        let all_said = |code: &str| {
+            let (said, hears) = mpsc::channel();
+            start(Program::new(code), Line(said)).unwrap();
+            hears.iter().collect::<Vec<_>>()
+        };
+        // As much as may be left, and this one leaves nothing.
+        assert_eq!(all_said("export default 1"), ["ended"]);
+        let leaves_some = pages::tests::calls(1500);
+        assert_eq!(all_said(&leaves_some), ["ended", "worn out"]);
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of

@@ -315,7 +315,7 @@ static CODE_LEFT: AtomicUsize = AtomicUsize::new(0);
 
 /// A program that does nothing but fill this needs about a minute of processor time. One that just calls
 /// JavaScript from WebAssembly often leaves less than 1 KiB.
-const MOST_CODE_LEFT: usize = 64 << 20;
+pub(crate) const MOST_CODE_LEFT: usize = 64 << 20;
 
 /// Whether the process has to be replaced for it. Says so once.
 pub(crate) fn too_much_code_left() -> bool {
@@ -403,7 +403,7 @@ pub(crate) fn freed(start: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc;
 
     use isotape_protocol::Violation;
@@ -521,10 +521,10 @@ mod tests {
         }
     }
 
-    /// How much more code is left after a program that calls 50 imports with 100 parameters `times` times each.
-    /// After 1000 times V8 makes code for a call.
-    fn left_by_calls(times: usize) -> usize {
-        let code = format!(
+    /// A program that calls 50 imports with 100 parameters `times` times each. After 1000 times V8 makes code for
+    /// a call, which stays when the program is gone.
+    pub(crate) fn calls(times: usize) -> String {
+        format!(
             "const leb = (n) => n < 128 ? [n] : [n % 128 | 128, ...leb(n >> 7)];
              const cat = (...parts) => parts.flat();
              const section = (id, ...parts) => {{ const body = cat(...parts); return cat([id], leb(body.length), body) }};
@@ -544,10 +544,14 @@ mod tests {
              const m = {{ get f() {{ return new Function(...Array.from({{ length: n++ }}, (_, i) => 'a' + i), '') }} }};
              new WebAssembly.Instance(new WebAssembly.Module(bytes), {{ m }}).exports.f();
              export default 1"
-        );
+        )
+    }
+
+    /// How much more code is left after that program.
+    fn left_by_calls(times: usize) -> usize {
         let before = CODE_LEFT.load(Ordering::Relaxed);
         let (ended, end) = mpsc::channel();
-        let run = crate::start(Program::new(code), Quiet(ended)).unwrap();
+        let run = crate::start(Program::new(calls(times)), Quiet(ended)).unwrap();
         // 0 is a value.
         assert_eq!(end.recv().unwrap()[0], 0);
         drop(run);
