@@ -1,5 +1,5 @@
 import type { Socket } from "node:net";
-import { NOTE_KEPT, NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
+import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
 import { type FromWorker, ProtocolError, Session } from "./protocol/index.ts";
@@ -262,8 +262,8 @@ export class Child implements Asker {
     if (this.#unavailable?.what === "sandbox") {
       return new IsotapeError(
         "ISOTAPE_SANDBOX_UNAVAILABLE",
-        // Whole: what to do comes last in it, and is not the same on every system.
-        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
+        // Whole: what to do comes last in it, and is not the same on every system. The protocol lets it be 8192 characters.
+        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, Infinity)}.`,
       );
     }
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);

@@ -82,7 +82,7 @@ const SYS_SETXATTRAT: c_long = 463;
 const SYS_REMOVEXATTRAT: c_long = 466;
 const SYS_OPEN_TREE_ATTR: c_long = 467;
 const SYS_FILE_SETATTR: c_long = 469;
-/// What the kernel calls so. In the `libc` crate it is 0, because the C library here sets it by itself.
+/// What the kernel calls so. In the `libc` crate it is 0, because on a 64-bit system the kernel sets it by itself.
 const O_LARGEFILE: c_int = 0o100_000;
 
 fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {

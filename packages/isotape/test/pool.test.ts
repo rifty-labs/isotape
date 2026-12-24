@@ -15,7 +15,7 @@ import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
 import { groupOf, isKnown, until, workers } from "./processes.ts";
-import { endAll, type Start, watchStarts } from "./starts.ts";
+import { endAll, living, type Start, watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
@@ -206,12 +206,13 @@ test("a new tenant gets the place of the longest idle process", time, async (t) 
 
 test("a tenant that always has a next run does not keep its process from the others", time, async (t) => {
   const { busy, run } = open(t, { maxProcesses: 1 });
+  const starts = watchStarts(t);
   let done = false;
   let most = 0;
   const chain = async () => {
     while (!done) {
       await busy("a", 30);
-      most = Math.max(most, workers().length);
+      most = Math.max(most, living(starts));
     }
   };
   // Two at a time, so that one always runs when the other ends.

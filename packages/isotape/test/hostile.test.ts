@@ -123,7 +123,7 @@ test("no sandbox, no run", time, async (t) => {
     // All of it: what to do comes last, and it is not the same on every system.
     message:
       "isotape runs no program without its sandbox. The worker process said: " +
-      `seccomp? is missing${", allow it".repeat(50)}.`,
+      `seccomp? is missing${", allow it".repeat(800)}.`,
   });
 });
 

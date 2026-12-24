@@ -6,7 +6,7 @@ import { Isotape, PreparedEnvironment, type PrepareOptions, type RunResult } fro
 import { stateOf } from "../src/environment.ts";
 import { open } from "./open.ts";
 import { hasBegunSetup, until, workers } from "./processes.ts";
-import { watchStarts } from "./starts.ts";
+import { living, watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
 const HANG = "await new Promise((resolve) => setTimeout(resolve, 1e8))";
@@ -242,7 +242,7 @@ test("setups do not wait for runs, and at most `maxProcesses` of them have a pro
     // The third fails: its place goes on to the next all the same.
     const trustedCode = i === 2 ? "throw 1" : `globalThis.x = ${i}`;
     await isotape.prepare({ trustedCode }).catch(() => {});
-    most = Math.max(most, workers().length);
+    most = Math.max(most, living(starts));
     order.push(i);
   });
   assert.equal(starts.length, 4);

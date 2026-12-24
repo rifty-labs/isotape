@@ -1,6 +1,6 @@
 import type { TestContext } from "node:test";
 import { type Asked, type Asker, Starter } from "../src/starter.ts";
-import { signalIfThere, until, workers } from "./processes.ts";
+import { isKnown, signalIfThere, until, workers } from "./processes.ts";
 
 /** A worker the service has asked for. */
 export class Start {
@@ -78,6 +78,14 @@ export function watchStarts(t: TestContext, then: (start: Start) => void = () =>
     }),
   );
   return all;
+}
+
+/**
+ * How many of them the system still knows. For the most there are at once: unlike `workers`, it takes no longer than a
+ * process that has to end first may live on.
+ */
+export function living(starts: readonly Start[]): number {
+  return starts.filter(({ pid }) => pid !== undefined && isKnown(pid)).length;
 }
 
 /**
