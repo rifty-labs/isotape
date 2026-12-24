@@ -30,6 +30,7 @@ pub fn main() -> ExitCode {
             stays,
             inherited,
             neighbours,
+            keeps_nothing,
             environment,
             changed_environment,
             early_thread,
@@ -41,6 +42,7 @@ pub fn main() -> ExitCode {
             every_mach_call,
             catches_faults,
             libraries,
+            time_zone,
             cannot_lock,
             wrong_thread,
             fault,
@@ -59,6 +61,7 @@ pub fn main() -> ExitCode {
             a_question_about_its_rights_does_not_end_it,
             it_cannot_reach_inherited_descriptors,
             the_neighbours_of_a_kept_descriptor_are_closed,
+            it_needs_no_descriptor,
             others_cannot_read_its_environment,
             the_environment_is_gone_from_memory,
             it_leaves_no_core_dump,
@@ -68,6 +71,7 @@ pub fn main() -> ExitCode {
             no_mach_call_is_open_that_is_not_listed_here,
             an_abort_still_looks_like_one,
             what_libraries_do_is_allowed,
+            a_new_time_zone_file_is_nothing_to_it,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
             a_fault_ends_it_even_if_signals_were_blocked,
@@ -133,6 +137,8 @@ unsafe extern "C" {
     fn notify_post(name: *const c_char) -> u32;
     fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
     fn notify_check(token: c_int, came: *mut c_int) -> u32;
+    fn notify_is_valid_token(token: c_int) -> bool;
+    fn tzset();
     fn notify_get_state(token: c_int, state: *mut u64) -> u32;
     fn sandbox_check(process: c_int, act: *const c_char, about: c_int, ...) -> c_int;
     fn bootstrap_look_up(launchd: u32, name: *const c_char, port: *mut u32) -> c_int;
@@ -764,6 +770,17 @@ fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
 }
 
+fn keeps_nothing(_: &[String]) {
+    // SAFETY: nothing here uses a descriptor or the environment from here on.
+    let locked = unsafe { isotape_sandbox::close_inherited(&[]) }.and_then(lock_down);
+    // It has nowhere to say it.
+    std::process::exit(if locked.is_ok() { 0 } else { 3 });
+}
+
+fn it_needs_no_descriptor() {
+    run("keeps_nothing", &[]).assert_ok("");
+}
+
 /// The arguments and, if the kernel lets it, the environment of another process.
 fn arguments_of(process: c_int) -> io::Result<Vec<u8>> {
     let mut what = [libc::CTL_KERN, libc::KERN_PROCARGS2, process];
@@ -1060,8 +1077,8 @@ const SENDTO: u64 = 133;
 /// `abort_with_payload` ends the process that calls it, whatever the profile says.
 const ABORT: u64 = 521;
 
-/// Not made: with a broken lock and as root this test would restart the machine. The profile does not
-/// name it, so it is refused as all calls are that the profile does not name.
+/// Not made: with a broken lock and as root this test would restart the machine. So no test shows that the
+/// lock refuses it. Without root the kernel does.
 const REBOOT: u64 = 55;
 
 static REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -1285,6 +1302,29 @@ fn libraries(_: &[String]) {
 
 fn what_libraries_do_is_allowed() {
     run("libraries", &[]).assert_ok("went on\n");
+}
+
+fn time_zone(args: &[String]) {
+    if args[0] == "closed" {
+        close(&[]);
+    } else {
+        // SAFETY: this process has one thread.
+        unsafe {
+            std::env::set_var("TZ", "UTC");
+            tzset();
+        }
+    }
+    // The C library counts them from 0 or 1.
+    // SAFETY: takes no pointers.
+    let watched = (0..64).filter(|token| unsafe { notify_is_valid_token(*token) });
+    say(&watched.count().to_string());
+}
+
+/// The C library has a zone's file watched, and reads it again when it has changed. Under the lock that would
+/// end the process, with all programs in it, on the day macOS brings new zones.
+fn a_new_time_zone_file_is_nothing_to_it() {
+    run("time_zone", &["free"]).assert_ok("1\n");
+    run("time_zone", &["closed"]).assert_ok("0\n");
 }
 
 // Failing loudly.

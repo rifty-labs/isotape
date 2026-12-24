@@ -770,9 +770,9 @@ network, new programs, reading or signalling other processes. It is weaker in th
   if they are not. It does not try every rule. macOS 15.8 is the oldest version it accepts.
 - It cannot be set up inside another sandbox, for example in an app from the App Store. `run` then
   rejects `ISOTAPE_SANDBOX_UNAVAILABLE`.
-- If a program has broken out of V8 *and* your service dies, the worker process may live on. It still
-  cannot open files or connections, but it can use processor time and memory until you end it. On Linux the
-  kernel ends it.
+- If a program has broken out of V8 *and* your service dies, or the thread of Node its `Isotape` is in ends, the
+  worker process may live on. It still cannot open files or connections, but it can use processor time and
+  memory until you end it. On Linux the kernel ends it.
 - Such a program can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
@@ -801,11 +801,11 @@ export interface CloseOptions {
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
   handed to it go to a new process. Nothing has to be reset.
 - **Your service dies**, or is killed. The operating system then ends the worker processes, programs included. A
-  program cannot prevent that, not even one that broke V8.
+  program cannot prevent that. On Linux not even one that broke V8 can; [on macOS](#macos) such a one may live on.
 - **In a worker thread of Node** an `Isotape` works too. Its worker processes belong to that thread: when the thread
-  ends, they are ended with everything in them, also while the rest of your service goes on. So always `await` its
-  `close` before the thread ends: that lets its runs finish, and without it the system keeps an entry of each ended
-  process until your service ends.
+  ends, they are ended with everything in them, also while the rest of your service goes on; [on macOS](#macos) with
+  the same exception. So always `await` its `close` before the thread ends: that lets its runs finish, and without it
+  the system keeps an entry of each ended process until your service ends.
 - **Ctrl+C in a terminal** goes to your service only, so that it can still `close` in peace.
 
 ```ts
