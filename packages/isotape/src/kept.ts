@@ -48,16 +48,22 @@ export class Keeper {
   readonly #directory: string;
   readonly #worker: string;
   readonly #mostBytes: number;
-  #hashed: { readonly worker: string; readonly build: Promise<string> } | undefined;
+  #hashed: { readonly worker: string; readonly build: Promise<string | undefined> } | undefined;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   #hasWarned = false;
+  #isCancelled = false;
 
   /** `directory` is absolute, `worker` the program file that makes and loads the states. */
   constructor(directory: string, worker: string, mostBytes = MOST_BYTES) {
     this.#directory = directory;
     this.#worker = worker;
     this.#mostBytes = mostBytes;
+  }
+
+  /** Begins nothing more that takes long: no file, and no look at the whole program of the worker. */
+  cancel(): void {
+    this.#isCancelled = true;
   }
 
   /** What is kept of this setup. Or else what `setUp` gives, which is kept from then on. */
@@ -81,8 +87,8 @@ export class Keeper {
     const prepared = await settingUp;
     try {
       const build = await hashing;
-      // Asked last. If somebody has installed another one, nobody knows which of the two made the state or was hashed.
-      if ((await this.#lookAtWorker()) === worker) {
+      // Asked last. If somebody has installed another one, nobody knows which of the two made the state.
+      if (build !== undefined && (await this.#lookAtWorker()) === worker) {
         await this.#write(directory, file, { key, build, worker, output: prepared.output }, prepared.bytes);
       }
     } catch (error) {
@@ -95,7 +101,7 @@ export class Keeper {
     try {
       const found = await read(file);
       if (found === undefined || found.head.key !== key) return undefined;
-      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
+      if (found.head.worker !== worker && (this.#isCancelled || found.head.build !== (await this.#build(worker)))) return undefined;
       return { bytes: found.state, output: found.head.output };
     } catch (error) {
       // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
@@ -113,17 +119,15 @@ export class Keeper {
     }
   }
 
-  /**
-   * The hash of the program file that `worker` stands for. If it was replaced meanwhile this is of the other, or of a part
-   * of each. That does no harm in `#find`: a state of the other is right for the workers that start from now on.
-   */
-  #build(worker: string): Promise<string> {
+  /** The hash of the program file that `worker` stands for. Undefined if it is not there any more. */
+  #build(worker: string): Promise<string | undefined> {
     if (this.#hashed?.worker !== worker) {
       // It stays, and the caller's context must not.
-      const hashed = (this.#hashed = { worker, build: inNoContext(() => hashOf(this.#worker)) });
-      hashed.build.catch(() => {
+      const hashed = (this.#hashed = { worker, build: inNoContext(() => hashOf(this.#worker, worker)) });
+      const forget = () => {
         if (this.#hashed === hashed) this.#hashed = undefined;
-      });
+      };
+      hashed.build.then((build) => build ?? forget(), forget);
     }
     return this.#hashed.build;
   }
@@ -133,6 +137,7 @@ export class Keeper {
     // `#lastWrite` stays, and the caller's context must not.
     return inNoContext(() => {
       const written = this.#lastWrite.then(async () => {
+        if (this.#isCancelled) return;
         const text = Buffer.from(JSON.stringify(head));
         // Before, so that services which are killed while they write do not leave more and more.
         await this.#makeRoom(directory, HEAD + text.length + state.length);
@@ -178,9 +183,8 @@ async function read(path: string): Promise<{ readonly head: Head; readonly state
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
-    const { uid, mode, size } = info;
-    if (!info.isFile() || uid !== process.geteuid!() || (mode & 0o077) !== 0) return undefined;
-    if (size > MOST_FILE_BYTES) return undefined;
+    const { size } = info;
+    if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
     // What is checked are the bytes in memory, which V8 gets. The file may change.
     const bytes = Buffer.allocUnsafeSlow(size);
     const hash = createHash("sha256");
@@ -213,6 +217,15 @@ async function write(path: string, text: Buffer, state: Uint8Array): Promise<voi
   const file = await open(unfinished, "wx", 0o600);
   try {
     try {
+      const info = await file.stat();
+      if (!isPrivate(info)) {
+        // `read` would not take it, at any start.
+        const mode = (info.mode & 0o7777).toString(8);
+        throw new Error(
+          `A file that isotape makes there has the mode ${mode}, and belongs to the user ${info.uid}. It has to have the mode 600 and ` +
+            `belong to ${process.geteuid!()}. If the file system takes both from its mount, mount it that way, or take another one.`,
+        );
+      }
       await file.writeFile(start);
       await file.writeFile(text);
       for (let at = 0; at < state.length; at += PIECE) {
@@ -231,7 +244,13 @@ async function write(path: string, text: Buffer, state: Uint8Array): Promise<voi
   }
 }
 
-async function hashOf(path: string): Promise<string> {
+/** Nobody else could have written or read it. */
+function isPrivate({ uid, mode }: Stats): boolean {
+  return uid === process.geteuid!() && (mode & 0o077) === 0;
+}
+
+/** Undefined if the file is not the one that `identity` stands for, or was written to meanwhile. */
+async function hashOf(path: string, identity: string): Promise<string | undefined> {
   const file = await open(path);
   try {
     const hash = createHash("sha256");
@@ -241,6 +260,8 @@ async function hashOf(path: string): Promise<string> {
       if (bytesRead === 0) break;
       hash.update(piece.subarray(0, bytesRead));
     }
+    // Of the file that was read. The path may lead to another one by now, and back again later.
+    if (identityOf(await file.stat({ bigint: true })) !== identity) return undefined;
     return hash.digest("hex");
   } finally {
     await file.close();

@@ -620,6 +620,79 @@ test("what the caller of a prepare has in its context is not kept, in both ways 
   }
 });
 
+test("a worker that was replaced and came back is not taken for the other one", async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  rmSync(program);
+  const [one, two] = ["one", "two"].map((name) => {
+    writeFileSync(join(at, name), `build ${name} of the worker`);
+    return () => {
+      rmSync(program, { force: true });
+      symlinkSync(name, program);
+    };
+  }) as [() => void, () => void];
+  one();
+  const service = start();
+  assert.equal(await get({}, two, service), "set up");
+  assert.deepEqual(readdirSync(directory), []);
+  one();
+  assert.equal(await get({}, () => {}, service), "set up");
+  assert.equal(await get(), "kept");
+  two();
+  assert.equal(await get(), "set up");
+});
+
+test("where every file has the mode of the mount, a warning says that nothing is kept", async (t) => {
+  const { directory, get } = keeper(t);
+  const { open } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (!String(path).startsWith(directory)) return handle;
+    const stat = handle.stat.bind(handle);
+    return Object.assign(handle, { stat: async () => Object.assign(await stat(), { mode: 0o100755 }) });
+  });
+  const warnings = await warningsOf(async () => assert.equal(await get(), "set up"));
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+  assert.match(warnings[0]!.message, /has the mode 755, .* mode 600/);
+  assert.deepEqual(readdirSync(directory), []);
+});
+
+test("a service that is told to end writes no file that it has not begun, and reads no program of the worker", async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  const service = start();
+  const [begun, goOn] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const { open } = files;
+  const opened: string[] = [];
+  replaceInFiles(t, "open", async (path, ...more) => {
+    opened.push(String(path));
+    if (String(path).endsWith(".new")) {
+      begun.resolve();
+      await goOn.promise;
+    }
+    return open(path, ...more);
+  });
+  const one = get({ trustedCode: "one" }, () => {}, service);
+  await begun.promise;
+  const two = get({ trustedCode: "two" }, () => {}, service);
+  service.cancel();
+  goOn.resolve();
+  assert.deepEqual(await Promise.all([one, two]), ["set up", "set up"]);
+  assert.equal(opened.filter((path) => path.endsWith(".new")).length, 1);
+  fileIn(directory);
+  // With a file, and the worker as in a new container.
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  opened.length = 0;
+  const next = start();
+  next.cancel();
+  // As the pool does it then.
+  const closed = () => {
+    throw new Error("closed");
+  };
+  await assert.rejects(next.get(readPrepareOptions({ trustedCode: "one" }), closed), /closed/);
+  assert.equal(opened.length, 1);
+  assert.ok(!opened.includes(program));
+});
+
 test("a file that cannot be written does not keep the service from writing the next one", async (t) => {
   const { directory, start, get } = keeper(t);
   await get();
@@ -666,6 +739,7 @@ test("close waits for a prepare that looks for its file, or ends it", time, asyn
     fileIn(cacheDirectory);
   }
   const starts = watchStarts(t);
+  const cancel = t.mock.method(Keeper.prototype, "cancel");
   for (const one of [options, { trustedCode: "globalThis.x = 2" }]) {
     const hasty = new Isotape({ cacheDirectory });
     const cut = assert.rejects(hasty.prepare(one), { code: "ISOTAPE_CLOSED" });
@@ -673,6 +747,7 @@ test("close waits for a prepare that looks for its file, or ends it", time, asyn
     await cut;
   }
   assert.equal(starts.length, 0);
+  assert.equal(cancel.mock.callCount(), 2);
   fileIn(cacheDirectory);
 });
 

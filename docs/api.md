@@ -959,10 +959,11 @@ const result = await isotape.run({
   - one above it, or a link, belongs to someone who is neither this user nor root, or if others can write to one above it.
     They could put another directory in its place. The sticky bit prevents that, so below `/tmp` is fine.
 
-  The message names the directory and what to do. Often it is `chmod go-w`: some systems, such as Ubuntu, let the group write to
-  every directory a user makes. A volume in Kubernetes often belongs to root and is open to all: mount it with an owner and mode
-  that fit, or change them in an init container. If others could write there until now, first delete the `.state` files in the
-  directory: isotape cannot tell whether they are its own.
+  The message names the directory and what to do. Often it is `chmod go-w`: some systems, such as Ubuntu, let the group write
+  to every directory a user makes. A volume in Kubernetes often belongs to root and is open to all: mount it with an owner and
+  mode that fit, or change them in an init container. A network file system may give every file the mode of its mount: files
+  need 600. If others could write there until now, first delete the `.state` files in the directory: isotape cannot tell
+  whether they are its own.
 - **What isotape does not see:** access lists of macOS (`ls -le`) and of network file systems, and who else can write to the disk
   by another way, such as another machine that has mounted it, or another container with the same user number.
 - **Programs cannot get there.** The file is written by your service, with what the process of the setup gave, and no program
@@ -978,11 +979,11 @@ const result = await isotape.run({
   into one, delete all files with `.state` in their names.
 - **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the setup
   runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets any of it.
-- **What it takes.** `prepare` resolves when the file is written. The first start is a little slower for that. Later ones
-  read the file and hash it. If the worker's program file is not the very file that made the state, but a copy, as in a new
-  container or after a new installation, isotape also hashes that, 50 MB, once for each `Isotape`. It does so at every start until
-  the state is made again: delete the files if you want to be rid of it. The hashing runs on the thread of your service, 1 MiB at
-  a time.
+- **What it takes.** `prepare` resolves when the file is written. An `Isotape` writes one at a time, so that can be after
+  others. The first start is a little slower for that. Later ones read the file and hash it. If the worker's program file is
+  not the very file that made the state, but a copy, as in a new container or after a new installation, isotape also hashes
+  that, 50 MB, once for each `Isotape`. It does so at every start until the state is made again: delete the files if you want
+  to be rid of it. The hashing runs on the thread of your service, 1 MiB at a time.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it deletes those
   that were not used for the longest time, also what a service has left that was killed while it wrote. A file is a little larger
   than its state, at most about 2 GiB. You may delete files at any time. Several services of the same user can share a directory.

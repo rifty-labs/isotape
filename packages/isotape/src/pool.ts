@@ -156,6 +156,7 @@ export class Pool implements Owner, HeldOwner {
     this.#closing ??= closing;
     if (cancelRuns) {
       this.#isCancelled = true;
+      this.#keeper?.cancel();
       this.#ask(() => {
         for (const run of [...this.#runs]) this.#cancel(run);
         for (const setup of this.#setups) setup.cancel();
