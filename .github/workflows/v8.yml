@@ -1,0 +1,135 @@
+# Builds the V8 of packages/packaging/v8/source.env, everything twice on machines of its own, and compares the two. Started
+# by hand on `main`, it also puts the result into a release of this repository that nobody can change afterwards.
+# docs/v8-bump.md says when and why.
+#
+# It never runs for a pull request from outside: only who may push here can start it.
+name: V8
+
+on:
+  workflow_dispatch:
+  # So that a change of the build is tried before it is merged. Nothing is released then.
+  push:
+    branches-ignore: [main]
+    paths:
+      - ".github/workflows/v8.yml"
+      - "packages/packaging/v8/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v8-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+# No job here takes anything from a cache.
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each build has its twin on another machine.
+        twin: [a, b]
+        build:
+          # 22.04 as in rusty_v8: with a newer glibc the archive would ask for newer symbols.
+          - { system: linux, kind: ptrcomp, runner: ubuntu-22.04 }
+          # Only for our tests and the bench.
+          - { system: linux, kind: plain, runner: ubuntu-22.04 }
+          - { system: macos, kind: ptrcomp, runner: macos-15 }
+    name: ${{ matrix.build.system }}, ${{ matrix.build.kind }}, ${{ matrix.twin }}
+    runs-on: ${{ matrix.build.runner }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # V8's scripts ask for it, though this build uses none of it.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -qy libglib2.0-dev > /dev/null
+      - run: packages/packaging/v8/build.sh ${{ matrix.build.kind }} out "$RUNNER_TEMP/v8"
+      - run: ls -l out && shasum -a 256 out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v8-${{ matrix.build.system }}-${{ matrix.build.kind }}-${{ matrix.twin }}
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+
+  # The files of the release. Whoever has changed one machine has changed one twin.
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.files.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: built
+      - id: files
+        run: packages/packaging/v8/release-files.sh built release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          compression-level: 0
+
+  # The one job that may write. It runs nothing that was built or checked out.
+  release:
+    needs: compare
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # The release.
+      id-token: write # For the attestation: GitHub signs that this workflow made the files, and from which commit.
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.compare.outputs.tag }}
+    steps:
+      - name: A release is never made twice
+        run: |
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -qxF "refs/tags/$TAG" <<< "$tags"; then
+            echo "::error::There is a tag $TAG already. Another build of the same V8 needs another TAG in source.env."
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - run: cd release && sha256sum --check --strict SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      # A draft first: after it is published GitHub takes no more files, and changes none.
+      - run: |
+          cat > notes.md <<'TEXT'
+          The V8 that isotape is built with. **This is no release of isotape**, and nothing here is meant for others to use.
+
+          V8's own sources and four small patches of Deno, none of ours, built by `.github/workflows/v8.yml` at the commit of
+          this tag. Everything was built twice, on two machines, with the same bytes as the result. The files `sources_….txt`
+          name the commit of each library. Who made a file, and from what: `gh attestation verify <file> -R rifty-labs/isotape`.
+          More in `docs/v8-bump.md`.
+          TEXT
+          gh release create "$TAG" release/* --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "V8 ${TAG#v8-}, for building isotape" --notes-file notes.md
+          gh release edit "$TAG" --draft=false
+      - name: What is there now is what was built, and nobody can change it
+        run: |
+          there=$(gh api "repos/$GH_REPO/releases/tags/$TAG")
+          diff <(jq -r '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' <<< "$there" | sort) <(cd release && sha256sum -- * | sort)
+          jq -e .immutable <<< "$there" || {
+            echo "::error::GitHub would let somebody change this release. Switch on immutable releases in the settings of the repository, delete this release, and use another TAG."
+            exit 1
+          }
