@@ -770,7 +770,9 @@ mod tests {
             unsafe { objects.take(id, &ToWorker::Text(Str::OneByte(&text)), &text) }.unwrap();
         }
         // The name of the module, and `undefined`.
-        let body = Arc::new(vec![b'x', 0]);
+        let mut body = vec![b'x', 0];
+        let bytes = body.as_mut_ptr();
+        let body = Arc::new(body);
         let start = Start {
             tenant: 1,
             environment: None,
@@ -792,7 +794,9 @@ mod tests {
         let before = used();
         for used_so_far in [0, 0, 2, 4] {
             let (sender, end) = mpsc::channel();
-            isotape_core::start(program(&body, &start, &objects), End(sender)).unwrap();
+            // SAFETY: `bytes` is of this body, and so short a message is only read.
+            let program = unsafe { program(&body, bytes, &start, &objects) };
+            isotape_core::start(program, End(sender)).unwrap();
             // The value 1.
             assert_eq!(end.recv().unwrap()[..3], [0, 4, 2]);
             // Nothing of the run is left.
