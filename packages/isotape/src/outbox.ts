@@ -19,9 +19,9 @@ interface Entry extends Outgoing {
 
 const SHARED_BYTES = 64 * 1024;
 /**
- * So much memory the pipe may keep. What it was given keeps the whole buffer it lies in, and the small messages to all
- * processes share buffers of 64 KiB: a few bytes in each would keep thousands of them, if a process stops reading. What
- * the pipe is not given waits here, where whoever sent it counts it.
+ * So much memory the pipe may keep for small messages. What it was given keeps the whole buffer it lies in, and the small
+ * messages to all processes share buffers of 64 KiB: a few bytes in each would keep thousands of them, if a process stops
+ * reading. What the pipe is not given waits here, where whoever sent it counts it.
  */
 const MOST_KEPT = 16 * SHARED_BYTES;
 
@@ -36,7 +36,7 @@ export class Outbox {
   #scheduled = false;
   #closed = false;
   #writing = false;
-  /** Bytes of the buffers the pipe may still keep. One counts again if others came between, or in a later write. */
+  /** Bytes of the buffers the pipe may still keep. One counts again if two others came between, or in a later write. */
   #kept = 0;
   /** Since when the pipe has taken nothing, in the time of `performance.now()`. */
   fullSince: number | undefined;
@@ -118,15 +118,19 @@ export class Outbox {
     if (this.#closed || pipe === undefined) return;
     this.#writing = true;
     if (pipe.writableLength === 0) this.#kept = 0;
-    let buffer: ArrayBufferLike | undefined;
+    // Two, because an input can lie in another buffer than what goes in front of it, and many such take turns.
+    let last: ArrayBufferLike | undefined;
+    let before: ArrayBufferLike | undefined;
     pipe.cork();
     while (this.#turns.length > 0 && !pipe.writableNeedDrain && this.#kept < MOST_KEPT) {
       const entry = this.#turns.shift()!;
       const frame = entry.frames[entry.next++]!;
       for (let i = 0; i < frame.length; i++) {
         const piece = frame[i]!;
-        if (piece.buffer !== buffer) {
-          buffer = piece.buffer;
+        const { buffer } = piece;
+        if (buffer !== last && buffer !== before) {
+          before = last;
+          last = buffer;
           // A larger one is of one message, and was kept for that while it waited here.
           this.#kept += Math.min(buffer.byteLength, SHARED_BYTES);
         }

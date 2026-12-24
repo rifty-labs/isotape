@@ -191,24 +191,45 @@ test("the same when they are sent one by one", { timeout: 20_000 }, async () => 
     await go();
   }
   assert.equal(pipe.writableLength, 16);
-  while (taken.flat().length < 200) await take();
+  for (let i = 0; i < 13; i++) await take();
   assert.deepEqual(taken.flat(), Array.from({ length: 200 }, (_, i) => i));
 });
 
+test("it goes on also when the second piece of a frame is the one too many", { timeout: 20_000 }, async () => {
+  const { outbox, taken, go, take } = slow();
+  const piece = (value: number) => (another(), byte(value)[0]![0]!);
+  for (let i = 0; i < 20; i++) outbox.send([[piece(i), piece(i)]], []);
+  await go();
+  for (let i = 0; i < 3; i++) await take();
+  assert.deepEqual(taken.map(({ length }) => length), [16, 16, 8]);
+  assert.equal(outbox.fullSince, undefined);
+});
+
+test("messages whose pieces lie in the same two buffers by turns are one write", { timeout: 20_000 }, async () => {
+  const { outbox, taken, go } = slow();
+  // As when runs waited for a process: their inputs were written long before what goes in front of them.
+  const inputs = Array.from({ length: 100 }, (_, i) => byte(i)[0]![0]!);
+  another();
+  for (const input of inputs) outbox.send([[byte(0)[0]![0]!, input]], []);
+  await go();
+  assert.deepEqual(taken.map(({ length }) => length), [200]);
+  assert.equal(outbox.fullSince, undefined);
+});
+
 test("small messages that share a buffer are still one write, and none is copied", { timeout: 20_000 }, async (t) => {
-  const { pipe, outbox, go } = slow();
+  const { pipe, outbox, taken, go } = slow();
   const given = t.mock.method(pipe, "write");
   another();
   const frames = Array.from({ length: 1000 }, (_, i) => byte(i % 256));
   for (const frame of frames) outbox.send(frame, []);
   await go();
-  assert.equal(pipe.writableLength, 1000);
+  assert.deepEqual(taken.map(({ length }) => length), [1000]);
   assert.ok(given.mock.calls.every(({ arguments: [piece] }, i) => piece === frames[i]![0]![0]));
   assert.equal(outbox.fullSince, undefined);
 });
 
 test("the end of a large message goes in one write with what follows", { timeout: 20_000 }, async () => {
-  const { pipe, outbox, go, take } = slow();
+  const { outbox, taken, go, take } = slow();
   // Its buffer is larger than all that small messages may keep.
   const [first, second] = message(1, 1, 2);
   const large = Buffer.alloc(2 << 20);
@@ -216,6 +237,6 @@ test("the end of a large message goes in one write with what follows", { timeout
   await go();
   for (let i = 0; i < 5; i++) outbox.send(byte(i), []);
   await take();
-  assert.equal(pipe.writableLength, 12 + 10 + 5);
+  assert.deepEqual(taken.map(({ length }) => length), [2, 2 + 5]);
   assert.equal(outbox.fullSince, undefined);
 });
