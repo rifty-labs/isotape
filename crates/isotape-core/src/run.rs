@@ -991,6 +991,14 @@ mod tests {
         hears
     }
 
+    /// The thread that reports lets go of the run when it has said everything. The lost one keeps two for
+    /// ever: its own and that for V8's handlers.
+    fn wait_for_the_report(ours: &Arc<Running>) {
+        while Arc::strong_count(ours) > 3 {
+            std::thread::yield_now();
+        }
+    }
+
     /// The isolate is taken down after the end was reported, and V8 may fail there too. No program is
     /// known that makes it, so the test does it in its place.
     #[test]
@@ -1011,11 +1019,7 @@ mod tests {
         .unwrap();
         assert_eq!(hears.recv(), Ok("ended"));
         assert_eq!(hears.recv(), Ok("leaving"));
-        // The thread that reports lets go of the run when it has said everything. The lost one keeps two
-        // for ever: its own and that for V8's handlers.
-        while Arc::strong_count(&ours) > 3 {
-            std::thread::yield_now();
-        }
+        wait_for_the_report(&ours);
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
@@ -1272,7 +1276,9 @@ mod tests {
         }
         let process = Process::new();
         let (go_on, waits) = mpsc::channel();
+        let (hand_over, ours) = mpsc::channel();
         let hears = on_a_thread(move |running| {
+            hand_over.send(running.clone()).unwrap();
             let _owner = malloc::Owner::enter(running.control.memory.clone());
             take(400 << 20);
             running.control.stop(Stop::Cancelled);
@@ -1287,6 +1293,7 @@ mod tests {
         go_on.send(()).unwrap();
         assert_eq!(hears.recv(), Ok("leaving"));
         process.says(Said::Ended("next", NOT_BEGUN));
+        wait_for_the_report(&ours.recv().unwrap());
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 

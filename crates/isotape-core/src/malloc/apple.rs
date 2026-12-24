@@ -1,4 +1,4 @@
-//! What PartitionAlloc names of Apple's frameworks. We bring it, so that no framework is loaded.
+//! For the worker: what PartitionAlloc names of Apple's frameworks. We bring it, so that none is loaded.
 //!
 //! Loading them is not for free: before `main` they connect to services of the system. The sandbox gives
 //! such rights back at the start, and one that ends by itself just then made the worker refuse to run.
@@ -13,19 +13,22 @@
 use std::ffi::c_void;
 use std::ptr;
 
+type Reference = *const c_void;
+
 /// "There is no answer."
-// SAFETY: nothing else in the worker has this name, as nothing else uses Apple's frameworks.
+// SAFETY: whoever turns the feature on promises that nothing else in the program uses these names. The
+// libraries of the system are bound to the real ones.
 #[unsafe(no_mangle)]
-extern "C" fn SecTaskCreateFromSelf(_allocator: *const c_void) -> *const c_void {
+extern "C" fn SecTaskCreateFromSelf(_allocator: Reference) -> Reference {
     ptr::null()
 }
 
 /// Asked only about an answer to the first.
 macro_rules! never_called {
-    ($($name:ident)*) => {$(
+    ($($name:ident($($argument:ty),*) $(-> $result:ty)?;)*) => {$(
         // SAFETY: as above.
         #[unsafe(no_mangle)]
-        extern "C" fn $name() {
+        extern "C" fn $name($(_: $argument),*) $(-> $result)? {
             // It may be inside `malloc`, so this takes no memory.
             let text = concat!("isotape: V8 has called ", stringify!($name), ", which is not there\n");
             // SAFETY: the pointer and the length describe `text`.
@@ -36,11 +39,11 @@ macro_rules! never_called {
 }
 
 never_called! {
-    SecTaskGetCodeSignStatus
-    SecTaskCopyValueForEntitlement
-    CFGetTypeID
-    CFBooleanGetTypeID
-    CFRelease
+    SecTaskGetCodeSignStatus(Reference) -> u32;
+    SecTaskCopyValueForEntitlement(Reference, Reference, *mut Reference) -> Reference;
+    CFGetTypeID(Reference) -> usize;
+    CFBooleanGetTypeID() -> usize;
+    CFRelease(Reference);
 }
 
 /// Null in the framework too.

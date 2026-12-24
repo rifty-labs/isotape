@@ -499,14 +499,16 @@ Whole numbers:
   1000 more than is allowed. Split such a function. Large JSON is another: one array of more than about 8
   million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one `JSON.stringify`,
   passes the bound, because V8 holds a list twice while it grows. Do it in parts.
-- **The programs in one process share a bound too**, 2 GiB of working memory, without those that were told to
-  stop already. Past it, programs end with
-  `'memory'` until the others fit: those of the tenant who holds the most at that moment, the largest first,
-  whoever took the last of it. In the default placement all programs of a process are one tenant's.
+- **The programs in one process share a bound too**, 2 GiB of working memory. What a program still holds after
+  it was told to stop is left out. Past the bound, programs end with `'memory'` until the others fit: those of
+  the tenant who holds the most at that moment, the largest first, whoever took the last of it. In the default
+  placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
-  bound, and one of the eight ends. A program that has to end for this and still asks for memory when all
-  hold more than 3 GiB (64 MiB more if it asks for small pieces) cannot go on, and the process ends as above.
+  bound, and one of the eight ends.
+- **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
+  as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
+  why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.

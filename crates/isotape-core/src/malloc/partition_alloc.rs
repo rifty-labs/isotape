@@ -12,9 +12,17 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use super::{Account, MIB, Owner, admit, allocated, freed};
 
-#[cfg(target_os = "macos")]
+// What PartitionAlloc calls on macOS.
+#[cfg(all(target_os = "macos", feature = "without-apple-frameworks"))]
 #[path = "apple.rs"]
 mod apple;
+#[cfg(all(target_os = "macos", not(feature = "without-apple-frameworks")))]
+mod apple {
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {}
+}
 
 type Context = *const c_void;
 type Token = usize;

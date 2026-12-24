@@ -27,7 +27,8 @@ path = "src/unlocked.rs"
 required-features = ["unlocked-for-tests"]
 
 [dependencies]
-isotape-core.workspace = true
+# The sandbox has to give back every connection to the system that a framework makes before `main`.
+isotape-core = { workspace = true, features = ["without-apple-frameworks"] }
 isotape-protocol.workspace = true
 isotape-sandbox.workspace = true
 libc = "0.2"
