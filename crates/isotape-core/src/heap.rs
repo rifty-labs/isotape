@@ -20,7 +20,7 @@
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
 //! | An isolate is made that no run waits for | [`Room::ahead`]: nobody's, and only if there is room beside all shares. |
 //! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. It does so only with pages for small objects: `--no-large-page-pool` in [`V8_FLAGS`](crate::V8_FLAGS). |
-//! | V8 comes to its own limit | It has none for the one request it is at, and that is counted here: see [`Share::lift`]. A program that is stopped may pass its limit by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. If it goes on and leaves the others too little, its thread is lost: [`Share::goes_on_taking`]. |
+//! | V8 comes to its own limit | It has none for the one request it is at, and that is counted here: see [`Share::lift`]. A program that is stopped may pass its limit by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. One that has more than its share and leaves the others too little is stopped, also in the middle of a long call, and if it goes on its thread is lost: [`Share::takes_from_others`]. |
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
