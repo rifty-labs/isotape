@@ -4,11 +4,12 @@ name: macOS, npm package
 
 on:
   pull_request:
-    paths:
+    paths: &paths
       - "packages/**"
       - "crates/**"
       - "package.json"
       - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
       - ".cargo/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -17,6 +18,7 @@ on:
       - "!**/*.md"
   push:
     branches: [main]
+    paths: *paths
 
 permissions:
   contents: read
@@ -41,19 +43,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Only reads what macos.yml keeps.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: macos-15-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml') }}
-          restore-keys: macos-15-
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
       - run: rustup toolchain install
+      # No cache: to fetch the one of macos.yml takes as long as this.
       - run: cargo build --locked -p isotape-worker
       - run: pnpm install --frozen-lockfile
       # ci.yml checks the types.
