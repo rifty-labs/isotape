@@ -230,6 +230,178 @@ unsafe extern "C" {
     fn insert_dispatch(dispatch: *mut Dispatch);
 }
 
+/// PartitionAlloc's cache for each thread, which V8's archive has and does not use. Without it every `malloc` and `free`
+/// of the process takes one lock, and two programs that allocate much cost several times the processor time
+/// each: <https://github.com/rifty-labs/isotape/issues/227>.
+///
+/// A thread keeps small blocks it has freed, up to 512 bytes each and 176 KiB together, and gives them back when it ends.
+/// They are on nobody's account then, as all that is freed: our hooks sit in front of this and see every block.
+mod thread_cache {
+    use std::ffi::c_void;
+
+    // We hand over a struct of PartitionAlloc's by value, and the linker does not see what is in it. With another
+    // one it would read other bytes than we wrote.
+    const _: () = assert!(
+        v8::MAJOR_VERSION == 15 && v8::MINOR_VERSION == 8,
+        "another V8: compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, then change this number"
+    );
+
+    /// `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Quarantine {
+        capacity: usize,
+        leak_on_destruction: bool,
+        enable: bool,
+        zap: bool,
+        purge_by_task: bool,
+        pause_between_tasks: bool,
+        exclude_non_ipc_tasks: bool,
+        largest: usize,
+        headroom_percent: usize,
+        name: [u8; 32],
+    }
+
+    const NO_QUARANTINE: Quarantine = Quarantine {
+        capacity: 0,
+        leak_on_destruction: false,
+        enable: false,
+        zap: false,
+        purge_by_task: false,
+        pause_between_tasks: false,
+        exclude_non_ipc_tasks: false,
+        largest: 0,
+        headroom_percent: 0,
+        name: [0; 32],
+    };
+
+    /// `TagViolationReportingMode::kUndefined` in `tagging.h`.
+    const NO_TAGS: i32 = 0;
+    /// `BucketDistribution::kNeutral` in `allocator_shim.h`: the sizes of blocks that it has without us.
+    const NEUTRAL: u8 = 0;
+
+    /// `ThreadCacheStats` in `partition_stats.h`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(in super::super) struct Stats {
+        pub(in super::super) allocated: u64,
+        pub(in super::super) allocated_from_cache: u64,
+        not_from_cache: u64,
+        not_as_empty: u64,
+        not_as_too_large: u64,
+        freed: u64,
+        pub(in super::super) freed_to_cache: u64,
+        freed_as_too_large: u64,
+        /// How often it took blocks from all, several at once.
+        pub(in super::super) filled: u64,
+        /// Bytes it keeps.
+        pub(in super::super) keeps: u32,
+        own_size: u32,
+    }
+
+    /// PartitionAlloc clears the whole struct first. In a build for its developers there is more at the end.
+    #[repr(C)]
+    struct AnyStats {
+        stats: Stats,
+        more: [u64; 512],
+    }
+
+    unsafe extern "C" {
+        /// `allocator_shim::ConfigurePartitions`, in `allocator_shim.h`.
+        #[link_name = "_ZN14allocator_shim19ConfigurePartitionsEN15partition_alloc8internal4base11StrongAliasINS_12EnableBrpTagEbEEmNS3_INS_22EnableMemoryTaggingTagEbEENS0_25TagViolationReportingModeENS_18BucketDistributionENS1_29SchedulerLoopQuarantineConfigESA_SA_NS3_INS_28EventuallyZeroFreedMemoryTagEbEENS3_INS_33EnableTighterAlignedAllocBoundTagEbEE"]
+        fn configure(
+            count_references: bool,
+            more_for_references: usize,
+            tag: bool,
+            tags: i32,
+            distribution: u8,
+            quarantine: Quarantine,
+            quarantine_of_thread: Quarantine,
+            quarantine_of_sanitized: Quarantine,
+            zero_what_is_freed: bool,
+            tighter_aligned: bool,
+        );
+        /// `allocator_shim::internal::PartitionAllocMalloc::Allocator(size_t)`
+        #[link_name = "_ZN14allocator_shim8internal20PartitionAllocMalloc9AllocatorEm"]
+        fn root(index: usize) -> *mut c_void;
+        /// `partition_alloc::PartitionRoot::EnableThreadCacheIfSupported()`
+        #[link_name = "_ZN15partition_alloc13PartitionRoot28EnableThreadCacheIfSupportedEv"]
+        fn enable(root: *mut c_void);
+        /// `partition_alloc::internal::ThreadCacheRegistry::Instance()`
+        #[link_name = "_ZN15partition_alloc8internal19ThreadCacheRegistry8InstanceEv"]
+        fn registry() -> *mut c_void;
+        /// `partition_alloc::internal::ThreadCacheRegistry::DumpStats(bool, ThreadCacheStats*, size_t)`
+        #[link_name = "_ZN15partition_alloc8internal19ThreadCacheRegistry9DumpStatsEbPNS_16ThreadCacheStatsEm"]
+        fn read_stats(
+            registry: *mut c_void,
+            only_this_thread: bool,
+            stats: *mut AnyStats,
+            index: usize,
+        );
+    }
+
+    /// Once per process. Other threads may allocate meanwhile.
+    pub(super) fn switch_on() {
+        // `EnableThreadCacheIfSupported` alone ends the process: the partition that is there from the start has no place for
+        // a cache. This makes another one, as Chrome does, that has. A block goes back to the one it came from.
+        //
+        // SAFETY: the arguments are those of the declaration, which the version above pins. Everything is as in the
+        // partition from the start, references included: they are how a block that is freed twice ends the process.
+        // Nobody else calls this in our process; a second call would end it.
+        unsafe {
+            configure(
+                true,
+                0,
+                false,
+                NO_TAGS,
+                NEUTRAL,
+                NO_QUARANTINE,
+                NO_QUARANTINE,
+                NO_QUARANTINE,
+                false,
+                false,
+            );
+            enable(root(0));
+        }
+    }
+
+    /// What the cache of this thread has done.
+    pub(in super::super) fn stats() -> Stats {
+        let mut stats = AnyStats {
+            stats: Stats::default(),
+            more: [0; 512],
+        };
+        // SAFETY: writes the struct, which is no longer than ours.
+        unsafe { read_stats(registry(), true, &mut stats, 0) };
+        stats.stats
+    }
+
+    /// Whether this thread has one that works.
+    pub(super) fn works() -> bool {
+        let before = stats();
+        for _ in 0..2 {
+            // SAFETY: plain use of the C functions.
+            unsafe { libc::free(std::hint::black_box(libc::malloc(100))) };
+        }
+        let after = stats();
+        // The second block came from there at the latest.
+        after.allocated_from_cache > before.allocated_from_cache
+            && after.freed_to_cache >= before.freed_to_cache + 2
+    }
+}
+
+/// Whether threads have caches of their own. After [`install`].
+pub(super) fn has_thread_caches() -> bool {
+    thread_cache::works()
+}
+
+/// What a thread keeps at most of blocks it has freed: 128 of each size up to 128 bytes, 64 up to 256, 32 up to 512.
+#[cfg(test)]
+pub(super) const MOST_CACHED: usize = 176 * 1024;
+
+#[cfg(test)]
+pub(super) use thread_cache::stats;
+
 /// Called once. Whether every way to get memory is seen from now on.
 pub(super) fn install() -> bool {
     // SAFETY: returns the first table, which is never null and never freed.
@@ -254,6 +426,7 @@ pub(super) fn install() -> bool {
                 && table.batch_free.is_some()
                 && table.try_free_default.is_some());
     if complete {
+        thread_cache::switch_on();
         NEXT.store(first.cast_mut(), Ordering::Release);
         // SAFETY: the table is ours, lives for ever, and is written by nobody else, as this runs
         // once. The function fills the empty places and puts it first.

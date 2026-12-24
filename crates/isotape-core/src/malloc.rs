@@ -847,10 +847,62 @@ pub(crate) fn install() -> bool {
     })
 }
 
+/// Whether threads that allocate at the same time stay out of each other's way. After [`install`] has worked.
+pub(crate) fn has_thread_caches() -> bool {
+    source::has_thread_caches()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::run::tests::is_alone;
+
+    /// Two programs that allocate much cost several times the processor time each if every block takes the lock of all.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn few_blocks_take_the_lock_that_all_threads_share() {
+        assert!(install());
+        let [before, after] = thread::spawn(|| {
+            let round = || {
+                // SAFETY: plain use of the C functions: every block is freed once.
+                let blocks = [(); 1000].map(|()| black_box(unsafe { libc::malloc(100) }));
+                // SAFETY: as above.
+                blocks.map(|block| unsafe { libc::free(block) });
+            };
+            round();
+            let before = source::stats();
+            round();
+            [before, source::stats()]
+        })
+        .join()
+        .unwrap();
+        // It takes 16 at a time.
+        let filled = after.filled - before.filled;
+        assert!(filled <= 1000 / 10, "{filled}");
+        assert_eq!(after.freed_to_cache - before.freed_to_cache, 1000);
+        let from_cache = after.allocated_from_cache - before.allocated_from_cache;
+        assert!(from_cache >= 900, "{from_cache}");
+    }
+
+    /// What a thread keeps is on nobody's account, so it has to be little.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_thread_keeps_few_of_the_blocks_it_has_freed() {
+        assert!(install());
+        let keeps = thread::spawn(|| {
+            for size in (1..=256).map(|step| step * 16) {
+                // SAFETY: plain use of the C functions: every block is freed once.
+                let blocks = [(); 300].map(|()| black_box(unsafe { libc::malloc(size) }));
+                // SAFETY: as above.
+                blocks.map(|block| unsafe { libc::free(block) });
+            }
+            source::stats().keeps as usize
+        })
+        .join()
+        .unwrap();
+        let most = source::MOST_CACHED;
+        assert!((most / 4..=most).contains(&keeps), "{keeps}");
+    }
 
     /// In a process of its own: with this much in `TOTAL`, a program of another test would have to stop, or be lost.
     #[test]

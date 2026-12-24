@@ -10,3 +10,8 @@ pub(super) fn install() -> bool {
 pub(super) fn size(_: *mut c_void) -> usize {
     0
 }
+
+/// The system's own business: glibc and macOS have such caches.
+pub(super) fn has_thread_caches() -> bool {
+    true
+}

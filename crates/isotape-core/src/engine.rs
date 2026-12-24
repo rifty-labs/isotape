@@ -145,6 +145,12 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
+        if !malloc::has_thread_caches() {
+            die(
+                "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
+                 what others do; build isotape with the version of the crate `v8` that it asks for",
+            );
+        }
         configure(V8_FLAGS, platform::new());
         if !heap::is_known() {
             die(
