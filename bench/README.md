@@ -90,7 +90,8 @@ Three other endings:
   There may be one, smaller than the spread. This is not the same as "no overhead".
 - **no result: bare V8 measured twice differs from itself**: bare V8 is measured against itself in every
   scenario. If that shows a difference, the method failed there, and nothing is said about isotape.
-- **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong.
+- **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong. For
+  `isotape from Node` in runs right after each other there is a known reason, see [After a pause](#after-a-pause).
 
 Compare the two sides of one scenario. Do not compare lines of two results: another day, another commit, or
 another machine is another run. Figures for macOS are figures for macOS: they say nothing about Linux, nor the
@@ -126,14 +127,17 @@ How long a run takes from Node depends on what came just before it. A worker pro
 [before there is a run for it](#isolates-made-ahead), and it does so when a run has ended. So there are two lines for a user of isotape:
 
 - **`empty`, `function`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
-  starts differ more from each other here, and the spread is larger.
+  starts differ more from each other here, and the spread is larger. `bare V8 to its result` makes every isolate within its
+  time here, so **the overhead of `isotape from Node` can come out too small**. That holds for `function-again` and
+  `hot-functions`, too. The fair comparison is the one after a pause.
 - **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
   for it.
 
 **This makes no program run faster than in bare V8.** The work is the same, a part of it is only done earlier, and whoever uses V8
 directly can do that, too. So in these two scenarios `bare V8 to its result` also makes its isolate in the pause, and the overhead
-of `isotape from Node` is what isotape costs beside that. Do not compare that line with `bare V8` above it, which makes its isolate when
-the run comes, as `isotape-core` does here.
+of `isotape from Node` is what isotape costs beside that. What isotape itself adds to a new context, such as its
+globals, is done in the pause, too, and so is not in that overhead. Do not compare `isotape from Node` with the first line,
+`bare V8`: that one makes its isolate when the run comes, as `isotape-core` does here.
 
 All sides pause: a processor that has slept is slower at first, and that must not look like overhead.
 With many runs at once nearly every one makes its own isolate, and no scenario here shows that: see [Isolates made ahead](#isolates-made-ahead).

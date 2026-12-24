@@ -183,11 +183,7 @@ impl Side for UntilResult {
     type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
-        Self {
-            bare: Bare::start(scenario),
-            makes_ahead: matches!(scenario.measure, Measure::RunAfterPause),
-            ahead: None,
-        }
+        Self::of(Bare::start(scenario), scenario)
     }
 
     fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
@@ -201,6 +197,16 @@ impl Side for UntilResult {
             self.ahead = Some(self.bare.fresh());
         }
         (result, Some(ended))
+    }
+}
+
+impl UntilResult {
+    fn of(bare: Bare, scenario: &Scenario) -> Self {
+        Self {
+            bare,
+            makes_ahead: matches!(scenario.measure, Measure::RunAfterPause),
+            ahead: None,
+        }
     }
 }
 
@@ -344,6 +350,28 @@ mod tests {
     #[should_panic(expected = "the program did not run to its end")]
     fn a_program_that_throws_is_not_taken_for_one_without_a_result() {
         run("throw 1; export default undefined");
+    }
+
+    /// Else isotape, which has done so, would look faster than bare V8.
+    #[test]
+    fn after_a_pause_the_isolate_is_there_before_the_run() {
+        LazyLock::force(&SIDE);
+        for (id, is_ready) in [("empty", false), ("empty-after-pause", true)] {
+            let scenario = scenarios::all().into_iter().find(|one| one.id == id);
+            let scenario = scenario.unwrap();
+            let bare = Bare {
+                limits: Default::default(),
+                has_clock: false,
+                snapshot: None,
+            };
+            let mut side = UntilResult::of(bare, &scenario);
+            let program = side.program(&scenario, &scenario.program);
+            // The second run takes what the first has made.
+            for _ in 0..2 {
+                side.run(&program);
+                assert_eq!(side.ahead.is_some(), is_ready, "{id}");
+            }
+        }
     }
 
     /// isotape reads none. A file the baseline reads for each isolate would hide overhead.

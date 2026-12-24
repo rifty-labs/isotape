@@ -212,7 +212,12 @@ pub fn all() -> Vec<Scenario> {
 
 fn after_pause(run: Scenario) -> Scenario {
     Scenario {
-        title: format!("{}, {} ms after the last", run.title, PAUSE.as_millis()),
+        // The table is read without the README: the two lines must not be taken for faster than the first.
+        title: format!(
+            "{}, {} ms after the last run; \"to its result\" and \"from Node\" have made their isolate before",
+            run.title,
+            PAUSE.as_millis()
+        ),
         measure: Measure::RunAfterPause,
         ..run
     }
