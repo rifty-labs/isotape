@@ -1026,8 +1026,9 @@ next `input`.
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
   those that wait may begin one after another. Once a run waits, those that are there get no more, and no later run gets
-  its room. The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it
-  waited. If one tenant must not delay another, use `'process-per-tenant'`.
+  its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
+  The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
+  one tenant must not delay another, use `'process-per-tenant'`.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
   in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
   process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but

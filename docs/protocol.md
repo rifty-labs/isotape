@@ -119,8 +119,8 @@ is gone. That is a little after `ended` was written. If the program did not stop
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
 the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
-own. A long one can be overtaken on the way. Mostly those had
-ended by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
+own. A long `start` can be overtaken on its way, so those can also be runs that were sent later. Mostly they have ended
+by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
 state also waits for what the pages of that state waste. Neither is known to the service, so a run can wait until the
 last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
 the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker

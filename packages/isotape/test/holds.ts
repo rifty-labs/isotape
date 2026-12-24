@@ -314,7 +314,7 @@ export function watchSteps(t: TestContext): Seen {
   const busyUntil = new WeakMap<WorkerProcess, number>();
   const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Of each run, in the process it is in. */
-  const deadlines = new WeakMap<Run, { readonly handed: number; readonly isSent: boolean; readonly deadline: number }>();
+  const deadlines = new WeakMap<Run, { readonly handed: number; readonly mayGrow: boolean; readonly deadline: number }>();
   const seen: Seen = {
     wrong: [],
     steps: 0,
@@ -372,13 +372,14 @@ export function watchSteps(t: TestContext): Seen {
       const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true);
       stuck.set(process, { fullSince, runs: unsent });
       for (const run of runs.values()) {
-        const { handed, deadline } = run;
+        const { handed, deadline, cancelled } = run;
         const isSent = run.start?.sent === true;
         const last = deadlines.get(run);
-        // Once, when its `start` is out: only then it is known for which others it may have to wait.
-        const mayGrow = last?.handed !== handed || (isSent && !last.isSent);
-        if (!mayGrow && deadline > last.deadline) tell("the end of a run is put off");
-        deadlines.set(run, { handed, isSent, deadline });
+        // Once, when its `start` is out: only then it is known for which others it may have to wait. One that was
+        // cancelled waits for nobody.
+        const hasGrown = last?.handed === handed && deadline > last.deadline;
+        if (hasGrown && !(isSent && last.mayGrow)) tell("the end of a run is put off");
+        deadlines.set(run, { handed, mayGrow: !isSent && !cancelled, deadline });
       }
     }
   };
