@@ -1,0 +1,76 @@
+import type { TestContext } from "node:test";
+import { type Asked, type Asker, Starter } from "../src/starter.ts";
+import { until } from "./processes.ts";
+
+/** A worker the service has asked for. */
+export class Start {
+  /** Undefined until the starter has said it. */
+  asked: Asked | undefined;
+  /** How often the service gave the order to kill it. */
+  kills = 0;
+  exit: { readonly code: number | null; readonly signal: string | null } | undefined;
+  /** Why there is none, or no longer. */
+  failure: string | undefined;
+
+  get pid(): number | undefined {
+    return this.asked?.pid;
+  }
+
+  get hasEnded(): boolean {
+    return this.exit !== undefined || this.failure !== undefined;
+  }
+
+  /** As someone else on the machine would, once it runs. */
+  async kill(signal: NodeJS.Signals = "SIGKILL"): Promise<void> {
+    await until(() => this.pid !== undefined);
+    process.kill(this.pid!, signal);
+  }
+}
+
+const listeners = new Set<(start: Start) => void>();
+const { start } = Starter.prototype;
+Starter.prototype.start = function (whom, asker) {
+  const seen = new Start();
+  for (const listener of [...listeners]) listener(seen);
+  const heard: Asker = {
+    piped: (name, pipe) => asker.piped(name, pipe),
+    ended: (code, signal) => {
+      seen.exit = { code, signal };
+      asker.ended(code, signal);
+    },
+    failed: (reason, unavailable) => {
+      seen.failure = reason;
+      asker.failed(reason, unavailable);
+    },
+  };
+  const asked = start.call(this, whom, heard);
+  seen.asked = asked;
+  return {
+    get pid() {
+      return asked.pid;
+    },
+    kill: () => {
+      seen.kills++;
+      asked.kill();
+    },
+    keepsService: (keeps) => asked.keepsService(keeps),
+  };
+};
+
+/** Calls it in the middle of asking for a worker, as Node calls hooks of a service. The result ends that. */
+export function onStart(listener: (start: Start) => void): () => void {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+/** The workers asked for from now on. `then` is called in the middle of that. */
+export function watchStarts(t: TestContext, then: (start: Start) => void = () => {}): Start[] {
+  const all: Start[] = [];
+  t.after(
+    onStart((start) => {
+      all.push(start);
+      then(start);
+    }),
+  );
+  return all;
+}

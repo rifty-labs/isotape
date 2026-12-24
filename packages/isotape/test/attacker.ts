@@ -1,6 +1,6 @@
 /**
  * Not a worker but an attacker in its place: what a program can do that broke V8 and owns the process. Started
- * by hostile.test.ts with the name of what it does, and the id of the process that tests it. Runs no program.
+ * by hostile.test.ts with the name of what it does. Runs no program.
  */
 import { writeSync } from "node:fs";
 import { Socket } from "node:net";
@@ -156,6 +156,7 @@ const attacks: Record<string, () => void> = {
   },
 };
 
-// A real one would live on. This one ends with its test, also when that is killed.
-setInterval(() => process.ppid === Number(process.argv[3]) || process.exit(), 200);
+// A real one would live on. This one ends with whoever started it.
+const { ppid } = process;
+setInterval(() => process.ppid === ppid || process.exit(), 200);
 attacks[process.argv[2]!]!();

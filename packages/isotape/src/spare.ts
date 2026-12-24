@@ -1,4 +1,5 @@
 import { Child, type ChildOwner } from "./child.ts";
+import type { Starter } from "./starter.ts";
 
 /**
  * A worker process that stands ready and belongs to nobody. No code of any guest has run in it, and it has been sent
@@ -11,9 +12,9 @@ export class Spare implements ChildOwner {
   #ending = false;
 
   /** `onGone` is called when it has ended, unless it was given away. */
-  constructor(binary: string, onGone: () => void) {
+  constructor(starter: Starter, onGone: () => void) {
     this.#onGone = onGone;
-    this.#child = new Child(binary, "later", this);
+    this.#child = new Child(starter, "later", this);
   }
 
   launch(): void {

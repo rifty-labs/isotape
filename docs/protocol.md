@@ -87,9 +87,9 @@ sends more. Greeting and version keep their place in every future version, so th
 do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
 between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
-kills it: the worker asked for this at its start.
+kills it when the starter ends, which the end of the service brings about: see [the starter](#the-starter).
 
-**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
+**The process** is started by [the starter](#the-starter) as `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
 only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
 their clocks go in steps of 0.1 ms. A setup is sent to one without it. `isotape-worker serve --ahead` is for
 one tenant that is not there yet: right after its `hello` the worker makes an isolate and drops it, so that the first run
@@ -181,6 +181,57 @@ Why like this:
   back.
 - **An answer that cannot be sent becomes `failed`**: the program must not learn what your function
   returned, and the call must not wait forever.
+
+## The starter
+
+The service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`, started
+with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8, and no message of the
+protocol above passes through it. The service gives `<program>` as the same file; only tests give another one.
+
+**Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
+service counts the numbers up and uses none again.
+
+| | Order | Answer |
+|---|---|---|
+| 0 | kill the worker, if it has not ended | `{"killed":n}` |
+| 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p}` and its pipes, or `{"refused":n,"error":errno}` |
+
+Every order has its answer, in the order they came. If one is missing for 30 seconds, the service kills the starter. Anything
+else than these orders, such as the number of a worker that is there, ends it with a line that says why.
+
+**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line each. The pipes
+of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends the service's end of each with a line
+`{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the way one Node hands a socket to another. Node confirms
+each, and only then the starter closes its copy. These names are Node's own and are written down nowhere: another answer than the two it
+knows ends the starter loudly. If Node could not take one, for want of descriptors, the worker is killed.
+
+`{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived.
+
+**Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
+parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
+
+**Descriptors.** A worker inherits its own three pipes and nothing else: all others close by themselves where a program starts.
+After the start only the service and the worker have them.
+
+**Ends.** All workers end with the starter, and it ends with the service:
+
+- The service ends in any way: the orders end, and the starter kills all workers and exits.
+- The starter ends in any way: on Linux the system kills each worker (`PR_SET_PDEATHSIG`, set before the worker is a program,
+  and again by itself). The service lets what they had said arrive and gives up their runs. The next start brings a new starter.
+
+**What it may not do**, and neither can what it starts. On Linux a filter on system calls refuses, with an error:
+
+- the network: any new socket but pairs connected to each other;
+- opening a file for writing, and making, changing, moving or removing one by its name;
+- looking into another process or changing it, and any signal to one but SIGKILL;
+- mounting, other namespaces, other users, and what root could do to the machine.
+
+It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end of a worker. Its environment is
+erased, it leaves no core dump, and others cannot read its memory. It can still read files and start programs, because the start of
+a worker is just that. The worker then puts on the stricter lock of its own, before any guest comes. `isotape-sandbox` has both lists.
+
+On macOS a sandbox cannot be put on twice, so one of the starter would keep the worker from its own: there the starter would have
+none. That part is not built yet, and it refuses to start.
 
 ## Values
 
@@ -326,6 +377,8 @@ calls, cancel, a stored state, and damage at the end.
 
 `tests/pipe.rs` of `isotape-worker` sends damaged sessions to the real worker while programs run in it: it
 goes on, or ends with the error's name.
+
+`tests/starter.rs` of `isotape-worker` plays the service for the starter, with orders that are none among them.
 
 `hostile-rounds.test.ts` puts a worker that breaks the protocol at random behind the real service, a process for each
 tenant. Every result and host call says which run it was made for, and the test counts what the service holds.

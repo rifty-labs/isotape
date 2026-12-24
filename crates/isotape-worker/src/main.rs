@@ -5,6 +5,7 @@ mod calls;
 mod end;
 mod outbox;
 mod serve;
+mod starter;
 
 use std::process::ExitCode;
 
@@ -14,6 +15,7 @@ const USAGE: &str = "\
 Runs JavaScript for the npm package `isotape`, which starts this program by itself.
 
 usage: isotape-worker serve [--ahead | --shared-process]
+       isotape-worker start <program>
        isotape-worker --version
        isotape-worker --v8
 
@@ -21,6 +23,8 @@ usage: isotape-worker serve [--ahead | --shared-process]
 descriptor 1. When it has to end, one line on descriptor 2 says why. With --ahead it is
 started before anybody needs it, and does at once what else the first program would wait for.
 With --shared-process it runs programs of several tenants, and their clocks go in steps of 0.1 ms.
+`start` starts <program> with `serve` whenever the service asks for a worker, and tells it when
+one ends. See docs/protocol.md, \"The starter\".
 `--v8` says as JSON which V8 it is linked with, and how it starts it. The bench asks that.";
 
 fn v8() -> String {
@@ -46,6 +50,7 @@ fn main() -> ExitCode {
         ["serve", ref options @ ..] if let Some(whom) = For::read(options) => {
             serve::serve(isotape_sandbox::lock_down, whom)
         }
+        ["start", program] => starter::start(isotape_sandbox::lock_starter, program.into()),
         ["--version"] => println!(
             "isotape-worker {} (V8 {})",
             env!("CARGO_PKG_VERSION"),

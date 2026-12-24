@@ -3,18 +3,21 @@
  * what it likes about its own runs. It must not reach anybody else's, nor what the service holds, nor its end.
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { ErrorForGuest, IsotapeError, type HostContext, type RunResult } from "isotape";
+import { workerBinary } from "../src/binary.ts";
+import { Note } from "../src/end.ts";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
+import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { cases, limit, pattern, Random } from "./protocol/random.ts";
 
@@ -24,14 +27,13 @@ const HOST_CALLS = 4;
 const large = pattern(LARGE);
 
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
-const notes = join(folder, "notes");
 after(() => rmSync(folder, { recursive: true }));
 
 function worker(seed: number): string {
   const file = join(folder, `worker-${seed}`);
   const program = join(import.meta.dirname, "hostile-worker.ts");
   // The process starts with an empty environment, so nothing can look for `node`.
-  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${program}' ${process.pid} ${seed} '${notes}'\n`);
+  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${program}' ${seed}\n`);
   chmodSync(file, 0o755);
   return file;
 }
@@ -76,7 +78,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     maxRuns: 1 + random.below(10),
     maxRunsPerTenant: 1 + random.below(5),
     idleProcessMs: random.pick([0, 50, 60_000]),
-  }), worker(seed));
+  }), new Starter(workerBinary(), worker(seed)));
   const largeTexts = random.pick([2, 6]);
   const results: Promise<void>[] = [];
   let open = 0;
@@ -204,7 +206,6 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   }
   await Promise.all(results);
   await pool.close(false);
-  if (existsSync(notes)) wrong.push(...readFileSync(notes, "utf8").trimEnd().split("\n"));
 }
 
 test("a worker taken over reaches no other run, and none stays open", limit(120_000), async (t) => {
@@ -212,6 +213,12 @@ test("a worker taken over reaches no other run, and none stays open", limit(120_
   const { count } = cases(12);
   const seen = watchSteps(t);
   const counts: Counts = { calls: 0, values: 0, ends: {} };
+  // What the workers found wrong.
+  const { add } = Note.prototype;
+  t.mock.method(Note.prototype, "add", function (this: Note, chunk: Buffer) {
+    for (const line of chunk.toString().split("\n")) if (line.includes("WRONG: ")) seen.wrong.push(line);
+    return add.call(this, chunk);
+  });
   for (let i = 0, seed = Number(ISOTAPE_SEED ?? 1); i < count; i++, seed++) {
     const stuck = setTimeout(() => t.diagnostic(`No end yet. To see it again: ISOTAPE_SEED=${seed}`), 20_000);
     // Those of `seen` too, so that a round ends with the first one.

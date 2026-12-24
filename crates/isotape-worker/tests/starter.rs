@@ -1,0 +1,503 @@
+//! Plays the service for `isotape-worker start`: gives the orders, and takes descriptors as Node does.
+//! docs/protocol.md, "The starter".
+#![cfg(target_os = "linux")]
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
+/// Stands in for a worker where a test looks at one from outside, which a locked one does not allow. It writes until its
+/// pipe is full, and waits then: closing descriptor 0 does not end it.
+const YES: &str = "/usr/bin/yes";
+
+const KILL: u32 = 0;
+const START: u32 = 1;
+
+struct Starter {
+    process: Child,
+    orders: Option<ChildStdin>,
+    socket: Option<UnixStream>,
+    text: Vec<u8>,
+    /// Arrived, and the line about them not yet read.
+    descriptors: Vec<OwnedFd>,
+}
+
+struct Worker {
+    id: u32,
+    pipes: BTreeMap<String, UnixStream>,
+}
+
+impl Starter {
+    fn new(program: &str) -> Self {
+        let (socket, theirs) = UnixStream::pair().unwrap();
+        let theirs = OwnedFd::from(theirs);
+        let mut command = Command::new(WORKER);
+        command
+            .args(["start", program])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let number = theirs.as_raw_fd();
+        // SAFETY: both calls are allowed after `fork`, and `theirs` is open until `spawn` has returned.
+        unsafe {
+            command.pre_exec(move || {
+                let done = if number == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(number, 3)
+                };
+                if done < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut process = command.spawn().unwrap();
+        Self {
+            orders: process.stdin.take(),
+            process,
+            socket: Some(socket),
+            text: Vec::new(),
+            descriptors: Vec::new(),
+        }
+    }
+
+    fn order(&mut self, what: u32, number: u32) {
+        let order = [what.to_le_bytes(), number.to_le_bytes()].concat();
+        self.orders.as_mut().unwrap().write_all(&order).unwrap();
+    }
+
+    /// The next line. Empty if the starter closed the socket.
+    fn line(&mut self) -> String {
+        loop {
+            if let Some(end) = self.text.iter().position(|&byte| byte == b'\n') {
+                let line = self.text.drain(..=end).collect();
+                return String::from_utf8(line).unwrap().trim_end().into();
+            }
+            if self.receive() == 0 {
+                return String::new();
+            }
+        }
+    }
+
+    fn receive(&mut self) -> usize {
+        let mut bytes = [0_u8; 256];
+        let mut room = [0_u64; 8];
+        let mut piece = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        // SAFETY: `message` points to `piece`, `bytes` and `room`, which live to the end of the block. The kernel
+        // fills in the headers, and says with them which descriptors are new and ours.
+        let read = unsafe {
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &raw mut piece;
+            message.msg_iovlen = 1;
+            message.msg_control = room.as_mut_ptr().cast();
+            message.msg_controllen = size_of_val(&room);
+            let socket = self.socket.as_ref().unwrap().as_raw_fd();
+            let read = libc::recvmsg(socket, &raw mut message, libc::MSG_CMSG_CLOEXEC);
+            assert!(read >= 0, "{}", io::Error::last_os_error());
+            let header = libc::CMSG_FIRSTHDR(&raw const message);
+            if !header.is_null() {
+                assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
+                assert_eq!(
+                    (*header).cmsg_len,
+                    libc::CMSG_LEN(4) as usize,
+                    "one at a time"
+                );
+                let number = libc::CMSG_DATA(header).cast::<i32>().read_unaligned();
+                self.descriptors.push(OwnedFd::from_raw_fd(number));
+            }
+            read as usize
+        };
+        self.text.extend(&bytes[..read]);
+        read
+    }
+
+    fn answer(&mut self, answer: &str) {
+        writeln!(self.socket.as_mut().unwrap(), r#"{{"cmd":"{answer}"}}"#).unwrap();
+    }
+
+    /// The end of a pipe that comes next, without a word that it has arrived.
+    fn pipe(&mut self, number: u32, name: &str) -> UnixStream {
+        let expected = format!(
+            r#"{{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{{"of":{number},"pipe":"{name}"}}}}"#
+        );
+        assert_eq!(self.line(), expected);
+        UnixStream::from(self.descriptors.remove(0))
+    }
+
+    fn id(&mut self, number: u32) -> u32 {
+        let line = self.line();
+        let id = line.strip_prefix(&format!(r#"{{"started":{number},"pid":"#));
+        let id = id.and_then(|rest| rest.strip_suffix('}'));
+        id.unwrap_or_else(|| panic!("{line}")).parse().unwrap()
+    }
+
+    /// What it says about a worker it has started, and the answers Node gives by itself.
+    fn started(&mut self, number: u32) -> Worker {
+        let id = self.id(number);
+        let pipes = ["stdin", "stdout", "stderr"].map(|name| {
+            let pipe = self.pipe(number, name);
+            self.answer("NODE_HANDLE_ACK");
+            (name.into(), pipe)
+        });
+        Worker {
+            id,
+            pipes: pipes.into(),
+        }
+    }
+
+    fn start(&mut self, number: u32) -> Worker {
+        self.order(START, number);
+        self.started(number)
+    }
+
+    /// Its exit code, and what it said on descriptor 2.
+    fn end(mut self) -> (Option<i32>, String) {
+        let mut said = String::new();
+        self.process
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        (self.process.wait().unwrap().code(), said)
+    }
+
+    #[track_caller]
+    fn assert_refuses(self, why: &str) {
+        let (code, said) = self.end();
+        assert_eq!(code, Some(1), "{said}");
+        assert!(
+            said.starts_with("isotape: the worker process ends: ") && said.contains(why),
+            "{said}"
+        );
+    }
+}
+
+impl Drop for Starter {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Worker {
+    /// Its state as `ps` shows it. None if there is no such process.
+    fn state(&self) -> Option<char> {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.id)).ok()?;
+        stat.rsplit_once(") ")?.1.chars().next()
+    }
+
+    /// Whether it was collected or not. A test that waits in vain ends by the time limit of the job.
+    fn wait_for_end(&self) {
+        while !matches!(self.state(), None | Some('Z')) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What its descriptors are, by number.
+    fn descriptors(&self) -> BTreeMap<u32, String> {
+        let all = fs::read_dir(format!("/proc/{}/fd", self.id)).unwrap();
+        all.map(|entry| {
+            let entry = entry.unwrap();
+            let number = entry.file_name().to_str().unwrap().parse().unwrap();
+            (
+                number,
+                fs::read_link(entry.path())
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            )
+        })
+        .collect()
+    }
+
+    /// One of its pipes, to be read as it comes.
+    fn waiting(&mut self, name: &str) -> &mut UnixStream {
+        let pipe = self.pipes.get_mut(name).unwrap();
+        pipe.set_nonblocking(false).unwrap();
+        pipe
+    }
+
+    /// The beginning of the greeting: its kind, and how long it is.
+    fn greets(&mut self) {
+        let mut start = [0; 6];
+        self.waiting("stdout").read_exact(&mut start).unwrap();
+        assert_eq!(start[..2], [1, 0], "{start:?}");
+    }
+}
+
+#[test]
+fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
+    let mut starter = Starter::new(WORKER);
+    for (number, what) in [(7, 1), (8, 2), (9, 3)] {
+        starter.order(what, number);
+        let mut worker = starter.started(number);
+        worker.greets();
+        drop(worker.pipes.remove("stdin"));
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"ended":{number},"code":0,"signal":null}}"#)
+        );
+        let mut said = String::new();
+        worker.waiting("stderr").read_to_string(&mut said).unwrap();
+        assert_eq!(said, "");
+    }
+    drop(starter.orders.take());
+    assert_eq!(starter.end(), (Some(0), String::new()));
+}
+
+#[test]
+fn a_worker_has_its_own_three_pipes_and_nothing_else() {
+    // It says when it is up, and then changes nothing. The shell has the script itself open too.
+    let script = std::env::temp_dir().join(format!("isotape-starter-{}", std::process::id()));
+    fs::write(&script, "#!/bin/sh\necho up >&2\nread line\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = script.to_str().unwrap();
+    let mut starter = Starter::new(script);
+    // Two at once: the pipes of the first are still with the starter when the second starts.
+    starter.order(START, 1);
+    starter.order(START, 2);
+    let mut workers = Vec::new();
+    for number in [1, 2] {
+        let id = starter.id(number);
+        let names = ["stdin", "stdout", "stderr"];
+        let pipes = names.map(|name| (name.into(), starter.pipe(number, name)));
+        workers.push(Worker {
+            id,
+            pipes: pipes.into(),
+        });
+    }
+    // And one that comes later.
+    for _ in 0..6 {
+        starter.answer("NODE_HANDLE_ACK");
+    }
+    workers.push(starter.start(3));
+    for worker in &mut workers {
+        let mut said = [0; 3];
+        worker.waiting("stderr").read_exact(&mut said).unwrap();
+        assert_eq!(&said, b"up\n");
+    }
+    let mut seen = HashSet::new();
+    for worker in &workers {
+        let mut descriptors = worker.descriptors();
+        descriptors.retain(|_, what| what != script);
+        assert_eq!(
+            descriptors.keys().copied().collect::<Vec<_>>(),
+            [0, 1, 2],
+            "{descriptors:?}"
+        );
+        for (number, what) in descriptors {
+            assert!(what.starts_with("socket:"), "{number} is {what}");
+            assert!(seen.insert(what), "two workers have the same pipe");
+        }
+    }
+    fs::remove_file(script).unwrap();
+}
+
+#[test]
+fn it_is_locked_and_so_is_what_it_starts() {
+    let mut starter = Starter::new(YES);
+    let worker = starter.start(1);
+    for id in [starter.process.id(), worker.id] {
+        let status = fs::read_to_string(format!("/proc/{id}/status")).unwrap();
+        for line in ["NoNewPrivs:\t1", "Seccomp:\t2"] {
+            assert!(status.contains(line), "no {line} in {status}");
+        }
+    }
+    // Nothing of the service's environment, and of the starter's not even that.
+    let environment = fs::read(format!("/proc/{}/environ", worker.id)).unwrap();
+    assert_eq!(environment, b"LC_ALL=en_US.UTF-8\0TZ=UTC\0");
+    let error = fs::read_dir(format!("/proc/{}/fd", starter.process.id())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
+/// Node takes a socket as it comes. With one that waits, a large message to a slow worker would stop the service.
+#[test]
+fn the_ends_of_the_service_do_not_wait() {
+    let mut starter = Starter::new(YES);
+    for (name, pipe) in starter.start(1).pipes {
+        // SAFETY: the descriptor is open, and this only asks.
+        let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags & libc::O_NONBLOCK, 0, "{name}");
+    }
+}
+
+#[test]
+fn the_starter_keeps_no_pipe() {
+    let mut starter = Starter::new(WORKER);
+    let mut worker = starter.start(1);
+    worker.greets();
+    starter.order(KILL, 1);
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
+    // If anyone else had its other end, this would wait for ever.
+    for name in ["stdin", "stdout", "stderr"] {
+        let mut rest = Vec::new();
+        worker.waiting(name).read_to_end(&mut rest).unwrap();
+    }
+    // And if anyone else had this end, the worker would wait for more.
+    let mut next = starter.start(2);
+    next.greets();
+    drop(next.pipes.remove("stdin"));
+    assert_eq!(starter.line(), r#"{"ended":2,"code":0,"signal":null}"#);
+}
+
+#[test]
+fn an_order_about_a_worker_that_has_ended_hits_nobody() {
+    let mut starter = Starter::new(YES);
+    let stays = starter.start(1);
+    let ends = starter.start(2);
+    starter.order(KILL, 2);
+    assert_eq!(starter.line(), r#"{"killed":2}"#);
+    assert_eq!(starter.line(), r#"{"ended":2,"code":null,"signal":9}"#);
+    assert_eq!(ends.state(), None);
+    for number in [2, 99] {
+        starter.order(KILL, number);
+        assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
+    }
+    assert!(!matches!(stays.state(), None | Some('Z')));
+    // Its number is free again.
+    starter.start(2);
+}
+
+#[test]
+fn the_end_of_a_worker_is_told_after_its_pipes_have_arrived() {
+    let mut starter = Starter::new(YES);
+    starter.order(START, 1);
+    starter.order(KILL, 1);
+    let worker = Worker {
+        id: starter.id(1),
+        pipes: BTreeMap::new(),
+    };
+    let _pipes = ["stdin", "stdout", "stderr"].map(|name| starter.pipe(1, name));
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    worker.wait_for_end();
+    starter.order(KILL, 99);
+    assert_eq!(starter.line(), r#"{"killed":99}"#);
+    for _ in 0..3 {
+        starter.answer("NODE_HANDLE_ACK");
+    }
+    assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
+}
+
+#[test]
+fn a_worker_whose_pipe_did_not_arrive_is_ended() {
+    let mut starter = Starter::new(YES);
+    starter.order(START, 1);
+    starter.id(1);
+    let _pipes = ["stdin", "stdout", "stderr"].map(|name| starter.pipe(1, name));
+    for answer in ["NODE_HANDLE_ACK", "NODE_HANDLE_NACK", "NODE_HANDLE_ACK"] {
+        starter.answer(answer);
+    }
+    assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
+}
+
+#[test]
+fn all_workers_end_with_the_service() {
+    let mut starter = Starter::new(YES);
+    let workers = [1, 2, 3].map(|number| starter.start(number));
+    // As when it is killed. Nothing of the workers' pipes is closed here: they do not end by that.
+    drop(starter.orders.take());
+    drop(starter.socket.take());
+    workers.iter().for_each(Worker::wait_for_end);
+    assert_eq!(starter.end().0, Some(0));
+}
+
+#[test]
+fn all_workers_end_with_the_starter() {
+    let mut starter = Starter::new(YES);
+    let workers = [1, 2, 3].map(|number| starter.start(number));
+    starter.process.kill().unwrap();
+    workers.iter().for_each(Worker::wait_for_end);
+}
+
+#[test]
+fn a_program_that_is_not_there_is_named_by_the_error() {
+    let mut starter = Starter::new("/nowhere/isotape-worker");
+    for number in [1, 2] {
+        starter.order(START, number);
+        let error = libc::ENOENT;
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":{number},"error":{error}}}"#)
+        );
+    }
+}
+
+#[test]
+fn strange_orders_and_answers_end_it_and_its_workers() {
+    type Act = fn(&mut Starter);
+    let cases: [(&str, Act); 7] = [
+        ("there is no order 4", |starter| starter.order(4, 2)),
+        ("there is no order 4294967295", |starter| {
+            starter.order(u32::MAX, 2)
+        }),
+        ("worker 1 was started already", |starter| {
+            starter.order(START, 1)
+        }),
+        ("in the middle of one", |starter| {
+            starter
+                .orders
+                .as_mut()
+                .unwrap()
+                .write_all(&[1, 0, 0])
+                .unwrap();
+            starter.orders = None;
+        }),
+        ("something else about descriptors", |starter| {
+            starter.answer("NODE_HANDLE")
+        }),
+        ("something else about descriptors", |starter| {
+            starter
+                .socket
+                .as_mut()
+                .unwrap()
+                .write_all(&[b'x'; 1000])
+                .unwrap();
+        }),
+        ("that nobody sent", |starter| {
+            starter.answer("NODE_HANDLE_ACK")
+        }),
+    ];
+    for (why, act) in cases {
+        let mut starter = Starter::new(YES);
+        let worker = starter.start(1);
+        act(&mut starter);
+        worker.wait_for_end();
+        starter.assert_refuses(why);
+    }
+}
+
+#[test]
+fn many_orders_in_one_write_are_all_followed() {
+    // More than it reads at once.
+    const COUNT: u32 = 600;
+    let mut starter = Starter::new(YES);
+    let orders: Vec<u8> = (1..=COUNT)
+        .flat_map(|number| [KILL, number])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    // Cut where no order ends.
+    let (first, rest) = orders.split_at(4099);
+    for part in [first, rest] {
+        starter.orders.as_mut().unwrap().write_all(part).unwrap();
+    }
+    for number in 1..=COUNT {
+        assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
+    }
+}

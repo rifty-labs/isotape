@@ -1,0 +1,426 @@
+//! Starts worker processes for the service, which would stand still if it did that itself: the system copies the
+//! tables of its whole memory for each start. This process is small, so it is quick. It runs no program of a
+//! guest, does not start V8, and is given nothing to read but the orders below. docs/protocol.md, "The starter".
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use crate::end::{end, exit};
+use crate::serve::Lock;
+
+/// Of an order: what to do, and the number of the worker, each 4 bytes with the lowest first.
+const ORDER_BYTES: usize = 8;
+const KILL: u32 = 0;
+/// The other orders start a worker, with these options.
+const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
+
+/// The ends of a worker's pipes, in the order the service gets them.
+const PIPES: [&str; 3] = ["stdin", "stdout", "stderr"];
+
+/// What Node answers to a message with a descriptor.
+const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
+const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
+
+/// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
+/// Ends all workers then.
+pub fn start(lock_down: Lock, program: OsString) -> ! {
+    // SAFETY: the service gives descriptors 0 and 3 to this process for this, and nothing else here uses them.
+    let (orders, service) = unsafe { (File::from_raw_fd(0), UnixStream::from_raw_fd(3)) };
+    // No worker gets it: only the ends of its own pipes stay open where it starts.
+    if let Err(error) = close_in_workers(&service) {
+        end(&format!(
+            "descriptor 3 is not the socket of the service: {error}"
+        ));
+    }
+    let ended = match wake_when_one_ends() {
+        Ok(ended) => ended,
+        Err(error) => end(&format!("the end of workers cannot be noticed: {error}")),
+    };
+    let (output, errors) = (io::stdout(), io::stderr());
+    let keep = [
+        orders.as_fd(),
+        // Nothing is written there. But its number must not go to the pipe of a worker.
+        output.as_fd(),
+        service.as_fd(),
+        ended.as_fd(),
+        errors.as_fd(),
+        // SAFETY: it stays open as long as the process lives.
+        unsafe { BorrowedFd::borrow_raw(WAKE.load(Ordering::Relaxed)) },
+    ];
+    // SAFETY: this process has one thread, and uses no other descriptors and no environment.
+    if let Err(unavailable) = unsafe { lock_down(&keep) } {
+        let why = unavailable.to_string();
+        let _ = send(
+            &service,
+            &format!(r#"{{"unavailable":"{}"}}"#, plain(&why)),
+            None,
+        );
+        end(&why);
+    }
+    let mut starter = Starter {
+        program,
+        service,
+        workers: HashMap::new(),
+        under_way: VecDeque::new(),
+        answers: Vec::new(),
+    };
+    match starter.work(orders, ended) {
+        Ok(()) => {
+            starter.kill_all();
+            exit(0)
+        }
+        Err(why) => {
+            starter.kill_all();
+            end(&why)
+        }
+    }
+}
+
+struct Starter {
+    program: OsString,
+    service: UnixStream,
+    /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
+    workers: HashMap<u32, Child>,
+    /// Ends of pipes, and whose, until the service says that it has them. macOS has lost some that were closed on
+    /// their way (<https://crbug.com/298276>).
+    under_way: VecDeque<(u32, OwnedFd)>,
+    /// The beginning of a line of the service.
+    answers: Vec<u8>,
+}
+
+impl Starter {
+    /// Returns when the service has closed the orders.
+    fn work(&mut self, mut orders: File, mut ended: UnixStream) -> Result<(), String> {
+        let mut buffer = [0; 4096];
+        let mut length = 0;
+        loop {
+            let ready = wait([orders.as_fd(), self.service.as_fd(), ended.as_fd()])
+                .map_err(|error| format!("it could not wait for orders: {error}"))?;
+            // First: a service that has ended closed everything, and only this one says so.
+            if ready[0] {
+                match orders.read(&mut buffer[length..]) {
+                    Ok(0) if length == 0 => return Ok(()),
+                    Ok(0) => return Err("the orders ended in the middle of one".into()),
+                    Ok(read) => length += read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(format!("the orders could not be read: {error}")),
+                }
+                let (orders, rest) = buffer[..length].as_chunks::<ORDER_BYTES>();
+                let whole = length - rest.len();
+                for &[a, b, c, d, number @ ..] in orders {
+                    self.obey(u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(number))?;
+                }
+                buffer.copy_within(whole..length, 0);
+                length -= whole;
+            }
+            if ready[2] {
+                // However many ended meanwhile, one look is enough.
+                while matches!(ended.read(&mut [0; 64]), Ok(1..)) {}
+                self.look()?;
+            }
+            if ready[1] {
+                self.hear()?;
+                self.look()?;
+            }
+        }
+    }
+
+    fn obey(&mut self, what: u32, number: u32) -> Result<(), String> {
+        if what == KILL {
+            // It may have ended meanwhile, and the service hears of that.
+            if let Some(worker) = self.workers.get_mut(&number) {
+                kill(worker);
+            }
+            // The end of the worker may take the system a while. That this process still works is known at once.
+            return self.tell(&format!(r#"{{"killed":{number}}}"#), None);
+        }
+        let Some(options) = OPTIONS.get((what - 1) as usize) else {
+            return Err(format!("there is no order {what}"));
+        };
+        if self.workers.contains_key(&number) {
+            return Err(format!("worker {number} was started already"));
+        }
+        match self.spawn(options) {
+            Ok((worker, ends)) => {
+                let mut message = format!(r#"{{"started":{number},"pid":{}}}"#, worker.id());
+                message.push('\n');
+                self.workers.insert(number, worker);
+                for (end, pipe) in ends.into_iter().zip(PIPES) {
+                    message.push_str(&format!(
+                        r#"{{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{{"of":{number},"pipe":"{pipe}"}}}}"#
+                    ));
+                    self.tell(&message, Some(end.as_fd()))?;
+                    self.under_way.push_back((number, end));
+                    message.clear();
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let code = error.raw_os_error().unwrap_or(0);
+                self.tell(&format!(r#"{{"refused":{number},"error":{code}}}"#), None)
+            }
+        }
+    }
+
+    /// The worker, and the service's ends of its pipes. Nobody else has them, or will: they close by themselves
+    /// where a program is started.
+    fn spawn(&self, options: &[&str]) -> io::Result<(Child, [OwnedFd; 3])> {
+        // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
+        let [input, output, errors] = [
+            UnixStream::pair()?,
+            UnixStream::pair()?,
+            UnixStream::pair()?,
+        ];
+        // Node takes them as they come, and must never wait in a call.
+        for ours in [&input.0, &output.0, &errors.0] {
+            ours.set_nonblocking(true)?;
+        }
+        let stdio = |stream: UnixStream| Stdio::from(OwnedFd::from(stream));
+        let mut command = Command::new(&self.program);
+        #[cfg(target_os = "linux")]
+        // SAFETY: the function makes two system calls and nothing else, which is allowed after `fork`.
+        unsafe {
+            command.pre_exec(end_with(std::process::id()));
+        }
+        let worker = command
+            .arg("serve")
+            .args(options)
+            .env_clear()
+            .envs([("TZ", "UTC"), ("LC_ALL", "en_US.UTF-8")])
+            // Ctrl+C in a terminal goes to the service, which may want to finish.
+            .process_group(0)
+            .stdin(stdio(input.1))
+            .stdout(stdio(output.1))
+            .stderr(stdio(errors.1))
+            .spawn()?;
+        Ok((worker, [input.0, output.0, errors.0].map(OwnedFd::from)))
+    }
+
+    /// Tells the service which workers have ended. One whose pipes are still on their way has to wait: Node hands on
+    /// a message with a descriptor later than one without.
+    fn look(&mut self) -> Result<(), String> {
+        let under_way = &self.under_way;
+        let ended: Vec<(u32, ExitStatus)> = self
+            .workers
+            .iter_mut()
+            .filter(|(number, _)| under_way.iter().all(|(other, _)| other != *number))
+            .filter_map(|(&number, worker)| Some((number, worker.try_wait().ok()??)))
+            .collect();
+        for (number, status) in ended {
+            self.workers.remove(&number);
+            let or_null = |code: Option<i32>| code.map_or("null".into(), |code| code.to_string());
+            let (code, signal) = (or_null(status.code()), or_null(status.signal()));
+            self.tell(
+                &format!(r#"{{"ended":{number},"code":{code},"signal":{signal}}}"#),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reads which descriptors have arrived. They do in the order they were sent.
+    fn hear(&mut self) -> Result<(), String> {
+        let mut buffer = [0; 1024];
+        let read = match self.service.read(&mut buffer) {
+            Ok(0) => return Err("the service closed the socket and not the orders".into()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
+            Err(error) => return Err(format!("the service could not be heard: {error}")),
+        };
+        for &byte in &buffer[..read] {
+            if byte != b'\n' {
+                if self.answers.len() >= HAS_IT.len().max(NO_ROOM.len()) {
+                    return Err("this Node says something else about descriptors".into());
+                }
+                self.answers.push(byte);
+                continue;
+            }
+            let has_it = self.answers == HAS_IT.as_bytes();
+            if !has_it && self.answers != NO_ROOM.as_bytes() {
+                return Err("this Node says something else about descriptors".into());
+            }
+            self.answers.clear();
+            let Some((number, _)) = self.under_way.pop_front() else {
+                return Err("this Node has a descriptor that nobody sent".into());
+            };
+            // Without its pipe the worker is of no use. The service sees that one is missing when it ends.
+            if !has_it && let Some(worker) = self.workers.get_mut(&number) {
+                kill(worker);
+            }
+        }
+        Ok(())
+    }
+
+    fn tell(&self, message: &str, descriptor: Option<BorrowedFd<'_>>) -> Result<(), String> {
+        send(&self.service, message, descriptor)
+            .map_err(|error| format!("the service cannot be told: {error}"))
+    }
+
+    fn kill_all(&mut self) {
+        self.workers.values_mut().for_each(kill);
+    }
+}
+
+/// For a worker that is not a program yet: from here on the system ends it when the starter ends, even if that is
+/// killed. The lock of the worker does the same, too late for a starter that was killed before.
+#[cfg(target_os = "linux")]
+fn end_with(starter: u32) -> impl FnMut() -> io::Result<()> {
+    move || {
+        // SAFETY: neither call takes a pointer.
+        let parent = unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::getppid()
+        };
+        if parent as u32 == starter {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+}
+
+/// Cannot hit another process: whoever has a [`Child`] that was not waited for keeps its id from being used again.
+fn kill(worker: &mut Child) {
+    // It may have ended just now. Nothing else can go wrong with a child.
+    let _ = worker.kill();
+}
+
+/// One line, with a descriptor of ours beside it, which the service gets a copy of.
+fn send(service: &UnixStream, message: &str, descriptor: Option<BorrowedFd<'_>>) -> io::Result<()> {
+    let line = format!("{message}\n");
+    let mut rest = line.as_bytes();
+    if let Some(descriptor) = descriptor {
+        rest = &rest[send_with(service, rest, descriptor)?..];
+    }
+    let mut service = service;
+    service.write_all(rest)
+}
+
+/// Sends the beginning of `bytes`, at least one, and says how many.
+fn send_with(service: &UnixStream, bytes: &[u8], descriptor: BorrowedFd<'_>) -> io::Result<usize> {
+    const SIZE: u32 = size_of::<libc::c_int>() as u32;
+    // Aligned as the header in it wants.
+    let mut room = [0_u64; 8];
+    let mut piece = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    // SAFETY: all zeros is a message with nothing in it. `CMSG_SPACE` and `CMSG_LEN` only count.
+    let (mut message, space, length) = unsafe {
+        let message: libc::msghdr = std::mem::zeroed();
+        (message, libc::CMSG_SPACE(SIZE), libc::CMSG_LEN(SIZE))
+    };
+    assert!(space as usize <= size_of_val(&room));
+    message.msg_iov = &raw mut piece;
+    message.msg_iovlen = 1;
+    message.msg_control = room.as_mut_ptr().cast();
+    message.msg_controllen = space as _;
+    // SAFETY: `msg_control` has room for one header and one number, as the assertion says, so the first
+    // header and its data are inside.
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = length as _;
+        libc::CMSG_DATA(header)
+            .cast::<libc::c_int>()
+            .write_unaligned(descriptor.as_raw_fd());
+    }
+    loop {
+        // SAFETY: `message` points to `piece`, `bytes` and `room`, which live until the call is over.
+        let sent = unsafe { libc::sendmsg(service.as_raw_fd(), &raw const message, 0) };
+        if sent >= 0 {
+            return Ok(sent as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Which of them have something to read, or were closed. Waits until there is one.
+fn wait<const N: usize>(descriptors: [BorrowedFd<'_>; N]) -> io::Result<[bool; N]> {
+    let mut asked = descriptors.map(|descriptor| libc::pollfd {
+        fd: descriptor.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: `asked` has `N` places.
+        if unsafe { libc::poll(asked.as_mut_ptr(), N as _, -1) } >= 0 {
+            return Ok(asked.map(|one| one.revents != 0));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn close_in_workers(service: &UnixStream) -> io::Result<()> {
+    // SAFETY: the descriptor is open, and this changes nothing but a flag of it.
+    match unsafe { libc::fcntl(service.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Where [`one_ended`] writes.
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+/// Something can be read from it after a worker has ended.
+fn wake_when_one_ends() -> io::Result<UnixStream> {
+    let (ended, wake) = UnixStream::pair()?;
+    ended.set_nonblocking(true)?;
+    wake.set_nonblocking(true)?;
+    WAKE.store(wake.into_raw_fd(), Ordering::Relaxed);
+    // SAFETY: the handler does only what is allowed in one. The rest of the structure is zero: no flags but
+    // those set here, and an empty mask.
+    let result = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = one_ended as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGCHLD);
+        // Whoever started this process may have blocked it.
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        libc::sigaction(libc::SIGCHLD, &raw const action, std::ptr::null_mut())
+    };
+    match result {
+        0 => Ok(ended),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+extern "C" fn one_ended(_: libc::c_int) {
+    // SAFETY: a signal handler may call `write`, and the byte is there. If the socket is full, the one that waits is
+    // woken anyway. The program between two of its lines must not see another error than its own.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        let error = libc::__errno_location();
+        #[cfg(not(target_os = "linux"))]
+        let error = libc::__error();
+        let before = *error;
+        libc::write(WAKE.load(Ordering::Relaxed), [0_u8].as_ptr().cast(), 1);
+        *error = before;
+    }
+}
+
+/// For a text in JSON.
+fn plain(text: &str) -> String {
+    let is_plain = |char: char| (' '..='~').contains(&char) && !matches!(char, '"' | '\\');
+    text.chars()
+        .map(|char| if is_plain(char) { char } else { ' ' })
+        .collect()
+}

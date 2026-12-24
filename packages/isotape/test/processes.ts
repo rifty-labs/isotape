@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
-/** The ids of the worker processes this process has started and that have not ended. */
-export function workers(): number[] {
+/** The ids and parents of the processes of isotape's program that have not ended. */
+function processes(): { readonly id: number; readonly parent: number }[] {
   return readdirSync("/proc").flatMap((name) => {
     if (!/^\d+$/.test(name)) return [];
     let stat: string;
@@ -13,8 +13,20 @@ export function workers(): number[] {
     }
     // `pid (name) state parent …`. A zombie has ended: only its parent has not looked yet.
     const [, program, state, parent] = /^\d+ \((.*)\) (\S) (\d+)/s.exec(stat)!;
-    return program === "isotape-worker" && state !== "Z" && Number(parent) === process.pid ? [Number(name)] : [];
+    return program === "isotape-worker" && state !== "Z" ? [{ id: Number(name), parent: Number(parent) }] : [];
   });
+}
+
+/** The ids of the processes that start workers for this one. */
+export function starters(all = processes()): number[] {
+  return all.filter(({ parent }) => parent === process.pid).map(({ id }) => id);
+}
+
+/** The ids of the worker processes started for this one that have not ended. */
+export function workers(): number[] {
+  const all = processes();
+  const parents = starters(all);
+  return all.filter(({ parent }) => parents.includes(parent)).map(({ id }) => id);
 }
 
 /** Whether a worker process has begun its setup: only then it has a thread for programs. What it said before that is on its way to us. */

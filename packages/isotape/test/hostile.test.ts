@@ -1,21 +1,22 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
-import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunOptions } from "isotape";
+import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
 import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
+import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { until } from "./processes.ts";
+import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -24,9 +25,18 @@ after(() => rmSync(folder, { recursive: true }));
 function attacker(name: string): string {
   const file = join(folder, name.replace(" ", "-"));
   // The process starts with an empty environment, so nothing can look for `node`.
-  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}' ${process.pid}\n`);
+  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}'\n`);
   chmodSync(file, 0o755);
   return file;
+}
+
+/** Starts attackers. */
+const starterOf = (name: string) => new Starter(workerBinary(), attacker(name));
+/** The same for processes without a pool, which would end it. */
+function lonely(t: TestContext, name: string): Starter {
+  const starter = starterOf(name);
+  t.after(() => starter.close());
+  return starter;
 }
 
 /** Whether the heap that all programs of a process share has room for it. */
@@ -34,7 +44,7 @@ const fits = (worker: WorkerProcess, run: Run) => worker.heapMiB + heapOf(run) <
 const request = (over: Partial<RunOptions> = {}) => readRunOptions({ tenant: "a", code: "", ...over });
 
 function open(t: TestContext, name: string) {
-  const pool = new Pool(readPoolOptions({}), attacker(name));
+  const pool = new Pool(readPoolOptions({}), starterOf(name));
   // Before `watchSteps`, which looks until its own hook, so that it sees the close too.
   t.after(async () => {
     await pool.close(true);
@@ -112,7 +122,7 @@ test("a run that every process hands back is given up after the third", time, as
 });
 
 test("a process may take runs after one that ended at a limit, and leave for that one then", time, async (t) => {
-  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 4, maxRunsPerTenant: 4 }), attacker("leaves after an end"));
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 4, maxRunsPerTenant: 4 }), starterOf("leaves after an end"));
   t.after(() => pool.close(true));
   const seen = watchSteps(t);
   const status = async () => (await pool.run(request())).status;
@@ -131,7 +141,7 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
-  const worker = new WorkerProcess(attacker(name), false, "a", owner);
+  const worker = new WorkerProcess(lonely(t, name), false, "a", owner);
   worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
@@ -187,9 +197,10 @@ test("a process that does not end its run is ended 10 seconds after the wall lim
 /** The process of a setup is trusted, but V8 in it may fail in any way. */
 test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
   const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });
+  const starts = watchStarts(t);
   const start = (name: string) => {
     const gone = Promise.withResolvers<void>();
-    const setup = new Setup(attacker(name), request, () => gone.resolve());
+    const setup = new Setup(lonely(t, name), request, () => gone.resolve());
     setup.start();
     t.after(() => setup.cancel());
     return { setup, gone: gone.promise };
@@ -202,12 +213,10 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
     const { setup, gone } = start(name);
     if (name === "endless") while (setup.deadline === Infinity) await sleep(5);
     const rejects = assert.rejects(setup.result, { code, message });
-    const kills = t.mock.method(ChildProcess.prototype, "kill");
     for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
-    assert.equal(kills.mock.callCount(), 0);
+    assert.equal(starts.at(-1)!.kills, 0);
     for (const late of [ms, ms + 500]) setup.check(performance.now() + late);
-    assert.equal(kills.mock.callCount(), 1);
-    kills.mock.restore();
+    assert.equal(starts.at(-1)!.kills, 1);
     await rejects;
     await gone;
   }
@@ -219,7 +228,7 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
 });
 
 test("a pool looks after its setups: one whose process is never ready rejects", time, async (t) => {
-  const pool = new Pool(readPoolOptions({ idleProcessMs: 10 }), attacker("silent"));
+  const pool = new Pool(readPoolOptions({ idleProcessMs: 10 }), starterOf("silent"));
   t.after(() => pool.close(true));
   // Each look at the clock is a second later.
   let now = performance.now();
@@ -231,7 +240,7 @@ test("a pool looks after its setups: one whose process is never ready rejects", 
 });
 
 test("a worker's program that is not there rejects", time, async () => {
-  const pool = new Pool(readPoolOptions({}), join(folder, "nothing"));
+  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), join(folder, "nothing")));
   await assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /ENOENT/,
@@ -304,7 +313,7 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
 });
 
 test("the place of a process that was leaving goes to the next run as soon as it is ended", time, async (t) => {
-  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("stays"));
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), starterOf("stays"));
   t.after(async () => {
     await pool.close(true);
     assert.deepEqual(seen.wrong, []);
@@ -329,7 +338,7 @@ test("the place of a process that was leaving goes to the next run as soon as it
 
 for (const count of [1, 2]) {
   test(`of ${count} that are leaving, one place is kept for the tenant's next run, and others go to the next in line`, time, async (t) => {
-    const pool = new Pool(readPoolOptions({ maxProcesses: count, maxRunsPerTenant: count }), attacker("stays"));
+    const pool = new Pool(readPoolOptions({ maxProcesses: count, maxRunsPerTenant: count }), starterOf("stays"));
     t.after(async () => {
       await pool.close(true);
       assert.deepEqual(seen.wrong, []);
@@ -422,7 +431,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
   const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
-  const worker = new WorkerProcess(attacker("endless"), false, "a", owner);
+  const worker = new WorkerProcess(lonely(t, "endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 } }), 0);
@@ -472,16 +481,13 @@ test("a run cancelled while its process hands out the news of its end leaves onc
   await assert.rejects(run.result, { code: "ISOTAPE_WORKER_START_FAILED" });
   assert.equal((await second.result).status, "cancelled");
   assert.deepEqual(left.map(({ order }) => order), [0, 1]);
-  let started = 0;
-  const count = () => void started++;
-  subscribe("child_process", count);
-  t.after(() => unsubscribe("child_process", count));
+  const starts = watchStarts(t);
   worker.launch();
-  assert.equal(started, 0);
+  assert.equal(starts.length, 0);
 });
 
 test("a process that is never ready takes no more runs than may run at once, and then the next tenant's turn comes", time, async (t) => {
-  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 3 }), attacker("silent"));
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 3 }), starterOf("silent"));
   t.after(() => pool.close(true));
   const starts = t.mock.method(WorkerProcess.prototype, "start");
   const run = (tenant: string, over: Partial<RunOptions> = {}) => {
@@ -522,7 +528,7 @@ test("a process that is never ready takes no more runs than may run at once, and
 });
 
 test("a process with an ended run and an answer on its way is the one to be idle first", time, async (t) => {
-  const pool = new Pool(readPoolOptions({ maxProcesses: 2 }), attacker("holds"));
+  const pool = new Pool(readPoolOptions({ maxProcesses: 2 }), starterOf("holds"));
   t.after(() => pool.close(true));
   const starts = t.mock.method(WorkerProcess.prototype, "start");
   const run = (tenant: string, wallMs: number, ask: () => unknown) => {
@@ -547,7 +553,7 @@ test("a process with an ended run and an answer on its way is the one to be idle
 });
 
 test("a run whose signal cannot be listened to is rejected, and does not run later", time, async (t) => {
-  const pool = new Pool(readPoolOptions({}), attacker("holds"));
+  const pool = new Pool(readPoolOptions({}), starterOf("holds"));
   const { signal } = new AbortController();
   signal.addEventListener = () => {
     throw new Error("no listener");

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunResult } from "isotape";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { starters, until, workers } from "./processes.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
@@ -234,11 +234,11 @@ test("a program that ignores its stop costs its process, but not the runs beside
 test("the worker processes end with the service, also one with a program in a loop", time, async () => {
   const script = `
     import { Isotape } from "isotape";
-    import { workers } from "./processes.ts";
+    import { starters, workers } from "./processes.ts";
     const isotape = new Isotape();
     await isotape.run({ tenant: "a", code: "export default 1" });
     void isotape.run({ tenant: "b", code: "for (;;);", limits: { cpuMs: 60000, wallMs: 60000 } });
-    setTimeout(() => console.log(workers().join()), 200);
+    setTimeout(() => console.log([...starters(), ...workers()].join()), 200);
   `;
   const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: import.meta.dirname,
@@ -246,7 +246,7 @@ test("the worker processes end with the service, also one with a program in a lo
   });
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const ids = line.toString().trim().split(",").map(Number);
-  assert.equal(ids.length, 2);
+  assert.equal(ids.length, 3);
   service.kill("SIGKILL");
   const lives = (id: number) => {
     try {
@@ -256,4 +256,43 @@ test("the worker processes end with the service, also one with a program in a lo
     }
   };
   await until(() => !ids.some(lives));
+});
+
+const lost = "The process that starts the workers ended with signal SIGKILL.";
+
+test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", time, async (t) => {
+  const { run, held, busy } = open(t);
+  const waits = await held("a");
+  const loops = busy("b", 50_000);
+  const beside = await held("b");
+  const [starter] = starters();
+  const before = workers();
+  process.kill(starter!, "SIGKILL");
+  for (const result of await Promise.all([waits.result, loops, beside.result])) {
+    assert.ok(result.status === "lost");
+    // No program is to blame, also not one that was alone.
+    assert.deepEqual([result.alone, result.reason], [false, lost]);
+  }
+  // Nothing says so but the system: they were killed, and are not our children.
+  await until(() => !before.some((id) => existsSync(`/proc/${id}`)));
+  assert.equal((await run("a")).status, "ok");
+  assert.equal(starters().length, 1);
+  assert.notEqual(starters()[0], starter);
+});
+
+test("the starter dies while nothing runs: no run hears of it", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  const [starter] = starters();
+  process.kill(starter!, "SIGKILL");
+  await until(() => !existsSync(`/proc/${starter}`));
+  assert.equal((await run("a")).status, "ok");
+});
+
+test("`close` leaves no process, also none that starts workers", time, async (t) => {
+  const { isotape, run } = open(t);
+  await run("a");
+  assert.equal(starters().length, 1);
+  await isotape.close();
+  assert.deepEqual([starters(), workers()], [[], []]);
 });

@@ -41,6 +41,8 @@ pub fn main() -> ExitCode {
             wrong_thread,
             blocked_signal,
             silent,
+            starter,
+            started,
         ],
         named![
             it_cannot_open_files,
@@ -68,6 +70,7 @@ pub fn main() -> ExitCode {
             clocks_work_without_the_fast_path,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
+            the_starter_is_refused_what_is_listed_and_so_is_what_it_starts,
         ],
     )
 }
@@ -1451,4 +1454,125 @@ fn a_forbidden_call_is_named() {
     // Without stderr there is still the signal.
     let End { signal, stderr, .. } = run("silent", &[]);
     assert_eq!((signal, &stderr[..]), (Some(libc::SIGSYS), ""));
+}
+
+/// Locks itself as the process that starts workers, and starts this program again to look what that one may do.
+fn starter(_: &[String]) {
+    // SAFETY: nobody uses the environment or another descriptor from here on.
+    let locked = unsafe {
+        isotape_sandbox::lock_starter(&[
+            io::stdin().as_fd(),
+            io::stdout().as_fd(),
+            io::stderr().as_fd(),
+        ])
+    };
+    locked.unwrap();
+    started(&[]);
+    let program = std::env::current_exe().unwrap();
+    let status = Command::new(program)
+        .args(["--inside", "started"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+}
+
+fn started(_: &[String]) {
+    let none = u64::MAX;
+    // The arguments would end in another error, if the call went through.
+    let refused = [
+        (libc::SYS_socket, [1, 1, 0, 0, 0, 0]),
+        (libc::SYS_socket, [2, 1, 0, 0, 0, 0]),
+        (libc::SYS_socketpair, [2, 1, 0, 0, 0, 0]),
+        (libc::SYS_connect, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_bind, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_listen, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_accept4, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_io_uring_setup, [1, 0, 0, 0, 0, 0]),
+        (libc::SYS_creat, [0; 6]),
+        (libc::SYS_truncate, [0; 6]),
+        (libc::SYS_renameat2, [none, 0, none, 0, 0, 0]),
+        (libc::SYS_mkdirat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_unlinkat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_linkat, [none, 0, none, 0, 0, 0]),
+        (libc::SYS_symlinkat, [0, none, 0, 0, 0, 0]),
+        (libc::SYS_fchmodat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_fchmod, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_fchownat, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_utimensat, [none, 0, 0, none, 0, 0]),
+        (libc::SYS_ptrace, [16, none, 0, 0, 0, 0]),
+        (libc::SYS_process_vm_readv, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_process_vm_writev, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_pidfd_getfd, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_pidfd_send_signal, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_perf_event_open, [0; 6]),
+        (libc::SYS_shmget, [0; 6]),
+        (libc::SYS_unshare, [1, 0, 0, 0, 0, 0]),
+        (libc::SYS_setns, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_mount, [0; 6]),
+        (libc::SYS_setuid, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_setresuid, [none; 6]),
+        (libc::SYS_keyctl, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_bpf, [none, 0, 0, 0, 0, 0]),
+        // Signals to a group and to all, and another one than SIGKILL.
+        (libc::SYS_kill, [0, 0, 0, 0, 0, 0]),
+        (libc::SYS_kill, [none, 9, 0, 0, 0, 0]),
+        (libc::SYS_kill, [(-7_i64) as u64, 9, 0, 0, 0, 0]),
+        (libc::SYS_kill, [0xffff_fff9, 9, 0, 0, 0, 0]),
+        // The limits of another process.
+        (libc::SYS_prlimit64, [none, 7, 0, 0, 0, 0]),
+        // The first call of the third table, which is `read`.
+        (0x4000_0000, [none, 0, 0, 0, 0, 0]),
+    ];
+    let error = |number, args| call(number, args).map_err(|error| error.raw_os_error().unwrap());
+    for (number, args) in refused {
+        assert_eq!(error(number, args), Err(libc::EPERM), "{number} {args:x?}");
+    }
+    for number in [libc::SYS_clone3, libc::SYS_openat2] {
+        assert_eq!(error(number, [0; 6]), Err(libc::ENOSYS), "{number}");
+    }
+    // Each namespace. What went through would make a process.
+    for flag in [
+        0x2_0000_u64,
+        0x200_0000,
+        0x400_0000,
+        0x800_0000,
+        0x1000_0000,
+        0x2000_0000,
+        0x4000_0000,
+    ] {
+        assert_eq!(
+            error(libc::SYS_clone, [flag | 17, 0, 0, 0, 0, 0]),
+            Err(libc::EPERM),
+            "{flag:x}"
+        );
+    }
+    // Writing in all its forms: O_WRONLY, O_RDWR, and with reading O_CREAT, O_TRUNC, O_APPEND, O_TMPFILE.
+    let descriptor = libc::AT_FDCWD as u64;
+    let path = c"/dev/null".as_ptr() as u64;
+    for flags in [1, 2, 3, 0o100, 0o1000, 0o2000, 0o20_200_000] {
+        assert_eq!(
+            error(libc::SYS_openat, [descriptor, path, flags, 0, 0, 0]),
+            Err(libc::EPERM),
+            "{flags:o}"
+        );
+        assert_eq!(
+            error(libc::SYS_open, [path, flags, 0, 0, 0, 0]),
+            Err(libc::EPERM),
+            "{flags:o}"
+        );
+    }
+    File::open("/dev/null").unwrap();
+    UnixStream::pair().unwrap();
+    // The child ends by the one signal that is allowed.
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    say("refused as listed");
+}
+
+fn the_starter_is_refused_what_is_listed_and_so_is_what_it_starts() {
+    run("starter", &[]).assert_ok("refused as listed\nrefused as listed\n");
 }
