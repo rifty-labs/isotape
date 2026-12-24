@@ -514,7 +514,7 @@ fn check() -> Result<(), String> {
         println!("{}: ran", scenario.id);
     }
     driver::agree(&identities)?;
-    spare::check()?;
+    spare::check(programs.harness())?;
     println!("isolates made ahead: ran");
     Ok(())
 }

@@ -3,6 +3,7 @@
 //!
 //! The times are never a valid result: nothing here looks at whether the machine is quiet. The counts are exact.
 
+use std::path::Path;
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -70,6 +71,7 @@ struct Measured {
 }
 
 pub fn report() -> Result<(), String> {
+    let harness = std::env::current_exe().map_err(|error| error.to_string())?;
     let processors = thread::available_parallelism()
         .map_err(|error| error.to_string())?
         .get();
@@ -86,7 +88,7 @@ pub fn report() -> Result<(), String> {
             let mut sides = [Vec::new(), Vec::new()];
             for launch in 0..LAUNCHES {
                 for side in [launch % 2, 1 - launch % 2] {
-                    sides[side].push(launch_one(id, side == 1, callers, load.pauses)?);
+                    sides[side].push(launch_one(&harness, id, side == 1, callers, load.pauses)?);
                 }
             }
             let [without, with] = &sides;
@@ -112,8 +114,9 @@ pub fn report() -> Result<(), String> {
 }
 
 /// No times: with a pause after each run, every one finds its isolate, and none is made for nothing.
-pub fn check() -> Result<(), String> {
-    let measured = launch_one("empty", true, 1, true)?;
+/// `harness`: this program as it was built last. The one that runs may have been replaced by that.
+pub fn check(harness: &Path) -> Result<(), String> {
+    let measured = launch_one(harness, "empty", true, 1, true)?;
     if (measured.made_on_the_way, measured.dropped) == (0.0, 0.0) {
         return Ok(());
     }
@@ -131,11 +134,16 @@ fn of(side: &[Measured], what: fn(&Measured) -> f64) -> f64 {
     median(&side.iter().map(what).collect::<Vec<_>>())
 }
 
-fn launch_one(id: &str, is_on: bool, callers: usize, pauses: bool) -> Result<Measured, String> {
-    let program = std::env::current_exe().map_err(|error| error.to_string())?;
+fn launch_one(
+    harness: &Path,
+    id: &str,
+    is_on: bool,
+    callers: usize,
+    pauses: bool,
+) -> Result<Measured, String> {
     let on = if is_on { "with" } else { "without" };
     let pauses = if pauses { "pauses" } else { "none" };
-    let output = command(program)
+    let output = command(harness)
         .args(["spare-engine", id, on, &callers.to_string(), pauses])
         .output()
         .map_err(|error| error.to_string())?;
