@@ -197,7 +197,8 @@ fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run
         grace,
     )?;
     let run = Run(running.clone());
-    threads::run(Box::new(move || on_thread(running, program)))
+    let among_strangers = program.among_strangers;
+    threads::run(among_strangers, move || on_thread(running, program))
         .map_err(|error| Error::System("a thread", error))?;
     Ok(run)
 }
@@ -223,12 +224,12 @@ fn held_by(program: &Program) -> Held {
 /// ```
 pub fn warm_up() -> Result<(), Error> {
     engine::start(engine::abort);
-    threads::run(Box::new(|| {
+    threads::run(false, || {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
         v8::scope!(let scope, &mut isolate);
         counts::context(scope);
-    }))
+    })
     .map_err(|error| Error::System("a thread", error))
 }
 
@@ -1320,9 +1321,9 @@ pub(crate) mod tests {
         body: impl FnOnce(&Arc<Running>) + Send + 'static,
     ) -> mpsc::Receiver<&'static str> {
         let (running, hears) = running();
-        threads::run(Box::new(move || {
+        threads::run(false, move || {
             isolate::guarded(&running, || body(&running));
-        }))
+        })
         .unwrap();
         hears
     }
@@ -1346,13 +1347,13 @@ pub(crate) mod tests {
         }
         let (running, hears) = running();
         let ours = running.clone();
-        threads::run(Box::new(move || {
+        threads::run(false, move || {
             isolate::guarded(&running, || {
                 running.control.finish().unwrap();
                 running.say_end(Vec::new());
                 isolate::lose_this_thread(Lost::OutOfMemory);
             });
-        }))
+        })
         .unwrap();
         assert_eq!(hears.recv(), Ok("ended"));
         assert_eq!(hears.recv(), Ok("leaving"));

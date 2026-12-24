@@ -239,7 +239,7 @@ unsafe extern "C" {
 ///
 /// A block that is kept also keeps the pages around it: PartitionAlloc gives back 4 to 16 of them at once, when no block
 /// is left there. Who arranges it that each of the 1664 blocks lies among others has 31 MiB kept, 104 with pages of 16 KiB.
-/// So a thread that waits for its next run empties its cache, and one that never runs a program does it often: see
+/// So a thread for runs empties its cache [when it is time](crate::threads::run), and any other does it often: see
 /// [`super::EMPTY_AFTER`].
 mod thread_cache {
     use std::ffi::c_void;

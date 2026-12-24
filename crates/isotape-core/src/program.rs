@@ -207,6 +207,8 @@ impl Program {
     /// - Every clock the program can read goes in steps of 0.1 ms.
     /// - No run waits for its thread. One that is not back [`STOP_GRACE`](crate::STOP_GRACE) after the
     ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
+    /// - The thread of the program gives back the memory that it has kept before it takes another program. Else that
+    ///   stays for the next one, or for a second.
     ///
     /// ```
     /// # use isotape_core::Program;

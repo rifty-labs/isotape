@@ -79,7 +79,7 @@ pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
         Grace::USUAL,
     )?;
     let run = Run(running.clone());
-    threads::run(Box::new(move || on_thread(&setup, &running)))
+    threads::run(false, move || on_thread(&setup, &running))
         .map_err(|error| Error::System("a thread", error))?;
     Ok(run)
 }

@@ -1291,15 +1291,20 @@ next `input`.
   this about with every run it has, so it has at most `maxRunsPerTenant` times that. No limit counts them, `'process-memory'` neither. Each run has its own 4 MiB: one
   that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - **Small blocks that a program has freed are kept for a while,** so that programs that need many do not wait for each
-  other: up to 224 KiB for a run. No limit counts them. They go when the thread of the run has had nothing to do for a
-  second, and the next run on it takes them over. A hostile program can have each of them keep the memory around it as
-  well. Calculated, that is at most 31 MiB for each run, and on a Mac 104 MiB, because its memory pages are larger. So a
-  tenant can take `maxRunsPerTenant` times that, by default 250 MiB, on a Mac 830. What a program that
-  [does not stop](#limits) keeps goes with its process.
-- V8's own threads free buffers for all programs of a process, and keep small blocks too. There are up to 16 of them, one
-  less than the machine has processors. All of them together keep at most 109 MiB, on a Mac 272, until the process ends,
-  also after the program is over. By default a tenant can bring that about only in its own processes, in
-  `'shared-process'` one tenant can do it for all.
+  other: up to 224 KiB on the thread of each run. No limit counts them. By default they stay there for the next run of
+  the same tenant, and go after a second without one. In `'shared-process'` they go right after each run, before another
+  can use the thread. A hostile program can have each of them keep the memory around it as well. Calculated, that is at
+  most 31 MiB for each run, and on a Mac 104 MiB, because its memory pages are larger. For the 8 runs that a tenant has at
+  once by default, that is 250 MiB, on a Mac 830. It can be more for a second: you have the result of a run before it is
+  cleaned up, and the next one can begin on another thread then. What a program that [does not stop](#limits) keeps goes
+  with its process.
+- To give these blocks back takes a moment, at most 1664 of them with the memory around each: some 7 ms if a program has
+  arranged it so, else less than 0.1. No run of another tenant waits for it and it is on nobody's `cpuMs`, but it takes one
+  processor for that long. In `'shared-process'` the smallest runs take some 5% more processor time for it.
+- V8's own threads free buffers for all programs of a process, and keep small blocks too. There are as many as the machine
+  has processors, 16 at most. All of them together keep at most 109 MiB, on a Mac 272, until the process ends, also after
+  the program is over. By default a tenant can bring that about only in its own processes, in `'shared-process'` one
+  tenant can do it for all. The few threads of isotape itself have the same bound, 7 MiB each, on a Mac 17.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). 3.5 of them are for programs, as said above: 20 runs at once with the default `heapMiB` of 128. In the
   default placement runs of a tenant that no longer fit into its process wait.
