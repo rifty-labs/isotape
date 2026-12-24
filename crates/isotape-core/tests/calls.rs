@@ -27,6 +27,9 @@ impl Outlet for Line {
     fn leaving(&self, _: Lost) {
         panic!("a program did not stop");
     }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
+    }
     fn ended(&self, body: Vec<u8>) {
         Ended::read(&body).assert_value("1");
         self.0.send(Said::Ended).unwrap();

@@ -10,7 +10,7 @@ use crate::limits::Limits;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, Lost, V8_FLAGS, counts, uncounted, views};
+use crate::{Error, Lost, V8_FLAGS, counts, pages, views, wasm};
 
 const MIB: usize = 1024 * 1024;
 
@@ -186,12 +186,17 @@ impl Snapshot {
             // SAFETY: the isolate is gone when this function returns, `self` is not.
             .snapshot_blob(unsafe { self.startup_data() });
         let mut isolate = counts::isolate_from_a_state(params);
+        // Only now, as for a run. The buffers come with the context.
+        let _pages = pages::Owner::enter(array_buffers.clone());
         v8::scope!(let scope, &mut isolate);
         let context =
             counts::context_from_a_state(scope).ok_or("V8 cannot load what it stored.")?;
+        if array_buffers.had_paged_buffer() {
+            return Err(RESIZABLE.into());
+        }
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let caught, scope);
-        uncounted::close_rest(caught).ok_or("V8 cannot finish what it loaded.")?;
+        wasm::open_in_snapshot(caught).ok_or("V8 cannot finish what it loaded.")?;
         let needs = Needs {
             // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
             heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
@@ -201,8 +206,8 @@ impl Snapshot {
         if needs.array_buffer_bytes > 0 && !views::all_point_into_their_buffers(caught, context) {
             return Err(
                 "An `ArrayBuffer` that the setup left leads to a `DataView` of itself, by a property, its class or its \
-                 prototype, for instance `buffer.view = new DataView(buffer)`. V8 cannot load that. Keep the two side by side, as in \
-                 `{ buffer, view }`, or create the `DataView` on first use."
+                 prototype, for instance `buffer.view = new DataView(buffer)`. V8 cannot load that. Keep the two side by \
+                 side, as in `{ buffer, view }`, or create the `DataView` on first use."
                     .into(),
             );
         }
@@ -220,6 +225,19 @@ impl Snapshot {
         bytes.into()
     }
 }
+
+/// V8 stores a typed array that is out of bounds as if it had no memory. When a program that loaded it makes
+/// the buffer larger again, the array is in bounds, and begins at address 0: the program reads and writes at
+/// addresses it chooses, or crashes there. `SerializeJSTypedArray` in V8's `src/snapshot/serializer.cc` and `PostProcessNewJSReceiver` in
+/// `deserializer.cc`.
+///
+/// So no buffer that can still change its size gets into a state, whatever its views. Each has pages of its own,
+/// also an empty one, and V8 reserves them when it loads it: [`Snapshot::load`] sees that, however well the setup
+/// has hidden the buffer. What V8 adds only when a program starts, `SharedArrayBuffer` and `WebAssembly.Memory`, no setup
+/// can have, and it would be seen in the same way. A buffer of a fixed size never brings a view back into bounds.
+const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. V8 does not store all views of one right, and a \
+     program could then write outside of it. Create it on first use instead, or keep a copy of a fixed size: \
+     `buffer.transferToFixedLength()`.";
 
 /// Some of V8's own objects are only a shell around one in C++. V8 stores the shell with a null pointer
 /// and says nothing, and a program that touches the object ends its process. All such shells are of one
@@ -278,6 +296,8 @@ impl Outlet for Proof {
     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 
     fn leaving(&self, _: Lost) {}
+
+    fn worn_out(&self) {}
 
     fn ended(&self, body: Vec<u8>) {
         // If nobody waits any more there is nobody to tell.

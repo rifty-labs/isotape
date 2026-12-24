@@ -6,9 +6,8 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunOptions, RunResult } from "isotape";
 import { Session } from "../src/protocol/session.ts";
-import { HAS_STARTER } from "../src/starter.ts";
 import { open } from "./open.ts";
-import { isKnown, needsStarter, starters, until, workers } from "./processes.ts";
+import { isKnown, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
@@ -304,14 +303,49 @@ test("the worker processes end with the service, also one with a program in a lo
   const [line] = (await once(service.stdout, "data")) as [Buffer];
   const ids = line.toString().trim().split(",").map(Number);
   // There may be one more, that stands ready.
-  assert.ok(ids.length >= (HAS_STARTER ? 3 : 2));
+  assert.ok(ids.length >= 3);
   service.kill("SIGKILL");
   await until(() => !ids.some(isKnown));
 });
 
+test("the workers end with the service, not later with programs it has started at the same time", time, async (t) => {
+  // Such a program would keep the service's end of a pipe open if it got a copy.
+  const script = `
+    import { spawn } from "node:child_process";
+    import { Isotape } from "isotape";
+    import { starters, workers } from "./processes.ts";
+    const others = [];
+    const other = () => others.push(spawn("/bin/sleep", ["90"], { stdio: "ignore", detached: true }).pid);
+    const isotape = new Isotape();
+    other();
+    const runs = ["a", "b", "c"].map((tenant) => (other(), isotape.run({ tenant, code: "export default 1" })));
+    other();
+    await Promise.all(runs);
+    const begun = Promise.withResolvers();
+    const code = "export default async (_, host) => { await host.begun(); for (;;); }";
+    void isotape.run({ tenant: "a", code, host: { begun: begun.resolve }, limits: { cpuMs: 60000, wallMs: 60000 } });
+    other();
+    await begun.promise;
+    console.log(JSON.stringify([[...starters(), ...workers()], others]));
+  `;
+  const service = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: import.meta.dirname,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const [line] = (await once(service.stdout, "data")) as [Buffer];
+  const [ours, others] = JSON.parse(line.toString()) as [number[], number[]];
+  // They live longer than this test may take, so the numbers are still theirs.
+  t.after(() => others.filter(isKnown).forEach((other) => process.kill(other)));
+  // One may have been started ahead.
+  assert.ok(ours.length >= 4);
+  service.kill("SIGKILL");
+  await until(() => !ours.some(isKnown));
+  assert.deepEqual(others.map(isKnown), others.map(() => true));
+});
+
 const lost = "The process that starts the workers ended with signal SIGKILL.";
 
-test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", { ...time, ...needsStarter }, async (t) => {
+test("if the process that starts the workers dies, they all end with it, and the next run gets a new one", time, async (t) => {
   const { run, held, busy } = open(t);
   const waits = await held("a");
   const loops = busy("b", 50_000);
@@ -324,14 +358,14 @@ test("if the process that starts the workers dies, they all end with it, and the
     // No program is to blame, also not one that was alone.
     assert.deepEqual([result.alone, result.reason], [false, lost]);
   }
-  // Nothing says so but the system: they were killed, and are not our children.
+  // Only the system says so: they are not our children. On Linux it has killed them, on macOS their input was closed.
   await until(() => !before.some(isKnown));
   assert.equal((await run("a")).status, "ok");
   assert.equal(starters().length, 1);
   assert.notEqual(starters()[0], starter);
 });
 
-test("if the starter dies with many workers, Node does not warn the service of a leak", { ...time, ...needsStarter }, async (t) => {
+test("if the starter dies with many workers, Node does not warn the service of a leak", time, async (t) => {
   const warnings: Error[] = [];
   const note = (warning: Error) => void warnings.push(warning);
   process.on("warning", note);
@@ -345,7 +379,7 @@ test("if the starter dies with many workers, Node does not warn the service of a
   assert.deepEqual(warnings, []);
 });
 
-test("the starter dies while nothing runs: no run hears of it", { ...time, ...needsStarter }, async (t) => {
+test("the starter dies while nothing runs: no run hears of it", time, async (t) => {
   const { run } = open(t);
   const starts = watchStarts(t);
   await run("a");
@@ -360,7 +394,9 @@ test("the starter dies while nothing runs: no run hears of it", { ...time, ...ne
 test("`close` leaves no process, also none that starts workers", time, async (t) => {
   const { isotape, run } = open(t);
   await run("a");
-  assert.equal(starters().length, HAS_STARTER ? 1 : 0);
+  const all = [...starters(), ...workers()];
+  assert.ok(all.length >= 2);
   await isotape.close();
-  assert.deepEqual([starters(), workers()], [[], []]);
+  assert.deepEqual(all.filter(isKnown), []);
+  assert.deepEqual(starters(), []);
 });

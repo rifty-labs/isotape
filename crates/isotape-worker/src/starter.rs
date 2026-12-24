@@ -2,6 +2,10 @@
 //! tables of its whole memory for each start. This process is small, so it is quick. It runs no program of a
 //! guest, does not start V8, and is given nothing to read but the orders below. docs/protocol.md, "The starter".
 
+#[cfg_attr(target_os = "macos", path = "starter/macos.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "starter/linux.rs")]
+mod system;
+
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
@@ -9,8 +13,10 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use isotape_sandbox::close_inherited;
 
@@ -31,8 +37,19 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then.
-pub fn start(lock_down: Lock, program: OsString) -> ! {
+/// Ends all workers then. `for_tests` stands in for what the system says about memory: the MiB a worker may have while
+/// the machine is short of it, and a file with the system's level.
+pub fn start(lock_down: Lock, program: OsString, for_tests: &[&str]) -> ! {
+    let most_memory = match for_tests.first() {
+        None => system::most_memory(),
+        Some(_) if system::most_memory().is_none() => {
+            end("nobody looks at the memory of workers on this system yet")
+        }
+        Some(text) => match text.parse::<u32>() {
+            Ok(mib) => Some(u64::from(mib) << 20),
+            Err(_) => end(&format!("{} is no number of MiB", plain(text))),
+        },
+    };
     // SAFETY: the service gives descriptors 0 and 3 to this process for this, and nothing else here uses them.
     let (orders, service) = unsafe { (File::from_raw_fd(0), UnixStream::from_raw_fd(3)) };
     // No worker gets it: only the ends of its own pipes stay open where it starts.
@@ -72,6 +89,10 @@ pub fn start(lock_down: Lock, program: OsString) -> ! {
         program,
         service,
         workers: HashMap::new(),
+        most_memory,
+        level: for_tests.get(1).map(PathBuf::from),
+        looked: Instant::now(),
+        out_of_control: HashMap::new(),
         under_way: VecDeque::new(),
         killed: Vec::new(),
         answers: Vec::new(),
@@ -88,11 +109,22 @@ pub fn start(lock_down: Lock, program: OsString) -> ! {
     }
 }
 
+/// With too many files open Node cannot take a pipe. On Linux it says so and goes on, on macOS it closes the socket.
+const CLOSED: &str = "the service closed its socket. It may have too many files open (`ulimit -n`)";
+
 struct Starter {
     program: OsString,
     service: UnixStream,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
     workers: HashMap<u32, Child>,
+    /// The most bytes a worker may have while the machine is short of memory. None if nobody looks.
+    most_memory: Option<u64>,
+    /// What says whether it is, if not the system.
+    level: Option<PathBuf>,
+    /// When it last looked how much they have.
+    looked: Instant,
+    /// Those killed for that, and the bytes they had.
+    out_of_control: HashMap<u32, u64>,
     /// Ends of pipes, and whose, until the service says that it has them. macOS has lost some that were closed on
     /// their way (<https://crbug.com/298276>).
     under_way: VecDeque<(u32, OwnedFd)>,
@@ -104,13 +136,17 @@ struct Starter {
 }
 
 impl Starter {
-    /// Returns when the service has closed the orders, or the socket: it closes both when it ends, one after the other.
+    /// Returns when the service has closed the orders, or the socket: it closes both when it ends, one after the other. On
+    /// macOS a closed socket is an error, see `CLOSED`.
     fn work(&mut self, mut orders: File, mut ended: UnixStream) -> Result<(), String> {
         let mut buffer = [0; 4096];
         let mut length = 0;
         loop {
-            let ready = wait([orders.as_fd(), self.service.as_fd(), ended.as_fd()])
-                .map_err(|error| format!("it could not wait for orders: {error}"))?;
+            let ready = wait(
+                [orders.as_fd(), self.service.as_fd(), ended.as_fd()],
+                self.looks_again_in(),
+            )
+            .map_err(|error| format!("it could not wait for orders: {error}"))?;
             if ready[0] {
                 match orders.read(&mut buffer[length..]) {
                     Ok(0) if length == 0 => return Ok(()),
@@ -139,7 +175,50 @@ impl Starter {
                 self.tell_killed()?;
                 self.look()?;
             }
+            if self.looks_again_in() == Some(Duration::ZERO) {
+                self.look_at_memory()?;
+            }
         }
+    }
+
+    /// When the memory of the workers is looked at next. None if there is nothing to look at.
+    fn looks_again_in(&self) -> Option<Duration> {
+        let looks = self.most_memory.is_some() && !self.workers.is_empty();
+        looks.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
+    }
+
+    /// Kills those that have too much while the machine is short of memory. This is for one that a program has taken over,
+    /// so that it cannot take the machine down. Much alone is no reason: the system counts shared bytes again for each run
+    /// that reads them, so honest programs can seem to have more than there is.
+    fn look_at_memory(&mut self) -> Result<(), String> {
+        self.looked = Instant::now();
+        for (&number, worker) in &mut self.workers {
+            if self.out_of_control.contains_key(&number) {
+                continue;
+            }
+            let bytes = match system::memory_of(worker.id()) {
+                Ok(bytes) => bytes,
+                // It is about to end.
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                // Or it would have no bound, and nobody would hear of it.
+                Err(error) => {
+                    return Err(format!(
+                        "the system does not say how much memory a worker has: {error}"
+                    ));
+                }
+            };
+            if self.most_memory.is_none_or(|most| bytes <= most) {
+                continue;
+            }
+            let is_short = system::is_short_of_memory(self.level.as_deref()).map_err(|error| {
+                format!("the system does not say whether it is short of memory: {error}")
+            })?;
+            if is_short {
+                kill(worker);
+                self.out_of_control.insert(number, bytes);
+            }
+        }
+        Ok(())
     }
 
     fn obey(&mut self, what: u32, number: u32) -> Result<(), String> {
@@ -242,8 +321,14 @@ impl Starter {
             self.workers.remove(&number);
             let or_null = |code: Option<i32>| code.map_or("null".into(), |code| code.to_string());
             let (code, signal) = (or_null(status.code()), or_null(status.signal()));
+            // One that had ended by itself before it was killed did not end for that.
+            let was_killed = status.signal() == Some(libc::SIGKILL);
+            let memory = match self.out_of_control.remove(&number) {
+                Some(bytes) if was_killed => format!(r#","memory":{bytes}"#),
+                _ => String::new(),
+            };
             self.tell(&format!(
-                r#"{{"ended":{number},"code":{code},"signal":{signal}}}"#
+                r#"{{"ended":{number},"code":{code},"signal":{signal}{memory}}}"#
             ))?;
         }
         Ok(())
@@ -264,6 +349,7 @@ impl Starter {
     fn hear(&mut self) -> Result<bool, String> {
         let mut buffer = [0; 1024];
         let read = match self.service.read(&mut buffer) {
+            Ok(0) if cfg!(target_os = "macos") => return Err(CLOSED.into()),
             Ok(0) => return Ok(false),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
@@ -303,6 +389,9 @@ impl Starter {
 }
 
 fn cannot_tell(error: &io::Error) -> String {
+    if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::BrokenPipe {
+        return CLOSED.into();
+    }
     format!("the service cannot be told: {error}")
 }
 
@@ -386,8 +475,13 @@ fn send_with(service: &UnixStream, bytes: &[u8], descriptor: BorrowedFd<'_>) -> 
     }
 }
 
-/// Which of them have something to read, or were closed. Waits until there is one.
-fn wait<const N: usize>(descriptors: [BorrowedFd<'_>; N]) -> io::Result<[bool; N]> {
+/// Which of them have something to read, or were closed. Waits until there is one, or for `most`.
+fn wait<const N: usize>(
+    descriptors: [BorrowedFd<'_>; N],
+    most: Option<Duration>,
+) -> io::Result<[bool; N]> {
+    // Rounded up, or it would come back too early again and again.
+    let most = most.map_or(-1, |most| most.as_micros().div_ceil(1000) as libc::c_int);
     let mut asked = descriptors.map(|descriptor| libc::pollfd {
         fd: descriptor.as_raw_fd(),
         events: libc::POLLIN,
@@ -395,7 +489,7 @@ fn wait<const N: usize>(descriptors: [BorrowedFd<'_>; N]) -> io::Result<[bool; N
     });
     loop {
         // SAFETY: `asked` has `N` places.
-        if unsafe { libc::poll(asked.as_mut_ptr(), N as _, -1) } >= 0 {
+        if unsafe { libc::poll(asked.as_mut_ptr(), N as _, most) } >= 0 {
             return Ok(asked.map(|one| one.revents != 0));
         }
         let error = io::Error::last_os_error();

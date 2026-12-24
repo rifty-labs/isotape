@@ -1,5 +1,6 @@
 //! The dear steps of a run. V8 is asked for each of them only here, so none goes uncounted: `clippy.toml`
-//! refuses its functions everywhere else in this crate. `tests/counts.rs` holds the numbers.
+//! refuses its functions everywhere else in this crate. `tests/counts.rs` holds the numbers. Waking a
+//! program for its answers is no step of V8's, and is counted where it is done.
 
 #![allow(clippy::disallowed_methods, reason = "this is the one place")]
 
@@ -21,6 +22,9 @@ pub struct Counts {
     /// Those V8 did not take. Each is in `compiles` too.
     pub forms_refused: u32,
     pub forms_made: u32,
+    /// How often a program that goes on was handed answers of host functions. It is woken once each time,
+    /// for one answer as for many.
+    pub answers_handed: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -31,6 +35,7 @@ static COMPILES: AtomicU32 = AtomicU32::new(0);
 static FORMS_USED: AtomicU32 = AtomicU32::new(0);
 static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
+static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -43,7 +48,12 @@ pub fn counts() -> Counts {
         forms_used: FORMS_USED.load(Relaxed),
         forms_refused: FORMS_REFUSED.load(Relaxed),
         forms_made: FORMS_MADE.load(Relaxed),
+        answers_handed: ANSWERS_HANDED.load(Relaxed),
     }
+}
+
+pub(crate) fn answers_are_handed() {
+    ANSWERS_HANDED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn isolate(params: v8::CreateParams) -> v8::OwnedIsolate {

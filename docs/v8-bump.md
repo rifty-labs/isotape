@@ -58,6 +58,10 @@ Nothing to do if they are green. If one is red, begin here.
       output of all test runs, also green ones.
 - [ ] **Reasons that may be gone.** Several flags work around something in V8; each names its issue.
 - [ ] **The release notes** of rusty_v8 between the two versions, for changes in what is prebuilt and in its features.
+- [ ] **What V8 writes into a compiled form** (its code cache). The bound for the time and memory of that is what is on
+      the heap, see `MOST_ON_THE_HEAP` in `modules.rs`. So nothing may be written that is larger than it is on the heap:
+      look at slices and external strings in `src/snapshot/code-serializer.*` and `serializer.cc`. And `new_space` still
+      has to be the name of the area for small new objects, or fewer programs get a form.
 - [ ] **What a user sees:** V8's version in `docs/`, and texts of errors that changed.
 
 Whoever adds something to isotape that counts on how V8 is made inside adds a line to one of the two lists.

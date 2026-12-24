@@ -67,6 +67,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         forms_used: after.forms_used - before.forms_used,
         forms_refused: after.forms_refused - before.forms_refused,
         forms_made: after.forms_made - before.forms_made,
+        answers_handed: after.answers_handed - before.answers_handed,
     };
     (cost, pieces)
 }
@@ -76,7 +77,7 @@ fn a_run_costs_what_is_written_here() {
     let plain = Counts {
         isolates: 1,
         contexts: 1,
-        // The script that closes what no limit counts, and the program.
+        // The script that prepares `WebAssembly`, and the program.
         compiles: 2,
         ..Counts::default()
     };

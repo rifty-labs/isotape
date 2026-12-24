@@ -101,6 +101,9 @@ impl Outlet for MadeAtTheEnd {
     fn leaving(&self, _: Lost) {
         panic!("the program stops");
     }
+    fn worn_out(&self) {
+        panic!("the program leaves next to nothing");
+    }
     fn ended(&self, _: Vec<u8>) {
         self.0.send(counts().forms_made).expect("the test waits");
     }
@@ -287,6 +290,21 @@ fn no_form_is_made_while_the_heap_is_more_than_half_taken() {
     assert_eq!([run(), run(), run()], [0, 1, 0]);
 }
 
+/// Clones of a program share its text, whoever they are for.
+#[test]
+fn a_form_is_not_for_programs_of_another_tenant() {
+    let _alone = alone();
+    let program = Program::new("export default 1").limits(small());
+    let used = |tenant| {
+        let before = counts();
+        common::try_run(program.clone().tenant(tenant)).unwrap();
+        let after = counts();
+        assert_eq!(after.forms_refused, before.forms_refused);
+        after.forms_used - before.forms_used
+    };
+    assert_eq!([1, 1, 1, 2, 2, 2, 1].map(used), [0, 0, 1, 0, 0, 0, 1]);
+}
+
 /// Does `then` where the end of the run is said: before the forms are made.
 struct Then<F>(mpsc::Sender<Vec<u8>>, Mutex<Option<F>>);
 
@@ -296,6 +314,9 @@ impl<F: FnOnce() + Send + 'static> Outlet for Then<F> {
     }
     fn leaving(&self, _: Lost) {
         panic!("the program stops");
+    }
+    fn worn_out(&self) {
+        panic!("the program leaves next to nothing");
     }
     fn ended(&self, body: Vec<u8>) {
         let then = self.1.lock().unwrap().take();

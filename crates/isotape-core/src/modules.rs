@@ -256,7 +256,7 @@ static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// [16 MiB](crate::Limits::young_heap_bytes) at most. V8 cannot be stopped while it makes a form, and neither the length
 /// of the text nor the time of the run says how long that takes: a text of 28 KB can give its functions names of a
 /// million parts, which is quickly done, and V8 writes each part. But it writes only what is on the heap, and each object
-/// once for a form. So this bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is, not
+/// once for a form. (One string is a part of the text there and written in full: the address of a source map.) So this bounds the time, and what V8 takes from `malloc`, for any text. It counts all there is, not
 /// what the program added: a form can get to strings that were there before, in a state or an input.
 ///
 /// Modules can share such strings, and each form has its own copy. So once the forms made after one run have more than
@@ -590,6 +590,7 @@ mod tests {
     impl Outlet for End {
         fn call(&self, _: u32, _: &mut Vec<u8>) {}
         fn leaving(&self, _: Lost) {}
+        fn worn_out(&self) {}
         fn ended(&self, body: Vec<u8>) {
             self.0.send(body).unwrap();
         }
@@ -607,8 +608,8 @@ mod tests {
         assert!(end.recv().is_err());
     }
 
-    fn own() -> Base {
-        Base::of(None)
+    fn own(tenant: u32) -> Base {
+        Base::of(tenant, None)
     }
 
     #[test]
@@ -616,10 +617,10 @@ mod tests {
         let text = KeptText::from("export default 7");
         run(&text, 1);
         run(&text, 1);
-        let mut form = text.form(&own()).unwrap().to_vec();
+        let mut form = text.form(&own(1)).unwrap().to_vec();
         // In V8's head, where it says which version made it.
         form[4] ^= 1;
-        text.keep(&own(), Some(&form));
+        text.keep(&own(1), Some(&form));
         let before = counts::counts();
         run(&text, 1);
         run(&text, 1);
@@ -627,7 +628,7 @@ mod tests {
         let after = counts::counts();
         // Once: it was let go.
         assert_eq!(after.forms_refused, before.forms_refused + 1);
-        assert!(text.form(&own()).is_none());
+        assert!(text.form(&own(1)).is_none());
     }
 
     #[test]
@@ -638,12 +639,12 @@ mod tests {
             run(&one, 100);
             run(&other, 101);
         }
-        assert!(one.form(&own()).is_none());
-        assert!(other.form(&own()).is_some());
+        assert!(one.form(&own(100)).is_none());
+        assert!(other.form(&own(101)).is_some());
         MAKING.lock().unwrap().retain(|&tenant| tenant != 100);
         run(&one, 100);
         run(&one, 100);
-        assert!(one.form(&own()).is_some());
+        assert!(one.form(&own(100)).is_some());
         assert!(!MAKING.lock().unwrap().contains(&100));
     }
 }

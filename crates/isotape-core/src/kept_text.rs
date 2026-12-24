@@ -8,11 +8,15 @@ use crate::text::Text;
 ///
 /// Runs that are given the same `KeptText`, or a clone of it, share the compiled form. It is made after
 /// the second of them that starts from the same state has come to a result, when the end of that run was
-/// said already. So a program that runs once pays nothing, and none waits for it. From then on V8
+/// said already. So none is made for a program that runs once, and none waits for it. Once it is there, V8
 /// compiles only functions that were never called before.
 ///
-/// **Never give one to programs of two tenants.** The time of a run tells whether the form was there, and which
-/// functions had been called when it was made.
+/// V8 cannot be stopped while it makes a form. So one is made only if there are at most 16 MiB on the heap of the
+/// program then, and at most 4 times the bytes of the text and 4 KiB are kept.
+///
+/// **Give each tenant one of their own.** A form is only for the tenant it was made for. Another one with the same
+/// `KeptText` gets none, and could tell from that by time that somebody else runs this text. In the same way the runs of
+/// one tenant can tell which functions had been called when the form was made.
 ///
 /// ```
 /// use isotape_core::{KeptText, Program};
@@ -49,29 +53,37 @@ struct Form {
     is_given_up: bool,
 }
 
-/// What an isolate started from: V8's own state, or that of a setup. V8 refuses a form from another one.
-/// Holds no state, but its address, so that no other gets the same.
+/// Whom a form is for: programs of one tenant, in isolates that started from one state.
 #[derive(Clone)]
-pub(crate) struct Base(Option<Weak<Vec<u8>>>);
+pub(crate) struct Base {
+    /// No bytes that the program of one tenant had a part in go into the program of another, whatever
+    /// text they share.
+    tenant: u32,
+    /// V8's own state if `None`, or that of a setup. V8 refuses a form from another one. Holds no state, but its
+    /// address, so that no other gets the same.
+    state: Option<Weak<Vec<u8>>>,
+}
 
 impl Base {
-    pub(crate) fn of(snapshot: Option<&Snapshot>) -> Self {
-        Self(snapshot.map(Snapshot::address))
+    pub(crate) fn of(tenant: u32, snapshot: Option<&Snapshot>) -> Self {
+        let state = snapshot.map(Snapshot::address);
+        Self { tenant, state }
     }
 
     /// Whether a run can still start from it.
     fn is_there(&self) -> bool {
-        (self.0.as_ref()).is_none_or(|state| state.strong_count() > 0)
+        (self.state.as_ref()).is_none_or(|state| state.strong_count() > 0)
     }
 }
 
 impl PartialEq for Base {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        let is_same_state = match (&self.state, &other.state) {
             (Some(one), Some(other)) => Weak::ptr_eq(one, other),
             (None, None) => true,
             _ => false,
-        }
+        };
+        is_same_state && self.tenant == other.tenant
     }
 }
 
@@ -121,10 +133,9 @@ impl KeptText {
         let bytes = malloc::uncounted(|| bytes.map(Arc::from));
         let mut form = self.lock();
         form.is_being_made = false;
-        match bytes {
-            Some(bytes) => form.kept = Some((base.clone(), bytes)),
-            None => form.is_given_up = true,
-        }
+        form.is_given_up = bytes.is_none();
+        // If there was another, its state is gone.
+        form.kept = bytes.map(|bytes| (base.clone(), bytes));
     }
 
     /// V8 did not take the form, and compiled the text as if there were none.
@@ -139,11 +150,17 @@ impl KeptText {
 mod tests {
     use super::*;
 
-    const OWN: Base = Base(None);
+    const OWN: Base = Base {
+        tenant: 1,
+        state: None,
+    };
 
     fn other() -> (Arc<Vec<u8>>, Base) {
         let state = Arc::default();
-        let base = Base(Some(Arc::downgrade(&state)));
+        let base = Base {
+            state: Some(Arc::downgrade(&state)),
+            ..OWN
+        };
         (state, base)
     }
 
@@ -185,6 +202,19 @@ mod tests {
         text.keep(&one, Some(b"one"));
         assert_eq!(text.form(&two), None);
         assert!(text.form(&one).is_some());
+    }
+
+    #[test]
+    fn a_form_is_only_for_the_tenant_it_was_made_for() {
+        let text = KeptText::from("1");
+        let another = Base { tenant: 2, ..OWN };
+        text.wants_form(&OWN);
+        assert!(text.wants_form(&OWN));
+        text.keep(&OWN, Some(b"form"));
+        assert_eq!(text.form(&another), None);
+        assert!(!text.wants_form(&another));
+        assert!(!text.wants_form(&another));
+        assert!(text.form(&OWN).is_some());
     }
 
     #[test]
