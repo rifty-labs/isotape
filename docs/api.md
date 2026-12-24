@@ -151,12 +151,18 @@ export interface IsotapeOptions {
   process and the others wait for a start.
   There is none before your first run. isotape starts one when the first runs in the process of each tenant have ended or
   have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later at the
-  earliest.
+  earliest. One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended. If a
+  tenant had it by then, or if it breaks before it is up, the runs of that tenant get a process started for them, and only
+  if that one does not start either do they reject. If all places are taken by then, they wait for the next turn of their
+  tenant, and there is no new spare process before they have one of their own. If the sandbox is missing, starting
+  again would not help: the runs reject with `ISOTAPE_SANDBOX_UNAVAILABLE`, as in any other process.
   Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
   being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
   there were no spare process. It costs them that time, never a place.
   It counts toward `maxProcesses`: while as many tenants have a process, there is no spare one. When it ends in the last
-  place, a run that needs that place waits a moment until it is gone, and so do the runs behind that one in line.
+  place, a run that needs that place waits a moment until it is gone, and so do the runs behind that one in line. A run that
+  [was handed back twice](#placement) gets the spare process only if that is up already, so that it does not wait for one
+  that hangs. If it is not up and has the last place, isotape ends it for that run.
   It costs the memory of one idle worker process, and a start: if your service has pauses longer than `idleProcessMs`, each
   time two processes start where one may do. It does not keep your service from ending, and ends with `close()`, or when no
   run has begun for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
@@ -978,6 +984,7 @@ next `input`.
 - **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
+  A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
   How long a run waits for a process: with `maxProcesses` above `maxRuns`, as by default, not at all, but for the start.
   Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of
   it in line. Each time that takes at most the `wallMs` of the runs in it, and about 12 seconds more if the process does not end them, or 42
@@ -1188,8 +1195,8 @@ export interface CloseOptions {
   once and not for each worker. On macOS the starter is needed to end
   the workers. The starter never sees a program, an input or a result, stays until
   `close()`, and does not keep your service alive. If it ends, all its workers end ([on macOS](#macos) with one exception): their runs
-  resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
-  run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
+  resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet (those in a [spare one](#isotape) that
+  was not up yet go on in a new process), and the next run brings a new one. A `prepare` that had begun rejects `ISOTAPE_SETUP_FAILED`. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
   you no longer need keeps its starter until you `close` it. If the starter is killed while your service is process 1 of a
   container, nobody collects its ended workers: let an init be process 1, for example with `docker run --init`.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
@@ -1200,7 +1207,7 @@ export interface CloseOptions {
   free. If the run had already ended, its result stands.
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
-  handed to it go to a new process. Nothing has to be reset.
+  handed to it go to a new process, and so do those of a [spare one](#isotape) that never was up. Nothing has to be reset.
 - **Your service dies**, or is killed. The starter and the operating system then end the worker processes, programs
   included. A program cannot prevent that, not even one that broke V8. [On macOS](#macos) this needs the starter: if it is
   killed at the same moment, a program that broke V8 can live on.

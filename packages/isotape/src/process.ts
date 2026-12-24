@@ -107,8 +107,8 @@ export interface Owner extends HeldOwner {
   freed(process: WorkerProcess, run: Run, stays: boolean): void;
   /** The thread of a run of this tenant that stayed is back, or gone with its process. */
   back(tenant: string): void;
-  /** Nothing of the run has begun. It is for another process. */
-  handBack(run: Run): void;
+  /** Nothing of the run has begun. It is for another process. `wasUp` is false if this was a spare one that never was up. */
+  handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs. Those in it may still end. */
   leaving(process: WorkerProcess): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
@@ -134,6 +134,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   readonly #owner: Owner;
   readonly #child: Child;
+  /** Whether it was the spare one, which was started for nobody. */
+  readonly #wasSpare: boolean;
   /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
   /** Programs that have ended and whose threads go on, by the ids of their runs. */
@@ -166,6 +168,7 @@ export class WorkerProcess implements ChildOwner, Place {
     this.domain = domain;
     this.#owner = owner;
     this.#isLeaving = isForOne;
+    this.#wasSpare = spare !== undefined;
     this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
   }
 
@@ -209,6 +212,14 @@ export class WorkerProcess implements ChildOwner, Place {
 
   get isReady(): boolean {
     return this.#child.isReady;
+  }
+
+  /**
+   * Whether it is a spare one that has not said that it is up. If it ends like that, it was sent nothing, and its runs are
+   * for another process. What it says later changes nothing: a program that owns it could have itself started again.
+   */
+  get isSpareStart(): boolean {
+    return this.#wasSpare && !this.#child.isReady;
   }
 
   get busyUntil(): number {
@@ -607,7 +618,12 @@ export class WorkerProcess implements ChildOwner, Place {
       this.idleSince = performance.now();
       this.isNew = false;
     }
-    if (!run.settled) this.#owner.handBack(run);
+    if (!run.settled) {
+      // It may wait for long, and would keep all that waited here with it.
+      run.start = undefined;
+      run.texts = [];
+      this.#owner.handBack(run, !this.isSpareStart);
+    }
     this.#owner.freed(this, run, this.#staying.has(run.id));
     if (this.idle && this.isLeaving) this.end();
   }
@@ -631,7 +647,8 @@ export class WorkerProcess implements ChildOwner, Place {
       if (!run.settled) {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
-        else run.reject(this.#child.refusal(reason));
+        // Without a spare one it would have had a process of its own. It gets that now, and any error is from there.
+        else if (!this.isSpareStart) run.reject(this.#child.refusal(reason));
       }
       this.#free(run);
     }

@@ -7,7 +7,7 @@ import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
-import { domainOf, MOST_HANDED_BACK, nextStep, type Step, Turns } from "./schedule.ts";
+import { domainOf, handedBack, MOST_HANDED_BACK, nextStep, type Step, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
@@ -34,8 +34,13 @@ export class Pool implements Owner, HeldOwner {
   readonly #setups = new Set<Setup>();
   /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
   #spare: Spare | undefined;
-  /** When the last one broke that nobody had yet. */
+  /** When the last one broke that nobody had yet, or that was not up yet. */
   #spareBrokeAt = -Infinity;
+  /**
+   * Runs whose spare process never was up, until they are in another one. There is no spare one meanwhile, so that is
+   * one started for their tenant.
+   */
+  readonly #owed = new Set<Run>();
   #spareSoon: NodeJS.Immediate | undefined;
   /** When a run was last given to a process. */
   #lastStart = -Infinity;
@@ -172,13 +177,19 @@ export class Pool implements Owner, HeldOwner {
     this.update();
   }
 
-  handBack(run: Run): void {
-    if (run.handed <= MOST_HANDED_BACK) return;
+  handBack(run: Run, wasUp: boolean): void {
+    if (!wasUp) {
+      this.#owed.add(run);
+      run.neverUp++;
+      return;
+    }
+    const times = handedBack(run);
+    if (times <= MOST_HANDED_BACK) return;
     // The last one was for this run alone, so no program can have caused it.
     run.reject(
       new IsotapeError(
         "ISOTAPE_WORKER_START_FAILED",
-        `No worker process took the run: ${run.handed}, one after another, were about to end when it came, and the last ` +
+        `No worker process took the run: ${times}, one after another, were about to end when it came, and the last ` +
           "had no other run. Nothing of the program ran. This is a mistake in isotape: please report it.",
       ),
     );
@@ -191,6 +202,8 @@ export class Pool implements Owner, HeldOwner {
   }
 
   gone(process: WorkerProcess): void {
+    // Here and not with its runs: they may all be cancelled.
+    if (process.isSpareStart) this.#spareBrokeAt = performance.now();
     this.#processes.delete(process);
     const { predecessor, successor } = process;
     if (successor !== undefined) {
@@ -225,6 +238,7 @@ export class Pool implements Owner, HeldOwner {
 
   #forget(run: Run): void {
     this.#runs.delete(run);
+    this.#owed.delete(run);
     run.request.environment?.unuse();
     if (run.sharedBytes !== undefined) for (const shared of run.sharedBytes) shared.unuse();
   }
@@ -292,7 +306,7 @@ export class Pool implements Owner, HeldOwner {
     const { maxProcesses, idleProcessMs, shared } = this.#options;
     // All tenants of a shared process have it already. And with 0 nothing is to be idle.
     if (shared || this.#closing !== undefined || this.#spare !== undefined) return false;
-    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses) return false;
+    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses || this.#owed.size > 0) return false;
     const now = performance.now();
     if (now - this.#spareBrokeAt < SPARE_BROKE_MS || now - this.#lastStart >= idleProcessMs) return false;
     for (const { isReady, isNew, since } of this.#processes) {
@@ -334,13 +348,28 @@ export class Pool implements Owner, HeldOwner {
     return false;
   }
 
+  /**
+   * The spare one, if a run may have it. For a run that is to be alone only if it is up: such a run has been handed back
+   * again and again already, and could wait there for one that hangs.
+   */
+  #spareFor(isAlone: boolean): Spare | undefined {
+    const spare = this.#spare;
+    return spare?.isFree && (!isAlone || spare.isReady) ? spare : undefined;
+  }
+
+  /**
+   * Whether the run has to wait until the spare one is gone. That has its place until then, in a moment, and those behind in
+   * line wait with the first. It is there only if `nextStep` finds a place free.
+   */
+  #waitsForSpare({ tenant, isAlone }: Step<Run, WorkerProcess>): boolean {
+    if (this.#spare === undefined || this.#spareFor(isAlone) !== undefined) return false;
+    const needsPlace = isAlone || !this.#turns.open.has(domainOf(tenant.name, this.#options));
+    return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses;
+  }
+
   #next(): Step<Run, WorkerProcess> | undefined {
     const step = nextStep(this.#options, this.#turns, this.#processes);
-    if (step === undefined || this.#spare === undefined || this.#spare.isFree) return step;
-    // One that ends has its place until it is gone, in a moment, and those behind in line wait with the first for that.
-    // It is there only if `nextStep` finds a place free.
-    const needsPlace = step.isAlone || !this.#turns.open.has(domainOf(step.tenant.name, this.#options));
-    return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses ? undefined : step;
+    return step === undefined || this.#waitsForSpare(step) ? undefined : step;
   }
 
   /** For the tests: test/holds.ts has what must be true of it after every step. */
@@ -363,8 +392,13 @@ export class Pool implements Owner, HeldOwner {
 
   /** Whether there was something to do. */
   #advance(): boolean {
-    const step = this.#next();
+    const step = nextStep(this.#options, this.#turns, this.#processes);
     if (step === undefined) return false;
+    if (this.#waitsForSpare(step)) {
+      // If it ends already, this does nothing.
+      this.#spare!.retire();
+      return false;
+    }
     const run = step.tenant.next!;
     try {
       this.#start(run, step);
@@ -384,7 +418,7 @@ export class Pool implements Owner, HeldOwner {
     let process = isAlone ? undefined : this.#turns.open.get(domain);
     const isNew = process === undefined;
     if (process === undefined) {
-      const spare = this.#spare?.isFree ? this.#spare : undefined;
+      const spare = this.#spareFor(isAlone);
       process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone);
       if (spare !== undefined) this.#spare = undefined;
       if (!isAlone) this.#turns.open.set(domain, process);
@@ -397,6 +431,7 @@ export class Pool implements Owner, HeldOwner {
     try {
       process.start(run);
       run.process = process;
+      this.#owed.delete(run);
       this.#turns.started(run);
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its
