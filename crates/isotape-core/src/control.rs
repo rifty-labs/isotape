@@ -304,7 +304,7 @@ impl Control {
         let worked = until.load(Ordering::Relaxed);
         if worked != 0 {
             let now = nanos(ThreadClock::of_this_thread().now());
-            collected.store(now - worked, Ordering::Release);
+            collected.store(now.saturating_sub(worked), Ordering::Release);
             until.store(0, Ordering::Release);
         }
     }
