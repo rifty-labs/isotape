@@ -1358,23 +1358,23 @@ fn timers_stay_within_the_limits() {
             "memory",
         ),
         ("while (true) queueMicrotask(() => {})", "memory"),
-        ("(function f() { queueMicrotask(f) })()", "wall"),
+        ("(function f() { queueMicrotask(f) })()", "cpu"),
         (
             "new Promise(() => { for (let i = 0; i < 9999; i++) setInterval(() => {}, 0) })",
-            "wall",
+            "cpu",
         ),
         (
             "while (true) clearInterval(setInterval(() => {}, 0))",
-            "wall",
+            "cpu",
         ),
         (
             "setTimeout(() => {}, { valueOf() { while (true); } })",
-            "wall",
+            "cpu",
         ),
-        ("clearTimeout({ valueOf() { while (true); } })", "wall"),
+        ("clearTimeout({ valueOf() { while (true); } })", "cpu"),
     ] {
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        hostile(wall_ms, source).assert_limit(limit);
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        hostile_until_cpu(cpu_ms, source).assert_limit(limit);
     }
     // The number is asked for while no borrow of ours is open.
     let report = hostile(
@@ -1491,16 +1491,16 @@ fn bytes_and_text_stay_within_the_limits() {
         (
             "const bytes = new Uint8Array(4 << 20).fill(255);
              while (true) new TextDecoder().decode(bytes)",
-            "wall",
+            "cpu",
         ),
         (
             "const text = 'é'.repeat(8 << 20), encoder = new TextEncoder(); while (true) encoder.encode(text)",
-            "wall",
+            "cpu",
         ),
-        ("while (true) new TextDecoder()", "wall"),
+        ("while (true) new TextDecoder()", "cpu"),
     ] {
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        hostile(wall_ms, source).assert_limit(limit);
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        hostile_until_cpu(cpu_ms, source).assert_limit(limit);
     }
     hostile(LONG, "new TextEncoder().encode('é'.repeat(40 << 20))")
         .assert_error("RangeError: Array buffer allocation failed");
@@ -1532,15 +1532,15 @@ fn handlers_cannot_keep_a_run_from_its_end() {
     for (source, limit) in [
         (
             "isotape.onUnhandledRejection(() => { while (true); }); Promise.reject(1); 0",
-            "wall",
+            "cpu",
         ),
         (
             "isotape.onUnhandledRejection(() => { Promise.reject(1) }); Promise.reject(1); 0",
-            "wall",
+            "cpu",
         ),
         (
             "const set = () => { isotape.onUnhandledRejection(() => { set(); Promise.reject(1) }) }; set(); Promise.reject(1); 0",
-            "wall",
+            "cpu",
         ),
         (
             "const all = []; isotape.onUnhandledRejection((_, promise) => { all.push(promise, new Array(999)); Promise.reject(1) }); Promise.reject(1); 0",
@@ -1548,11 +1548,11 @@ fn handlers_cannot_keep_a_run_from_its_end() {
         ),
         (
             "isotape.onMissingImport(() => { while (true); }); import('x')",
-            "wall",
+            "cpu",
         ),
     ] {
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        hostile(wall_ms, source).assert_limit(limit);
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        hostile_until_cpu(cpu_ms, source).assert_limit(limit);
     }
     for (source, error) in [
         (

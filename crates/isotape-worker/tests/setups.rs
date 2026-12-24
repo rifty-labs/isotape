@@ -232,7 +232,7 @@ fn a_setup_that_prints_without_end_reaches_its_time_and_its_output_is_cut() {
     let ended = prepare(&Job {
         // Not wall time: on a busy machine that could be over before all of this is printed.
         cpu_ms: 300,
-        ..Job::new("for (;;) isotape.write('stdout', 'x'.repeat(1000))")
+        ..Job::new("for (;;) isotape.write('stdout', 'x'.repeat(100_000))")
     });
     ended.assert_limit("cpu");
     assert!(ended.truncated);

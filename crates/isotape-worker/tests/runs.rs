@@ -5,7 +5,7 @@ mod service;
 use std::process::Command;
 
 use isotape_protocol::Kind;
-use service::{Job, LONG, Message, Model, Outcome, START, Service, command, string};
+use service::{Job, Message, Model, Outcome, START, Service, command, string};
 
 fn number(number: u32) -> Model {
     Model::Number(number.into())
@@ -404,29 +404,32 @@ fn a_flood_of_calls_fills_the_programs_own_memory() {
 }
 
 #[test]
-fn a_program_that_waits_or_loops_beside_its_calls_reaches_its_limits() {
-    for (body, limit) in [
-        ("return ask()", "wall"),
-        ("ask(); while (true) {}", "cpu"),
-        ("ask(); while (true) await 0", "cpu"),
-    ] {
+fn a_program_that_waits_for_its_call_reaches_its_wall_time() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        // On a busy machine this can be over before the call. The end is the same, so the test asks for no call.
+        wall_ms: 300,
+        ..Job::new("export default (_, { ask }) => ask()")
+    });
+    service.end_of(run).assert_limit("wall");
+    assert_next_works(service);
+}
+
+#[test]
+fn a_program_that_loops_beside_its_calls_reaches_its_processor_time() {
+    for body in ["ask(); while (true) {}", "ask(); while (true) await 0"] {
         let mut service = Service::new();
-        let short = if limit == "wall" {
-            // Waiting takes no processor time. The call has to come before this is over, on a busy machine too.
-            (LONG, 3000)
-        } else {
-            (300, LONG)
-        };
         let run = service.start(&Job {
             host: &["ask"],
-            cpu_ms: short.0,
-            wall_ms: short.1,
+            // Not wall time: on a busy machine that could be over before the call.
+            cpu_ms: 300,
             ..Job::new(&format!(
                 "export default async (_, {{ ask }}) => {{ {body} }}"
             ))
         });
         let call = service.call_of(run);
-        service.end_of(run).assert_limit(limit);
+        service.end_of(run).assert_limit("cpu");
         // It was under way. The next program's call has the same number.
         service.answer(&call, &string("poison"));
         assert_next_works(service);
