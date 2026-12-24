@@ -51,11 +51,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["serve", ref options @ ..] if let Some(whom) = For::read(options) => {
-            serve::serve(isotape_sandbox::lock_down, whom)
-        }
+        ["serve", ref options @ ..] if let Some(whom) = For::read(options) => serve::serve(whom),
         ["start", program, ref for_tests @ ..] if for_tests.len() <= 2 => {
-            starter::start(isotape_sandbox::lock_starter, program.into(), for_tests)
+            starter::start(program.into(), for_tests)
         }
         ["--version"] => println!(
             "isotape-worker {} (V8 {})",
