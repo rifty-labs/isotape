@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { faultsOfPackage } from "../src/release-files.ts";
 import { versionOfV8 } from "../src/sbom.ts";
+import { faultsOfVersions } from "../src/version.ts";
 
 const WORKER = "@isotape/linux-x64-gnu";
 const NOTICES = { "THIRD-PARTY-NOTICES.txt": "V8 and ICU", "rust-standard-library.html": "Rust" };
@@ -46,4 +47,15 @@ test("the list of what is in a worker names V8 by its own version, which program
   const header = "#define V8_MAJOR_VERSION 15\n#define V8_MINOR_VERSION 8\n#define V8_BUILD_NUMBER 62\n#define V8_PATCH_LEVEL 23\n";
   assert.equal(versionOfV8(header), "15.8.62.23");
   assert.throws(() => versionOfV8("#define V8_MAJOR_VERSION 15\n"), /V8_MINOR_VERSION/);
+});
+
+test("a worker with another V8 than the list of its contents names does not go out", () => {
+  const said = "isotape-worker 1.2.3 (V8 15.8.62.23-rusty)";
+  assert.deepEqual(faultsOfVersions(said, "1.2.3", "15.8.62.23"), []);
+  assert.match(faultsOfVersions(said, "1.2.4", "15.8.62.23").join(), /Cargo\.toml has version 1\.2\.4/);
+  // In a trial only the archive of V8 was another one. Its number was in the worker, the old one in the list, and CI was green.
+  for (const listed of ["15.8.62.112", "15.8.62.2", undefined]) {
+    assert.match(faultsOfVersions(said, "1.2.3", listed).join(), /the list of its contents has V8/, String(listed));
+  }
+  assert.equal(faultsOfVersions("isotape-worker 1.2.3", "1.2.3", undefined).length, 2);
 });
