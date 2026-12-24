@@ -1309,15 +1309,18 @@ next `input`.
   thread. A hostile program can have each of them keep the memory around it as well. Calculated, that is at
   most 31 MiB for each run, and on a Mac 104 MiB, because its memory pages are larger. For the 8 runs that a tenant has at
   once by default, that is 250 MiB, on a Mac 830. It can be more, because it counts for each thread: you have the result of
-  a run before it is cleaned up, and the next one can begin on another thread then. A tenant who starts one run after the
-  other can keep both threads in use for as long as it goes on. What a program that [does not stop](#limits) keeps goes
-  with its process.
-- To give these blocks back takes a moment, at most 1664 of them with the memory around each: less than
-  0.1 ms, but up to 8 ms when a program had arranged it so. That was measured on a rented Linux machine, so take it as a hint
-  and not as a bound. No run of another tenant begins with it, and it is not on the `cpuMs` of the run. But a run that
+  a run before it is cleaned up, and the next ones can begin on other threads then, several of them if a large heap takes
+  long to clean up. A tenant can keep that up for as long as it goes on. What bounds it is the room for heaps in a process:
+  about 20 threads at the default `heapMiB`, so 620 MiB, on a Mac 2.1 GiB, and more with a smaller one. What a program that
+  [does not stop](#limits) keeps goes with its process.
+- To give these blocks back takes a moment, at most 1664 of them with the memory around each. It took less than 0.1 ms, or
+  up to 8 ms when a program had arranged it so. That was measured on a rented Linux machine, so take it as a hint and not as
+  a bound. No run of another tenant begins with it, and it is not on the `cpuMs` of the run. But a run that
   needs memory from `malloc` meanwhile can wait almost as long, partly on its own `cpuMs`. **In `'shared-process'` a
-  hostile tenant can make the others wait so after each of its runs.** There the smallest runs also take some 5% more
-  processor time.
+  hostile tenant can make the others wait so after each of its runs.** If several end at once, their threads give the
+  blocks back one after the other, so that others get a turn in between. With 8 at once, all arranged so, that took some
+  40 to 70 ms in all on rented machines, and the longest single wait of a neighbour was 12 ms. There the
+  smallest runs also take some 5% more processor time.
 - V8's own threads free buffers for all programs of a process, and keep small blocks too. There are as many as the machine
   has processors, 16 at most. All of them together keep at most 109 MiB, on a Mac 272, until the process ends, also after
   the program is over. By default a tenant can bring that about only in its own processes, in `'shared-process'` one

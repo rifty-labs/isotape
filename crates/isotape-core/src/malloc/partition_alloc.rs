@@ -352,6 +352,9 @@ mod thread_cache {
             index: usize,
         );
         /// `partition_alloc::ThreadCache::PurgeCurrentThread()`
+        ///
+        /// Safe: it takes nothing, and does nothing on a thread without a cache. It must not be called inside of
+        /// PartitionAlloc, and no code of ours runs there: our hooks come before it, and no signal handler calls this.
         #[link_name = "_ZN15partition_alloc11ThreadCache18PurgeCurrentThreadEv"]
         pub(super) safe fn empty();
     }
@@ -366,7 +369,8 @@ mod thread_cache {
         std::hint::black_box(&below);
     }
 
-    /// Once per process. Other threads may allocate meanwhile: until all is ready PartitionAlloc lets them do without a cache.
+    /// Once per process, and best before it has other threads, as `engine::configure` does it. If there are some, they do
+    /// without a cache until all is ready.
     #[cfg_attr(test, inline(never))]
     pub(super) fn switch_on() {
         // `EnableThreadCacheIfSupported` alone ends the process: the partition that is there from the start has no place for

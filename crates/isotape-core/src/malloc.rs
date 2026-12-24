@@ -48,8 +48,9 @@ use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use crate::outcome::Limit;
 use crate::{engine, isolate, watchdog};
@@ -412,10 +413,13 @@ mod owner {
         })
     }
 
-    /// Only the hooks ask, so after `start`.
     pub(super) fn count() -> usize {
-        // SAFETY: `start` made the key, and nobody deletes it. What it holds is a number and no address.
-        unsafe { libc::pthread_getspecific(FREED.load(Ordering::Relaxed)) }.addr()
+        match FREED.load(Ordering::Relaxed) {
+            // Another thread is about to put the hooks in front.
+            0 => NEVER,
+            // SAFETY: `start` made the key, and nobody deletes it. What it holds is a number and no address.
+            key => unsafe { libc::pthread_getspecific(key) }.addr(),
+        }
     }
 
     pub(super) fn set_count(count: usize) {
@@ -804,7 +808,8 @@ fn freed(block: *mut c_void) {
         match owner::count() {
             NEVER => {}
             EMPTY_AFTER.. => {
-                empty_cache();
+                // Not in turn: V8 needs this thread, and it keeps little.
+                source::empty_cache();
                 owner::set_count(1);
             }
             count => owner::set_count(count + 1),
@@ -905,8 +910,46 @@ pub(crate) fn empties_by_itself() {
 }
 
 /// Gives back the blocks that this thread has freed and keeps. Without [`cache_per_thread`] there are none.
+///
+/// One thread after the other: `malloc` holds its lock for all blocks of one size, and when several threads want it for that,
+/// one that needs a single block meanwhile seldom gets it. With 8 full caches at once its longest wait was 10 to 30 ms, and 1.5
+/// to 8 in turn, while all 8 were empty equally soon.
 pub(crate) fn empty_cache() {
-    source::empty_cache();
+    static TURNS: Turns = Turns::new();
+    TURNS.take(LONGEST_WAIT, source::empty_cache);
+}
+
+/// Longer than 8 full caches take. A thread that has waited so long goes on without its turn: no other can keep it for ever.
+const LONGEST_WAIT: Duration = Duration::from_millis(100);
+
+struct Turns {
+    taken: Mutex<bool>,
+    ended: Condvar,
+}
+
+impl Turns {
+    const fn new() -> Self {
+        Self {
+            taken: Mutex::new(false),
+            ended: Condvar::new(),
+        }
+    }
+
+    /// Does `work` when no other thread does its own, or after `longest`.
+    fn take(&self, longest: Duration, work: impl FnOnce()) {
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut taken, _) = (self.ended)
+            .wait_timeout_while(taken, longest, |taken| *taken)
+            .unwrap_or_else(PoisonError::into_inner);
+        let mine = !*taken;
+        *taken = true;
+        drop(taken);
+        work();
+        if mine {
+            *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            self.ended.notify_one();
+        }
+    }
 }
 
 /// For tests: bytes of freed blocks.
@@ -1009,6 +1052,36 @@ mod tests {
         .unwrap();
         rest.into_iter().for_each(give);
         assert_eq!([most, after], [source::MOST_CACHED, 0]);
+    }
+
+    #[test]
+    fn threads_take_turns() {
+        let turns = Turns::new();
+        let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = || {
+            most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::yield_now();
+            inside.fetch_sub(1, Ordering::SeqCst);
+        };
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..200).for_each(|_| turns.take(Duration::from_secs(3600), work)));
+            }
+        });
+        assert_eq!(most.into_inner(), 1);
+    }
+
+    #[test]
+    fn one_that_keeps_its_turn_does_not_stop_the_others() {
+        let turns = Turns::new();
+        let is_taken = || *turns.taken.lock().unwrap();
+        turns.take(Duration::ZERO, || {
+            let mut came = false;
+            turns.take(Duration::ZERO, || came = true);
+            assert!(came);
+            assert!(is_taken(), "it ended the turn of another");
+        });
+        assert!(!is_taken());
     }
 
     /// Else a program could leave much with V8's threads, which free its buffers and are there for as long as the process.

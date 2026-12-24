@@ -431,7 +431,7 @@ pub(crate) const SMALL: usize = 512;
 /// `malloc` keeps blocks that a run has freed for the next one on this thread, and with them pages that a program can
 /// choose, see [`malloc::empty_cache`]. They go here in two cases, else see [`threads::run`]:
 ///
-/// - Among strangers, since the next run can be another tenant's. That can take 7 ms if a program has arranged it so, and
+/// - Among strangers, since the next run can be another tenant's. That can take 8 ms if a program has arranged it so, and
 ///   the next run is not to begin with it. Runs on other threads can still wait in `malloc` meanwhile.
 /// - Before this thread makes a spare isolate, since it can wait with that for ever.
 ///
@@ -442,8 +442,8 @@ fn on_threads(job: Job) {
         let among_strangers = job.program.among_strangers;
         let reserved = on_thread(job, spare);
         if among_strangers || reserved.is_some() {
-            counts::cache_emptied();
             malloc::empty_cache();
+            counts::cache_emptied();
         }
         next = (reserved.and_then(Reserved::make)).map(|(job, spare)| (job, Some(spare)));
     }
