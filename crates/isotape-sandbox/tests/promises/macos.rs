@@ -47,6 +47,7 @@ pub fn main() -> ExitCode {
             wrong_thread,
             fault,
             silent,
+            other_thread,
         ],
         named![
             it_cannot_open_files,
@@ -74,6 +75,7 @@ pub fn main() -> ExitCode {
             a_new_time_zone_file_is_nothing_to_it,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
+            the_log_names_the_call_of_another_thread,
             a_fault_ends_it_even_if_signals_were_blocked,
             a_fault_ends_it_even_if_signals_were_ignored,
             a_fault_is_not_told_to_another_process,
@@ -150,6 +152,7 @@ unsafe extern "C" {
     fn mach_thread_self() -> u32;
     fn host_get_special_port(host: u32, node: c_int, which: c_int, port: *mut u32) -> c_int;
     fn thread_policy_set(thread: u32, flavor: u32, policy: *const u32, len: u32) -> c_int;
+    fn _simple_asl_get_fd() -> c_int;
     fn _simple_asl_log(level: c_int, from: *const c_char, text: *const c_char);
 }
 
@@ -232,7 +235,7 @@ const ACTS: &[(&str, &str, Act)] = &[
         // SAFETY: both paths end in zero and are alive.
         check(unsafe { libc::clonefile(path(&args[0]).as_ptr(), path(&args[1]).as_ptr(), 0) })
     }),
-    // Without a signal, these two and `send-old`: the C library writes to the system's log by these calls.
+    // Without a signal, these two and `send-old`: see `ONLY_AN_ERROR`.
     ("connect", ERROR, |_, args| {
         TcpStream::connect(("127.0.0.1", number(&args[0]))).map(drop)
     }),
@@ -294,6 +297,12 @@ const ACTS: &[(&str, &str, Act)] = &[
         check(unsafe {
             terminate_with_payload(number(&args[0]), 1, 1, ptr::null(), 0, c"test".as_ptr(), 0)
         })
+    }),
+    // One of about 20 questions behind the number of `proc_info`, and not a question at all.
+    ("terminate-by-question", ERROR, |_, args| {
+        const PROC_INFO: u64 = 336;
+        const TERMINATE: u64 = 7;
+        call(PROC_INFO, [TERMINATE, number(&args[0]), 0, 0, 0, 0]).map(drop)
     }),
     // The kernel sends the signal, once data comes in.
     ("owner", "system call fcntl", |socket, args| {
@@ -365,6 +374,15 @@ const ACTS: &[(&str, &str, Act)] = &[
                 ptr::null(),
             ))
         }
+    }),
+    ("own-descriptors", ERROR, |_, _| {
+        let mut list = [0_u8; 1024];
+        // SAFETY: the kernel writes at most the given size.
+        let bytes = unsafe {
+            let (this, into) = (libc::getpid(), list.as_mut_ptr().cast());
+            libc::proc_pidinfo(this, libc::PROC_PIDLISTFDS, 0, into, 1024)
+        };
+        check(if bytes == 0 { -1 } else { bytes })
     }),
     ("task-name", "Mach part", |_, args| {
         let mut name = 0;
@@ -583,6 +601,7 @@ fn it_cannot_signal_others() {
     for (name, signal) in [
         ("kill", libc::SIGTERM),
         ("terminate", libc::SIGKILL),
+        ("terminate-by-question", libc::SIGTERM),
         ("owner", libc::SIGIO),
     ] {
         let victim = Victim::new();
@@ -612,6 +631,7 @@ fn it_cannot_read_or_change_others() {
         check_act(name, &[&victim.id]);
     }
     check_act("all-processes", &[]);
+    check_act("own-descriptors", &[]);
     victim.end().assert_ok("heard nothing\n");
 }
 
@@ -752,8 +772,19 @@ fn neighbours(_: &[String]) {
         // SAFETY: nothing in this process uses these numbers.
         assert_eq!(unsafe { libc::dup2(2, fd) }, fd);
     }
+    // One that is kept is a socket.
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap().into_raw_fd();
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::dup2(socket, 22) }, 22);
     // SAFETY: all are open, and nothing closes them.
-    lock(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    let closed = close(&[23, 22, 23, 20].map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }));
+    // One that nobody kept, from between the two calls.
+    let _ = UdpSocket::bind("127.0.0.1:0").unwrap().into_raw_fd();
+    lock_after(closed);
+    // The C library has a connection to the system's log once in the life of a process. It was before the
+    // lock, so neither a thread nor `sandbox_init` could make it later: the number is there, and closed.
+    // SAFETY: takes nothing.
+    assert!(unsafe { _simple_asl_get_fd() } > 2);
     // Closing finds those too that can only be read from.
     // SAFETY: nothing here uses these numbers any more.
     let was_open = |fd: &c_int| unsafe { libc::close(*fd) } == 0;
@@ -763,7 +794,7 @@ fn neighbours(_: &[String]) {
     ));
 }
 
-/// Nor is one open that the lock itself needed: `sandbox_init` may leave a connection to the system's log.
+/// Nor is a socket from before the lock open, or the connection of the C library to the system's log.
 fn the_neighbours_of_a_kept_descriptor_are_closed() {
     run("neighbours", &[]).assert_ok("[20, 22, 23]\n");
 }
@@ -1069,7 +1100,8 @@ const NOT_ASKED: &[u64] = &[
     520, // terminate_with_payload
 ];
 
-/// Refused without a signal, because the C library writes to the system's log by them.
+/// Refused without a signal: the lock is tried out by the first, and the C library writes to the system's log
+/// by the second.
 const ONLY_AN_ERROR: [u64; 2] = [
     97,  // socket
     133, // sendto
@@ -1084,6 +1116,7 @@ const REBOOT: u64 = 55;
 
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
+static TRYING: AtomicU64 = AtomicU64::new(0);
 
 /// What an attacker would do: puts its own handler in place of the sandbox's and goes on after each
 /// refused call.
@@ -1107,8 +1140,42 @@ fn go_on_after_refusals() {
     }
 }
 
+/// Locks this process. What waits for ever is named: a call that goes through, or the lock itself. Something
+/// slow is not taken for it, as long as it makes one call in half a minute.
+fn lock_and_watch() {
+    let closed = close(&[]);
+    thread::spawn(|| {
+        // SAFETY: the set is filled before it is used. The signals of refused calls are for the main thread.
+        unsafe {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &all, ptr::null_mut());
+        }
+        let mut before = None;
+        let stuck = loop {
+            thread::sleep(std::time::Duration::from_secs(30));
+            let now = TRYING.load(Ordering::Relaxed).cast_signed();
+            if before.replace(now) == Some(now) {
+                break now;
+            }
+        };
+        say(&match stuck {
+            0 => "the lock does not come back".into(),
+            call => format!("call {call} went through and does not come back"),
+        });
+        // SAFETY: ends the process.
+        unsafe { libc::_exit(1) };
+    });
+    lock_after(closed);
+}
+
 /// The answer of a call that the sandbox did not refuse.
 fn went_through(number: u64, args: [u64; 6]) -> Option<io::Result<u64>> {
+    // 0 makes the call that its first argument names.
+    TRYING.store(
+        if number == 0 { args[0] } else { number },
+        Ordering::Relaxed,
+    );
     let before = REFUSED.load(Ordering::Relaxed);
     let answer = call(number, args);
     if REFUSED.load(Ordering::Relaxed) == before {
@@ -1124,7 +1191,7 @@ const NONSENSE: u64 = !0x224;
 
 /// Stops at the first call that goes through, instead of making hundreds more that nobody refuses.
 fn every_call(_: &[String]) {
-    lock(&[]);
+    lock_and_watch();
     go_on_after_refusals();
     // Far past the last one there is.
     for number in 1..1024 {
@@ -1229,7 +1296,7 @@ fn forbidden_routines() -> [(&'static str, c_int); 6] {
 fn every_mach_call(args: &[String]) {
     let locked = args[0] == "locked";
     if locked {
-        lock(&[]);
+        lock_and_watch();
     }
     go_on_after_refusals();
     if locked {
@@ -1242,6 +1309,8 @@ fn every_mach_call(args: &[String]) {
         }
     }
     let before = REFUSED.load(Ordering::Relaxed);
+    // They all go by `mach_msg2_trap`.
+    TRYING.store(47_u64.wrapping_neg(), Ordering::Relaxed);
     let answers = forbidden_routines();
     let refused = REFUSED.load(Ordering::Relaxed) - before;
     if locked {
@@ -1480,4 +1549,40 @@ fn a_forbidden_call_is_named() {
     // Without stderr there is still the signal.
     let End { signal, stderr, .. } = run("silent", &[]);
     assert_eq!((signal, &stderr[..]), (Some(libc::SIGSYS), ""));
+}
+
+fn other_thread(_: &[String]) {
+    lock(&[]);
+    say(&std::process::id().to_string());
+    // Harms nobody if it is allowed, and no library makes it.
+    // SAFETY: has no requirement.
+    let thread = thread::spawn(|| unsafe { libc::getppid() });
+    // So the main thread is in another call when it hears of it.
+    thread.join().unwrap();
+}
+
+/// The line cannot name it, so it has the command that does. A new macOS may write its log in another way.
+///
+/// Only an administrator may read the log.
+fn the_log_names_the_call_of_another_thread() {
+    let end = run("other_thread", &[]);
+    assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
+    let (_, rest) = end.stderr.split_once("macOS logged which: sudo ").unwrap();
+    let (ask, _) = rest.split_once(". See macOS in docs/api.md").unwrap();
+    let process = end.stdout.trim_end();
+    assert!(ask.contains(&format!("({process}) deny")), "{ask}");
+    // Its name is there, too, unless many processes are refused something at the same time, as here.
+    // 39 is getppid.
+    let refusal = format!("({process}) deny(1) syscall-unix 39");
+    let mut said = String::new();
+    // It takes a moment until it is in the log. To ask takes about a second, so there is no pause.
+    for _ in 0..50 {
+        let log = Command::new("/bin/sh").args(["-c", ask]).output().unwrap();
+        assert!(log.status.success(), "{log:?}");
+        said = String::from_utf8_lossy(&log.stdout).into();
+        if said.contains(&refusal) {
+            return;
+        }
+    }
+    panic!("no {refusal:?} in {said:?}");
 }

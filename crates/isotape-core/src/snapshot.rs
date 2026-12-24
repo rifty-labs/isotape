@@ -10,7 +10,7 @@ use crate::limits::Limits;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, counts, uncounted};
+use crate::{Error, Lost, counts, uncounted};
 
 const MIB: usize = 1024 * 1024;
 
@@ -262,7 +262,7 @@ struct Proof(mpsc::Sender<Vec<u8>>);
 impl Outlet for Proof {
     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 
-    fn leaving(&self) {}
+    fn leaving(&self, _: Lost) {}
 
     fn ended(&self, body: Vec<u8>) {
         // If nobody waits any more there is nobody to tell.

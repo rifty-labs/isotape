@@ -1,0 +1,73 @@
+# The sandbox for macOS allows the calls that V8 and our tests were seen to make. A new version of the system
+# can bring one more, and GitHub changes an image under its name: so all tests run on the newest one once a
+# week, also when nothing changed here. Nobody looks at the red mark of such a run, so it opens an issue.
+name: Newest macOS
+
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    uses: ./.github/workflows/macos.yml
+    with:
+      os: xcode-27
+
+  npm:
+    uses: ./.github/workflows/macos-node.yml
+    with:
+      os: xcode-27
+
+  # A new version comes under a new name, which nothing above would try.
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: GitHub has no other images of macOS than those in macos.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/actions/runner-images/contents/images/macos --jq '.[].name' > all
+          sed -n 's/-arm64-Readme.md$//p' all | sort > there
+          printf '%s\n' macos-15 macos-26 xcode-27 | diff - there
+
+  report:
+    needs: [rust, npm, images]
+    # Not `failure()`: a job that ran out of time counts as cancelled.
+    if: ${{ always() && !(needs.rust.result == 'success' && needs.npm.result == 'success' && needs.images.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or add to the one that is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: "Rust: ${{ needs.rust.result }}, npm package: ${{ needs.npm.result }}, list of images: ${{ needs.images.result }}"
+        run: |
+          title="The weekly run on the newest macOS is red"
+          cat > body <<END
+          $RUN on ${{ github.sha }}
+
+          $RESULTS
+
+          - **Rust or npm package**: a line with "the sandbox forbids" in the log of the run means that macOS or a
+            library in it makes a call the sandbox does not know. The step "What the sandbox refused" has its
+            number, and sometimes its name, behind the number of the process. The head of
+            \`crates/isotape-sandbox/src/macos/profile.sb\` says how to go on from there.
+          - **List of images**: GitHub has a new image of macOS, or dropped one. Bring \`macos.yml\`,
+            \`macos-newest.yml\` and "macOS" in \`docs/api.md\` up to date.
+          END
+          open=$(gh issue list --state open --limit 500 --json number,title |
+            jq --arg title "$title" 'map(select(.title == $title))[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file body
+          else
+            gh issue create --title "$title" --body-file body --label bug
+          fi

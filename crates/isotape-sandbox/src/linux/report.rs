@@ -17,10 +17,12 @@ use crate::line::Line;
 /// allowed" would only end the process for nothing. Anything else is reported, because a
 /// library may go on with something worse: without `/dev/urandom` V8 takes its random numbers
 /// from the clock and says nothing.
-const DISPENSABLE: [&[u8]; 7] = [
-    // How many processors there are, and how fast.
+const DISPENSABLE: [&[u8]; 8] = [
+    // How many processors there are, and how fast. V8 asks when two of its threads first want the same
+    // mutex (`absl::Mutex`), and that is often after the lock. The C library before 2.34 tries all three.
     b"/sys/devices/system/cpu/",
     b"/proc/stat",
+    b"/proc/cpuinfo",
     // Where the stack of the main thread ends.
     b"/proc/self/maps",
     // Whether `free` should give memory back at once.
