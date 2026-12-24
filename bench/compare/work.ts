@@ -38,6 +38,8 @@ export interface Speed {
   readonly work: Work;
   /** Each program belongs to a tenant the service has not seen. */
   readonly newTenant: boolean;
+  /** Between one program and the next. What a candidate does meanwhile counts as the event loop's work. */
+  readonly pauseMs: number;
   readonly warmUp: number;
   readonly samples: number;
 }
@@ -77,6 +79,7 @@ const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => (
   title,
   work,
   newTenant: false,
+  pauseMs: 1,
   warmUp: 20,
   samples: 30,
   ...more,
@@ -84,7 +87,16 @@ const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => (
 
 export const SPEEDS: readonly Speed[] = [
   speed("A small program, the tenant has run before", SMALL),
-  speed("A small program, first one of a new tenant", { ...SMALL, id: "first" }, { newTenant: true, warmUp: 5, samples: 15 }),
+  speed(
+    "A small program, first one of a new tenant, new tenants one right after another",
+    { ...SMALL, id: "first" },
+    { newTenant: true, warmUp: 5, samples: 15 },
+  ),
+  speed(
+    "A small program, first one of a new tenant, 3 seconds after the last new one",
+    { ...SMALL, id: "first-after-pause" },
+    { newTenant: true, pauseMs: 3_000, warmUp: 2, samples: 5 },
+  ),
   speed("A small program with a prepared environment", {
     ...work("prepared", "() => runtime.check", null, 3421780262),
     prepared: text("runtime.js"),

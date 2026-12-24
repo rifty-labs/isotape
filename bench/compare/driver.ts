@@ -94,7 +94,7 @@ const speedMeasure = (speed: Speed): Measure => ({
     const { warmUp, samples } = short ? { warmUp: 1, samples: 2 } : speed;
     if (side.candidate === undefined) return bare(tools, speed, warmUp, samples);
     const answer = await withService(Service.of(tools, side), (service) =>
-      service.ask({ speed: speed.work, newTenant: speed.newTenant, warmUp, samples }),
+      service.ask({ speed: speed.work, newTenant: speed.newTenant, pauseMs: speed.pauseMs, warmUp, samples }),
     );
     if ("cannot" in answer) return { none: "cannot" };
     const { each, busy, stop } = answer as Times;

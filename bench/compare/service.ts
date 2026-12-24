@@ -14,7 +14,7 @@ import { type Bytes, CROWD, GREEDY, SMALL, WAITING, type Work } from "./work.ts"
 /** What the harness asks for. */
 export type Command =
   /** Runs it so many times without a clock, then with one. */
-  | { readonly speed: Work; readonly newTenant: boolean; readonly warmUp: number; readonly samples: number }
+  | { readonly speed: Work; readonly newTenant: boolean; readonly pauseMs: number; readonly warmUp: number; readonly samples: number }
   | { readonly crowd: typeof CROWD }
   | { readonly greedy: typeof GREEDY }
   /** Starts so many programs, each of another tenant, that wait. Answers when all of them do. */
@@ -132,12 +132,16 @@ async function timeAmongOthers(job: Job, expected: unknown): Promise<number> {
 
 let tenants = 0;
 
-async function speed({ speed: work, newTenant, warmUp, samples }: Extract<Command, { speed: Work }>): Promise<Answer> {
+async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer> {
+  const { speed: work, newTenant, pauseMs, warmUp, samples } = command;
   if (work.prepared !== undefined && candidate.prepare === undefined) return { cannot: "has no prepared environment" };
   const prepared = work.prepared === undefined ? undefined : await candidate.prepare!(work.prepared);
   const job = jobOf(work, "tenant", prepared);
   const next = () => time(newTenant ? { ...job, tenant: `tenant-${++tenants}` } : job, work.expected);
-  for (let i = 0; i < warmUp; i++) await next();
+  for (let i = 0; i < warmUp; i++) {
+    await next();
+    await sleep(pauseMs);
+  }
 
   const each: number[] = [];
   const busy: number[] = [];
@@ -145,13 +149,13 @@ async function speed({ speed: work, newTenant, warmUp, samples }: Extract<Comman
     const before = performance.eventLoopUtilization();
     each.push(await next());
     // What a candidate does right after the result belongs to it, too.
-    await sleep(1);
+    await sleep(pauseMs);
     busy.push(performance.eventLoopUtilization(before).active);
   }
   const stop = await longestStop(async () => {
     for (let i = 0; i < Math.min(samples, 10); i++) {
       await next();
-      await nextEvent();
+      await (pauseMs > 1 ? sleep(pauseMs) : nextEvent());
     }
   });
   return { each, busy, stop };
@@ -215,6 +219,9 @@ function assertEnded(): never {
   throw new Error("an endless loop came to its end");
 }
 
+/** isotape's spare process starts up to two seconds later. After this it stands in every reading of the memory. */
+const SETTLE_MS = 3_000;
+
 async function hold(count: number): Promise<Answer> {
   // The first tenant, so that what a candidate has only once is not counted as one tenant's.
   for (let i = 0; i < 3; i++) await time(jobOf(SMALL, "tenant"), SMALL.expected);
@@ -224,6 +231,7 @@ async function hold(count: number): Promise<Answer> {
   });
   held = Array.from({ length: count }, (_, i) => time(jobOf(WAITING, `held-${i}`), WAITING.expected));
   await Promise.race([all, Promise.all(held)]);
+  await sleep(SETTLE_MS);
   globalThis.gc?.();
   return { done: true };
 }
@@ -234,7 +242,7 @@ async function letGo(): Promise<Answer> {
   released = new Promise((resolve) => (release = resolve));
   await Promise.all(held);
   held = [];
-  await sleep(500);
+  await sleep(SETTLE_MS);
   globalThis.gc?.();
   return { done: true };
 }
