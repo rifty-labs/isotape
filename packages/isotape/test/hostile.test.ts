@@ -93,27 +93,24 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
 
 test("small answers nobody reads do not each keep a buffer that they share", time, async (t) => {
   const run = open(t, "calls");
-  const kept = new WeakMap<Socket, Set<unknown>>();
+  /** The buffers of what a pipe was given since it last had nothing. */
+  const kept = new Map<Socket, Set<unknown>>();
   let most = 0;
   const { write } = Socket.prototype;
   t.mock.method(Socket.prototype, "write", function (this: Socket, piece: Buffer, ...rest: [never]) {
-    // It has let go of all it had.
     if (this.writableLength === 0) kept.set(this, new Set());
     most = Math.max(most, kept.get(this)!.add(piece.buffer).size);
     return write.call(this, piece, ...rest);
   });
-  const stop = new AbortController();
-  let calls = 0;
   const ask = () => {
-    if (++calls === 300) stop.abort();
-    // The first fills the pipe of the system. Of the others Node would keep thousands.
-    if (calls === 1) return new Uint8Array(65_000);
-    // As an answer to another tenant does.
+    // Until the system takes no more, however much that is. Then so small that Node would take thousands.
+    if ([...kept.keys()].every(({ writableLength }) => writableLength === 0)) return new Uint8Array(900);
+    // Uses up the buffer, as an answer to another tenant does.
     compose((writer) => writer.raw(new Uint8Array(65_000)));
-    return calls;
+    return 1;
   };
-  const result = await run({ host: { ask }, limits: { hostCalls: 4 }, signal: stop.signal });
-  assert.ok(most <= 17, `${most} buffers`);
+  const result = await run({ host: { ask }, limits: { hostCalls: 64 } });
+  assert.ok(most > 1 && most <= 17, `${most} buffers`);
   // Those the pipe does not get count as in flight, so `hostCalls` bounds them.
   assert.ok(result.status === "lost");
   assert.match(result.reason, /\(too-many-calls\)/);

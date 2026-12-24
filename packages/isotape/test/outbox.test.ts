@@ -206,3 +206,16 @@ test("small messages that share a buffer are still one write, and none is copied
   assert.ok(given.mock.calls.every(({ arguments: [piece] }, i) => piece === frames[i]![0]![0]));
   assert.equal(outbox.fullSince, undefined);
 });
+
+test("the end of a large message goes in one write with what follows", { timeout: 20_000 }, async () => {
+  const { pipe, outbox, go, take } = slow();
+  // Its buffer is larger than all that small messages may keep.
+  const [first, second] = message(1, 1, 2);
+  const large = Buffer.alloc(2 << 20);
+  outbox.send([first!, [second![0]!, large.subarray(0, 10)]], []);
+  await go();
+  for (let i = 0; i < 5; i++) outbox.send(byte(i), []);
+  await take();
+  assert.equal(pipe.writableLength, 12 + 10 + 5);
+  assert.equal(outbox.fullSince, undefined);
+});
