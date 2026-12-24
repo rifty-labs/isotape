@@ -67,6 +67,12 @@ test("a V8 that stands still is noticed, also when new crates come out with the 
   assert.equal(await on("2026-08-31"), undefined);
   // The newest crate is 13 days old, its V8 is not.
   assert.deepEqual(await on("2026-09-02"), { v8: "15.2.124.1", since: "2026-08-01" });
+  // More than 30 days, to the millisecond.
+  const at = (time: string) => standstill(releases, async (num) => crates[num]![1], new Date(time));
+  assert.equal(await at("2026-08-31T14:00:00.000Z"), undefined);
+  assert.ok(await at("2026-08-31T14:00:00.001Z"));
+  const broken = [{ num: "152.0.0", yanked: false, created_at: "soon" }];
+  await assert.rejects(standstill(broken, async () => "15.2.124.1", new Date()), /v8 152\.0\.0 the date "soon"/);
 });
 
 // With the real sources: each of these was missing once. release-files.ts cannot see that, it makes the same text again.

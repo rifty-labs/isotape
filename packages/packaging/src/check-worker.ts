@@ -71,5 +71,6 @@ const version = releaseVersion();
 const listed = sbom(system!, version).components.find(({ name }) => name === "V8")?.version;
 wrong.push(...faultsOfVersions(askWorker(file), version, listed));
 for (const line of wrong) console.error(`${file}: ${line}`);
-if (wrong.length > 0) process.exit(1);
-console.log(`${file}: fit to ship, ${(statSync(file).size / 2 ** 20).toFixed(1)} MiB`);
+// Not `process.exit`: it drops what is not written yet, and those are the last lines.
+if (wrong.length > 0) process.exitCode = 1;
+else console.log(`${file}: fit to ship, ${(statSync(file).size / 2 ** 20).toFixed(1)} MiB`);

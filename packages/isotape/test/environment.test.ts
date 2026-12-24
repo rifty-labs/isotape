@@ -284,7 +284,8 @@ test("a failed setup gives what it had printed, unless its process ended with it
   const output = { stdout: "one", stderr: "two", truncated: false };
   for (const [code, limits] of [
     ["throw new Error('no')", {}],
-    ["for (;;);", { wallMs: 50 }],
+    // Processor time: a wall limit can come before the first line, if the thread has to wait for a processor.
+    ["for (;;);", { cpuMs: 50 }],
     ["setTimeout(() => {}, 1000)", {}],
   ] as const) {
     const error = await isotape.prepare({ trustedCode: say + code, limits }).catch((error) => error);
