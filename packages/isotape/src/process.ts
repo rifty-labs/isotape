@@ -436,7 +436,7 @@ export class WorkerProcess implements ChildOwner, Place {
     let tenant = this.#tenants.get(name);
     if (tenant === undefined) {
       let number = numberOf(name);
-      while (this.#numbers.has(number)) number = (number + 1) >>> 0;
+      while (this.#numbers.has(number)) number = (number + 1) >>> 0 || 1;
       this.#numbers.set(number, name);
       tenant = { name, number, texts: new Map(), textBytes: 0, runs: 0, recent: [] };
       this.#tenants.set(name, tenant);

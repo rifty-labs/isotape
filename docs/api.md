@@ -85,9 +85,9 @@ export interface IsotapeOptions {
   turns.
   The queue has no maximum length, and each run holds its input and the source texts you gave it until it ends: to give
   up on a waiting run, pass a `signal`. Waiting never counts against the program's limits.
-- **Memory to plan for.** One worker process takes up to about this much, whatever programs do inside V8:
+- **Memory to plan for.** For one worker process, with programs that use all they may:
 
-  | What | At most | With the defaults, one tenant's process: 8 runs | With the defaults, `'shared-process'`: 20 runs, as many as [fit](#placement) |
+  | What | Allow for | With the defaults, one tenant's process: 8 runs | With the defaults, `'shared-process'`: 20 runs, as many as [fit](#placement) |
   |---|---|---|---|
   | Heaps | `heapMiB` + 48 MiB for each run at once | 1.4 GiB | 3.5 GiB |
   | Buffers, and the gaps that freed ones leave | `buffersMiB` for each run at once | 1 GiB | 2.5 GiB |
@@ -95,6 +95,11 @@ export interface IsotapeOptions {
   | Machine code of JavaScript | 512 MiB, on ARM 256 | 0.5 GiB | 0.5 GiB |
   | What is left: more gaps, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB |
   | **Together** | | **6.4 GiB** | **10 GiB** |
+
+  This is a sum to plan with. isotape does not end a program for each line at just that number. While other programs leave room,
+  the heaps can take more than theirs, up to 4 GiB for all in the process: by a very long string or array, or by
+  [many large ones](#limits). Working memory has programs stopped at 2 GiB, and past 3 the
+  process [ends](#limits) as soon as one of those asks for more.
 
   To this add what you give the process: its shared bytes if programs write to them, the texts, states and messages below; and what ended
   programs have left of the machine code of [WebAssembly](#webassembly), as a rule up to 64 MiB. For about half a minute the heaps of
@@ -111,16 +116,16 @@ export interface IsotapeOptions {
   - In `'shared-process'` it is `maxRuns`, but only when that is less than [fit](#placement), 20 with the defaults. For those
     that do not fit a further process starts, up to `maxProcesses`.
   - A smaller `buffersMiB` or `heapMiB` saves as much for each run at once. In `'shared-process'` more runs fit with a smaller
-    `heapMiB`, so lower `maxRuns` too.
+    `heapMiB`, so lower `maxRuns` too. The same is true of `maxRunsPerTenant` in the default placement, if you have set it to more than fit.
   - `maxProcesses` makes no process smaller. It is how many take new runs, and [some more](#isotape) can be there beside them.
 
   About 4 GiB do not depend on any option. Only hostile programs come near them.
 
-  An example, a machine with 8 GB, which is 7.4 GiB. 6 GiB are for the service and its workers, the rest is for the system. With
-  `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` a process takes up to 4 × 304 MiB + 4 GiB = 5.2 GiB, which leaves 0.8 GiB for the
-  service and all that comes on top as above. In the default placement the tenants then take turns with the one process. Honest programs need much less, so
-  more processes are fine for them. Hostile ones could then take more than there is, and so they can when a second
-  process is there for a while. So put a [limit](#limits) of 6 GiB around the service and its workers, in any case: when it is reached, the system ends a
+  An example, a server with 8 GB, which can be as little as 7.4 GiB. 6 GiB are for the service and its workers, the rest is for the system. With
+  `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 304 MiB + 4 GiB = 5.2 GiB, which leaves 0.8 GiB for the
+  service and all that comes on top as above. Hostile programs can use up that too, also in this one process. In the default placement the tenants then take turns with the one process. Honest programs need much less, so
+  more processes are fine for them. With hostile ones each process more makes it likelier that memory runs out, and a second one can be
+  there for a while even so. So put a [limit](#limits) of 6 GiB around the service and its workers, in any case: when it is reached, the system ends a
   worker, and its runs are `'lost'`. It can also end your service, so see to it that something
   [starts it again](#when-memory-runs-out).
 
@@ -710,8 +715,8 @@ Whole numbers:
   may leave gaps where it had buffers, as a cache does that becomes small, and pays nothing for it. If there is more,
   programs end with `'process-memory'`, one after the other until it fits: first those of the tenant whose buffers and
   gaps are the most above the `buffersMiB` of its runs, and of these the one that keeps the most. If no tenant is above its part, it is
-  the one whose programs have freed the most. isotape looks twice before each. While a program that has ended or has to, for whatever reason,
-  still has its memory, no other one ends. If eight have ended for this and it is still too much, or if nobody has freed much, all runs
+  the one whose programs have freed the most. isotape looks twice before each. While a program is on its way out, for whatever reason, and still
+  has its memory, isotape waits before it ends another one, but not if the process takes much more meanwhile. If eight have ended for this and it is still too much, or if nobody has freed much, all runs
   of the process end so, and the next ones get a new process.
   - While a program that was told to stop does not hear it, the others go on, for the seconds that
     [the process has left](#placement). Only if the process gets 256 MiB more meanwhile, or 64 once two had to end, the next one
@@ -729,10 +734,10 @@ Whole numbers:
 - **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for each
   process, holds a moment late, and not at all for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the
   rest of the machine. The limit has to cover swap too, or they can fill
-  that. With Docker, `--memory 4g --memory-swap 4g` gives a container 4 GiB and no swap; for a service of systemd it is
-  `MemoryMax=4G` and `MemorySwapMax=0`. An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more
+  that. With Docker, `--memory 6g --memory-swap 6g` gives a container 6 GiB and no swap; for a service of systemd it is
+  `MemoryMax=6G` and `MemorySwapMax=0`. An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more
   than a warning. So look before you rely on it: in the container,
-  `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 4294967296 and 0. For systemd the two files are
+  `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 6442450944 and 0. For systemd the two files are
   in the folder of the service, such as `/sys/fs/cgroup/system.slice/my-service.service`. If they are not there or say
   something else, do not count on the limit. Neither `ulimit` nor Node's memory options limit the service and its workers
   together. On macOS run both in a virtual machine. If a worker process fills the limit, the system can end your service
@@ -1228,14 +1233,14 @@ next `input`.
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
   or goes back to the queue. A process whose runs had to end [all together](#limits) for its memory counts as worn out too.
 - **A tenant can keep a process above [its bound](#limits), by less than 1 GiB:** while one of its programs is on its way out,
-  no other one ends for the memory of the process. By ending programs again and again it can have that for as long as you let it run,
+  isotape waits before it ends another one for the memory of the process. By ending programs again and again it can have that for as long as you let it run,
   but with no more than 256 MiB above the bound. For more its programs are stopped, and after eight of them all runs of the process. If its programs do not hear
   that, it lasts until the process ends, about 10 seconds.
 - **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there are several
   at that time, and one more for each other tenant that has left more there. A worn-out process says whose programs have left the most in it, whoever's was the
   last. If all runs had to end for its memory, it names the first tenant that had to give a run and is known to have
-  filled it: it was above its part, or had freed more than half of what the bound leaves for this. Nobody if there is none, as when
-  whoever did it is gone. For as long as such a process is there, no run of this tenant goes to a process that others use: each gets one of its
+  filled it: its buffers and gaps were above its part, or its programs had freed more than half of what all buffers and gaps in the process
+  [may have](#limits). If there is none, it names the tenant whose ended programs have left gaps of more than that half, and else nobody. For as long as such a process is there, no run of this tenant goes to a process that others use: each gets one of its
   own, which takes no other run and ends with it. So it can wear out only processes to which it had come before that. When none is left,
   because the runs in them have ended or because they crashed, the tenant's next run goes to the processes of all again. In the
   default placement a tenant wears out only its own processes, and nothing changes for its next runs. So a tenant that does its worst
