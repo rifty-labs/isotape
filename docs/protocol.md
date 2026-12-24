@@ -27,7 +27,7 @@ It travels in one or more **frames**:
 | 0–1 | kind | |
 | 2–3 | length | payload in this frame, up to 65,535 |
 | 4–7 | id | |
-| 8–11 | total | length of the whole body, up to 4 GiB − 1; to the worker up to 2032 MiB, more is `too-large` |
+| 8–11 | total | length of the whole body, up to 2032 MiB; to the worker more is `too-large` |
 | 12… | payload | |
 
 - `length = total`: the message is whole.
@@ -56,7 +56,7 @@ twice that.
 | 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source. Of its output, 1 MiB is sent, the rest dropped as over `outputBytes` |
 | 6 | `text` | object | source of a program or module |
 | 7 | `bytes` | object | shared bytes |
-| 8 | `environment` | object | a stored state |
+| 8 | `environment` | object | a state, as outcome 6 gave it |
 | 9 | `release` | object | |
 
 | Kind | To the service | Id | Body |
@@ -66,6 +66,7 @@ twice that.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; `1` if output was cut, else `0`; wall and processor time in milliseconds, two doubles |
 | 20 | `leaving` | 0 | |
+| 21 | `worn-out` | 0 | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -80,12 +81,25 @@ string, or `2` and a double. The outcomes:
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
-| 8 | not begun | nothing of it has begun or will | both, after `leaving` |
+| 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
-down: the service closes the pipe between two messages, and the worker ends.
+down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
+kills it: the worker asked for this at its start.
+
+**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
+only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
+their clocks go in steps of 0.1 ms. A setup is sent to one without it. Descriptor 2 is for people, one line about why the process ends. The service reads it
+as hostile text, and kills a process that writes more than 64 KiB there.
+
+**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond it
+while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start` until
+`ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+is gone, a little after `ended` was written. So a `start` that fits once those are back waits for them; one that
+does not fit even then is a bug of the service, and the worker ends loudly.
 
 **Leaving.** A program that does not stop when told keeps its thread for good, so its process has to end.
 The worker first says `leaving`: give me nothing more. Then comes the `ended` of that run, with its limit.
@@ -95,17 +109,28 @@ notices. The service ends the process as soon as nothing is left in it. The work
 more may be under way to it; but 10 seconds after it lost the program it ends in any case, and what has not
 finished is lost.
 
-There is one more reason for `leaving`: programs that are gone have left too much in V8 that it never gives back.
-So far that is the types that WebAssembly modules define, the code V8 makes for calls from WebAssembly to
-JavaScript, and working memory. Then no program is lost, and there is no deadline: the runs
-that have begun end by themselves, however long they take. If a program is lost later, the 10 seconds begin
-then, without a second `leaving`.
+**Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
+that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
+Then the worker says `worn-out`. All is as after `leaving`, but no program is lost and there is no deadline: the
+runs that have begun have all the time of their limits. If a program is lost later, `leaving` still comes, and the 10
+seconds begin then.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
 have it keep it. An id means the same in every process and names one thing at a time. After `release` it may
 name another one. An id in a value means what it named when the message came, however late the value is
 read.
+
+**Setups.** `prepare` has its process for itself: every program would start from what comes out of it, so no
+program may have been there. The worker ends loudly if a `prepare` comes after anything but `hello`, or anything
+but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
+
+**A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
+of isotape, for V8 and how it was built, and for the native functions a state can refer to; and two numbers of 8
+bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
+bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
+are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
 
@@ -115,28 +140,33 @@ read.
 - A message that names an object goes after the one that brought it.
 - `release` goes after every message that names the object.
 
+Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
+Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
+What waits before that can still be overtaken.
+
 What each side holds the other to, before it acts on a message:
 
 | The service (`Session` in `session.ts`) | |
 |---|---|
-| `unknown-run` | the id is of no run that has not ended |
+| `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole |
 | `unknown-call` | the run was not given that function |
-| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait |
+| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving`; a second `leaving`; `unavailable` after a `call`, `ended` or `leaving`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
-| The worker (`Session` in `session.rs`) | |
+| The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
 | `run-in-use`, `unknown-object`, `object-in-use` | an id that is taken, or that names nothing of this kind |
 | `unknown-call` | the call does not wait for an answer |
+| `out-of-order` | a `prepare` in a process that has been given anything else, and anything in one that has a `prepare` |
 | not an error | `answer` and `cancel` for a run that has ended: they were under way |
 
-**Rule for the client:** the last message has to fit into one `total`. Of a run it always does: 1 GiB of
-`valueBytes`, 512 MiB of output and the texts of an error (`ENDED_ROOM`) are well below 4 GiB. A stored
-state is up to `heapMiB + buffersMiB`; so `prepare` refuses more than 4094 of both together with
-`ISOTAPE_BAD_OPTION`, which leaves room for 1 MiB of output and the texts. Otherwise a setup would learn at
-its end that its state cannot be sent. That is not low enough yet: a state of more than 2032 MiB reaches the
-service, and no worker takes it back (#28).
+**No body is larger than 2032 MiB.** The worker keeps one in one piece of memory, and V8's allocator, which it uses
+for that, ends the process when asked for about 2 GiB at once. The service refuses to send more, as a value that cannot
+cross, before anything of the message has gone out. What the worker sends fits: 1 GiB of `valueBytes`, 512 MiB of
+output and the texts of an error (`ENDED_ROOM`). A stored state goes both ways and is up to `heapMiB + buffersMiB`; so
+`prepare` refuses more than 2032 of both together with `ISOTAPE_BAD_OPTION`. Otherwise a state could be made that no
+worker can take.
 
 Both: `no-hello`, `unknown-kind` for a kind that does not go in this direction, and at the end of every
 message `trailing-bytes`. An id of shared bytes inside a value is checked by whoever maps them, the core.
@@ -254,6 +284,10 @@ On top of that:
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **A call that has to wait** for `hostCalls` or `valueBytes` is copied twice more: as a message onto the
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
+- **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
+  keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
+  memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
+  for each isolate.
 - **Output** is collected in a buffer of the run, outside the program's heap, and copied from there into
   `ended`.
 - **Bigints** go through a copy of their words: in the worker both ways, in the service when read, and as
@@ -288,6 +322,9 @@ calls, cancel, a stored state, and damage at the end.
 
 `tests/pipe.rs` of `isotape-worker` sends damaged sessions to the real worker while programs run in it: it
 goes on, or ends with the error's name.
+
+`hostile-rounds.test.ts` puts a worker that breaks the protocol at random behind the real service, a process for each
+tenant. Every result and host call says which run it was made for, and the test counts what the service holds.
 
 A long run, for a change of the format or its readers: so many times the cases, from another seed.
 

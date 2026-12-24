@@ -5,11 +5,11 @@
 mod common;
 
 use std::process::Command;
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use common::{Ended, Outcome, show, string};
-use isotape_core::{Answer, Limits, Outlet, Program, Run, Snapshot};
+use isotape_core::{Answer, Error, Limits, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
 
 const MIB: usize = 1 << 20;
@@ -18,6 +18,8 @@ const MIB: usize = 1 << 20;
 fn alone(name: &str, scene: fn()) {
     const CHILD: &str = "ISOTAPE_SCENE";
     if std::env::var(CHILD).is_ok_and(|it| it == name) {
+        // How long V8 keeps pages of programs that have ended. Its clock must not decide what a scene finds.
+        v8::V8::set_flags_from_string("--memory-pool-timeout=3600");
         return scene();
     }
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -143,6 +145,34 @@ impl Actor {
     }
 }
 
+fn bytes_of(code: &str) -> Vec<u8> {
+    let long = Duration::from_secs(120);
+    let setup = Setup::new(code).limits(Limits {
+        heap_bytes: 1200 * MIB,
+        wall_time: long,
+        cpu_time: long,
+        ..Limits::default()
+    });
+    match common::prepare(setup).outcome {
+        Outcome::Environment(state) => state,
+        other => panic!("no state: {other:?}"),
+    }
+}
+
+fn state_of(code: &str) -> Snapshot {
+    // SAFETY: this process has just stored it.
+    unsafe { Snapshot::from_state(Arc::new(bytes_of(code))) }.unwrap()
+}
+
+/// `state` with other numbers for what it holds.
+fn with_held(state: &[u8], bytes: usize, addresses: usize) -> Result<Snapshot, Error> {
+    let mut state = state.to_vec();
+    state[32..40].copy_from_slice(&(bytes as u64).to_le_bytes());
+    state[40..48].copy_from_slice(&(addresses as u64).to_le_bytes());
+    // SAFETY: this process has stored it, and V8's part is as it was.
+    unsafe { Snapshot::from_state(Arc::new(state)) }
+}
+
 fn ended(outcome: &str) -> End {
     End {
         outcome: outcome.to_owned(),
@@ -238,7 +268,7 @@ scenes! {
     fn what_a_state_wastes_is_there_before_the_program_begins() {
         let state = "globalThis.all = [];
             for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));";
-        let state = Snapshot::build(state).unwrap();
+        let state = state_of(state);
         let start = || Actor::of(program(120 * MIB, "return all.length").snapshot(&state));
         assert_eq!(start().end(), ended("700"));
         // With these two no address is left beyond the shares.
@@ -262,27 +292,61 @@ scenes! {
         assert_eq!(waits.end(), ended("700"));
     }
 
-    /// 600 MiB in 1200 MiB of addresses, twice, beside a program with 1800 MiB. The limits fit, and the addresses
+    /// 500 MiB in 1000 MiB of addresses, twice, beside a program with 1800 MiB. The limits fit, and the addresses
     /// do not.
     fn states_that_waste_addresses_load_one_after_another() {
         let state = "globalThis.all = [];
-            for (let i = 0; i < 4680; i++) all.push(new Array(16_800).fill(1.5));";
-        let state = Snapshot::build(state).unwrap();
+            for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));";
+        let state = state_of(state);
         let neighbour = Actor::start(1900 * MIB, &format!("{IN_PIECES} {} await host.go(); return all.length",
             "for (let i = 0; i < 115; i++) all.push(new Array(1 << 20).fill(1.5));"));
         let call = neighbour.waits().unwrap();
-        let runs = [(); 2].map(|()| Actor::of(program(680 * MIB, "return all.length").snapshot(&state)));
+        let runs = [(); 2].map(|()| Actor::of(program(620 * MIB, "return all.length").snapshot(&state)));
         for run in &runs {
-            assert_eq!(run.end(), ended("4680"));
+            assert_eq!(run.end(), ended("3890"));
         }
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("225"));
     }
 
+    /// 500 MiB in 1000 MiB of addresses is about the most a state can waste. It fits beside the largest heap there is.
+    fn the_most_wasteful_state_starts_with_the_largest_heap() {
+        let state = "globalThis.all = [];
+            for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));";
+        let state = state_of(state);
+        let run = Actor::of(program(Limits::MAX_HEAP_BYTES, "return all.length").snapshot(&state));
+        assert_eq!(run.end(), ended("3890"));
+    }
+
+    /// The numbers that come with a state are not true: 182 MiB of addresses, and it says none, or fewer than
+    /// bytes. That is the loss of whoever starts from it.
+    fn a_state_that_says_too_little_takes_nothing_from_others() {
+        let state = bytes_of("globalThis.all = [];
+            for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));");
+        // With these two and one of the runs below no address is left.
+        let others = [2048, 1272].map(|heap| {
+            Actor::start(heap * MIB, "await host.go(); return new Array(12 << 20).fill(1.5).length")
+        });
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        for (bytes, addresses) in [(0, 0), (100 * MIB, 0), (usize::MAX, 1)] {
+            let state = with_held(&state, bytes, addresses).unwrap();
+            let run = "for (;;) globalThis.last = Array.from({ length: 1000 }, (_, i) => ({ i }))";
+            let run = Actor::of(program(120 * MIB, run).snapshot(&state));
+            assert_eq!(run.end(), ended("memory"));
+            run.gone();
+        }
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("12582912"));
+        }
+        // No run would ever have that much.
+        assert!(matches!(with_held(&state, 0, 3000 * MIB), Err(Error::ForeignState)));
+    }
+
     /// V8 finds no place for a long text of the state while it makes the isolate, and stumbles over that before
     /// anybody can tell it what to do then. That costs the run and not the process.
     fn a_state_that_finds_no_place_costs_one_run() {
-        let state = Snapshot::build("globalThis.text = 'ab'.repeat(100 << 20); text.indexOf('c')").unwrap();
+        let state = state_of("globalThis.text = 'ab'.repeat(100 << 20); text.indexOf('c')");
         let holes = "const pins = []; let all = [];
             const fill = (count, size) => {
                 for (let i = 0; i < count; i++) {
@@ -353,7 +417,7 @@ scenes! {
         // 240 MiB in pieces of 8 MiB, which V8 cannot take from the pages it keeps.
         let state = "globalThis.all = [];
             for (let i = 0; i < 30; i++) all.push(new Array(1 << 20).fill(1.5));";
-        let state = Snapshot::build(state).unwrap();
+        let state = state_of(state);
         fill_with_pages_of_ended_programs();
         let filler = Actor::start(
             1500 * MIB,

@@ -118,6 +118,33 @@ fn an_input_without_room_is_not_the_programs_fault() {
     }
 }
 
+/// A client may send any text in the wide form. V8 keeps it in half of that if it can.
+#[test]
+fn a_wide_text_counts_with_what_v8_makes_of_it() {
+    const UNITS: usize = 18 << 20;
+    let length = UNITS * 2 + 1;
+    for (last, expected) in [(0, Some("18874368")), (1, None)] {
+        // The tag of a string, its length in groups of 7 bits, and a zero for an even start.
+        let mut text = vec![7];
+        text.extend((0..4).map(|group| (length >> (7 * group)) as u8 | 0x80));
+        *text.last_mut().unwrap() &= 0x7f;
+        text.push(0);
+        text.extend([b'a', 0].repeat(UNITS));
+        *text.last_mut().unwrap() = last;
+        let runs = program("export default (text) => text.length")
+            .input(Input::in_message(&Arc::new(text), 0))
+            .limits(Limits {
+                heap_bytes: 32 << 20,
+                ..small()
+            });
+        let ended = try_run(runs).unwrap();
+        match expected {
+            Some(expected) => ended.assert_value(expected),
+            None => assert_eq!(ended.outcome, Outcome::InputTooLarge),
+        }
+    }
+}
+
 /// The heap has room for these lists, but not we for what we need to fill them. The longest one took the
 /// process with it. The first is too much only when V8 makes the array of it.
 #[test]
@@ -372,10 +399,10 @@ fn rejections_keep_the_original_error() {
         .assert_error("RangeError: lost");
     // From a timer, while the result is still pending.
     run("export default new Promise(() =>
-           isotape.startTimer(() => { Promise.reject(new Error('late')) }, 0))")
+           setTimeout(() => { Promise.reject(new Error('late')) }, 0))")
     .assert_error("Error: late");
     run("export default new Promise(() =>
-           isotape.startTimer(() => { throw new Error('timer') }, 0))")
+           setTimeout(() => { throw new Error('timer') }, 0))")
     .assert_error("Error: timer");
 }
 
@@ -455,38 +482,32 @@ fn what_cannot_cross_is_refused_with_its_place() {
 }
 
 #[test]
-fn there_is_no_console_yet_and_a_program_hears_about_it() {
-    run("console.log(1)").assert_error("ReferenceError: console is not defined");
-}
-
-#[test]
 fn timers_run_in_the_order_they_are_due() {
-    run("const seen = [], { startTimer, clearTimer } = isotape;
+    run("const seen = [];
          export default new Promise((done) => {
-           startTimer(() => seen.push('first'), 0);
-           startTimer(() => { seen.push('second'); Promise.resolve().then(() => seen.push('job')) }, 0);
-           clearTimer(startTimer(() => seen.push('cleared'), 0));
+           setTimeout(() => seen.push('first'), 0);
+           setTimeout(() => { seen.push('second'); Promise.resolve().then(() => seen.push('job')) }, 0);
+           clearTimeout(setTimeout(() => seen.push('cleared'), 0));
            let left = 3;
-           const id = startTimer(() => {
+           const id = setInterval(() => {
              seen.push(left);
-             if (--left === 0) { clearTimer(id); done(seen) }
-           }, 0, true);
+             if (--left === 0) { clearInterval(id); done(seen) }
+           }, 0);
          })")
     .assert_value(r#"["first","second","job",3,2,1]"#);
 }
 
 #[test]
 fn timers_nobody_waits_for_are_dropped() {
-    run("isotape.startTimer(() => { throw 1 }, 1e6); export default 'done'")
-        .assert_value(r#""done""#);
+    run("setTimeout(() => { throw 1 }, 1e6); export default 'done'").assert_value(r#""done""#);
 }
 
 #[test]
 fn clocks_and_random_numbers_are_real() {
     run(
-        "const a = isotape.now(), b = isotape.now(), random = new Uint8Array(64);
-         isotape.fillRandom(random);
-         export default [a >= 0, b >= a, isotape.timeOrigin() > 1.7e12, new Set(random).size > 8]",
+        "const a = performance.now(), b = performance.now(), random = new Uint8Array(64);
+         crypto.getRandomValues(random);
+         export default [a >= 0, b >= a, performance.timeOrigin > 1.7e12, new Set(random).size > 8]",
     )
     .assert_value("[true,true,true,true]");
 }
@@ -499,8 +520,10 @@ fn random_numbers_differ_between_runs() {
 
 #[test]
 fn output_keeps_its_bytes_and_streams_apart() {
-    let ended = run("isotape.write(1, 'a\\u00e9'); isotape.write(2, 'e');
-         isotape.write(1, new Uint8Array([0, 255, 1]).subarray(1)); export default 1");
+    let ended = run(
+        "isotape.write('stdout', 'a\\u00e9'); isotape.write('stderr', 'e');
+         isotape.write('stdout', new Uint8Array([0, 255, 1]).subarray(1)); export default 1",
+    );
     assert_eq!(ended.stdout, b"a\xc3\xa9\xff\x01");
     assert_eq!(ended.stderr, b"e");
     assert!(!ended.truncated);
@@ -509,7 +532,8 @@ fn output_keeps_its_bytes_and_streams_apart() {
 #[test]
 fn what_is_kept_of_the_output_is_its_beginning() {
     // The é does not fit any more. What comes after it must not take its place.
-    let code = "isotape.write(1, 'a\\u00e9'); isotape.write(1, 'b'); export default 1";
+    let code =
+        "isotape.write('stdout', 'a\\u00e9'); isotape.write('stdout', 'b'); export default 1";
     let runs = program(code).limits(Limits {
         output_bytes: 2,
         ..small()

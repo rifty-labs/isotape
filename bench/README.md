@@ -81,8 +81,8 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
-| `native-call` | One call of `isotape.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
-| `shared-bytes` | One `isotape.sharedBytes(name)` for 512 KiB and the read of one byte, out of 64; and the unmapping | The isolate, as above; storing the bytes, once per process; handing the 64 names to each run, which isotape copies and bare V8 does not have; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
+| `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
+| `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 starts when a run holds more than about 64 MiB of buffers |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1` | The end of the process |
 
 What the baseline does:
@@ -97,10 +97,13 @@ What the baseline does:
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
 - Known gap: the line does not show what the other flags cost, because no scenario does what they change.
-  `--no-detect-ineffective-gcs-near-heap-limit` matters to a program close to its heap limit, and
+  `--no-incremental-marking` matters to a program that runs long enough, or has enough `ArrayBuffer`s, for V8 to
+  collect garbage in its whole heap, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
-  for more than 9 locales. The flags about WebAssembly, and `--single-threaded`, which comes after V8 has
-  started and is in no list, make a program wait while V8 checks and compiles its modules.
+  for more than 9 locales. For the first there is a hint from shared GitHub runners with 2 processors, not a
+  figure of this harness (#54): wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It
+  also makes some programs take more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
+  comes after V8 has started and is in no list, make a program wait while V8 checks and compiles its modules.
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. It
   does without what isotape adds for programs that import modules, wait for promises or fail: a table of
   modules, a loop for timers and answers, a look at rejected promises, errors with a place. That is overhead.
@@ -110,7 +113,8 @@ What the baseline does:
   less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
 - It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a
   machine with few free processors this may make isotape look slower than it is. How much is not measured yet.
-- It ignores the name in `sharedBytes(name)`. Finding bytes by name counts as isotape's.
+- It makes the arrays of shared bytes itself. That isotape reads them out of an input, by their ids, counts as
+  isotape's.
 
 ## Why a result can be trusted
 

@@ -3,7 +3,7 @@ import { types } from "node:util";
 import { deserialize } from "node:v8";
 import { ProtocolError, ValueError } from "./errors.ts";
 import { HIGHEST_INDEX, isIndex, nameCharge } from "./names.ts";
-import { byteLength, MAX_U32, type Reader, type Writer } from "./wire.ts";
+import { byteLength, MAX_BODY, type Reader, TOO_LARGE, type Writer } from "./wire.ts";
 
 const MAX_DEPTH = 100;
 /** V8's own limit for a bigint: 2^30 bits. */
@@ -81,20 +81,28 @@ function write(writer: Writer, value: unknown, shared: SharedBytesId, path: Path
 function writeObject(writer: Writer, value: object, shared: SharedBytesId, path: Path): void {
   if (types.isProxy(value)) throw refused(path, "is a Proxy");
   const prototype: object | null = Object.getPrototypeOf(value);
-  if (isPlain(prototype)) return writeEntries(writer, value, shared, path);
+  if (prototype === Object.prototype) return writeEntries(writer, value, shared, path);
+  if (isPlain(prototype)) {
+    // Its content is not in its properties: it would arrive as `{}`.
+    if (isBuiltIn(value)) throw refused(path, `is ${describe(value)}`);
+    return writeEntries(writer, value, shared, path);
+  }
   if (Array.isArray(value)) {
     if (!Array.isArray(prototype)) throw refused(path, `is ${describe(value)}`);
     return writeElements(writer, value, shared, path);
   }
   if (types.isUint8Array(value)) {
-    if (prototype !== Buffer.prototype && !Object.hasOwn(prototype!, "BYTES_PER_ELEMENT")) {
+    if (prototype !== Uint8Array.prototype && prototype !== Buffer.prototype && !isForeign(prototype!, "BYTES_PER_ELEMENT")) {
       throw refused(path, `is ${describe(value)}`);
     }
-    if (byteLength(value) > MAX_U32) throw new ValueError(show(path), "is larger than 4 GiB.");
+    if (byteLength(value) === 0 && isGone(value)) {
+      throw new ValueError(show(path), "has no bytes any more: its buffer was transferred or made smaller.");
+    }
+    if (byteLength(value) > MAX_BODY) throw new ValueError(show(path), TOO_LARGE);
     writer.u8(Tag.bytes);
     return writer.bytes(value);
   }
-  if (types.isDate(value) && Object.hasOwn(prototype!, "getTime")) {
+  if (types.isDate(value) && (prototype === Date.prototype || isForeign(prototype!, "getTime"))) {
     writer.u8(Tag.date);
     return writer.f64(Date.prototype.getTime.call(value));
   }
@@ -105,12 +113,46 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
 }
 
 /** Also true for the `Object.prototype` of another realm, such as a `vm` context. */
-function isPlain(prototype: object | null): boolean {
+export function isPlain(prototype: object | null): boolean {
+  return prototype === Object.prototype || prototype === null || isRoot(prototype);
+}
+
+function isRoot(prototype: object): boolean {
+  return Object.getPrototypeOf(prototype) === null && Object.hasOwn(prototype, "isPrototypeOf");
+}
+
+/**
+ * Whether this is the prototype of `Date` or `Uint8Array` in another realm, by a property of it. A
+ * subclass may have that property too, but stands further from the root.
+ */
+function isForeign(prototype: object, property: "getTime" | "BYTES_PER_ELEMENT"): boolean {
+  if (!Object.hasOwn(prototype, property)) return false;
+  let parent: object = Object.getPrototypeOf(prototype);
+  if (property === "BYTES_PER_ELEMENT") parent = Object.getPrototypeOf(parent);
+  return parent !== null && isRoot(parent);
+}
+
+function isBuiltIn(value: object): boolean {
   return (
-    prototype === Object.prototype ||
-    prototype === null ||
-    (Object.getPrototypeOf(prototype) === null && Object.hasOwn(prototype, "isPrototypeOf"))
+    ArrayBuffer.isView(value) ||
+    types.isDate(value) ||
+    types.isMap(value) ||
+    types.isSet(value) ||
+    types.isPromise(value) ||
+    types.isRegExp(value) ||
+    types.isAnyArrayBuffer(value) ||
+    types.isBoxedPrimitive(value)
   );
+}
+
+/** Whether an array of length 0 has lost its bytes. Any method of its own tells, by throwing. */
+function isGone(bytes: Uint8Array): boolean {
+  try {
+    Uint8Array.prototype.indexOf.call(bytes, 0);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function writeElements(writer: Writer, value: unknown[], shared: SharedBytesId, path: Path): void {
@@ -122,8 +164,12 @@ function writeElements(writer: Writer, value: unknown[], shared: SharedBytesId, 
   for (let i = 0; i < count; i++) {
     path[depth] = i;
     const element = value[i];
-    if (element === undefined && !Object.hasOwn(value, i)) {
-      throw new ValueError(show(path), "is a hole in an array. Put a value there, or `undefined`.");
+    if (element === undefined) {
+      const property = Object.getOwnPropertyDescriptor(value, i);
+      if (property === undefined) {
+        throw new ValueError(show(path), "is a hole in an array. Put a value there, or `undefined`.");
+      }
+      if (property.set !== undefined && property.get === undefined) throw accessor(path);
     }
     write(writer, element, shared, path);
   }
@@ -146,10 +192,11 @@ function writeEntries(writer: Writer, value: object, shared: SharedBytesId, path
     }
     path[depth] = key;
     // The descriptor, not `value[key]`: a getter must be refused, not run.
-    const property = Object.getOwnPropertyDescriptor(value, key)!;
-    if (property.get !== undefined || property.set !== undefined) {
-      throw new ValueError(show(path), "is a getter or setter. Pass its value instead.");
+    const property = Object.getOwnPropertyDescriptor(value, key);
+    if (property === undefined) {
+      throw new ValueError(show(path), "went away while the value was read. A getter in an array did that.");
     }
+    if (property.get !== undefined || property.set !== undefined) throw accessor(path);
     if (!property.enumerable) {
       throw new ValueError(show(path), "is not enumerable. Only ordinary properties cross.");
     }
@@ -299,6 +346,10 @@ function define(object: object, key: string | number, value: unknown): void {
 
 function refused(path: Path, what: string): ValueError {
   return new ValueError(show(path), `${what}. Only plain values cross; convert it first.`);
+}
+
+function accessor(path: Path): ValueError {
+  return new ValueError(show(path), "is a getter or setter. Pass its value instead.");
 }
 
 function tooDeep(path: Path): ValueError {

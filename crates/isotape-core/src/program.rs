@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use isotape_protocol::{Code, EncodedValue};
 
-use crate::Error;
 use crate::limits::Limits;
 use crate::shared_bytes::SharedBytes;
 use crate::snapshot::Snapshot;
@@ -19,9 +18,8 @@ pub struct Program {
     pub(crate) limits: Limits,
     pub(crate) tenant: u32,
     pub(crate) snapshot: Option<Snapshot>,
-    pub(crate) shared_bytes: HashMap<Arc<str>, SharedBytes>,
-    /// It is ours, to try a snapshot. Nobody hears what is said of it, except how it ends.
-    pub(crate) is_proof: bool,
+    pub(crate) shared_bytes: HashMap<u32, SharedBytes>,
+    pub(crate) coarse_clock: bool,
 }
 
 /// A value of the wire protocol, not looked at yet.
@@ -69,7 +67,7 @@ impl Program {
             tenant: 0,
             snapshot: None,
             shared_bytes: HashMap::new(),
-            is_proof: false,
+            coarse_clock: false,
         }
     }
 
@@ -113,24 +111,22 @@ impl Program {
         self
     }
 
-    /// Start from the state `snapshot` was built with instead of an empty context.
+    /// Start from this state instead of an empty context.
     pub fn snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.snapshot = Some(snapshot.clone());
         self
     }
 
-    /// What can be known to be wrong before anything runs.
-    pub(crate) fn check(&self) -> Result<(), Error> {
-        self.limits.check()?;
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.check(&self.limits)?;
-        }
-        Ok(())
+    /// Let the input and the answers name `bytes` by `id`.
+    pub fn shared_bytes(mut self, id: u32, bytes: &SharedBytes) -> Self {
+        self.shared_bytes.insert(id, bytes.clone());
+        self
     }
 
-    /// Let the program read `bytes` with `isotape.sharedBytes(name)`.
-    pub fn shared_bytes(mut self, name: impl Into<Arc<str>>, bytes: &SharedBytes) -> Self {
-        self.shared_bytes.insert(name.into(), bytes.clone());
+    /// Every clock the program can read goes in steps of 0.1 ms. For a process that runs programs
+    /// of several tenants, where a fine clock helps one to spy on another.
+    pub fn coarse_clock(mut self) -> Self {
+        self.coarse_clock = true;
         self
     }
 }

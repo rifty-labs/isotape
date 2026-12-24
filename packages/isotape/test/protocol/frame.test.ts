@@ -156,8 +156,12 @@ test("the limit is asked for at every frame, not only the first", () => {
   assert.throws(() => feed(1), { reason: "too-large" });
 });
 
-test("a message over 4 GiB cannot be sent", () => {
-  assert.throws(() => cutBody(1, 1, new Uint8Array(2 ** 32)), { message: "The value is larger than 4 GiB." });
+test("a message of more than 2032 MiB cannot be sent", () => {
+  // Never touched, so the system gives no memory for it.
+  const most = 2032 * 2 ** 20;
+  const frames = cutBody(1, 1, new Uint8Array(most));
+  assert.equal(frames.reduce((sum, [, payload]) => sum + payload!.length, 0), most);
+  assert.throws(() => cutBody(1, 1, new Uint8Array(most + 1)), { message: "The value is larger than 2032 MiB." });
 });
 
 test("a partial message is known by its kind and id", () => {

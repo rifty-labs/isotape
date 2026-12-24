@@ -27,6 +27,9 @@
 //! make an isolate and load its snapshot: that is before the program, and for a very large snapshot
 //! more than a program may hold.
 //!
+//! The code of a [setup](crate::prepare) counts like a program. What V8 takes to store the state it
+//! leaves does not: that is up to 1 GiB for one buffer.
+//!
 //! Everything here runs inside `malloc` and `free`, on any thread and under any lock of V8. So
 //! it takes no memory, calls nothing of V8, and holds a lock of ours for a few steps only.
 

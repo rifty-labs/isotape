@@ -17,6 +17,7 @@ enum Object {
 pub struct Session {
     greeted: bool,
     leaving: bool,
+    worn_out: bool,
     /// Runs and preparations, with the host calls that wait for an answer.
     runs: HashMap<u32, HashSet<u32>>,
     objects: HashMap<u32, Object>,
@@ -105,6 +106,14 @@ impl Session {
     #[must_use]
     pub fn leave(&mut self) -> bool {
         !std::mem::replace(&mut self.leaving, true)
+    }
+
+    /// Before [`Kind::WornOut`] is sent, with id 0 and an empty body: as [`leave`](Self::leave), but no
+    /// program was lost, and nothing has a deadline. False if this or that has been said already. After this the process
+    /// may still leave.
+    #[must_use]
+    pub fn wear_out(&mut self) -> bool {
+        !self.leaving && !std::mem::replace(&mut self.worn_out, true)
     }
 
     fn begin(&mut self, run: u32) -> Result<(), Violation> {

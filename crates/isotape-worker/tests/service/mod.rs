@@ -27,6 +27,8 @@ use run_end::{Reader, model};
 
 const HELLO: u16 = 1;
 pub const START: u16 = 2;
+pub const PREPARE: u16 = 5;
+pub const ENVIRONMENT: u16 = 8;
 pub const ANSWER: u16 = 3;
 pub const CANCEL: u16 = 4;
 pub const TEXT: u16 = 6;
@@ -42,6 +44,7 @@ pub enum Message {
     Call(Call),
     Ended(u32, Ended),
     Leaving,
+    WornOut,
 }
 
 #[derive(Debug)]
@@ -57,6 +60,8 @@ pub struct Job<'a> {
     pub tenant: u32,
     pub code: &'a str,
     pub modules: &'a [(&'a str, &'a str)],
+    /// 0 is none.
+    pub environment: u32,
     pub host: &'a [&'a str],
     pub input: Model,
     pub heap_mib: u32,
@@ -74,6 +79,7 @@ impl Default for Job<'_> {
             tenant: 1,
             code: "",
             modules: &[],
+            environment: 0,
             host: &[],
             input: Model::Undefined,
             heap_mib: 64,
@@ -129,7 +135,7 @@ pub struct Service {
     kept: VecDeque<Message>,
     errors: JoinHandle<String>,
     last_run: u32,
-    last_text: u32,
+    last_object: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -226,8 +232,13 @@ impl Service {
             kept: VecDeque::new(),
             errors,
             last_run: 0,
-            last_text: 0,
+            last_object: 0,
         }
+    }
+
+    /// Of the process.
+    pub fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// The worker may have ended already: whoever cares looks at its end.
@@ -244,15 +255,43 @@ impl Service {
     }
 
     pub fn text(&mut self, text: &str) -> u32 {
-        self.last_text += 1;
+        self.last_object += 1;
         let mut body = Vec::new();
         put_string(&mut body, text);
-        self.send(TEXT, self.last_text, &body);
-        self.last_text
+        self.send(TEXT, self.last_object, &body);
+        self.last_object
     }
 
-    pub fn release(&mut self, text: u32) {
-        self.send(RELEASE, text, &[]);
+    pub fn environment(&mut self, state: &[u8]) -> u32 {
+        self.last_object += 1;
+        self.send(ENVIRONMENT, self.last_object, state);
+        self.last_object
+    }
+
+    pub fn release(&mut self, object: u32) {
+        self.send(RELEASE, object, &[]);
+    }
+
+    /// Runs a setup: of a job only the code, the modules and the limits.
+    pub fn prepare(&mut self, setup: &Job) -> u32 {
+        let mut body = Vec::new();
+        for number in [
+            setup.heap_mib,
+            setup.buffers_mib,
+            setup.cpu_ms,
+            setup.wall_ms,
+        ] {
+            put_varint(&mut body, number);
+        }
+        put_string(&mut body, setup.code);
+        put_varint(&mut body, setup.modules.len() as u32);
+        for (name, source) in setup.modules {
+            put_string(&mut body, name);
+            put_string(&mut body, source);
+        }
+        self.last_run += 1;
+        self.send(PREPARE, self.last_run, &body);
+        self.last_run
     }
 
     pub fn start(&mut self, job: &Job) -> u32 {
@@ -277,7 +316,7 @@ impl Service {
         let mut body = Vec::new();
         for number in [
             job.tenant,
-            0, // no environment
+            job.environment,
             job.heap_mib,
             job.buffers_mib,
             job.cpu_ms,
@@ -468,6 +507,10 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
         20 => {
             assert_eq!((id, body.len()), (0, 0));
             Message::Leaving
+        }
+        21 => {
+            assert_eq!((id, body.len()), (0, 0));
+            Message::WornOut
         }
         other => panic!("no message to the service has the kind {other}"),
     }

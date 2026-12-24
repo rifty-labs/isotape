@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { ProtocolError, ValueError } from "./errors.ts";
-import { byteLength, HEADER_BYTES, MAX_U32 } from "./wire.ts";
+import { byteLength, HEADER_BYTES, MAX_BODY, TOO_LARGE } from "./wire.ts";
 
 /** Where a longer message is cut, so that with its header a frame is 64 KiB. */
 export const MAX_PAYLOAD = 64 * 1024 - HEADER_BYTES;
@@ -9,7 +9,7 @@ export const MAX_PAYLOAD = 64 * 1024 - HEADER_BYTES;
 export type Frame = readonly Uint8Array[];
 
 function writeHeader(at: Buffer, kind: number, id: number, length: number, total: number): void {
-  if (total > MAX_U32) throw new ValueError("", "is larger than 4 GiB.");
+  if (total > MAX_BODY) throw new ValueError("", TOO_LARGE);
   at.writeUInt16LE(kind, 0);
   at.writeUInt16LE(length, 2);
   at.writeUInt32LE(id, 4);
@@ -125,6 +125,14 @@ export class FrameReader {
         deliver(this.#kind, this.#id, part.bytes);
       }
     }
+  }
+
+  /** For the tests: messages that have begun to arrive in several frames, and the room made for them. */
+  get partial(): { readonly kind: number; readonly id: number; readonly bytes: number }[] {
+    return [...this.#parts].map(([name, { bytes }]) => {
+      const id = name % 2 ** 32;
+      return { kind: (name - id) / 2 ** 32, id, bytes: bytes.length };
+    });
   }
 
   /** Whether a message of this kind and id has begun to arrive in several frames and not ended. */
