@@ -1387,3 +1387,80 @@ fn check_the_count(least: usize) {
 fn check_the_count(least: usize) {
     assert!(isotape_core::heap_range().1 >= least);
 }
+
+/// TEMPORARY: figures from macOS, for the PR. Goes before the review.
+#[cfg(target_os = "macos")]
+#[test]
+fn zz_probe() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    const CHILD: &str = "ISOTAPE_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        for _ in 0..3 {
+            let ended = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "zz_probe", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            // Not through `print`, which the harness keeps to itself.
+            let _ = std::io::stderr().write_all(&ended.stdout);
+        }
+        return;
+    }
+    fn footprint() -> u64 {
+        let mut about = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
+        // SAFETY: the system fills in what this version of the structure has, about this process.
+        unsafe {
+            libc::proc_pid_rusage(
+                std::process::id() as i32,
+                libc::RUSAGE_INFO_V0,
+                about.as_mut_ptr().cast(),
+            );
+            about.assume_init().ri_phys_footprint >> 20
+        }
+    }
+    let mib = || isotape_core::javascript_code() / MIB;
+    let one = with_code(
+        1,
+        &format!("{}; await host.go(); all = []; await host.go()", hold(400)),
+    );
+    println!("PROBE start: {} footprint", footprint());
+    let call = one.waits().unwrap();
+    println!(
+        "PROBE one has code: {} counted, {} footprint",
+        mib(),
+        footprint()
+    );
+    one.go(call);
+    one.waits().unwrap();
+    one.stop();
+    println!(
+        "PROBE one is gone: {} counted, {} footprint",
+        mib(),
+        footprint()
+    );
+
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let watch = std::thread::spawn(|| {
+        while !DONE.load(Relaxed) {
+            PEAK.fetch_max(isotape_core::javascript_code(), Relaxed);
+            std::thread::yield_now();
+        }
+    });
+    let fillers: Vec<_> = (0..8).map(|_| with_code(1, &fill())).collect();
+    let ends: Vec<_> = fillers.into_iter().map(Actor::end_for_good).collect();
+    DONE.store(true, Relaxed);
+    watch.join().unwrap();
+    println!(
+        "PROBE race: peak {} KiB of {} MiB, {} stopped, {} lost, {} cores",
+        PEAK.load(Relaxed) >> 10,
+        isotape_core::javascript_code_reserved() / MIB,
+        ends.iter()
+            .filter(|end| end.outcome == "process-memory")
+            .count(),
+        ends.iter().filter(|end| end.lost.is_some()).count(),
+        std::thread::available_parallelism().unwrap()
+    );
+}
