@@ -229,11 +229,16 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const stdout = reader.bytes();
   const stderr = reader.bytes();
   const flags = reader.u8();
-  if (flags > 3) throw new ProtocolError("bad-field");
+  // The sum of 1, 2 and 4, and 2 and 4 exclude each other.
+  if (flags > 5) throw new ProtocolError("bad-field");
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   const stays = (flags & 2) !== 0;
-  const callsNotSent = stays ? undefined : reader.varint();
+  let callsNotSent = stays ? undefined : 0;
+  if ((flags & 4) !== 0) {
+    callsNotSent = reader.varint();
+    if (callsNotSent === 0) throw new ProtocolError("bad-field");
+  }
   reader.end();
   return { outcome, stdout, stderr, truncated: (flags & 1) !== 0, stays, wallMs, cpuMs, callsNotSent };
 }

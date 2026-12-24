@@ -323,7 +323,7 @@ test("`callsNotSent` is a number after every end but one that nobody could count
   const goesOn = ends("[].indexOf.call({ length: 2 ** 53 - 1 }, 1)", { limits: { cpuMs: 100 } });
   assert.deepEqual(await seen(goesOn), ["limit", undefined]);
   // V8 finds no memory in here, and its thread cannot go on.
-  const isFull = ends("'a'.repeat(2 ** 28).split('')", { limits: { heapMiB: 64 } });
+  const isFull = ends("'a'.repeat(2 ** 28).replace(/a/g, 'bb')", { limits: { heapMiB: 64 } });
   assert.deepEqual(await seen(isFull), ["limit", undefined]);
 });
 

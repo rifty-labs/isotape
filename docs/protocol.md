@@ -64,7 +64,7 @@ twice that.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut and `2` if the thread of the program goes on; wall and processor time in milliseconds, two doubles; if the thread does not go on, a varint: the calls that still waited for `hostCalls` or `valueBytes` and are never sent |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; wall and processor time in milliseconds, two doubles; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | |
 | 22 | `back` | run | |

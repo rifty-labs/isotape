@@ -58,10 +58,10 @@ function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays =
     writer.raw(outcome);
     writer.bytes(Buffer.alloc(stdout));
     writer.bytes(Buffer.alloc(stderr));
-    writer.u8(stays ? 2 : 0);
+    writer.u8((stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0));
     writer.f64(1);
     writer.f64(1);
-    if (!stays) writer.varint(callsNotSent);
+    if (callsNotSent > 0) writer.varint(callsNotSent);
   });
   return wire(cutBody(Kind.ended, run, bytes));
 }

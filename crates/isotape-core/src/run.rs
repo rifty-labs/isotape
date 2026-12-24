@@ -1164,20 +1164,13 @@ pub(crate) mod tests {
             panic!("nothing was left behind");
         }
         fn ended(&self, body: Vec<u8>) {
-            // Behind the outcome come two lengths, 0 here, and the byte that says whether the thread goes on. Only a
-            // limit or a cancel can have that. Last, if it does not, comes the number of calls that were not sent.
-            let flags = match body[0] {
-                LIMIT => body[2 + 2],
-                CANCELLED => body[1 + 2],
-                _ => 0,
-            };
-            let (said, times): (fn(_, _) -> _, _) = match flags {
-                0 => (Said::Ended, &body[..body.len() - 1]),
-                2 => (Said::Stays, &body[..]),
-                _ => panic!("no output was cut"),
-            };
-            let wall_ms = *times[times.len() - 16..].first_chunk().unwrap();
+            let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
             _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
+            // Before the two times.
+            let said = match body[body.len() - 17] >> 1 {
+                0 => Said::Ended,
+                _ => Said::Stays,
+            };
             self.said.send(said(self.name, body[0])).unwrap();
         }
         fn back(&self) {
