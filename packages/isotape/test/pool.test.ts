@@ -265,7 +265,7 @@ test("a run waits for one of its own tenant that wastes the heap, and has its ro
   const small = run("a");
   assert.equal(started.tenants.length, 1);
   others[0]!.end();
-  assert.deepEqual([(await next).status, (await small).status, started.tenants.length, workers().length], ["ok", "ok", 3, 1]);
+  assert.deepEqual([(await next).status, (await small).status, started.tenants.length, started.processes.size], ["ok", "ok", 3, 1]);
   others[1]!.end();
   assert.equal((await others[1]!.result).status, "ok");
 });
