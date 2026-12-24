@@ -267,6 +267,8 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
     let mut start = |tenant, code, input| {
         let run = service.start(&Job {
             input: Model::Number(input),
+            // If nobody has to go, they end by this.
+            wall_ms: 60_000,
             ..job(tenant, code)
         });
         (run, service.call_of(run))
