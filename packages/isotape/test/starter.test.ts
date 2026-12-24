@@ -273,7 +273,7 @@ test("before a tenant's first process, at most as many of others start as there 
 
 test("a worker that was told to end for a reason keeps it when the starter dies first", time, async (t) => {
   const now = join(folder, "now");
-  const speaks = script("speaks", `while [ ! -e '${now}' ]; do sleep 0.05; done; echo This is no message of the protocol; ${stays}`);
+  const speaks = script("speaks", `${waitFor(now)}; echo This is no message of the protocol; ${stays}`);
   const { run } = open(t, workerBinary(), speaks);
   const starts = watchStarts(t);
   const rejected = assert.rejects(run(), {

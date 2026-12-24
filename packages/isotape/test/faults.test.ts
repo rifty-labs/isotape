@@ -387,7 +387,9 @@ test("the starter dies while nothing runs: no run hears of it", time, async (t) 
 test("`close` leaves no process, also none that starts workers", time, async (t) => {
   const { isotape, run } = open(t);
   await run("a");
-  assert.equal(starters().length, 1);
+  const all = [...starters(), ...workers()];
+  assert.ok(all.length >= 2);
   await isotape.close();
-  assert.deepEqual([starters(), workers()], [[], []]);
+  assert.deepEqual(all.filter(isKnown), []);
+  assert.deepEqual(starters(), []);
 });
