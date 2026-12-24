@@ -367,9 +367,10 @@ pub(crate) fn is_in_atomics_wait() -> bool {
     let isolate = unsafe { current() };
     let mut of_us = Sample::default();
     if !isolate.is_null() {
-        // SAFETY: the isolate is entered on this thread, so nobody takes it down meanwhile. V8 only reads the
-        // registers, finds no address between `sp` and the end of the stack, so it reads none, writes no frame,
-        // as there is room for none, and fills the sample.
+        // SAFETY: the isolate is entered on this thread, so nobody else takes it down meanwhile. While this thread
+        // does, or makes it, it runs no program and has no context, and V8 stops before it looks at one. V8 only
+        // reads the registers, finds no address between `sp` and the end of the stack, so it reads none, writes no
+        // frame, as there is room for none, and fills the sample.
         unsafe { sample(isolate, &NO_STACK, ptr::null_mut(), 0, &mut of_us) };
     }
     of_us.state == ATOMICS_WAIT
