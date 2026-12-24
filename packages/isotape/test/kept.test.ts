@@ -277,10 +277,10 @@ test("nothing is kept if the worker was replaced during the setup, and the servi
   // Each of another length: the clock for changes may not have moved on.
   const replace = (name: string) => () => writeFileSync(program, `${name} build of the worker`);
   // Before and after it has read the program.
-  assert.equal(await get({}, replace("second"), service), "set up");
-  assert.deepEqual(readdirSync(directory), []);
-  assert.equal(await get({}, () => {}, service), "set up");
   const warnings = await warningsOf(async () => {
+    assert.equal(await get({}, replace("second"), service), "set up");
+    assert.deepEqual(readdirSync(directory), []);
+    assert.equal(await get({}, () => {}, service), "set up");
     assert.equal(await get({ trustedCode: "two" }, replace("another"), service), "set up");
   });
   assert.deepEqual(warnings, []);

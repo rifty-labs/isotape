@@ -68,12 +68,13 @@ export class Keeper {
     const found = await this.#find(file, key, worker);
     if (found !== undefined) return found;
     // Meanwhile, since the setup has a process of its own.
-    const build = this.#build(worker);
+    const hashing = this.#build(worker);
     const prepared = await setUp();
     try {
-      // If somebody has installed another one, nobody knows which of the two made the state.
+      const build = await hashing;
+      // Asked last. If somebody has installed another one, nobody knows which of the two made the state or was hashed.
       if ((await this.#lookAtWorker()) === worker) {
-        await write(file, { key, build: await build, worker, output: prepared.output }, prepared.bytes);
+        await write(file, { key, build, worker, output: prepared.output }, prepared.bytes);
         await this.#makeRoom(directory);
       }
     } catch (error) {
@@ -104,10 +105,13 @@ export class Keeper {
     }
   }
 
-  /** The hash of the program file that `worker` stands for. */
+  /**
+   * The hash of the program file that `worker` stands for. If it was replaced meanwhile this is of the other, or of a part
+   * of each. That does no harm in `#find`: a state of the other is right for the workers that start from now on.
+   */
   #build(worker: string): Promise<string> {
     if (this.#hashed?.worker !== worker) {
-      const hashed = (this.#hashed = { worker, build: hashOf(this.#worker, worker) });
+      const hashed = (this.#hashed = { worker, build: hashOf(this.#worker) });
       hashed.build.catch(() => {
         if (this.#hashed === hashed) this.#hashed = undefined;
       });
@@ -204,8 +208,7 @@ async function write(path: string, head: Head, state: Uint8Array): Promise<void>
   }
 }
 
-/** Of the file at `path`, if it is the one of this identity. */
-async function hashOf(path: string, identity: string): Promise<string> {
+async function hashOf(path: string): Promise<string> {
   const file = await open(path);
   try {
     const hash = createHash("sha256");
@@ -215,9 +218,6 @@ async function hashOf(path: string, identity: string): Promise<string> {
       if (bytesRead === 0) break;
       hash.update(piece.subarray(0, bytesRead));
     }
-    // Such as an installation that is going on. The code is for `isOfSystem`.
-    const isAnother = identityOf(await file.stat({ bigint: true })) !== identity;
-    if (isAnother) throw Object.assign(new Error("The program of the worker changed while it was read."), { code: "ESTALE" });
     return hash.digest("hex");
   } finally {
     await file.close();
