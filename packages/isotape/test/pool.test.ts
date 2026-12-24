@@ -496,9 +496,10 @@ test("a run cancelled before its new process starts leaves one place, not two", 
 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 2 });
+  const starts = watchStarts(t);
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
   for (const worker of workers()) process.kill(worker, "SIGKILL");
-  await until(() => workers().length === 0);
+  await until(() => starts.every(({ hasEnded }) => hasEnded));
   const both = [await held("f"), await held("g")];
   assert.equal(workers().length, 2);
   for (const { end } of both) end();

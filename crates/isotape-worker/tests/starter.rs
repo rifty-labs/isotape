@@ -1,10 +1,13 @@
 //! Plays the service for `isotape-worker start`: gives the orders, and takes descriptors as Node does.
 //! docs/protocol.md, "The starter".
-#![cfg(target_os = "linux")]
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::Seek;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -13,12 +16,19 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use isotape_protocol::{Kind, write_hello};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
 /// Stands in for a worker where a test looks at one from outside, which a locked one does not allow. It writes until its
 /// pipe is full, and waits then: closing descriptor 0 does not end it.
 const YES: &str = "/usr/bin/yes";
+
+/// macOS cannot do it in one step. There a starter of another test may get a copy, which closes it at once.
+#[cfg(target_os = "linux")]
+const CLOSES_IN_CHILDREN: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+#[cfg(target_os = "macos")]
+const CLOSES_IN_CHILDREN: libc::c_int = 0;
 
 const KILL: u32 = 0;
 const START: u32 = 1;
@@ -39,12 +49,19 @@ struct Worker {
 
 impl Starter {
     fn new(program: &str) -> Self {
+        Self::with(program, &[])
+    }
+
+    fn with(program: &str, options: &[&str]) -> Self {
         let (socket, theirs) = UnixStream::pair().unwrap();
         let theirs = OwnedFd::from(theirs);
         let mut command = Command::new(WORKER);
         command
             .args(["start", program])
+            .args(options)
             .env_clear()
+            // Must not reach a worker.
+            .env("OF_THE_SERVICE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -106,15 +123,15 @@ impl Starter {
             message.msg_iov = &raw mut piece;
             message.msg_iovlen = 1;
             message.msg_control = room.as_mut_ptr().cast();
-            message.msg_controllen = size_of_val(&room);
+            message.msg_controllen = size_of_val(&room) as _;
             let socket = self.socket.as_ref().unwrap().as_raw_fd();
-            let read = libc::recvmsg(socket, &raw mut message, libc::MSG_CMSG_CLOEXEC);
+            let read = libc::recvmsg(socket, &raw mut message, CLOSES_IN_CHILDREN);
             assert!(read >= 0, "{}", io::Error::last_os_error());
             let header = libc::CMSG_FIRSTHDR(&raw const message);
             if !header.is_null() {
                 assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
                 assert_eq!(
-                    (*header).cmsg_len,
+                    (*header).cmsg_len as usize,
                     libc::CMSG_LEN(4) as usize,
                     "one at a time"
                 );
@@ -198,6 +215,16 @@ impl Drop for Starter {
 
 impl Worker {
     /// Its state as `ps` shows it. None if there is no such process.
+    #[cfg(target_os = "macos")]
+    fn state(&self) -> Option<char> {
+        ask("/bin/ps", &["-o", "state=", "-p", &self.id.to_string()])
+            .trim()
+            .chars()
+            .next()
+    }
+
+    /// Its state as `ps` shows it. None if there is no such process.
+    #[cfg(target_os = "linux")]
     fn state(&self) -> Option<char> {
         let stat = fs::read_to_string(format!("/proc/{}/stat", self.id)).ok()?;
         stat.rsplit_once(") ")?.1.chars().next()
@@ -211,6 +238,29 @@ impl Worker {
     }
 
     /// What its descriptors are, by number.
+    #[cfg(target_os = "macos")]
+    fn descriptors(&self) -> BTreeMap<u32, String> {
+        let id = self.id.to_string();
+        let said = ask(
+            "/usr/sbin/lsof",
+            &["-n", "-a", "-p", &id, "-d", "0-999", "-F", "ftdn"],
+        );
+        let mut all = BTreeMap::new();
+        for one in said.split("\nf").skip(1) {
+            let (number, about) = one.split_once('\n').unwrap();
+            let of = |field| about.lines().find_map(|line| line.strip_prefix(field));
+            // A socket has no name but that of its other end.
+            let what = match of('t') {
+                Some("unix") => format!("socket:{}", of('d').unwrap()),
+                _ => of('n').unwrap_or(about).into(),
+            };
+            all.insert(number.parse().unwrap(), what);
+        }
+        all
+    }
+
+    /// What its descriptors are, by number.
+    #[cfg(target_os = "linux")]
     fn descriptors(&self) -> BTreeMap<u32, String> {
         let all = fs::read_dir(format!("/proc/{}/fd", self.id)).unwrap();
         all.map(|entry| {
@@ -243,6 +293,21 @@ impl Worker {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn ask(program: &str, arguments: &[&str]) -> String {
+    let output = Command::new(program).args(arguments).output().unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A program that stands in for a worker. Its path has no links in it, as the system names it.
+fn script(name: &str, text: &str) -> String {
+    let folder = std::env::temp_dir().canonicalize().unwrap();
+    let path = folder.join(format!("isotape-{name}-{}", std::process::id()));
+    fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_str().unwrap().into()
+}
+
 #[test]
 fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
     let mut starter = Starter::new(WORKER);
@@ -267,11 +332,8 @@ fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
 fn a_worker_has_its_own_three_pipes_and_nothing_else() {
     // It says when it is up, and then changes nothing: `>&2` would make the shell keep one more for a moment. It has the
     // script itself open too.
-    let script = std::env::temp_dir().join(format!("isotape-starter-{}", std::process::id()));
-    fs::write(&script, "#!/bin/sh\necho up\nread line\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let script = script.to_str().unwrap();
-    let mut starter = Starter::new(script);
+    let script = script("says-up", "echo up\nread line");
+    let mut starter = Starter::new(&script);
     // Two at once: the pipes of the first are still with the starter when the second starts.
     starter.order(START, 1);
     starter.order(START, 2);
@@ -298,7 +360,7 @@ fn a_worker_has_its_own_three_pipes_and_nothing_else() {
     let mut seen = HashSet::new();
     for worker in &workers {
         let mut descriptors = worker.descriptors();
-        descriptors.retain(|_, what| what != script);
+        descriptors.retain(|_, what| *what != script);
         assert_eq!(
             descriptors.keys().copied().collect::<Vec<_>>(),
             [0, 1, 2],
@@ -312,6 +374,7 @@ fn a_worker_has_its_own_three_pipes_and_nothing_else() {
     fs::remove_file(script).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn it_is_locked_and_so_is_what_it_starts() {
     let mut starter = Starter::new(YES);
@@ -331,6 +394,7 @@ fn it_is_locked_and_so_is_what_it_starts() {
 
 /// Under the lock of the starter alone a worker can do more than a guest may. So nothing that comes from the service is
 /// read until its own lock is on. Here it cannot be, and what had come stays where it was.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_reads_nothing_before_its_own_lock_is_on() {
     let path = std::env::temp_dir().join(format!("isotape-orders-{}", std::process::id()));
@@ -361,6 +425,7 @@ fn a_worker_reads_nothing_before_its_own_lock_is_on() {
     fs::remove_file(path).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 /// From now on this process, and what it becomes, cannot set a handler for SIGSYS. The lock of a worker needs one.
 fn refuse_the_lock_of_a_worker() -> io::Result<()> {
     let step = |code: u32, jump_else: u8, value: u32| libc::sock_filter {
@@ -464,8 +529,11 @@ fn the_end_of_a_worker_is_told_after_its_pipes_have_arrived() {
     let _pipes = ["stdin", "stdout", "stderr"].map(|name| starter.pipe(1, name));
     assert_eq!(starter.line(), r#"{"killed":1}"#);
     worker.wait_for_end();
-    starter.order(KILL, 99);
-    assert_eq!(starter.line(), r#"{"killed":99}"#);
+    // With the first it has noticed the end, and would have told it before it answers the second.
+    for number in [98, 99] {
+        starter.order(KILL, number);
+        assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
+    }
     for _ in 0..3 {
         starter.answer("NODE_HANDLE_ACK");
     }
@@ -495,12 +563,66 @@ fn all_workers_end_with_the_service() {
     assert_eq!(starter.end().0, Some(0));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn all_workers_end_with_the_starter() {
     let mut starter = Starter::new(YES);
     let workers = [1, 2, 3].map(|number| starter.start(number));
     starter.process.kill().unwrap();
     workers.iter().for_each(Worker::wait_for_end);
+}
+
+#[test]
+fn a_worker_gets_nothing_of_the_environment_of_the_service() {
+    let script = script("says-environment", "/usr/bin/env\necho end\nread line");
+    let mut worker = Starter::new(&script).start(1);
+    let mut said = String::new();
+    while !said.ends_with("end\n") {
+        let mut byte = [0];
+        worker.waiting("stdout").read_exact(&mut byte).unwrap();
+        said.push(byte[0].into());
+    }
+    assert!(said.contains("TZ=UTC\n"), "{said}");
+    assert!(!said.contains("OF_THE_SERVICE"), "{said}");
+    fs::remove_file(script).unwrap();
+}
+
+/// As one that a program has taken over: the limits of programs hold in the worker, and this one has none.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_worker_with_too_much_memory_is_ended_and_no_other() {
+    let script = script(
+        "takes-memory",
+        "read line\nexec /bin/dd if=/dev/zero of=/dev/null bs=200m",
+    );
+    let mut starter = Starter::with(&script, &["100"]);
+    let stays = starter.start(1);
+    let mut takes = starter.start(2);
+    takes.waiting("stdin").write_all(b"now\n").unwrap();
+    let line = starter.line();
+    let bytes = line
+        .strip_prefix(r#"{"ended":2,"code":null,"signal":9,"memory":"#)
+        .and_then(|rest| rest.strip_suffix('}'));
+    let bytes: u64 = bytes.unwrap_or_else(|| panic!("{line}")).parse().unwrap();
+    assert!((100 << 20..400 << 20).contains(&bytes), "{bytes}");
+    // It goes on looking, and this one has little.
+    thread::sleep(Duration::from_secs(1));
+    assert!(!matches!(stays.state(), None | Some('Z')));
+    fs::remove_file(script).unwrap();
+}
+
+#[test]
+fn a_bound_for_memory_that_it_cannot_keep_ends_it() {
+    #[cfg(target_os = "macos")]
+    let cases = ["lots", "", "-1", "64.5", "4294967296"].map(|text| (text, "is no number of MiB"));
+    #[cfg(target_os = "linux")]
+    let cases = [(
+        "64",
+        "nobody looks at the memory of workers on this system yet",
+    )];
+    for (text, why) in cases {
+        Starter::with(YES, &[text]).assert_refuses(why);
+    }
 }
 
 #[test]

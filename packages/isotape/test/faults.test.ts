@@ -6,7 +6,12 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunResult } from "isotape";
 import { open } from "./open.ts";
+<<<<<<< HEAD
 import { isKnown, starters, until, workers } from "./processes.ts";
+=======
+import { needsStarter, starters, until, workers } from "./processes.ts";
+import { watchStarts } from "./starts.ts";
+>>>>>>> origin/starter
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
@@ -45,10 +50,17 @@ test("a process killed in the middle of a run loses it, and the next run gets a 
 
 test("a process killed while idle is not noticed", time, async (t) => {
   const { run } = open(t);
+  const starts = watchStarts(t);
   await run("a");
+<<<<<<< HEAD
   const worker = kill();
   // Until this process, its parent, has looked.
   await until(() => !isKnown(worker));
+=======
+  kill();
+  // Until this process has heard of it. The system may forget a worker before that: this is not its parent.
+  await until(() => starts[0]!.hasEnded);
+>>>>>>> origin/starter
   assert.equal((await run("a")).status, "ok");
 });
 
@@ -274,10 +286,11 @@ test("if the process that starts the workers dies, they all end with it, and the
 
 test("the starter dies while nothing runs: no run hears of it", time, async (t) => {
   const { run } = open(t);
+  const starts = watchStarts(t);
   await run("a");
   const [starter] = starters();
   process.kill(starter!, "SIGKILL");
-  await until(() => !isKnown(starter!));
+  await until(() => starts.every(({ hasEnded }) => hasEnded));
   assert.equal((await run("a")).status, "ok");
 });
 

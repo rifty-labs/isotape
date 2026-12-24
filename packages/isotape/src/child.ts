@@ -7,6 +7,8 @@ import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 
 /** How long a worker may take to be ready. */
 const START_MS = 30_000;
+/** How long one that nobody can kill any more has to end by itself. */
+const LEFT_MS = 1_000;
 
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
 
@@ -115,7 +117,11 @@ export class Child implements Asker {
     if (unavailable !== undefined) this.#unavailable = { what: "sandbox", message: unavailable };
     // One that was told to end for a reason of its own keeps that.
     if (this.#why === undefined) this.#failure = reason;
-    // If it runs, it is killed, and what it had said still counts.
+    // On Linux the system has killed it. On macOS nobody does: it ends by itself when its pipe closes, unless a program
+    // has taken it over. What it had said still counts, and what it says after a moment does not.
+    this.outbox.close();
+    this.#pipes.stdin?.destroy();
+    setTimeout(() => Object.values(this.#pipes).forEach((pipe) => pipe.destroy()), LEFT_MS).unref();
     this.ended(null, "SIGKILL");
   }
 
