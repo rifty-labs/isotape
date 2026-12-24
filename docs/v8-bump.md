@@ -55,9 +55,11 @@ Then:
 
 1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit, and in our `Cargo.toml` a
    `[patch.crates-io]` that points to it. The notices and the list of what is in the worker, with the number of V8 in it, are
-   made from the sources of the crate. With another archive alone they would be wrong, and `check-worker.ts` refuses the
-   worker. A repository has more in it than the crate, such as the libraries of V8's tests, and packing stops at those: use
-   what `cargo package` makes of it, or name them in `v8.json`.
+   made from the sources of the crate, so with another archive alone they would be wrong. `check-worker.ts` refuses the
+   worker if the two numbers of V8 differ, and only then: one commit put onto V8 leaves the number as it was, and nothing
+   notices. The fork has more in it than the crate, such as the libraries of V8's tests, and packing stops at those: name
+   them in `v8.json`, or put what `cargo package` makes of the fork into a git repository and point to that. It has to be a
+   repository: packing takes a crate from a folder (`path = …`) for one of our own, and fails because it finds no `v8`.
 2. `V8_FROM_SOURCE=1` builds V8 there, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
    it needs is under "Build V8 from Source" in the README of rusty_v8. Its scripts download clang, libclang and Rust's
    tools without a look at their hashes, which are in V8's `DEPS`. For Linux it builds on Ubuntu 22.04, and so should we:
