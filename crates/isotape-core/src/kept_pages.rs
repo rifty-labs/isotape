@@ -96,9 +96,9 @@ fn look_until_it_is_done() {
         thread::sleep(pause);
         let left = LEFT.load(Ordering::SeqCst);
         // First: what goes with an isolate that was made ahead may be kept too.
-        let knows_a_state = look_after_the_spare();
+        look_after_the_spare();
         let has_looked = look_after_kept_pages();
-        if !knows_a_state && is_done(has_looked, left != seen, may_be_much()) {
+        if is_done(has_looked, left != seen, may_be_much()) {
             IS_AWAKE.store(false, Ordering::SeqCst);
             // Whoever left something just before that has not woken us.
             let is_more =

@@ -205,16 +205,19 @@ scenes! {
     fn a_thread_makes_none_from_the_state_of_another_run() {
         let [one, other] = ["globalThis.one = 1", "globalThis.one = 2"].map(state);
         let run = || program("export default one").snapshot(&other);
-        let waits = |state: &Snapshot| waits(program("export default (_, { go }) => go()").snapshot(state));
-        let end = |(run, called): (Run, mpsc::Receiver<u32>)| {
+        // It has its isolate then, and the place for the next one is empty.
+        let waits = |state: &Snapshot| {
+            let (run, called) = waits(program("export default (_, { go }) => go()").snapshot(state));
             let call = called.recv().unwrap();
+            (run, called, call)
+        };
+        let end = |(run, called, call): (Run, mpsc::Receiver<u32>, u32)| {
             run.answer(call, Answer::Value(common::input(&common::string("go"))));
             drop(run);
             assert!(called.recv().is_err());
         };
         let first = waits(&one);
         until_there_is_one(|| cost(run()).2);
-        // This one has it, so the place is empty.
         let has_it = waits(&other);
         let before = counts();
         end(first);
