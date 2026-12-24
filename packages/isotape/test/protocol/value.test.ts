@@ -182,6 +182,10 @@ test("a refusal names the place and what is there", () => {
   assert.equal(refusal(new Set()), `The value is a Set. ${convert}`);
   assert.equal(refusal([new Order()]), `\`[0]\` is an instance of Order. ${convert}`);
   assert.equal(refusal({ "a b": () => 1 }), `\`["a b"]\` is a function. ${convert}`);
+  // The same texts as in the test of the worker's writer.
+  assert.equal(refusal({ "x\ud800": () => 1 }), `\`["x\\ud800"]\` is a function. ${convert}`);
+  assert.equal(refusal({ "\udc00\ud83d\ude00": () => 1 }), `\`["\\udc00\ud83d\ude00"]\` is a function. ${convert}`);
+  assert.equal(refusal({ '"\\\n\u0001\ufeff': () => 1 }), `\`["\\"\\\\\\n\\u0001\ufeff"]\` is a function. ${convert}`);
   assert.equal(refusal({ a: [1, Symbol()] }), `\`a[1]\` is a symbol. ${convert}`);
   assert.equal(refusal([[[1]], new Map()]), `\`[1]\` is a Map. ${convert}`);
   assert.equal(refusal({ a: { b: 1 }, c: Promise.resolve() }), `\`c\` is a Promise. ${convert}`);
@@ -227,6 +231,42 @@ test("a built-in object without its prototype is refused, not sent as an empty o
   for (const value of [new Uint8Array(2), new Float64Array(1), /x/, new ArrayBuffer(1), Object(5)]) {
     assert.match(refusal([Object.setPrototypeOf(value, null)]), /^`\[0\]` is not a plain object\./);
   }
+});
+
+test("a built-in object that claims to be a plain one is refused where it would arrive as `{}`", () => {
+  function* steps() {}
+  const kinds: Record<string, object> = {
+    "a Map": new Map([[1, 2]]),
+    "a Set": new Set([1]),
+    "a Promise": Promise.resolve(),
+    "an instance of Object": new Date(5),
+  };
+  for (const [what, value] of Object.entries(kinds)) {
+    assert.match(refusal({ a: Object.setPrototypeOf(value, Object.prototype) }), new RegExp(`^\`a\` is ${what}\\.`));
+  }
+  for (const make of [
+    () => new Uint8Array(0),
+    () => new ArrayBuffer(1),
+    () => Object(5),
+    () => new WeakMap(),
+    () => new WeakSet(),
+    () => new Map().keys(),
+    () => new Set().values(),
+    () => steps(),
+  ]) {
+    assert.match(refusal([Object.setPrototypeOf(make(), Object.prototype)]), /^`\[0\]` is an instance of Object\./);
+    assert.match(refusal([Object.setPrototypeOf(make(), null)]), /^`\[0\]` is not a plain object\./);
+  }
+  assert.deepEqual(decode(encode([{}, Object.create(null), runInNewContext("({})")])), [{}, {}, {}]);
+});
+
+test("an array that inherits from another array is an instance, not a plain one", () => {
+  // How arrays were subclassed before `class`.
+  function List() {}
+  const lists = Object.assign([], { constructor: List, total: () => 3 });
+  const list = Object.setPrototypeOf([1, 2], lists);
+  assert.match(refusal({ list }), /^`list` is an instance of List\./);
+  assert.match(refusal(Object.setPrototypeOf([1, , 3], [7, 8, 9])), /^The value is an instance of Array\./);
 });
 
 test("a subclass is one also when it overrides what is looked at", () => {

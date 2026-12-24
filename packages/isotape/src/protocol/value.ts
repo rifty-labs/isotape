@@ -88,7 +88,11 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     return writeEntries(writer, value, shared, path);
   }
   if (Array.isArray(value)) {
-    if (!Array.isArray(prototype)) throw refused(path, `is ${describe(value)}`);
+    // The prototype of all arrays is an array itself, also in another realm. One that inherits from it
+    // is some class of the service.
+    if (prototype !== Array.prototype && !(Array.isArray(prototype) && isRoot(Object.getPrototypeOf(prototype)))) {
+      throw refused(path, `is ${describe(value)}`);
+    }
     return writeElements(writer, value, shared, path);
   }
   if (types.isUint8Array(value)) {
@@ -145,6 +149,17 @@ function isBuiltIn(value: object): boolean {
   );
 }
 
+/** The other objects whose content is not in their properties, as far as Node can tell them. */
+function isOpaque(value: object): boolean {
+  return (
+    types.isWeakMap(value) ||
+    types.isWeakSet(value) ||
+    types.isMapIterator(value) ||
+    types.isSetIterator(value) ||
+    types.isGeneratorObject(value)
+  );
+}
+
 /** Whether an array of length 0 has lost its bytes. Any method of its own tells, by throwing. */
 export function isGone(bytes: Uint8Array): boolean {
   try {
@@ -179,10 +194,13 @@ function writeElements(writer: Writer, value: unknown[], shared: SharedBytesId, 
 function writeEntries(writer: Writer, value: object, shared: SharedBytesId, path: Path): void {
   const depth = path.length;
   if (depth === MAX_DEPTH) throw tooDeep(path);
+  const keys = Object.getOwnPropertyNames(value);
+  // A `Map` that was given the prototype of plain objects would arrive as `{}`. Asked only of an object
+  // without properties: of every object, it would be 13 more questions to V8 on the hot path.
+  if (keys.length === 0 && (isBuiltIn(value) || isOpaque(value))) throw refused(path, `is ${describe(value)}`);
   if (Object.getOwnPropertySymbols(value).length > 0) {
     throw new ValueError(show(path), "has a symbol as a key. Only string keys cross.");
   }
-  const keys = Object.getOwnPropertyNames(value);
   writer.u8(Tag.object);
   writer.varint(keys.length);
   for (const key of keys) {

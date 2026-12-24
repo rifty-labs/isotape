@@ -268,10 +268,16 @@ return.
 Everything else is refused, never dropped or converted: functions, symbols (as values or keys), `Map`,
 `Set`, class instances, other typed arrays, promises, proxies, getters and setters, arrays with holes,
 cycles, nesting deeper than 100, and keys longer than 16 383 characters, as `length` counts them. There
-are three exceptions. Properties given to an array, a `Date` or a `Uint8Array`, such as `index` on the result of
-`match`, stay behind without an error. In your service a getter at an array index is read, and must not change
-the value it belongs to; in the program it is refused. And in your service a built-in object whose prototype
-was replaced by `Object.prototype` crosses as a plain object, with its own properties only.
+are three exceptions, because to look for them would cost a check of every element or object:
+
+- Properties given to an array, a `Date` or a `Uint8Array`, such as `index` on the result of `match`, stay
+  behind without an error, also those with a symbol as key.
+- In your service a getter at an array index is read, and must not change the value it belongs to. In the
+  program it is refused.
+- In your service a built-in object, such as a `Map`, that was given both `Object.prototype` as its prototype
+  and properties of its own crosses as a plain object with these properties. Without properties it is refused,
+  and in the program always.
+
 A refusal names the place: `` `orders[3].total` is a Map. Only plain values cross; convert it first ``.
 
 | Refused | What happens |

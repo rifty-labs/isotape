@@ -131,10 +131,34 @@ fn a_refusal_names_the_place() {
         text(object(vec![("a b", Model::Bad(Problem::Accessor))])),
         "`[\"a b\"]` is a getter or setter. Pass its value instead."
     );
+    // The same texts as in the test of the service's writer.
+    for (key, shown) in [
+        (vec![0x78, 0xd800], r#"["x\ud800"]"#.to_owned()),
+        (
+            vec![0xdc00, 0xd83d, 0xde00],
+            "[\"\\udc00\u{1f600}\"]".into(),
+        ),
+        (
+            units("\"\\\n\u{1}\u{feff}"),
+            "[\"\\\"\\\\\\n\\u0001\u{feff}\"]".into(),
+        ),
+    ] {
+        assert_eq!(
+            text(Model::Object(vec![(key, map())])),
+            format!("`{shown}` is a Map. Only plain values cross; convert it first.")
+        );
+    }
     let long = "Ω".repeat(1000);
     let cut = text(object(vec![(long.as_str(), map())]));
     assert!(
         cut.starts_with(&format!("`{}…` is a Map", "Ω".repeat(200))),
+        "{cut}"
+    );
+    // Two units a character: the cut falls between characters, and says so.
+    let long = "\u{20000}".repeat(300);
+    let cut = text(object(vec![(long.as_str(), map())]));
+    assert!(
+        cut.starts_with(&format!("`{}…` is a Map", "\u{20000}".repeat(200))),
         "{cut}"
     );
 }
