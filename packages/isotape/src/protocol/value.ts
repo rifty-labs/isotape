@@ -88,7 +88,11 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     return writeEntries(writer, value, shared, path);
   }
   if (Array.isArray(value)) {
-    if (!Array.isArray(prototype)) throw refused(path, `is ${describe(value)}`);
+    // The prototype of all arrays is an array itself, also in another realm, and has this property of its
+    // own. One that inherits from it is some class of the service.
+    if (prototype !== Array.prototype && !(Array.isArray(prototype) && Object.hasOwn(prototype, Symbol.unscopables))) {
+      throw refused(path, `is ${describe(value)}`);
+    }
     return writeElements(writer, value, shared, path);
   }
   if (types.isUint8Array(value)) {
@@ -127,8 +131,8 @@ function isRoot(prototype: object): boolean {
  */
 function isForeign(prototype: object, property: "getTime" | "BYTES_PER_ELEMENT"): boolean {
   if (!Object.hasOwn(prototype, property)) return false;
-  let parent: object = Object.getPrototypeOf(prototype);
-  if (property === "BYTES_PER_ELEMENT") parent = Object.getPrototypeOf(parent);
+  let parent: object | null = Object.getPrototypeOf(prototype);
+  if (parent !== null && property === "BYTES_PER_ELEMENT") parent = Object.getPrototypeOf(parent);
   return parent !== null && isRoot(parent);
 }
 
@@ -142,6 +146,19 @@ function isBuiltIn(value: object): boolean {
     types.isRegExp(value) ||
     types.isAnyArrayBuffer(value) ||
     types.isBoxedPrimitive(value)
+  );
+}
+
+/** More objects whose content is not in their properties. Node has no such question for the rest. */
+function isOpaque(value: object): boolean {
+  return (
+    types.isWeakMap(value) ||
+    types.isWeakSet(value) ||
+    types.isMapIterator(value) ||
+    types.isSetIterator(value) ||
+    types.isGeneratorObject(value) ||
+    types.isNativeError(value) ||
+    types.isExternal(value)
   );
 }
 
@@ -179,10 +196,13 @@ function writeElements(writer: Writer, value: unknown[], shared: SharedBytesId, 
 function writeEntries(writer: Writer, value: object, shared: SharedBytesId, path: Path): void {
   const depth = path.length;
   if (depth === MAX_DEPTH) throw tooDeep(path);
+  const keys = Object.getOwnPropertyNames(value);
+  // A `Map` that was given the prototype of plain objects would arrive as `{}`. Asked only of an object
+  // without properties: of every object, it would be 15 more questions to V8 on the hot path.
+  if (keys.length === 0 && (isBuiltIn(value) || isOpaque(value))) throw refused(path, `is ${describe(value)}`);
   if (Object.getOwnPropertySymbols(value).length > 0) {
     throw new ValueError(show(path), "has a symbol as a key. Only string keys cross.");
   }
-  const keys = Object.getOwnPropertyNames(value);
   writer.u8(Tag.object);
   writer.varint(keys.length);
   for (const key of keys) {
@@ -361,6 +381,8 @@ function describe(value: object): string {
   if (types.isMap(value)) return "a Map";
   if (types.isSet(value)) return "a Set";
   if (types.isPromise(value)) return "a Promise";
+  // A built-in one that looks plain: "an instance of Object" would not say what is wrong with it.
+  if (isPlain(Object.getPrototypeOf(value))) return "not a plain object";
   for (let at = Object.getPrototypeOf(value); at !== null && !types.isProxy(at); at = Object.getPrototypeOf(at)) {
     const constructor: unknown = Object.getOwnPropertyDescriptor(at, "constructor")?.value;
     if (typeof constructor !== "function" || types.isProxy(constructor)) continue;
