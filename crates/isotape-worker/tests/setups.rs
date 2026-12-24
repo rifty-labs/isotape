@@ -555,7 +555,9 @@ fn hot_code_notices_that_a_buffer_was_transferred() {
     }
 }
 
-/// If the buffer itself leads to the view, V8 gets there before it has the address.
+/// If the buffer itself leads to the view, V8 gets there before it has the address. Where a prototype or a class leads
+/// there it has not even got the buffer, and reads the start of its heap instead. Without `ptrcomp` nothing is there and
+/// the process ends; a worker of that kind runs nothing so far.
 #[test]
 fn a_data_view_that_its_own_buffer_leads_to_is_refused_by_name() {
     let expected = "An `ArrayBuffer` that the setup left leads to a `DataView` of itself";

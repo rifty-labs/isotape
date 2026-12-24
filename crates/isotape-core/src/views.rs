@@ -103,6 +103,7 @@ unsafe extern "C" fn look_at(look: *const Look, object: v8::Local<'static, v8::O
     }
     // SAFETY: V8 gives back what it was given, which lives in `all_point_into_their_buffers`.
     let look = unsafe { &*look };
+    // This version of V8 gets every typed array right. They are looked at in case another does not.
     let place = if view.is_data_view() {
         look.in_data_views
     } else {

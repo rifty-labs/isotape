@@ -195,8 +195,8 @@ impl Snapshot {
         // After the measuring, since it changes the heap. It goes through all objects a few times, so not for nothing.
         if needs.array_buffer_bytes > 0 && !views::all_point_into_their_buffers(caught, context) {
             return Err(
-                "An `ArrayBuffer` that the setup left leads to a `DataView` of itself, for instance by a property: \
-                 `buffer.view = new DataView(buffer)`. V8 cannot load that. Keep the two side by side, as in \
+                "An `ArrayBuffer` that the setup left leads to a `DataView` of itself, by a property, its class or its \
+                 prototype, for instance `buffer.view = new DataView(buffer)`. V8 cannot load that. Keep the two side by side, as in \
                  `{ buffer, view }`, or create the `DataView` on first use."
                     .into(),
             );

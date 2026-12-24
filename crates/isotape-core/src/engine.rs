@@ -51,7 +51,8 @@ pub const V8_FLAGS: &[&str] = &[
     // before it has the address of the buffer, and a `DataView` gets a wrong one: hot code then reads and writes
     // elsewhere. The state of almost any `DataView` would have to be refused; `views.rs` finds what is left. All
     // processes need the flag, not only those of setups: V8 trusts that a buffer without the link has no view.
-    // Cost: once a program has transferred a buffer, V8 checks in all its code whether views still have theirs.
+    // Cost: once a program, or the setup it starts from, has transferred a buffer, V8 checks in all its code whether
+    // views still have theirs.
     "--no-track-array-buffer-views",
 ];
 
