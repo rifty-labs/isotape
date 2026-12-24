@@ -3,8 +3,8 @@
 Programs attack V8, and its fixes of holes are why isotape follows the newest `v8` crate ([GOAL.md](../GOAL.md), I7). So a
 bump goes before other work.
 
-**Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day and opens an issue for the newest
-version, one for each. In a public repository GitHub switches such a schedule off after 60 days without activity. It does
+**Who notices.** `.github/workflows/new-v8.yml` asks crates.io once a day. It opens an issue for the newest version, one for
+each, and another one when crates.io has had no newer V8 for 30 days, one for each V8. In a public repository GitHub switches such a schedule off after 60 days without activity. It does
 not see a hole that Chrome has fixed and the crate has not: for that, read the
 [releases of Chrome](https://chromereleases.googleblog.com) when they speak of a hole in V8 that is being used. They name
 the version of Chrome, which is another number: `https://chromiumdash.appspot.com/fetch_version?version=<Chrome's>` has
@@ -20,12 +20,58 @@ whether the fix is in ours. Ask at [rusty_v8](https://github.com/denoland/rusty_
    tests do not have the same V8.
 3. `node packages/packaging/src/take-notices.ts <version>`, then read what git shows. A library that is new or gone goes
    into `packages/packaging/notices/v8.json`. Packing fails until each one is named.
-4. Push. CI runs all tests on Linux and macOS, those of `isotape-core` and `isotape-worker` in a release build too, and
-   tries the packages on clean machines.
+4. Push. CI runs all tests on Linux, and on the oldest macOS all but those of `isotape-protocol`, in which nothing differs
+   between systems. On the newer versions of macOS it runs those of the sandbox and the worker. Those of `isotape-core` and
+   `isotape-worker` run in a release build too, and the packages are tried on clean machines.
 5. Look at the list below.
 6. Measure on a quiet machine, before and after: [bench/README.md](../bench/README.md).
 
 A red test is not made to fit. It says that V8 behaves differently, and the comment beside the code says why that matters.
+
+## No new crate for a long time
+
+A new crate often has the V8 of the one before, and a new V8 can take months: V8 15.2 was the newest on crates.io from
+1 August to 2 December 2026.
+
+**Also with the newest crate, and within the same version of V8, fixes are missing.** Chrome goes on mending a version after
+rusty_v8 has taken it. The crates of 2 and 8 December have V8 as it was on 7 November; on 24 December the branch it came from
+had fixes for dozens of published holes more (#151, which also says how to look again). The daily job does not see this.
+
+**Nobody has tried any of what follows.** It is what one can read in rusty_v8, and no promise that it works or how long it
+takes. [GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of
+our own is one.
+
+The cheapest is to ask [rusty_v8](https://github.com/denoland/rusty_v8/issues) for a release. If that is not enough, isotape
+can use a V8 that we have built. There are three places to take the fix from:
+
+| From | Good | Bad |
+|---|---|---|
+| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same version of V8 with the fixes made for it since | it ends when Chrome stops mending that version |
+| `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
+| one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
+
+Then:
+
+1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit, and in our `Cargo.toml` a
+   `[patch.crates-io]` that points to it. The notices and the list of what is in the worker, with the number of V8 in it, are
+   made from the sources of the crate, so another archive alone would make them wrong.
+2. `V8_FROM_SOURCE=1` builds V8 there, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
+   it needs is under "Build V8 from Source" in the README of rusty_v8.
+3. The archive and the file `src_binding_….rs` of each build go to a place that CI can read. `RUSTY_V8_ARCHIVE` names the
+   folder with both, in each workflow. Three places hand on only the variables they name, and have to learn this one:
+   `packages/packaging/linux/build.sh`, the job `old-c-library` in `ci.yml`, and `build` in `bench/src/main.rs`. The first
+   two run in a container, which has to see the folder too. CI and `bench/` also build with a V8 without pointer
+   compression, which is an archive of its own. **Without the variable the build takes the old V8 from GitHub.** The new
+   hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
+4. All steps above, from the notices on. `take-notices.ts` takes them from rusty_v8 itself and has to learn about the fork.
+
+What it costs:
+
+- **Time to build.** The README of rusty_v8 says more than 30 minutes. In its CI of 8 December 2026 the jobs for Linux on x64
+  took up to 70 minutes and those for Macs with Apple silicon about 15; we do not know what they had in a cache.
+- **The proof.** Whoever builds V8 has to show what from. Today that is rusty_v8. Then it is us: the build has to run in CI,
+  from a commit that is named, and all tests on both systems have to pass with it.
+- **Every fix after that.** Until a crate has caught up, each new hole is this work once more. Then the patch goes out again.
 
 ## What a test watches
 
@@ -36,7 +82,7 @@ Nothing to do if they are green. If one is red, begin here.
 | V8 knows each flag we set; one it does not know it skips | `V8_FLAGS` in `isotape-core/src/engine.rs` | `isotape-core/tests/flags.rs` |
 | The words V8 prints before it gives up on an array that is too long | `HEADER`, `TOO_LONG` in `engine.rs` | `isotape-worker/tests/hostile.rs` |
 | How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `isotape-core/tests/snapshots.rs` |
-| The names V8 adds only when a program starts | `WATCHER` in `uncounted.rs` | `isotape-core/tests/snapshots.rs` |
+| The names V8 adds only when a program starts | `WATCHER` in `late_names.rs` | `isotape-core/tests/snapshots.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
@@ -47,10 +93,15 @@ Nothing to do if they are green. If one is red, begin here.
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
+- [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
+      `compile`, `instantiate` and `validate`: see the head of `isotape-core/src/wasm.rs`. Look in `src/wasm/wasm-js.cc` of
+      the new version for another way in, and in `src/wasm/canonical-types.h` whether `kMaxCanonicalTypes` is still the
+      number in `V8S_TYPES`.
 - [ ] **Licences that are only a link.** Packing takes each notice in V8's files, but not a text it only links to. Run
       `grep -rnIE -A8 "Copyright.*(Authors|authors)" v8/src v8/include | grep -E "LICENSE file.*\[|https?://.*LICENSE"` in the
       folder of the new crate, under `~/.cargo/registry/src`. Today that is Go and Dart. Another one needs a text
-      `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`.
+      `by-hand__….txt` in `packages/packaging/notices` and an entry in `v8.json`. This looks at V8 only. In the libraries,
+      under `third_party`, nobody has looked for such links yet.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.

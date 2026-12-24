@@ -65,7 +65,8 @@ jobs:
           - **List of images**: GitHub has a new image of macOS, or dropped one. Bring \`macos.yml\`,
             \`macos-newest.yml\` and "macOS" in \`docs/api.md\` up to date.
           END
-          open=$(gh issue list --state open --limit 500 --json number,title |
+          # Only those of this workflow: anybody can open an issue with such a title.
+          open=$(gh issue list --author 'github-actions[bot]' --state open --limit 500 --json number,title |
             jq --arg title "$title" 'map(select(.title == $title))[0].number // empty')
           if [ -n "$open" ]; then
             gh issue comment "$open" --body-file body
