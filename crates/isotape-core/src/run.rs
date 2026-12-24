@@ -1261,6 +1261,32 @@ mod tests {
         process.says(Said::Ended("next", NOT_BEGUN));
     }
 
+    /// What it holds counts on after its end was said, and so does the ceiling.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_thread_that_takes_too_much_after_its_end_is_lost() {
+        if !is_alone("a_thread_that_takes_too_much_after_its_end_is_lost") {
+            return;
+        }
+        let process = Process::new();
+        let (go_on, waits) = mpsc::channel();
+        let hears = on_a_thread(move |running| {
+            let _owner = malloc::Owner::enter(running.control.memory.clone());
+            take(400 << 20);
+            running.control.stop(Stop::Cancelled);
+            running.say_overdue();
+            waits.recv().unwrap();
+            take(200 << 20);
+        });
+        assert_eq!(hears.recv(), Ok("ended"));
+        process.start_small("next");
+        process.says_nothing();
+        go_on.send(()).unwrap();
+        assert_eq!(hears.recv(), Ok("leaving"));
+        process.says(Said::Ended("next", NOT_BEGUN));
+        assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
     /// The worst a program can do to the others: it does not work, so only the time that passes tells that
     /// it is late. Among strangers its thread is lost then, at once. Else a tenant could do this again and
     /// again, and each time all others would wait.

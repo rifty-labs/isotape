@@ -504,8 +504,8 @@ Whole numbers:
   bound, and one of the eight ends. A program that has to end for this and still asks for memory when all
   hold more than 3 GiB (64 MiB more if it asks for small pieces) cannot go on, and the process ends as above.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
-  (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, and its
-  process ends as above.
+  (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had
+  been stopped for another reason before, and its process ends as above in any case.
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.

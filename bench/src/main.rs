@@ -567,8 +567,8 @@ mod tests {
     }
 
     /// Goes red when the version changes and an entry does not. Whether the hash in it is right
-    /// shows when something is built with it: in CI those with pointer compression, in a run of
-    /// the harness the others, too.
+    /// shows when something is built with it: in CI all but the one without pointer compression for
+    /// macOS, and in a run of the harness that one, too.
     #[test]
     fn a_new_v8_needs_every_entry_to_change() {
         let lock = include_str!("../../Cargo.lock");
@@ -586,10 +586,18 @@ mod tests {
 
         let ci = include_str!("../../.github/workflows/ci.yml");
         let macos = include_str!("../../.github/workflows/macos.yml");
-        for (file, platform) in [(ci, "linux-x86_64"), (macos, "macos-aarch64")] {
-            let hash = BUILDS[0].archive(platform).unwrap().sha256;
+        for (file, v8, platform) in [
+            (ci, &BUILDS[0], "linux-x86_64"),
+            (ci, &BUILDS[1], "linux-x86_64"),
+            (macos, &BUILDS[0], "macos-aarch64"),
+        ] {
+            let hash = v8.archive(platform).unwrap().sha256;
             let line = format!("RUSTY_V8_ARCHIVE_SHA256: {hash}\n");
-            assert!(file.contains(&line), "CI and BUILDS differ for {platform}");
+            assert!(
+                file.contains(&line),
+                "CI and BUILDS differ: {} for {platform}",
+                v8.name
+            );
         }
     }
 
