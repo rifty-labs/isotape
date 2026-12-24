@@ -241,8 +241,8 @@ export class WorkerProcess implements ChildOwner, Place {
         limits,
       });
     } catch (error) {
-      // Its texts are in the store already, and no `start` will go out and make room.
-      this.#dropTexts(tenant);
+      // It has no place here, so nothing would bound the texts of many such runs once the pipe has a part of them.
+      for (const text of new Set(texts)) if (text.unsent === 0 && !text.message.sent) this.#dropText(text);
       throw error;
     }
     const { run: id, frames } = started;
@@ -287,7 +287,7 @@ export class WorkerProcess implements ChildOwner, Place {
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
     // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
-    if (this.#child.outbox.fullSince === undefined && this.#child.outbox.withdraw(run.start!)) {
+    if (!this.#child.outbox.isBusy && this.#child.outbox.withdraw(run.start!)) {
       // The worker never hears of it.
       this.#given--;
       this.#child.session.forget(run.id);
