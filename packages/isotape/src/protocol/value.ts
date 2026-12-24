@@ -88,9 +88,9 @@ function writeObject(writer: Writer, value: object, shared: SharedBytesId, path:
     return writeEntries(writer, value, shared, path);
   }
   if (Array.isArray(value)) {
-    // The prototype of all arrays is an array itself, also in another realm. One that inherits from it
-    // is some class of the service.
-    if (prototype !== Array.prototype && !(Array.isArray(prototype) && isPlain(Object.getPrototypeOf(prototype)))) {
+    // Only the prototype of all arrays has this property of its own, also in another realm. Any other is some
+    // class of the service.
+    if (prototype !== Array.prototype && !Object.hasOwn(prototype!, Symbol.unscopables)) {
       throw refused(path, `is ${describe(value)}`);
     }
     return writeElements(writer, value, shared, path);

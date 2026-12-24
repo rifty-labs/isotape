@@ -282,9 +282,16 @@ test("a pointer of a native addon is refused, not sent as an empty object", asyn
   assert.match(refusal({ pointer }), /^`pointer` is not a plain object\./);
 });
 
-test("an array crosses from a realm whose arrays inherit from nothing", () => {
-  const array = runInNewContext("Object.setPrototypeOf(Array.prototype, null); [1, 2]");
-  assert.deepEqual(decode(encode(array)), [1, 2]);
+test("an array crosses from another realm, also from one that changed its built-ins", () => {
+  for (const change of [
+    "",
+    "Object.freeze(Array.prototype)",
+    "Object.setPrototypeOf(Array.prototype, null)",
+    "Object.setPrototypeOf(Array.prototype, {})",
+    "delete Object.prototype.isPrototypeOf",
+  ]) {
+    assert.deepEqual(decode(encode(runInNewContext(`${change}; [1, 2]`))), [1, 2], change);
+  }
 });
 
 test("an array that inherits from another array is an instance, not a plain one", () => {
@@ -294,6 +301,8 @@ test("an array that inherits from another array is an instance, not a plain one"
   const list = Object.setPrototypeOf([1, 2], lists);
   assert.match(refusal({ list }), /^`list` is an instance of List\./);
   assert.match(refusal(Object.setPrototypeOf([1, , 3], [7, 8, 9])), /^The value is an instance of Array\./);
+  assert.match(refusal(Object.setPrototypeOf([1, , 3], Object.setPrototypeOf([7, 8, 9], null))), /^The value is /);
+  assert.match(refusal(Object.setPrototypeOf([1], { total: () => 3 })), /^The value is an instance of Object\./);
 });
 
 test("a subclass is one also when it overrides what is looked at", () => {

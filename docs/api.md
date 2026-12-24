@@ -272,13 +272,14 @@ are three exceptions, because to look for them would cost a check of every eleme
 
 - Properties given to an array, a `Date` or a `Uint8Array`, such as `index` on the result of `match`, stay
   behind without an error, also those with a symbol as key.
-- In your service a getter at an array index is read, and must not change the value it belongs to. A hole for
-  which `Array.prototype` has an element arrives as that element. In the program both are refused.
-- An object whose prototype was taken away or replaced by `Object.prototype` can pass for a plain one. It then
+- In your service a getter at an array index is read, and must not change the value it belongs to. A hole
+  arrives as the element that `Array.prototype` or `Object.prototype` has at its index, if someone put one
+  there. In the program both are refused.
+- An object without a prototype, or that was given `Object.prototype`, can pass for a plain one. It then
   arrives as a plain object with its own properties only, often `{}`. A `Map`, `Date` and most other built-in
   objects are still refused, but not all: an array iterator, a `FinalizationRegistry` or an `Intl` object
-  passes, as does an instance of a class. In your service a `WeakRef` passes too, and any built-in object may
-  pass if it has properties of its own.
+  passes, as does an instance of a class, or what `JSON.rawJSON` returns. In your service a `WeakRef` passes
+  too, and any built-in object may pass if it has properties of its own.
 
 A refusal names the place: `` `orders[3].total` is a Map. Only plain values cross; convert it first ``.
 
