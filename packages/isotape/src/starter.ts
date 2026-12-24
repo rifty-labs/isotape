@@ -1,9 +1,9 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { AsyncLocalStorage } from "node:async_hooks";
+import type { ChildProcess } from "node:child_process";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 import { getSystemErrorName } from "node:util";
 import { NOTE_SHOWN, Note, Patience, reasonOf, STALL_MS } from "./end.ts";
+import { launch, launchWorker } from "./launch.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
@@ -17,8 +17,8 @@ const START = { one: 1, later: 2, all: 3 } as const satisfies Record<Whom, numbe
 
 const NAME = "process that starts the workers";
 
-/** For what outlives the call that started it: it must not keep that caller's `AsyncLocalStorage`. */
-export const inNoContext = AsyncLocalStorage.snapshot();
+/** On macOS the service starts its workers itself. docs/protocol.md, "The starter". */
+export const HAS_STARTER = process.platform !== "darwin";
 
 /** The pipes of a worker. The service has the other ends. */
 export type PipeName = "stdin" | "stdout" | "stderr";
@@ -42,7 +42,7 @@ export interface Asked {
   /** For the tests. None before it has started. */
   readonly pid: number | undefined;
   kill(): void;
-  /** Whether the service may not end before the next thing is heard of it. At first it may. */
+  /** Whether the service may not end before the next thing is heard of it. Has to be said once it is asked for. */
   keepsService(keeps: boolean): void;
 }
 
@@ -58,7 +58,7 @@ type Message =
 /**
  * Starts workers by way of a small process, because the event loop would stand still while the system copies the tables
  * of the service's memory: the longer, the larger the service is. That process comes with the first worker, stays until
- * `close`, and is replaced if it ends. All its workers end with it.
+ * `close`, and is replaced if it ends. All its workers end with it. On macOS there is none, and `spawn` does it.
  */
 export class Starter {
   readonly #binary: string;
@@ -71,8 +71,9 @@ export class Starter {
     this.#program = program;
   }
 
-  /** Costs one write. Only the first one starts a process here, and that may throw. */
+  /** Costs one write. Only the first one starts a process here, and that may throw. Without a starter each does. */
   start(whom: Whom, asker: Asker): Asked {
+    if (!HAS_STARTER) return launchWorker(this.#program, whom, asker);
     if (this.#process?.takesOrders !== true) this.#process = new StarterProcess(this.#binary, this.#program);
     return this.#process.start(whom, asker);
   }
@@ -119,7 +120,7 @@ class StarterProcess {
 
   constructor(binary: string, program: string) {
     this.#program = program;
-    const child = (this.#process = inNoContext(launch, binary, program));
+    const child = (this.#process = launch(binary, ["start", program], ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
     });
@@ -132,7 +133,6 @@ class StarterProcess {
     child.stderr!.on("error", () => {});
     child.stderr!.on("data", (chunk: Buffer) => void (this.#note.add(chunk) || this.#kill("It wrote too much to its error output.")));
     (child.stdin as Socket).unref();
-    this.#keepService(false);
   }
 
   get pid(): number | undefined {
@@ -250,14 +250,4 @@ function nameOf(signal: number | null): NodeJS.Signals | null {
   if (signal === null) return null;
   const known = Object.entries(constants.signals).find(([, number]) => number === signal);
   return (known?.[0] ?? `number ${signal}`) as NodeJS.Signals;
-}
-
-function launch(binary: string, program: string): ChildProcess {
-  return spawn(binary, ["start", program], {
-    stdio: ["pipe", "ignore", "pipe", "ipc"],
-    env: { TZ: "UTC", LC_ALL: "en_US.UTF-8" },
-    cwd: "/",
-    // A process group of its own: Ctrl+C in a terminal goes to the service, which may want to finish.
-    detached: true,
-  });
 }

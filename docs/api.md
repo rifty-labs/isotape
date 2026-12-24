@@ -759,7 +759,8 @@ next `input`.
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
   needs no root and no user namespaces: on Linux it is a filter on system calls (seccomp) that a process
-  puts on itself, which ordinary containers allow. The [starter](#life-cycle) locks itself too, as far as its work allows. Where it cannot be set up, `run` rejects
+  puts on itself, which ordinary containers allow. On Linux the [starter](#life-cycle) locks itself too, as far as
+  its work allows. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
@@ -770,6 +771,9 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
+- On Linux one small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
+  Should it be killed, all of them end with it. No program runs in it and no worker can reach it. Two `Isotape`s have
+  one each.
 
 ## Life cycle
 
@@ -781,14 +785,15 @@ export interface CloseOptions {
 ```
 
 - **Start.** Processes start when needed. An idle worker process does not keep your service alive.
-- **The starter.** The first worker process brings another small one with it, which starts all workers of this
+- **The starter.** On Linux the first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one the system copies
   the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this
   once and not for each worker. The starter never sees a program, an input or a result, stays until
   `close()`, and does not keep your service alive. If it ends, all its workers end: their runs
   resolve `'lost'` with the reason, or reject `ISOTAPE_WORKER_START_FAILED` if their process was not up yet, and the next
   run brings a new one. If it cannot run at all, every run says so; isotape does not start workers in another way. An `Isotape`
-  you no longer need keeps its starter until you `close` it.
+  you no longer need keeps its starter until you `close` it. On macOS there is no starter yet: your service starts
+  each worker itself, and stands still for that.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.
@@ -929,9 +934,10 @@ also compiles one short script of isotape's.
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
 
-A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended.
-Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads three times and
-writes a short answer to each. A run in a process that is there costs none of this.
+A worker process costs your service one order of 8 bytes to the starter when it starts, and one when it is ended. Only
+the starter itself is a process your service starts. For the three pipes of a worker, Node reads three times and
+writes a short answer to each. On macOS your service starts each worker process itself. A run in a process that is
+there costs none of this.
 
 A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
 

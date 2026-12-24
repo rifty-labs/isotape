@@ -21,9 +21,22 @@ default pays a process per tenant; spare isolates are not shared between tenants
 
 ## 2026-12-24 A small process starts the workers
 
-Manager, on measurements of issue 67. While a process starts another, the system copies the tables of its memory, and Node's
-event loop stands still for that: the larger the service, the longer. So each `Isotape` has a starter, a mode of
-`isotape-worker`, which hands the pipes of each worker to the service. It is the parent of all workers, so they all end with it. A
-native addon for Node would do the same without a process of its own, but would put code of ours that can crash into the
-service, and need a build for each version of Node. Cost: one more small process for each `Isotape`; one crash that ends all its workers,
-where `spawn` had none; and a dependence on how Node passes a socket between processes, which it documents for two Node processes only.
+Manager, on measurements of issue 67. While a process starts another, the system copies the tables
+of its memory, and Node's event loop stands still for that: the larger the service, the longer. So
+each `Isotape` has a starter, a mode of `isotape-worker`, which hands the pipes of each worker to
+the service. It is the parent of all workers, so they all end with it. A native addon for Node would
+do the same without a process of its own, but would put code of ours that can crash into the
+service, and need a build for each version of Node. Cost: one more small process for each `Isotape`;
+one crash that ends all its workers, where `spawn` had none; and a dependence on how Node passes a
+socket between processes, which it documents for two Node processes only.
+
+Its lock names what is refused, where that of a worker names what is allowed. Whatever a process
+starts under seccomp inherits the filter, and a list of what is allowed would have to hold all that
+the kernel, the loader and the C library of any machine do while a program starts: one call more,
+and no worker starts there. Refused are the network, every change to a file by its name, other
+processes but for SIGKILL, namespaces and mounts, other users, and what only root can do;
+docs/protocol.md has the list. Cost: a call that a later kernel adds is allowed until somebody adds
+it here. No guest and no byte of one is ever under this list alone: a worker reads nothing before
+its own is on.
+
+On macOS `spawn` stays until the part for it is built.

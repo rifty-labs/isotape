@@ -11,7 +11,7 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { type Asker, Starter } from "../src/starter.ts";
-import { starters, until, workers } from "./processes.ts";
+import { needsStarter, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -45,7 +45,7 @@ function note() {
   return { asker, failed: failed.promise, ended: ended.promise, stdin: stdin.promise };
 }
 
-test("one that cannot live is an error with a name each time, and nothing takes its place", time, async (t) => {
+test("one that cannot live is an error with a name each time, and nothing takes its place", { ...time, ...needsStarter }, async (t) => {
   const cases: [string, RegExp][] = [
     [join(folder, "nothing"), /^A worker process could not start\. spawn .*nothing ENOENT$/],
     [script("ends", "echo why it ends >&2; exit 3"), /^A worker process could not start\. The process that starts the workers ended with exit code 3\. Its last line: why it ends$/],
@@ -59,7 +59,7 @@ test("one that cannot live is an error with a name each time, and nothing takes 
   }
 });
 
-test("where the system refuses its lock, the error is that of the sandbox", time, async (t) => {
+test("where the system refuses its lock, the error is that of the sandbox", { ...time, ...needsStarter }, async (t) => {
   const says = script("refused", `printf '{"unavailable":"seccomp is missing"}\\n' >&3; exit 1`);
   await assert.rejects(open(t, says).run(), {
     code: "ISOTAPE_SANDBOX_UNAVAILABLE",
@@ -69,7 +69,7 @@ test("where the system refuses its lock, the error is that of the sandbox", time
   });
 });
 
-test("one that does not answer for 30 seconds is ended, and not before", time, async () => {
+test("one that does not answer for 30 seconds is ended, and not before", { ...time, ...needsStarter }, async () => {
   const starter = new Starter(workerBinary());
   const first = note();
   starter.start("one", first.asker);
@@ -103,7 +103,19 @@ test("one that does not answer for 30 seconds is ended, and not before", time, a
   assert.deepEqual(starters(), []);
 });
 
-test("what had not begun when it died is rejected, and says why", time, async (t) => {
+test("the service looks for that while it waits for a worker", { ...time, ...needsStarter }, async (t) => {
+  const { run } = open(t, script("silent-starter", "exec sleep 1000"));
+  const { check } = Starter.prototype;
+  t.mock.method(Starter.prototype, "check", function (this: Starter, now: number) {
+    check.call(this, now + 30_000);
+  });
+  await assert.rejects(run(), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: "A worker process could not start. isotape ended the process that starts the workers. It did not answer.",
+  });
+});
+
+test("what had not begun when it died is rejected, and says why", { ...time, ...needsStarter }, async (t) => {
   // A worker that is never up.
   const { pool, run } = open(t, workerBinary(), script("silent", "exec sleep 1000"));
   const starts = watchStarts(t);
@@ -118,7 +130,7 @@ test("what had not begun when it died is rejected, and says why", time, async (t
   await all;
 });
 
-test("an order for a worker that has ended is not even given", time, async () => {
+test("an order for a worker that has ended is not even given", { ...time, ...needsStarter }, async () => {
   const starter = new Starter(workerBinary());
   const { asker, stdin, ended } = note();
   const worker = starter.start("one", asker);
@@ -142,7 +154,7 @@ test("a worker told to end before it has started ends", time, async () => {
   await until(() => workers().length === 0);
 });
 
-test("a service with too many files open is told so, and goes on when it has closed some", time, async () => {
+test("a service with too many files open is told so, and goes on when it has closed some", { ...time, ...needsStarter }, async () => {
   const script = `
     import { closeSync, openSync } from "node:fs";
     import { Isotape } from "isotape";
@@ -192,7 +204,7 @@ test("what comes from it is not in the context of the caller that started it", t
   assert.deepEqual(seen, [undefined, undefined]);
 });
 
-test("one who throws when the starter has died does not keep the others from hearing of it", time, async () => {
+test("one who throws when the starter has died does not keep the others from hearing of it", { ...time, ...needsStarter }, async () => {
   const script = `
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";

@@ -4,13 +4,14 @@ import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
+import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
 import { domainOf, nextStep, type Step, Turns } from "./schedule.ts";
 import { Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
-import { inNoContext, type Starter } from "./starter.ts";
+import type { Starter } from "./starter.ts";
 import type { RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */

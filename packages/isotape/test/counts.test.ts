@@ -9,9 +9,10 @@ import { FrameReader } from "../src/protocol/frame.ts";
 import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
+import { HAS_STARTER } from "../src/starter.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
-import { until, workers } from "./processes.ts";
+import { needsStarter, until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
 const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
@@ -36,7 +37,7 @@ function watch(t: TestContext) {
     }
   };
   // The test runner reads this process's `stdout`, which is a pipe too. And the starter gets its orders by one.
-  const isOther = (socket: Socket) => socket === process.stdout || spawned.some(({ stdin }) => stdin === socket);
+  const isOther = (socket: Socket) => socket === process.stdout || (HAS_STARTER && spawned.some(({ stdin }) => stdin === socket));
   const prototype = Socket.prototype as Required<Socket>;
   const { _write, _writev } = prototype;
   t.mock.method(prototype, "_write", function (this: Socket, chunk: Buffer, ...rest: [never, never]) {
@@ -72,7 +73,7 @@ async function spareGreets(take: ReturnType<typeof watch>): Promise<void> {
   assert.deepEqual(all, { sent: ["hello"], received: ["hello"], writes: 1 });
 }
 
-test("a worker costs the service one order, and only the first one a process that it starts itself", time, async (t) => {
+test("a worker costs the service one order, and only the first one a process that it starts itself", { ...time, ...needsStarter }, async (t) => {
   const { isotape, run } = open(t);
   const before = spawned.length;
   const orders: Buffer[] = [];

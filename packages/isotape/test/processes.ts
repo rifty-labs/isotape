@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
+import { HAS_STARTER } from "../src/starter.ts";
 
 /** The ids and parents of the processes of isotape's program that have not ended. */
 function processes(): { readonly id: number; readonly parent: number }[] {
@@ -17,15 +18,19 @@ function processes(): { readonly id: number; readonly parent: number }[] {
   });
 }
 
+/** For a test about the starter, where there is none. */
+export const needsStarter = { skip: !HAS_STARTER && "here the service starts its workers itself" };
+
 /** The ids of the processes that start workers for this one. */
 export function starters(all = processes()): number[] {
+  if (!HAS_STARTER) return [];
   return all.filter(({ parent }) => parent === process.pid).map(({ id }) => id);
 }
 
 /** The ids of the worker processes started for this one that have not ended. */
 export function workers(): number[] {
   const all = processes();
-  const parents = starters(all);
+  const parents = HAS_STARTER ? starters(all) : [process.pid];
   return all.filter(({ parent }) => parents.includes(parent)).map(({ id }) => id);
 }
 

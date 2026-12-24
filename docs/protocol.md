@@ -184,9 +184,10 @@ Why like this:
 
 ## The starter
 
-The service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`, started
-with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8, and no message of the
-protocol above passes through it. The service gives `<program>` as the same file; only tests give another one.
+On Linux the service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
+started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
+and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
+give another one.
 
 **Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
 service counts the numbers up and uses none again.
@@ -199,11 +200,12 @@ service counts the numbers up and uses none again.
 Every order has its answer, in the order they came. If one is missing for 30 seconds, the service kills the starter. Anything
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
-**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line each. The pipes
-of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends the service's end of each with a line
-`{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the way one Node hands a socket to another. Node confirms
-each, and only then the starter closes its copy. These names are Node's own and are written down nowhere: another answer than the two it
-knows ends the starter loudly. If Node could not take one, for want of descriptors, the worker is killed.
+**Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a
+line each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends
+the service's end of each with a line `{"cmd":"NODE_HANDLE","type":"net.Socket","msg":{"of":n,"pipe":"stdin"}}`, the
+way one Node hands a socket to another. Node confirms each, and only then the starter closes its copy. These names are
+Node's own and are written down nowhere: another answer than the two it knows ends the starter loudly. If Node could
+not take one, for want of descriptors, the worker is killed.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived.
 
@@ -226,12 +228,16 @@ After the start only the service and the worker have them.
 - looking into another process or changing it, and any signal to one but SIGKILL;
 - mounting, other namespaces, other users, and what root could do to the machine.
 
-It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end of a worker. Its environment is
-erased, it leaves no core dump, and others cannot read its memory. It can still read files and start programs, because the start of
-a worker is just that. The worker then puts on the stricter lock of its own, before any guest comes. `isotape-sandbox` has both lists.
+It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2 and two of its own for noticing the end
+of a worker. Its environment is erased, it leaves no core dump, and others cannot read its memory. It can still read
+files and start programs, because the start of a worker is just that. `isotape-sandbox` has both lists.
 
-On macOS a sandbox cannot be put on twice, so one of the starter would keep the worker from its own: there the starter would have
-none. That part is not built yet, and it refuses to start.
+So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
+byte from the service, and says `hello` only after that. If the lock fails, it ends with everything unread.
+
+**On macOS** there is no starter yet, and the service starts each worker itself, with `spawn` of Node. The system
+chooses between the two, not what fails: on Linux a starter that cannot run is an error. A sandbox cannot be put on
+twice there, so a starter would have none, or its workers could not put on theirs.
 
 ## Values
 

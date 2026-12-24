@@ -3,8 +3,8 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -12,6 +12,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
+
+use isotape_protocol::{Kind, write_hello};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
 /// Stands in for a worker where a test looks at one from outside, which a locked one does not allow. It writes until its
@@ -324,6 +326,80 @@ fn it_is_locked_and_so_is_what_it_starts() {
     assert_eq!(environment, b"LC_ALL=en_US.UTF-8\0TZ=UTC\0");
     let error = fs::read_dir(format!("/proc/{}/fd", starter.process.id())).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
+/// Under the lock of the starter alone a worker can do more than a guest may. So nothing that comes from the service is
+/// read until its own lock is on. Here it cannot be, and what had come stays where it was.
+#[test]
+fn a_worker_reads_nothing_before_its_own_lock_is_on() {
+    let path = std::env::temp_dir().join(format!("isotape-orders-{}", std::process::id()));
+    let sent: Vec<u8> = Kind::Hello
+        .frames(0, &write_hello())
+        .flat_map(|frame| [&frame.header[..], frame.payload].concat())
+        .collect();
+    fs::write(&path, &sent).unwrap();
+    for is_refused in [false, true] {
+        let mut input = File::open(&path).unwrap();
+        let mut command = Command::new(WORKER);
+        command.arg("serve").stdin(input.try_clone().unwrap());
+        if is_refused {
+            // SAFETY: it makes two system calls and no others.
+            unsafe { command.pre_exec(refuse_the_lock_of_a_worker) };
+        }
+        let output = command.output().unwrap();
+        let said = String::from_utf8(output.stderr).unwrap();
+        // The worker has the same place in the file as this process.
+        let read = input.stream_position().unwrap();
+        if is_refused {
+            assert!(said.contains("a handler for SIGSYS"), "{said}");
+            assert_eq!(read, 0, "{said}");
+        } else {
+            assert_eq!((read, said.as_str()), (sent.len() as u64, ""));
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+/// From now on this process, and what it becomes, cannot set a handler for SIGSYS. The lock of a worker needs one.
+fn refuse_the_lock_of_a_worker() -> io::Result<()> {
+    let step = |code: u32, jump_else: u8, value: u32| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: jump_else,
+        k: value,
+    };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let answer = libc::BPF_RET | libc::BPF_K;
+    let mut steps = [
+        // The number of the call, and the low half of its first argument.
+        step(load, 0, 0),
+        step(equal, 3, libc::SYS_rt_sigaction as u32),
+        step(load, 0, 16),
+        step(equal, 1, libc::SIGSYS as u32),
+        step(answer, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        step(answer, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: steps.len() as u16,
+        filter: steps.as_mut_ptr(),
+    };
+    // SAFETY: the kernel copies `program` and `steps`, which live until the calls have returned.
+    let done = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1_u64, 0_u64, 0_u64, 0_u64) == 0
+            && libc::prctl(
+                libc::PR_SET_SECCOMP,
+                u64::from(libc::SECCOMP_MODE_FILTER),
+                &raw const program,
+                0_u64,
+                0_u64,
+            ) == 0
+    };
+    if done {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Node takes a socket as it comes. With one that waits, a large message to a slow worker would stop the service.
