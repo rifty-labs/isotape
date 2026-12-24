@@ -427,7 +427,7 @@ Where to look first, without reading a message:
 
 | `status` | Look at | Suggested answer to the customer |
 |---|---|---|
-| `'ok'` | nothing | the value, once you have checked it |
+| `'ok'` | `callsNotSent`, if your functions must see every call the program makes | the value, once you have checked it |
 | `'error'`, `hostErrors` empty | the program | 422 with `error.message` |
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'` with `limit: 'memory'` in `'shared-process'` | the program, an answer of yours that was too large for it, or another tenant's program: see below | 503; 422 if a repeat ends in the same way |
@@ -513,8 +513,8 @@ await isotape.close();
 | `'lost'` | `undefined`: the number was gone with the process |
 
 - **It counts no other call.** A call that failed did reach your function, or was refused inside the program because its
-  argument could not cross. One that your service received and that had no answer yet is not in it either: after a limit
-  see `waitingFor`.
+  argument could not cross or was too large. One that your service received and that had no answer yet is not in it
+  either: after a limit see `waitingFor`.
 - **`undefined` is not 0.** `if (result.callsNotSent)` takes both for "nothing is missing".
 - Like all that comes out of a program, it is no proof: one that broke V8 can report any number up to 4 294 967 295.
   isotape only passes it on.

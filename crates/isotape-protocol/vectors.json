@@ -179,6 +179,7 @@
     {"name": "calls that were not sent, and their number is 0", "kind": 19, "body": "03 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "calls that were not sent, more than 32 bits hold", "kind": 19, "body": "03 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff ff ff ff 1f", "error": "bad-number"},
     {"name": "calls that were not sent, though the thread goes on", "kind": 19, "body": "03 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01", "error": "bad-field"},
+    {"name": "the same, and output was cut", "kind": 19, "body": "03 00 00 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01", "error": "bad-field"},
     {"name": "output longer than the message", "kind": 19, "body": "03 ff ff ff ff 0f 00", "error": "truncated"}
   ]
 }
