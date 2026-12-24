@@ -47,6 +47,8 @@ pub struct Ended {
     pub truncated: bool,
     /// Its thread is not back.
     pub stays: bool,
+    /// `None` if its thread is not back: nobody can count them then.
+    pub calls_not_sent: Option<u32>,
     pub waited_ms: f64,
     pub wall_ms: f64,
     pub cpu_ms: f64,
@@ -92,16 +94,21 @@ impl Ended {
         };
         let (stdout, stderr) = (output(), output());
         let flags = reader.u8();
-        assert!(flags < 4, "{flags}");
+        assert!(flags < 6, "{flags}");
+        let stays = flags & 2 != 0;
         let ended = Self {
             outcome,
             stdout,
             stderr,
             truncated: flags & 1 != 0,
-            stays: flags & 2 != 0,
+            stays,
             waited_ms: reader.f64(),
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
+            calls_not_sent: match flags & 4 {
+                0 => (!stays).then_some(0),
+                _ => Some(reader.varint()),
+            },
         };
         assert_eq!(reader.1, body.len(), "bytes after the end");
         ended

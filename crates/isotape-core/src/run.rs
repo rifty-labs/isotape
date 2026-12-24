@@ -372,7 +372,12 @@ impl Running {
     fn write_end(&self, ended: Ended<'_>, finish: &Finish) {
         let output = self.output.take();
         let (stdout, stderr) = (&output.stdout, &output.stderr);
-        ended.finish(stdout, stderr, output.truncated, finish.usage);
+        ended.calls_not_sent(finish.calls_not_sent).finish(
+            stdout,
+            stderr,
+            output.truncated,
+            finish.usage,
+        );
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
@@ -537,7 +542,9 @@ fn in_isolate(
         })
     });
     // Whatever guest code returned, a limit it reached on the way is the outcome.
-    let finish = running.finish()?;
+    let mut finish = running.finish()?;
+    // Nothing of the program runs any more, so the number stays what it is.
+    finish.calls_not_sent = host::not_sent(scope);
     match written {
         _ if finish.is_early() => {
             running.complete_without_value(&mut body, running.no_result(&finish), &finish);

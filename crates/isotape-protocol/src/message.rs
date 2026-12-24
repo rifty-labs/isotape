@@ -386,6 +386,7 @@ pub struct Usage {
 pub struct Ended<'a> {
     body: &'a mut Vec<u8>,
     stays: bool,
+    calls_not_sent: u32,
 }
 
 impl<'a> Ended<'a> {
@@ -399,7 +400,11 @@ impl<'a> Ended<'a> {
         body.clear();
         body.push(0);
         write_value(body, source, value, most)?;
-        Ok(Self { body, stays: false })
+        Ok(Self {
+            body,
+            stays: false,
+            calls_not_sent: 0,
+        })
     }
 
     /// It ended in another way.
@@ -445,7 +450,11 @@ impl<'a> Ended<'a> {
             Outcome::NotBegun => body.push(8),
             Outcome::NoRoom => body.push(9),
         }
-        Self { body, stays: false }
+        Self {
+            body,
+            stays: false,
+            calls_not_sent: 0,
+        }
     }
 
     /// The program did not stop, and its thread goes on. If it comes back, [`Kind::Back`] says so, with the id of the
@@ -458,18 +467,34 @@ impl<'a> Ended<'a> {
         }
     }
 
+    /// Host calls of the program that were never sent, because they still waited for room when it ended. Without
+    /// this: none. If the program is [`staying`](Self::staying), nobody can count them, and the message says no number.
+    #[must_use]
+    pub fn calls_not_sent(self, calls: u32) -> Self {
+        Self {
+            calls_not_sent: calls,
+            ..self
+        }
+    }
+
     /// Adds what the program printed, at most [`Start::output_bytes`] or
     /// [`PREPARE_OUTPUT_BYTES`] together, and its times. The message is complete then.
     pub fn finish(self, stdout: &[u8], stderr: &[u8], truncated: bool, usage: Usage) {
         let body = self.body;
         // Exactly: doubling a large body could be more than a worker can get at once.
         let printed = [stdout, stderr].map(|it| varint_len(it.len()) + it.len());
-        body.reserve_exact(printed.iter().sum::<usize>() + 1 + 3 * size_of::<f64>());
+        // Most programs leave none, and their message is no byte longer for it.
+        let calls = Some(self.calls_not_sent).filter(|&calls| calls > 0 && !self.stays);
+        let more = calls.map_or(0, |calls| varint_len(calls as usize));
+        body.reserve_exact(printed.iter().sum::<usize>() + 1 + 3 * size_of::<f64>() + more);
         put_bytes(body, stdout);
         put_bytes(body, stderr);
-        body.push(u8::from(truncated) | u8::from(self.stays) << 1);
+        body.push(u8::from(truncated) | u8::from(self.stays) << 1 | u8::from(calls.is_some()) << 2);
         for ms in [usage.waited_ms, usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());
+        }
+        if let Some(calls) = calls {
+            put_varint(body, calls);
         }
     }
 }

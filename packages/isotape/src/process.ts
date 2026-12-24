@@ -130,6 +130,8 @@ export interface Owner extends HeldOwner {
 export class WorkerProcess implements ChildOwner, Place {
   /** For its owner: whom it runs programs for. */
   readonly domain: string;
+  /** Whether its owner ended it because nothing was in it. */
+  wasUnused = false;
   /** Nothing runs in it since then. */
   idleSince = performance.now();
   /** For its owner: the one that takes its place when it is gone, and the one whose place it takes. */
@@ -238,7 +240,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /**
    * Whether it is a spare one that has not said that it is up. If it ends like that, it was sent nothing, and its runs are
-   * for another process. What it says later changes nothing: a program that owns it could have itself started again.
+   * for another process: without a spare one they would have had one of their own, and any error is from there. What it says
+   * later changes nothing: a program that owns it could have itself started again.
    */
   get isSpareStart(): boolean {
     return this.#wasSpare && !this.#child.isReady;
@@ -377,6 +380,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** Ends the process now. Runs in it are lost, for the reason given. */
   end(why?: string): void {
+    this.wasUnused ||= this.idle && !this.#child.isEnding;
     this.#child.end(why);
   }
 
@@ -543,9 +547,9 @@ export class WorkerProcess implements ChildOwner, Place {
       return;
     }
     if (message.type === "back") return this.#back(message.run);
-    const run = this.#runs.get(message.run)!;
+    const run = this.#runs.get(message.run);
     // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
-    if (run.start?.sent !== true) throw new ProtocolError("unknown-run");
+    if (run?.start?.sent !== true) throw new ProtocolError("unknown-run");
     if (message.type === "call") {
       run.called(message);
       // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.
@@ -723,7 +727,8 @@ export class WorkerProcess implements ChildOwner, Place {
       this.isNew = false;
     }
     if (!run.settled) {
-      // It may wait for long, and would keep all that waited here with it.
+      // It may wait for long, and would keep all that waited here with it. Nor does this process keep the run and its input.
+      this.#child.outbox.withdraw(run.start!);
       run.start = undefined;
       run.texts = [];
       this.#owner.handBack(run, !this.isSpareStart);
@@ -733,7 +738,12 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   ending(): void {
-    this.#leaves(performance.now());
+    if (!this.isSpareStart) return this.#leaves(performance.now());
+    // Its runs go now: the system may take long to end it, or never do it. In one step, so that they keep their order.
+    this.#owner.step(() => {
+      this.#leaves(performance.now());
+      for (const run of this.#runs.values()) this.#free(run);
+    });
   }
 
   /** Takes no more runs, and those it has may go on for some seconds after `since`. */
@@ -756,8 +766,7 @@ export class WorkerProcess implements ChildOwner, Place {
       if (!run.settled) {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
-        // Without a spare one it would have had a process of its own. It gets that now, and any error is from there.
-        else if (!this.isSpareStart) run.reject(this.#child.refusal(reason));
+        else run.reject(this.#child.refusal(reason));
       }
       this.#free(run);
     }

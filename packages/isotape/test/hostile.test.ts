@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -13,6 +14,7 @@ import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
 import { ANSWER_WINDOW } from "../src/protocol/index.ts";
 import { Session } from "../src/protocol/session.ts";
+import { compose } from "../src/protocol/wire.ts";
 import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
@@ -91,6 +93,38 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.match(result.reason, /\(too-many-calls\)/);
   // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
   assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("small answers nobody reads do not each keep a buffer that they share", time, async (t) => {
+  /** The buffers of what a pipe was given since it last had nothing. */
+  const kept = new Map<Socket, Set<unknown>>();
+  let most = 0;
+  const { write } = Socket.prototype;
+  t.mock.method(Socket.prototype, "write", function (this: Socket, piece: Buffer, ...rest: [never]) {
+    if (this.writableLength === 0) kept.set(this, new Set());
+    most = Math.max(most, kept.get(this)!.add(piece.buffer).size);
+    return write.call(this, piece, ...rest);
+  });
+  let answers = 0;
+  const answer = async () => {
+    // The one before is written by then.
+    await new Promise((resolve) => setImmediate(resolve));
+    answers++;
+    // Until the system takes no more, however much that is. Then so small that Node would take thousands.
+    if ([...kept.keys()].every(({ writableLength }) => writableLength === 0)) return new Uint8Array(900);
+    // Uses up the buffer, as an answer to another tenant does.
+    compose((writer) => writer.raw(new Uint8Array(65_000)));
+    return 1;
+  };
+  // One after the other, and room for all calls: so it does not matter how many come in one go.
+  let last: Promise<unknown> = Promise.resolve();
+  const ask = () => (last = last.then(answer));
+  const { run } = lone(t, "calls", { host: { ask }, limits: { hostCalls: 1024 } });
+  await until(() => answers === 999);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(most > 1 && most <= 17, `${most} buffers`);
+  // Those the pipe was not given are still in flight, so `hostCalls` bounds them.
+  assert.ok(run.openCalls > 0);
 });
 
 test("answers that no program takes do not pile up in the service", time, async (t) => {

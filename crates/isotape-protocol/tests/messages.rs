@@ -220,6 +220,10 @@ fn write(message: &Json) -> Vec<u8> {
                 Some(true) => ended.staying(),
                 _ => ended,
             };
+            let ended = match message.get("callsNotSent") {
+                Some(calls) => ended.calls_not_sent(u32(calls)),
+                None => ended,
+            };
             ended.finish(
                 &hex(&str(&message["stdout"])),
                 &hex(&str(&message["stderr"])),
@@ -270,6 +274,23 @@ fn arguments_and_results_keep_to_their_limit() {
     assert_eq!((call(40), ok(40)), (Ok(40), Ok(())));
     assert_eq!(call(39), Err(EncodeError::TooLarge));
     assert_eq!(ok(39), Err(EncodeError::TooLarge));
+}
+
+/// The two flags exclude each other, so the number is left out.
+#[test]
+fn an_end_whose_thread_goes_on_says_no_number_of_calls() {
+    let body = |calls| {
+        let usage = Usage {
+            waited_ms: 4.0,
+            wall_ms: 2.5,
+            cpu_ms: 1.0,
+        };
+        let mut body = Vec::new();
+        let ended = Ended::other(&mut body, Outcome::Cancelled).staying();
+        ended.calls_not_sent(calls).finish(b"", b"", false, usage);
+        body
+    };
+    assert_eq!(body(3), body(0));
 }
 
 #[test]
