@@ -567,7 +567,8 @@ fn a_tenant_who_fills_the_process_pays_for_it_and_not_the_neighbour() {
             }
             Message::Ended(run, end) => {
                 assert_ne!(run, neighbour);
-                end.assert_limit("memory");
+                // Not `memory`: it has not passed a bound of its own.
+                end.assert_limit("process-memory");
                 waiting.remove(&run);
                 stopped += 1;
             }

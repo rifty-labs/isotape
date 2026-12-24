@@ -65,7 +65,9 @@ impl Ended {
                     other => panic!("no code starts with {other}"),
                 },
             }),
-            2 => Outcome::Limit(["memory", "cpu", "wall", "value"][reader.u8() as usize]),
+            2 => Outcome::Limit(
+                ["memory", "cpu", "wall", "value", "process-memory"][reader.u8() as usize],
+            ),
             3 => Outcome::Cancelled,
             4 => Outcome::InputTooLarge,
             5 => Outcome::LimitsTooSmall {
