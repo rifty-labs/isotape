@@ -15,6 +15,7 @@ import type { RunOptions } from "../../../packages/isotape/src/types.ts";
 interface Scenario {
   readonly measure: "run" | "new_process" | { readonly per_operation: { readonly count: number; readonly without: Program } };
   readonly snapshot: string | null;
+  readonly is_known: boolean;
   readonly shared_bytes: { readonly len: number } | null;
   readonly heap_bytes: number;
   readonly program: Program;
@@ -41,10 +42,13 @@ const bytes = Array.from({ length: shared === null ? 0 : scenario.program.shared
   pool.shareBytes(() => copyBytes(new Uint8Array(shared!.len).fill(i + 1))),
 );
 
+let runs = 0;
+
 function options(program: Program): RunOptions {
   return {
     tenant: "bench",
-    code: program.source,
+    // A text that differs from all before is new to the worker: it is sent, and compiled.
+    code: scenario.is_known ? program.source : `${program.source}\n// ${++runs}`,
     ...(environment && { environment }),
     ...(shared && { input: bytes.slice(0, program.shared) }),
     // The limits are on, and far enough away for a debug build on a busy machine.

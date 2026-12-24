@@ -2,18 +2,25 @@
 //! up by `isotape-core`, because V8's own settings are part of the work: the flags, the platform,
 //! the sizes of the heap. Everything else isotape does is what we measure.
 
+use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::Side;
-use crate::scenarios::{Program, Scenario};
+use crate::scenarios::{self, Scenario};
 use crate::sys::SharedBytes;
 
 pub struct Bare {
     limits: isotape_core::Limits,
     has_clock: bool,
     snapshot: Option<&'static [u8]>,
+}
+
+pub struct Program {
+    program: scenarios::Program,
+    /// For a known program: what V8 compiled of it in the first run.
+    form: Option<OnceCell<Vec<u8>>>,
 }
 
 /// For [`now`], which V8 calls without a pointer to `Bare`.
@@ -29,12 +36,15 @@ impl Side for Bare {
         Self::with_flags(scenario, Self::FLAGS)
     }
 
-    fn program(&self, _: &Scenario, program: &Program) -> Program {
+    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
         assert!(
             program.source.is_ascii(),
             "the baseline knows one kind of string"
         );
-        program.clone()
+        Program {
+            program: program.clone(),
+            form: scenario.is_known.then(OnceCell::new),
+        }
     }
 
     fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
@@ -45,6 +55,8 @@ impl Side for Bare {
 impl Bare {
     /// The result, and the moment it was there. The isolate went after that.
     fn run_to_its_end(&self, program: &Program) -> (Option<String>, Instant) {
+        let Program { program, form } = program;
+        let known = form.as_ref().and_then(OnceCell::get);
         let mut params = v8::CreateParams::default()
             .set_max_young_generation_size_in_bytes(self.limits.young_heap_bytes())
             .set_max_old_generation_size_in_bytes(self.limits.old_heap_bytes());
@@ -77,9 +89,20 @@ impl Bare {
             true, // a module
             None,
         );
-        let mut source = v8::script_compiler::Source::new(source, Some(&origin));
-        let module =
-            v8::script_compiler::compile_module(scope, &mut source).expect("the program compiles");
+        use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason, Source};
+        let module = if let Some(known) = known {
+            let known = CachedData::new(known);
+            let mut source = Source::new_with_cached_data(source, Some(&origin), known);
+            let options = CompileOptions::ConsumeCodeCache;
+            let reason = NoCacheReason::NoReason;
+            let module = script_compiler::compile_module2(scope, &mut source, options, reason);
+            let is_taken = (source.get_cached_data()).is_some_and(|known| !known.rejected());
+            assert!(is_taken, "V8 takes what it compiled itself");
+            module
+        } else {
+            script_compiler::compile_module(scope, &mut Source::new(source, Some(&origin)))
+        };
+        let module = module.expect("the program compiles");
         module
             .instantiate_module(scope, |_, _, _, _| None)
             .expect("the program imports nothing");
@@ -99,12 +122,23 @@ impl Bare {
             let this = v8::undefined(scope).into();
             result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
         }
-        if result.is_undefined() {
-            return (None, Instant::now());
+        assert!(
+            result.is_undefined() || result.is_string(),
+            "a program gives JSON or nothing"
+        );
+        let result = (!result.is_undefined()).then(|| result.to_rust_string_lossy(scope));
+        let ended = Instant::now();
+        // Once, in a run that does not count: a process warms up first.
+        if let Some(form) = form {
+            form.get_or_init(|| {
+                let script = module.get_unbound_module_script(scope);
+                script
+                    .create_code_cache()
+                    .expect("V8 can write it")
+                    .to_vec()
+            });
         }
-        assert!(result.is_string(), "a program gives JSON or nothing");
-        let result = result.to_rust_string_lossy(scope);
-        (Some(result), Instant::now())
+        (result, ended)
     }
 }
 
@@ -121,7 +155,7 @@ impl Side for UntilResult {
         Self(Bare::start(scenario))
     }
 
-    fn program(&self, scenario: &Scenario, program: &Program) -> Program {
+    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
         self.0.program(scenario, program)
     }
 
@@ -146,7 +180,7 @@ impl Side for DefaultFlags {
         Self(Bare::with_flags(scenario, Self::FLAGS))
     }
 
-    fn program(&self, scenario: &Scenario, program: &Program) -> Program {
+    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
         self.0.program(scenario, program)
     }
 
@@ -254,13 +288,16 @@ mod tests {
 
     /// V8 starts once per process, and all tests here share one.
     static SIDE: LazyLock<Mutex<Bare>> =
-        LazyLock::new(|| Mutex::new(Bare::start(&crate::scenarios::all()[0])));
+        LazyLock::new(|| Mutex::new(Bare::start(&scenarios::all()[0])));
 
     fn run(source: &str) {
         let mut side = SIDE.lock().unwrap_or_else(PoisonError::into_inner);
         side.run(&Program {
-            source: source.into(),
-            ..crate::scenarios::all()[0].program.clone()
+            program: scenarios::Program {
+                source: source.into(),
+                ..scenarios::all()[0].program.clone()
+            },
+            form: None,
         });
     }
 
