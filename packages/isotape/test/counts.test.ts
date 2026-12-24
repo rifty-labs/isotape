@@ -129,6 +129,18 @@ test("a run is one message there and one back, in one write", time, async (t) =>
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
 });
 
+test("a new tenant's first run in a spare process that is up is sent in one write, and its next one too", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 2 });
+  const take = watch(t);
+  await run("a");
+  take();
+  await spareGreets(take);
+  await run("b");
+  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [1] });
+  await run("b");
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+});
+
 test("a call nobody awaits is one message, and the end of the run waits for none", time, async (t) => {
   const { run } = open(t);
   const take = watch(t);
@@ -140,6 +152,20 @@ test("a call nobody awaits is one message, and the end of the run waits for none
     writes: 1,
     tenants: [1],
   });
+});
+
+test("answers of 2 MiB together cost one message, which says that the program has them, and less than that costs none", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const take = watch(t);
+  const code = "export default async (times, host) => { for (let i = 0; i < times; i++) await host.get(); }";
+  const calls = async (times: number, size: number) => {
+    await run("a", { code, input: times, host: { get: () => new Uint8Array(size) } });
+    return take().received.filter((kind) => kind !== "call" && kind !== "hello");
+  };
+  assert.deepEqual(await calls(100, 20_000), ["ended"]);
+  // Two of them are a little more than 2 MiB with what stands before the bytes.
+  assert.deepEqual(await calls(10, 2 ** 20), ["taken", "taken", "taken", "taken", "taken", "ended"]);
+  assert.deepEqual(await calls(1, 2 ** 24), ["taken", "ended"]);
 });
 
 test("a state goes to each process once, and a run from it costs no message more", time, async (t) => {

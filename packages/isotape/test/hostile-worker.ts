@@ -6,7 +6,7 @@
 import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
-import { Kind, writeHello } from "../src/protocol/messages.ts";
+import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 import { pattern, Random } from "./protocol/random.ts";
@@ -28,6 +28,8 @@ interface Run {
   readonly open: Map<number, { readonly size: number; readonly seed: number }>;
   hasCalled: boolean;
   cancelled: boolean;
+  /** Bytes of answers that it has not said it took. */
+  taken: number;
 }
 
 const runs = new Map<number, Run>();
@@ -170,7 +172,7 @@ function finish(run: Run): void {
   const stays = random.below(4) === 0;
   if (run.cancelled && random.below(4) > 0) return end(run, nothing(3), "", stays);
   const { value, size } = valueOf(run);
-  if (random.below(5) === 0) return end(run, nothing(2, random.below(4)), "", stays);
+  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)), "", stays);
   if (random.below(4) === 0 || size > run.valueBytes) {
     return end(run, (writer) => {
       writer.u8(1);
@@ -183,6 +185,11 @@ function finish(run: Run): void {
     writer.u8(0);
     write(writer, value);
   });
+}
+
+function take(run: Run, bytes = run.taken): void {
+  run.taken = 0;
+  send(Kind.taken, run.id, (writer) => writer.varint(bytes));
 }
 
 /** Each is against the protocol, or the end of this process, or its silence. */
@@ -216,6 +223,10 @@ const attacks: ((run: Run) => void)[] = [
     for (const frame of queues.get(run.id)!) output.write(frame);
     queues.delete(run.id);
   },
+  // It says that it took what it did not, or too little to say, or for a run that is over.
+  (run) => take(run, random.pick([run.taken + 1, run.taken + TAKEN_STEP, 2 ** 32 - 1])),
+  (run) => take(run, random.pick([0, 1, TAKEN_STEP - 1])),
+  () => over.length > 0 && take(random.pick(over), TAKEN_STEP),
   // The end in the middle of a call.
   (run) => (call(run, { length: 200_000, keep: 1 }), finish(run)),
   // Endings that are not so, or have too much output.
@@ -298,7 +309,7 @@ input.on("data", (chunk: Buffer) =>
       case Kind.start:
         return onStart(id, message);
       case Kind.answer:
-        return onAnswer(id, message);
+        return onAnswer(id, message, body.length);
       case Kind.cancel: {
         const run = runs.get(id);
         if (run === undefined) {
@@ -322,7 +333,7 @@ function onStart(id: number, message: Reader): void {
   for (let left = message.varint(); left > 0; left--) (message.string(0), message.varint());
   const functions = message.varint();
   for (let i = 0; i < functions; i++) message.string(0);
-  if (message.position % 2 === 1) message.u8();
+  while (message.position % 8 !== 0) message.u8();
   const { token, begins, large } = readValue(message, Infinity).value as { token: string; begins: string; large?: Uint8Array };
   if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
@@ -330,14 +341,18 @@ function onStart(id: number, message: Reader): void {
   tenant ??= of;
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
-  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), hasCalled: false, cancelled: false };
+  const run = {
+    id, token, functions, hostCalls, valueBytes, open: new Map(), hasCalled: false, cancelled: false, taken: 0,
+  };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
   runs.set(id, run);
   if (greeted) act(run);
 }
 
-function onAnswer(id: number, message: Reader): void {
+function onAnswer(id: number, message: Reader, bytes: number): void {
   const run = runs.get(id) ?? over.find((run) => run.id === id);
+  // Now and then it is late with that, or never says it. Then only its own run gets no more answers.
+  if (run !== undefined && (run.taken += bytes) >= TAKEN_STEP && runs.has(id) && random.below(4) > 0) take(run);
   const call = message.varint();
   if (loose.has(call)) return void run?.open.delete(call);
   const seed = run?.open.get(call)?.seed;

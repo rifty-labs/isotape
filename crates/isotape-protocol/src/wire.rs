@@ -3,6 +3,14 @@ use crate::Violation;
 /// The longest string V8 can make, in UTF-16 units.
 pub const MAX_STRING_UNITS: usize = (1 << 29) - 24;
 
+/// A `Uint8Array` of this many bytes or more has its content at a multiple of [`ALIGNMENT`] in the message:
+/// where an `ArrayBuffer` can lie without a copy. One that fits into a frame is quickly copied, and is not
+/// padded.
+pub const ALIGNED_FROM: usize = 64 * 1024;
+
+/// The widest elements an `ArrayBuffer` can be seen as have 8 bytes.
+pub const ALIGNMENT: usize = 8;
+
 /// What a property name takes besides its text, by the charges of docs/protocol.md, or `None` if it
 /// does not cross. The writer and the reader both ask here, and nowhere else is a name judged.
 ///
@@ -144,9 +152,13 @@ impl<'a> Reader<'a> {
         Ok(if value.is_nan() { f64::NAN } else { value })
     }
 
+    /// The content of a `Uint8Array`.
     pub fn bytes(&mut self) -> Result<&'a [u8], Violation> {
-        let length = self.varint()?;
-        self.take(length as usize)
+        let length = self.varint()? as usize;
+        if length >= ALIGNED_FROM {
+            self.align(ALIGNMENT)?;
+        }
+        self.take(length)
     }
 
     pub fn string(&mut self) -> Result<Str<'a>, Violation> {
@@ -169,13 +181,14 @@ impl<'a> Reader<'a> {
         if head.is_multiple_of(2) {
             return Ok(Str::OneByte(self.take(units)?));
         }
-        self.even()?;
+        self.align(2)?;
         Ok(Str::TwoByte(self.take(units * 2)?))
     }
 
-    /// Past the padding that puts what follows at an even offset.
-    pub fn even(&mut self) -> Result<(), Violation> {
-        if self.position % 2 == 1 && self.u8()? != 0 {
+    /// Past the padding that puts what follows at a multiple of `to`.
+    pub fn align(&mut self, to: usize) -> Result<(), Violation> {
+        let padding = self.take(self.position.next_multiple_of(to) - self.position)?;
+        if padding.iter().any(|&byte| byte != 0) {
             return Err(Violation::BadField);
         }
         Ok(())
@@ -201,6 +214,11 @@ pub fn put_varint(out: &mut Vec<u8>, mut value: u32) {
 /// How many bytes [`put_varint`] writes.
 pub fn varint_len(value: usize) -> usize {
     value.max(1).ilog2() as usize / 7 + 1
+}
+
+/// Zeros up to a multiple of `to`.
+pub fn put_padding(out: &mut Vec<u8>, to: usize) {
+    out.resize(out.len().next_multiple_of(to), 0);
 }
 
 /// Length and content.
@@ -230,9 +248,7 @@ pub fn put_text(out: &mut Vec<u8>, text: &str, most: usize) {
         out.extend(text.chars().map(|char| char as u8));
     } else {
         put_varint(out, units * 2 + 1);
-        if out.len() % 2 == 1 {
-            out.push(0);
-        }
+        put_padding(out, 2);
         out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
     }
 }

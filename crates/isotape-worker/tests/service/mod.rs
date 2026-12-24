@@ -48,6 +48,8 @@ pub enum Message {
     Ended(u32, Ended),
     Leaving,
     WornOut,
+    /// The run, and how many bytes of answers its program has taken.
+    Taken(u32, u32),
     Back(u32),
 }
 
@@ -385,9 +387,7 @@ impl Service {
         for name in job.host {
             put_string(&mut body, name);
         }
-        if body.len() % 2 == 1 {
-            body.push(0);
-        }
+        body.resize(body.len().next_multiple_of(8), 0);
         match job.shared_bytes {
             [] => body.extend(model::encode(&job.input, u32::MAX).unwrap()),
             ids => put_shared_bytes(&mut body, ids),
@@ -571,6 +571,12 @@ fn read(kind: u16, id: u32, body: &[u8]) -> Message {
             Message::WornOut
         }
         22 => {
+            let mut reader = Reader(body, 0);
+            let taken = Message::Taken(id, reader.varint());
+            assert_eq!(reader.1, body.len(), "bytes after the end");
+            taken
+        }
+        23 => {
             assert_eq!(body.len(), 0);
             Message::Back(id)
         }

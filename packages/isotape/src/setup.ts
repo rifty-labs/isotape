@@ -115,7 +115,8 @@ export class Setup implements ChildOwner {
 
   /** V8 can also crash over what it cannot keep, and says nothing then. */
   #hint(reason: string): string {
-    if (!reason.startsWith("The worker process ended with signal") || reason.includes("Its last line")) return "";
+    const start = "The worker process ended with signal";
+    if (!reason.startsWith(start) || reason.startsWith(`${start} SIGKILL`) || reason.includes("Its last line")) return "";
     return " V8 may have failed over something the setup left. Leave out parts of the setup to find it.";
   }
 
@@ -136,6 +137,11 @@ export class Setup implements ChildOwner {
               `The setup reached a memory limit: \`limits.heapMiB\` is ${heapMiB}, \`limits.buffersMiB\` is ${buffersMiB}. ` +
                 "Raise the one it needs. If that does not help, it reached a bound that is fixed, such as the 256 MiB " +
                 "V8 may use to work: let the setup do less at once.",
+            ];
+          case "process-memory":
+            return [
+              "The process of the setup held too much memory as a whole, and none of its `limits` is the reason. " +
+                "Let the setup do less at once.",
             ];
           case "cpu":
             return [`The setup reached \`limits.cpuMs\`, which is ${cpuMs}. Raise it, or let the setup do less.`];

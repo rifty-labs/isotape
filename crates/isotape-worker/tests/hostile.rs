@@ -17,9 +17,19 @@ use service::hostile::{
     ARRAY_TOO_LONG, DID_NOT_STOP, FULL_OR_LATE, OUT_OF_MEMORY, STACK_FULL, announce, assert_lost,
     hostile, hostile_job, lost, lost_job,
 };
-use service::{Job, LONG, Message, Model, Outcome, Service, string};
+use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
 
 const SHORT: u32 = 300;
+
+/// [`hostile`] with a limit of processor time, for a test about what the program does before it is stopped, or
+/// where. Wall time goes on while a thread waits for a processor, so on a busy machine it can be over before
+/// the program gets there.
+fn hostile_until_cpu(cpu_ms: u32, source: &str) -> Ended {
+    hostile_job(&Job {
+        cpu_ms,
+        ..Job::script(source)
+    })
+}
 
 // Heap.
 
@@ -136,6 +146,7 @@ fn of_two_lost_programs_the_first_is_the_reason() {
     let mut service = Service::new();
     let second = service.start(&Job {
         host: &["wait"],
+        // Not processor time: the process has 10 seconds from the loss of the first, however busy the machine is.
         wall_ms: 5000,
         ..Job::new(
             "export default async (_, host) => {
@@ -163,12 +174,13 @@ fn compiling_at_the_heap_limit_does_not_end_the_process() {
     let mut service = Service::new();
     for arrays in (196..=218).step_by(2) {
         let job = Job {
-            wall_ms: 500,
+            // Not wall time: on a busy machine that could be over before the heap is full.
+            cpu_ms: 500,
             ..Job::script(&compiles_and_holds(arrays))
         };
         announce(&job);
         let ended = service.run(&job);
-        let limit = matches!(ended.outcome, Outcome::Limit("memory" | "wall"));
+        let limit = matches!(ended.outcome, Outcome::Limit("memory" | "cpu"));
         assert!(limit, "{ended:?}");
     }
     service.close().assert_quiet();
@@ -319,11 +331,12 @@ fn a_program_stops_while_its_modules_are_compiled() {
     ] {
         hostile_job(&Job {
             heap_mib: 1024,
-            wall_ms: SHORT,
+            // Not wall time: on a busy machine that could be over before anything is compiled.
+            cpu_ms: SHORT,
             modules: &modules,
             ..Job::new(code)
         })
-        .assert_limit("wall");
+        .assert_limit("cpu");
     }
 }
 
@@ -394,22 +407,24 @@ fn no_words_of_a_program_end_the_process() {
 fn nothing_beside_a_lost_program_waits_without_an_end() {
     let mut service = Service::new();
     let busy = compiles_and_holds(20);
-    let start = |service: &mut Service, source: &str| {
+    let start = |service: &mut Service, wall_ms, source: &str| {
         service.start(&Job {
             heap_mib: 32,
-            wall_ms: 3000,
+            wall_ms,
             ..Job::script(source)
         })
     };
     for _ in 0..4 {
-        start(&mut service, &busy);
-        start(&mut service, "while (true) new Uint8Array(1 << 20)");
+        start(&mut service, 3000, &busy);
+        start(&mut service, 3000, "while (true) new Uint8Array(1 << 20)");
         start(
             &mut service,
+            3000,
             "let a; while (true) a = { a: [a?.b, 'x'.repeat(100)] }",
         );
     }
-    let lost = start(&mut service, "'a'.repeat(2 ** 28).split('')");
+    // It has to get there, on a busy machine too.
+    let lost = start(&mut service, LONG, "'a'.repeat(2 ** 28).split('')");
     // New isolates, before and after.
     let mut last = 0;
     for _ in 0..100 {
@@ -549,7 +564,8 @@ fn a_tenant_who_fills_the_process_pays_for_it_and_not_the_neighbour() {
             }
             Message::Ended(run, end) => {
                 assert_ne!(run, neighbour);
-                end.assert_limit("memory");
+                // Not `memory`: it has not passed a bound of its own.
+                end.assert_limit("process-memory");
                 waiting.remove(&run);
                 stopped += 1;
             }
@@ -837,12 +853,12 @@ fn a_loop_inside_v8_loses_the_thread_and_nothing_else() {
 /// longer than the grace a stopped program gets.
 #[test]
 fn filling_random_bytes_in_a_loop_can_be_stopped() {
-    let report = hostile(
+    let report = hostile_until_cpu(
         SHORT,
         "const bytes = new Uint8Array(4 << 20);
          while (true) try { crypto.getRandomValues(bytes) } catch {}",
     );
-    report.assert_limit("wall");
+    report.assert_limit("cpu");
 }
 
 /// One array so large that filling it takes longer than the grace.
@@ -850,10 +866,10 @@ fn filling_random_bytes_in_a_loop_can_be_stopped() {
 fn filling_one_huge_array_with_random_bytes_can_be_stopped() {
     hostile_job(&Job {
         buffers_mib: 1024,
-        wall_ms: SHORT,
+        cpu_ms: SHORT,
         ..Job::script("crypto.getRandomValues(new Uint8Array(2 ** 30))")
     })
-    .assert_limit("wall");
+    .assert_limit("cpu");
 }
 
 // Stack.
@@ -1275,18 +1291,19 @@ fn console_stays_within_the_limits() {
 
     // With room for all of it, time is the limit. One such object is shown too soon on a fast machine.
     let many = "console.log(...new Array(50).fill({ a, b: [a, a], c: [a] }))";
-    for (source, limit) in [
-        (format!("{ENDLESS} {many}"), "wall"),
-        ("while (true) console.log({ a: 1 }, ['b'])".into(), "wall"),
-        ("while (true) console.log()".into(), "wall"),
-        ("console.log(1n << (2n ** 27n))".into(), "wall"),
+    for source in [
+        format!("{ENDLESS} {many}"),
+        "while (true) console.log({ a: 1 }, ['b'])".into(),
+        "while (true) console.log()".into(),
+        "console.log(1n << (2n ** 27n))".into(),
     ] {
         let ended = hostile_job(&Job {
-            wall_ms: SHORT,
+            // Not wall time: on a busy machine that could be over before the first line.
+            cpu_ms: SHORT,
             output_bytes: (1 << 29) - 24,
             ..Job::script(&source)
         });
-        ended.assert_limit(limit);
+        ended.assert_limit("cpu");
         if source.contains("1n") {
             // Not the `n` after digits that never came.
             assert_eq!(String::from_utf8_lossy(&ended.stdout), "\n");
@@ -1346,23 +1363,23 @@ fn timers_stay_within_the_limits() {
             "memory",
         ),
         ("while (true) queueMicrotask(() => {})", "memory"),
-        ("(function f() { queueMicrotask(f) })()", "wall"),
+        ("(function f() { queueMicrotask(f) })()", "cpu"),
         (
             "new Promise(() => { for (let i = 0; i < 9999; i++) setInterval(() => {}, 0) })",
-            "wall",
+            "cpu",
         ),
         (
             "while (true) clearInterval(setInterval(() => {}, 0))",
-            "wall",
+            "cpu",
         ),
         (
             "setTimeout(() => {}, { valueOf() { while (true); } })",
-            "wall",
+            "cpu",
         ),
-        ("clearTimeout({ valueOf() { while (true); } })", "wall"),
+        ("clearTimeout({ valueOf() { while (true); } })", "cpu"),
     ] {
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        hostile(wall_ms, source).assert_limit(limit);
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        hostile_until_cpu(cpu_ms, source).assert_limit(limit);
     }
     // The number is asked for while no borrow of ours is open.
     let report = hostile(
@@ -1389,30 +1406,31 @@ fn no_timer_fires_once_the_program_is_stopped() {
         let limit = if source.contains("all.push") {
             "memory"
         } else {
-            "wall"
+            "cpu"
         };
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        let ended = hostile(wall_ms, &format!("{DUE} {source}; new Promise(() => {{}})"));
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        let program = format!("{DUE} {source}; new Promise(() => {{}})");
+        let ended = hostile_until_cpu(cpu_ms, &program);
         ended.assert_limit(limit);
         assert_eq!(String::from_utf8_lossy(&ended.stdout), "", "{source}");
     }
 
     // `console` is silent in a stopped program, so a loop has to tell: a timer that came after the stop
     // would keep the thread, and the process with it.
-    hostile(
+    hostile_until_cpu(
         SHORT,
         "setTimeout(() => { while (true); }, 0); Promise.resolve().then(() => { while (true); });
          new Promise(() => {})",
     )
-    .assert_limit("wall");
+    .assert_limit("cpu");
 
     // Stopped inside the callback of one timer while others are due.
-    let ended = hostile(
+    let ended = hostile_until_cpu(
         SHORT,
         "for (let i = 0; i < 3; i++) setTimeout(() => { console.log(i); while (true); }, 0);
          new Promise(() => {})",
     );
-    ended.assert_limit("wall");
+    ended.assert_limit("cpu");
     assert_eq!(ended.stdout, b"0\n");
 }
 
@@ -1478,16 +1496,16 @@ fn bytes_and_text_stay_within_the_limits() {
         (
             "const bytes = new Uint8Array(4 << 20).fill(255);
              while (true) new TextDecoder().decode(bytes)",
-            "wall",
+            "cpu",
         ),
         (
             "const text = 'é'.repeat(8 << 20), encoder = new TextEncoder(); while (true) encoder.encode(text)",
-            "wall",
+            "cpu",
         ),
-        ("while (true) new TextDecoder()", "wall"),
+        ("while (true) new TextDecoder()", "cpu"),
     ] {
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        hostile(wall_ms, source).assert_limit(limit);
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        hostile_until_cpu(cpu_ms, source).assert_limit(limit);
     }
     hostile(LONG, "new TextEncoder().encode('é'.repeat(40 << 20))")
         .assert_error("RangeError: Array buffer allocation failed");
@@ -1519,15 +1537,15 @@ fn handlers_cannot_keep_a_run_from_its_end() {
     for (source, limit) in [
         (
             "isotape.onUnhandledRejection(() => { while (true); }); Promise.reject(1); 0",
-            "wall",
+            "cpu",
         ),
         (
             "isotape.onUnhandledRejection(() => { Promise.reject(1) }); Promise.reject(1); 0",
-            "wall",
+            "cpu",
         ),
         (
             "const set = () => { isotape.onUnhandledRejection(() => { set(); Promise.reject(1) }) }; set(); Promise.reject(1); 0",
-            "wall",
+            "cpu",
         ),
         (
             "const all = []; isotape.onUnhandledRejection((_, promise) => { all.push(promise, new Array(999)); Promise.reject(1) }); Promise.reject(1); 0",
@@ -1535,11 +1553,11 @@ fn handlers_cannot_keep_a_run_from_its_end() {
         ),
         (
             "isotape.onMissingImport(() => { while (true); }); import('x')",
-            "wall",
+            "cpu",
         ),
     ] {
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        hostile(wall_ms, source).assert_limit(limit);
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        hostile_until_cpu(cpu_ms, source).assert_limit(limit);
     }
     for (source, error) in [
         (
@@ -1615,10 +1633,10 @@ fn a_program_stopped_in_the_text_of_what_it_threw_runs_no_other_job() {
         let limit = if source.contains("all.push") {
             "memory"
         } else {
-            "wall"
+            "cpu"
         };
-        let wall_ms = if limit == "wall" { SHORT } else { LONG };
-        let ended = hostile(wall_ms, source);
+        let cpu_ms = if limit == "cpu" { SHORT } else { LONG };
+        let ended = hostile_until_cpu(cpu_ms, source);
         ended.assert_limit(limit);
         assert_eq!(String::from_utf8_lossy(&ended.stdout), "", "{source}");
     }

@@ -43,9 +43,9 @@ Starter.prototype.start = function (whom, asker) {
       if (name === "stdin") seen.stdin = pipe;
       asker.piped(name, pipe);
     },
-    ended: (code, signal, why) => {
+    ended: (code, signal, why, isUnasked) => {
       seen.exit = { code, signal };
-      asker.ended(code, signal, why);
+      asker.ended(code, signal, why, isUnasked);
     },
     failed: (reason, unavailable) => {
       seen.failure = reason;
@@ -57,6 +57,9 @@ Starter.prototype.start = function (whom, asker) {
   return {
     get pid() {
       return asked.pid;
+    },
+    get startedAt() {
+      return asked.startedAt;
     },
     kill: () => {
       seen.kills++;

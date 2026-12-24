@@ -42,15 +42,16 @@ It travels in one or more **frames**:
   it is `too-large`.
 
 Why `total` in every frame: the service makes room once, within a limit it set itself, and never
-copies to grow. The worker has no such limit for `input`, so it grows with what arrives, to at most
-twice that.
+copies to grow. For messages of several frames the worker makes room for all of it at the
+first one, but for 128 MiB at most; past that the room grows with what arrives, to at most twice that. Memory
+nobody has written to costs next to nothing.
 
 ## Messages
 
 | Kind | To the worker | Id | Body |
 |---|---|---|---|
 | 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 1 |
-| 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; one byte 0 if this offset is odd; the input, a value |
+| 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
 | 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source. Of its output, 1 MiB is sent, the rest dropped as over `outputBytes` |
@@ -67,7 +68,8 @@ twice that.
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; wall and processor time in milliseconds, two doubles; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | |
-| 22 | `back` | run | |
+| 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts |
+| 23 | `back` | run | |
 
 Names, texts and sources are strings as in a value, without a tag. A *code* is `0` for none, `1` and a
 string, or `2` and a double. The outcomes:
@@ -76,7 +78,7 @@ string, or `2` and a double. The outcomes:
 |---|---|---|---|
 | 0 | finished | the result, a value | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
-| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value | both |
+| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
 | 3 | cancelled | | both, after `cancel` |
 | 4 | input too large | nothing of the program ran | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
@@ -85,11 +87,15 @@ string, or `2` and a double. The outcomes:
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
-sends more. Greeting and version keep their place in every future version, so that two releases that
+sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
+and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
 do not fit always say so (`wrong-version`) instead of misreading each other. The
 worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
 If `hello` does not come within about 30 seconds of its start, the
-service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
+does so after about 5 seconds, and the runs go to a process started for them. They do that only if it never said `hello`:
+what comes after that, also `unavailable`, may come from a program that owns the process. Both times count from when the starter
+says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
@@ -109,7 +115,7 @@ lost a program waits with its line and never sends `leaving`. It still ends 10 s
 
 **Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
 it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
-until `ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+until `ended` has arrived and the answers under way to the run are written, and lets runs wait that do not fit. In the worker a share comes back when the isolate
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
@@ -130,7 +136,8 @@ ends the process as soon as nothing is left in it. The worker does not do that i
 way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 For a thread that is lost `back` never comes. Until `back`, or until the process has ended, the service counts the
 program toward `maxRunsPerTenant` of its tenant. A process that says neither `back` nor `leaving` within 10 seconds of
-such an `ended` is killed, and one that says `leaving` 15 seconds after that `ended` at the latest.
+such an `ended` is late. One that says `leaving` is late 10 seconds after that or 15 after the `ended`, whichever comes first. By default the
+service looks once a second. It ends a process that is still late when it looks again, half a second later or more: normally within 2 seconds.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
@@ -182,6 +189,14 @@ are no protection.
 - A message that names an object goes after the one that brought it.
 - `release` goes after every message that names the object.
 
+**Answers wait in the service.** The worker reads on whatever its programs do, and a program that computes takes no
+answers. No limit of the run counts those that wait beside it, and in a shared process they would take the memory of all
+tenants. So the service sends a run no more answers while 4 MiB of them were sent and not `taken`; the last one may go
+beyond. The rest wait in the order the host functions finished, and a call whose answer waits is still in flight. The
+worker says `taken` once a program was given 2 MiB, so a run whose answers have less than that in all never causes this message. What it has not
+said is always less than the window: the next answer never waits for a word that does not come. The window is each run's
+own, and nobody else waits for it. When the run is cancelled or has ended, what waits is dropped.
+
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
 Node holds less than its high-water mark: 64 KiB, unless your service sets another default for all streams.
 What waits before that can still be overtaken.
@@ -192,9 +207,9 @@ What each side holds the other to, before it acts on a message:
 |---|---|
 | `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole; for `back`, of none whose thread went on |
 | `unknown-call` | the run was not given that function |
-| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads cannot pile up |
+| `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` of the same run, and either in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -223,8 +238,8 @@ Why like this:
 - **A text is a message of its own**, not a part of the first `start` that needs it. Otherwise all other
   runs of the same code would wait until the large input behind it had arrived.
 - **The input is written at the call of `run`**, when no process is known yet, and later put behind the
-  rest of `start` without a copy. That is what the even offset is for: its wide strings are aligned in
-  either place.
+  rest of `start` without a copy. That is what the offset, a multiple of 8, is for: its wide strings and long
+  bytes are aligned in either place.
 - **The end carries output and times**, so that a run without host calls is one message there and one
   back.
 - **An answer that cannot be sent becomes `failed`**: the program must not learn what your function
@@ -236,8 +251,8 @@ The service does not start workers itself. `isotape-worker start <program>` does
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
 give another one. They alone also say `start <program> <MiB> <file>`, which stands in for half of the machine's memory
-and for the system's level, see "Memory" below; the file may be left out. MiB that are no number end the starter with a
-line that says so, and so do any on Linux.
+and for the system's level, see "Memory on Linux" and "on macOS" below; the file may be left out. MiB that are no number end the starter with a
+line that says so.
 
 **Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
 service counts the numbers up and uses none again.
@@ -265,10 +280,44 @@ with all workers. So the service opens a file there for each of the three pipes 
 tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
-`"memory":bytes` too if the starter killed the worker for having that much. If macOS does not say what a worker has, the
-starter ends with an error, and its workers with it.
+`"memory":bytes` too if the starter killed the worker for having that much, and on Linux `"unasked":true` if the worker was
+killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
+order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
+whether the worker is ending already (`PF_EXITING` in `/proc/<pid>/stat`), and does not take that for its own doing.
 
-**Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
+`{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
+same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
+group, or it is one of cgroups v1, and goes by the machine. They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
+Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
+
+**Memory on Linux.** Two things, because each has gaps that the other covers:
+
+- *The kernel ends workers first.* It ends some process when no memory is left, and adds `oom_score_adj` to what each has, in
+  thousandths of all memory there is: with 1000 a worker comes before every process that has 0 or less, whatever that holds, and the largest
+  worker before the others. A service with a number above 0 comes first if it has more than the worker by `1000 - number` thousandths, so the
+  starter tells the service of one above 500 (`service`). A worker cannot write that
+  itself, because the filter of the starter, which it inherits, refuses to open a file for writing. So the starter opens its own
+  `/proc/self/oom_score_adj` before it locks itself, writes 1000 there before each start, and what it had before when the worker
+  is a program. The worker inherits the number. To change it takes a file opened for writing, which its lock refuses. While a
+  start lasts the starter has 1000 too. All workers end with it if the kernel picks it then, but it does only if no worker is larger. Starts
+  come one after the other. If the second write fails the starter keeps 1000 until a next start, and says `end-first`. The
+  number helps also against memory that no number of a process shows, and that the kernel counts for nobody when it chooses: in a container
+  with 256 MiB a child filled a file in memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
+  It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
+  the one that is ending. Only a group of their own for the workers would rule that out (#183).
+- *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. If the first thread
+  of a worker has ended, that file says nothing of memory, and the starter takes the one of another thread. It adds `RssAnon`,
+  `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
+  is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files
+  it keeps at hand, is less than an eighth. It asks for that only if it has found one with so much. This helps where the kernel ends a
+  whole container (`memory.oom.group`) or first moves everything to swap. `VmPTE` counts because one byte read in each 2 MiB fills the
+  tables and no other number. While the service stands still and has not read what the starter said about many starts, the starter
+  waits for it and does not look, as on macOS. `RssShmem` does not count: 8 runs that read the same 64 MiB of shared bytes have 512 MiB there.
+
+A limit set ahead does not do: a worker has 74 GiB of addresses before its first run, so `RLIMIT_AS` would bound
+nothing, and `RLIMIT_DATA` counts neither shared memory nor what was made inaccessible.
+
+**Memory on macOS.** The starter asks the system every 250 ms while there are workers what each one holds
 (`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
 system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
 one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
@@ -281,7 +330,6 @@ the moment: one it made inaccessible (`mprotect`), mapped again and did not touc
 All of them come back whole, so code that has broken out of V8 can hide memory in this way (#101). While the service
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
-On Linux nobody looks yet: `starter/linux.rs` of `isotape-worker` is the place for it (#89).
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
 parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
@@ -343,7 +391,7 @@ One tag byte, then the content. The kinds are the table "Values" in [api.md](api
 | 6 | bigint | varint `words × 2 + negative`, then the magnitude in 8-byte words, lowest first. At most 2²⁴ words |
 | 7 | string | string, see below |
 | 8 | `Date` | double: whole milliseconds within ±8.64 × 10¹⁵, not `-0`, or NaN |
-| 9 | `Uint8Array` | varint length, the bytes |
+| 9 | `Uint8Array` | varint length, the bytes. If there are 65,536 or more, 0 to 7 bytes 0 come before them, up to an offset in the body that is a multiple of 8 |
 | 10 | array | varint count, the elements |
 | 11 | object | varint count, then for each entry the key (a string without tag, at most 16,383 units) and the value |
 | 12 | shared bytes | varint id. Only to the worker |
@@ -411,6 +459,9 @@ Why like this:
   converted, and lone surrogates survive.
 - **The padding byte** puts UTF-16 where a 2-byte read is aligned. V8 and Node take it from there
   without a copy in between when the body itself starts at an even address.
+- **Long bytes at a multiple of 8.** There an `ArrayBuffer` can lie in the message itself: a program may see it as
+  numbers of 8 bytes, and `Atomics` needs them aligned. Shorter ones are cheap to copy, and
+  small messages do not grow.
 - **Count in front**, not an end mark: V8 knows it before the first element.
 
 ## Copies
@@ -418,20 +469,28 @@ Why like this:
 | | Writing | Reading |
 |---|---|---|
 | Service | value → message, once, and growth. Cutting copies nothing | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
-| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body has several frames. Then body → V8's heap, once. Shared bytes: below |
+| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body is over 128 MiB. Then body → V8's heap, once, but for long bytes and shared bytes: below |
 
 On top of that:
 
 - **Growth.** A buffer that is too small is replaced by one twice as large, and what is in it copied: less
-  than twice the message's length in all. In the service it starts with 64 KiB; in the worker the core can
+  than twice the message's length in all. What costs is less the copy than the new memory it goes to, which the
+  system hands out page by page. In the service it starts with 64 KiB; in the worker the core can
   give one that has room. In the service a small message is copied once more when it begins in a slab and
   does not fit into the rest of it.
 - **The worker reads the pipe through a buffer of 16 KiB.** What it asks of the pipe in smaller pieces is
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
+- **Long bytes stay in the body.** A `Uint8Array` of 64 KiB or more is given to the program where it lies, if the rest
+  of the message is at most a sixteenth of it, and is the program's to write to. The whole message stays in memory as
+  long as the array does; without that condition a program could keep far more than `buffersMiB` counts for it. If
+  the condition does not hold, it is copied like any other. For the room in the limit V8 is asked for a buffer of the
+  same length, which goes back at once and is never written to: so V8 collects garbage and refuses as for a copy.
 - **A call that has to wait** for `hostCalls` or `valueBytes` is copied twice more: as a message onto the
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
 - **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
   that goes along. Both only up to 4096 bytes.
+- **An answer that waits in the service** is copied once more if the buffer it was written into is more than an eighth
+  longer: a small one, which shares its buffer with others, and a large one whose buffer grew beyond it.
 - **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
@@ -453,7 +512,7 @@ writing a value, a `call` or an `ended` into a buffer with room allocates nothin
 32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
-A run without host calls is one message each way, a host call one each way. A call whose run has ended gets no answer.
+A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.
 A tenant's first run of a text in a process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
@@ -501,6 +560,9 @@ cargo fuzz run -s none frames -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none message -- -runs=100000000 -max_len=4096
 cargo fuzz run -s none session -- -runs=100000000 -max_len=4096
 ```
+
+A `Uint8Array` is padded from 64 KiB on, which is more than these inputs have, so of the padding they only reach the
+errors. Whole and damaged ones go through both languages in `tests/differential.rs`.
 
 `-s none` lets it build with the stable compiler. The crate has no `unsafe` code for a sanitizer to
 look into.

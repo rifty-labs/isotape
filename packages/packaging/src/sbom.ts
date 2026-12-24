@@ -4,17 +4,23 @@ import { dirname, join } from "node:path";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { cratesInside, readV8Notices } from "./licences.ts";
 
-/** From V8's own `v8-version.h`. The number of the crate is another one. */
+/** As V8 says it, from its own `v8-version.h`: without a last number of 0. The number of the crate is another one. */
 export function versionOfV8(header: string): string {
   const parts = ["V8_MAJOR_VERSION", "V8_MINOR_VERSION", "V8_BUILD_NUMBER", "V8_PATCH_LEVEL"].map((name) => {
     const part = new RegExp(`#define ${name} (\\d+)`).exec(header)?.[1];
     if (part === undefined) throw new Error(`v8-version.h has no ${name}`);
     return part;
   });
+  if (parts[3] === "0") parts.pop();
   return parts.join(".");
 }
 
-export function sbom(system: string, version: string): object {
+interface Sbom {
+  readonly components: readonly { readonly name: string; readonly version?: string }[];
+  readonly [field: string]: unknown;
+}
+
+export function sbom(system: string, version: string): Sbom {
   const crates = cratesInside(system);
   const v8 = crates.find(({ name }) => name === "v8")!;
   const number = versionOfV8(readFileSync(join(dirname(v8.manifest_path), "v8/include/v8-version.h"), "utf8"));

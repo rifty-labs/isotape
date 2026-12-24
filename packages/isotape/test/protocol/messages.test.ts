@@ -8,6 +8,7 @@ import {
   readEnded,
   readHello,
   readLeaving,
+  readTaken,
   readUnavailable,
   writeAnswer,
   writeHello,
@@ -36,6 +37,8 @@ function read(kind: number, bytes: Buffer): unknown {
     case Kind.wornOut:
     case Kind.back:
       return readLeaving(bytes);
+    case Kind.taken:
+      return { bytes: readTaken(bytes) };
     case Kind.unavailable:
       return readUnavailable(bytes);
     case Kind.call:

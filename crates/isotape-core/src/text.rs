@@ -63,6 +63,28 @@ impl Text {
     }
 }
 
+/// Copies the text, so that it keeps no message.
+///
+/// ```
+/// use isotape_core::Text;
+/// use isotape_protocol::Str;
+///
+/// assert_eq!(Text::from(Str::OneByte(b"a.js")).to_string(), "a.js");
+/// ```
+impl From<Str<'_>> for Text {
+    fn from(text: Str<'_>) -> Self {
+        let (bytes, two_byte) = match text {
+            Str::OneByte(bytes) => (bytes, false),
+            Str::TwoByte(bytes) => (bytes, true),
+        };
+        Self {
+            place: 0..bytes.len(),
+            bytes: Arc::new(bytes.to_vec()),
+            two_byte,
+        }
+    }
+}
+
 impl From<&str> for Text {
     fn from(text: &str) -> Self {
         let latin1: Option<Vec<u8>> = text

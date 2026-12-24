@@ -21,7 +21,8 @@ export const Kind = {
   ended: 19,
   leaving: 20,
   wornOut: 21,
-  back: 22,
+  taken: 22,
+  back: 23,
 } as const;
 
 /** Raised with every change of the format; both sides must have the same. */
@@ -37,6 +38,20 @@ export const MAX_ERROR_TEXT = 8192;
 export const ENDED_ROOM = 4 * (MAX_ERROR_TEXT * 2 + 8) + 64;
 /** The most a `Call` holds beside the value. */
 export const CALL_ROOM = 10;
+
+/** The most a `taken` holds. */
+export const TAKEN_ROOM = 5;
+
+/**
+ * A run gets no more answers while so many bytes of them are on their way to its worker or wait there: a program that
+ * computes takes none, and no limit of the run counts them.
+ */
+export const ANSWER_WINDOW = 4 * 1024 * 1024;
+/**
+ * The least a worker says at once that a program has taken. It must be less than the window: what is not said yet
+ * would hold up the next answer for ever.
+ */
+export const TAKEN_STEP = ANSWER_WINDOW / 2;
 
 export interface SetupLimits {
   readonly heapMiB: number;
@@ -89,7 +104,7 @@ export interface ProgramError {
   readonly code?: string | number;
 }
 
-const limitNames = ["memory", "cpu", "wall", "value"] as const;
+const limitNames = ["memory", "cpu", "wall", "value", "process-memory"] as const;
 
 export type Outcome =
   | { readonly type: "ok"; readonly value: unknown }
@@ -162,7 +177,7 @@ export function writeStart(writer: Writer, start: Start): void {
   }
   writer.varint(start.host.length);
   for (const name of start.host) writer.string(name);
-  writer.even();
+  writer.align();
 }
 
 function writeSetupLimits(writer: Writer, limits: SetupLimits): void {
@@ -215,6 +230,16 @@ export function readUnavailable(body: Buffer): Unavailable {
 /** `leaving` or `worn-out`. */
 export function readLeaving(body: Buffer): void {
   new Reader(body).end();
+}
+
+/** How many bytes of answers the program has taken since the last time. */
+export function readTaken(body: Buffer): number {
+  const reader = new Reader(body);
+  const bytes = reader.varint();
+  reader.end();
+  // Less would let a worker keep the service busy with nothing.
+  if (bytes < TAKEN_STEP) throw new ProtocolError("bad-field");
+  return bytes;
 }
 
 export function readCall(body: Buffer, valueBytes: number): Call {

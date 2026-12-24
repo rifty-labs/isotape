@@ -6,7 +6,7 @@
 #[cfg_attr(not(target_os = "macos"), path = "starter/linux.rs")]
 mod system;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -41,13 +41,14 @@ const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 pub fn start(program: OsString, for_tests: &[&str]) -> ! {
     let most_memory = match for_tests.first() {
         None => system::most_memory(),
-        Some(_) if system::most_memory().is_none() => {
-            end("nobody looks at the memory of workers on this system yet")
-        }
         Some(text) => match text.parse::<u32>() {
-            Ok(mib) => Some(u64::from(mib) << 20),
+            Ok(mib) => Ok(u64::from(mib) << 20),
             Err(_) => end(&format!("{} is no number of MiB", plain(text))),
         },
+    };
+    let sees_limits = match for_tests.first() {
+        None => system::sees_limits(),
+        Some(_) => Ok(()),
     };
     // SAFETY: the service gives descriptors 0 and 3 to this process for this, and nothing else here uses them.
     let (orders, service) = unsafe { (File::from_raw_fd(0), UnixStream::from_raw_fd(3)) };
@@ -74,6 +75,7 @@ pub fn start(program: OsString, for_tests: &[&str]) -> ! {
     ];
     // SAFETY: this process uses no other descriptors.
     let closed = unsafe { close_inherited(&keep) };
+    let first_to_end = system::FirstToEnd::new();
     // SAFETY: this process has one thread, and uses no environment.
     if let Err(unavailable) = closed.and_then(|closed| unsafe { lock_starter(closed) }) {
         let why = unavailable.to_string();
@@ -84,19 +86,11 @@ pub fn start(program: OsString, for_tests: &[&str]) -> ! {
         );
         end(&why);
     }
-    let mut starter = Starter {
-        program,
-        service,
-        workers: HashMap::new(),
-        most_memory,
-        level: for_tests.get(1).map(PathBuf::from),
-        looked: Instant::now(),
-        out_of_control: HashMap::new(),
-        under_way: VecDeque::new(),
-        killed: Vec::new(),
-        answers: Vec::new(),
-    };
-    match starter.work(orders, ended) {
+    let mut starter = Starter::new(program, service, for_tests.get(1).map(PathBuf::from));
+    let worked = starter
+        .bound(first_to_end, most_memory, sees_limits)
+        .and_then(|()| starter.work(orders, ended));
+    match worked {
         Ok(()) => {
             starter.kill_all();
             exit(0)
@@ -116,7 +110,9 @@ struct Starter {
     service: UnixStream,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
     workers: HashMap<u32, Child>,
-    /// The most bytes a worker may have while the machine is short of memory. None if nobody looks.
+    /// Has the kernel end workers before all others when no memory is left. None if that cannot be.
+    first_to_end: Option<system::FirstToEnd>,
+    /// The most bytes a worker may have while the machine is short of memory. None as long as the system has not said.
     most_memory: Option<u64>,
     /// What says whether it is, if not the system.
     level: Option<PathBuf>,
@@ -124,6 +120,11 @@ struct Starter {
     looked: Instant,
     /// Those killed for that, and the bytes they had.
     out_of_control: HashMap<u32, u64>,
+    /// Those that this process killed for any reason, and that were not ending already. If another one ends like that,
+    /// somebody else did it.
+    killed_here: HashSet<u32>,
+    /// The gaps that the service has heard of.
+    told: HashSet<&'static str>,
     /// Ends of pipes, and whose, until the service says that it has them. macOS has lost some that were closed on
     /// their way (<https://crbug.com/298276>).
     under_way: VecDeque<(u32, OwnedFd)>,
@@ -135,6 +136,68 @@ struct Starter {
 }
 
 impl Starter {
+    fn new(program: OsString, service: UnixStream, level: Option<PathBuf>) -> Self {
+        Self {
+            program,
+            service,
+            workers: HashMap::new(),
+            first_to_end: None,
+            most_memory: None,
+            level,
+            looked: Instant::now(),
+            out_of_control: HashMap::new(),
+            killed_here: HashSet::new(),
+            told: HashSet::new(),
+            under_way: VecDeque::new(),
+            killed: Vec::new(),
+            answers: Vec::new(),
+        }
+    }
+
+    /// What keeps workers from taking all memory.
+    fn bound(
+        &mut self,
+        first_to_end: io::Result<system::FirstToEnd>,
+        most_memory: io::Result<u64>,
+        sees_limits: io::Result<()>,
+    ) -> Result<(), String> {
+        match first_to_end {
+            Ok(first_to_end) => {
+                if let Err(why) = first_to_end.is_before_service() {
+                    self.tell_gap("service", &why)?;
+                }
+                self.first_to_end = Some(first_to_end);
+            }
+            Err(error) => self.tell_gap("end-first", &error)?,
+        }
+        if let Err(why) = sees_limits {
+            self.tell_gap("limit", &why)?;
+        }
+        match most_memory {
+            Ok(bytes) => self.most_memory = Some(bytes),
+            Err(error) => self.cannot_look(&error)?,
+        }
+        Ok(())
+    }
+
+    /// The next look may succeed.
+    fn cannot_look(&mut self, error: &io::Error) -> Result<(), String> {
+        if system::HAS_ANOTHER_BOUND {
+            return self.tell_gap("look", error);
+        }
+        // Workers would have no bound at all.
+        Err(format!("the system does not say {error}"))
+    }
+
+    /// Workers go on, and the service says so where an operator sees it. Once: it can happen at every look and every start.
+    fn tell_gap(&mut self, gap: &'static str, error: &io::Error) -> Result<(), String> {
+        if !self.told.insert(gap) {
+            return Ok(());
+        }
+        let why = error.to_string();
+        self.tell(&format!(r#"{{"gap":"{gap}","why":"{}"}}"#, plain(&why)))
+    }
+
     /// Returns when the service has closed the orders, or the socket: it closes both when it ends, one after the other. On
     /// macOS a closed socket is an error, see `CLOSED`.
     fn work(&mut self, mut orders: File, mut ended: UnixStream) -> Result<(), String> {
@@ -182,15 +245,25 @@ impl Starter {
 
     /// When the memory of the workers is looked at next. None if there is nothing to look at.
     fn looks_again_in(&self) -> Option<Duration> {
-        let looks = self.most_memory.is_some() && !self.workers.is_empty();
-        looks.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
+        (!self.workers.is_empty()).then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
     }
 
     /// Kills those that have too much while the machine is short of memory. This is for one that a program has taken over,
-    /// so that it cannot take the machine down. Much alone is no reason: the system counts shared bytes again for each run
-    /// that reads them, so honest programs can seem to have more than there is.
+    /// so that it cannot take the machine down. Much alone is no reason: honest programs may need that much together, and
+    /// macOS counts shared bytes again for each run that reads them.
     fn look_at_memory(&mut self) -> Result<(), String> {
         self.looked = Instant::now();
+        match self.end_those_with_too_much() {
+            Ok(()) => Ok(()),
+            Err(error) => self.cannot_look(&error),
+        }
+    }
+
+    fn end_those_with_too_much(&mut self) -> io::Result<()> {
+        let most = match self.most_memory {
+            Some(most) => most,
+            None => *self.most_memory.insert(system::most_memory()?),
+        };
         for (&number, worker) in &mut self.workers {
             if self.out_of_control.contains_key(&number) {
                 continue;
@@ -199,21 +272,21 @@ impl Starter {
                 Ok(bytes) => bytes,
                 // It is about to end.
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
-                // Or it would have no bound, and nobody would hear of it.
                 Err(error) => {
-                    return Err(format!(
-                        "the system does not say how much memory a worker has: {error}"
-                    ));
+                    return Err(io::Error::other(format!(
+                        "how much memory a worker has: {error}"
+                    )));
                 }
             };
-            if self.most_memory.is_none_or(|most| bytes <= most) {
+            if bytes <= most {
                 continue;
             }
             let is_short = system::is_short_of_memory(self.level.as_deref()).map_err(|error| {
-                format!("the system does not say whether it is short of memory: {error}")
+                io::Error::other(format!("whether it is short of memory: {error}"))
             })?;
             if is_short {
                 kill(worker);
+                self.killed_here.insert(number);
                 self.out_of_control.insert(number, bytes);
             }
         }
@@ -223,9 +296,7 @@ impl Starter {
     fn obey(&mut self, what: u32, number: u32) -> Result<(), String> {
         if what == KILL {
             // It may have ended meanwhile, and the service hears of that.
-            if let Some(worker) = self.workers.get_mut(&number) {
-                kill(worker);
-            }
+            self.kill(number);
             self.killed.push(number);
             return self.tell_killed();
         }
@@ -235,7 +306,15 @@ impl Starter {
         if self.workers.contains_key(&number) {
             return Err(format!("worker {number} was started already"));
         }
-        match self.spawn(options) {
+        let first = self.first_to_end.as_ref();
+        let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
+        let spawned = self.spawn(options);
+        let ended = first.map_or(Ok(()), system::FirstToEnd::end);
+        // If the second failed, the starter stands among the first until a next start: it is smaller than any worker.
+        if let Err(error) = begun.and(ended) {
+            self.tell_gap("end-first", &error)?;
+        }
+        match spawned {
             Ok((worker, ends)) => {
                 let mut message = format!(r#"{{"started":{number},"pid":{}}}"#, worker.id());
                 message.push('\n');
@@ -250,7 +329,7 @@ impl Starter {
                         // The processes of this user together have too many on the way. Nothing was sent, and
                         // that is no reason to end the others. As in `hear`, the service sees that a pipe is missing.
                         Err(error) if error.raw_os_error() == Some(libc::ETOOMANYREFS) => {
-                            self.workers.get_mut(&number).map(kill);
+                            self.kill(number);
                             let started = message[..before].trim_end();
                             return if started.is_empty() {
                                 Ok(())
@@ -322,12 +401,17 @@ impl Starter {
             let (code, signal) = (or_null(status.code()), or_null(status.signal()));
             // One that had ended by itself before it was killed did not end for that.
             let was_killed = status.signal() == Some(libc::SIGKILL);
-            let memory = match self.out_of_control.remove(&number) {
+            let was_killed_here = self.killed_here.remove(&number);
+            let more = match self.out_of_control.remove(&number) {
                 Some(bytes) if was_killed => format!(r#","memory":{bytes}"#),
+                // On a Mac that would tell nobody anything: the system ends other programs first there.
+                None if cfg!(target_os = "linux") && was_killed && !was_killed_here => {
+                    r#","unasked":true"#.into()
+                }
                 _ => String::new(),
             };
             self.tell(&format!(
-                r#"{{"ended":{number},"code":{code},"signal":{signal}{memory}}}"#
+                r#"{{"ended":{number},"code":{code},"signal":{signal}{more}}}"#
             ))?;
         }
         Ok(())
@@ -371,8 +455,8 @@ impl Starter {
                 return Err("this Node has a descriptor that nobody sent".into());
             };
             // Without its pipe the worker is of no use. The service sees that one is missing when it ends.
-            if !has_it && let Some(worker) = self.workers.get_mut(&number) {
-                kill(worker);
+            if !has_it {
+                self.kill(number);
             }
         }
         Ok(true)
@@ -380,6 +464,16 @@ impl Starter {
 
     fn tell(&self, message: &str) -> Result<(), String> {
         send(&self.service, message, None).map_err(|error| cannot_tell(&error))
+    }
+
+    fn kill(&mut self, number: u32) {
+        if let Some(worker) = self.workers.get_mut(&number) {
+            // The service gives the order also when it sees a pipe close, which the end of a worker does.
+            if !system::is_ending(worker.id()) {
+                self.killed_here.insert(number);
+            }
+            kill(worker);
+        }
     }
 
     fn kill_all(&mut self) {
@@ -554,4 +648,28 @@ fn plain(text: &str) -> String {
     text.chars()
         .map(|char| if is_plain(char) { char } else { ' ' })
         .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_system_did_not_say_at_the_beginning_is_asked_again() {
+        let (service, _hears) = UnixStream::pair().unwrap();
+        let mut starter = Starter::new("/bin/cat".into(), service, None);
+        let not_now = || io::Error::other("not now");
+        starter
+            .bound(Err(not_now()), Err(not_now()), Ok(()))
+            .unwrap();
+        assert!(starter.told.contains("look"));
+        assert!(starter.looks_again_in().is_none(), "there is no worker");
+        let worker = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
+        starter.workers.insert(1, worker.unwrap());
+        assert!(starter.looks_again_in().is_some());
+        starter.look_at_memory().unwrap();
+        assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
+        starter.kill_all();
+        starter.workers.remove(&1).unwrap().wait().unwrap();
+    }
 }

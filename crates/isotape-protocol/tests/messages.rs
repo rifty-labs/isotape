@@ -10,7 +10,7 @@ use common::{
 use isotape_protocol::{
     Answer, Code, EncodeError, Ended, ErrorText, Header, Kind, Limit, Outcome, Session,
     SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames, write_call, write_hello,
-    write_unavailable,
+    write_taken, write_unavailable,
 };
 use serde_json::{Value as Json, json};
 use vectors::{hex, list, model, vectors};
@@ -193,6 +193,7 @@ fn write(message: &Json) -> Vec<u8> {
                         "memory" => Limit::Memory,
                         "cpu" => Limit::Cpu,
                         "wall" => Limit::Wall,
+                        "process-memory" => Limit::ProcessMemory,
                         _ => Limit::Value,
                     }),
                 ),
@@ -234,6 +235,11 @@ fn write(message: &Json) -> Vec<u8> {
             body
         }
         "leaving" | "worn-out" | "back" => Vec::new(),
+        "taken" => {
+            let mut body = Vec::new();
+            write_taken(&mut body, u32(&message["bytes"]));
+            body
+        }
         other => panic!("{other} does not go to the service"),
     }
 }
@@ -265,6 +271,22 @@ fn arguments_and_results_keep_to_their_limit() {
     assert_eq!((call(40), ok(40)), (Ok(40), Ok(())));
     assert_eq!(call(39), Err(EncodeError::TooLarge));
     assert_eq!(ok(39), Err(EncodeError::TooLarge));
+}
+
+/// The two flags exclude each other, so the number is left out.
+#[test]
+fn an_end_whose_thread_goes_on_says_no_number_of_calls() {
+    let body = |calls| {
+        let usage = Usage {
+            wall_ms: 2.5,
+            cpu_ms: 1.0,
+        };
+        let mut body = Vec::new();
+        let ended = Ended::other(&mut body, Outcome::Cancelled).staying();
+        ended.calls_not_sent(calls).finish(b"", b"", false, usage);
+        body
+    };
+    assert_eq!(body(3), body(0));
 }
 
 #[test]

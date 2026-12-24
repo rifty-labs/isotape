@@ -37,3 +37,14 @@ test("the oldest Node is the one CI runs and the documents name", () => {
   }
   for (const file of ["README.md", "docs/api.md", "packages/packaging/clean/run.sh"]) assert.ok(read(file).includes(oldest), file);
 });
+
+test("CI tests the old C library in the image that the packages are built in", () => {
+  const job = /^  old-c-library:\n(?:(?: {3,}.*)?\n)*/m.exec(read(".github/workflows/ci.yml"))?.[0] ?? "";
+  const build = read("packages/packaging/linux/build.sh");
+  // Lines that set it, and not comments. Each has one, and gives it to Docker.
+  const images = [...job.matchAll(/^ +IMAGE: (.+)$/gm), ...build.matchAll(/^IMAGE=(.+)$/gm)].map(([, image]) => image!);
+  assert.equal(images.length, 2);
+  assert.match(images[0]!, /@sha256:[0-9a-f]{64}$/);
+  assert.equal(images[0], images[1]);
+  for (const text of [job, build]) assert.match(text, /docker run (?:.*\\\n)+ +"\$IMAGE" /);
+});

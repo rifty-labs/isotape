@@ -155,26 +155,28 @@ impl Snapshot {
                     Limits::MAX_HEAP_BYTES / MIB
                 ));
             }
-            let empty = Program::new("export default 0")
-                .snapshot(self)
-                .limits(limits);
-            let (says_end, end) = mpsc::channel();
-            run::start(empty, Proof(says_end)).map_err(|error| error.to_string())?;
-            let ended = end.recv().expect("a run says how it ended");
-            match ended[..] {
+            match self.run_empty(limits)?[..] {
                 // A value.
                 [0, ..] => {
-                    // Until its thread is done with it the run has a clone.
-                    let _ = end.recv();
                     self.set_needs(needs);
                     return Ok(());
                 }
-                // The limit `memory`, or no room for the input. V8 may have lost the thread over it: then
-                // the next one does not begin.
+                // The limit `memory`, or no room for the input.
                 [2, 0, ..] | [4, ..] => needs.heap_bytes += needs.heap_bytes / 16,
-                _ => return Err("An empty program does not run from what the setup left.".into()),
+                _ => return Err(DOES_NOT_RUN.into()),
             }
         }
+    }
+
+    /// The message `ended` of an empty program that starts from the state. Nothing of its run is left then, so
+    /// it has no clone of this any more.
+    fn run_empty(&self, limits: Limits) -> Result<Vec<u8>, String> {
+        let empty = Program::new("export default 0")
+            .snapshot(self)
+            .limits(limits);
+        let (says, said) = mpsc::channel();
+        run::start(empty, Proof(says)).map_err(|error| error.to_string())?;
+        end_of(&said).ok_or_else(|| DOES_NOT_RUN.into())
     }
 
     /// Starts from the state once, as a run does, and measures it.
@@ -289,19 +291,43 @@ fn build(names: &[&str], flags: &[&str]) -> [u8; 16] {
     mark
 }
 
-/// The empty program calls nothing; only its end is of interest.
-struct Proof(mpsc::Sender<Vec<u8>>);
+const DOES_NOT_RUN: &str = "An empty program does not run from what the setup left.";
+
+/// Of a run whose outlet is a [`Proof`], when its thread is done with it: that says the end first, and takes
+/// down the isolate after that. `None` if V8 lost the thread. That one keeps what it has for good, and no other
+/// run begins.
+fn end_of(said: &mpsc::Receiver<Said>) -> Option<Vec<u8>> {
+    let mut end = None;
+    // Until the outlet is gone, which goes last.
+    for said in said {
+        match said {
+            Said::Ended(body) => end = Some(body),
+            Said::Leaving => return None,
+        }
+    }
+    Some(end.expect("a run says how it ended"))
+}
+
+enum Said {
+    Ended(Vec<u8>),
+    Leaving,
+}
+
+/// The empty program calls nothing; only its end is of interest, and whether its thread comes back.
+struct Proof(mpsc::Sender<Said>);
 
 impl Outlet for Proof {
     fn call(&self, _: u32, _: &mut Vec<u8>) {}
 
-    fn leaving(&self, _: Lost) {}
+    fn leaving(&self, _: Lost) {
+        // If nobody waits any more there is nobody to tell.
+        let _ = self.0.send(Said::Leaving);
+    }
 
     fn worn_out(&self) {}
 
     fn ended(&self, body: Vec<u8>) {
-        // If nobody waits any more there is nobody to tell.
-        let _ = self.0.send(body);
+        let _ = self.0.send(Said::Ended(body));
     }
 
     fn broken(&self, violation: Violation) -> ! {
@@ -327,14 +353,20 @@ mod tests {
         assert_ne!(super::build(&ours, &V8_FLAGS[1..]), build(&ours));
     }
 
-    /// The first guess is enough for every state tried, so this test makes it smaller. The state is
-    /// large enough that V8 stops the run, as in earnest, and not the process.
-    #[test]
-    fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
-        let (says_end, end) = mpsc::channel();
+    /// Large enough that V8 stops a run that has too little heap for it, as in earnest, and not the process.
+    fn large() -> Snapshot {
+        let (says, said) = mpsc::channel();
         let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
-        crate::prepare(crate::Setup::new(source), Proof(says_end)).unwrap();
-        let ended = end.recv().unwrap();
+        let limits = Limits {
+            wall_time: Duration::MAX,
+            cpu_time: Duration::MAX,
+            ..Limits::default()
+        };
+        crate::prepare(crate::Setup::new(source).limits(limits), Proof(says)).unwrap();
+        // Not `end_of`: the isolate of a setup that failed stays, and its outlet with it.
+        let Ok(Said::Ended(ended)) = said.recv() else {
+            panic!("a setup says how it ended");
+        };
         // The outcome, the length of the state as a varint, and the state.
         assert_eq!(ended[0], 6);
         // Room was made for all of it at once: growth would copy the state once more.
@@ -344,11 +376,54 @@ mod tests {
             (ended[1..at].iter().rev()).fold(0, |n, byte| n << 7 | usize::from(byte & 0x7f));
         let state = Arc::new(ended[at..at + length].to_vec());
         // SAFETY: this process has just stored it.
-        let mut snapshot = unsafe { Snapshot::from_state(state) }.unwrap();
+        unsafe { Snapshot::from_state(state) }.unwrap()
+    }
+
+    /// The first guess is enough for every state tried, so this test makes it smaller.
+    #[test]
+    fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
+        let mut snapshot = large();
         let mut needs = snapshot.needs();
         needs.heap_bytes -= 2 * START_ROOM;
         snapshot.set_needs(needs);
         snapshot.prove_needs().unwrap();
         assert!(snapshot.needs().heap_bytes > needs.heap_bytes);
+    }
+
+    /// The needs are written into the state when a run has shown what they are. Runs that a limit ended came before
+    /// it, and their threads take down their isolates after they have said the end.
+    #[test]
+    fn a_run_that_was_too_small_has_let_go_of_the_state_when_its_end_is_known() {
+        let mut snapshot = large();
+        let mut needs = snapshot.needs();
+        needs.heap_bytes -= 2 * START_ROOM;
+        snapshot.set_needs(needs);
+        let least = needs.least_limits();
+        let limits = Limits {
+            heap_bytes: least.heap_mib as usize * MIB,
+            array_buffer_bytes: least.buffers_mib as usize * MIB,
+            ..Limits::default()
+        };
+        let ended = snapshot.run_empty(limits).unwrap();
+        assert!(matches!(ended[..], [2, 0, ..] | [4, ..]), "{ended:?}");
+        assert!(Arc::get_mut(&mut snapshot.state).is_some());
+    }
+
+    /// Its thread never lets go of the outlet, so whoever waits for that waits for ever.
+    #[test]
+    fn nobody_waits_for_the_thread_of_a_run_that_is_lost() {
+        for is_lost_first in [true, false] {
+            let (says, said) = mpsc::channel();
+            let kept = Proof(says);
+            if is_lost_first {
+                kept.leaving(Lost::OutOfMemory);
+            }
+            kept.ended(vec![0]);
+            if !is_lost_first {
+                kept.leaving(Lost::OutOfMemory);
+            }
+            assert!(end_of(&said).is_none());
+            drop(kept);
+        }
     }
 }

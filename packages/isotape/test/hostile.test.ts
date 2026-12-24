@@ -11,6 +11,7 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
+import { ANSWER_WINDOW } from "../src/protocol/index.ts";
 import { Session } from "../src/protocol/session.ts";
 import { Run } from "../src/run.ts";
 import { heapOf } from "../src/schedule.ts";
@@ -87,6 +88,31 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.match(result.reason, /\(too-many-calls\)/);
   // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
   assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("answers that no program takes do not pile up in the service", time, async (t) => {
+  const run = open(t, "takes nothing");
+  let calls = 0;
+  const host = { ask: () => (calls++, new Uint8Array(ANSWER_WINDOW)) };
+  const result = await run({ host, limits: { hostCalls: 4 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  // The first went to the worker, and the others wait. Fewer if the calls came in one go.
+  assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("a program that has taken more than it was sent", time, async (t) => {
+  const result = await open(t, "takes too much")({ host: { ask: () => new Uint8Array(1 << 20) } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(out-of-order\)/);
+});
+
+test("a program that has taken an answer the pipe was not given yet", time, async (t) => {
+  // If that were believed, all its answers would go into the queue of the pipe, in buffers of up to twice their length.
+  const run = open(t, "takes too early");
+  const result = await run({ host: { ask: () => new Uint8Array(16 << 20) }, limits: { wallMs: 5_000 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(out-of-order\)/);
 });
 
 test("a process that closes its input is ended at the next answer to it, if not at once", time, async (t) => {
@@ -246,7 +272,12 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
   const early = start("early");
   await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. / });
-  await Promise.all([unlocked.gone, early.gone]);
+  const full = start("full");
+  await assert.rejects(full.setup.result, {
+    code: "ISOTAPE_SETUP_FAILED",
+    message: /^The process of the setup held too much memory as a whole, and none of its `limits` is the reason\. /,
+  });
+  await Promise.all([unlocked.gone, early.gone, full.gone]);
 });
 
 test("a pool looks after its setups: one whose process is never ready rejects", time, async (t) => {

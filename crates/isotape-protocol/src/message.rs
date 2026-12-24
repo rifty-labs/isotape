@@ -1,6 +1,6 @@
 use crate::{
     EncodeError, EncodedValue, Frame, Source, Str, Violation, frames,
-    wire::{Reader, put_bytes, put_text, put_varint, varint_len},
+    wire::{ALIGNMENT, Reader, put_bytes, put_text, put_varint, varint_len},
     write_value,
 };
 
@@ -15,6 +15,10 @@ const MAX_ERROR_TEXT: usize = 8192;
 /// The most output of a preparation, both streams together. The rest is dropped, as with
 /// [`Start::output_bytes`].
 pub const PREPARE_OUTPUT_BYTES: u32 = 1 << 20;
+
+/// How many bytes of answers a program has taken when the worker says so, at least. The service sends a run more
+/// while twice as much is on its way or waits in the worker, so what was not said yet never holds up an answer.
+pub const TAKEN_STEP: u32 = 2 << 20;
 
 /// What a message is. The numbers are the wire's; docs/protocol.md has the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +39,8 @@ pub enum Kind {
     Ended = 19,
     Leaving = 20,
     WornOut = 21,
-    Back = 22,
+    Taken = 22,
+    Back = 23,
 }
 
 impl Kind {
@@ -214,6 +219,7 @@ pub(crate) fn read<'a>(kind: Kind, body: &'a [u8]) -> Result<ToWorker<'a>, Viola
         | Kind::Ended
         | Kind::Leaving
         | Kind::WornOut
+        | Kind::Taken
         | Kind::Back => {
             return Err(Violation::UnknownKind);
         }
@@ -234,7 +240,7 @@ fn read_start(mut reader: Reader<'_>) -> Result<ToWorker<'_>, Violation> {
         modules: reader.list(2, |reader| Ok((reader.string()?, reader.varint()?)))?,
         host: reader.list(1, Reader::string)?,
         input: {
-            reader.even()?;
+            reader.align(ALIGNMENT)?;
             EncodedValue::new(reader)
         },
     }))
@@ -291,7 +297,15 @@ pub fn write_call<S: Source>(
     write_value(body, source, value, most)
 }
 
-/// Limits that end a run.
+/// The program was given answers whose messages have `bytes` bytes together, since this was said last. At least
+/// [`TAKEN_STEP`]. Kind [`Kind::Taken`], the id is the run's. Replaces what is in `body`.
+pub fn write_taken(body: &mut Vec<u8>, bytes: u32) {
+    debug_assert!(bytes >= TAKEN_STEP);
+    body.clear();
+    put_varint(body, bytes);
+}
+
+/// Why a run was stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 #[allow(missing_docs, reason = "docs/api.md has the table")]
@@ -300,6 +314,7 @@ pub enum Limit {
     Cpu = 1,
     Wall = 2,
     Value = 3,
+    ProcessMemory = 4,
 }
 
 /// Plain text taken from what a program threw. Longer text is cut.

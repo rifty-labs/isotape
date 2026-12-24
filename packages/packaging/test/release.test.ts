@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { test } from "node:test";
+import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { faultsOfPackage } from "../src/release-files.ts";
 import { versionOfV8 } from "../src/sbom.ts";
+import { faultsOfVersions, REPOSITORY } from "../src/version.ts";
 
 const WORKER = "@isotape/linux-x64-gnu";
 const NOTICES = { "THIRD-PARTY-NOTICES.txt": "V8 and ICU", "rust-standard-library.html": "Rust" };
@@ -45,5 +49,33 @@ test("a platform package without one of its two notices, or with others, is no r
 test("the list of what is in a worker names V8 by its own version, which programs that know its holes look for", () => {
   const header = "#define V8_MAJOR_VERSION 15\n#define V8_MINOR_VERSION 8\n#define V8_BUILD_NUMBER 62\n#define V8_PATCH_LEVEL 23\n";
   assert.equal(versionOfV8(header), "15.8.62.23");
+  // V8 and its tags leave out a 0 at the end, and only there.
+  assert.equal(versionOfV8(header.replace("LEVEL 23", "LEVEL 0")), "15.8.62");
+  assert.equal(versionOfV8(header.replace("NUMBER 62", "NUMBER 0")), "15.8.0.23");
   assert.throws(() => versionOfV8("#define V8_MAJOR_VERSION 15\n"), /V8_MINOR_VERSION/);
+});
+
+test("a worker with another V8 than the list of its contents names does not go out", () => {
+  const said = "isotape-worker 1.2.3 (V8 15.8.62.23-rusty)";
+  assert.deepEqual(faultsOfVersions(said, "1.2.3", "15.8.62.23"), []);
+  assert.match(faultsOfVersions(said, "1.2.4", "15.8.62.23").join(), /Cargo\.toml has version 1\.2\.4/);
+  // In a trial only the archive of V8 was another one. Its number was in the worker, the old one in the list, and CI was green.
+  for (const listed of ["15.8.62.112", "15.8.62.2"]) {
+    assert.match(faultsOfVersions(said, "1.2.3", listed).join(), /the list of its contents has V8 15/, listed);
+  }
+  assert.match(faultsOfVersions(said, "1.2.3", undefined).join(), /the list of its contents has no V8/);
+  // Only the whole answer counts.
+  for (const other of ["isotape-worker 1.2.3", said.slice(0, -1), `${said}\n${said}`, `${said} and more`, `an ${said}`]) {
+    assert.equal(faultsOfVersions(other, "1.2.3", "15.8.62.23").length, 2, other);
+  }
+});
+
+const system = `${process.platform}-${process.arch}`;
+test("check-worker.ts asks the program itself for its V8", { skip: system in WORKER_PACKAGES ? false : `no worker for ${system}` }, () => {
+  // Node is a real program for this system, and no worker.
+  const check = spawnSync(process.execPath, [join(REPOSITORY, "packages/packaging/src/check-worker.ts"), system, process.execPath], {
+    encoding: "utf8",
+  });
+  assert.equal(check.status, 1, check.stderr);
+  assert.ok(check.stderr.includes(`it says "${process.version}", and the list of its contents has V8 `), check.stderr);
 });

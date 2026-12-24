@@ -51,6 +51,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
+use crate::outcome::Limit;
 use crate::{engine, isolate, watchdog};
 
 // Where the calls come from, and `size` of a block.
@@ -130,10 +131,16 @@ pub(crate) struct Account {
     held: AtomicUsize,
     /// The part of `held` that is machine code. Only the thread of the program uses it.
     code: AtomicUsize,
-    /// Its program has to stop, or was told to for another reason. It has passed `STOP_AT`, maybe only
-    /// for a moment, or was among those that hold the most when all together had too much.
-    over: AtomicBool,
+    /// Why its program has to stop, one of these. The first reason stays.
+    over: AtomicU8,
 }
+
+/// It need not.
+const NOT_OVER: u8 = 0;
+/// It has passed `STOP_AT`, maybe only for a moment. Also if it was told to stop for a reason that is not ours.
+const OVER_ITS_OWN: u8 = 1;
+/// It was among those that held the most when all together had too much.
+const OVER_TOGETHER: u8 = 2;
 
 // The numbers guard no other memory, so relaxed ordering is enough for all of them.
 impl Account {
@@ -146,12 +153,29 @@ impl Account {
 
     /// Whether its program has to stop.
     pub(crate) fn is_over(&self) -> bool {
-        self.over.load(Ordering::Relaxed)
+        self.over.load(Ordering::Relaxed) != NOT_OVER
+    }
+
+    /// Why its program has to stop, unless it was told to: then that is the reason.
+    pub(crate) fn limit(&self) -> Option<Limit> {
+        match self.over.load(Ordering::Relaxed) {
+            NOT_OVER => None,
+            OVER_TOGETHER => Some(Limit::ProcessMemory),
+            _ => Some(Limit::Memory),
+        }
+    }
+
+    /// False if it was over before.
+    fn set_over(&self, why: u8) -> bool {
+        let before =
+            self.over
+                .compare_exchange(NOT_OVER, why, Ordering::Relaxed, Ordering::Relaxed);
+        before.is_ok()
     }
 
     /// Its program was told to stop. Nobody else has to go for what it still holds.
     pub(crate) fn mark(&self) {
-        self.over.store(true, Ordering::Relaxed);
+        self.set_over(OVER_ITS_OWN);
     }
 
     fn held(&self) -> usize {
@@ -162,7 +186,7 @@ impl Account {
     fn add(&self, bytes: usize) {
         let held = self.held.fetch_add(bytes * 2, Ordering::Relaxed) / 2 + bytes;
         let total = TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let is_new = held > STOP_AT && !self.over.swap(true, Ordering::Relaxed);
+        let is_new = held > STOP_AT && self.set_over(OVER_ITS_OWN);
         // The watchdog comes back by itself as long as there is too much in all.
         if is_new || total > PROCESS_STOP_AT && total - bytes <= PROCESS_STOP_AT {
             watchdog::wake();
@@ -206,13 +230,21 @@ pub(crate) fn held_by_all() -> usize {
 /// For tests: does `body` as a program that is lost at the next block it asks for, however small.
 #[cfg(test)]
 pub(crate) fn without_room<R>(account: &Arc<Account>, body: impl FnOnce() -> R) -> R {
-    // Not in `TOTAL`, which other tests look at.
-    const FULL: usize = (LOSE_AT + SMALL_MORE) * 2;
-    account.held.fetch_add(FULL, Ordering::Relaxed);
-    let before = owner::set(Arc::as_ptr(account));
+    holding(account, LOSE_AT + SMALL_MORE, || {
+        let before = owner::set(Arc::as_ptr(account));
+        let result = body();
+        owner::set(before);
+        result
+    })
+}
+
+/// For tests: does `body` while the program of `account` holds `bytes` more. They are not in `TOTAL`, which other tests
+/// look at.
+#[cfg(test)]
+pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() -> R) -> R {
+    account.held.fetch_add(bytes * 2, Ordering::Relaxed);
     let result = body();
-    owner::set(before);
-    account.held.fetch_sub(FULL, Ordering::Relaxed);
+    account.held.fetch_sub(bytes * 2, Ordering::Relaxed);
     result
 }
 
@@ -247,7 +279,12 @@ fn stop_until_the_rest_fits(running: &[&Account]) {
         })
     {
         let (held, largest) = rest.swap_remove(at);
-        largest.mark();
+        // Its own thread may be between counting a block and saying so.
+        largest.set_over(if held > STOP_AT {
+            OVER_ITS_OWN
+        } else {
+            OVER_TOGETHER
+        });
         *tenants.entry(largest.tenant).or_default() -= held;
     }
 }
@@ -714,10 +751,11 @@ fn admit(size: usize) -> *const Account {
 const DEEPER: usize = 8 * 1024;
 
 /// Touches the stack below us. If it ends there, the thread is lost here, and not a moment later in
-/// `malloc` with its lock or one of ours, which the whole process needs. The closed end of a stack is
+/// `malloc` with its lock or one of ours, which the whole process needs. The hooks do it for a program, and whoever
+/// allocates [uncounted](uncounted) at any depth of the stack has to do it. The closed end of a stack is
 /// larger than this step, see `sys::guard_stack`.
 #[inline(never)]
-fn reach_ahead() {
+pub(crate) fn reach_ahead() {
     let mut below = MaybeUninit::<[u8; DEEPER]>::uninit();
     // Otherwise the compiler makes it as small as what we use of it, which is one byte.
     let below = black_box(&mut below);
@@ -750,10 +788,14 @@ pub(crate) fn install() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::tests::is_alone;
 
-    /// Programs of other tests move `TOTAL` at the same time, by a few MiB.
+    /// In a process of its own: with this much in `TOTAL`, a program of another test would have to stop, or be lost.
     #[test]
     fn whoever_holds_the_most_goes_until_all_fit() {
+        if !is_alone("malloc::tests::whoever_holds_the_most_goes_until_all_fit") {
+            return;
+        }
         let accounts: [Account; 5] = Default::default();
         let running = accounts.each_ref();
         for (account, mib) in accounts.iter().zip([200, 250, 256, 100, 240]) {
@@ -772,6 +814,20 @@ mod tests {
         let over = || -> Vec<bool> { accounts.iter().map(Account::is_over).collect() };
         assert_eq!(over(), [false, false, true, false, false]);
         assert!(!more.iter().any(Account::is_over));
+        // It has done nothing wrong, and whatever it does before it stops does not change that.
+        assert_eq!(accounts[2].limit(), Some(Limit::ProcessMemory));
+        accounts[2].add(MIB);
+        accounts[2].mark();
+        assert_eq!(accounts[2].limit(), Some(Limit::ProcessMemory));
+        accounts[2].take_off(MIB);
+        // One past its own bound is another matter.
+        let alone = Account::default();
+        alone.held.store(STOP_AT * 2, Ordering::Relaxed);
+        assert_eq!(alone.limit(), None);
+        alone.add(1);
+        alone.set_over(OVER_TOGETHER);
+        assert_eq!(alone.limit(), Some(Limit::Memory));
+        alone.take_off(1);
         // It is on its way out: nobody else has to go for what it still holds.
         assert!(stop_largest(&running));
         assert_eq!(over(), [false, false, true, false, false]);
@@ -810,12 +866,6 @@ mod tests {
         drop(owner);
         assert_eq!(account.held(), 150 * MIB);
         has_left(0);
-
-        // Nothing of all this stays: the programs of other tests would find the process worn out.
-        for account in &running {
-            account.take_off(account.held());
-            account.close();
-        }
     }
 
     #[test]
@@ -854,6 +904,50 @@ mod tests {
         stop_until_the_rest_fits(&running);
         assert!(!others.iter().any(Account::is_over));
         assert_eq!(cancelled.finish().unwrap().stopped, Some(Stop::Cancelled));
+    }
+
+    /// The watchdog marks a program and stops it a moment later. Until then it can come to its end by itself, be
+    /// lost, or find no room for an answer or on its heap, and says the same. Only you can stop it for another reason.
+    #[test]
+    fn a_program_that_goes_for_all_says_so_however_it_ends() {
+        use std::time::Duration;
+
+        use crate::control::{Control, GivenUp, Stop};
+
+        // As above, without `TOTAL`.
+        let programs: Vec<Control> = (0..12)
+            .map(|_| Control::new(Duration::MAX, Duration::MAX, Account::of(7)))
+            .collect();
+        for program in &programs {
+            program.memory.held.store(250 * MIB * 2, Ordering::Relaxed);
+        }
+        let running: Vec<&Account> = programs.iter().map(|program| &*program.memory).collect();
+        stop_until_the_rest_fits(&running);
+        let (go, stay): (Vec<_>, Vec<_>) = programs.iter().partition(|it| it.memory.is_over());
+        let [ends, is_lost, has_no_room, is_cancelled] = go[..] else {
+            panic!("{} go", go.len());
+        };
+        let why = Some(Stop::Limit(Limit::ProcessMemory));
+        assert_eq!(ends.finish().unwrap().stopped, why);
+        let GivenUp::Now(finish) = is_lost.give_up() else {
+            panic!("it has ended");
+        };
+        assert_eq!(finish.stopped, why);
+        has_no_room.stop(Stop::Limit(Limit::Memory));
+        assert_eq!(has_no_room.finish().unwrap().stopped, why);
+        is_cancelled.stop(Stop::Cancelled);
+        let finish = is_cancelled.finish().unwrap();
+        assert_eq!(finish.stopped, Some(Stop::Cancelled));
+        // V8 had no room for one that was within all bounds: its own heap is full.
+        let GivenUp::Now(finish) = stay[0].give_up() else {
+            panic!("it has ended");
+        };
+        assert_eq!(finish.stopped, Some(Stop::Limit(Limit::Memory)));
+        // Its thread has counted a block and not yet said that it is over.
+        let own = &stay[1].memory;
+        own.held.store(1800 * MIB * 2, Ordering::Relaxed);
+        stop_until_the_rest_fits(&running);
+        assert_eq!(own.limit(), Some(Limit::Memory));
     }
 
     /// The count of small blocks is right on average, and never by luck of their size.

@@ -17,12 +17,12 @@ pub use error::{ReadError, Violation};
 pub use frame::{Frame, FrameReader, HEADER_BYTES, Header, MAX_PAYLOAD, frames};
 pub use message::{
     Answer, Code, Ended, ErrorText, Kind, Limit, Outcome, PREPARE_OUTPUT_BYTES, PROTOCOL_VERSION,
-    Prepare, SetupLimits, Start, ToWorker, Unavailable, Usage, write_call, write_hello,
-    write_unavailable,
+    Prepare, SetupLimits, Start, TAKEN_STEP, ToWorker, Unavailable, Usage, write_call, write_hello,
+    write_taken, write_unavailable,
 };
 pub use session::Session;
 pub use value::{
     DecodeError, Elements, EncodeError, EncodedValue, MAX_DEPTH, Members, Problem, Refusal, Shape,
     Sink, Source, Step, write_value,
 };
-pub use wire::Str;
+pub use wire::{ALIGNED_FROM, ALIGNMENT, Str};

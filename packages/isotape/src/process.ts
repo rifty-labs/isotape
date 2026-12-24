@@ -4,7 +4,7 @@ import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { type Answer, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
+import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, type Place } from "./schedule.ts";
@@ -107,8 +107,8 @@ export interface Owner extends HeldOwner {
   freed(process: WorkerProcess, run: Run, stays: boolean): void;
   /** The thread of a run of this tenant that stayed is back, or gone with its process. */
   back(tenant: string): void;
-  /** Nothing of the run has begun. It is for another process. */
-  handBack(run: Run): void;
+  /** Nothing of the run has begun. It is for another process. `wasUp` is false if this was a spare one that never was up. */
+  handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs. Those in it may still end. */
   leaving(process: WorkerProcess): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
@@ -134,6 +134,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   readonly #owner: Owner;
   readonly #child: Child;
+  /** Whether it was the spare one, which was started for nobody. */
+  readonly #wasSpare: boolean;
   /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
   /** Programs that have ended and whose threads go on, by the ids of their runs. */
@@ -166,6 +168,7 @@ export class WorkerProcess implements ChildOwner, Place {
     this.domain = domain;
     this.#owner = owner;
     this.#isLeaving = isForOne;
+    this.#wasSpare = spare !== undefined;
     this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
   }
 
@@ -209,6 +212,14 @@ export class WorkerProcess implements ChildOwner, Place {
 
   get isReady(): boolean {
     return this.#child.isReady;
+  }
+
+  /**
+   * Whether it is a spare one that has not said that it is up. If it ends like that, it was sent nothing, and its runs are
+   * for another process. What it says later changes nothing: a program that owns it could have itself started again.
+   */
+  get isSpareStart(): boolean {
+    return this.#wasSpare && !this.#child.isReady;
   }
 
   get busyUntil(): number {
@@ -309,6 +320,7 @@ export class WorkerProcess implements ChildOwner, Place {
   cancel(run: Run): void {
     if (run.cancelled) return;
     run.cancelled = true;
+    run.heldAnswers = [];
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
     // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
@@ -497,6 +509,7 @@ export class WorkerProcess implements ChildOwner, Place {
       if (run.unstarted.push(message) === 1) queueMicrotask(() => this.#startCalls(run));
       return;
     }
+    if (message.type === "taken") return this.#tookAnswers(run, message.bytes);
     if (run.unstarted.length === 0) return this.#ended(run, message);
     // The end came in one piece with calls, and these go first. What their functions ask of the pool waits for the end.
     this.#owner.step(() => {
@@ -545,8 +558,19 @@ export class WorkerProcess implements ChildOwner, Place {
     if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
     const named = this.#named;
     this.#named = undefined;
-    if (named === undefined) this.#sendAnswer(run, frames, [run.lastAnswer]);
+    if (named === undefined) this.#sendAnswer(run, frames, []);
     else this.#bringAnswer(run, frames, named);
+  }
+
+  /** The program was given answers of so many bytes, so the next ones may go. */
+  #tookAnswers(run: Run, bytes: number): void {
+    if (bytes > run.takeable) throw new ProtocolError("out-of-order");
+    run.takeable -= bytes;
+    run.untaken -= bytes;
+    while (run.heldAnswers.length > 0 && run.untaken < ANSWER_WINDOW) {
+      const { frames, after } = run.heldAnswers.shift()!;
+      this.#handOver(run, frames, after);
+    }
   }
 
   /** Apart from `answer`, which would make room for this closure at each call, also without shared bytes. */
@@ -554,14 +578,27 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#owner.step(() => {
       const held = (run.sharedBytes ??= new Set());
       for (const shared of named) held.add(shared);
-      this.#sendAnswer(run, frames, [run.lastAnswer, ...Array.from(named, (shared) => this.#bring(shared))]);
+      this.#sendAnswer(run, frames, Array.from(named, (shared) => this.#bring(shared)));
     });
   }
 
-  #sendAnswer(run: Run, frames: Frame[], after: (Outgoing | undefined)[]): void {
+  /**
+   * Now, or once the program has taken enough of what was sent before. In the worker no limit would count it, and in a
+   * shared process all tenants would pay for it.
+   */
+  #sendAnswer(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
+    if (run.untaken < ANSWER_WINDOW) return this.#handOver(run, frames, after);
+    // The worker gives a cancelled program no more answers.
+    if (!run.cancelled) run.heldAnswers.push({ frames: apart(frames), after });
+  }
+
+  #handOver(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
+    const bytes = bodyLength(frames);
+    run.untaken += bytes;
     run.unsent++;
-    run.lastAnswer = this.#child.outbox.send(frames, after, () => {
+    run.lastAnswer = this.#child.outbox.send(frames, [run.lastAnswer, ...after], () => {
       run.unsent--;
+      run.takeable += bytes;
       if (run.settled && run.unsent === 0) this.#free(run);
     });
   }
@@ -607,7 +644,12 @@ export class WorkerProcess implements ChildOwner, Place {
       this.idleSince = performance.now();
       this.isNew = false;
     }
-    if (!run.settled) this.#owner.handBack(run);
+    if (!run.settled) {
+      // It may wait for long, and would keep all that waited here with it.
+      run.start = undefined;
+      run.texts = [];
+      this.#owner.handBack(run, !this.isSpareStart);
+    }
     this.#owner.freed(this, run, this.#staying.has(run.id));
     if (this.idle && this.isLeaving) this.end();
   }
@@ -631,7 +673,8 @@ export class WorkerProcess implements ChildOwner, Place {
       if (!run.settled) {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
-        else run.reject(this.#child.refusal(reason));
+        // Without a spare one it would have had a process of its own. It gets that now, and any error is from there.
+        else if (!this.isSpareStart) run.reject(this.#child.refusal(reason));
       }
       this.#free(run);
     }
@@ -649,6 +692,23 @@ export class WorkerProcess implements ChildOwner, Place {
 function keyOf(source: string): TextKey {
   if (source.length <= MAX_KEY_UNITS) return source;
   return BigInt(`0x${crypto.hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
+}
+
+/**
+ * A message can be a small part of the buffer it was written into: many share one, and one that grew has up to twice the
+ * room it needs. It would keep all of that for as long as it waits, so then it gets a buffer of its own length.
+ */
+function apart(frames: Frame[]): Frame[] {
+  if (frames[0]![0]!.buffer.byteLength <= bodyLength(frames) * 1.125) return frames;
+  const pieces = frames.flat();
+  const own = Buffer.allocUnsafeSlow(pieces.reduce((sum, { length }) => sum + length, 0));
+  let end = 0;
+  return frames.map((frame) =>
+    frame.map((piece) => {
+      own.set(piece, end);
+      return own.subarray(end, (end += piece.length));
+    }),
+  );
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */

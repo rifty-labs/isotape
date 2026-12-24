@@ -13,7 +13,11 @@ import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
-const killed = "The worker process ended with signal SIGKILL.";
+const killed =
+  process.platform === "darwin"
+    ? "The worker process ended with signal SIGKILL."
+    : "The worker process ended with signal SIGKILL. Often the system does that because no memory is left, and it takes worker processes first. " +
+      'Lower the limits, or for runs `maxRuns`, or give the machine or its container more memory: docs/api.md, "When memory runs out".';
 const statuses = (results: RunResult[]) => results.map(({ status }) => status);
 const CALL = "export default (x, host) => host.call(x)";
 
@@ -250,8 +254,8 @@ test("a program that ignores its stop costs its process, but not the runs beside
   const { run, held } = open(t, { maxProcesses: 2 });
   const beside = await held("a");
   const [left] = workers();
-  const limits = { wallMs: 200 };
-  const deaf = run("a", { code: DEAF, limits });
+  // Processor time, or on a busy machine it could be stopped before it gets there.
+  const deaf = run("a", { code: DEAF, limits: { cpuMs: 200 } });
   // They come at every moment, also while the worker says that it is leaving.
   let stop = false;
   const others: string[] = [];
@@ -260,7 +264,7 @@ test("a program that ignores its stop costs its process, but not the runs beside
   };
   const chains = [chain(), chain(), chain()];
   const result = await deaf;
-  assert.ok(result.status === "limit" && result.limit === "wall", result.status);
+  assert.ok(result.status === "limit" && result.limit === "cpu", result.status);
   assert.equal((await run("a")).status, "ok");
   assert.equal(workers().length, 2);
   stop = true;

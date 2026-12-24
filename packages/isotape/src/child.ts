@@ -5,10 +5,20 @@ import { Outbox } from "./outbox.ts";
 import { type FromWorker, MAX_ERROR_TEXT, ProtocolError, Session } from "./protocol/index.ts";
 import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 
-/** How long a worker may take to be ready. */
+/** How long a worker may take to be ready, from when the system has started it. The starter has its own time for that. */
 const START_MS = 30_000;
+/**
+ * The same for the spare one, whose lead is worth no more than this: a tenant that was given it, or would be, has a
+ * process of its own started then. A busy machine takes seconds for a good one too, so this is not shorter.
+ */
+const SPARE_START_MS = 5_000;
 /** How long one that nobody can kill any more has to end by itself. */
 const LEFT_MS = 1_000;
+
+/** Who killed it and why is not to be found out. */
+const OUT_OF_MEMORY =
+  "Often the system does that because no memory is left, and it takes worker processes first. Lower the limits, or for runs " +
+  '`maxRuns`, or give the machine or its container more memory: docs/api.md, "When memory runs out".';
 
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
 
@@ -41,7 +51,8 @@ export class Child implements Asker {
   #open = 0;
   /** How it ended. What it had said may still come. */
   #exit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
-  #startedAt = Infinity;
+  /** On Linux: it was killed, and not by isotape. */
+  #isUnasked = false;
   #launched = false;
   #ready = false;
   #keepsService = true;
@@ -81,7 +92,6 @@ export class Child implements Asker {
     // It ended before it began, and nobody would end it again.
     if (this.#ending) return;
     this.#launched = true;
-    this.#startedAt = performance.now();
     try {
       this.#worker = this.#starter.start(this.#whom, this);
       this.#hold();
@@ -107,11 +117,12 @@ export class Child implements Asker {
     } else pipe.unref();
     if (name === "stderr") pipe.on("data", this.#readNote);
     this.#hold();
-    if (name === "stdin") this.outbox.open(pipe);
+    if (name === "stdin" && !this.#isAhead) this.outbox.open(pipe);
   }
 
-  ended(code: number | null, signal: NodeJS.Signals | null, why?: string): void {
+  ended(code: number | null, signal: NodeJS.Signals | null, why?: string, isUnasked = false): void {
     this.#why ??= why;
+    this.#isUnasked = isUnasked;
     this.#exit = { code, signal };
     // Nothing that comes late is a reason any more. And whoever waits for the end may have nothing else that keeps the service.
     this.#ending = true;
@@ -134,6 +145,14 @@ export class Child implements Asker {
     // still meanwhile, what had come is read first.
     const close = () => Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
     setTimeout(() => setImmediate(close), LEFT_MS).unref();
+  }
+
+  /**
+   * It is sent nothing before it is up. Whoever is given to it goes to another process if it never is, and a program that
+   * has begun would then begin twice: its word that it is up may be lost, with its pipe or with the starter.
+   */
+  get #isAhead(): boolean {
+    return this.#whom === "later";
   }
 
   get #hasRun(): boolean {
@@ -206,9 +225,10 @@ export class Child implements Asker {
 
   #lateness(now: number): string | undefined {
     const { fullSince = Infinity } = this.outbox;
-    // Until it has an id the starter is late, and not this one.
-    const isStarted = this.#worker?.pid !== undefined;
-    if (isStarted && !this.#ready && now - this.#startedAt > START_MS) return "It was not ready in time.";
+    // Until then the starter is late, and not this one.
+    const { startedAt = Infinity } = this.#worker ?? {};
+    const startMs = this.#isAhead ? SPARE_START_MS : START_MS;
+    if (!this.#ready && now - startedAt > startMs) return "It was not ready in time.";
     if (now - fullSince > STALL_MS) return "It stopped reading.";
     return undefined;
   }
@@ -226,6 +246,13 @@ export class Child implements Asker {
   readonly #accept = (message: FromWorker): void => {
     switch (message.type) {
       case "ready":
+        if (this.#isAhead) {
+          // It can be sent nothing any more, or the service had no room for that pipe and the starter ends it: so it
+          // counts as one that never was up.
+          const { stdin } = this.#pipes;
+          if (this.#ending || stdin === undefined) return;
+          this.outbox.open(stdin);
+        }
         this.#ready = true;
         return this.#owner.ready();
       case "unavailable":
@@ -254,7 +281,8 @@ export class Child implements Asker {
     const why = this.#why;
     // Not even started.
     if (this.#worker === undefined && why !== undefined) return `isotape ended the worker process. ${why}`;
-    return reasonOf("worker process", code, signal, why) + this.#note.lastLine(this.#noteShown);
+    const maybe = this.#isUnasked && why === undefined ? ` ${OUT_OF_MEMORY}` : "";
+    return reasonOf("worker process", code, signal, why) + maybe + this.#note.lastLine(this.#noteShown);
   }
 
   /** The error for what was given to a process that is gone and never `began`. */

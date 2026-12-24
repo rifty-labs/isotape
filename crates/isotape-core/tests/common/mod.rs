@@ -5,10 +5,10 @@
 #[path = "../../../isotape-protocol/tests/common/mod.rs"]
 pub mod model;
 
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 
-use isotape_core::{Error, Input, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
+use isotape_core::{Answer, Error, Input, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
 use model::Model;
 
@@ -68,7 +68,9 @@ impl Ended {
                     other => panic!("no code starts with {other}"),
                 },
             }),
-            2 => Outcome::Limit(["memory", "cpu", "wall", "value"][reader.u8() as usize]),
+            2 => Outcome::Limit(
+                ["memory", "cpu", "wall", "value", "process-memory"][reader.u8() as usize],
+            ),
             3 => Outcome::Cancelled,
             4 => Outcome::InputTooLarge,
             5 => Outcome::LimitsTooSmall {
@@ -209,6 +211,10 @@ impl<'a> Reader<'a> {
             8 => Model::Date(self.f64()),
             9 => {
                 let length = self.varint() as usize;
+                if length >= 64 * 1024 {
+                    let padding = self.1.next_multiple_of(8) - self.1;
+                    assert!(self.take(padding).iter().all(|&byte| byte == 0));
+                }
                 Model::Bytes(self.take(length).to_vec())
             }
             10 => Model::Array((0..self.varint()).map(|_| self.value()).collect()),
@@ -256,6 +262,79 @@ pub fn string(text: &str) -> Model {
 pub fn input(value: &Model) -> Input {
     let message = model::encode(value, u32::MAX).unwrap();
     Input::in_message(&Arc::new(message), 0)
+}
+
+/// The same as the worker gives it: a program may have long bytes where they lie.
+pub fn input_in_place(value: &Model) -> Input {
+    input_in_its_message(value).0
+}
+
+/// The same, and what tells whether its message is still in memory.
+pub fn input_in_its_message(value: &Model) -> (Input, Weak<Vec<u8>>) {
+    let mut message = model::encode(value, u32::MAX).unwrap();
+    // As the pipe is read: with room for the message and no more.
+    message.shrink_to_fit();
+    let start = message.as_mut_ptr();
+    let message = Arc::new(message);
+    let input = Input::in_message(&message, 0);
+    // SAFETY: `start` is of this message, which nobody else has. Whoever calls this clones neither the input nor
+    // the program it goes to.
+    let input = unsafe { input.in_place(start) };
+    (input, Arc::downgrade(&message))
+}
+
+/// For [`answered`].
+struct Service(mpsc::Sender<Said>);
+
+enum Said {
+    Call(u32),
+    Ended(Ended),
+}
+
+impl Outlet for Service {
+    fn call(&self, call: u32, _: &mut Vec<u8>) {
+        self.0.send(Said::Call(call)).unwrap();
+    }
+    fn leaving(&self, _: Lost) {
+        eprintln!("a program did not stop");
+        std::process::abort();
+    }
+    fn worn_out(&self) {}
+    fn ended(&self, body: Vec<u8>) {
+        self.0.send(Said::Ended(Ended::read(&body))).unwrap();
+    }
+    fn broken(&self, violation: Violation) -> ! {
+        panic!("{violation}")
+    }
+}
+
+/// Runs `program` and answers each of its calls with `value`. How it ended, and the most of these messages that were
+/// in memory at once. If not `in_place`, the program gets a copy each time.
+pub fn answered(program: Program, value: &Model, in_place: bool) -> (Ended, usize) {
+    let (mut messages, mut most) = (Vec::new(), 0);
+    let (says, hears) = mpsc::channel();
+    let run = isotape_core::start(program, Service(says)).unwrap();
+    let ended = loop {
+        match hears.recv().unwrap() {
+            Said::Call(call) => {
+                let input = if in_place {
+                    let (input, message) = input_in_its_message(value);
+                    messages.push(message);
+                    input
+                } else {
+                    input(value)
+                };
+                messages.retain(|message| message.strong_count() > 0);
+                most = most.max(messages.len());
+                run.answer(call, Answer::Value(input));
+            }
+            Said::Ended(ended) => break ended,
+        }
+    };
+    drop(run);
+    // Until the isolate is gone.
+    assert!(hears.recv().is_err());
+    (ended, most)
 }
 
 /// For programs that call no host functions.
