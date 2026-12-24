@@ -33,7 +33,7 @@ A red test is not made to fit. It says that V8 behaves differently, and the comm
 A new crate often has the V8 of the one before, and a new V8 can take months: V8 15.2 was the newest on crates.io from
 1 August to 2 December 2026.
 
-**Also with the newest crate, and within the same line of V8, such as 15.8, fixes are missing.** Chrome goes on mending a
+**Also with the newest crate, and within the same line of V8, such as 15.8, fixes can be missing.** Chrome goes on mending a
 line after rusty_v8 has taken it, and only the last numbers of the version change. The crates of 2 and 8 December have V8 as
 it was on 7 November; on 24 December the branch it came from had fixes for dozens of published holes more (#151, which also
 says how to look again). The daily job does not see this.

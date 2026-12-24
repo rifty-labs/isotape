@@ -7,9 +7,11 @@ mended there.
 
 Please do not open an issue for a new hole: everybody can read issues. On the page of this repository, open the tab with the
 shield, **Security and quality**, and choose **Report a vulnerability**. Say what a program can do and how to see it; a
-small program that shows it helps most. GitHub shows the report only to you and to those who maintain isotape.
+small program that shows it helps most. The report is not public: GitHub shows it to you, to those who run
+this repository and to people they ask for help.
 
-If you do not see that button, open an issue that says only that you have found a hole, and nothing about it.
+If you do not see that button, private reports are not switched on yet. Then open an issue that asks us to do that, and
+write nothing about the hole. Send the report when the button is there.
 
 ## What counts as a hole
 
