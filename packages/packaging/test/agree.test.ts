@@ -14,12 +14,14 @@ test("the version of a release comes from [workspace.package]", () => {
   assert.match(releaseVersion(), /^\d+\.\d+\.\d+/);
 });
 
-test("the packages are built with the prebuilt V8 that the tests run with", () => {
-  const hashes = (name: string, text: string) => [...text.matchAll(new RegExp(`\\b${name}: ([0-9a-f]{64})\\b`, "g"))].map(([, hash]) => hash);
-  const shipped = hashes("v8", read(".github/workflows/packaging.yml"));
-  assert.equal(shipped.length, 2);
-  const tested = new Set(workflows.flatMap((file) => hashes("RUSTY_V8_ARCHIVE_SHA256", read(file))));
-  assert.deepEqual([...tested].sort(), shipped.sort());
+test("each package is built with the prebuilt V8 that the tests of its system run with", () => {
+  const builds = read(".github/workflows/packaging.yml").matchAll(/- system: (\S+)\n(?: {12}.*\n)*? {12}v8: ([0-9a-f]{64})\n/g);
+  // The one for the whole workflow. A single step may take another V8.
+  const tested = (workflow: string) => /^ {2}RUSTY_V8_ARCHIVE_SHA256: (\S+)$/m.exec(read(`.github/workflows/${workflow}`))?.[1];
+  assert.deepEqual(Object.fromEntries([...builds].map(([, system, hash]) => [system, hash])), {
+    "linux-x64": tested("ci.yml"),
+    "darwin-arm64": tested("macos.yml"),
+  });
 });
 
 test("the oldest Node is the one CI runs and the documents name", () => {
