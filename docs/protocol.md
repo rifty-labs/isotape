@@ -170,6 +170,8 @@ Why like this:
 - **Ids for objects, not hashes.** The service must know anyway which process has what. A number costs
   a byte or two instead of 32, nothing hashes the source at every run, and there is no collision to
   argue about.
+- **A text belongs to one tenant.** Where several share a process, each has its own message `text`, also for the same
+  source. If they shared it, the first run of one would be quicker when another had run that program before.
 - **A text is a message of its own**, not a part of the first `start` that needs it. Otherwise all other
   runs of the same code would wait until the large input behind it had arrived.
 - **The input is written at the call of `run`**, when no process is known yet, and later put behind the
@@ -300,7 +302,7 @@ all processes share. A larger one gets its own, which the writer does not keep. 
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing, and neither does
 reading a value, except for bigints. Reading `start` and `prepare` makes their lists.
 
-A run without host calls is one message each way, a host call one each way. The first run of a text in a
+A run without host calls is one message each way, a host call one each way. A tenant's first run of a text in a
 process adds one there, with nothing to wait for.
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program

@@ -91,7 +91,7 @@ export interface IsotapeOptions {
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
-  work, up to 8 MiB of source texts for each process, and the answers of
+  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and the answers of
   at most `hostCalls` calls for each run. An answer counts as a call in flight until the pipe has taken it, so
   a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -728,10 +728,11 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 
 ## Calling the same function many times
 
-Call `run` with the same `code` and `modules` each time. isotape recognizes each text: a worker process
+Call `run` with the same `code` and `modules` each time. isotape recognizes each text of a tenant: a worker process
 gets it once and keeps the compiled form for that tenant. There is no separate "compile" step and
-nothing to free: the store has a fixed size, 8 MiB of source texts in each process, and texts not used for the longest time leave it first. One
-that comes back is sent and compiled again.
+nothing to free: the store has a fixed size, 8 MiB of source texts for each tenant in each process, and texts not used
+for the longest time leave it first. One that comes back is sent and compiled again. For `'shared-process'` see also
+[there](#placement).
 
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
@@ -764,6 +765,11 @@ next `input`.
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
+- Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
+  could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times. All tenants
+  of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those not used for
+  the longest time leave, whoever they belong to. So a tenant with ever new texts can push out at most 8 MiB of the
+  others' at a time, and then pushes out its own; a run whose text has left sends it again.
 - In `'shared-process'` a [program that does not stop](#limits) costs others time: runs in the same process that have
   not begun go back to the queue, and wait there for another turn of their tenant.
 - In `'shared-process'` one thread sends the [calls](#host-functions) of all programs that go on computing. It looks
@@ -913,7 +919,7 @@ also compiles one short script of isotape's.
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects |
-| the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
+| a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
 | each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |

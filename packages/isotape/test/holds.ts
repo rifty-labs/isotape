@@ -5,14 +5,15 @@
 import type { TestContext } from "node:test";
 import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
-import type { WorkerProcess } from "../src/process.ts";
+import type { Tenant, WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
-const TEXT_BYTES = 8 * 1024 * 1024;
+const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
+const TEXT_BYTES = 64 * 1024 * 1024;
 const LATE_MS = 10_000;
 const SEND_MS = 30_000;
 
@@ -155,18 +156,33 @@ export function broken(pool: Pool): string[] {
       must(bytes <= most, "a message that arrives in pieces has more room than the limits of its run");
     }
     let bytes = 0;
+    const bytesOf = new Map([...texts].map(({ tenant }) => [tenant, 0]));
     const named = new Map(own.flatMap(({ texts }) => texts).map((text) => [text, 0]));
     for (const { texts } of own) for (const text of texts) named.set(text, named.get(text)! + 1);
-    for (const text of texts.values()) {
+    for (const text of texts) {
       bytes += text.size;
+      bytesOf.set(text.tenant, bytesOf.get(text.tenant)! + text.size);
+      must(text.tenant.texts.get(text.key) === text, "a text is in the store, and its tenant does not have it");
       must(text.unsent === (named.get(text) ?? 0), "a text is kept for a run that is not there, or not for one that is");
       named.delete(text);
     }
     must(named.size === 0, "a run waits to be sent, and its text is not there");
     must(bytes === textBytes, "the texts have another size than is counted");
+    for (const [tenant, bytes] of bytesOf) {
+      must(bytes === tenant.textBytes, "the texts of a tenant have another size than is counted");
+      const waits = own.some(({ texts }) => texts[0]?.tenant === tenant);
+      must(bytes <= TENANT_TEXT_BYTES || waits, "a tenant has more than its part of the store");
+    }
+    const namesOf = new Map<Tenant, string>();
+    for (const { texts, request } of own) {
+      for (const { tenant } of texts) {
+        must((namesOf.get(tenant) ?? request.tenant) === request.tenant, "a run has a text that was sent for another tenant");
+        namesOf.set(tenant, request.tenant);
+      }
+    }
     // A run that waits to be sent brings what it needs, and makes room when it goes out.
     must(bytes <= TEXT_BYTES || own.some(({ texts }) => texts.length > 0), "texts stay beyond the store");
-    const ids = new Set([...texts.values()].map(({ id }) => id));
+    const ids = new Set([...texts].map(({ id }) => id));
     const heldIds = new Set([...held.keys()].map(({ id }) => id));
     let left = 0;
     const answers = new Map<number, number>();
@@ -191,7 +207,7 @@ export function broken(pool: Pool): string[] {
     // The store let go of them when the pipe had a part. Few runs do that: a cancelled one, whose text began to go
     // out later, and one that is refused. Those keep no place, so many refused in a row could leave more than this for
     // a moment; it takes messages of 2 GiB, and the rounds do not refuse so many.
-    must(left <= 2 * TEXT_BYTES, "texts that nothing names wait for the pipe, and more and more of them");
+    must(left <= 2 * TENANT_TEXT_BYTES, "texts that nothing names wait for the pipe, and more and more of them");
   }
 
   // The pool as a whole.

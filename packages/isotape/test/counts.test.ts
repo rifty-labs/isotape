@@ -177,7 +177,7 @@ test("a host call is one message each way, and calls overlap", time, async (t) =
   assert.deepEqual(received, ["call", "call", "call", "ended"]);
 });
 
-test("each text goes to a process once, also when several runs share it", time, async (t) => {
+test("each text goes to a process once for each tenant, also when several runs share it", time, async (t) => {
   const { run } = open(t, { placement: "shared-process" });
   const take = watch(t);
   const code = "import a from 'a'; import b from 'b'; export default a + b";
@@ -185,12 +185,52 @@ test("each text goes to a process once, also when several runs share it", time, 
   const results = await Promise.all(["x", "y", "x"].map((tenant) => run(tenant, { code, modules })));
   assert.ok(results.every((result) => result.status === "ok" && result.value === 3));
   const { sent, tenants } = take();
-  assert.deepEqual(sent, ["hello", "text", "text", "text", "start", "start", "start"]);
+  assert.deepEqual(sent.sort(), ["hello", "start", "start", "start", ...Array(6).fill("text")]);
   // What is compiled for one tenant is not used for another.
   assert.deepEqual(tenants, [1, 2, 1]);
 });
 
-test("a process keeps 8 MiB of texts; the one not used for longest leaves first and comes back", time, async (t) => {
+test("a tenant's first run of a program is the same whether another tenant has run it or not", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  // The name of a short text in the store is the text, that of a long one is made of it.
+  for (const length of [10, 1 << 20]) {
+    const program = (i: number) => ({ code: `export default ${i}; //${"x".repeat(length)}` });
+    await run("a", program(1));
+    const take = watch(t);
+    await run("b", program(1));
+    const known = take();
+    await run("b", program(2));
+    assert.deepEqual(known, take());
+    assert.deepEqual(known.sent, ["text", "start"]);
+  }
+});
+
+test("a tenant with many texts pushes out only its own", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  await run("a");
+  const take = watch(t);
+  for (let i = 0; i < 10; i++) await run("b", { code: `export default ${i}; //${"x".repeat(1 << 20)}` });
+  assert.equal(take().sent.filter((kind) => kind === "release").length, 3);
+  await run("a");
+  assert.deepEqual(take().sent, ["start"]);
+});
+
+test("a process keeps 64 MiB of texts of all tenants; the one not used for longest leaves first", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  const code = `export default 1; //${"x".repeat(7.5 * (1 << 20))}`;
+  for (let i = 0; i < 8; i++) await run(`tenant ${i}`, { code });
+  await run("tenant 0", { code });
+  const take = watch(t);
+  await run("tenant 8", { code });
+  assert.deepEqual(take().sent.sort(), ["release", "start", "text"]);
+  // It was used since; the one of tenant 1 is what left.
+  await run("tenant 0", { code });
+  assert.deepEqual(take().sent, ["start"]);
+  await run("tenant 1", { code });
+  assert.deepEqual(take().sent.sort(), ["release", "start", "text"]);
+});
+
+test("a process keeps 8 MiB of texts of a tenant; the one not used for longest leaves first and comes back", time, async (t) => {
   const { run } = open(t);
   const code = (i: number) => `export default ${i}; //${"x".repeat(1 << 20)}`;
   const value = async (i: number) => {
