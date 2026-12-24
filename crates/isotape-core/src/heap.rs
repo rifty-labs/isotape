@@ -285,10 +285,9 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
-    /// The service knows the limits of its runs, and not what a state wastes. So that is no part of what is
-    /// claimed: the run waits for it.
+    /// The service counts the same, so it never asks for more than there is.
     pub(crate) fn new(heap_bytes: usize, held: Held) -> Result<Self, Error> {
-        let asked = heap_bytes + HEAP_CUSHION;
+        let asked = share_of(heap_bytes, held);
         let mut heap = with_a_place();
         let left = SHARED_HEAP_BYTES - heap.claimed;
         if asked > left {
@@ -299,11 +298,11 @@ impl Claim {
             heap_bytes,
             held,
             claimed: Mutex::new(Some(asked)),
-            place: heap.queue(share_of(heap_bytes, held)),
+            place: heap.queue(asked),
         })
     }
 
-    /// Waits until runs that have ended gave back enough, and until there is room for what the state wastes.
+    /// Waits until runs that have ended gave back enough, and programs what they have beyond their shares.
     /// `None` if the process is about to end, or if `is_cancelled` says so; see [`wake`].
     pub(crate) fn take(
         &self,
@@ -1296,8 +1295,7 @@ mod tests {
         assert_eq!(first.load(Ordering::Relaxed), 7);
     }
 
-    /// A run is accepted that needs `addresses`, most of them for what its state wastes: the limits of all that are
-    /// accepted must fit.
+    /// A run is accepted that needs `addresses`, most of them for what its state wastes.
     fn accepted(addresses: usize) -> Claim {
         let wasted = addresses.saturating_sub(100 * MIB).min(MOST_WASTED);
         let held = Held {
