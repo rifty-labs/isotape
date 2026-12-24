@@ -130,9 +130,9 @@ export class WorkerProcess implements ChildOwner, Place {
   #given = 0;
   /** Also those that were taken back before they were sent. */
   #taken = 0;
-  /** Since when it takes no more runs. */
   #isLeaving = false;
   #isWornOut = false;
+  /** Since when it takes no more runs. */
   #leavingSince = Infinity;
   #awake = true;
 

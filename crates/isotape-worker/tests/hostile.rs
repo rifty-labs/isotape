@@ -455,10 +455,14 @@ fn a_program_that_holds_too_much_outside_the_heap_is_stopped() {
 /// the ceiling the parser takes 1 GiB here, and small functions can be made that take many more.
 #[test]
 fn a_call_that_takes_far_too_much_outside_the_heap_loses_the_program_and_not_its_neighbours() {
+    // In small steps, past both marks.
     for source in [
-        // In small steps, past both marks.
         "new Function('return [' + '{ a: 1 },'.repeat(6e6) + ']')",
         "const n = 1e7; JSON.parse('['.repeat(n) + ']'.repeat(n))",
+    ] {
+        lost_job(&outside_the_heap(source), FULL_OR_LATE).assert_limit("memory");
+    }
+    for source in [
         // Done before the second is over in which a program has to stop: only the ceiling sees it.
         "'\\u1e9b\\u0323'.repeat(1 << 25).normalize('NFKD').length",
         // In one step, from almost nothing past the ceiling.

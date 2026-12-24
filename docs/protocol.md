@@ -137,7 +137,7 @@ moment, for either.
 | `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it took more working memory there than a program may hold, see `docs/api.md` |
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
-| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
+| `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
 that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
@@ -165,8 +165,8 @@ program may have been there. The worker ends loudly if a `prepare` comes after a
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
 **A state** is 32 bytes of isotape's, then V8's. The 32 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape, for V8 and how it was built, and for the native functions a state can refer to; and two numbers of 8
-bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
+of isotape, for V8, how it was built and its flags, and for the native functions a state can refer to; and two numbers
+of 8 bytes, what loading it takes of the heap and in `ArrayBuffer`s. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
 bytes or gives them out. The 32 bytes find a mistake, such as a worker that was replaced while the service ran. They
 are no protection.

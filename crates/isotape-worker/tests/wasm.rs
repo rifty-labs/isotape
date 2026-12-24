@@ -4,7 +4,7 @@
 mod service;
 
 use service::hostile::{
-    DID_NOT_STOP, NEXT, NEXT_RESULT, OUT_OF_MEMORY, STACK_FULL, assert_lost, hostile, hostile_job,
+    DID_NOT_STOP, FULL_OR_LATE, NEXT, NEXT_RESULT, STACK_FULL, assert_lost, hostile, hostile_job,
     lost_job,
 };
 use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
@@ -560,7 +560,7 @@ fn checking_functions_counts_however_many_there_are() {
                    WebAssembly.validate(wasm(T0, section(3, leb(9), times(9, [0])),
                      section(10, [9], ...Array(8).fill(nested(1e5)), nested(2.4e6))))")
         };
-        lost_job(&job, OUT_OF_MEMORY).assert_limit("memory");
+        lost_job(&job, FULL_OR_LATE).assert_limit("memory");
     }
 }
 
@@ -663,7 +663,7 @@ fn optimizing_counts() {
          for (let i = 0; i < 10000; i++) f(0);
          'not optimized'",
     );
-    lost_job(&job, OUT_OF_MEMORY).assert_limit("memory");
+    lost_job(&job, FULL_OR_LATE).assert_limit("memory");
 }
 
 /// Bounds are checked in the code itself, not with a signal: a signal for a full stack is ours.

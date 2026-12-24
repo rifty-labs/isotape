@@ -3,7 +3,7 @@
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `Atomics.waitAsync`
 does not work yet; an error says so. Also not there yet: isotape does not watch how much memory a worker process
-keeps or how far it grows; and it keeps the source texts of programs, but not their compiled form, so each run
+has in all or how far it grows; and it keeps the source texts of programs, but not their compiled form, so each run
 compiles its own. For a first look, read the [README](../README.md).
 
 Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program](#the-program) ·
