@@ -88,6 +88,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and tables
     /// in its working memory, such as those of `Intl` and of the functions that modules import.
     ///
+    /// Can come after `ended`: how much is left shows only when the isolate is gone.
+    ///
     /// By default this is the same as `leaving`.
     fn worn_out(&self) {
         self.leaving();
@@ -275,6 +277,10 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
             running.say_end(body);
         }
     });
+    // Not when the next one starts: maybe none does, and the process would keep it all.
+    if malloc::too_much_left() || pages::too_much_code_left() {
+        running.wear_out();
+    }
     drop(share);
 }
 
@@ -294,9 +300,6 @@ fn in_isolate(
         None => counts::context(scope),
     };
     let scope = &mut v8::ContextScope::new(scope, context);
-    if malloc::too_much_left() || pages::too_much_code_left() {
-        running.wear_out();
-    }
     wasm::guard(scope, running.clone());
     match program.snapshot {
         Some(_) => wasm::open_in_snapshot(scope),
@@ -841,7 +844,7 @@ pub(crate) mod tests {
         }));
     }
 
-    /// What `pages` counts is tested there; here, that each program looks at it.
+    /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone.
     #[test]
     fn code_that_stays_wears_the_process_out() {
         if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
@@ -855,7 +858,7 @@ pub(crate) mod tests {
         assert_eq!(filled.iter().count(), 0);
         let (said, hears) = mpsc::channel();
         start(Program::new("export default 1"), Line(said)).unwrap();
-        assert_eq!(hears.iter().collect::<Vec<_>>(), ["worn out", "ended"]);
+        assert_eq!(hears.iter().collect::<Vec<_>>(), ["ended", "worn out"]);
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of

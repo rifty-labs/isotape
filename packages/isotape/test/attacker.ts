@@ -120,6 +120,14 @@ const attacks: Record<string, () => void> = {
     onStart(() => send(Kind.wornOut, 0));
     on(Kind.cancel, () => send(Kind.leaving, 0));
   },
+  /** Is worn out once its run is gone. */
+  "worn out after an end": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      ended(run, ok);
+      setTimeout(send, 50, Kind.wornOut, 0);
+    });
+  },
   /** Hands back a run when it is cancelled. */
   "too late": () => {
     send(Kind.hello, 0, writeHello);

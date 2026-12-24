@@ -303,6 +303,13 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
   await gone;
 });
 
+test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
+  const { worker, run, gone } = lone(t, "worn out after an end");
+  assert.equal((await run.result).status, "ok");
+  assert.equal(worker.isEnding, false);
+  await gone;
+});
+
 test("the runs of a process that is worn out have all their time", time, async (t) => {
   const { worker, run, late, gone } = lone(t, "worn out", { limits: { wallMs: 100_000 } });
   while (!worker.isLeaving) await sleep(5);

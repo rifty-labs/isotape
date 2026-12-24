@@ -495,7 +495,7 @@ Whole numbers:
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
   for it. When programs have left more than 256 MiB, isotape replaces the process; for the runs in it
-  see [Placement](#placement).
+  see [Placement](#placement). Those may leave more before they end, each up to the 256 MiB it may hold.
 - V8 also holds memory that is not counted. A process that grows far
   past the limits of its runs is ended. If it had only one run since it started, that run reports
   `'memory'`. Otherwise isotape cannot tell which run it was, a finished one included, and all in it are
