@@ -1362,8 +1362,8 @@ pub(crate) mod tests {
         fn ended(&self, body: Vec<u8>) {
             let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
             _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
-            // Before the two times.
-            let said = match body[body.len() - 17] >> 1 {
+            // Before the three times.
+            let said = match body[body.len() - 25] >> 1 {
                 0 => Said::Ended,
                 _ => Said::Stays,
             };
