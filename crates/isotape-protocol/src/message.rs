@@ -1,7 +1,7 @@
 use crate::{
     EncodeError, EncodedValue, Frame, Source, Str, Violation, frames,
+    value::write_value_for_service,
     wire::{ALIGNMENT, Reader, put_bytes, put_text, put_varint, varint_len},
-    write_value,
 };
 
 /// Raised with every change of the format; both sides must have the same.
@@ -116,7 +116,7 @@ pub struct Start<'a> {
     /// Output kept, both streams together.
     pub output_bytes: u32,
     /// The largest size of a result, and of the arguments of all host calls in flight together: see
-    /// [`write_value`].
+    /// [`write_value`](crate::write_value).
     pub value_bytes: u32,
     /// Host calls in flight at once.
     pub host_calls: u32,
@@ -301,7 +301,7 @@ pub fn write_call<S: Source>(
     body.clear();
     put_varint(body, call);
     put_varint(body, function);
-    write_value(body, source, value, most)
+    write_value_for_service(body, source, value, most)
 }
 
 /// The program was given answers whose messages have `bytes` bytes together, since this was said last. At least
@@ -399,7 +399,7 @@ impl<'a> Ended<'a> {
     ) -> Result<Self, EncodeError> {
         body.clear();
         body.push(0);
-        write_value(body, source, value, most)?;
+        write_value_for_service(body, source, value, most)?;
         Ok(Self {
             body,
             stays: false,

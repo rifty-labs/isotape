@@ -232,10 +232,34 @@ export function compose(write: (writer: Writer) => void): Buffer {
 const KEYS = 512;
 const keys: string[] = new Array<string>(KEYS).fill("");
 
+/** The longest `Uint8Array` in a message, `ALIGNED_FROM` bytes or more: where its content begins in the body, and its length. */
+export interface Longest {
+  readonly at: number;
+  readonly length: number;
+}
+
+/**
+ * The content of the longest `Uint8Array`, taken out of the message while it arrived. In its place the message has
+ * `gapOf(bytes.length)` bytes that mean nothing.
+ */
+export interface Apart {
+  readonly at: number;
+  /** In an `ArrayBuffer` of their own, of exactly their length. */
+  readonly bytes: Uint8Array;
+}
+
+/** So many bytes in place of `length`: what comes after them stands as before to a multiple of `ALIGNMENT`. */
+export function gapOf(length: number): number {
+  return length % ALIGNMENT;
+}
+
 /** Reads one message. Each read checks that the bytes are there and throws `ProtocolError`. */
 export class Reader {
   readonly buffer: Buffer;
   position = 0;
+  #apart: Apart | undefined;
+  /** What the message says of its longest `Uint8Array`, until that is read. */
+  #longest: Longest | undefined;
   /** Gives the bytes at a place in the worker's file. Only for the tests, where one plays the worker. */
   file: ((at: number, length: number) => Uint8Array) | undefined;
   /** What the value being read has taken, by the charges of docs/protocol.md, and may take. */
@@ -248,8 +272,9 @@ export class Reader {
    */
   #owed = 0;
 
-  constructor(buffer: Buffer) {
+  constructor(buffer: Buffer, apart?: Apart) {
     this.buffer = buffer;
+    this.#apart = apart;
   }
 
   /** Moves past `bytes` bytes and returns where they start. */
@@ -309,17 +334,50 @@ export class Reader {
     return this.buffer.subarray(start, start + length);
   }
 
-  /** The content of a `Uint8Array`: as `bytes`, and padded if it is long. */
-  content(): Buffer {
+  /** What stands in front of a value that may hold a long `Uint8Array`: where the longest is, or zeros if there is none. */
+  longest(): Longest | undefined {
+    const at = this.buffer.readUInt32LE(this.take(4));
+    const length = this.buffer.readUInt32LE(this.take(4));
+    if (at === 0 && length === 0) return undefined;
+    if (length < ALIGNED_FROM || at % ALIGNMENT !== 0 || at < this.position) throw new ProtocolError("bad-field");
+    return { at, length };
+  }
+
+  /** Until `foundLongest` the value that is read must have it. */
+  expectLongest(longest: Longest | undefined): void {
+    this.#longest = longest;
+  }
+
+  /** Whether there is one where the message said, if it said so. */
+  get foundLongest(): boolean {
+    return this.#longest === undefined && this.#apart === undefined;
+  }
+
+  /** The content of a `Uint8Array`: as `bytes`, and padded if it is long. If it came apart, that is it, and else a part of the message. */
+  content(): Uint8Array {
     const length = this.varint();
     if (length >= ALIGNED_FROM) {
       const end = Math.ceil(this.position / ALIGNMENT) * ALIGNMENT;
       for (let i = this.take(end - this.position); i < end; i++) {
         if (this.buffer[i] !== 0) throw new ProtocolError("bad-field");
       }
+      if (this.#longest?.at === this.position && this.#longest.length === length) {
+        const apart = this.#apart;
+        this.#longest = undefined;
+        this.#apart = undefined;
+        if (apart !== undefined) {
+          this.take(gapOf(length));
+          return apart.bytes;
+        }
+      }
     }
     const start = this.take(length);
     return this.buffer.subarray(start, start + length);
+  }
+
+  /** Whether `content` gave a part of the message, which does not stay. */
+  isPart(content: Uint8Array): boolean {
+    return content.buffer === this.buffer.buffer;
   }
 
   /** Where the content of a `Uint8Array` lies in the worker's file. */

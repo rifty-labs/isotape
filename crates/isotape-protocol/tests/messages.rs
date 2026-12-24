@@ -8,9 +8,9 @@ use common::{
     Model, ModelSource, cases, check_message, check_session, decode_value, opened, source, text,
 };
 use isotape_protocol::{
-    Answer, Code, EncodeError, Ended, ErrorText, Header, Kind, Limit, Outcome, Session,
-    SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames, write_call, write_hello,
-    write_taken, write_unavailable, write_worn_out,
+    Answer, Code, EncodeError, EncodedValue, Ended, ErrorText, Header, Kind, Limit, Outcome,
+    Session, SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames, write_call,
+    write_hello, write_taken, write_unavailable, write_worn_out,
 };
 use serde_json::{Value as Json, json};
 use vectors::{hex, list, model, vectors};
@@ -544,5 +544,89 @@ fn damaged_messages_give_a_message_or_an_error() {
         let (kind, mut body) = random.pick(&bodies);
         random.mutate(&mut body);
         check_message(kind, &body);
+    }
+}
+
+/// The service puts the bytes that are named into memory of their own while they arrive.
+#[test]
+fn a_value_for_the_service_begins_with_where_its_longest_bytes_are() {
+    const LONG: usize = 64 * 1024;
+    let (count, mut random) = cases(300);
+    for _ in 0..count {
+        let mut lengths = Vec::new();
+        let mut items = Vec::new();
+        for number in 0..random.below(4) as u8 {
+            items.push(random.model(2));
+            let length = LONG - 1 + random.below(10);
+            lengths.extend((length >= LONG).then_some((length, number)));
+            items.push(Model::Bytes(vec![0xf0 | number; length]));
+        }
+        let value = match (random.below(3), items.pop()) {
+            (0, Some(alone)) => {
+                lengths.retain(|&(_, number)| {
+                    alone == Model::Bytes(vec![0xf0 | number; length_of(&alone)])
+                });
+                alone
+            }
+            (_, last) => Model::Array([items, last.into_iter().collect()].concat()),
+        };
+        let mut from = ModelSource::default();
+        let (mut call, mut end) = (Vec::new(), Vec::new());
+        let size = write_call(&mut call, 300, 1, &mut from, &source(&value), u32::MAX).unwrap();
+        assert_eq!(size, common::size(&value), "it does not count");
+        assert!(call.len() <= size as usize + 3);
+        Ended::ok(&mut end, &mut from, &source(&value), u32::MAX).unwrap();
+        for (body, before) in [(call, 3), (end, 1)] {
+            let may_have_one = !matches!(&value, Model::Bytes(bytes) if bytes.len() < LONG);
+            assert_eq!(body[before] == 14, may_have_one);
+            let start = before + if may_have_one { 9 } else { 0 };
+            assert_eq!(
+                decode_value(&EncodedValue::at(&body, start)).as_ref(),
+                Ok(&value)
+            );
+            if !may_have_one {
+                continue;
+            }
+            let [at, length] = [1, 5]
+                .map(|i| u32::from_le_bytes(body[before + i..][..4].try_into().unwrap()) as usize);
+            // The first, if several are the longest.
+            let longest = lengths
+                .iter()
+                .copied()
+                .max_by_key(|&(length, number)| (length, u8::MAX - number));
+            match longest {
+                None => assert_eq!((at, length), (0, 0)),
+                Some((longest, number)) => {
+                    assert_eq!((at % 8, length), (0, longest));
+                    assert!(
+                        body[at..at + length]
+                            .iter()
+                            .all(|&byte| byte == 0xf0 | number)
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn length_of(value: &Model) -> usize {
+    match value {
+        Model::Bytes(bytes) => bytes.len(),
+        _ => 0,
+    }
+}
+
+/// A value that cannot hold long bytes is not longer for it, and neither is one that is not for the service.
+#[test]
+fn a_plain_value_has_nothing_in_front() {
+    for (value, bytes) in [
+        (Model::Undefined, &[0_u8][..]),
+        (Model::String(common::units("a")), &[7, 2, b'a']),
+        (Model::Bytes(vec![5]), &[9, 1, 5]),
+    ] {
+        let mut body = Vec::new();
+        let mut from = ModelSource::default();
+        Ended::ok(&mut body, &mut from, &source(&value), u32::MAX).unwrap();
+        assert_eq!(body, [&[0], bytes].concat());
     }
 }
