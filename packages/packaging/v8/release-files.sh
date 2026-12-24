@@ -17,11 +17,12 @@ for one in "$1"/*-a; do
 done
 [ "$builds" = 4 ] || { echo "there are $builds builds, not 4" >&2; exit 1; }
 
-# The sources too: V8's tag stays, but Deno's branch does not.
+# The sources too: V8's tag stays, but Deno's branch does not. The same date for each file, so that the same bytes come out
+# every time.
 work=$(mktemp -d)
 "$here/take-source.sh" "$work/v8"
 sources=$release/v8-$V8-sources.tar.gz
-git -C "$work/v8" archive --format=tar "$V8_TREE" | gzip -9n > "$sources"
+git -C "$work/v8" archive --format=tar --mtime=2000-01-01T00:00:00Z "$V8_TREE" | gzip -9n > "$sources"
 # Whoever unpacks it gets this tree, whatever .gitattributes says.
 mkdir "$work/unpacked"
 tar -xzf "$sources" -C "$work/unpacked"
