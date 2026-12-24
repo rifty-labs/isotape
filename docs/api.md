@@ -729,8 +729,10 @@ const result = await isotape.run({
   `buffer.transferToFixedLength()`. One that the setup has transferred may stay: it holds nothing any more.
 - **What cannot be kept:** objects of `Intl` such as `new Intl.NumberFormat()`; a `FinalizationRegistry` with an
   object that is gone; timers still waiting; an `import()` of a module that has not finished; a
-  resizable `ArrayBuffer`; a changed or deleted `Error.stackTraceLimit`. Do those on first use too. Nor can more than
-  504 MiB of objects, or 1008 MiB in `ArrayBuffer`s, and correspondingly less of both.
+  resizable `ArrayBuffer`; a changed or deleted `Error.stackTraceLimit`; an `ArrayBuffer` that leads to a `DataView`
+  of itself, such as `buffer.view = new DataView(buffer)`, which V8 gets right only in some cases, while
+  `{ buffer, view }` is fine. Do those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in
+  `ArrayBuffer`s, and correspondingly less of both.
   `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
 - **A setup with any of these rejects `ISOTAPE_SETUP_FAILED`,** and so does one that throws, reaches a limit or
   ends its process. isotape looks for what it knows, V8 refuses what else it cannot store, often by ending the
