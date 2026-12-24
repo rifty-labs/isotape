@@ -13,6 +13,9 @@ ptrcomp = ["isotape-core/ptrcomp"]
 # Changes nothing in `isotape-worker`. It adds the second program below, which the tests need on a
 # system that has no sandbox yet.
 unlocked-for-tests = []
+# For the bench alone, never for a worker that is shipped. Without `ptrcomp` the worker cannot count
+# what V8 takes from malloc, and does not start V8. With this it does, and that memory has no bound.
+uncounted-for-bench = []
 
 [[bin]]
 name = "isotape-worker"

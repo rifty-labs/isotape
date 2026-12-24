@@ -278,7 +278,12 @@ pub fn start(program: Program) -> Result<Running, Error> {
 impl Running {
     /// The end of the run. Its isolate may still be there.
     pub fn end(&self) -> Ended {
-        Ended::read(&self.0.recv().unwrap())
+        Ended::read(&self.body())
+    }
+
+    /// The same as the message it comes in.
+    pub fn body(&self) -> Vec<u8> {
+        self.0.recv().unwrap()
     }
 
     pub fn cancel(&self) {

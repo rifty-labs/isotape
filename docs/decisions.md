@@ -41,3 +41,12 @@ Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it r
 working memory that programs left when they ended. Cost: a program waits
 while its WebAssembly is compiled; a named error for the rare program that needs more; and with each new V8 the
 ways to its compiler have to be looked through again.
+
+## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
+
+Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
+document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand
+on the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is
+no OS sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file and a
+socket are refused and that threads still work, and refuses to run, by name, if not. A break in any other rule
+only our tests on that version show, so each new macOS needs a run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.

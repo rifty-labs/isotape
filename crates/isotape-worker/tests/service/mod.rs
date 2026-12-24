@@ -14,7 +14,9 @@ pub mod hostile;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
 
@@ -32,6 +34,7 @@ pub const ENVIRONMENT: u16 = 8;
 pub const ANSWER: u16 = 3;
 pub const CANCEL: u16 = 4;
 pub const TEXT: u16 = 6;
+pub const BYTES: u16 = 7;
 pub const RELEASE: u16 = 9;
 
 /// More than any program here needs, so that a slow machine does not change an outcome.
@@ -64,6 +67,8 @@ pub struct Job<'a> {
     pub environment: u32,
     pub host: &'a [&'a str],
     pub input: Model,
+    /// The input is an array of these shared bytes instead, if there are any.
+    pub shared_bytes: &'a [u32],
     pub heap_mib: u32,
     pub buffers_mib: u32,
     pub cpu_ms: u32,
@@ -82,6 +87,7 @@ impl Default for Job<'_> {
             environment: 0,
             host: &[],
             input: Model::Undefined,
+            shared_bytes: &[],
             heap_mib: 64,
             buffers_mib: 64,
             cpu_ms: LONG,
@@ -110,13 +116,34 @@ impl<'a> Job<'a> {
     }
 }
 
-/// The worker the tests run in. isotape has a sandbox for Linux only, and without one the real worker
-/// refuses, see `without_the_lock_nothing_runs`.
-#[cfg(target_os = "linux")]
+/// Whether isotape has a sandbox for this system.
+pub const HAS_SANDBOX: bool = cfg!(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+));
+
+/// The worker the tests run in: the real one, but where isotape has no sandbox it refuses, see
+/// `without_the_lock_nothing_runs`.
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
-#[cfg(all(not(target_os = "linux"), feature = "unlocked-for-tests"))]
+#[cfg(all(
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    feature = "unlocked-for-tests"
+))]
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker-unlocked");
-#[cfg(all(not(target_os = "linux"), not(feature = "unlocked-for-tests")))]
+#[cfg(all(
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    not(feature = "unlocked-for-tests")
+))]
 compile_error!(
     "isotape has no sandbox here: `cargo test --features isotape-worker/unlocked-for-tests`"
 );
@@ -130,12 +157,25 @@ pub struct Service {
     /// It has to say so.
     is_unlocked: bool,
     input: Option<ChildStdin>,
+    /// What [`Self::at_once`] collects.
+    together: Option<Vec<u8>>,
     messages: Receiver<Message>,
     /// Came while a test waited for another one.
     kept: VecDeque<Message>,
     errors: JoinHandle<String>,
     last_run: u32,
     last_object: u32,
+}
+
+/// Counts the reads that brought something.
+struct CountingReads<R>(R, Arc<AtomicU32>);
+
+impl<R: Read> Read for CountingReads<R> {
+    fn read(&mut self, room: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(room)?;
+        self.1.fetch_add(u32::from(read > 0), Ordering::Relaxed);
+        Ok(read)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -195,15 +235,48 @@ impl Service {
     }
 
     /// Has said nothing yet.
-    pub fn silent(mut command: Command) -> Self {
-        let is_unlocked = cfg!(not(target_os = "linux")) && command.get_program() == WORKER;
+    pub fn silent(command: Command) -> Self {
+        Self::over(command, Stdio::piped(), |output| output.unwrap())
+    }
+
+    /// A worker that has said hello, and how often it has written to its pipe since it started. The
+    /// pipe keeps every write of up to 4096 bytes apart, and gives one at a time.
+    #[cfg(target_os = "linux")]
+    pub fn counting_writes() -> (Self, Arc<AtomicU32>) {
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+
+        let mut ends = [0; 2];
+        // SAFETY: `ends` has room for the two descriptors.
+        let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_DIRECT | libc::O_CLOEXEC) };
+        assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the system has just made them, and nobody else has them.
+        let [reader, writer] = ends.map(|end| unsafe { File::from_raw_fd(end) });
+        let writes = Arc::new(AtomicU32::new(0));
+        let count = writes.clone();
+        let mut service = Self::over(command(), writer.into(), |_| CountingReads(reader, count));
+        service.send(HELLO, 0, &write_hello());
+        let first = service.next();
+        assert!(matches!(first, Message::Hello), "{first:?}");
+        (service, writes)
+    }
+
+    /// `output` gives the end of the pipe that the worker's messages come out of.
+    fn over<R: Read + Send + 'static>(
+        mut command: Command,
+        stdout: Stdio,
+        output: impl FnOnce(Option<ChildStdout>) -> R,
+    ) -> Self {
+        let is_unlocked = !HAS_SANDBOX && command.get_program() == WORKER;
         let mut child = command
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let output = child.stdout.take().unwrap();
+        // It holds an end of the pipe, which would then never close.
+        drop(command);
+        let output = output(child.stdout.take());
         let mut errors = child.stderr.take().unwrap();
         let (sender, messages) = channel();
         thread::spawn(move || {
@@ -226,6 +299,7 @@ impl Service {
         });
         Self {
             input: child.stdin.take(),
+            together: None,
             child,
             is_unlocked,
             messages,
@@ -243,7 +317,18 @@ impl Service {
 
     /// The worker may have ended already: whoever cares looks at its end.
     pub fn write(&mut self, bytes: &[u8]) {
+        if let Some(together) = &mut self.together {
+            return together.extend_from_slice(bytes);
+        }
         let _ = self.input.as_mut().unwrap().write_all(bytes);
+    }
+
+    /// What `send` sends goes to the pipe in one write, and the worker reads up to 4096 bytes of it in one.
+    pub fn at_once(&mut self, send: impl FnOnce(&mut Self)) {
+        self.together = Some(Vec::new());
+        send(self);
+        let bytes = self.together.take().unwrap();
+        self.write(&bytes);
     }
 
     pub fn send(&mut self, kind: u16, id: u32, body: &[u8]) {
@@ -265,6 +350,12 @@ impl Service {
     pub fn environment(&mut self, state: &[u8]) -> u32 {
         self.last_object += 1;
         self.send(ENVIRONMENT, self.last_object, state);
+        self.last_object
+    }
+
+    pub fn shared_bytes(&mut self, bytes: &[u8]) -> u32 {
+        self.last_object += 1;
+        self.send(BYTES, self.last_object, bytes);
         self.last_object
     }
 
@@ -340,8 +431,20 @@ impl Service {
         if body.len() % 2 == 1 {
             body.push(0);
         }
-        body.extend(model::encode(&job.input, u32::MAX).unwrap());
+        match job.shared_bytes {
+            [] => body.extend(model::encode(&job.input, u32::MAX).unwrap()),
+            ids => put_shared_bytes(&mut body, ids),
+        }
         body
+    }
+
+    /// Answers with an array of shared bytes.
+    pub fn answer_shared_bytes(&mut self, call: &Call, ids: &[u32]) {
+        let mut body = Vec::new();
+        put_varint(&mut body, call.call);
+        body.push(0);
+        put_shared_bytes(&mut body, ids);
+        self.send(ANSWER, call.run, &body);
     }
 
     pub fn answer(&mut self, call: &Call, value: &Model) {
@@ -386,13 +489,14 @@ impl Service {
             .unwrap_or_else(|_| panic!("the worker ended: {:?}", self.child.wait()))
     }
 
-    /// The first message that `wanted` takes. The others are kept.
+    /// The first message that `wanted` takes. The others are kept, in their order.
     #[track_caller]
     fn wait<T>(&mut self, wanted: impl Fn(Message) -> Result<T, Message>) -> T {
-        for _ in 0..self.kept.len() {
+        for passed in 0..self.kept.len() {
             match wanted(self.kept.pop_front().unwrap()) {
                 Ok(found) => {
-                    // What is left of this round keeps its order only within the round.
+                    // Those before it are at the back now, and go to the front again.
+                    self.kept.rotate_right(passed);
                     return found;
                 }
                 Err(other) => self.kept.push_back(other),
@@ -437,16 +541,6 @@ impl Service {
     pub fn leaving(&mut self) {
         self.wait(|message| match message {
             Message::Leaving => Ok(()),
-            other => Err(other),
-        });
-    }
-
-    /// `run` is lost, which the worker says before the run ends.
-    #[track_caller]
-    pub fn leaving_with(&mut self, run: u32) {
-        self.wait(|message| match message {
-            Message::Leaving => Ok(()),
-            Message::Ended(id, ended) if id == run => panic!("not lost: {ended:?}"),
             other => Err(other),
         });
     }
@@ -536,4 +630,14 @@ pub fn put_string(body: &mut Vec<u8>, text: &str) {
         body.push(0);
     }
     body.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+}
+
+/// An array of them.
+pub fn put_shared_bytes(body: &mut Vec<u8>, ids: &[u32]) {
+    body.push(10);
+    put_varint(body, ids.len() as u32);
+    for &id in ids {
+        body.push(12);
+        put_varint(body, id);
+    }
 }

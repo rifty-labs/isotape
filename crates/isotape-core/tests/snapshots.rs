@@ -1,11 +1,11 @@
-//! Programs that start from a snapshot, and bytes that programs share.
+//! Programs that start from a snapshot.
 
 mod common;
 
 use std::sync::Arc;
 
 use common::{Outcome, prepare, small, state, state_of, try_run};
-use isotape_core::{Error, Input, Limits, Program, Setup, SharedBytes, Snapshot};
+use isotape_core::{Error, Limits, Program, Setup, Snapshot};
 
 #[track_caller]
 fn assert_value(program: &Program, expected: &str) {
@@ -95,44 +95,43 @@ fn web_assembly_after_a_snapshot_is_the_same_as_without() {
     }
 }
 
-/// Buffers that can change their size count too, those that come out of the snapshot and those that come
-/// out of what the snapshot has kept.
+/// Buffers that can change their size count too if they come out of what the snapshot has kept.
 #[test]
-fn resizable_buffers_of_a_snapshot_count() {
+fn resizable_buffers_made_by_what_a_snapshot_kept_count() {
     let snapshot = state(
         "globalThis.Early = ArrayBuffer;
-         globalThis.kept = new ArrayBuffer(3 << 16, { maxByteLength: 1 << 30 });
-         new Uint8Array(kept)[5] = 7",
+         globalThis.make = () => new ArrayBuffer(3 << 16, { maxByteLength: 1 << 30 })",
     );
     let program = Program::new(
         "const attempt = (what) => { try { what(); return true } catch (error) { return error.name } };
-         const before = [kept.resizable, kept.byteLength, new Uint8Array(kept)[5]];
-         export default [before, attempt(() => kept.resize((1 << 20) + 1)), attempt(() => new Early(14 << 16)),
-           attempt(() => kept.resize(1 << 20)), attempt(() => new Early(1, { maxByteLength: 1 })), kept.byteLength]",
+         const made = make();
+         export default [attempt(() => made.resize((1 << 20) + 1)), attempt(() => new Early(14 << 16)),
+           attempt(() => made.resize(1 << 20)), attempt(() => new Early(1, { maxByteLength: 1 })), made.byteLength]",
     )
     .limits(Limits { array_buffer_bytes: 1 << 20, ..Limits::default() })
     .snapshot(&snapshot);
     assert_value(
         &program,
-        r#"[[true,196608,7],"RangeError","RangeError",true,"RangeError",1048576]"#,
+        r#"["RangeError","RangeError",true,"RangeError",1048576]"#,
     );
 }
 
-/// V8 ends the process if there is no room for a buffer of a snapshot. So setup code gets no more of them than a
-/// program can have.
+/// The bound is the one of a program. None of them may be left, see `RESIZABLE` in `snapshot.rs`.
 #[test]
-fn a_snapshot_has_no_more_resizable_buffers_than_a_program_can() {
-    let with = |buffers: u32| {
+fn a_setup_has_no_more_resizable_buffers_than_a_program_can() {
+    let with = |buffers: u32, then: &str| {
         let source = format!(
-            "globalThis.kept = [];
-             for (let i = 0; i < {buffers}; i++) kept.push(new ArrayBuffer(1, {{ maxByteLength: 2 }}))"
+            "let made = [];
+             for (let i = 0; i < {buffers}; i++) made.push(new ArrayBuffer(1, {{ maxByteLength: 2 }}));
+             {then}"
         );
         Setup::new(source).limits(small())
     };
-    let program = "export default [kept.length, kept.at(-1).byteLength]";
-    let program = Program::new(program).snapshot(&state_of(with(128)));
-    assert_value(&program, "[128,1]");
-    prepare(with(129)).assert_error("RangeError: Array buffer allocation failed");
+    let fixed =
+        "globalThis.kept = made.map((one) => one.transferToFixedLength()); made = undefined";
+    let program = Program::new("export default [kept.length, kept.at(-1).byteLength]");
+    assert_value(&program.snapshot(&state_of(with(128, fixed))), "[128,1]");
+    prepare(with(129, fixed)).assert_error("RangeError: Array buffer allocation failed");
 }
 
 #[test]
@@ -505,50 +504,4 @@ fn a_state_of_another_build_is_refused() {
         let refused = unsafe { Snapshot::from_state(Arc::new(state)) };
         assert!(matches!(refused, Err(Error::ForeignState)));
     }
-}
-
-/// An array of shared bytes with these ids, as docs/protocol.md writes it.
-fn shared(ids: &[u8]) -> Input {
-    let mut message = vec![10, ids.len() as u8];
-    message.extend(ids.iter().flat_map(|&id| [12, id]));
-    Input::in_message(&Arc::new(message), 0)
-}
-
-#[test]
-fn writes_to_shared_bytes_stay_in_the_run() {
-    // Three pages of 16 KiB, as macOS has them, the last one not full.
-    let bytes = SharedBytes::new(&[7; 40_000]).unwrap();
-    let program = Program::new(
-        "export default ([b, again]) => {
-           const before = [b.every((x) => x === 7), b.length];
-           b[39999] = 1;
-           const onePage = [b[0], b[39999]];
-           b.fill(1);
-           return [before, onePage, b[0], again === b];
-         }",
-    )
-    .shared_bytes(5, &bytes)
-    .input(shared(&[5, 5]));
-    std::thread::scope(|threads| {
-        for _ in 0..4 {
-            threads.spawn(|| {
-                for _ in 0..5 {
-                    assert_value(&program, "[[true,40000],[7,1],1,true]");
-                }
-            });
-        }
-    });
-}
-
-#[test]
-fn shared_bytes_may_be_empty_and_outlive_their_handle() {
-    let program = {
-        let some = SharedBytes::new(b"abc").unwrap();
-        let none = SharedBytes::new(b"").unwrap();
-        Program::new("export default ([some, none]) => [some[2], none.length]")
-            .shared_bytes(1, &some)
-            .shared_bytes(2, &none)
-            .input(shared(&[1, 2]))
-    };
-    assert_value(&program, "[99,0]");
 }

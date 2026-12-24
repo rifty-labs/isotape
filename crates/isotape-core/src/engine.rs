@@ -4,11 +4,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
-use crate::heap;
-use crate::isolate;
-use crate::malloc;
-use crate::platform;
 use crate::sys;
+use crate::{counts, heap, isolate, malloc, platform};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -181,15 +178,18 @@ fn set_late_flag() {
 
 /// The process cannot go on.
 pub(crate) fn die(why: &str) -> ! {
-    let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
-    let why = match *doing {
-        Some(doing) => format!("{doing}: {why}"),
-        None => why.into(),
-    };
-    match DIE.get() {
-        Some(die) => die(&why),
-        None => abort(&why),
-    }
+    // A program without room must not be lost here: others would wait for the locks, and nobody would hear why.
+    malloc::uncounted(|| {
+        let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
+        let why = match *doing {
+            Some(doing) => format!("{doing}: {why}"),
+            None => why.into(),
+        };
+        match DIE.get() {
+            Some(die) => die(&why),
+            None => abort(&why),
+        }
+    })
 }
 
 /// For the whole process, since V8 has threads of its own that may be the ones to fail.
@@ -213,7 +213,7 @@ pub(crate) fn abort(why: &str) -> ! {
 /// V8 found itself broken: one of its own checks failed. Its memory may be corrupt, so nothing of it
 /// may run any more.
 fn broken(_: &str, _: i32, message: &str) {
-    die(&format!("V8 failed a check of its own: {message}"));
+    malloc::uncounted(|| die(&format!("V8 failed a check of its own: {message}")));
 }
 
 /// V8 ends the process when a program asks for an array longer than V8 can make, such as
@@ -241,7 +241,9 @@ fn printed(text: &[u8]) -> sys::Printer {
     match meaning(text, after_header) {
         Meaning::None => sys::Printer::GoesOn,
         Meaning::TooLong => sys::Printer::IsLost,
-        Meaning::Fatal => die(&format!("V8 says: {}", String::from_utf8_lossy(text))),
+        Meaning::Fatal => {
+            malloc::uncounted(|| die(&format!("V8 says: {}", String::from_utf8_lossy(text))))
+        }
     }
 }
 
@@ -275,6 +277,29 @@ fn meaning(text: &[u8], after_header: bool) -> Meaning {
 /// ```
 pub fn v8_version() -> &'static str {
     v8::V8::get_version()
+}
+
+/// Which V8 this program is linked with, asked of V8 itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub version: &'static str,
+    /// Changes with the version, with pointer compression and with most flags.
+    pub cache_tag: u32,
+    /// What V8 grants when asked for a heap of 16 GiB: about 4 GiB with pointer compression.
+    pub heap_ceiling_bytes: usize,
+}
+
+/// V8 must have been started.
+#[doc(hidden)]
+pub fn v8_identity() -> Identity {
+    const ASKED: usize = 16 << 30;
+    let params = v8::CreateParams::default().heap_limits(0, ASKED);
+    let mut isolate = counts::isolate(params);
+    Identity {
+        version: v8_version(),
+        cache_tag: v8::script_compiler::cached_data_version_tag(),
+        heap_ceiling_bytes: isolate.get_heap_statistics().heap_size_limit(),
+    }
 }
 
 #[cfg(test)]

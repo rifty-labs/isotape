@@ -71,7 +71,7 @@ fn pairs(round: usize) -> String {
 }
 
 /// Nobody is charged for what a program leaves in V8 when it is gone. So it adds up, and the process is
-/// replaced before that is much. Nobody is lost.
+/// replaced before that is much, also if no program comes any more. Nobody is lost.
 #[test]
 fn what_programs_leave_behind_wears_the_process_out() {
     let limits = || Limits {
@@ -86,7 +86,7 @@ fn what_programs_leave_behind_wears_the_process_out() {
         assert!(rounds < 5, "the process goes on");
         let said = run(program(&pairs(rounds)).limits(limits()));
         rounds += 1;
-        if said == [Said::WornOut, done()] {
+        if said == [done(), Said::WornOut] {
             break;
         }
         assert_eq!(said, [done()]);

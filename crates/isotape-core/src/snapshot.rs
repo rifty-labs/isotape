@@ -6,14 +6,13 @@ use std::time::Duration;
 use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget};
-use crate::control::Control;
-use crate::heap::{self, Held, Share};
+use crate::heap::{self, Claim, Held};
 use crate::limits::Limits;
 use crate::malloc::Account;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, pages, wasm};
+use crate::{Error, counts, pages, wasm};
 
 const MIB: usize = 1024 * 1024;
 
@@ -208,15 +207,20 @@ impl Snapshot {
             .snapshot_blob(unsafe { self.startup_data() });
         // Not known yet how much room this takes.
         heap::empty_the_store();
-        let control = Control::new(Duration::MAX, Duration::MAX, Account::default());
+        let account = Arc::new(Account::default());
         // Only to see what is opened. It goes after the isolate.
-        let share = Share::take(Limits::MIN_HEAP_BYTES, Held::default(), &control)
+        let share = Claim::new(Limits::MIN_HEAP_BYTES, Held::default())
+            .map_err(|error| error.to_string())?
+            .take(&account, || false)
             .ok_or("The process is about to end.")?;
         let _inside = share.enter();
-        let mut isolate = v8::Isolate::new(params);
+        let mut isolate = counts::isolate_from_a_state(params);
         v8::scope!(let scope, &mut isolate);
-        let context = v8::Context::from_snapshot(scope, 0, Default::default())
-            .ok_or("V8 cannot load what it stored.")?;
+        let context =
+            counts::context_from_a_state(scope).ok_or("V8 cannot load what it stored.")?;
+        if array_buffers.had_paged_buffer() {
+            return Err(RESIZABLE.into());
+        }
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let caught, scope);
         wasm::open_in_snapshot(caught).ok_or("V8 cannot finish what it loaded.")?;
@@ -239,6 +243,19 @@ impl Snapshot {
         bytes.into()
     }
 }
+
+/// V8 stores a typed array that is out of bounds as if it had no memory. When a program that loaded it makes
+/// the buffer larger again, the array is in bounds, and begins at address 0: the program reads and writes where
+/// it wants. `SerializeJSTypedArray` in V8's `src/snapshot/serializer.cc` and `PostProcessNewJSReceiver` in
+/// `deserializer.cc`.
+///
+/// So no buffer that can still change its size gets into a state, whatever its views. Each has pages of its own,
+/// also an empty one, and V8 reserves them when it loads it: [`Snapshot::load`] sees that, however well the setup
+/// has hidden the buffer. What V8 adds only when a program starts, `SharedArrayBuffer` and `WebAssembly.Memory`, no setup
+/// can have, and it would be seen in the same way. A buffer of a fixed size never brings a view back into bounds.
+const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. V8 does not store all views of one right, and a \
+     program could then write outside of it. Create it on first use instead, or keep a copy of a fixed size: \
+     `buffer.transferToFixedLength()`.";
 
 /// Some of V8's own objects are only a shell around one in C++. V8 stores the shell with a null pointer
 /// and says nothing, and a program that touches the object ends its process. All such shells are of one

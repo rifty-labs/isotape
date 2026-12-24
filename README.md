@@ -1,8 +1,8 @@
 # isotape
 
-> **This API is being built.** There is no package to install. The first three examples below run from this
-> repository; `shareBytes` does not exist yet, and each run compiles its program anew. The text is what the
-> code is being written to, and now is the right moment to say that something reads badly.
+> **This API is being built.** There is no package to install. The examples below run from this repository, and
+> each run compiles its program anew. The text is what the code is being written to, and now is the right moment
+> to say that something reads badly.
 
 isotape runs JavaScript you did not write and do not trust, from inside your Node service. You give it
 a program; you get back its result, its error, or the limit it reached.
@@ -179,7 +179,8 @@ const environment = await isotape.prepare({
   `,
 });
 
-// Stored once. Each run sees the bytes as its own: a write is visible to that run only.
+// Stored once here, and once in each worker process that uses them. Each run sees the bytes as its own:
+// a write is visible to that run only.
 // Pages a run writes to are copied, and that memory comes on top of its limits.
 const cities = await isotape.shareBytes(await readFile('cities.json'));
 
@@ -259,25 +260,24 @@ holds the experiment this grew from; it is not the product. MIT license.
 
 ## Build and test
 
-Needs linux-x64 with glibc or macOS-arm64, [rustup](https://rustup.rs), Node 24.14.1 or newer and
-pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. There is no
-sandbox for macOS yet, so `isotape-worker` refuses to run programs there. The tests then use a second
-program without a sandbox. They run hostile programs in it, so do that only on a Mac you can spare,
-such as one in CI:
-
-```sh
-cargo test --features isotape-worker/unlocked-for-tests   # macOS only
-```
-
-On Linux:
+Needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer and
+pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. The tests run
+hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
+Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside
+another one, such as that of a coding agent. On a Mac, one test needs core dumps, and writes one of several GB
+for a moment: run `sudo chmod 1777 /cores` first. The npm package does not run on macOS yet, so neither do
+`pnpm test` and the examples above.
 
 ```sh
 cargo test                    # the Rust crates, against real V8
 cargo run -- --version        # the worker, and the V8 inside it
 pnpm install
 cargo build -p isotape-worker # the npm package runs this one
-pnpm typecheck && pnpm test   # the npm package, and the first examples above
+pnpm typecheck && pnpm test   # the npm package, and the examples above
 ```
+
+The examples are files in `packages/isotape/examples`. Start them there, because one of them reads `cities.json`:
+`node own-runtime.ts`.
 
 CI also runs the two checks below. The second one also fails on an `unsafe` block without a
 `// SAFETY:` comment.
@@ -286,5 +286,3 @@ CI also runs the two checks below. The second one also fails on an `unsafe` bloc
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
 ```
-
-On macOS `cargo clippy` needs `--features isotape-worker/unlocked-for-tests` too.

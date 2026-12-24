@@ -73,6 +73,11 @@ export interface Step<R, P> {
   readonly instead: P | undefined;
 }
 
+/** Whether a run that may start has a place whatever the others do: each busy process has a run, so one is idle. */
+function hasAlwaysPlace({ maxRuns, maxProcesses }: Rules): boolean {
+  return maxProcesses > maxRuns;
+}
+
 /** What a run takes of the heap of its process. */
 export function heapOf({ request }: Work): number {
   return request.limits.heapMiB + HEAP_MARGIN_MIB;
@@ -169,7 +174,7 @@ export class Turns<R extends Work, P> {
 /** Who waits, as `Turns` has it. */
 export interface Waiting<R, P> {
   /** In the order of their turns. */
-  readonly line: Iterable<Tenant<R>>;
+  readonly line: Iterable<Tenant<R>> & { readonly size: number };
   readonly tenants: { get(name: string): Tenant<R> | undefined };
   readonly open: { get(domain: string): P | undefined };
   readonly running: number;
@@ -186,7 +191,8 @@ export function domainOf(tenant: string, { shared }: Rules): string {
  * - one that needs a process gets the place of an idle one. If none is idle, it is promised a busy one, which gets
  *   no new runs until it is idle. Otherwise tenants that always have a next run would keep theirs for ever;
  * - but not one that still has runs in a process that is leaving: if there may be no more processes, it waits for the
- *   end of that, or a tenant with programs that do not stop would take the places of all others, one after another;
+ *   end of that, or a tenant with programs that do not stop would take the places of all others, one after another.
+ *   A worn-out process may go on for as long as its runs may, so where there is always a place nobody waits for that;
  * - in a shared process, one that waits for heap holds back all behind it, or it might wait for ever.
  *
  * However many tenants wait, it looks only at those that have a run at work or a process, at one more for each
@@ -250,58 +256,63 @@ function besideFirst<R extends Work, P extends Place>(
   return first && { tenant: first, instead: undefined };
 }
 
-const none: ReadonlySet<never> = new Set<never>();
-
 /**
- * The worn-out processes that have seconds left and not all the time of their runs, because all places are taken and
- * runs of others wait for one. Without this a tenant could wear out one process after another, keep a long run in each,
- * and so hold every place for as long as its limits allow. For those that wait there is one each, and one in all if they
- * share a process. Nobody's own runs are ended for its next one.
+ * The worn-out processes that have to make room now, because a run of another tenant needs a place. From then on they
+ * have seconds left, not all the time of their runs. Without this a tenant could wear out one process after another,
+ * keep a long run in each, and so hold every place for as long as its limits allow.
  *
- * Those that had to make room before come first, so that nothing that happens meanwhile begins their time anew. There may
- * be some in it that are leaving anyway: also they make room.
+ * That is never taken back, whoever comes, ends or is cancelled later: else something that happens again and again could
+ * put it off for ever.
+ *
+ * It is all of them, unless enough places are free or come free anyway for the one that waits and those ahead of it.
+ * Who gets which is for `nextStep` to say, and depends on what ends first. A rule that spares some has to foresee that,
+ * and where it is wrong somebody waits for one process after the other.
+ *
+ * In a shared process one place is for all, so it is one: the first to be idle of those without a run of the tenant that
+ * waits. Nobody's own runs are ended if only the next one of the same tenant waits.
  */
 export function toMakeRoom<R extends Work, P extends Place>(
   rules: Rules,
-  waiting: Waiting<R, P>,
+  { line, open }: Waiting<R, P>,
   processes: Iterable<P>,
-): ReadonlySet<P> {
-  let places = 0;
-  let isAnyWornOut = false;
-  const going: P[] = [];
+): P[] {
+  if (hasAlwaysPlace(rules) || line.size === 0) return [];
+  if (rules.shared && open.get("") !== undefined) return [];
+  /** Places that are free, or will be within seconds. */
+  let coming = rules.maxProcesses;
+  /** Whose runs are still at work in a process that takes no more. Their next ones wait for that. */
+  const leaving = new Set<string>();
+  const worn: P[] = [];
   for (const process of processes) {
-    if (process.successor !== undefined) continue;
-    // Somebody gets this place, as soon as there may be one more run.
-    if (process.idle || process.isEnding) return none;
-    places++;
-    isAnyWornOut ||= process.isWornOut;
-    if (process.isLeaving) going.push(process);
+    if (process.idle || process.isEnding) continue;
+    if (process.isLeaving) leaving.add(process.domain);
+    if (process.leavingSince < Infinity) continue;
+    coming--;
+    if (process.isWornOut) worn.push(process);
   }
-  if (!isAnyWornOut || places < rules.maxProcesses) return none;
-  going.sort((a, b) => (a.leavingSince === b.leavingSince ? busyUntil(a) - busyUntil(b) : a.leavingSince < b.leavingSince ? -1 : 1));
-  const needed = new Set<P>();
-  // Whose tenants wait for them. If one behind these needs a place too, it gets one only after them.
-  const own: P[] = [];
-  for (const { name, running } of waiting.line) {
-    if (running >= rules.maxRunsPerTenant) continue;
-    if (waiting.open.get(domainOf(name, rules)) !== undefined) continue;
-    if (rules.shared) {
-      const one = going.find(({ isWornOut, runs }) => !isWornOut || hasOthers(runs, name));
-      if (one !== undefined) return needed.add(one);
-      continue;
+  if (worn.length === 0) return [];
+  if (rules.shared) {
+    if (coming > 0) return [];
+    for (const { name, running } of line) {
+      if (running >= rules.maxRunsPerTenant) continue;
+      const others = worn.filter(({ runs }) => !hasRun(runs, name));
+      if (others.length > 0) return [others.reduce((a, b) => (busyUntil(b) < busyUntil(a) ? b : a))];
     }
-    const at = going.findIndex(({ domain }) => domain === name);
-    if (at >= 0) own.push(...going.splice(at, 1));
-    else {
-      for (const process of [...own.splice(0), ...going.splice(0, 1)]) needed.add(process);
-      if (going.length === 0) break;
-    }
+    return [];
   }
-  return needed;
+  let waiting = 0;
+  for (const { name, running } of line) {
+    if (open.get(name)?.idle === false) continue;
+    // Also one that waits for its own runs to end: it may take a place before those behind it.
+    waiting++;
+    // With an idle process it needs another one if those ahead take that.
+    if (waiting > coming && running < rules.maxRunsPerTenant && !leaving.has(name)) return worn;
+  }
+  return [];
 }
 
-function hasOthers(runs: Iterable<Work>, tenant: string): boolean {
-  for (const { request } of runs) if (request.tenant !== tenant) return true;
+function hasRun(runs: Iterable<Work>, tenant: string): boolean {
+  for (const { request } of runs) if (request.tenant === tenant) return true;
   return false;
 }
 
@@ -352,7 +363,7 @@ function roomOf<R extends Work, P extends Place>(
     // Another one has its place already.
     if (process.successor !== undefined) continue;
     const { domain, idle, isLeaving, isEnding } = process;
-    if (isLeaving && !isEnding) leaving.add(domain);
+    if (isLeaving && !isEnding && !(process.isWornOut && hasAlwaysPlace(rules))) leaving.add(domain);
     const owner = rules.shared || (open.get(domain) ?? process) !== process ? undefined : tenants.get(domain);
     others.push({
       process,

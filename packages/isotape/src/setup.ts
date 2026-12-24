@@ -48,7 +48,7 @@ export class Setup implements ChildOwner {
 
   start(): void {
     // No program wrote its last line, and all of it helps.
-    const child = (this.#child = new Child(this.#binary, false, this, NOTE_KEPT));
+    const child = (this.#child = new Child(this.#binary, "one", this, NOTE_KEPT));
     try {
       this.#message = child.outbox.send(child.session.prepare(this.#request).frames, []);
     } catch (error) {
@@ -97,6 +97,9 @@ export class Setup implements ChildOwner {
     this.#child!.end();
   }
 
+  /** It is given no values. */
+  sharedBytesId(): undefined {}
+
   ending(): void {}
 
   gone(reason: string): void {
@@ -130,7 +133,8 @@ export class Setup implements ChildOwner {
           case "memory":
             return [
               `The setup reached a memory limit: \`limits.heapMiB\` is ${heapMiB}, \`limits.buffersMiB\` is ${buffersMiB}. ` +
-                "Raise the one it needs.",
+                "Raise the one it needs. If that does not help, it reached a bound that is fixed, such as the 256 MiB " +
+                "V8 may use to work: let the setup do less at once.",
             ];
           case "cpu":
             return [`The setup reached \`limits.cpuMs\`, which is ${cpuMs}. Raise it, or let the setup do less.`];

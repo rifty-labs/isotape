@@ -1,0 +1,188 @@
+//! Rights to send messages to other processes.
+//!
+//! Every process on macOS starts with some: to launchd, which finds any service of the system by its
+//! name, and once the C library has started to a few more. The sandbox stops a process from looking up
+//! services. It does not take what it has, and a message is not a file or a socket that a profile
+//! could refuse.
+//!
+//! It also starts with the places its parent has named for the faults of its programs, for example a crash
+//! reporter. The kernel then sends a message there, with rights to control this process, and the thread waits
+//! for the answer.
+
+use std::ffi::c_int;
+
+use mach2::exception_types::{
+    EXC_MASK_ALL, EXC_MASK_CORPSE_NOTIFY, EXC_MASK_CRASH, EXCEPTION_DEFAULT,
+};
+use mach2::kern_return::{KERN_INVALID_NAME, KERN_SUCCESS, kern_return_t};
+use mach2::mach_port::{mach_port_insert_right, mach_port_mod_refs};
+use mach2::message::MACH_MSG_TYPE_MAKE_SEND;
+use mach2::port::{
+    MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, mach_port_name_t,
+};
+use mach2::task::{task_set_exception_ports, task_set_special_port};
+use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
+use mach2::traps::mach_task_self;
+use mach2::vm::mach_vm_deallocate;
+
+use crate::Unavailable;
+
+unsafe extern "C" {
+    fn mach_port_allocate_name(
+        task: mach_port_name_t,
+        right: u32,
+        name: mach_port_name_t,
+    ) -> kern_return_t;
+    fn mach_port_names(
+        task: mach_port_name_t,
+        names: *mut *mut mach_port_name_t,
+        names_len: *mut u32,
+        types: *mut *mut u32,
+        types_len: *mut u32,
+    ) -> kern_return_t;
+    fn mach_port_kobject(
+        task: mach_port_name_t,
+        name: mach_port_name_t,
+        kind: *mut u32,
+        address: *mut u64,
+    ) -> kern_return_t;
+    fn mach_port_get_refs(
+        task: mach_port_name_t,
+        name: mach_port_name_t,
+        right: u32,
+        refs: *mut u32,
+    ) -> kern_return_t;
+}
+
+/// Bits of a type: rights to send, to send once, and to receive.
+const SEND: u32 = 1 << 16;
+const RECEIVE: u32 = 1 << 17;
+const SEND_ONCE: u32 = 1 << 18;
+
+/// What the kernel itself answers for, by the numbers in `osfmk/mach_debug/ipc_info.h`: a thread, the
+/// machine, a semaphore, a clock, a voucher. All are about this process or can only be asked for
+/// public facts. [`TASK`] is a process, and has to be this one.
+const KERNEL: [u32; 5] = [1, 3, 23, 25, 37];
+const TASK: u32 = 2;
+
+/// Gives up every right to send to another process. Whatever wants a service of the system later gets
+/// an error. There must be no other thread.
+pub(super) fn give_back() -> Result<(), Unavailable> {
+    // SAFETY: takes no pointers. The C library reads this place when it wants a service.
+    let code =
+        unsafe { task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, MACH_PORT_NULL) };
+    check("to give up launchd", code)?;
+    // These rights have no name in this process, so the list below does not show them.
+    // SAFETY: takes no pointers. Without a place a fault becomes a signal.
+    let code = unsafe {
+        task_set_exception_ports(
+            mach_task_self(),
+            EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY,
+            MACH_PORT_NULL,
+            EXCEPTION_DEFAULT as c_int,
+            0,
+        )
+    };
+    check("to keep faults from other processes", code)?;
+    for name in to_others()? {
+        let mut refs = 0;
+        // SAFETY: `refs` is alive.
+        let code =
+            unsafe { mach_port_get_refs(mach_task_self(), name, MACH_PORT_RIGHT_SEND, &mut refs) };
+        check("to count a right to another process", code)?;
+        // SAFETY: takes no pointers. Libraries that know the name get an error when they use it.
+        let code = unsafe {
+            mach_port_mod_refs(
+                mach_task_self(),
+                name,
+                MACH_PORT_RIGHT_SEND,
+                -(refs as c_int),
+            )
+        };
+        check("to give up a right to another process", code)?;
+        // SAFETY: the name is free, and there is no other thread to take it.
+        unsafe { keep_taken(name, refs) }?;
+    }
+    none_left()
+}
+
+/// Leaves a name that has no right any more taken by nothing, `refs` times. A library that knows it may
+/// still give it back one day. The kernel hands out free names again, so it could be a semaphore of V8 by
+/// then, and that would be gone.
+///
+/// # Safety
+///
+/// The name is free, and no other thread gets one meanwhile.
+unsafe fn keep_taken(name: mach_port_name_t, refs: u32) -> Result<(), Unavailable> {
+    // The kernel can make a dead name at once, but then answers that it does not know the name, and nobody
+    // could count it. So the name becomes a port of this process with rights to send to it, and then the
+    // port goes.
+    // SAFETY: none takes a pointer. The caller promises that the name is nobody's.
+    let steps = unsafe {
+        let this = mach_task_self();
+        [
+            mach_port_allocate_name(this, MACH_PORT_RIGHT_RECEIVE, name),
+            mach_port_insert_right(this, name, name, MACH_MSG_TYPE_MAKE_SEND),
+            mach_port_mod_refs(this, name, MACH_PORT_RIGHT_SEND, refs as c_int - 1),
+            mach_port_mod_refs(this, name, MACH_PORT_RIGHT_RECEIVE, -1),
+        ]
+    };
+    for code in steps {
+        check("to keep the name of a right that is gone", code)?;
+    }
+    Ok(())
+}
+
+/// Fails if this process can send a message to another one.
+pub(super) fn none_left() -> Result<(), Unavailable> {
+    match to_others()?.len() {
+        0 => Ok(()),
+        left => Err(Unavailable::Reaches(left)),
+    }
+}
+
+fn to_others() -> Result<Vec<mach_port_name_t>, Unavailable> {
+    // SAFETY: only a number.
+    let this = unsafe { mach_task_self() };
+    let (mut names, mut types) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut names_len, mut types_len) = (0, 0);
+    // SAFETY: all four are alive.
+    let code =
+        unsafe { mach_port_names(this, &mut names, &mut names_len, &mut types, &mut types_len) };
+    check("to list the rights to send", code)?;
+    let mut others = Vec::new();
+    for place in 0..names_len.min(types_len) as usize {
+        // SAFETY: the kernel gave two lists of these lengths, and nobody else has them.
+        let (name, rights) = unsafe { (*names.add(place), *types.add(place)) };
+        // With the right to receive, the messages go to this process.
+        if rights & (SEND | SEND_ONCE) == 0 || rights & RECEIVE != 0 {
+            continue;
+        }
+        let (mut kind, mut address) = (0, 0);
+        // SAFETY: both are alive.
+        match unsafe { mach_port_kobject(this, name, &mut kind, &mut address) } {
+            // A thread of V8 ended since the list was made.
+            KERN_INVALID_NAME => continue,
+            KERN_SUCCESS if KERNEL.contains(&kind) || (kind == TASK && name == this) => continue,
+            // For a port of another process it is an error in some versions and a kind of its own in
+            // others.
+            _ => others.push(name),
+        }
+    }
+    // SAFETY: the lists are ours to give back, and nothing uses them any more.
+    unsafe {
+        mach_vm_deallocate(this, names as u64, u64::from(names_len) * 4);
+        mach_vm_deallocate(this, types as u64, u64::from(types_len) * 4);
+    }
+    Ok(others)
+}
+
+fn check(what: &'static str, code: kern_return_t) -> Result<(), Unavailable> {
+    match code {
+        KERN_SUCCESS => Ok(()),
+        _ => Err(Unavailable::Setting {
+            what,
+            error: std::io::Error::other(format!("Mach error {code}")),
+        }),
+    }
+}

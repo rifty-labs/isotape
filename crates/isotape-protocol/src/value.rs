@@ -382,6 +382,10 @@ impl<S: Source> Encoder<'_, S> {
     /// Appends `bytes` zeros for the source to write over, and says where.
     fn space(&mut self, bytes: usize) -> usize {
         let at = self.message.len();
+        if self.message.capacity() - at < bytes {
+            // Without room for the end, the message would grow, and be copied, once more for that.
+            self.message.reserve(bytes + ENDED_TAIL);
+        }
         self.message.resize(at + bytes, 0);
         at
     }
@@ -404,16 +408,22 @@ impl<S: Source> Encoder<'_, S> {
     /// allows, so from here on it never gets more than the rest of the value can fill.
     fn keep_room(&mut self, content: usize) {
         const LARGE: usize = 1 << 20;
-        /// More than a tag, a number and a byte to an even offset take.
+        /// More than a tag, a number, a byte to an even offset and [`ENDED_TAIL`] take.
         const HEAD: usize = 32;
+        /// For small values that follow a large one. Without it the first of them would double the message.
+        const SPARE: usize = 1024;
         let next = content + HEAD;
         let size = self.message.len();
         if size + next > LARGE && self.message.capacity() - size < next {
-            let bytes = size.max(next).min(self.room as usize + next);
+            let bytes = size.max(content + SPARE).min(self.room as usize + next);
             self.source.make_room(self.message, bytes);
         }
     }
 }
+
+/// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing: two lengths, a flag
+/// and two times.
+const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> String {

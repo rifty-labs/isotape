@@ -146,7 +146,7 @@ function isBuiltIn(value: object): boolean {
 }
 
 /** Whether an array of length 0 has lost its bytes. Any method of its own tells, by throwing. */
-function isGone(bytes: Uint8Array): boolean {
+export function isGone(bytes: Uint8Array): boolean {
   try {
     Uint8Array.prototype.indexOf.call(bytes, 0);
     return false;

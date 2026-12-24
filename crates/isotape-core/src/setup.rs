@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use isotape_protocol::{Ended, Outcome, PREPARE_OUTPUT_BYTES};
 
-use crate::control::{Control, Finish};
+use crate::control::{Control, Finish, Grace};
 use crate::heap::{Held, Room};
 use crate::isolate::{self, RunIsolate};
 use crate::limits::Limits;
@@ -15,7 +15,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, engine, late_names, ops, threads, wasm, watchdog};
+use crate::{Error, counts, engine, late_names, ops, threads, wasm, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -68,7 +68,15 @@ impl Setup {
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
-    let running = Running::accept(&setup.limits, Account::default(), outlet)?;
+    let account = Account::default();
+    let running = Running::accept(
+        &setup.limits,
+        Held::default(),
+        account,
+        true,
+        outlet,
+        Grace::USUAL,
+    )?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(&setup, &running)))
         .map_err(|error| Error::System("a thread", error))?;
@@ -78,8 +86,8 @@ pub fn prepare(setup: Setup, outlet: impl Outlet) -> Result<Run, Error> {
 /// Begins the reason if V8 ends the process over what the setup left. V8's own words that follow name
 /// parts of V8, so this says what usually is behind them.
 const CANNOT_KEEP: &str = "V8 cannot keep what the setup left. The usual cause is an `Intl` object, such as an \
-     `Intl.NumberFormat`, or a `FinalizationRegistry` with an object that is gone. Create it on first use \
-     instead. V8 says";
+     `Intl.NumberFormat`, a `FinalizationRegistry` with an object that is gone, or a resizable `ArrayBuffer`. \
+     Create it on first use instead. V8 says";
 
 /// Programs count the ids of their timers from 1. What the setup left may still know an id of its own, and
 /// must not clear a timer of the program with it. A program would first have to start as many as this.
@@ -93,7 +101,7 @@ enum Left {
 }
 
 fn on_thread(setup: &Setup, running: &Arc<Running>) {
-    let Some(share) = running.share(&setup.limits, Held::default()) else {
+    let Some(share) = running.share() else {
         return;
     };
     let ended = isolate::guarded(running, || {
@@ -120,7 +128,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     };
     let mut body = Vec::new();
     let outcome = match &left {
-        _ if finish.is_early() => run::no_result(&finish),
+        _ if finish.is_early() => running.no_result(&finish),
         Left::State => {
             let stored = engine::while_doing(CANNOT_KEEP, || {
                 let blob = isolate.into_blob();
@@ -196,9 +204,9 @@ fn evaluate(
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
-    let default = v8::Context::new(scope, Default::default());
+    let default = counts::context(scope);
     scope.set_default_context(default);
-    let context = v8::Context::new(scope, Default::default());
+    let context = counts::context(scope);
     // Programs find it at index 0.
     scope.add_context(context);
     is_made(scope);
@@ -224,9 +232,7 @@ fn evaluate(
         // `finish` says why.
         Err(End::Stopped | End::TooLarge) => nothing,
     };
-    let finish = control.finish();
-    watchdog::forget(running);
-    Some((finish?, left))
+    Some((running.finish()?, left))
 }
 
 fn run_code(scope: &mut v8::PinScope<'_, '_>, setup: &Setup, control: &Control) -> Result<(), End> {

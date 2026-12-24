@@ -117,12 +117,6 @@ test("an input that cannot cross is refused with its place", async () => {
   assert.deepEqual(workers(), []);
 });
 
-test("what is not built yet says so", async () => {
-  const isotape = new Isotape();
-  const message = (name: string) => bad(`\`${name}\` is not built yet. This version of isotape runs programs without it.`);
-  await assert.rejects(isotape.shareBytes(new Uint8Array(1)), message("shareBytes"));
-});
-
 test("an ErrorForGuest has a code only if it was given one", () => {
   assert.equal("code" in new ErrorForGuest("no"), false);
   assert.equal(new ErrorForGuest("no", { code: 7 }).code, 7);

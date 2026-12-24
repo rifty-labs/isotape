@@ -120,6 +120,14 @@ const attacks: Record<string, () => void> = {
     onStart(() => send(Kind.wornOut, 0));
     on(Kind.cancel, () => send(Kind.leaving, 0));
   },
+  /** Is worn out once its run is gone. */
+  "worn out after an end": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      ended(run, ok);
+      setTimeout(send, 50, Kind.wornOut, 0);
+    });
+  },
   /** Hands back a run when it is cancelled. */
   "too late": () => {
     send(Kind.hello, 0, writeHello);
@@ -141,6 +149,16 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(8));
       if (run === 3) setTimeout(ended, 50, 2, ok);
     });
+  },
+  /** Leaves though it was given nothing. */
+  "leaves at once": () => {
+    send(Kind.hello, 0, writeHello);
+    send(Kind.leaving, 0);
+  },
+  /** Ends a run nobody gave it. */
+  "ends a run at once": () => {
+    send(Kind.hello, 0, writeHello);
+    ended(1, ok);
   },
   /** Hands back every run. */
   "leaves": () => {

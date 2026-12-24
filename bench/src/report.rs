@@ -11,7 +11,7 @@ use crate::machine::{LOAD_LIMIT, Load, Machine, OTHERS_LIMIT, Others};
 use crate::stats::{Comparison, median};
 
 /// One file in `bench/results`. The overheads are not in it: they follow from the samples.
-/// Files stay readable: `format-2.json` is one with invented numbers, and a test fails when the
+/// Files stay readable: `format-3.json` is one with invented numbers, and a test fails when the
 /// fields no longer fit it.
 #[derive(Serialize, Deserialize)]
 pub struct Report {
@@ -25,6 +25,8 @@ pub struct Report {
     /// Such as `linux-x86_64`. Figures of one platform say nothing about another.
     pub platform: String,
     pub rustc: String,
+    /// The Node that `isotape from Node` ran in. None where there is no such side.
+    pub node: Option<String>,
     pub machine: Machine,
     pub plan: Plan,
     pub limits: Limits,
@@ -80,20 +82,22 @@ pub struct Measured {
     /// How many samples each median is of. A sample is one run of the program, or one new process
     /// in the scenario of that; where a scenario is about one operation, it is the time of one.
     pub samples_per_launch: usize,
-    /// The baseline first, then the baseline a second time, then what is compared with it.
+    /// The baseline first, then the baseline a second time, then the others.
     pub sides: Vec<Side>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Side {
     pub name: String,
+    /// The place of the side it is compared with. A baseline has none.
+    pub base: Option<usize>,
     /// The median of each launch, in nanoseconds. The same place in every side is the same
     /// launch.
     #[serde(rename = "launch_medians_ns")]
     pub launches: Vec<f64>,
 }
 
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 impl Report {
     /// Reads a file that was written before, or says why it cannot be shown.
@@ -119,7 +123,10 @@ impl Report {
                 let whole = sides.len() >= 2
                     && sides.len() == build.v8.len()
                     && launches > 0
-                    && sides.iter().all(|side| side.launches.len() == launches);
+                    && sides.iter().all(|side| {
+                        side.launches.len() == launches
+                            && side.base.is_none_or(|base| base < sides.len())
+                    });
                 if !whole {
                     return Err(format!("\"{}\" is not complete", scenario.title));
                 }
@@ -140,8 +147,13 @@ impl fmt::Display for Report {
         writeln!(f, "isotape bench, commit {}, {}", self.commit, self.started)?;
         writeln!(
             f,
-            "figures for {} only: {processor}, {processors} processors to use, {power}, {system}, {}",
-            self.platform, self.rustc
+            "figures for {} only: {processor}, {processors} processors to use, {power}, {system}, {}{}",
+            self.platform,
+            self.rustc,
+            self.node
+                .iter()
+                .map(|node| format!(", Node {node}"))
+                .collect::<String>()
         )?;
         writeln!(
             f,
@@ -226,6 +238,11 @@ impl Measured {
             );
         }
         for (side, same_flags) in others.iter().zip(&same_flags[2..]) {
+            let Some(base) = side.base else {
+                writeln!(f, "{}", line(&side.name, median(&side.launches), ""))?;
+                continue;
+            };
+            let baseline = &self.sides[base];
             // With V8's default flags bare V8 is the base, and the flags are what is added.
             let mut found = if *same_flags {
                 Comparison::new(&baseline.launches, &side.launches)
@@ -296,6 +313,7 @@ mod tests {
         }
         let side = |name: &str, launches: [f64; 3]| Side {
             name: name.into(),
+            base: (name != "bare V8").then_some(0),
             launches: launches.into(),
         };
         let measured = Measured {
@@ -325,7 +343,7 @@ mod tests {
         let none = r#"{"busy_processors": 0, "stolen_processors": 0}"#;
         let text = format!(
             r#"{{"format": {FORMAT}, "not_valid_because": [], "started": "", "commit": "",
-            "platform": "", "rustc": "", "launches_thrown_away": 0, "others_at_most": {none},
+            "platform": "", "rustc": "", "node": null, "launches_thrown_away": 0, "others_at_most": {none},
             "machine": {{"processor": "", "processors_to_use": 1, "power": "", "system": ""}},
             "plan": {{"launches": 1, "warm_up_samples": 0, "samples_per_turn": 1,
             "processes_per_turn": 1}},
@@ -340,10 +358,45 @@ mod tests {
     }
 
     fn side(name: &str, launches: &str) -> String {
-        format!(r#"{{"name": "{name}", "launch_medians_ns": [{launches}]}}"#)
+        side_against("0", name, launches)
     }
 
-    const EXAMPLE: &str = include_str!("format-2.json");
+    fn side_against(base: &str, name: &str, launches: &str) -> String {
+        format!(r#"{{"name": "{name}", "base": {base}, "launch_medians_ns": [{launches}]}}"#)
+    }
+
+    #[test]
+    fn a_side_is_compared_with_its_own_baseline() {
+        let measured = Measured {
+            id: "x".into(),
+            title: "x".into(),
+            samples_per_launch: 1,
+            sides: [
+                ("bare V8", None, 5e6),
+                ("bare V8 again", Some(0), 5e6),
+                ("bare V8 to its result", None, 4e6),
+                ("isotape from Node", Some(2), 6e6),
+            ]
+            .map(|(name, base, median)| Side {
+                name: name.into(),
+                base,
+                launches: vec![median],
+            })
+            .into(),
+        };
+        struct Shown(Measured);
+        impl fmt::Display for Shown {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.write(f, &[true; 4], false)
+            }
+        }
+        let text = Shown(measured).to_string();
+        let lines: Vec<_> = text.lines().collect();
+        assert!(lines[3].ends_with("4.000 ms"), "{text}");
+        assert!(lines[4].contains("overhead +2.000 ms (1.50x)"), "{text}");
+    }
+
+    const EXAMPLE: &str = include_str!("format-3.json");
 
     #[test]
     fn the_format_has_the_fields_its_number_stands_for() {
@@ -370,6 +423,7 @@ mod tests {
             vec![side(""), side("")],
             vec![side("1, 2"), side("1")],
             vec![side("1"), side("1"), side("1")],
+            vec![side("1"), side_against("2", "a", "1")],
         ] {
             let error = file(&sides.join(",")).unwrap_err();
             assert!(error.contains("some title"), "{error}");

@@ -85,35 +85,52 @@ string, or `2` and a double. The outcomes:
 
 **Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
 sends more. Greeting and version keep their place in every future version, so that two releases that
-do not fit always say so (`wrong-version`) instead of misreading each other. There is no message to shut
+do not fit always say so (`wrong-version`) instead of misreading each other. The
+worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
+If `hello` does not come within about 30 seconds of its start, the
+service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`.
+A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
+too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
-between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
-kills it: the worker asked for this at its start.
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, Linux
+kills it: the worker asked for this at its start. macOS has nothing like it, and such a process may live on.
 
-**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of
-only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
-their clocks go in steps of 0.1 ms. A setup is sent to one without it. Descriptor 2 is for people, one line about why the process ends. The service reads it
+**The process** is `isotape-worker serve`: this protocol in on descriptor 0 and out on 1, an environment of only
+`TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of several tenants in one process:
+their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop (see "Leaving"). A setup
+is sent to one without it. `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its
+`hello` the worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process.
+No code runs in that isolate, and messages are taken meanwhile. Descriptor 2 is for people, one line about why the
+process ends. The service reads it
 as hostile text, and kills a process that writes more than 64 KiB there.
 
-**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond it
-while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start` until
-`ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
-is gone, a little after `ended` was written. So a `start` that fits once those are back waits for them; one that
-does not fit even then is a bug of the service, and the worker ends loudly.
+**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
+it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
+until `ended` has arrived, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
+thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
+So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
+the order of the `start` messages, so a run waits only for runs that had ended before its own `start` was read. A
+`cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
+ends loudly.
 
-**Leaving.** A program that does not stop when told keeps its thread for good, so its process has to end.
-The worker first says `leaving`: give me nothing more. Then comes the `ended` of that run, with its limit.
-The other runs go on. A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the
-worker does not begin it and ends it as "not begun", and the service gives it to another process, which nobody
-notices. The service ends the process as soon as nothing is left in it. The worker does not do that itself, since
-more may be under way to it; but 10 seconds after it lost the program it ends in any case, and what has not
-finished is lost.
+**Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
+limit. Mostly its thread comes back: V8 was collecting garbage, or the machine was busy. Until then no run begins
+whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
+seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
+it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
+`leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
+A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
+it and ends it as "not begun", and the service gives it to another process, which nobody notices. The service
+ends the process as soon as nothing is left in it. The worker does not do that itself, since more may be under
+way to it; but 10 seconds after `leaving` it ends in any case, and what has not finished is lost.
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
 that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
-Then the worker says `worn-out`. All is as after `leaving`, but no program is lost and the worker has no deadline: the
-runs that have begun have all the time of their limits. The service ends the process earlier if others need its place
-([Placement](api.md#placement)). If a program is lost later, `leaving` still comes, and the 10 seconds begin then.
+Then the worker says `worn-out`, maybe when no program runs any more. All is as after `leaving`, but no program is
+lost and the worker has no deadline: the runs that have begun have all the time of their limits. If others need its
+place, the service gives it 10 seconds and tells the worker nothing ([Placement](api.md#placement)). If a program is lost later, `leaving` still comes, and the 10
+seconds begin then, if they have not begun already.
 
 **Objects** are what several runs of a process use: texts, shared bytes, environments. The service
 sends each to a process once, `start` and values name it by id, and `release` lets it go; runs that
@@ -272,7 +289,7 @@ Why like this:
 | | Writing | Reading |
 |---|---|---|
 | Service | value → message, once, and growth. Cutting copies nothing | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
-| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body, or straight to where shared bytes belong; growth, when the body has several frames. Then body → V8's heap, once |
+| Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body has several frames. Then body → V8's heap, once. Shared bytes: below |
 
 On top of that:
 
@@ -284,10 +301,16 @@ On top of that:
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **A call that has to wait** for `hostCalls` or `valueBytes` is copied twice more: as a message onto the
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
+- **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
+  that goes along. Both only up to 4096 bytes.
 - **A state**, in the setup's process: V8's own bytes → one buffer with the 32 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
   for each isolate.
+- **Shared bytes** are copied by the service when it is given them, and written to each process from that copy. The
+  worker takes them a frame at a time: pipe → room for one frame → where they stay, on Linux an anonymous file that
+  is then sealed. So they are never in its memory twice as a whole. A run maps them, once for each of them, and
+  copies nothing but the pages its program writes to.
 - **Output** is collected in a buffer of the run, outside the program's heap, and copied from there into
   `ended`.
 - **Bigints** go through a copy of their words: in the worker both ways, in the service when read, and as
@@ -303,6 +326,13 @@ Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. The first run of a text in a
 process adds one there, with nothing to wait for.
+
+The worker sends the first `call` a program makes at once. It holds back those that follow until the program
+waits, so that calls made together are two writes if they may all be in flight at once, are together below
+64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on
+without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
+4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
+reads together wake their program once.
 
 ## The seam to V8
 

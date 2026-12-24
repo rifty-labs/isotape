@@ -23,7 +23,7 @@ test("the types are those of docs/api.md, word for word", () => {
 
 test("the examples of the README are the files that run here", () => {
   const examples = blocks(read("README.md"), "ts");
-  for (const [i, file] of ["first-program.ts", "customer-functions.ts", "agent-turns.ts"].entries()) {
+  for (const [i, file] of ["first-program.ts", "customer-functions.ts", "agent-turns.ts", "own-runtime.ts"].entries()) {
     assert.equal(examples[i], read(`packages/isotape/examples/${file}`), file);
   }
 });

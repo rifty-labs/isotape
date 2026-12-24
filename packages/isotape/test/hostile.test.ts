@@ -130,7 +130,7 @@ test("a process may take runs after one that ended at a limit, and leave for tha
 function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone: () => gone.resolve() };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
   const worker = new WorkerProcess(attacker(name), false, "a", owner);
   worker.launch();
   t.after(() => worker.end());
@@ -303,6 +303,13 @@ test("a process that says it is leaving has 10 seconds", time, async (t) => {
   await gone;
 });
 
+test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
+  const { worker, run, gone } = lone(t, "worn out after an end");
+  assert.equal((await run.result).status, "ok");
+  assert.equal(worker.isEnding, false);
+  await gone;
+});
+
 test("the runs of a process that is worn out have all their time", time, async (t) => {
   const { worker, run, late, gone } = lone(t, "worn out", { limits: { wallMs: 100_000 } });
   while (!worker.isLeaving) await sleep(5);
@@ -384,11 +391,13 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
         return;
       }
       assert.equal(all().length, held);
-      const [first, ...others] = old.filter(({ leavingSince }) => leavingSince < Infinity);
-      assert.ok(first !== undefined && others.length === 0);
+      // In a shared process one place is for all.
+      const going = old.filter(({ leavingSince }) => leavingSince < Infinity);
+      const [first] = going;
+      assert.ok(first !== undefined && going.length === (placement === "shared-process" ? 1 : held));
       const look = (ms: number) => old.forEach((process) => (process.check(first.leavingSince + ms), process.check(first.leavingSince + ms + 600)));
       look(9_000);
-      assert.equal(first.isEnding, false);
+      assert.ok(going.every(({ isEnding }) => !isEnding));
       look(10_100);
       const result = await runs[old.indexOf(first)]!;
       assert.ok(result.status === "lost");
@@ -397,12 +406,12 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
         "isotape ended the worker process. Programs had left too much in it, and a run of another tenant waited for its place.",
       );
       await until(() => all().some(({ runs }) => [...runs].some(({ request }) => request.tenant === "b")));
-      assert.deepEqual(old.filter((process) => pool.state.processes.has(process)), old.filter((process) => process !== first));
+      assert.deepEqual(old.filter((process) => pool.state.processes.has(process) && !process.isEnding), old.filter((process) => !going.includes(process)));
     });
   }
 }
 
-test("a process that is worn out keeps its time when the run that waited for its place is gone", time, async (t) => {
+test("a process that has to make room has its 10 seconds, also when the run that waited for its place is gone", time, async (t) => {
   const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("worn out"));
   t.after(async () => {
     const closed = pool.close(true);
@@ -416,10 +425,35 @@ test("a process that is worn out keeps its time when the run that waited for its
   await until(() => process.isWornOut);
   const controller = new AbortController();
   const other = pool.run(request({ tenant: "b", signal: controller.signal }));
-  assert.ok(process.leavingSince < Infinity);
+  const { leavingSince } = process;
+  assert.ok(leavingSince < Infinity);
   controller.abort();
   assert.equal((await other).status, "cancelled");
-  await until(() => process.leavingSince === Infinity);
+  // Else one who comes and goes could put off its end for ever.
+  void pool.run(request({ tenant: "b" }));
+  assert.equal(process.leavingSince, leavingSince);
+});
+
+test("a process that has to make room gets no other 10 seconds when a program in it does not stop", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("worn out"));
+  t.after(async () => {
+    const closed = pool.close(true);
+    process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  void pool.run(request({ limits: { wallMs: 100_000 }, signal: controller.signal }));
+  const process = [...pool.state.processes][0]!;
+  await until(() => process.isWornOut);
+  void pool.run(request({ tenant: "b" }));
+  const { leavingSince } = process;
+  assert.ok(leavingSince < Infinity);
+  // The worker answers with `leaving`.
+  controller.abort();
+  await until(() => !process.isWornOut);
+  assert.equal(process.leavingSince, leavingSince);
 });
 
 for (const count of [1, 2]) {
@@ -516,7 +550,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 /** A process that takes the place of one that does not go. */
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, gone() {} };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
   const worker = new WorkerProcess(attacker("endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());

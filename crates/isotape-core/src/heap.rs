@@ -23,7 +23,7 @@
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
 //!
-//! The shares grow in two places only, [`Share::take`] and [`Share::hold`], and both look at the whole sum.
+//! The shares grow in two places only, [`Claim::take`] and [`Share::hold`], and both look at the whole sum.
 //!
 //! Machine code is not in this range, see [`Claim`].
 //!
@@ -41,11 +41,10 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::allocator::Refusal;
-use crate::control::Control;
 use crate::limits::HEAP_CUSHION;
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
-use crate::{Error, Limits};
+use crate::{Error, Limits, counts};
 
 const MIB: usize = 1024 * 1024;
 
@@ -56,7 +55,8 @@ const RANGE_BYTES: usize = 1 << 32;
 const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
     3584 * MIB
 } else {
-    usize::MAX
+    // No limit, but less than a `Hold` needs.
+    usize::MAX - 1
 };
 
 /// The end of the range that programs cannot take. It is for collecting garbage, and for the parts of a new
@@ -79,39 +79,19 @@ struct Heap {
     /// Of the runs whose end was not said yet.
     claimed: usize,
     /// Of the isolates that exist. Can hold a run more than `claimed`: its end was said, but its
-    /// isolate is still being taken down.
+    /// isolate is still there.
     taken: usize,
-    /// The runs that wait for their share.
-    waiting: [Waiting; SLOTS],
-    /// How many have ever waited.
-    waited: u64,
     /// One bit for each [`Share`] that exists.
     slots: u64,
     /// By slot, the programs that run.
     programs: [Option<v8::IsolateHandle>; SLOTS],
     leaving: Leaving,
+    /// In no order; each has its turn. Grows in [`with_a_place`] only.
+    queue: Vec<Place>,
+    next_turn: u64,
 }
-
-/// Where a run waits. Made ahead: whoever has this module's lock must not allocate, see [`leave`].
-#[derive(Clone, Copy)]
-struct Waiting {
-    /// Its place in the order, counted from 1. 0: nobody waits here.
-    turn: u64,
-    addresses: usize,
-}
-
-const NOBODY: Waiting = Waiting {
-    turn: 0,
-    addresses: 0,
-};
 
 impl Heap {
-    /// What the runs wait for whose turn is before `turn`.
-    fn awaited(&self, turn: u64) -> usize {
-        let before = self.waiting.iter().filter(|it| it.turn < turn);
-        before.map(|it| it.addresses).sum()
-    }
-
     /// Whether the shares and what is nobody's leave no room for `more`.
     fn is_short(&self, more: usize) -> bool {
         cfg!(feature = "ptrcomp") && self.taken + more + nobodys() > ROOM
@@ -128,19 +108,80 @@ enum Leaving {
     Said,
 }
 
+/// Runs begin in the order they were accepted, except that one may go before others if it leaves
+/// them what they need. So a run waits only for isolates of runs that had ended when it was
+/// accepted, and not for those that come after it.
+#[derive(Clone, Copy)]
+struct Place {
+    turn: u64,
+    needs: usize,
+}
+
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
     claimed: 0,
     taken: 0,
-    waiting: [NOBODY; SLOTS],
-    waited: 0,
     slots: 0,
     programs: [const { None }; SLOTS],
     leaving: Leaving::No,
+    queue: Vec::new(),
+    next_turn: 0,
 });
 static CHANGED: Condvar = Condvar::new();
 
+/// Whoever holds this waits for nothing, so a lost thread may take it. Not for `malloc` either: a lost
+/// thread may keep its lock, and then nobody could say that the process is leaving.
 fn lock() -> MutexGuard<'static, Heap> {
     HEAP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The lock, with room for one more in the queue.
+fn with_a_place() -> MutexGuard<'static, Heap> {
+    loop {
+        let needed = {
+            let heap = lock();
+            if heap.queue.len() < heap.queue.capacity() {
+                return heap;
+            }
+            2 * heap.queue.len() + 8
+        };
+        let mut larger = Vec::with_capacity(needed);
+        let mut heap = lock();
+        if heap.queue.capacity() < needed {
+            larger.append(&mut heap.queue);
+            std::mem::swap(&mut heap.queue, &mut larger);
+        }
+        // Before the smaller one is given back.
+        drop(heap);
+    }
+}
+
+impl Heap {
+    fn queue(&mut self, needs: usize) -> Place {
+        let turn = self.next_turn;
+        self.next_turn += 1;
+        let place = Place { turn, needs };
+        self.queue.push(place);
+        place
+    }
+
+    /// Whether it was there.
+    fn unqueue(&mut self, place: Place) -> bool {
+        let at = self.queue.iter().position(|it| it.turn == place.turn);
+        at.map(|at| self.queue.swap_remove(at)).is_some()
+    }
+
+    /// What the runs need that wait or are about to.
+    fn awaited(&self) -> usize {
+        let runs = self.queue.iter().filter(|it| it.needs != HOLD);
+        runs.map(|it| it.needs).sum()
+    }
+
+    /// Whether there is a share for it, whatever is open now.
+    fn may_begin(&self, place: Place) -> bool {
+        let up_to_it = self.queue.iter().filter(|it| it.turn <= place.turn);
+        let needed = up_to_it.fold(0, |sum: usize, it| sum.saturating_add(it.needs));
+        self.leaving == Leaving::No && needed <= SHARED_HEAP_BYTES - self.taken
+    }
 }
 
 /// From now on nothing begins in this process. `say` tells the service.
@@ -158,11 +199,12 @@ pub(crate) fn leave(say: impl FnOnce()) {
     CHANGED.notify_all();
 }
 
-/// A run that waits for its share was cancelled.
-pub(crate) fn look_again() {
-    // Whoever has just looked waits before this lock is free.
-    drop(lock());
+/// A run was cancelled: if it waits here, it need not any more.
+pub(crate) fn wake() {
+    // With the lock, or it could come between the look of the run and its sleep.
+    let heap = lock();
     CHANGED.notify_all();
+    drop(heap);
 }
 
 /// What an isolate holds that has started from a snapshot, before its program begins.
@@ -201,26 +243,110 @@ impl Held {
 /// Not counted yet, see <https://github.com/rifty-labs/isotape/issues/3>: machine code, which has 512 MiB of
 /// its own for all programs together. If that is full, a regular expression ends its program as if the
 /// heap were full.
-pub(crate) struct Claim(Mutex<Option<usize>>);
+pub(crate) struct Claim {
+    heap_bytes: usize,
+    held: Held,
+    /// What it claims, until the end was said.
+    claimed: Mutex<Option<usize>>,
+    place: Place,
+}
 
 impl Claim {
-    /// The service knows the limits of its runs, and not what a state wastes. So that is no part of the
-    /// claim: the run waits for it.
-    pub(crate) fn new(heap_bytes: usize) -> Result<Self, Error> {
+    /// The service knows the limits of its runs, and not what a state wastes. So that is no part of what is
+    /// claimed: the run waits for it.
+    pub(crate) fn new(heap_bytes: usize, held: Held) -> Result<Self, Error> {
         let asked = heap_bytes + HEAP_CUSHION;
-        let mut heap = lock();
+        let mut heap = with_a_place();
         let left = SHARED_HEAP_BYTES - heap.claimed;
         if asked > left {
             return Err(Error::NoHeapLeft { asked, left });
         }
         heap.claimed += asked;
-        Ok(Self(Mutex::new(Some(asked))))
+        Ok(Self {
+            heap_bytes,
+            held,
+            claimed: Mutex::new(Some(asked)),
+            place: heap.queue(share_of(heap_bytes, held)),
+        })
+    }
+
+    /// Waits until runs that have ended gave back enough, and until there is room for what the state wastes.
+    /// `None` if the process is about to end, or if `is_cancelled` says so; see [`wake`].
+    pub(crate) fn take(
+        &self,
+        account: &Arc<Account>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Option<Rc<Share>> {
+        let addresses = self.place.needs;
+        // What was nobody's when the run had tried all it can to make that less.
+        let mut left = None;
+        let mut heap = lock();
+        loop {
+            if heap.leaving == Leaving::Said || is_cancelled() {
+                heap.unqueue(self.place);
+                // `wake` wakes all at once. One behind this one may have looked first, found it still in the
+                // queue and gone back to sleep. No test can force that order.
+                CHANGED.notify_all();
+                return None;
+            }
+            if heap.may_begin(self.place) {
+                if !heap.is_short(addresses) {
+                    break;
+                }
+                if left != Some(nobodys()) {
+                    drop(heap);
+                    make_room(addresses);
+                    left = Some(nobodys());
+                    // Anything may have changed meanwhile.
+                    heap = lock();
+                    continue;
+                }
+            }
+            heap = CHANGED.wait(heap).unwrap_or_else(PoisonError::into_inner);
+        }
+        heap.unqueue(self.place);
+        heap.taken += addresses;
+        // Without a range there can be more programs than slots, and nobody asks whose a piece is.
+        let slot = (heap.slots.trailing_ones() as usize).min(SLOTS - 1);
+        heap.slots |= 1 << slot;
+        drop(heap);
+        Some(Rc::new(Share {
+            heap_bytes: self.heap_bytes,
+            addresses,
+            more: Cell::new(0),
+            slot,
+            // What a state says need not be true.
+            known_bytes: Cell::new(self.held.bytes.min(self.heap_bytes)),
+            known_addresses: Cell::new(self.held.addresses.min(addresses)),
+            since: Cell::new(0),
+            charged: Cell::new(0),
+            has_begun: Cell::new(false),
+            is_collecting: Cell::new(false),
+            is_asked: Cell::new(false),
+            is_past_limit: Cell::new(false),
+            refused: Cell::new(0),
+            steps_to_stop: Cell::new(4),
+            refusal: Refusal::default(),
+            account: account.clone(),
+        }))
     }
 
     /// The end of the run is about to be said.
     pub(crate) fn release(&self) {
-        let share = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-        lock().claimed -= share.unwrap_or(0);
+        let claimed = self
+            .claimed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(claimed) = claimed else {
+            return;
+        };
+        let mut heap = lock();
+        heap.claimed -= claimed;
+        // Still there if the run never got as far as to wait for its share.
+        if heap.unqueue(self.place) {
+            CHANGED.notify_all();
+        }
     }
 }
 
@@ -277,79 +403,6 @@ pub(crate) enum After {
 }
 
 impl Share {
-    /// Waits until runs that have ended gave back enough, and until there is room for what the state wastes.
-    /// `None` if the run is cancelled or the process is about to end.
-    ///
-    /// Nobody takes the room of a run that has waited longer. Else small ones could follow each other for ever,
-    /// and a large one would never begin.
-    pub(crate) fn take(heap_bytes: usize, held: Held, control: &Control) -> Option<Rc<Self>> {
-        let addresses = share_of(heap_bytes, held);
-        let mut heap = lock();
-        heap.waited += 1;
-        let turn = heap.waited;
-        // There is a place for each run that may be accepted. Without a range there is no such bound, and nobody
-        // waits for room.
-        let place = heap.waiting.iter().position(|it| it.turn == 0);
-        if let Some(place) = place {
-            heap.waiting[place] = Waiting { turn, addresses };
-        }
-        // What was nobody's when the run had tried all it can to make that less.
-        let mut left = None;
-        let is_given = loop {
-            if heap.leaving == Leaving::Said || control.is_stopped() {
-                break false;
-            }
-            let free = (SHARED_HEAP_BYTES - heap.taken).saturating_sub(heap.awaited(turn));
-            if heap.leaving == Leaving::No && addresses <= free {
-                if !heap.is_short(addresses) {
-                    break true;
-                }
-                if left != Some(nobodys()) {
-                    drop(heap);
-                    make_room(addresses);
-                    left = Some(nobodys());
-                    // Anything may have changed meanwhile.
-                    heap = lock();
-                    continue;
-                }
-            }
-            heap = CHANGED.wait(heap).unwrap_or_else(PoisonError::into_inner);
-        };
-        if let Some(place) = place {
-            heap.waiting[place] = NOBODY;
-        }
-        if !is_given {
-            drop(heap);
-            // Those behind it need not leave it room any more.
-            CHANGED.notify_all();
-            return None;
-        }
-        heap.taken += addresses;
-        // Without a range there can be more programs than slots, and nobody asks whose a piece is.
-        let slot = (heap.slots.trailing_ones() as usize).min(SLOTS - 1);
-        heap.slots |= 1 << slot;
-        drop(heap);
-        Some(Rc::new(Self {
-            heap_bytes,
-            addresses,
-            more: Cell::new(0),
-            slot,
-            // What a state says need not be true.
-            known_bytes: Cell::new(held.bytes.min(heap_bytes)),
-            known_addresses: Cell::new(held.addresses.min(addresses)),
-            since: Cell::new(0),
-            charged: Cell::new(0),
-            has_begun: Cell::new(false),
-            is_collecting: Cell::new(false),
-            is_asked: Cell::new(false),
-            is_past_limit: Cell::new(false),
-            refused: Cell::new(0),
-            steps_to_stop: Cell::new(4),
-            refusal: Refusal::default(),
-            account: control.memory.clone(),
-        }))
-    }
-
     /// `addresses` are open for this program. What is beyond its share stays nobody's.
     fn charge(&self, addresses: usize) {
         let charged = addresses.min(self.addresses + self.more.get());
@@ -499,7 +552,7 @@ impl Share {
         let awaited = if self.account.is_over() {
             0
         } else {
-            heap.awaited(u64::MAX)
+            heap.awaited()
         };
         // What the program has beyond its share is nobody's until now, and then no longer.
         let beyond = has - self.charged.get().min(has);
@@ -574,7 +627,7 @@ impl Share {
         let mut is_held = self.hold(next);
         let lacks = (held.addresses + next).saturating_sub(self.addresses + self.more.get());
         let heap = lock();
-        let (is_short, is_awaited) = (heap.is_short(lacks), heap.awaited(u64::MAX) > 0);
+        let (is_short, is_awaited) = (heap.is_short(lacks), !heap.queue.is_empty());
         drop(heap);
         // The pages that V8 has just collected are nobody's now, and V8 would give them to any program.
         if is_short {
@@ -610,6 +663,28 @@ impl Drop for Share {
         heap.taken -= self.addresses + self.more.get();
         heap.slots &= !(1 << self.slot);
         drop(heap);
+        CHANGED.notify_all();
+    }
+}
+
+/// While this is there, no run begins that is accepted later. Its owner is a run whose end is said
+/// though its thread is still busy. If it does not come back, the process has to end, and a run
+/// that had begun meanwhile could be lost with it, through no fault of its own.
+pub(crate) struct Hold(Place);
+
+/// No run needs that much.
+const HOLD: usize = usize::MAX;
+
+impl Hold {
+    pub(crate) fn new() -> Self {
+        // Nobody can leave it that much.
+        Self(with_a_place().queue(HOLD))
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        lock().unqueue(self.0);
         CHANGED.notify_all();
     }
 }
@@ -876,7 +951,7 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
     let is_held = share.hold(0);
     if share.charged.get() != before {
         // Someone may wait for that. If nothing has changed nobody hears of it: they would ask again.
-        look_again();
+        wake();
     }
     if !is_held {
         // Some of it may be garbage. If not, the program is stopped after that.
@@ -890,7 +965,7 @@ pub(crate) fn empty_the_store() {
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     malloc::uncounted(|| {
-        v8::Isolate::new(v8::CreateParams::default())
+        counts::isolate(v8::CreateParams::default())
             .memory_pressure_notification(v8::MemoryPressureLevel::Critical);
     });
     INSIDE.set(program);
@@ -898,20 +973,22 @@ pub(crate) fn empty_the_store() {
 
 #[cfg(all(test, feature = "ptrcomp"))]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::thread;
-    use std::time::Duration;
 
     use super::*;
     use crate::run::tests::is_alone;
 
-    fn control() -> Control {
-        Control::new(Duration::MAX, Duration::MAX, Account::default())
+    /// The share of a run that does not count as accepted any more.
+    fn share(heap_bytes: usize, held: Held) -> Rc<Share> {
+        let claim = Claim::new(heap_bytes, held).unwrap();
+        claim.take(&Arc::default(), || false).unwrap()
     }
 
     /// A program in a range that is made up. V8 is not there, and nothing is really opened.
     fn program() -> Rc<Share> {
         START.store(RANGE_BYTES, Ordering::Relaxed);
-        Share::take(64 * MIB, Held::default(), &control()).unwrap()
+        share(64 * MIB, Held::default())
     }
 
     #[test]
@@ -1026,20 +1103,15 @@ mod tests {
         assert_eq!(first.load(Ordering::Relaxed), 7);
     }
 
-    /// Starts a run that waits. Its thread gives back what it got at once.
-    fn waits<'a>(
-        threads: &'a thread::Scope<'a, '_>,
-        addresses: usize,
-        control: &'a Control,
-    ) -> thread::ScopedJoinHandle<'a, bool> {
-        let before = lock().awaited(u64::MAX);
-        let run = threads.spawn(move || {
-            Share::take(addresses - HEAP_CUSHION, Held::default(), control).is_some()
-        });
-        while lock().awaited(u64::MAX) == before {
-            thread::yield_now();
-        }
-        run
+    /// A run is accepted that needs `addresses`, most of them for what its state wastes: the limits of all that are
+    /// accepted must fit.
+    fn accepted(addresses: usize) -> Claim {
+        let wasted = addresses.saturating_sub(100 * MIB).min(MOST_WASTED);
+        let held = Held {
+            bytes: 0,
+            addresses: wasted,
+        };
+        Claim::new(addresses - wasted - HEAP_CUSHION, held).unwrap()
     }
 
     #[test]
@@ -1049,24 +1121,26 @@ mod tests {
         }
         let first = program();
         let left = SHARED_HEAP_BYTES - first.addresses;
-        let (large, small, last) = (control(), control(), control());
+        // It lacks one piece, and the next one would fit.
+        let (large, small) = (accepted(left + PIECE), accepted(100 * MIB));
+        let is_cancelled = AtomicBool::new(false);
+        let account = Arc::default();
         thread::scope(|threads| {
-            // It lacks one piece, and the next one would fit.
-            let large_run = waits(threads, left + PIECE, &large);
-            let small_run = waits(threads, 100 * MIB, &small);
-            assert_eq!(lock().taken, first.addresses);
-            assert!(!large_run.is_finished() && !small_run.is_finished());
+            let large_run = threads.spawn(|| {
+                let is_cancelled = || is_cancelled.load(Ordering::Relaxed);
+                large.take(&account, is_cancelled).is_some()
+            });
+            let small_run = threads.spawn(|| small.take(&account, || false).is_some());
+            assert!(!lock().may_begin(small.place));
             // Once the large one is cancelled nothing holds the small one back.
-            large.stop(crate::control::Stop::Cancelled);
-            look_again();
+            is_cancelled.store(true, Ordering::Relaxed);
+            wake();
             assert!(!large_run.join().unwrap());
             assert!(small_run.join().unwrap());
-            // The other way round: room for both, and nobody waits.
-            assert!(Share::take(100 * MIB, Held::default(), &last).is_some());
         });
         drop(first);
         let heap = lock();
-        assert_eq!((heap.awaited(u64::MAX), heap.taken), (0, 0));
+        assert_eq!((heap.awaited(), heap.taken), (0, 0));
     }
 
     /// Two programs could take turns with what no share needs, and a run that needs it would never begin.
@@ -1079,25 +1153,47 @@ mod tests {
         let second = program();
         let left = SHARED_HEAP_BYTES - 2 * first.addresses;
         assert!(first.hold(first.addresses + 2 * PIECE));
-        let control = control();
-        thread::scope(|threads| {
-            let waits = threads.spawn(|| {
-                let share = Share::take(left - HEAP_CUSHION, Held::default(), &control);
-                share.is_some()
-            });
-            while lock().awaited(u64::MAX) == 0 {
-                thread::yield_now();
-            }
-            assert!(!second.hold(second.addresses + PIECE));
-            // One that is being stopped gets it. Else its thread would be lost.
-            second.account.stop();
-            assert!(second.hold(second.addresses + PIECE));
-            drop(second);
-            drop(first);
-            assert!(waits.join().unwrap());
-        });
+        let waits = accepted(left);
+        assert!(!second.hold(second.addresses + PIECE));
+        // Nobody waits for this one, it only keeps others back.
+        let hold = Hold::new();
+        assert!(!lock().may_begin(waits.place));
+        // One that is being stopped gets it. Else its thread would be lost.
+        second.account.stop();
+        assert!(second.hold(second.addresses + PIECE));
+        drop((first, second));
+        assert!(waits.take(&Arc::default(), || false).is_some());
+        drop(hold);
+        // Now the rest goes to whoever needs it.
+        let third = program();
+        assert!(third.hold(third.addresses + PIECE));
+        drop(third);
         let heap = lock();
-        assert_eq!((heap.awaited(u64::MAX), heap.taken), (0, 0));
+        assert_eq!((heap.awaited(), heap.taken), (0, 0));
+    }
+
+    #[test]
+    fn a_run_does_not_wait_for_those_accepted_after_it() {
+        if !is_alone("heap::tests::a_run_does_not_wait_for_those_accepted_after_it") {
+            return;
+        }
+        let run = accepted(100 * MIB);
+        let _later = Hold::new();
+        assert!(run.take(&Arc::default(), || false).is_some());
+    }
+
+    #[test]
+    fn a_run_that_never_began_keeps_no_place() {
+        if !is_alone("heap::tests::a_run_that_never_began_keeps_no_place") {
+            return;
+        }
+        let large = || Claim::new(2048 * MIB, Held::default()).unwrap();
+        // It got no thread.
+        drop(large());
+        // Its limits were too small, and somebody still has its `Run`.
+        let refused = large();
+        refused.release();
+        assert!(large().take(&Arc::default(), || false).is_some());
     }
 
     /// V8 can be refused more room in place, and then find by itself that a new piece does not fit either.
