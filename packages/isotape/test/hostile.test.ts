@@ -87,8 +87,8 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.ok(calls <= 5, `${calls} calls`);
 });
 
-test("a process that closes its input is ended at once", time, async (t) => {
-  const result = await open(t, "closes its input")();
+test("a process that closes its input is ended at the next answer to it, if not at once", time, async (t) => {
+  const result = await open(t, "closes its input")({ host: { ask: () => 1 } });
   assert.ok(result.status === "lost" && result.alone);
   // And not for being late.
   assert.match(result.reason, /^The worker process ended with signal SIGKILL\./);
@@ -174,7 +174,10 @@ function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
 }
 
 test("a process that is never ready is ended after 30 seconds", time, async (t) => {
+  const starts = watchStarts(t);
   const { run, early, late, gone } = lone(t, "silent");
+  // Before that it is the starter that is late.
+  await until(() => starts[0]?.pid !== undefined);
   early(29_000);
   late(30_100);
   await assert.rejects(run.result, {
@@ -221,7 +224,7 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   ];
   for (const [name, ms, code, message] of cases) {
     const { setup, gone } = start(name);
-    if (name === "endless") await until(() => setup.deadline !== Infinity);
+    await until(() => (name === "endless" ? setup.deadline !== Infinity : starts.at(-1)!.pid !== undefined));
     const rejects = assert.rejects(setup.result, { code, message });
     for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
     assert.equal(starts.at(-1)!.kills, 0);
@@ -240,13 +243,16 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
 test("a pool looks after its setups: one whose process is never ready rejects", time, async (t) => {
   const pool = new Pool(readPoolOptions({ idleProcessMs: 10 }), starterOf("silent"));
   t.after(() => pool.close(true));
-  // Each look at the clock is a second later.
-  let now = performance.now();
-  t.mock.method(performance, "now", () => (now += 1000));
-  await assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
+  const starts = watchStarts(t);
+  const rejects = assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /It was not ready in time\.$/,
   });
+  await until(() => starts[0]?.pid !== undefined);
+  // Each look at the clock is a second later.
+  let now = performance.now();
+  t.mock.method(performance, "now", () => (now += 1000));
+  await rejects;
 });
 
 test("a worker's program that is not there rejects", time, async () => {
@@ -500,6 +506,7 @@ test("a process that is never ready takes no more runs than may run at once, and
   const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 3 }), starterOf("silent"));
   t.after(() => pool.close(true));
   const starts = t.mock.method(WorkerProcess.prototype, "start");
+  const asked = watchStarts(t);
   const run = (tenant: string, over: Partial<RunOptions> = {}) => {
     const result = pool.run(request({ tenant, ...over }));
     result.catch(() => {});
@@ -520,6 +527,7 @@ test("a process that is never ready takes no more runs than may run at once, and
   assert.equal(tenants(), "aaa");
   const late = async () => {
     const [process] = pool.state.processes;
+    await until(() => asked.at(-1)!.pid !== undefined);
     for (const ms of [30_100, 30_700]) process!.check(performance.now() + ms);
     await until(() => !pool.state.processes.has(process!));
   };

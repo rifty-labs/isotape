@@ -8,7 +8,8 @@ import { inNoContext, launch } from "./launch.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
- * not trust each other. It gives programs of the last coarse clocks, and does some work ahead for the second.
+ * not trust each other. It does some work ahead for the second. For the last it gives programs coarse clocks, and lets
+ * no run wait for a program that does not stop.
  */
 export type Whom = "one" | "later" | "all";
 
@@ -21,7 +22,7 @@ const NAME = "process that starts the workers";
 /** The pipes of a worker. The service has the other ends. */
 export type PipeName = "stdin" | "stdout" | "stderr";
 const PIPES = 3;
-const NO_ROOM = "The service could not open its pipes. It may have too many files open (`ulimit -n`).";
+const NO_ROOM = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
 /** What the rest of the service may open between the order for a worker and its pipes. */
 const ROOM_FOR_OTHERS = 8;
 

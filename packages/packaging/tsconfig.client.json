@@ -1,0 +1,12 @@
+{
+  // The client as npm gets it: Node runs no TypeScript from node_modules.
+  "extends": "../isotape/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
+    "rewriteRelativeImportExtensions": true,
+    "declaration": true,
+    "rootDir": "../isotape/src"
+  },
+  "include": ["../isotape/src"]
+}

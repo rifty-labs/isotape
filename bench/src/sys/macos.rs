@@ -12,6 +12,9 @@ use mach2::vm_statistics::VM_FLAGS_ANYWHERE;
 
 use crate::machine::{Machine, Ticks, ask, ask_all};
 
+/// `Instant` reads this one, too. `CLOCK_MONOTONIC` goes in steps of a microsecond here.
+pub const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+
 pub fn facts() -> Result<Machine, String> {
     Ok(Machine {
         processor: ask("sysctl", &["-n", "machdep.cpu.brand_string"])?,

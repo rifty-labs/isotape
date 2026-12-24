@@ -22,7 +22,8 @@ usage: isotape-worker serve [--ahead | --shared-process]
 `serve` reads the protocol of docs/protocol.md from descriptor 0 and writes it to
 descriptor 1. When it has to end, one line on descriptor 2 says why. With --ahead it is
 started before anybody needs it, and does at once what else the first program would wait for.
-With --shared-process it runs programs of several tenants, and their clocks go in steps of 0.1 ms.
+With --shared-process it runs programs of several tenants: their clocks go in steps of 0.1 ms, and
+none waits for one that does not stop.
 `start` starts <program> with `serve` whenever the service asks for a worker, and tells it when
 one ends. See docs/protocol.md, \"The starter\". On macOS it ends a worker that has more than half of the
 machine's memory while the system is short of it. Tests give other <MiB>, and a <file> with the system's level.

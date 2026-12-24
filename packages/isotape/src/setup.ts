@@ -86,7 +86,7 @@ export class Setup implements ChildOwner {
   }
 
   message(message: WorkMessage): void {
-    // `leaving` comes before the end of a setup that did not stop when told.
+    // `leaving` comes before or after the end of a setup that did not stop when told, and changes nothing here.
     if (message.type !== "ended") return;
     if (this.#message?.sent !== true) throw new Error("It has not been given the setup yet");
     const { outcome } = message;

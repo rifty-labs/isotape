@@ -155,14 +155,16 @@ test("an order without an answer is not forgotten because a later one has one", 
 
 test("the service looks for that while it waits for a worker", time, async (t) => {
   const { run } = open(t, script("silent-starter", stays));
-  const { check } = Starter.prototype;
-  t.mock.method(Starter.prototype, "check", function (this: Starter, now: number) {
-    check.call(this, now + 30_000);
-  });
-  await assert.rejects(run(), {
+  const starts = watchStarts(t);
+  const rejected = assert.rejects(run(), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: "A worker process could not start. isotape ended the process that starts the workers. It did not answer.",
   });
+  await until(() => starts.length === 1);
+  // For the worker too: it is not ready either, but that is not its fault.
+  const now = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => now() + 31_000);
+  await rejected;
 });
 
 test("a worker is over when all it had said has come, not when it has ended", time, async (t) => {
@@ -478,7 +480,7 @@ test("a service with too many files open is told so, and goes on when it has clo
   assert.equal(stderr, "");
   assert.deepEqual(JSON.parse(stdout), [
     "ISOTAPE_WORKER_START_FAILED",
-    "A worker process could not start. The service could not open its pipes. It may have too many files open (`ulimit -n`).",
+    "A worker process could not start. The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).",
     "ok",
     "ok",
   ]);
@@ -508,7 +510,7 @@ test("a service whose first start has no room for the pipes can end by itself", 
   const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
   const { status, stdout } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
   // Linux does not look ahead.
-  const no = "The service could not open its pipes. It may have too many files open (`ulimit -n`).";
+  const no = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
   assert.deepEqual([status, stdout], [0, `${process.platform === "darwin" ? no : "started"}\n`]);
 });
 
@@ -576,7 +578,7 @@ test("what one start has left is what the next one finds, also when pipes come i
   `;
   const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
   const { status, stdout } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
-  const no = "The service could not open its pipes. It may have too many files open (`ulimit -n`).";
+  const no = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
   assert.deepEqual([status, stdout], [0, `${JSON.stringify([no])}\n`]);
 });
 

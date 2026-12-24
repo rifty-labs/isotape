@@ -12,8 +12,7 @@ use std::io::Seek;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "macos")]
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "macos")]
@@ -329,7 +328,9 @@ fn ask(program: &str, arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// A program that stands in for a worker. Its path has no links in it, as the system names it.
+/// A program that stands in for a worker. Its path has no links in it, as the system names it. Not for Linux: it starts no
+/// file that a process has open for writing, as one that another test starts just then would.
+#[cfg(target_os = "macos")]
 fn script(name: &str, text: &str) -> String {
     let folder = std::env::temp_dir().canonicalize().unwrap();
     let path = folder.join(format!("isotape-{name}-{}", std::process::id()));
@@ -360,10 +361,10 @@ fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
 
 #[test]
 fn a_worker_has_its_own_three_pipes_and_nothing_else() {
-    // It says when it is up, and then changes nothing: `>&2` would make the shell keep one more for a moment. It has the
-    // script itself open too.
-    let script = script("says-up", "echo up\nread line");
-    let mut starter = Starter::new(&script);
+    // Not written here: a process that another test starts just then would have it open for writing too, and the system
+    // starts no such file. The shell has the script itself open.
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/up.sh");
+    let mut starter = Starter::new(script);
     // Two at once: the pipes of the first are still with the starter when the second starts.
     starter.order(START, 1);
     starter.order(START, 2);
@@ -401,7 +402,6 @@ fn a_worker_has_its_own_three_pipes_and_nothing_else() {
             assert!(seen.insert(what), "two workers have the same pipe");
         }
     }
-    fs::remove_file(script).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -666,8 +666,7 @@ fn all_workers_end_with_the_starter() {
 
 #[test]
 fn a_worker_gets_nothing_of_the_environment_of_the_service() {
-    let script = script("says-environment", "/usr/bin/env\necho end\nread line");
-    let mut starter = Starter::new(&script);
+    let mut starter = Starter::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/environment.sh"));
     let mut worker = starter.start(1);
     let mut said = String::new();
     while !said.ends_with("end\n") {
@@ -677,7 +676,6 @@ fn a_worker_gets_nothing_of_the_environment_of_the_service() {
     }
     assert!(said.contains("TZ=UTC\n"), "{said}");
     assert!(!said.contains("OF_THE_SERVICE"), "{said}");
-    fs::remove_file(script).unwrap();
 }
 
 /// Stands in for the system's level: a pipe with a name, a new one for each time the starter asks.

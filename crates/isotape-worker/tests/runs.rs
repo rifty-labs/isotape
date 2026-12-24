@@ -791,16 +791,31 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
     service.close().assert_said(1, "truncated");
 }
 
-/// `malloc` ends the process without a word when it is asked for 2 GiB at once.
+/// `malloc` ends the process without a word when it is asked for 2 GiB at once. So the header is enough,
+/// whatever the kind.
 #[test]
 fn a_message_too_large_for_malloc_is_refused_by_name() {
     let total: u32 = (2032 << 20) + 1;
-    for kind in [Kind::Text, Kind::Bytes] {
-        let mut service = Service::new();
-        // The first of many frames: kind, length, id, total.
-        let mut frame = [kind as u8, 0, 1, 0, 1, 0, 0, 0].to_vec();
+    for kind in [
+        Kind::Hello,
+        Kind::Start,
+        Kind::Answer,
+        Kind::Cancel,
+        Kind::Prepare,
+        Kind::Text,
+        Kind::Bytes,
+        Kind::Environment,
+        Kind::Release,
+    ] {
+        eprintln!("{kind:?}");
+        let mut service = match kind {
+            Kind::Hello => Service::silent(service::command()),
+            _ => Service::new(),
+        };
+        // The header of the first of many frames: kind, length, id, total. Nothing of the payload comes.
+        let id = u8::from(kind != Kind::Hello);
+        let mut frame = [kind as u8, 0, 1, 0, id, 0, 0, 0].to_vec();
         frame.extend(total.to_le_bytes());
-        frame.push(0);
         service.write(&frame);
         service.close().assert_said(1, "too-large");
     }

@@ -376,7 +376,8 @@ impl fmt::Display for Unavailable {
             ),
             Self::NotAlone => f.write_str(
                 "the descriptors the worker inherited have to be closed before it starts a \
-                 thread. This is a mistake in isotape, please report it",
+                 thread. Either the system loads a library into every program that starts one, on \
+                 Linux by /etc/ld.so.preload, or this is a mistake in isotape: then please report it",
             ),
             Self::NotMainThread => f.write_str(
                 "it has to be set up on the main thread of the worker. This is a mistake in \
