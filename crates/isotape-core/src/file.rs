@@ -232,6 +232,23 @@ mod tests {
         assert!(reader.write_at(b"x", 0).is_err() && reader.set_len(0).is_err());
     }
 
+    /// Whatever is written there while the look goes on has not been read before it. If the look came first, a run that is
+    /// stopped behind it would get the bytes of another.
+    #[test]
+    fn the_look_comes_after_the_bytes_it_is_about() {
+        let (writer, reader) = file("order");
+        let mapped = BytesFile::map(reader.as_fd()).unwrap();
+        writer.write_all_at(&vec![1; 3 * PIECE], 0).unwrap();
+        let looks = Cell::new(0);
+        let copied = copy(&mapped, 0, 3 * PIECE, || {
+            let piece = looks.replace(looks.get() + 1) * PIECE;
+            writer.write_all_at(&vec![2; PIECE], piece as u64).unwrap();
+            Ok(())
+        });
+        assert!(copied.unwrap().iter().all(|&byte| byte == 1));
+        assert_eq!(looks.get(), 3);
+    }
+
     /// The service has read the end of a run whose thread is late, and given its place to another.
     #[test]
     fn bytes_that_came_after_the_run_was_stopped_are_dropped() {

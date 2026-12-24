@@ -14,6 +14,8 @@ const MIB = 1024 * 1024;
 const MOST_BYTES = 256 * MIB;
 const PAGE_BYTES = 4096;
 
+const pagesOf = (bytes: number) => Math.ceil(bytes / PAGE_BYTES) * PAGE_BYTES;
+
 /** The lengths of all files together. They never become shorter, so nothing takes more than this. */
 let taken = 0;
 
@@ -61,15 +63,18 @@ export class BytesFile {
     // First of all: this may throw.
     const contents = long.map(bytesOf);
     const places: Place[] = [];
-    for (const bytes of contents) {
-      const place = this.#take(bytes.length);
-      if (place !== undefined) places.push(place);
-      if (place === undefined || !this.#write(bytes, place)) {
-        this.free(places);
-        return undefined;
-      }
+    let end = 0;
+    for (const { length } of contents) {
+      const place = this.#take(length);
+      if (place === undefined) break;
+      places.push(place);
+      end = Math.max(end, pagesOf(place.at + length));
     }
-    return places;
+    // Nothing is written, and the file does not grow, before there is room for all: what it has once it keeps.
+    const hasRoom = places.length === contents.length && this.#reach(end);
+    if (hasRoom && contents.every((bytes, i) => this.#write(bytes, places[i]!))) return places;
+    this.free(places);
+    return undefined;
   }
 
   /** What was put there. */
@@ -105,17 +110,20 @@ export class BytesFile {
     return { length: this.#length, places: this.#places as readonly Place[], isClosed: this.#closed };
   }
 
-  /** The first gap that is large enough: so the file stays short, and memory that is there is used again. */
+  /**
+   * The first gap that is large enough: so the file stays short, and memory that is there is used again. It may be behind
+   * the end of the file, and undefined is what no file is long enough for.
+   */
   #take(length: number): Place | undefined {
-    const size = Math.ceil(length / PAGE_BYTES) * PAGE_BYTES;
+    const size = pagesOf(length);
     let at = 0;
     let before = 0;
     for (const place of this.#places) {
       if (place.at - at >= size) break;
-      at = Math.ceil((place.at + place.length) / PAGE_BYTES) * PAGE_BYTES;
+      at = pagesOf(place.at + place.length);
       before++;
     }
-    if (!this.#reach(at + size)) return undefined;
+    if (at + size > MOST_BYTES) return undefined;
     const place = { at, length };
     this.#places.splice(before, 0, place);
     return place;

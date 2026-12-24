@@ -639,17 +639,21 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   gone(reason: string): void {
-    for (const run of this.#runs.values()) {
-      if (!run.settled) {
-        if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
-        else if (run.cancelled) run.endUnstarted();
-        else run.reject(this.#child.refusal(reason));
+    // In one step: what may start in the place of this one finds the room of its file free.
+    this.#owner.step(() => {
+      for (const run of this.#runs.values()) {
+        if (!run.settled) {
+          if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
+          else if (run.cancelled) run.endUnstarted();
+          else run.reject(this.#child.refusal(reason));
+        }
+        this.#free(run);
       }
-      this.#free(run);
-    }
-    for (const { texts } of this.#tenants.values()) for (const { id } of texts.values()) this.#owner.ids.free(id);
-    for (const held of this.#held.keys()) held.holders.delete(this);
-    this.#owner.gone(this);
+      this.#child.closeFile();
+      for (const { texts } of this.#tenants.values()) for (const { id } of texts.values()) this.#owner.ids.free(id);
+      for (const held of this.#held.keys()) held.holders.delete(this);
+      this.#owner.gone(this);
+    });
   }
 }
 

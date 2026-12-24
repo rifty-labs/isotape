@@ -74,7 +74,6 @@ export class Writer {
   /** Starts a message. One that was started and not finished is dropped. */
   begin(): void {
     this.drop();
-    this.apart = undefined;
     this.#reserve(HEADER_BYTES);
     this.#position += HEADER_BYTES;
   }
@@ -224,6 +223,8 @@ export function compose(write: (writer: Writer) => void): Buffer {
     write(writer);
     return writer.finish();
   } finally {
+    // It holds the arrays of the caller, and the next message may not come for long.
+    writer.apart = undefined;
     idle = writer;
   }
 }

@@ -98,8 +98,8 @@ fn inputs_and_answers_come_by_it() {
     service.close().assert_quiet();
 }
 
-/// The place of a run belongs to another one as soon as its end is said, also if it was stopped while its bytes were
-/// copied.
+/// The place of a run belongs to another one as soon as its end is said, also if it was stopped while its input was
+/// copied. The end comes from its own thread here; one that is late is in the tests of the core.
 #[test]
 fn a_run_sees_only_its_own_bytes_when_places_are_used_again_at_once() {
     let (mut service, file) = worker_with_a_file();

@@ -171,7 +171,7 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     // bytes later that got its number.
     // SAFETY: nothing here has opened a descriptor yet, and the process uses no other it was started with.
     // Nothing has looked at the environment. The file is needed no more: its mapping stays, and by that nobody can write
-    // to it or learn how long it is.
+    // to it.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
     // The lock forbids this change later.

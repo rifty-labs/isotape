@@ -112,6 +112,21 @@ test("all files together have a bound, and what one gives back another may take"
   assert.equal(bytesTaken(), before);
 });
 
+test("if there is no room for all, none is written and the file stays as short as it was", needsFile, (t) => {
+  const before = bytesTaken();
+  const left = system(t, 64 * MIB);
+  const [one, other] = [make(t), make(t)];
+  const [kept] = one.put(long(pattern(100_000)))!;
+  const { length } = one.state;
+  // There would be room for the first two.
+  for (const last of [12, 256, 300]) {
+    assert.equal(one.put(long(...[12, 12, last].map((size) => new Uint8Array(size * MIB)))), undefined);
+    assert.deepEqual([one.state, bytesTaken() - before], [{ length, places: [kept], isClosed: false }, length]);
+  }
+  assert.equal(left.free, 64 * MIB - 100_000);
+  assert.ok(other.put(long(new Uint8Array(30 * MIB))));
+});
+
 test("if the system has no memory left after all, no place is kept", needsFile, (t) => {
   const left = system(t, 100 * MIB);
   const file = make(t);
@@ -228,6 +243,54 @@ test("one run has at most 64 MiB of the file for answers, and gets the rest all 
   assert.deepEqual(valueOf(await run("a", { code, host: { get }, limits })), first);
   assert.deepEqual(inFile, [1, 2, 3, 3, 3]);
   assert.deepEqual(seen.wrong, []);
+});
+
+test("a run that is cancelled keeps its place until the worker has said its end", { ...time, ...needsFile }, async (t) => {
+  let its: { process: WorkerProcess; run: Run } | undefined;
+  const { run } = open(t);
+  await run("a");
+  const { start } = WorkerProcess.prototype;
+  t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
+    start.call(this, run);
+    its = { process: this, run };
+  });
+  const [began, abort] = [Promise.withResolvers<void>(), new AbortController()];
+  const host = { wait: () => (began.resolve(), new Promise(() => {})) };
+  const result = run("a", { code: "export default (_, host) => host.wait()", input: pattern(100_000), host, signal: abort.signal });
+  await began.promise;
+  const { file } = its!.process.state;
+  const [place] = its!.run.places;
+  abort.abort();
+  // The worker has not even heard of it: its thread may still read there.
+  assert.deepEqual([its!.run.cancelled, its!.run.settled, file!.state.places], [true, false, [place]]);
+  assert.equal((await result).status, "cancelled");
+  assert.deepEqual(file!.state.places, []);
+});
+
+test("one tenant may take all the room until its process ends, and the others get the same by the pipe", { ...time, ...needsFile }, async (t) => {
+  // So there are 50 MiB for all files.
+  system(t, 100 * MIB);
+  const starts = watchStarts(t);
+  const { run } = open(t, { maxProcesses: 3 });
+  await run("a");
+  const ofA = starts[0]!;
+  // Its program does it, with what a function of the service returns, and lets go of it at once.
+  const code = "export default async (_, host) => { for (let i = 0; i < 9; i++) await host.get(); }";
+  const limits = { cpuMs: 30_000, wallMs: 30_000 };
+  assert.equal((await run("a", { code, host: { get: () => new Uint8Array(5 * MIB) }, limits })).status, "ok");
+  assert.equal(bytesTaken(), 45 * MIB);
+  const places = watchPlaces(t);
+  const input = pattern(6 * MIB);
+  const get = async (tenant: string) => assert.deepEqual(valueOf(await run(tenant, { code: CHECK, input, limits })), [6 * MIB, 0, true]);
+  await get("b");
+  // Small runs of its own do not give it back.
+  await run("a");
+  await get("b");
+  assert.deepEqual(places.splice(0), [0, 0, 0]);
+  await ofA.kill();
+  await until(() => bytesTaken() < 45 * MIB);
+  await get("b");
+  assert.deepEqual(places, [1]);
 });
 
 test("a run that its process hands back gets the same bytes in the next one", { ...time, ...needsFile }, async (t) => {

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { composeLoose, type Loose } from "../../src/protocol/loose.ts";
 import { readValue, writeValue } from "../../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../../src/protocol/wire.ts";
+import { left } from "../garbage.ts";
 import { cases, pattern, type Random } from "./random.ts";
 
 const noSharedBytes = () => undefined;
@@ -80,6 +81,19 @@ test("an array that loses its bytes while the value is read is refused by name",
   Object.defineProperty(value, 1, { get: () => structuredClone(0, { transfer: [bytes.buffer] }), enumerable: true });
   const message = loose({ list: value });
   assert.throws(() => message.whole(), { name: "ValueError", message: /^`list\[0\]` has no bytes any more/ });
+});
+
+test("the arrays of the caller are not kept until the next message", async () => {
+  const kept: WeakRef<object>[] = [];
+  const array = () => {
+    const bytes = new Uint8Array(4 * LONG);
+    kept.push(new WeakRef(bytes.buffer));
+    return bytes.subarray(0, LONG);
+  };
+  loose(array());
+  assert.equal(await left(kept), 0);
+  assert.throws(() => loose([array(), new Map()]), { name: "ValueError" });
+  assert.equal(await left(kept), 0);
 });
 
 test("nothing of an array is asked but its bytes", () => {

@@ -425,8 +425,8 @@ impl Starter {
 fn file_of(service: u32, number: u32) -> io::Result<File> {
     let file = File::open(format!("/proc/{service}/fd/{number}"))?;
     let is = file.metadata()?;
-    // The service lives, so the number was not that of another process. And no name leads to the file, so nobody else
-    // has it open whom the service has not given it to.
+    // The service lives, so the number was not that of another process. And no name leads to the file: only processes of
+    // the same user can open it, as this one does.
     if parent_id() == service && is.is_file() && is.nlink() == 0 {
         Ok(file)
     } else {
