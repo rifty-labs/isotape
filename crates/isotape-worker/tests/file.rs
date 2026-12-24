@@ -72,7 +72,7 @@ fn inputs_and_answers_come_by_it() {
             [...all, ...await ask()].map((x) => [x.length, mark(x)])"
     );
     for round in 1..4 {
-        // The same places in each round. Around the ends of words, of pages and of the pieces it is copied in.
+        // The same places in each round. Around the ends of words and of pages.
         let lengths = [65_536, 65_537 + round, MIB + round, 5 * MIB - 1];
         let mut end = 0;
         let places = lengths.map(|len| {
@@ -99,7 +99,7 @@ fn inputs_and_answers_come_by_it() {
 }
 
 /// The place of a run belongs to another one as soon as its end is said, also if it was stopped while its input was
-/// copied. The end comes from its own thread here; one that is late is in the tests of the core.
+/// copied. If its thread goes on after that, on a busy machine, then once that is back.
 #[test]
 fn a_run_sees_only_its_own_bytes_when_places_are_used_again_at_once() {
     let (mut service, file) = worker_with_a_file();
@@ -118,6 +118,9 @@ fn a_run_sees_only_its_own_bytes_when_places_are_used_again_at_once() {
             service.cancel(run);
         }
         let ended = service.end_of(run);
+        if ended.stays {
+            service.back(run);
+        }
         // At once, as the service may.
         write(200);
         match ended.outcome {

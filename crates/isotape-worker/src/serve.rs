@@ -377,7 +377,9 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
             ToWorker::Hello => {}
             ToWorker::Text(_) | ToWorker::Environment | ToWorker::Release => {
                 // SAFETY: the service sends only what a setup's process of its own gave it, a build of
-                // this program, and nobody else writes to this pipe. The descriptor is not shared.
+                // this program, now or before a restart: then it kept the bytes in a file that no other
+                // user can write or replace, and has checked the hash of the very bytes it sends. Nobody
+                // else writes to this pipe. The descriptor is not shared.
                 if let Err(error) = unsafe { objects.take(id, &message, &body) } {
                     end(&error.to_string());
                 }
@@ -540,8 +542,10 @@ impl Objects {
         let value = Input::in_message(body, at).shared_bytes(&self.shared_bytes);
         match &self.file {
             // SAFETY: the service writes a place before it names it, and never makes the file shorter. It uses the place
-            // again after it has read the end of the run, which the worker says after `Outlet::ended` was called. All
-            // this is in docs/protocol.md, "The file", and nobody else writes to this pipe.
+            // again after it has read the end of the run, and `back` too if that says that the thread goes on. The worker
+            // says these after `Outlet::ended` and `Outlet::back` were called. All this is in docs/protocol.md, "The
+            // file", and nobody else writes to this pipe. Who else can write to the file is there too: no program can, and
+            // other processes of the service's user are trusted not to.
             Some(file) => unsafe { value.file(file) },
             None => value,
         }

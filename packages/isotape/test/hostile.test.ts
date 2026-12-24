@@ -572,6 +572,43 @@ test("a program that goes on takes a place of its tenant until its thread is bac
   assert.equal((await third!).status, "cancelled");
 });
 
+/** Where long bytes go by a file in memory. */
+const needsFile = { ...time, skip: process.platform !== "linux" && "here all bytes go by the pipe" };
+
+test("the places of a program that goes on are nobody else's until its thread is back or its process gone", needsFile, async (t) => {
+  const seen = watchSteps(t);
+  for (const name of ["comes back", "goes on"]) {
+    const pool = new Pool(readPoolOptions({}), starterOf(name));
+    t.after(() => pool.close(true));
+    // The first worker of a service tells whether there are files.
+    assert.equal((await pool.run(request())).status, "limit");
+    const run = (signal?: AbortSignal) => pool.run(request({ tenant: "b", input: new Uint8Array(100_000), ...(signal && { signal }) }));
+    assert.equal((await run()).status, "limit");
+    const worker = [...pool.state.processes].find(({ domain }) => domain === "b")!;
+    const { file, staying } = worker.state;
+    const places = () => file!.state.places.map(({ at }) => at);
+    assert.deepEqual([staying.size, places()], [1, [0]]);
+    const stop = new AbortController();
+    const second = run(stop.signal);
+    assert.deepEqual(places(), [0, 102_400]);
+    await until(() => [...worker.runs].every(({ start }) => start!.sent));
+    stop.abort();
+    if (name === "comes back") {
+      assert.equal((await second).status, "cancelled");
+      await until(() => staying.size === 0);
+    } else {
+      await until(() => worker.isLeaving);
+      assert.deepEqual(places(), [0, 102_400]);
+      worker.end();
+      assert.equal((await second).status, "lost");
+      await until(() => !pool.state.processes.has(worker));
+    }
+    assert.deepEqual(places(), []);
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  }
+});
+
 test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
   const { worker, run, owner, gone } = lone(t, "worn out after an end");
   // The two messages may come in one piece, and then nobody sees the time between them but the owner.

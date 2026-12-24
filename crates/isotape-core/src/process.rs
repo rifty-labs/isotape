@@ -589,14 +589,16 @@ mod tests {
         let mut bound = bound();
         let now = Instant::now();
         let mut excess = 1;
-        while bound.step(excess, true, now).0 != Step::All {
-            // As much as goes without a step.
-            if bound.is_past {
-                continue;
+        // Three looks for each step, and it has all of them.
+        let all_go = (0..3 * STEPS + 3).any(|_| {
+            let step = bound.step(excess, true, now).0;
+            if !bound.is_past {
+                // As much as goes without a step, and one byte.
+                excess = bound.least + more_meanwhile(bound.steps) + 1;
             }
-            excess = bound.least + more_meanwhile(bound.steps) + 1;
-        }
-        assert!(excess < 1024 * MIB.cast_signed(), "{excess}");
+            step == Step::All
+        });
+        assert!(all_go && excess < 1024 * MIB.cast_signed(), "{excess}");
     }
 
     /// It is gone when all have to go, and nobody else is named for it.

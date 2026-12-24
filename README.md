@@ -179,6 +179,8 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
   in the `input` of a run.
 - Put no secrets in it; every program can read what it leaves.
 - A turn starts from the prepared state without running the setup again, so a fresh start costs little.
+- When your service starts again it runs the setup again, unless you give `new Isotape` a
+  [`cacheDirectory`](docs/api.md#keep-it-for-the-next-start).
 
 ## Bring a runtime of your own
 
@@ -237,8 +239,8 @@ const together = new Isotape({ placement: 'shared-process' });
 
 - **`'process-per-tenant'`, the default.** Each tenant has a process of its own. Choose it when tenants are
   strangers to each other: customers, their agents, the public.
-- **`'shared-process'`.** All tenants share one process, which costs less memory and start-up. Only V8 (the
-  JavaScript engine of Node and Chrome) stands between them. Choose it when a leak from one tenant to another
+- **`'shared-process'`.** Any tenants may share a process, which costs less memory and start-up. There is one until the memory
+  limits of the runs [need more](docs/api.md#placement). Only V8 (the JavaScript engine of Node and Chrome) stands between them. Choose it when a leak from one tenant to another
   would be a bug and not a disaster, such as rules written by your own teams.
 
 Nothing else in your code changes between the two.

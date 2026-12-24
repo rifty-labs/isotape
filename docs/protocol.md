@@ -64,7 +64,7 @@ nobody has written to costs next to nothing.
 |---|---|---|---|
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
-| 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value |
+| 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
@@ -76,7 +76,7 @@ string, or `2` and a double. The outcomes:
 
 | | Outcome | Content | Of |
 |---|---|---|---|
-| 0 | finished | the result, a value | run |
+| 0 | finished | the result, a value, which may begin with [its longest bytes](#the-longest-bytes) | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
 | 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
 | 3 | cancelled | | both, after `cancel` |
@@ -114,16 +114,17 @@ Descriptor 2 is for people, one line about why the process ends. The service rea
 process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has
 lost a program waits with its line and never sends `leaving`. It still ends 10 seconds later.
 
-**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB` and 48 MiB that V8 may take beyond
-it while it stops the program; the shares together are at most 3584 MiB. The service counts one from `start`
-until `ended` has arrived and the answers under way to the run are written, and lets runs wait that do not fit. In the worker a share comes back when the isolate
+**Heap.** All heaps of a process share 4 GiB. A run's share is its `heapMiB`, 48 MiB that V8 may take beyond
+it while it stops the program, and what the state it starts from wastes there; the shares together are at most 3584 MiB. What a state wastes
+is in its first 48 bytes: bytes 32 to 40 say what its objects take, and 40 to 48 how many addresses that takes, both as little-endian numbers. The
+difference is wasted, and nothing if it is negative. The worker refuses a state with more than 632 MiB of that. The service counts a share, rounded up to whole MiB, from `start`
+until `ended` has arrived and the answers under way to the run are written, and gives a process no run that does not fit. In the worker a share comes back when the isolate
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
 So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
 the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
 own. A long `start` can be overtaken on its way, so those can also be runs that were sent later. Mostly they have ended
-by then. But a program can take more of the 4 GiB than its share while nobody needs that, and a run that starts from a
-state also waits for what the pages of that state waste. Neither is known to the service, so a run can wait until the
+by then. But a program can take more of the 4 GiB than its share while nobody needs that. The service does not know of that, so a run can wait until the
 last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
 the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
 ends loudly.
@@ -198,9 +199,10 @@ but `cancel` comes after it. The service starts a process for each `prepare` and
 of isotape and of this format, for V8, how it was built and its flags, and for the native functions a state can refer to; and four
 numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, and the addresses
 that takes. V8 believes every byte of its part. So the service
-sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
-bytes or gives them out. The 48 bytes find a mistake, such as a worker that was replaced while the service ran. They
-are no protection.
+sends only what came as outcome 6 from a process it had started for that `prepare`, now or, with `cacheDirectory`,
+before it was started again: from a file that only its user can write, in a directory that only its user can change,
+checked as a whole in memory. Nothing in its API takes such bytes or gives them out. The 48 bytes find a mistake, such
+as a worker that was replaced while the service ran. They are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
 
@@ -220,7 +222,7 @@ own, and nobody else waits for it. When the run is cancelled or has ended, what 
 
 Both sides count the length of the body, also of an answer whose long bytes are in [the file](#the-file): then that is a few bytes. Those
 bytes are in no memory of the worker until the program is given them, and then they count toward its limits. What bounds them is the
-file: at most 64 MiB for the answers of one run, whether the program has taken them or not, until the run ends. The next go by the pipe,
+file: at most 64 MiB for the answers of one run, whether the program has taken them or not, until no thread reads there any more. The next go by the pipe,
 in the body, and count.
 
 Of all this the service gives the pipe little ahead of time: the next frame only while the pipe's buffer in
@@ -444,26 +446,16 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 **Places.** Each array has a place of its own, from the start of a page of 4096 bytes. The service
 
 - writes the bytes first and sends the message after that;
-- keeps the place until the `ended` of the run has arrived, or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
+- keeps the place until no thread of the worker reads there any more: until the `ended` of the run has arrived and, if that says that the thread goes on, its `back` too; or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
 - never makes the file shorter while the worker lives: the system ends a process that reads behind the end of a file;
 - writes all long bytes of a message there or none, and makes the file longer only if there is room for all;
 - overwrites nothing for secrecy. The bytes of a run stay until those of a later run of the worker are written over them, or the worker ends;
 - closes the file when the worker has ended and its pipes are read to the end. Until then its last words can hand a run back, whose
   input the service reads from there. Then the system frees the memory, and the next worker may have the room.
 
-**The worker looks after it has copied.** The `ended` of a run whose thread does not come back in time is said without
-that thread, and it may still be copying when the service writes the bytes of another run to the place. So it copies
-at most 1 MiB, then looks whether its run was stopped, and if so throws the bytes away. No program has
-seen them by then, and V8 has not either: the array is made after the last look. The look finds every such case, by this order:
-
-1. the run is marked as stopped;
-2. after that the worker writes its `ended`;
-3. after that the service reads it, and writes to the place;
-4. the thread reads some of these new bytes;
-5. after that, held there by an acquire fence, it looks at the mark of step 1.
-
-To read what another process may be writing is a data race for an ordinary copy. The worker loads 8 bytes at a time,
-each load atomic and relaxed, which on the machines isotape runs on is an ordinary load.
+So the service never writes to a place while a thread reads it, and the worker copies it like any other memory. The other
+processes that could write there are trusted not to. A thread that is lost never says `back`, and its places are kept until
+the process is gone: about 15 seconds after the `ended`, or 17 if a program owns the process, see "Leaving".
 
 **How large.** All files of a service together have at most 256 MiB, at most half of `/dev/shm`, and at most an eighth of the memory
 there is: the kernel counts their pages for the group of whoever writes them first, which is the service, and so toward the limit of
@@ -492,6 +484,7 @@ One tag byte, then the content. The kinds are the table "Values" in [api.md](api
 | 11 | object | varint count, then for each entry the key (a string without tag, at most 16,383 units) and the value |
 | 12 | shared bytes | varint id. Only to the worker |
 | 13 | `Uint8Array` in [the file](#the-file) | `u32` where it begins there, a multiple of 8; `u32` length, 65,536 or more; then bytes 0, up to an offset in the body that has the same remainder by 8 as the length. Only to a worker with a file |
+| 14 | [the longest bytes](#the-longest-bytes) | `u32` where their content begins in the body, a multiple of 8; `u32` length, 65,536 or more; then the value. Both 0: there are none. Only to the service, and only in front of the whole value |
 
 A **string** is a varint `units × 2 + wide`. Not wide: one byte a unit, Latin-1. Wide: if this offset in
 the body is odd, one byte 0; then UTF-16, two bytes a unit. At most 2²⁹−24 units, V8's own limit.
@@ -510,6 +503,22 @@ What readers check, in both languages with the same error name:
   message bounds that, so such a key is an error. The writers refuse one too.
 - **Keys.** `__proto__` and other names of `Object.prototype` are defined as own properties, never
   assigned. A key that comes twice has its last value at its first place, as in `JSON.parse`.
+
+### The longest bytes
+
+The service gets a message in pieces of 64 KiB, and has to put them somewhere before it can read the value. So the worker
+says in front where the longest `Uint8Array` in the value is, if one has 65,536 bytes or more. The service
+puts those into an `ArrayBuffer` of their own while they arrive, and that is what your code gets: they are copied
+once, a piece at a time, and not a second time as a whole.
+
+- The worker says it in front of every array, every object and every such `Uint8Array`, with zeros if there are no long
+  bytes. In front of other values it says nothing. The service also takes a value with nothing in front.
+- Among several, the first of the longest. The others are copied out of the message, as short ones are.
+- **It is said by the hostile side.** Memory is made only for a place inside the `total` that was allowed, and the place of
+  the bytes in the message is not made then: both together have at most 7 bytes more than the message. When the value is read, a `Uint8Array`
+  of this length must begin at this place, or the message is refused: with `bad-field`, or with the name of whatever does not
+  fit first, for what is left of the message is read without the bytes that were taken out.
+- If the pipe cuts the message within its first bytes, before the length, the service takes the message as a whole and copies the bytes out of it.
 
 ### Size
 
@@ -567,7 +576,7 @@ Why like this:
 
 | | Writing | Reading |
 |---|---|---|
-| Service | value → message, once, and growth. Cutting copies nothing. Long bytes: value → [file](#the-file), once, or → message, once, without growth | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once |
+| Service | value → message, once, and growth. Cutting copies nothing. Long bytes: value → [file](#the-file), once, or → message, once, without growth | none when a whole message arrives in one chunk, else one, into a buffer of the final size. Then message → objects, once, but for [the longest bytes](#the-longest-bytes): pipe → where they stay, once |
 | Worker | V8's heap → message, once, and growth. Cutting copies nothing | pipe → body; growth, when the body is over 128 MiB. Then body → V8's heap, once, but for long bytes and shared bytes: below. Long bytes in the file: file → the program's memory, once |
 
 On top of that:
@@ -577,6 +586,8 @@ On top of that:
   system hands out page by page. In the service it starts with 64 KiB; in the worker the core can
   give one that has room. In the service a small message is copied once more when it begins in a slab and
   does not fit into the rest of it.
+- **Room for 4 MiB or more in a message to the service:** the worker asks Linux for pages of 2 MiB, for the reason given for
+  long bytes in the file below. That is one system call more, each time such room is made. A system that refuses gives small pages.
 - **The worker reads the pipe through a buffer of 16 KiB.** What it asks of the pipe in smaller pieces is
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **Long bytes that come in the message stay there.** A `Uint8Array` of 64 KiB or more is given to the program where it lies, if the rest
@@ -614,7 +625,7 @@ A small message costs the service no buffer of its own: messages are written int
 all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
 each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
-32 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
+40 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.
