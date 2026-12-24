@@ -55,6 +55,34 @@ jobs:
           cargo test --locked -p isotape-bench
           cargo build --locked -p isotape-worker
           cargo run --locked -p isotape-bench -- check
+      # The bench measures this build too, and no other test makes it. It has a V8 of its own.
+      - name: And without pointer compression
+        env:
+          RUSTY_V8_ARCHIVE_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+        run: |
+          cargo build --locked --no-default-features -p isotape-worker --features isotape-worker/uncounted-for-bench
+          cargo run --locked --no-default-features -p isotape-bench -- check
+
+  # The oldest C library the worker is for, glibc 2.28. An old one opens other files and makes other system calls,
+  # and the sandbox ends a process for what it does not know.
+  old-c-library:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # manylinux_2_28_x86_64:2026.12.19-1, which is AlmaLinux 8 with a newer gcc.
+      IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: The tests of the sandbox and the worker, built and run there
+        run: |
+          mkdir -p target ~/.cargo/registry
+          docker run --rm --init -u "$(id -u):$(id -g)" \
+            -v ~/.rustup:/rustup:ro -v ~/.cargo:/cargo -v "$PWD:/isotape" -w /isotape \
+            -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e RUSTY_V8_ARCHIVE_SHA256 \
+            "$IMAGE" /cargo/bin/cargo test --locked --no-fail-fast -p isotape-sandbox -p isotape-worker
 
   typescript:
     runs-on: ubuntu-24.04

@@ -43,6 +43,9 @@ impl Side for IsotapeCore {
     type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
+        // One of the builds has nothing to count with. The report says so.
+        #[cfg(not(feature = "ptrcomp"))]
+        isotape_core::allow_uncounted_malloc();
         let snapshot = scenario.snapshot.as_ref().map(|source| prepare(source));
         let shared =
             scenario.each_shared(|bytes| SharedBytes::new(bytes).expect("the bytes can be shared"));

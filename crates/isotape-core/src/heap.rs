@@ -54,8 +54,9 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 });
 static CHANGED: Condvar = Condvar::new();
 
-/// Whoever holds this waits for nothing, so a lost thread may take it. Not for `malloc` either: a lost
-/// thread may keep its lock, and then nobody could say that the process is leaving.
+/// Whoever holds this waits for nothing, so a lost thread may take it. Not for `malloc` either: in a
+/// build that does not count, a lost thread may keep its lock, and then nobody could say that the process
+/// is leaving.
 fn lock() -> MutexGuard<'static, Heap> {
     HEAP.lock().unwrap_or_else(PoisonError::into_inner)
 }

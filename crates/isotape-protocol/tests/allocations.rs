@@ -10,8 +10,8 @@ use std::{
 
 use common::{Model, ModelSource, encode, encode_into, source};
 use isotape_protocol::{
-    EncodeError, EncodedValue, Ended, FrameReader, Header, Kind, Limit, MAX_PAYLOAD, Outcome, Sink,
-    Str, Usage, frames, write_call,
+    DecodeError, Elements, EncodeError, EncodedValue, Ended, FrameReader, Header, Kind, Limit,
+    MAX_PAYLOAD, Members, Outcome, Sink, Str, Usage, frames, write_call,
 };
 
 struct Counting;
@@ -61,8 +61,6 @@ struct Nowhere;
 
 impl Sink for Nowhere {
     type Value = ();
-    type Array = ();
-    type Object = ();
     type Error = ();
 
     fn undefined(&mut self) {}
@@ -85,22 +83,12 @@ impl Sink for Nowhere {
     fn shared_bytes(&mut self, _: u32) -> Result<(), ()> {
         Ok(())
     }
-    fn array(&mut self, _: u32) -> Result<(), ()> {
+    fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<(), DecodeError<()>> {
+        while elements.next(self)?.is_some() {}
         Ok(())
     }
-    fn push(&mut self, _: &mut (), _: ()) -> Result<(), ()> {
-        Ok(())
-    }
-    fn end_array(&mut self, _: ()) -> Result<(), ()> {
-        Ok(())
-    }
-    fn object(&mut self, _: u32) -> Result<(), ()> {
-        Ok(())
-    }
-    fn set(&mut self, _: &mut (), _: Str<'_>, _: ()) -> Result<(), ()> {
-        Ok(())
-    }
-    fn end_object(&mut self, _: ()) -> Result<(), ()> {
+    fn object(&mut self, members: &mut Members<'_, '_>) -> Result<(), DecodeError<()>> {
+        while members.next(self)?.is_some() {}
         Ok(())
     }
 }
@@ -140,8 +128,60 @@ fn the_hot_path_allocates_only_the_message() {
     });
     assert_eq!(calls, 0, "writing messages into a buffer with room");
 
+    let mut whole = Vec::new();
+    let end = |body: &mut Vec<u8>, printed: &[u8]| {
+        Ended::other(body, Outcome::Cancelled).finish(printed, b"", false, usage);
+    };
+    for printed in [&[b'x'; 200][..], b""] {
+        end(&mut whole, printed);
+        let mut body = Vec::with_capacity(whole.len());
+        let (_, calls, _) = count(|| end(&mut body, printed));
+        assert_eq!(calls, 0, "writing a message into a buffer of its size");
+    }
+
+    let large = common::object(vec![
+        ("bytes", Model::Bytes(vec![1; 2 << 20])),
+        ("more", Model::Null),
+    ]);
+    let size = encode(&large, u32::MAX).unwrap().len();
+    let mut message = Vec::with_capacity(size + 32);
+    let (_, calls, _) = count(|| encode_into(&mut message, &large, u32::MAX).unwrap());
+    assert_eq!(calls, 0, "writing a large message with 32 bytes to spare");
+
     let (_, calls, _) = count(|| EncodedValue::at(&bytes, 0).read(&mut Nowhere).unwrap());
     assert_eq!(calls, 0, "reading");
+
+    // What follows a large value must not double the room: nothing may be asked of the system that is
+    // larger than the limit, and a worker cannot get 2 GiB at once.
+    let three_mib = || Model::Bytes(vec![1; 3 << 20]);
+    let large = Model::Array(vec![
+        three_mib(),
+        Model::Number(1.0),
+        three_mib(),
+        Model::Null,
+    ]);
+    let large = source(&large);
+    let mut body = Vec::new();
+    let size = write_call(&mut body, 1, 1, &mut from, &large, u32::MAX).unwrap();
+    let (_, _, largest) = count(|| {
+        let mut body = Vec::new();
+        let ended = Ended::ok(&mut body, &mut from, &large, size).unwrap();
+        ended.finish(&[b'x'; 1000], &[b'y'; 1000], false, usage);
+    });
+    assert!(largest < size as usize + 3000, "{largest} for {size}");
+
+    // The room after a large value is enough for a little more and for the end.
+    let alone = Model::Array(vec![three_mib()]);
+    let with_more = Model::Array(vec![three_mib(), Model::Null, Model::Number(1.5)]);
+    let [alone, with_more] = [source(&alone), source(&with_more)].map(|value| {
+        let (_, calls, _) = count(|| {
+            let mut body = Vec::new();
+            let ended = Ended::ok(&mut body, &mut from, &value, u32::MAX).unwrap();
+            ended.finish(b"", b"", false, usage);
+        });
+        calls
+    });
+    assert_eq!(with_more, alone, "small values after a large one");
 
     // One module and one host function; the lists are all that reading makes.
     let mut start = vec![

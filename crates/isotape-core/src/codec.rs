@@ -9,9 +9,10 @@
 use std::cell::Cell;
 use std::io;
 
-use isotape_protocol::{Problem, Shape, Sink, Source, Str};
+use isotape_protocol::{DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str};
 
 use crate::control::Control;
+use crate::malloc;
 use crate::shared_bytes::{self, SharedBytesById};
 
 /// Longer names of classes are cut in the text of a refusal.
@@ -65,6 +66,8 @@ pub(crate) fn without_code<R>(
         walking.called.set(false);
     };
     set(scope, true);
+    // The scopes inside take it over. Without it each call into V8 looks it up, for one more handle.
+    scope.get_current_context();
     let result = {
         v8::scope!(let scope, scope);
         // Takes the exceptions of refused getters.
@@ -244,10 +247,11 @@ impl<'s> Values<'_, 's, '_> {
     fn has_value(
         &mut self,
         object: v8::Local<'s, v8::Object>,
-        key: v8::Local<'s, v8::Value>,
+        key: impl for<'k> FnOnce(&v8::PinScope<'k, '_>) -> v8::Local<'k, v8::Value>,
     ) -> Result<(), Problem> {
-        // Of its own, so that a long array does not keep all of this on the program's heap.
+        // Of its own, so that a long array does not keep all of this on the program's account.
         v8::scope!(let scope, &mut *self.scope);
+        let key = key(scope);
         let found = key.to_string(scope).and_then(|key| {
             // An object V8 made just now, with properties of its own; nothing of the program's.
             let found = object.get_own_property_descriptor(scope, key.into())?;
@@ -377,8 +381,9 @@ impl<'s> Source for Values<'_, 's, '_> {
         let array = array.cast::<v8::Object>();
         let element = self.read(array.get_index(self.scope, index))?;
         if element.is_undefined() || self.arrays_inherit() {
-            let index = v8::Integer::new_from_unsigned(self.scope, index);
-            self.has_value(array, index.into())?;
+            self.has_value(array, |scope| {
+                v8::Integer::new_from_unsigned(scope, index).into()
+            })?;
         }
         Ok(element)
     }
@@ -402,12 +407,18 @@ impl<'s> Source for Values<'_, 's, '_> {
         let object = object.cast::<v8::Object>();
         let value = self.read(object.get(self.scope, *key))?;
         if value.is_undefined() {
-            self.has_value(object, *key)?;
+            self.has_value(object, |scope| v8::Local::new(scope, *key))?;
         }
         match object.get_property_attributes(self.scope, *key) {
             Some(attributes) if !attributes.is_dont_enum() => Ok(value),
             _ => Err(Problem::NotEnumerable),
         }
+    }
+
+    /// Values have a limit of their own, up to 1 GiB, so a message does not count as what V8 holds
+    /// for the program.
+    fn make_room(&mut self, message: &mut Vec<u8>, bytes: usize) {
+        malloc::uncounted(|| message.reserve_exact(bytes));
     }
 }
 
@@ -424,23 +435,44 @@ pub(crate) enum NoRoom {
     Unmappable(io::Error),
 }
 
-/// An array V8 can make; it ends the process if asked for a longer one.
-const LONGEST_ARRAY: u32 = 128 * 1024 * 1024;
+/// The list of its elements takes 256 MiB, which count for the run. So a run that is not over its mark
+/// can be given it and is not lost for it: see `malloc.rs`. V8 could make an array four times as long,
+/// and ends the process if asked for more.
+const LONGEST_ARRAY: u32 = 32 * 1024 * 1024;
 
 /// Makes the program's values from a message.
+///
+/// Each value has a handle, 8 bytes outside the heap that count for the program. So those inside an array
+/// or an object end with it, and only that of the whole value stays.
 pub(crate) struct Maker<'a, 's, 'i> {
-    pub(crate) scope: &'a v8::PinScope<'s, 'i>,
+    pub(crate) scope: &'a mut v8::PinScope<'s, 'i>,
     pub(crate) control: &'a Control,
     pub(crate) shared_bytes: &'a SharedBytesById,
 }
 
 impl Maker<'_, '_, '_> {
-    /// V8 goes a little over its limit while it stops, and must not be asked for more then.
+    /// V8 goes a little over its limit while it stops, and must not be asked for more then. Before the
+    /// program starts nobody stops it for what it holds outside the heap, so we look ourselves.
     fn go_on(&self) -> Result<(), NoRoom> {
-        if self.control.is_stopped() {
+        if self.control.is_stopped() || self.control.memory.is_over() {
             Err(NoRoom::Heap)
         } else {
             Ok(())
+        }
+    }
+
+    /// Defines a property, whatever setters there are, and whatever its name is.
+    fn set(
+        &self,
+        object: v8::Local<v8::Object>,
+        key: Str<'_>,
+        value: v8::Local<v8::Value>,
+    ) -> Result<(), NoRoom> {
+        self.go_on()?;
+        let key = string(self.scope, key, v8::NewStringType::Internalized).ok_or(NoRoom::Heap)?;
+        match object.create_data_property(self.scope, key.into(), value) {
+            Some(true) => Ok(()),
+            _ => Err(NoRoom::Heap),
         }
     }
 }
@@ -474,8 +506,6 @@ compile_error!("messages hold UTF-16 in little-endian order, and it goes to V8 a
 
 impl<'s> Sink for Maker<'_, 's, '_> {
     type Value = v8::Local<'s, v8::Value>;
-    type Array = Vec<v8::Local<'s, v8::Value>>;
-    type Object = v8::Local<'s, v8::Object>;
     type Error = NoRoom;
 
     fn undefined(&mut self) -> Self::Value {
@@ -535,45 +565,47 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         Ok(view.ok_or(NoRoom::Heap)?.into())
     }
 
-    fn array(&mut self, length: u32) -> Result<Self::Array, NoRoom> {
-        self.go_on()?;
-        if length > LONGEST_ARRAY {
-            return Err(NoRoom::Heap);
-        }
-        Ok(Vec::with_capacity(length as usize))
-    }
-
-    fn push(&mut self, array: &mut Self::Array, value: Self::Value) -> Result<(), NoRoom> {
-        array.push(value);
-        Ok(())
-    }
-
-    fn end_array(&mut self, array: Self::Array) -> Result<Self::Value, NoRoom> {
-        self.go_on()?;
-        Ok(v8::Array::new_with_elements(self.scope, &array).into())
-    }
-
-    fn object(&mut self, _: u32) -> Result<Self::Object, NoRoom> {
-        self.go_on()?;
-        Ok(v8::Object::new(self.scope))
-    }
-
-    fn set(
+    fn array(
         &mut self,
-        object: &mut Self::Object,
-        key: Str<'_>,
-        value: Self::Value,
-    ) -> Result<(), NoRoom> {
-        self.go_on()?;
-        let key = string(self.scope, key, v8::NewStringType::Internalized).ok_or(NoRoom::Heap)?;
-        // Defines it, whatever setters there are, and whatever its name is.
-        match object.create_data_property(self.scope, key.into(), value) {
-            Some(true) => Ok(()),
-            _ => Err(NoRoom::Heap),
+        elements: &mut Elements<'_, '_>,
+    ) -> Result<Self::Value, DecodeError<NoRoom>> {
+        self.go_on().map_err(DecodeError::Sink)?;
+        if elements.left() > LONGEST_ARRAY {
+            return Err(DecodeError::Sink(NoRoom::Heap));
         }
+        v8::escapable_handle_scope!(let scope, self.scope);
+        let array = {
+            let mut inner = Maker {
+                scope,
+                control: self.control,
+                shared_bytes: self.shared_bytes,
+            };
+            let mut array = Vec::with_capacity(elements.left() as usize);
+            while let Some(value) = elements.next(&mut inner)? {
+                array.push(value);
+                // A number has a handle too.
+                inner.go_on().map_err(DecodeError::Sink)?;
+            }
+            v8::Array::new_with_elements(inner.scope, &array)
+        };
+        Ok(scope.escape(array).into())
     }
 
-    fn end_object(&mut self, object: Self::Object) -> Result<Self::Value, NoRoom> {
+    fn object(
+        &mut self,
+        members: &mut Members<'_, '_>,
+    ) -> Result<Self::Value, DecodeError<NoRoom>> {
+        self.go_on().map_err(DecodeError::Sink)?;
+        let object = v8::Object::new(self.scope);
+        v8::scope!(let scope, self.scope);
+        let mut inner = Maker {
+            scope,
+            control: self.control,
+            shared_bytes: self.shared_bytes,
+        };
+        while let Some((key, value)) = members.next(&mut inner)? {
+            inner.set(object, key, value).map_err(DecodeError::Sink)?;
+        }
         Ok(object.into())
     }
 }

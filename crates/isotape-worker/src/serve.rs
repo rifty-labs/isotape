@@ -81,8 +81,8 @@ impl Outlet for Line {
 
     fn leaving(&self, why: Lost) {
         // First of all, and without a lock: the lost thread may hold one of V8's, and others may
-        // wait for it with one of ours. It may also hold the one of `malloc`, so nothing up to here
-        // may allocate. Starting a thread would.
+        // wait for it with one of ours. In a build that does not count, it may also hold
+        // the one of `malloc`, so nothing up to here may allocate. Starting a thread would.
         LEAVES.store(true, Ordering::Release);
         self.0.worker.leave.unpark();
         // Before the first lock that another one may keep for ever: then this line is all the service hears.
@@ -151,8 +151,8 @@ pub fn serve(lock_down: Lock, whom: For) -> ! {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
     // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
-    // only others, and they do not either. Nothing made an io_uring, a shared mapping of a file or a
-    // thread with descriptors of its own.
+    // only others, and they do not either. Nothing here uses a socket but the kept descriptors, which stay
+    // open. Nothing made an io_uring, a shared mapping of a file or a thread with descriptors of its own.
     let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
@@ -228,6 +228,10 @@ fn do_not_wait(pipe: &File) -> io::Result<()> {
     }
 }
 
+/// `malloc` here is the one that comes with V8, and that ends the process without a word when it is asked
+/// for about 2 GiB at once. A message is one block.
+const LARGEST_MESSAGE: u32 = 2032 << 20;
+
 /// Reads until the service closes the pipe. Never waits for a program.
 fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
     let mut objects = Objects::default();
@@ -259,6 +263,10 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 has_work |= begins;
                 has_setup |= begins && is_setup;
                 if kind == Kind::Bytes {
+                    // They do not go to `malloc`, but one rule for every message is easier to keep.
+                    if header.total > LARGEST_MESSAGE {
+                        end(&Violation::TooLarge.to_string());
+                    }
                     match arriving.take(&mut reader, &header) {
                         Ok(None) => {}
                         Ok(Some(bytes)) => {
@@ -275,7 +283,7 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             }
             Err(violation) => end(&violation.to_string()),
         }
-        let body = match reader.body(header, u32::MAX) {
+        let body = match reader.body(header, LARGEST_MESSAGE) {
             Ok(Some(mut body)) => {
                 if header.kind == Kind::Environment as u16 {
                     // It stays, and may have grown to twice its length.
@@ -490,6 +498,7 @@ fn limits(limits: &SetupLimits) -> Limits {
 fn program(body: &Arc<Vec<u8>>, start: &Start<'_>, objects: &Objects) -> Program {
     // The session has checked that these objects are there.
     let mut program = Program::new(objects.texts[&start.code].clone())
+        .tenant(start.tenant)
         .limits(Limits {
             output_bytes: start.output_bytes as usize,
             value_bytes: start.value_bytes,
