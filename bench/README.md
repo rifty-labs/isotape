@@ -90,8 +90,7 @@ Three other endings:
   There may be one, smaller than the spread. This is not the same as "no overhead".
 - **no result: bare V8 measured twice differs from itself**: bare V8 is measured against itself in every
   scenario. If that shows a difference, the method failed there, and nothing is said about isotape.
-- **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong. Only
-  `isotape from Node` after a pause may be faster, see [below](#after-a-pause).
+- **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong.
 
 Compare the two sides of one scenario. Do not compare lines of two results: another day, another commit, or
 another machine is another run. Figures for macOS are figures for macOS: they say nothing about Linux, nor the
@@ -129,11 +128,14 @@ How long a run takes from Node depends on what came just before it. A worker pro
 - **`empty`, `function`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
   starts differ more from each other here, and the spread is larger.
 - **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
-  for it. Bare V8 makes its isolate when the run comes, after a pause too, so isotape can be faster than bare V8 here.
-  **It does not do less work: a part of it is done in the pause.** `isotape-core` in these scenarios makes none ahead, so its line
-  shows the overhead for the same work.
+  for it.
 
-Both sides pause. A processor that has slept is slower at first, and that must not look like overhead.
+**This makes no program run faster than in bare V8.** The work is the same, a part of it is only done earlier, and whoever uses V8
+directly can do that, too. So in these two scenarios `bare V8 to its result` also makes its isolate in the pause, and the overhead
+of `isotape from Node` is what isotape costs beside that. Do not compare that line with `bare V8` above it, which makes its isolate when
+the run comes, as `isotape-core` does here.
+
+All sides pause: a processor that has slept is slower at first, and that must not look like overhead.
 With many runs at once nearly every one makes its own isolate, and no scenario here shows that: see [Isolates made ahead](#isolates-made-ahead).
 
 ### What the baseline does
