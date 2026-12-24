@@ -784,9 +784,9 @@ next `input`.
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
   needs no root and no user namespaces. On Linux it is a filter on system calls (seccomp) that a process
-  puts on itself, which ordinary containers allow. On macOS it is the one browsers use there, and
-  [weaker](#macos) than on Linux. On Linux the [starter](#life-cycle) locks itself too, as far as
-  its work allows. Where a lock cannot be set up, `run` rejects
+  puts on itself, which ordinary containers allow, and the [starter](#life-cycle) locks itself too, as far as
+  its work allows. On macOS it is the one browsers use there, and
+  [weaker](#macos) than on Linux. Where a lock cannot be set up, `run` rejects
   `ISOTAPE_SANDBOX_UNAVAILABLE`. It never goes on without one.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.

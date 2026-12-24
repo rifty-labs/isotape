@@ -91,8 +91,8 @@ service kills the process, and the runs it was meant for reject with `ISOTAPE_WO
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
-between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the system
-kills it when the starter ends, which the end of the service brings about: see [the starter](#the-starter).
+between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the
+end of the service still ends it, by way of [the starter](#the-starter).
 
 **The process** is started by [the starter](#the-starter) as `isotape-worker serve`: this protocol in on descriptor 0
 and out on 1, an environment of only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of
