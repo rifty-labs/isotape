@@ -16,12 +16,8 @@ use isotape_sandbox::{Closed, Unavailable};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if let ["start", program, ref rest @ ..] = args[..] {
-        starter::start(
-            starter_lock_if_there_is_one,
-            program.into(),
-            rest.first().copied(),
-        );
+    if let ["start", program, ref for_tests @ ..] = args[..] {
+        starter::start(starter_lock_if_there_is_one, program.into(), for_tests);
     }
     let options = args.get(1..).unwrap_or_default();
     let whom = serve::For::read(options).expect("options that `isotape-worker serve` takes");

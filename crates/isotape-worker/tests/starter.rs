@@ -2,6 +2,8 @@
 //! docs/protocol.md, "The starter".
 
 use std::collections::{BTreeMap, HashSet};
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::fs::File;
@@ -12,6 +14,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -607,7 +611,23 @@ fn a_worker_gets_nothing_of_the_environment_of_the_service() {
 /// As one that a program has taken over: the limits of programs hold in the worker, and this one has none.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_worker_with_too_much_memory_is_ended_and_no_other() {
+fn a_worker_with_too_much_memory_is_ended_when_the_machine_is_short_of_it_and_no_other() {
+    // What stands in for the system's level is a pipe with a name, a new one for each time the starter asks.
+    let level = std::env::temp_dir().join(format!("isotape-level-{}", std::process::id()));
+    let next = level.with_extension("next");
+    let pipe_at = |path: &Path| {
+        let name = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: the name ends in zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    };
+    pipe_at(&level);
+    let says = |text: &str| {
+        // Waits until the starter asks, which it does when it has found a worker with too much.
+        let mut asked = fs::OpenOptions::new().write(true).open(&level).unwrap();
+        pipe_at(&next);
+        fs::rename(&next, &level).unwrap();
+        asked.write_all(text.as_bytes()).unwrap();
+    };
     // They end by themselves if nobody ends them. The second never shows more than 100 MiB at once to who only looks at
     // `phys_footprint`: it says of each piece that it needs it no more, and goes on using it.
     let plain = "exec /bin/dd if=/dev/zero of=/dev/null bs=200m count=1000";
@@ -625,12 +645,16 @@ time.sleep(10)
 '"#;
     for (name, takes) in [("takes-memory", plain), ("hides-memory", hides)] {
         let script = script(name, &format!("read line\n{takes}"));
-        let mut starter = Starter::with(&script, &["180"]);
+        let mut starter = Starter::with(&script, &["180", level.to_str().unwrap()]);
         let stays = starter.start(1);
-        // The second time shows that it goes on looking, and still leaves the first one alone: that has little.
-        for number in [2, 3] {
+        // The first one has little, and is left alone at each level.
+        for (number, short) in [(2, "2"), (3, "4")] {
             let mut worker = starter.start(number);
             worker.waiting("stdin").write_all(b"now\n").unwrap();
+            // Too much, and enough for all. It looks again, so it did not end the worker the first time.
+            says("1");
+            says("1");
+            says(short);
             let line = starter.line();
             let bytes = line
                 .strip_prefix(&format!(
@@ -646,6 +670,7 @@ time.sleep(10)
         assert!(!matches!(stays.state(), None | Some('Z')));
         fs::remove_file(script).unwrap();
     }
+    fs::remove_file(level).unwrap();
 }
 
 #[test]

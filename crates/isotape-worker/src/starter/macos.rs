@@ -1,6 +1,8 @@
-//! What the starter asks this system about a worker.
+//! What the starter asks this system about a worker, and about its memory.
 
-use std::ffi::c_int;
+use std::ffi::{CStr, c_int};
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::end::end;
@@ -8,29 +10,50 @@ use crate::end::end;
 /// How often it looks how much memory each worker has.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 
-/// The most bytes a worker may have: half of what the machine has. None if nobody looks.
+const LEVEL: &CStr = c"kern.memorystatus_vm_pressure_level";
+
+/// The bytes a worker may have while the machine is short of memory: half of what it has. None if nobody looks.
 pub fn most_memory() -> Option<u64> {
-    let mut bytes = 0_u64;
-    let mut size = size_of_val(&bytes);
-    // SAFETY: the name ends in zero, and `size` is the size of `bytes`. A number of the system's that every program
-    // may read.
+    let Some(bytes) = number::<u64>(c"hw.memsize") else {
+        end("macOS does not say how much memory the machine has");
+    };
+    // Or no worker would have a bound, and nobody would hear of it.
+    if memory_of(std::process::id()).is_none() {
+        end("macOS does not say how much memory a process has");
+    }
+    if number::<c_int>(LEVEL).is_none() {
+        end("macOS does not say whether it is short of memory");
+    }
+    Some(bytes / 2)
+}
+
+/// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.
+/// `stand_in` is a file with the level, for tests. No answer counts as a yes.
+pub fn is_short_of_memory(stand_in: Option<&Path>) -> bool {
+    let level = match stand_in {
+        None => number::<c_int>(LEVEL),
+        Some(file) => fs::read_to_string(file)
+            .ok()
+            .and_then(|text| text.parse().ok()),
+    };
+    level != Some(1)
+}
+
+/// A number of the system's that every program may read. `T` is an integer.
+fn number<T: Copy + Default>(name: &CStr) -> Option<T> {
+    let mut value = T::default();
+    let mut size = size_of::<T>();
+    // SAFETY: the kernel writes at most `size` bytes, which is the size of `value`, and all bytes make an integer.
     let result = unsafe {
         libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut bytes).cast(),
+            name.as_ptr(),
+            (&raw mut value).cast(),
             &raw mut size,
             std::ptr::null_mut(),
             0,
         )
     };
-    if result != 0 {
-        end("macOS does not say how much memory the machine has");
-    }
-    // Or no worker would have a bound, and nobody would hear of it.
-    if memory_of(std::process::id()).is_none() {
-        end("macOS does not say how much memory a process has");
-    }
-    Some(bytes / 2)
+    (result == 0 && size == size_of::<T>()).then_some(value)
 }
 
 /// The bytes a process has. None if there is no such process.
@@ -38,6 +61,7 @@ pub fn most_memory() -> Option<u64> {
 /// Of two numbers the larger one. The first is that of the Activity Monitor, with compressed pages. A process can take
 /// pages out of it, and still use them, by saying that it needs them no more (`MADV_FREE_REUSABLE`). The second counts
 /// those too, but no compressed ones. Neither has what a process has sent to itself in a Mach message and not received.
+/// And both count a page once for each place it is mapped at, such as shared bytes once for each run that reads them.
 pub fn memory_of(process: u32) -> Option<u64> {
     // SAFETY: all zeros is a valid value, and with this flavor the kernel writes at most its size.
     unsafe {

@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -36,9 +37,10 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then. `most_mib` is the most memory a worker may have, if not what is right for this machine.
-pub fn start(lock_down: Lock, program: OsString, most_mib: Option<&str>) -> ! {
-    let most_memory = match most_mib {
+/// Ends all workers then. `for_tests` stands in for what the system says about memory: the MiB a worker may have while
+/// the machine is short of it, and a file with the system's level.
+pub fn start(lock_down: Lock, program: OsString, for_tests: &[&str]) -> ! {
+    let most_memory = match for_tests.first() {
         None => system::most_memory(),
         Some(_) if system::most_memory().is_none() => {
             end("nobody looks at the memory of workers on this system yet")
@@ -88,6 +90,7 @@ pub fn start(lock_down: Lock, program: OsString, most_mib: Option<&str>) -> ! {
         service,
         workers: HashMap::new(),
         most_memory,
+        level: for_tests.get(1).map(PathBuf::from),
         looked: Instant::now(),
         out_of_control: HashMap::new(),
         under_way: VecDeque::new(),
@@ -111,8 +114,10 @@ struct Starter {
     service: UnixStream,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
     workers: HashMap<u32, Child>,
-    /// The most bytes a worker may have. None if nobody looks.
+    /// The most bytes a worker may have while the machine is short of memory. None if nobody looks.
     most_memory: Option<u64>,
+    /// What says whether it is, if not the system.
+    level: Option<PathBuf>,
     /// When it last looked how much they have.
     looked: Instant,
     /// Those killed for that, and the bytes they had.
@@ -178,18 +183,23 @@ impl Starter {
         looks.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
     }
 
-    /// Kills those that have too much. This is for one that a program has taken over, so that it cannot take the machine
-    /// down. The limits of programs hold in the worker itself. But nobody adds them up yet, so on a small machine many
-    /// honest programs in one process can come here too.
+    /// Kills those that have too much while the machine is short of memory. This is for one that a program has taken over,
+    /// so that it cannot take the machine down. Much alone is no reason: the system counts shared bytes again for each run
+    /// that reads them, so honest programs can seem to have more than there is.
     fn look_at_memory(&mut self) {
         self.looked = Instant::now();
         for (&number, worker) in &mut self.workers {
+            if self.out_of_control.contains_key(&number) {
+                continue;
+            }
             let Some(bytes) = system::memory_of(worker.id()) else {
                 continue;
             };
-            if self.most_memory.is_some_and(|most| bytes > most) {
+            if self.most_memory.is_some_and(|most| bytes > most)
+                && system::is_short_of_memory(self.level.as_deref())
+            {
                 kill(worker);
-                self.out_of_control.entry(number).or_insert(bytes);
+                self.out_of_control.insert(number, bytes);
             }
         }
     }

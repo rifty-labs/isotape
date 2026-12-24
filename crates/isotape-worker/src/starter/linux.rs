@@ -1,16 +1,22 @@
-//! What the starter asks this system about a worker. On Linux nothing yet.
+//! What the starter asks this system about a worker, and about its memory. On Linux nothing yet.
 
+use std::path::Path;
 use std::time::Duration;
 
 /// How often it looks how much memory each worker has.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 
-/// The most bytes a worker may have. None if nobody looks.
+/// The bytes a worker may have while the machine is short of memory. None if nobody looks.
 pub fn most_memory() -> Option<u64> {
     None
 }
 
-/// The bytes a process has. None if it has ended.
+/// Whether the system has less memory than it would like.
+pub fn is_short_of_memory(_: Option<&Path>) -> bool {
+    false
+}
+
+/// The bytes a process has. None if there is no such process.
 pub fn memory_of(_: u32) -> Option<u64> {
     None
 }

@@ -1,8 +1,9 @@
 /** The process that starts the workers: what the service does when it does not work, or no longer. */
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawnSync } from "node:child_process";
-import fs, { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs, { chmodSync, closeSync, constants, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -271,9 +272,13 @@ test("a worker that was told to end for a reason keeps it when the starter dies 
 
 const onMac = { ...time, skip: process.platform !== "darwin" && "nobody looks at the memory of workers here yet" };
 
-test("a worker with more memory than any may have is ended with the runs of all its tenants, and the reason is no limit of a program", onMac, async (t) => {
-  // What the starter is told in no service: less than half of the memory of the machine.
-  const starter = new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400`), workerBinary());
+/** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
+const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400 '${level}'`), workerBinary());
+
+test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason is no limit of a program", onMac, async (t) => {
+  const level = join(folder, "short");
+  writeFileSync(level, "2");
+  const starter = withLevel(level);
   const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
   t.after(() => pool.close(true));
   const begun = Promise.withResolvers<void>();
@@ -292,10 +297,52 @@ test("a worker with more memory than any may have is ended with the runs of all 
     assert.ok(result.status === "lost", JSON.stringify(result));
     assert.match(
       result.reason,
-      /^isotape ended the worker process\. It was out of control: it took \d+ MiB of memory, more than any worker process may have on this machine\. If no program has broken out, /,
+      /^isotape ended the worker process\. It was out of control: it took \d+ MiB of memory, more than a worker process may have while the machine is short of it\. If no program has broken out, /,
     );
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+});
+
+test("many runs that read the same shared bytes do not end their worker, though the system counts them for each", onMac, async () => {
+  // A pipe with a name, a new one for each time the starter asks. It asks when it has found a worker with too much.
+  const [level, next] = [join(folder, "asked"), join(folder, "asked-next")];
+  const pipeAt = (path: string) => execFileSync("/usr/bin/mkfifo", [path]);
+  pipeAt(level);
+  let asked = 0;
+  let over = false;
+  const answers = (async () => {
+    while (!over) {
+      const question = await openFile(level, "w");
+      pipeAt(next);
+      renameSync(next, level);
+      await question.write("1");
+      await question.close();
+      asked++;
+    }
+  })();
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), withLevel(level));
+  const table = pool.shareBytes(() => new Uint8Array(64 << 20).fill(1));
+  const code = `
+    export default ({ table }, host) => {
+      let sum = 0;
+      for (let i = 0; i < table.length; i += 4096) sum += table[i];
+      return host.wait(sum);
+    };
+  `;
+  const end = Promise.withResolvers<number>();
+  const host = { wait: () => end.promise };
+  const limits = { heapMiB: 16, buffersMiB: 1 };
+  const runs = Array.from({ length: 12 }, (_, i) => pool.run(readRunOptions({ tenant: `${i % 2}`, code, input: { table }, host, limits })));
+  // The second time shows that it did nothing the first time.
+  await until(() => asked >= 2);
+  end.resolve(0);
+  assert.deepEqual((await Promise.all(runs)).map(({ status }) => status), Array(12).fill("ok"));
+  await pool.close(false);
+  // One more answer waits for a question that nobody asks any more.
+  over = true;
+  const last = openSync(level, constants.O_RDONLY | constants.O_NONBLOCK);
+  await answers;
+  closeSync(last);
 });
 
 test("what had not begun when it died is rejected, and says why", time, async (t) => {

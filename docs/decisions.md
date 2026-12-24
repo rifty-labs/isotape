@@ -56,8 +56,10 @@ locks itself. It runs without one: it reads orders of the service, and nothing o
 end its children with it, so a worker that was taken over outlives a starter that is killed. `ptrace` would tie the
 two, but a traced worker stops at every signal until the starter lets it go on, crash reports and debuggers change,
 and the starter would hold a right over the guests' memory. Whether that is worth it is open until it is tried on a
-real Mac. Memory: no limit set ahead works, so the starter looks, and kills above half of the machine's memory. That is a backstop
-against a worker that was taken over, and not against one that knows how to hide memory in a message to itself (#101).
-Nobody watches the free memory of the whole machine: that would end every tenant's worker because something else is
-hungry. The limit for users to plan with is one the worker keeps itself (#57), and
-has to stay below this one.
+real Mac. Memory: no limit set ahead works, so the starter looks, and kills above half of the machine's memory, but only
+while the system reports that it is short of it. Both numbers macOS gives for a process count shared bytes again for each
+run that reads them, so without the second condition honest runs would end their worker. The price: they still can while
+something else fills the machine. This is a backstop against a worker that was taken over, and not against one that knows
+how to hide memory in a message to itself (#101). A lack of memory alone ends nobody: that would end every tenant's worker
+because something else is hungry. The limit for users to plan with is one the worker keeps itself (#57), and has to stay
+below this one.

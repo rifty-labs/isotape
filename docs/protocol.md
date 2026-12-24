@@ -202,8 +202,9 @@ Why like this:
 The service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
-give another one. They alone also give a third argument, `start <program> <MiB>`: the most memory a worker may have,
-see "Memory" below. One that is no number ends the starter with a line that says so, and so does any on Linux.
+give another one. They alone also say `start <program> <MiB> <file>`, which stands in for half of the machine's memory
+and for the system's level, see "Memory" below; the file may be left out. MiB that are no number end the starter with a
+line that says so, and so do any on Linux.
 
 **Orders** come on descriptor 0, each of 8 bytes: a `u32` with what to do, and a `u32` with the number of the worker. The
 service counts the numbers up and uses none again.
@@ -231,7 +232,11 @@ times, not for each.
 `"memory":bytes` too if the starter killed the worker for having that much.
 
 **Memory.** On macOS the starter asks the system every 250 ms while there are workers what each one holds
-(`proc_pid_rusage`, one call for each), and kills one with more than half of the machine's memory. Of `ri_phys_footprint` and
+(`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
+system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found one
+with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at: with 64
+MiB of shared bytes that 1, 4 and 12 runs only read, a worker seems to have 143, 337 and 858 MiB. On GitHub's Macs with 14
+GiB the level rose when one process really held 7 to 8 GiB. Of `ri_phys_footprint` and
 `ri_resident_size` the larger one counts: a process can take pages out of the first and go on using them
 (`MADV_FREE_REUSABLE`), and the second has no compressed ones. Neither has memory that a process has sent to itself in a Mach
 message and not received (#101). While the service stands still and has not read what the starter said about many

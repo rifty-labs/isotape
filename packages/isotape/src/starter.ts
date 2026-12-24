@@ -289,8 +289,8 @@ function roomFor(least: number, most: number): number {
 function outOfControl(bytes: number): string {
   const mib = Math.round(bytes / 2 ** 20);
   return (
-    `It was out of control: it took ${mib} MiB of memory, more than any worker process may have on this machine. ` +
-    "If no program has broken out, its runs had too much together: their limits, and shared bytes once for each run."
+    `It was out of control: it took ${mib} MiB of memory, more than a worker process may have while the machine is short of it. ` +
+    "If no program has broken out, its runs had too much together, or something else fills the machine."
   );
 }
 

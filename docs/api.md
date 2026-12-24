@@ -734,7 +734,7 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 - The bytes do not count toward `buffersMiB`. A program that writes all over them uses up to
   `byteLength` more memory than its limits say, for each handle you give it, in whole memory pages; plan
   for it. What it makes out of them, such as with `slice()`, counts as always. On macOS they count for each run toward
-  what [a whole process](#placement) may have.
+  what [a whole process](#placement) may have when the machine is short of memory.
 - **Make handles ahead of time,** not one for each host call. A process gets the bytes before the first
   run there that needs them, and that run's time does not start until they are there. If a host function is the
   first to return them, the program runs already: sending them counts toward its `wallMs`.
@@ -808,13 +808,13 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
-- **On a Mac** isotape [ends a process](#macos) that has more than half of the machine's memory, and honest runs can reach
-  that together. In `'shared-process'` every tenant's runs in it resolve `'lost'` then, and nothing keeps the same tenants
-  from bringing it about again. So set `maxRuns` and the limits such that all runs of a process stay well below
-  half. Add up for each run its `heapMiB`, its `buffersMiB` and the `byteLength` of every handle of
-  [shared bytes](#shared-bytes) it uses, and each handle once more for the process. macOS counts shared bytes again for
-  each run, also if it only reads them. Two examples: with the default limits 16 runs may take 4 GiB, half of a Mac with
-  8 GB; and 32 runs that read the same 512 MiB count as more than 16 GiB, half of one with 32 GB.
+- **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
+  Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
+  counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
+  have more than 16 GiB. As long as the machine has enough, nothing happens. But if something else fills it, such a
+  process is ended, and in `'shared-process'` every tenant's runs in it resolve `'lost'`. If that must not happen, set
+  `maxRuns` and the limits such that all runs of a process stay below half. Add up for each run its `heapMiB`, its
+  `buffersMiB` and the `byteLength` of each handle it uses, and each handle once more for the process.
 - One small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.
@@ -841,11 +841,12 @@ network, new programs, reading or signalling other processes. It is weaker in th
 - **The starter has no lock of its own**, because a process that starts from inside a sandbox cannot set up its own.
   It runs no program and reads nothing a program has written. On Linux it is locked as far as its work allows.
 - **Memory of a process that is out of control.** The starter looks at the memory of each worker four times a second,
-  but not while your service stands still with many starts under way, and ends one that has more than half of what the machine has. Its runs resolve `'lost'`, and the reason says "It was
-  out of control". This is a last resort, not a limit to plan with: use [`limits`](#limits) for that, and let those of
-  all runs that one process has at the same time stay well below half of the machine, [together](#placement). A
-  process can have more for a moment, and many processes together can have more than the machine has. On Linux nobody
-  looks yet: there only a limit of the container holds, if you set one.
+  but not while your service stands still with many starts under way. It ends one that has more than half of what the
+  machine has, if macOS also reports that the machine is short of memory. The runs in it resolve `'lost'`, and the reason
+  says "It was out of control". This is a last resort, not a limit to plan with: use [`limits`](#limits) for that, and see
+  [Placement](#placement) for honest runs that have much together. Until macOS reports it, a process can have more, and
+  many processes together can have more than the machine has. On Linux nobody looks yet: there only a limit of the
+  container holds, if you set one.
 - **Code that has broken out of V8 can hide memory from this.** No program inside V8 can. But code that runs natively in
   the worker process can put memory where no number of the system's shows it, and so fill the memory of the machine
   until the system or you step in ([#101](https://github.com/rifty-labs/isotape/issues/101)). If your service has to
