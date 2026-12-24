@@ -1,4 +1,5 @@
 import { Line } from "./line.ts";
+import { numberOf } from "./tenant-number.ts";
 
 /** What all heaps of one process may take together; docs/protocol.md, "Heap". */
 const HEAP_MIB = 3584;
@@ -46,6 +47,8 @@ export interface Place {
    * one run alone. Those it has go on.
    */
   readonly isLeaving: boolean;
+  /** Whether it was started for one run alone. It never has a place in `maxProcesses`. */
+  readonly isForOne: boolean;
   /** Whether it is about to be gone. */
   readonly isEnding: boolean;
   /** The one that is started when this one is gone. */
@@ -60,6 +63,8 @@ export interface Tenant<R> {
   readonly running: number;
   /** The first of its runs that wait. */
   readonly next: R | undefined;
+  /** As `numberOf` has it. */
+  readonly number: number;
 }
 
 export interface Rules {
@@ -108,9 +113,15 @@ class Member<R extends Work> implements Tenant<R> {
   readonly waiting = new Line<R>();
   turn = 0;
   running = 0;
+  #number: number | undefined;
 
   constructor(name: string) {
     this.name = name;
+  }
+
+  /** Rarely asked for: only while a tenant is marked. */
+  get number(): number {
+    return (this.#number ??= numberOf(this.name));
   }
 
   get next(): R | undefined {
@@ -130,6 +141,13 @@ export class Turns<R extends Work, P> {
   readonly tenants = new Map<string, Member<R>>();
   /** The processes that take runs, by whose. */
   readonly open = new Map<string, P>();
+  /**
+   * The numbers of those whose programs have worn out a process of all tenants that is still there. Meanwhile none of their
+   * runs goes to any process of all, and each gets one that takes no other. So a tenant can have worn out only those that
+   * were open to it before. One at a time is open, so that is one. That goes by what programs have left and not by who
+   * meant to, so it must cost no more than time: for each run the start of a process, and compiling anew.
+   */
+  marked: ReadonlySet<number> = new Set();
   /** Runs that have a place in a process. */
   running = 0;
   #last = 0;
@@ -193,6 +211,7 @@ export interface Waiting<R, P> {
   readonly line: Iterable<Tenant<R>> & { readonly size: number };
   readonly tenants: { get(name: string): Tenant<R> | undefined };
   readonly open: { get(domain: string): P | undefined };
+  readonly marked: { readonly size: number; has(tenant: number): boolean };
   readonly running: number;
 }
 
@@ -233,7 +252,7 @@ export function nextStep<R extends Work, P extends Place>(
   let room: Room<P> | undefined;
   for (const tenant of waiting.line) {
     if (tenant.running >= rules.maxRunsPerTenant) continue;
-    const isAlone = needsOwn(tenant.next!);
+    const isAlone = needsOwn(tenant.next!) || (waiting.marked.size > 0 && waiting.marked.has(tenant.number));
     const process = isAlone ? undefined : waiting.open.get(domainOf(tenant.name, rules));
     if (process !== undefined) {
       if (!promised.has(process) && fits(tenant, process)) return { tenant, isAlone, instead: undefined };
@@ -250,7 +269,7 @@ export function nextStep<R extends Work, P extends Place>(
       if (other.isIdle) return { tenant, isAlone, instead: other.process };
       promised.add(other.process);
     }
-    // All behind it need the same process.
+    // All behind it wait too. Most need the same process. A run that gets its own does not, but it waits for its turn.
     if (rules.shared) return undefined;
   }
   return besideFirst(rules, waiting, promised);
@@ -315,8 +334,9 @@ interface Candidate<P> {
  * The first to give up are the idle ones, then comes the one that is idle first; those that are not ready come last. Of
  * the idle ones that whose tenant is last in line or not there, then the longest idle.
  *
- * One that ends has its place until it is gone. So more than `maxProcesses` come about only while some are leaving that
- * still have runs, and are left when those have ended for no longer than it takes the system to end a process.
+ * One that ends has its place until it is gone, unless it was for one run alone: that had none. So more than
+ * `maxProcesses` come about only while some are leaving that still have runs, and are left when those have ended for no
+ * longer than it takes the system to end a process.
  */
 function roomOf<R extends Work, P extends Place>(
   rules: Rules,
@@ -332,8 +352,9 @@ function roomOf<R extends Work, P extends Place>(
     if (process.successor !== undefined) continue;
     all++;
     if (process.isEnding) {
-      ending ??= process;
-      endings++;
+      // One that `maxProcesses` counts first: only that one makes room there.
+      if (ending === undefined || (ending.isForOne && !process.isForOne)) ending = process;
+      if (!process.isForOne) endings++;
     } else if (!process.isLeaving) others.push(candidate(rules, process, tenants.get(process.domain)));
   }
   const { maxProcesses } = rules;

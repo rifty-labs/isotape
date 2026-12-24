@@ -10,8 +10,10 @@ import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { ObjectIds } from "../src/process.ts";
+import { numberOf } from "../src/tenant-number.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
+import { sameNumber } from "./tenants.ts";
 import { until, workers } from "./processes.ts";
 
 const time = { timeout: 30_000 };
@@ -123,10 +125,10 @@ test("a run is one message there and one back, in one write", time, async (t) =>
     sent: ["hello", "text", "start"],
     received: ["hello", "ended"],
     writes: 1,
-    tenants: [1],
+    tenants: [numberOf("a")],
   });
   await run("a", { input: { list: [1, 2], text: "x".repeat(1000) } });
-  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
 });
 
 test("a new tenant's first run in a spare process that is up is sent in one write, and its next one too", time, async (t) => {
@@ -136,9 +138,9 @@ test("a new tenant's first run in a spare process that is up is sent in one writ
   take();
   await spareGreets(take);
   await run("b");
-  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [1] });
+  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
   await run("b");
-  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
 });
 
 test("a call nobody awaits is one message, and the end of the run waits for none", time, async (t) => {
@@ -150,7 +152,7 @@ test("a call nobody awaits is one message, and the end of the run waits for none
     sent: ["hello", "text", "start"],
     received: ["hello", "call", "call", "call", "ended"],
     writes: 1,
-    tenants: [1],
+    tenants: [numberOf("a")],
   });
 });
 
@@ -180,7 +182,7 @@ test("a state goes to each process once, and a run from it costs no message more
   assert.deepEqual(take().sent, ["hello", "text", "environment", "start"]);
   await spareGreets(take);
   await run("a", options);
-  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
   await Promise.all([run("b", options), run("b", options)]);
   assert.deepEqual(take().sent.sort(), ["environment", "start", "start", "text"]);
   await spareGreets(take);
@@ -204,7 +206,7 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     const isShared = placement === "shared-process";
     if (!isShared) await spareGreets(take);
     await run("a", options);
-    assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+    assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
     await Promise.all([run("b", options), run("b", options)]);
     // Each tenant has a text of its own, also in one process.
     const own = ["start", "start", "text"];
@@ -285,7 +287,7 @@ test("each text goes to a process once for each tenant, also when several runs s
   const { sent, tenants } = take();
   assert.deepEqual(sent, ["hello", ...Array(6).fill("text"), "start", "start", "start"]);
   // A run waits for the texts of its own tenant only: so the second one of `x` goes before that of `y`.
-  assert.deepEqual(tenants, [1, 1, 2]);
+  assert.deepEqual(tenants, ["x", "x", "y"].map(numberOf));
 });
 
 test("a tenant's first run of a program is the same whether another tenant has run it or not", time, async (t) => {
@@ -346,7 +348,18 @@ test("a tenant with a run in the process keeps its number, however many others c
   await run("other 0");
   end();
   await result;
-  assert.deepEqual(take().tenants, [1, 1, 17_002]);
+  assert.deepEqual(take().tenants, ["a", "a", "other 0"].map(numberOf));
+});
+
+test("two tenants whose names make the same number have different ones in a process", time, async (t) => {
+  const [one, other] = sameNumber();
+  const { run, held } = open(t, { placement: "shared-process" });
+  const take = watch(t);
+  const { end, result } = await held(one);
+  await run(other);
+  end();
+  await result;
+  assert.deepEqual(take().tenants, [numberOf(one), (numberOf(one) + 1) >>> 0]);
 });
 
 test("a number in use is not given again when the numbers start anew", () => {
@@ -356,26 +369,26 @@ test("a number in use is not given again when the numbers start anew", () => {
   assert.equal(ids.take(), 2);
 });
 
-test("a tenant has one number for as long as it has a run, also if all its texts leave", time, async (t) => {
+test("a tenant has one number, also when all its texts have left and when it was forgotten", time, async (t) => {
   const { run, held } = open(t, { placement: "shared-process" });
   const take = watch(t);
   const goesOn = await held("a");
   // Larger than the part of a tenant: it does not stay, and nothing else of `a` does.
   await run("a", { code: `export default 1; //${"x".repeat(9 << 20)}` });
   await run("a");
-  assert.deepEqual(take().tenants, [1, 1, 1]);
+  assert.deepEqual(take().tenants, ["a", "a", "a"].map(numberOf));
   for (let i = 0; i < 9; i++) await run(`other ${i}`, { code: `export default 1; //${"x".repeat(7.5 * (1 << 20))}` });
   take();
   await run("a");
   const { sent, tenants } = take();
-  assert.deepEqual([sent.includes("text"), tenants], [true, [1]]);
+  assert.deepEqual([sent.includes("text"), tenants], [true, [numberOf("a")]]);
   goesOn.end();
   await goesOn.result;
-  // With neither a text nor a run it is forgotten.
+  // With neither a text nor a run it is forgotten. What its programs have left there still has this number.
   await run("a", { code: `export default 1; //${"x".repeat(9 << 20)}` });
   take();
   await run("a");
-  assert.notDeepEqual(take().tenants, [1]);
+  assert.deepEqual(take().tenants, [numberOf("a")]);
 });
 
 test("very many tenants with tiny texts do not stay, nor do those with long names", { timeout: 120_000 }, async (t) => {

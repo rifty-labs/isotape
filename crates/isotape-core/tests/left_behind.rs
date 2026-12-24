@@ -12,7 +12,7 @@ use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
 enum Said {
-    WornOut,
+    WornOut { by: u32 },
     Ended(Outcome),
 }
 
@@ -26,8 +26,8 @@ impl Outlet for Line {
         eprintln!("a program was lost");
         std::process::abort();
     }
-    fn worn_out(&self) {
-        self.0.send(Said::WornOut).unwrap();
+    fn worn_out(&self, by: u32) {
+        self.0.send(Said::WornOut { by }).unwrap();
     }
     fn ended(&self, body: Vec<u8>) {
         self.0
@@ -71,7 +71,8 @@ fn pairs(round: usize) -> String {
 }
 
 /// Nobody is charged for what a program leaves in V8 when it is gone. So it adds up, and the process is
-/// replaced before that is much, also if no program comes any more. Nobody is lost.
+/// replaced before that is much, also if no program comes any more. Nobody is lost. The one who left the most is
+/// named, also if the last bit was another one's.
 #[test]
 fn what_programs_leave_behind_wears_the_process_out() {
     let limits = || Limits {
@@ -81,17 +82,34 @@ fn what_programs_leave_behind_wears_the_process_out() {
         ..small()
     };
     let done = || Said::Ended(Outcome::Ok(common::model::Model::Number(1.0)));
+    // This one runs all the time and holds memory. It has left nothing.
+    let (said, neighbour) = mpsc::channel();
+    let holds = "const m = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)); globalThis.all = [];
+                 for (let i = 0; i < 1000; i++) all.push(new Intl.NumberFormat(['de', 'en', 'fr'][i % 3]));
+                 await new Promise(() => setTimeout(() => {}, 60_000))";
+    let holds = isotape_core::start(program(holds).limits(limits()).tenant(1), Line(said)).unwrap();
+    // The second one leaves twice as much as those after it, who bring the rest.
+    let mut tenants = [2, 2, 3, 4, 5].into_iter();
     let mut rounds = 0;
     loop {
         assert!(rounds < 5, "the process goes on");
-        let said = run(program(&pairs(rounds)).limits(limits()));
+        let tenant = tenants.next().unwrap();
+        let said = run(program(&pairs(rounds)).limits(limits()).tenant(tenant));
         rounds += 1;
-        if said == [done(), Said::WornOut] {
+        if said == [done(), Said::WornOut { by: 2 }] {
+            assert!(tenant > 2, "the last bit was to be another one's");
             break;
         }
         assert_eq!(said, [done()]);
     }
-    assert!(rounds > 1, "one program alone does not do it");
+    // It goes on, and nobody has asked it to stop.
+    assert!(neighbour.try_recv().is_err());
+    holds.cancel();
+    drop(holds);
+    assert_eq!(
+        neighbour.iter().collect::<Vec<_>>(),
+        [Said::Ended(Outcome::Cancelled)]
+    );
     // One may have been on its way, or have waited for the heap of the last one. It begins, and nothing is said twice.
     assert_eq!(run(program("export default 1")), [done()]);
 }

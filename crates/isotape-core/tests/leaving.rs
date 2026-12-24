@@ -38,7 +38,7 @@ impl Outlet for Line {
         }
         self.said.send(Said::Leaving).unwrap();
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
