@@ -1147,8 +1147,8 @@ next `input`.
   put it off by starting runs or making garbage, and half a minute is no guarantee. In 30 processes that did nothing more after
   a burst of runs, all of it was gone after 3 to 18 seconds; measured on linux-x64.
   Asking takes 8 MiB of the 4 GiB for a moment. If just these are missing for a run that begins, whoever's it is, that run waits for
-  this moment, at most once in 15 seconds. If the programs at work may still take all but these 8 MiB, isotape does not ask, and tries again
-  15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
+  this moment, at most once in 15 seconds. If the programs at work may still take all that is left of the 4 GiB but these 8 MiB, isotape does
+  not ask, and tries again 15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
   room, it goes back at once.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time

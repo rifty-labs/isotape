@@ -213,8 +213,8 @@ fn held_by(program: &Program) -> Held {
         .unwrap_or_default()
 }
 
-/// Does now what is done once in a process, so that the first run need not: starts V8 and a thread for
-/// runs, and makes an isolate, which is gone when this is done. Returns at once.
+/// Does now what is done once in a process, so that the first run need not: starts V8, the
+/// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. Returns at once.
 ///
 /// For a process that is started before anybody needs it. No code runs in that isolate, and the next
 /// run gets one of its own as always. It is small and has no share of the heap, so runs that start
@@ -225,7 +225,7 @@ fn held_by(program: &Program) -> Held {
 /// # Ok::<(), isotape_core::Error>(())
 /// ```
 pub fn warm_up() -> Result<(), Error> {
-    engine::start(engine::abort);
+    start_engine()?;
     threads::run(Box::new(|| {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
@@ -233,6 +233,20 @@ pub fn warm_up() -> Result<(), Error> {
         counts::context(scope);
     }))
     .map_err(|error| Error::System("a thread", error))
+}
+
+/// V8 and the two threads that every run needs. Does nothing if they are there.
+fn start_engine() -> Result<(), Error> {
+    engine::start(engine::abort);
+    watchdog::start()
+        .and_then(|()| kept_pages::start())
+        .map_err(|error| Error::System("a thread", error))
+}
+
+/// Whether the threads that every run needs are there. For tests.
+#[doc(hidden)]
+pub fn has_its_threads() -> bool {
+    watchdog::is_started() && kept_pages::is_started()
 }
 
 /// What others than the run's own thread know of it.
@@ -255,10 +269,7 @@ impl Running {
         grace: Grace,
     ) -> Result<Arc<Self>, Error> {
         limits.check()?;
-        engine::start(engine::abort);
-        watchdog::start()
-            .and_then(|()| kept_pages::start())
-            .map_err(|error| Error::System("a thread", error))?;
+        start_engine()?;
         Ok(Arc::new(Self {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),

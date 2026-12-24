@@ -1158,6 +1158,7 @@ pub(crate) fn empty_the_store() {
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::thread;
+    use std::time::Duration;
 
     use super::*;
     use crate::run::tests::is_alone;
@@ -1244,6 +1245,34 @@ mod tests {
         assert_eq!(nobodys(), others);
         assert!(program.hold(program.addresses + PIECE));
         assert!(Room::ahead(0).is_none(), "a program has some of it");
+    }
+
+    /// A look that found no room has asked V8 for nothing, so the thread must not take that for the end of its work.
+    #[test]
+    fn the_thread_for_kept_pages_goes_on_while_there_is_no_room_for_a_look() {
+        if !is_alone(
+            "heap::tests::the_thread_for_kept_pages_goes_on_while_there_is_no_room_for_a_look",
+        ) {
+            return;
+        }
+        crate::engine::start(crate::engine::abort);
+        kept_pages::look_after_kept_pages_every(Duration::from_millis(1));
+        kept_pages::start().unwrap();
+        // The range is V8's own here.
+        let program = share(64 * MIB, Held::default());
+        let all = ((ROOM - program.addresses) / PIECE) as u64;
+        STEPS.fetch_add(all, Ordering::Relaxed);
+        kept_pages::pages_were_left();
+        // It looks many times meanwhile. If it did not, this would hold too, so no slow machine makes it red.
+        for _ in 0..200 {
+            assert!(kept_pages::is_looking_after_kept_pages());
+            thread::sleep(Duration::from_millis(1));
+        }
+        STEPS.fetch_sub(all / 2, Ordering::Relaxed);
+        while kept_pages::is_looking_after_kept_pages() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(crate::counts().isolates, 1);
     }
 
     /// Every step that is open is charged to one share or to nobody.

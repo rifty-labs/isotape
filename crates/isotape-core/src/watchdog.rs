@@ -39,6 +39,10 @@ pub(crate) fn start() -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_started() -> bool {
+    THREAD.get().is_some()
+}
+
 /// Watches `run`, whose guest code is about to start, until its thread is back, see
 /// [`forget`], or lost.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {

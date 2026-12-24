@@ -154,6 +154,8 @@ pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
 pub use outcome::GuestError;
 pub use program::{Answer, Answered, Input, Program};
+#[doc(hidden)]
+pub use run::has_its_threads;
 pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
