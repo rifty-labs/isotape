@@ -61,7 +61,7 @@ export interface ErrorResult extends ResultBase {
   readonly usage: Usage;
 }
 
-/** The program reached a limit and was stopped. */
+/** The program reached a limit and was stopped, or the programs of its process held too much memory together. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value';
