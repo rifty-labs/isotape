@@ -32,7 +32,7 @@ function spawns(t: TestContext, then = () => {}) {
 }
 
 test("each tenant has a process of its own, and keeps it", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 2 });
   await run("a");
   const [first] = workers();
   await Promise.all([run("a"), run("a"), run("b")]);

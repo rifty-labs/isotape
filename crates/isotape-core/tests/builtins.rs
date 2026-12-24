@@ -262,7 +262,7 @@ fn a_timer_waits_at_least_as_long_as_it_was_told() {
          }));
          export default Promise.all(waits)";
     run(code).assert_value("[true,true,true,true]");
-    try_run(program(code).coarse_clock())
+    try_run(program(code).among_strangers())
         .unwrap()
         .assert_value("[true,true,true,true]");
 }
@@ -426,7 +426,7 @@ fn in_a_shared_process_every_clock_goes_in_steps() {
            if (Date.now() % 1 || new Date().getTime() % 1) odd.push('date');
          }
          export default odd.slice(0, 3)";
-    try_run(program(code).coarse_clock())
+    try_run(program(code).among_strangers())
         .unwrap()
         .assert_value("[]");
     // Without it the test can see the difference.
@@ -454,7 +454,7 @@ fn in_a_shared_process_timers_do_not_tell_finer_time() {
            setTimeout(() => { if (same && first !== 1) swapped++; done() }, 1);
          });
          export default swapped";
-    try_run(program(code).coarse_clock())
+    try_run(program(code).among_strangers())
         .unwrap()
         .assert_value("0");
 }

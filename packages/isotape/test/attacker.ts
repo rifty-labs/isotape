@@ -136,6 +136,16 @@ const attacks: Record<string, () => void> = {
       if (run === 3) setTimeout(ended, 50, 2, ok);
     });
   },
+  /** Leaves though it was given nothing. */
+  "leaves at once": () => {
+    send(Kind.hello, 0, writeHello);
+    send(Kind.leaving, 0);
+  },
+  /** Ends a run nobody gave it. */
+  "ends a run at once": () => {
+    send(Kind.hello, 0, writeHello);
+    ended(1, ok);
+  },
   /** Hands back every run. */
   "leaves": () => {
     send(Kind.hello, 0, writeHello);

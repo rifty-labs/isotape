@@ -19,7 +19,7 @@ pub struct Program {
     pub(crate) input: Option<Input>,
     pub(crate) limits: Limits,
     pub(crate) snapshot: Option<Snapshot>,
-    pub(crate) coarse_clock: bool,
+    pub(crate) among_strangers: bool,
 }
 
 /// A value of the wire protocol, not looked at yet.
@@ -79,7 +79,7 @@ impl Program {
             input: None,
             limits: Limits::default(),
             snapshot: None,
-            coarse_clock: false,
+            among_strangers: false,
         }
     }
 
@@ -113,10 +113,19 @@ impl Program {
         self
     }
 
-    /// Every clock the program can read goes in steps of 0.1 ms. For a process that runs programs
-    /// of several tenants, where a fine clock helps one to spy on another.
-    pub fn coarse_clock(mut self) -> Self {
-        self.coarse_clock = true;
+    /// For a process that runs programs of several tenants. There one must not spy on another, nor
+    /// hold it up:
+    ///
+    /// - Every clock the program can read goes in steps of 0.1 ms.
+    /// - No run waits for its thread. One that is not back [`STOP_GRACE`](crate::STOP_GRACE) after the
+    ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
+    ///
+    /// ```
+    /// # use isotape_core::Program;
+    /// let program = Program::new("export default Date.now()").among_strangers();
+    /// ```
+    pub fn among_strangers(mut self) -> Self {
+        self.among_strangers = true;
         self
     }
 }

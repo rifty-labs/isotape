@@ -18,6 +18,13 @@ const NOTE_SHOWN = 300;
 
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
 
+/**
+ * Whom the process is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
+ * not trust each other. The worker gives programs of the last coarse clocks, and does some work ahead for the second.
+ */
+export type Whom = "one" | "later" | "all";
+const OPTIONS = { one: [], later: ["--ahead"], all: ["--shared-process"] } as const satisfies Record<Whom, readonly string[]>;
+
 /** Who started the process. */
 export interface ChildOwner {
   /** It is up. Nothing of any program has run before this. */
@@ -39,9 +46,9 @@ export class Child {
   readonly session = new Session((value) => this.#owner.sharedBytesId(value));
   readonly outbox = new Outbox();
 
-  readonly #owner: ChildOwner;
+  #owner: ChildOwner;
   readonly #binary: string;
-  readonly #shared: boolean;
+  readonly #whom: Whom;
   readonly #noteShown: number;
   /** None before its start, or if the system refused it. */
   #process: ChildProcess | undefined;
@@ -61,16 +68,20 @@ export class Child {
   #gone = false;
 
   /**
-   * It can be given messages at once, and the system starts it with `launch`. `shared` says that tenants who do not
-   * trust each other will have programs in it: the worker gives those coarse clocks. `noteShown` is how much of its
-   * last line may stand in a reason.
+   * It can be given messages at once, and the system starts it with `launch`. `noteShown` is how much of its last line
+   * may stand in a reason.
    */
-  constructor(binary: string, shared: boolean, owner: ChildOwner, noteShown = NOTE_SHOWN) {
+  constructor(binary: string, whom: Whom, owner: ChildOwner, noteShown = NOTE_SHOWN) {
     this.#binary = binary;
-    this.#shared = shared;
+    this.#whom = whom;
     this.#owner = owner;
     this.#noteShown = noteShown;
     this.outbox.send(this.session.hello(), []);
+  }
+
+  /** What it says and what becomes of it is this owner's business from now on. The one before hears nothing more. */
+  handTo(owner: ChildOwner): void {
+    this.#owner = owner;
   }
 
   launch(): void {
@@ -79,7 +90,7 @@ export class Child {
     this.#launched = true;
     this.#startedAt = performance.now();
     try {
-      this.#process = inNoContext(launch, this.#binary, this.#shared);
+      this.#process = inNoContext(launch, this.#binary, this.#whom);
     } catch (error) {
       this.#failed(error);
       return;
@@ -234,8 +245,8 @@ export class Child {
   }
 }
 
-function launch(binary: string, shared: boolean): ChildProcess {
-  return spawn(binary, shared ? ["serve", "--shared-process"] : ["serve"], {
+function launch(binary: string, whom: Whom): ChildProcess {
+  return spawn(binary, ["serve", ...OPTIONS[whom]], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { TZ: "UTC", LC_ALL: "en_US.UTF-8" },
     cwd: "/",
