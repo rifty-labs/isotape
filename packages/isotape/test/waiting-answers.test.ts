@@ -87,7 +87,7 @@ for (const placement of placements) {
  * them, and all but the first few wait here.
  */
 async function answered(t: TestContext, code: string, over: Partial<RunOptions> = {}) {
-  const { pool, run } = open(t, "process-per-tenant");
+  const { pool, run, quiet } = open(t, "process-per-tenant");
   const [all, gate] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   let calls = 0;
   const get = async () => {
@@ -102,9 +102,18 @@ async function answered(t: TestContext, code: string, over: Partial<RunOptions> 
   while (one!.openCalls > one!.unsent + one!.heldAnswers.length) await null;
   assert.equal(one!.heldAnswers.length, 62);
   const refs = one!.heldAnswers.map(({ frames }) => new WeakRef(frames));
-  /** Whether none of them is kept any more. */
+  /** Those that were sent before the end, because the program had taken others. The pipe is still given them. */
+  const going = () => {
+    const frames = new Set<unknown>([...pool.state.processes].flatMap(({ state }) => state.outbox.map((message) => message.frames)));
+    return new Set(refs.filter((ref) => frames.has(ref.deref())));
+  };
+  /** Whether none of them is kept any more, but for those until they are sent. */
   const isEmpty = async () => {
     assert.equal(one!.heldAnswers.length, 0);
+    const sent = going();
+    assert.ok(sent.size <= ANSWER_WINDOW / (2 * MIB), `${sent.size} were sent`);
+    assert.equal(await left(refs.filter((ref) => !sent.has(ref))), 0);
+    await quiet();
     assert.equal(await left(refs), 0);
   };
   return { result, isEmpty };
