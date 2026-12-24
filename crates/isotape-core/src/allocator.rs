@@ -71,7 +71,7 @@ impl Budget {
     }
 
     /// For a buffer that does not come from the allocator. `None` if it goes over the limit. V8 has not asked,
-    /// so it will not ask again.
+    /// so it will not ask again: whoever needs that asks V8 for a buffer first.
     pub(crate) fn hold(self: &Arc<Self>, len: usize) -> Option<Held> {
         add_up_to(&self.used, len, self.limit).then(|| Held {
             budget: self.clone(),

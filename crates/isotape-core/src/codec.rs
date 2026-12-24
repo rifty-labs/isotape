@@ -561,11 +561,8 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn bytes(&mut self, value: &[u8]) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
-        let in_place = self
-            .in_place
-            .and_then(|message| message.array(self.scope, value));
-        if let Some(array) = in_place {
-            return Ok(array.into());
+        if let Some(place) = self.in_place.and_then(|message| message.place(value)) {
+            return Ok(place.array(self.scope)?.into());
         }
         if value.len() >= ALIGNED_FROM {
             counts::long_copy();

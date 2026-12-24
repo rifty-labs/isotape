@@ -8,12 +8,8 @@ use std::sync::Arc;
 use isotape_protocol::{ALIGNED_FROM, ALIGNMENT};
 
 use crate::allocator::Held;
+use crate::codec::NoRoom;
 use crate::isolate;
-
-/// After so many bytes in place, V8 makes a buffer of one byte. Only when it makes one, of whatever size, does it look
-/// whether the young ones hold 64 MiB, and then it collects them, which is cheap. Else a program that keeps none of
-/// its answers would fill its limit with them, and each collection would be a full one.
-const LOOK_AFTER: usize = 64 << 20;
 
 /// A message whose bytes a program may have.
 #[derive(Clone)]
@@ -38,13 +34,9 @@ impl Message {
         Self { bytes, start }
     }
 
-    /// The array over `value`, a part of this message. `None` if it has to be copied: it is short, there is no
-    /// room for it in the program's limit, or it would keep much more than itself in memory.
-    pub(crate) fn array<'s>(
-        &self,
-        scope: &v8::PinScope<'s, '_>,
-        value: &[u8],
-    ) -> Option<v8::Local<'s, v8::Uint8Array>> {
+    /// Where `value` lies, a part of this message, if a program may have it there. `None` if it has to be copied:
+    /// it is short, or it would keep much more than itself in memory.
+    pub(crate) fn place(&self, value: &[u8]) -> Option<Place<'_>> {
         let at = (value.as_ptr() as usize).checked_sub(self.bytes.as_ptr() as usize)?;
         let len = value.len();
         let is_part = at
@@ -59,23 +51,45 @@ impl Message {
         // SAFETY: `at` is inside the message, as was just checked, and `start` is its first byte.
         let data = unsafe { self.start.add(at) };
         // The message has it at such an offset. This is about the message itself.
-        if !data.addr().is_multiple_of(ALIGNMENT) {
-            return None;
-        }
-        let watched = isolate::watched(scope);
-        if watched.in_place.get() >= LOOK_AFTER {
-            watched.in_place.set(0);
-            // If there is no room even for this, there is none below, and the copy says so.
-            let _ = v8::ArrayBuffer::maybe_new(scope, 1);
-        }
+        data.addr().is_multiple_of(ALIGNMENT).then_some(Place {
+            message: self,
+            data,
+            len,
+        })
+    }
+}
+
+/// Bytes of a message that a program may have where they are.
+pub(crate) struct Place<'a> {
+    message: &'a Message,
+    data: *mut u8,
+    len: usize,
+}
+
+impl Place<'_> {
+    /// The array over them.
+    pub(crate) fn array<'s>(
+        self,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> Result<v8::Local<'s, v8::Uint8Array>, NoRoom> {
+        let Self { message, data, len } = self;
+        // V8 makes room for a buffer of its own of this length: it collects garbage early or late, tries again and
+        // refuses, all as if the bytes were copied. The buffer goes back at once. Nobody has written to it, so it
+        // costs addresses and hardly any memory.
+        // SAFETY: nobody reads it.
+        let room = unsafe {
+            let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
+            v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none)
+        };
+        drop(room.ok_or(NoRoom::Buffers)?);
+        // The room is still there: only this thread takes from the program's limit, and V8 is not called in between.
         let kept = Box::new(Kept {
-            _held: watched.hold(len)?,
-            _bytes: self.bytes.clone(),
+            _held: isolate::watched(scope).hold(len).ok_or(NoRoom::Buffers)?,
+            _bytes: message.bytes.clone(),
         });
-        watched.in_place.set(watched.in_place.get() + len);
         // SAFETY: the `len` bytes at `data` stay until `let_go` is called, which V8 does once, when nothing of
-        // it uses them any more. They may be written to, and nobody else looks at them: the caller of `new`
-        // promised it.
+        // it uses them any more. They may be written to, and nobody else looks at them: the caller of
+        // `Message::new` promised it.
         let store = unsafe {
             v8::ArrayBuffer::new_backing_store_from_ptr(
                 data.cast(),
@@ -85,7 +99,7 @@ impl Message {
             )
         };
         let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.make_shared());
-        v8::Uint8Array::new(scope, buffer, 0, len)
+        v8::Uint8Array::new(scope, buffer, 0, len).ok_or(NoRoom::Buffers)
     }
 }
 
@@ -97,6 +111,6 @@ struct Kept {
 
 /// V8 calls it on any thread.
 unsafe extern "C" fn let_go(_: *mut c_void, _: usize, kept: *mut c_void) {
-    // SAFETY: it is the box of `Message::array`, and V8 gives it back once.
+    // SAFETY: it is the box of `Place::array`, and V8 gives it back once.
     drop(unsafe { Box::from_raw(kept.cast::<Kept>()) });
 }

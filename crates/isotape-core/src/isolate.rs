@@ -1,6 +1,6 @@
 //! One isolate for one run, with its limits in place.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
 use std::io;
 use std::ptr;
@@ -32,8 +32,6 @@ use crate::sys::{self, Semaphore};
 pub(crate) struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
-    /// Bytes of messages that the program was given in place since V8 last had to look at its buffers.
-    pub(crate) in_place: Cell<usize>,
     /// Memory that V8 points into and never frees.
     pub(crate) views: Views,
 }
@@ -105,7 +103,6 @@ impl RunIsolate {
         let watched = Rc::new(Watched {
             running,
             array_buffers,
-            in_place: Cell::default(),
             views: Views::default(),
         });
         // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes

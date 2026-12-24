@@ -294,17 +294,22 @@ impl Outlet for Service {
     }
 }
 
-/// Runs `program` and answers each of its calls with `value`, which it may have in place. How it ended, and the most
-/// of these messages that were in memory at once.
-pub fn answered(program: Program, value: &Model) -> (Ended, usize) {
+/// Runs `program` and answers each of its calls with `value`. How it ended, and the most of these messages that were
+/// in memory at once. If not `in_place`, the program gets a copy each time.
+pub fn answered(program: Program, value: &Model, in_place: bool) -> (Ended, usize) {
     let (mut messages, mut most) = (Vec::new(), 0);
     let (says, hears) = mpsc::channel();
     let run = isotape_core::start(program, Service(says)).unwrap();
     let ended = loop {
         match hears.recv().unwrap() {
             Said::Call(call) => {
-                let (input, message) = input_in_its_message(value);
-                messages.push(message);
+                let input = if in_place {
+                    let (input, message) = input_in_its_message(value);
+                    messages.push(message);
+                    input
+                } else {
+                    input(value)
+                };
                 messages.retain(|message| message.strong_count() > 0);
                 most = most.max(messages.len());
                 run.answer(call, Answer::Value(input));

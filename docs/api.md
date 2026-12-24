@@ -1225,8 +1225,7 @@ also compiles one short script of isotape's.
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all. When it arrives, one over 64 KiB, or one the pipe delivers in pieces, costs one more copy.
 In the worker process a `Uint8Array` of 64 KiB or more costs no copy beyond the one out of the pipe, if the rest of the
-input or the answer is at most a sixteenth of it. So give large bytes alone, or with little beside them. One for which
-`buffersMiB` has no room until V8 has collected what the program no longer uses is copied.
+input or the answer is at most a sixteenth of it. So give large bytes alone, or with little beside them.
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
 

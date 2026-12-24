@@ -154,24 +154,40 @@ fn a_run_costs_what_is_written_here() {
         0
     );
 
-    // Answers the same, however many. V8 collects those that the program does not keep when they come to about 64 MiB,
-    // as it does with a program's own, and not only when its limit is full.
-    let code = "
-        export default async (_, { get }) => {
-            let sum = 0;
-            for (let i = 0; i < 300; i++) sum += (await get()).length;
-            return sum;
-        }";
-    let limits = Limits {
-        array_buffer_bytes: 1 << 30,
-        ..common::small()
+    // Answers the same, however many and however full the limit is. V8 makes room for them as for a program's own: it
+    // collects those that are not kept when they come to about 64 MiB, and not only when the limit is full.
+    let answers = |size: usize, limit: usize, times: u32, body: &str| {
+        let code = format!(
+            "export default async (_, {{ get }}) => {{
+                let last, sum = 0;
+                const all = [];
+                for (let i = 0; i < {times}; i++) {{ {body} }}
+                return sum;
+            }}"
+        );
+        let limits = Limits {
+            array_buffer_bytes: limit * LARGE,
+            ..common::small()
+        };
+        let program = program(&code).host_function("get").limits(limits);
+        let before = counts().long_copies;
+        let (ended, most) = common::answered(program, &bytes(size * LARGE), true);
+        ended.assert_value(&(times as usize * size * LARGE).to_string());
+        let what = format!("{times} of {size} MiB, limit {limit}: {body}");
+        assert_eq!(counts().long_copies, before, "{what}");
+        most
     };
-    let before = counts().long_copies;
-    let program_of_calls = program(code).host_function("get").limits(limits);
-    let (ended, most) = common::answered(program_of_calls, &bytes(LARGE));
-    ended.assert_value("314572800");
-    assert_eq!(counts().long_copies, before);
+    let drops = "sum += (await get()).length";
+    let keeps_last = "last = await get(); sum += last.length";
+    let keeps_all = "all.push(await get()); sum += all.at(-1).length";
+    let most = answers(1, 1024, 300, drops);
     assert!(most < 150, "{most} at once");
+    answers(64, 64, 4, drops);
+    answers(32, 128, 12, keeps_last);
+    answers(48, 128, 8, keeps_last);
+    answers(64, 128, 5, keeps_last);
+    answers(64, 128, 2, keeps_all);
+    answers(1, 128, 128, keeps_all);
 
     // And into the message that the service gets, which is the one large piece.
     let text = "export default 'x'.repeat(2 ** 20 + 1)";

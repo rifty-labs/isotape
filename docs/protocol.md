@@ -426,10 +426,9 @@ On top of that:
   copied once more out of it: a small message as a whole, and up to 16 KiB at each end of a full frame.
 - **Long bytes stay in the body.** A `Uint8Array` of 64 KiB or more is given to the program where it lies, if the rest
   of the message is at most a sixteenth of it, and is the program's to write to. The whole message stays in memory as
-  long as the array does; without that condition a program could keep far more than `buffersMiB` counts for it. If the
-  limit has no room for it, or the condition does not hold, it is copied like any other. After
-  every 64 MiB in a run, V8 is made to look how much its young buffers hold, which it only does when it makes one
-  itself: a program that keeps none of its answers would else fill its limit with them.
+  long as the array does; without that condition a program could keep far more than `buffersMiB` counts for it. If
+  the condition does not hold, it is copied like any other. For the room in the limit V8 is asked for a buffer of the
+  same length, which goes back at once and is never written to: so V8 collects garbage and refuses as for a copy.
 - **A call that has to wait** for `hostCalls` or `valueBytes` is copied twice more: as a message onto the
   program's heap, so that it counts toward its limit, and out of it when its turn comes.
 - **A call that is held** to go out with others is copied once more, into the buffer they share, and so is an `ended`
