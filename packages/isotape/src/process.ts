@@ -66,8 +66,6 @@ export interface Owner extends HeldOwner {
   handBack(run: Run): void;
   /** The process takes no more runs. Those in it may still end. */
   leaving(process: WorkerProcess): void;
-  /** The process is up. `moved` follows. */
-  ready(): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
   /** The process has ended, and every run in it is settled. */
@@ -86,8 +84,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** Whether its first runs, those that came before it was idle for the first time, still go on. */
   isNew = true;
-  /** When its tenant got it. */
-  readonly since = performance.now();
+  /** When its tenant had it and it was up. */
+  since = performance.now();
 
   readonly #owner: Owner;
   readonly #child: Child;
@@ -383,8 +381,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   ready(): void {
     const now = performance.now();
+    this.since = now;
     for (const run of this.#runs.values()) run.startedAt = now;
-    this.#owner.ready();
     this.#moved(this.#runs.values());
   }
 

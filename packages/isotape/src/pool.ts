@@ -18,8 +18,8 @@ const LOOK_MS = 1000;
 const LOOK_LEAST_MS = 10;
 /** After so many processes that ended before they began it, a run is given up. */
 const MOST_HANDED = 3;
-/** After so many spare processes in a row that broke before a tenant came, a process that works has to be started for a run before the next. */
-const MOST_SPARES_LOST = 3;
+/** After a spare process that broke before a tenant came, there is none for so long: the next one may break too. */
+const SPARE_BROKE_MS = 10_000;
 /** So long the first runs of a tenant that has just got its process hold back the next spare one. */
 const FIRST_RUNS_MS = 1000;
 
@@ -35,8 +35,8 @@ export class Pool implements Owner, HeldOwner {
   readonly #setups = new Set<Setup>();
   /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
   #spare: Spare | undefined;
-  /** That broke, in a row, since one was given away. */
-  #sparesLost = 0;
+  /** When the last one broke that nobody had yet. */
+  #spareBrokeAt = -Infinity;
   #spareSoon: NodeJS.Immediate | undefined;
   /** When a run was last given to a process. */
   #lastStart = -Infinity;
@@ -179,11 +179,6 @@ export class Pool implements Owner, HeldOwner {
     );
   }
 
-  /** One started for a run works, which allows one more try. */
-  ready(): void {
-    this.#sparesLost = Math.min(this.#sparesLost, MOST_SPARES_LOST - 1);
-  }
-
   leaving(process: WorkerProcess): void {
     const { open } = this.#turns;
     if (open.get(process.domain) === process) open.delete(process.domain);
@@ -294,7 +289,7 @@ export class Pool implements Owner, HeldOwner {
     if (shared || this.#closing !== undefined || this.#spare !== undefined) return false;
     if (this.#processes.size === 0 || this.#processes.size >= maxProcesses) return false;
     const now = performance.now();
-    if (this.#sparesLost >= MOST_SPARES_LOST || now - this.#lastStart >= idleProcessMs) return false;
+    if (now - this.#spareBrokeAt < SPARE_BROKE_MS || now - this.#lastStart >= idleProcessMs) return false;
     for (const { isReady, isNew, since } of this.#processes) {
       if (!isReady || (isNew && now - since < FIRST_RUNS_MS)) return false;
     }
@@ -308,7 +303,7 @@ export class Pool implements Owner, HeldOwner {
       this.step(() => {
         const spare = new Spare(this.#binary, (broke) => {
           this.#spare = undefined;
-          if (broke) this.#sparesLost++;
+          if (broke) this.#spareBrokeAt = performance.now();
           this.update();
         });
         this.#spare = spare;
@@ -386,10 +381,7 @@ export class Pool implements Owner, HeldOwner {
     if (process === undefined) {
       const spare = this.#spare?.isFree ? this.#spare : undefined;
       process = new WorkerProcess(this.#binary, this.#options.shared, domain, this, spare);
-      if (spare !== undefined) {
-        this.#spare = undefined;
-        this.#sparesLost = 0;
-      }
+      if (spare !== undefined) this.#spare = undefined;
       this.#turns.open.set(domain, process);
       this.#processes.add(process);
       if (instead !== undefined) {
