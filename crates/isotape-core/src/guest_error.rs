@@ -13,6 +13,9 @@ const LONGEST_NAME: usize = 256;
 /// V8 puts it before the text of every error.
 const PREFIX: &str = "Uncaught ";
 
+/// The message of the error that V8 throws when a program has used up its stack.
+const OVERFLOW: &str = "Maximum call stack size exceeded";
+
 const UNREADABLE: &str = "<an error whose message cannot be read without running its code>";
 
 pub(crate) fn read(
@@ -59,7 +62,7 @@ pub(crate) fn read(
 
 /// The value of a data property of `object` or of what it inherits from. `None` if there is
 /// none, or if looking would run code.
-fn data<'s>(
+pub(crate) fn data<'s>(
     scope: &v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     key: &str,
@@ -123,8 +126,10 @@ fn place_of<'s>(message: v8::Local<v8::Message>, scope: &v8::PinScope<'s, '_>) -
         script: message
             .get_script_resource_name(scope)
             .and_then(|name| name.try_cast().ok()),
-        line: message.get_line_number(scope).filter(|&line| line > 0)?,
-        column: message.get_start_column() + 1,
+        position: Some((
+            message.get_line_number(scope).filter(|&line| line > 0)?,
+            message.get_start_column() + 1,
+        )),
     })
 }
 
@@ -145,13 +150,28 @@ fn stack(
 ) -> String {
     let mut calls = Vec::new();
     if let Some(trace) = message.get_stack_trace(scope) {
+        // Not by the text of `message`: V8 makes it anew, and may have no room for a long one.
+        let is_overflow = thrown.is_native_error()
+            && data(scope, thrown.cast::<v8::Object>(), "message")
+                .and_then(|text| text.try_cast::<v8::String>().ok())
+                .is_some_and(|text| cut(scope, text, OVERFLOW.len() + 1) == OVERFLOW);
         for index in 0..trace.get_frame_count() {
             if let Some(frame) = trace.get_frame(scope, index) {
+                let function = frame.get_function_name(scope);
+                let position = (frame.get_line_number(), frame.get_column());
+                // V8 looks for the place of a call only now, needs room on the stack for it, and says 1:1
+                // if there was none. That can also be true, of a module and of a text for `eval`, which V8
+                // calls "eval". A call in a function with a name is behind the beginning of the function.
+                // (Not in the constructor V8 adds to a class without one; if such a class begins a module,
+                // its place is lost.)
+                let is_inside = function.is_some_and(|name| {
+                    name.length() > 0 && !(frame.is_eval() && cut(scope, name, 5) == "eval")
+                });
+                let is_known = position != (1, 1) || !(is_overflow || is_inside);
                 calls.push(Line {
-                    function: frame.get_function_name(scope),
+                    function,
                     script: frame.get_script_name(scope),
-                    line: frame.get_line_number(),
-                    column: frame.get_column(),
+                    position: is_known.then_some(position),
                 });
             }
         }
@@ -162,6 +182,9 @@ fn stack(
     } else if let Some(place) = place_of(message, scope)
         // A mistake in a text that the program compiles is not where the calls begin.
         && calls.first().is_none_or(|first| !first.is_at(&place))
+        // V8 found no room for this one either.
+        && !(place.position == Some((1, 1))
+            && calls.first().is_some_and(|first| first.position.is_none()))
     {
         place.append_to(&mut stack, scope);
     }
@@ -176,8 +199,8 @@ fn stack(
 struct Line<'s> {
     function: Option<v8::Local<'s, v8::String>>,
     script: Option<v8::Local<'s, v8::String>>,
-    line: usize,
-    column: usize,
+    /// Line and column, from 1. `None` if V8 does not know them.
+    position: Option<(usize, usize)>,
 }
 
 impl Line<'_> {
@@ -186,7 +209,7 @@ impl Line<'_> {
             (Some(one), Some(other)) => one.strict_equals(other.into()),
             (one, other) => one.is_none() && other.is_none(),
         };
-        is_same_script && (self.line, self.column) == (other.line, other.column)
+        is_same_script && self.position == other.position
     }
 
     /// Whether there was room for the line.
@@ -196,12 +219,14 @@ impl Line<'_> {
             _ => "<anonymous>".to_owned(),
         };
         let separator = if stack.is_empty() { "" } else { "\n" };
+        let position = match self.position {
+            Some((line, column)) => format!(":{line}:{column}"),
+            None => String::new(),
+        };
         let line = format!(
-            "{separator}at {} ({}:{}:{})",
+            "{separator}at {} ({}{position})",
             name(self.function),
             name(self.script),
-            self.line,
-            self.column
         );
         let fits = stack.len() + line.len() <= LONGEST_TEXT;
         if fits {

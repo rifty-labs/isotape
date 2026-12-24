@@ -26,6 +26,8 @@ pub(crate) struct Budget {
     /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
     paged_buffers: AtomicUsize,
     addresses: AtomicUsize,
+    /// Whether there ever was one, also if it is gone.
+    had_paged_buffer: AtomicBool,
     /// Addresses for machine code of WebAssembly that were reserved while the program ran and not given back
     /// yet. See `pages`, which changes these two under a lock.
     pub(crate) code: AtomicUsize,
@@ -63,6 +65,11 @@ impl Refusal {
             .compare_exchange(RETRYING, NONE, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// V8 announces its last collection of garbage, and that is for a request that was not refused here.
+    pub(crate) fn last_try(&self) {
+        self.0.store(LAST_TRY, Ordering::Relaxed);
+    }
+
     /// The request that comes now is the last.
     pub(crate) fn is_last(&self) -> bool {
         self.0.load(Ordering::Relaxed) == LAST_TRY
@@ -87,6 +94,7 @@ impl Budget {
             refusal: Refusal::default(),
             paged_buffers: AtomicUsize::new(0),
             addresses: AtomicUsize::new(0),
+            had_paged_buffer: AtomicBool::new(false),
             code: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
         })
@@ -142,10 +150,16 @@ impl Budget {
             return false;
         }
         let granted = add_up_to(&self.addresses, len, MAX_RESERVED);
-        if !granted {
+        if granted {
+            self.had_paged_buffer.store(true, Ordering::Relaxed);
+        } else {
             self.paged_buffers.fetch_sub(1, Ordering::Relaxed);
         }
         granted
+    }
+
+    pub(crate) fn had_paged_buffer(&self) -> bool {
+        self.had_paged_buffer.load(Ordering::Relaxed)
     }
 
     pub(crate) fn release_addresses(&self, len: usize) {

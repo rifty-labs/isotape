@@ -33,6 +33,7 @@ function read(kind: number, bytes: Buffer): unknown {
     case Kind.hello:
       return readHello(bytes);
     case Kind.leaving:
+    case Kind.wornOut:
       return readLeaving(bytes);
     case Kind.unavailable:
       return readUnavailable(bytes);
@@ -80,7 +81,7 @@ for (const { name, kind, body: bytes, message } of vectors.toService) {
   test(`message to the service: ${name}`, () => {
     const { type, ...expected } = message;
     if (type === "hello") return readHello(hex(bytes));
-    if (type === "leaving") return readLeaving(hex(bytes));
+    if (type === "leaving" || type === "worn-out") return readLeaving(hex(bytes));
     if (type === "call") expected.value = build(expected.value);
     if (type === "ended") {
       expected.stdout = hex(expected.stdout);

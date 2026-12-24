@@ -1,11 +1,11 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use isotape_protocol::{Code, EncodedValue};
+use isotape_protocol::{Code, DecodeError, EncodedValue};
 
-use crate::Error;
+use crate::codec::{Maker, NoRoom};
+use crate::control::Control;
 use crate::limits::Limits;
-use crate::shared_bytes::SharedBytes;
+use crate::shared_bytes::SharedBytesById;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 
@@ -15,12 +15,13 @@ pub struct Program {
     pub(crate) code: Text,
     pub(crate) modules: Vec<(Text, Text)>,
     pub(crate) host: Vec<Text>,
-    pub(crate) input: Input,
+    /// `None`: `undefined`.
+    pub(crate) input: Option<Input>,
     pub(crate) limits: Limits,
     pub(crate) tenant: u32,
     pub(crate) snapshot: Option<Snapshot>,
-    pub(crate) shared_bytes: HashMap<Arc<str>, SharedBytes>,
-    /// It is ours, to try a snapshot. Nobody hears what is said of it, except how it ends.
+    pub(crate) among_strangers: bool,
+    /// Whether it only tries out a snapshot.
     pub(crate) is_proof: bool,
 }
 
@@ -29,6 +30,7 @@ pub struct Program {
 pub struct Input {
     message: Arc<Vec<u8>>,
     at: usize,
+    shared_bytes: SharedBytesById,
 }
 
 impl Input {
@@ -37,11 +39,26 @@ impl Input {
         Self {
             message: message.clone(),
             at,
+            shared_bytes: SharedBytesById::default(),
         }
     }
 
-    pub(crate) fn value(&self) -> EncodedValue<'_> {
-        EncodedValue::at(&self.message, self.at)
+    /// What the ids of shared bytes in it stand for. Without this, there may be none in it.
+    pub fn shared_bytes(mut self, by_id: &SharedBytesById) -> Self {
+        self.shared_bytes = by_id.clone();
+        self
+    }
+
+    pub(crate) fn read<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        control: &Control,
+    ) -> Result<v8::Local<'s, v8::Value>, DecodeError<NoRoom>> {
+        EncodedValue::at(&self.message, self.at).read(&mut Maker {
+            scope,
+            control,
+            shared_bytes: &self.shared_bytes,
+        })
     }
 }
 
@@ -58,17 +75,15 @@ pub enum Answer {
 impl Program {
     /// `code` is the source of an ES module.
     pub fn new(code: impl Into<Text>) -> Self {
-        /// The tag of `undefined`.
-        const UNDEFINED: u8 = 0;
         Self {
             code: code.into(),
             modules: Vec::new(),
             host: Vec::new(),
-            input: Input::in_message(&Arc::new(vec![UNDEFINED]), 0),
+            input: None,
             limits: Limits::default(),
             tenant: 0,
             snapshot: None,
-            shared_bytes: HashMap::new(),
+            among_strangers: false,
             is_proof: false,
         }
     }
@@ -88,7 +103,7 @@ impl Program {
 
     /// The first argument of the program's function. Without it, `undefined`.
     pub fn input(mut self, input: Input) -> Self {
-        self.input = input;
+        self.input = Some(input);
         self
     }
 
@@ -113,24 +128,25 @@ impl Program {
         self
     }
 
-    /// Start from the state `snapshot` was built with instead of an empty context.
+    /// Start from this state instead of an empty context.
     pub fn snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.snapshot = Some(snapshot.clone());
         self
     }
 
-    /// What can be known to be wrong before anything runs.
-    pub(crate) fn check(&self) -> Result<(), Error> {
-        self.limits.check()?;
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.check(&self.limits)?;
-        }
-        Ok(())
-    }
-
-    /// Let the program read `bytes` with `isotape.sharedBytes(name)`.
-    pub fn shared_bytes(mut self, name: impl Into<Arc<str>>, bytes: &SharedBytes) -> Self {
-        self.shared_bytes.insert(name.into(), bytes.clone());
+    /// For a process that runs programs of several tenants. There one must not spy on another, nor
+    /// hold it up:
+    ///
+    /// - Every clock the program can read goes in steps of 0.1 ms.
+    /// - No run waits for its thread. One that is not back [`STOP_GRACE`](crate::STOP_GRACE) after the
+    ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
+    ///
+    /// ```
+    /// # use isotape_core::Program;
+    /// let program = Program::new("export default Date.now()").among_strangers();
+    /// ```
+    pub fn among_strangers(mut self) -> Self {
+        self.among_strangers = true;
         self
     }
 }

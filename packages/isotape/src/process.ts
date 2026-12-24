@@ -1,0 +1,589 @@
+import { hash } from "node:crypto";
+import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
+import type { Held, HeldOwner } from "./held.ts";
+import { copyOf } from "./options.ts";
+import type { Outgoing } from "./outbox.ts";
+import { type Answer, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
+import { MAX_KEY_UNITS } from "./protocol/names.ts";
+import type { Link, Run } from "./run.ts";
+import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
+import { type Shared, sharedOf } from "./shared-bytes.ts";
+import type { Spare } from "./spare.ts";
+
+/** Source texts a process keeps: this much in all, each counted with so much on top. */
+const TEXT_BYTES = 8 * 1024 * 1024;
+const TEXT_OVERHEAD = 4096;
+const TENANTS = 10_000;
+
+/** For the input of a run, on top of its wall limit. */
+export const SEND_MS = 30_000;
+
+export interface Text {
+  readonly key: TextKey;
+  readonly id: number;
+  readonly source: string;
+  readonly size: number;
+  readonly message: Outgoing;
+  /** Runs that name it, whose `start` has not gone out. */
+  unsent: number;
+}
+
+/** The name of a text in the store: itself if it is short, a number made of it if not. So none is taken for another. */
+type TextKey = string | bigint;
+
+/** Numbers from 1 to `most` that name one thing at a time. Then they start anew, without those in use. */
+export class ObjectIds {
+  readonly #most: number;
+  readonly #used = new Set<number>();
+  #last = 0;
+
+  /** Another `most` than what the protocol has room for is for tests. */
+  constructor(most = 0xffff_ffff) {
+    this.#most = most;
+  }
+
+  take(): number {
+    do this.#last = (this.#last % this.#most) + 1;
+    while (this.#used.has(this.#last));
+    this.#used.add(this.#last);
+    return this.#last;
+  }
+
+  free(id: number): void {
+    this.#used.delete(id);
+  }
+
+  /** For the tests. */
+  isUsed(id: number): boolean {
+    return this.#used.has(id);
+  }
+}
+
+/** Who has the process, and decides what runs in it. */
+export interface Owner extends HeldOwner {
+  /**
+   * Does something that writes to a worker. Node calls hooks of the service at a write, and what these ask for has to
+   * wait until all counts agree again.
+   */
+  step(change: () => void): void;
+  /** The run has left the process: it is settled, or `handBack` was called before. */
+  freed(process: WorkerProcess, run: Run): void;
+  /** Nothing of the run has begun. It is for another process. */
+  handBack(run: Run): void;
+  /** The process takes no more runs. Those in it may still end. */
+  leaving(process: WorkerProcess): void;
+  /** Its `busyUntil` or its `isEnding` is another one now. */
+  moved(): void;
+  /** The process has ended, and every run in it is settled. */
+  gone(process: WorkerProcess): void;
+}
+
+/** One worker process: hands it runs, calls host functions for it, and ends it when it breaks a rule. */
+export class WorkerProcess implements ChildOwner, Place {
+  /** For its owner: whom it runs programs for. */
+  readonly domain: string;
+  /** Nothing runs in it since then. */
+  idleSince = performance.now();
+  /** For its owner: the one that takes its place when it is gone, and the one whose place it takes. */
+  successor: WorkerProcess | undefined;
+  predecessor: WorkerProcess | undefined;
+
+  /** Whether its first runs, those that came before it was idle for the first time, still go on. */
+  isNew = true;
+  /** When its tenant had it and it was up. */
+  since = performance.now();
+
+  readonly #owner: Owner;
+  readonly #child: Child;
+  /** Runs that have a place here: also ended ones whose answers are still being written. */
+  readonly #runs = new Map<number, Run>();
+  readonly #texts = new Map<TextKey, Text>();
+  #textBytes = 0;
+  /** States and shared bytes it has, or is being sent. */
+  readonly #held = new Map<Held, Outgoing>();
+  /** The run that is being answered, and the shared bytes found in the answer so far. They are the run's once it can cross. */
+  #answering: Run | undefined;
+  #named: Set<Shared> | undefined;
+  /** Those of the last run, by their place in it: the next one often has the same. */
+  #recent: Text[] = [];
+  readonly #tenants = new Map<string, number>();
+  readonly #tenantIds = new ObjectIds();
+  #heapMiB = 0;
+  /** Runs it was ever given. */
+  #given = 0;
+  /** Also those that were taken back before they were sent. */
+  #taken = 0;
+  /** Since when it takes no more runs. */
+  #isLeaving = false;
+  #isWornOut = false;
+  #leavingSince = Infinity;
+  #awake = true;
+
+  /** It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. */
+  constructor(binary: string, shared: boolean, domain: string, owner: Owner, spare?: Spare) {
+    this.domain = domain;
+    this.#owner = owner;
+    this.#child = spare?.giveTo(this) ?? new Child(binary, shared ? "all" : "one", this);
+  }
+
+  launch(): void {
+    this.#child.launch();
+  }
+
+  /** For the tests: test/holds.ts has what must be true of it after every step. */
+  get state() {
+    return {
+      child: this.#child,
+      runs: this.#runs,
+      texts: this.#texts,
+      textBytes: this.#textBytes,
+      held: this.#held,
+      wasEnded: this.#child.isEnding,
+      session: this.#child.session.state,
+      outbox: this.#child.outbox.waiting,
+      fullSince: this.#child.outbox.fullSince,
+    };
+  }
+
+  get idle(): boolean {
+    return this.#runs.size === 0;
+  }
+
+  get runs(): Iterable<Run> {
+    return this.#runs.values();
+  }
+
+  get heapMiB(): number {
+    return this.#heapMiB;
+  }
+
+  get taken(): number {
+    return this.#taken;
+  }
+
+  get isReady(): boolean {
+    return this.#child.isReady;
+  }
+
+  get leavingSince(): number {
+    return this.#leavingSince;
+  }
+
+  get busyUntil(): number {
+    return busyUntil(this);
+  }
+
+  /**
+   * The most bytes its runs may take beyond their limits by writing to shared bytes. Nothing bounds it yet: a budget
+   * for the whole process has to count it (https://github.com/rifty-labs/isotape/issues/3).
+   */
+  get mostCopied(): number {
+    let bytes = 0;
+    for (const { sharedBytes } of this.#runs.values()) {
+      if (sharedBytes !== undefined) for (const shared of sharedBytes) bytes += shared.mostCopied;
+    }
+    return bytes;
+  }
+
+  get isLaunched(): boolean {
+    return this.#child.isLaunched;
+  }
+
+  /** Whether it will take no more runs, ever. */
+  get isLeaving(): boolean {
+    return this.#isLeaving;
+  }
+
+  get isWornOut(): boolean {
+    return this.#isWornOut;
+  }
+
+  /** It is worn out, and others need its place: from now on its runs have some seconds, whatever happens. */
+  makeRoom(): void {
+    this.#leavingSince = Math.min(this.#leavingSince, performance.now());
+  }
+
+  /** Whether it is about to be gone. One that is leaving may first go on with the runs it has. */
+  get isEnding(): boolean {
+    return this.#child.isEnding || (this.isLeaving && this.idle);
+  }
+
+  start(run: Run): void {
+    const { tenant, code, modules, environment, hostNames, input, limits } = run.request;
+    const texts = [code, ...modules.map(([, source]) => source)].map((source, place) => this.#text(source, place));
+    this.#recent = texts;
+    // What has to be there before the program can start.
+    const after = texts.map((text) => text.message);
+    if (environment !== undefined) after.push(this.#bring(environment));
+    if (run.sharedBytes !== undefined) for (const shared of run.sharedBytes) after.push(this.#bring(shared));
+    let hasAll = true;
+    for (let i = texts.length; i < after.length; i++) hasAll &&= after[i]!.sent;
+    let started: ReturnType<Session["start"]>;
+    try {
+      started = this.#child.session.start({
+        tenant: this.#tenant(tenant),
+        code: texts[0]!.id,
+        modules: modules.map(([name], i) => [name, texts[i + 1]!.id] as const),
+        environment: environment?.id,
+        host: hostNames,
+        input,
+        limits,
+      });
+    } catch (error) {
+      // Its texts are in the store already, and no `start` will go out and make room.
+      this.#dropTexts();
+      throw error;
+    }
+    const { run: id, frames } = started;
+    run.id = id;
+    run.handed++;
+    run.deadline = Infinity;
+    this.#given++;
+    this.#taken++;
+    this.#runs.set(id, run);
+    this.#heapMiB += heapOf(run);
+    const now = performance.now();
+    run.startedAt = now;
+    for (const text of texts) text.unsent++;
+    run.texts = texts;
+    run.start = this.#child.outbox.send(frames, after, () => {
+      this.#releaseTexts(run);
+      if (hasAll) return this.#setDeadline(run);
+      // These can be large, and that they had to go first was a part of the wait.
+      run.startedAt = performance.now();
+      this.#moved([run]);
+    });
+    this.#setDeadline(run);
+    if (!this.#awake) this.#child.keepsService(true);
+    this.#awake = true;
+  }
+
+  /** The service may end while this process waits for work. */
+  sleep(): void {
+    if (!this.#awake || this.isLeaving) return;
+    this.#child.keepsService(false);
+    this.#awake = false;
+  }
+
+  cancel(run: Run): void {
+    if (run.cancelled) return;
+    run.cancelled = true;
+    run.stoppedAt = performance.now();
+    // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
+    // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
+    if (this.#child.outbox.fullSince === undefined && this.#child.outbox.withdraw(run.start!)) {
+      // The worker never hears of it.
+      this.#given--;
+      this.#child.session.forget(run.id);
+      this.#releaseTexts(run);
+      run.endUnstarted();
+      this.#free(run);
+      return;
+    }
+    const frames = this.#child.session.cancel(run.id);
+    if (frames === undefined) return;
+    // Not after an answer: a large one must not delay it.
+    this.#child.outbox.send(frames, [run.start]);
+    this.#moved([run]);
+  }
+
+  /** It is to be forgotten here. No message that names it is on its way. */
+  release(held: Held): void {
+    const message = this.#held.get(held);
+    if (message === undefined) return;
+    this.#held.delete(held);
+    this.#forgetObject(held.id, message);
+  }
+
+  /** Ends the process now. Runs in it are lost, for the reason given. */
+  end(why?: string): void {
+    this.#child.end(why);
+  }
+
+  /** Ends the process if it is late with something. Called from time to time. */
+  check(now: number): void {
+    this.#child.check(now, this.#lateness(now));
+  }
+
+  #lateness(now: number): string | undefined {
+    if (now - this.#leavingSince > LATE_MS) {
+      return this.#isWornOut
+        ? "Programs had left too much in it, and a run of another tenant waited for its place."
+        : "It had lost a program, and its other runs did not end in time.";
+    }
+    // Also for a run that has ended and whose answers it does not take: that one still has its place.
+    for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
+    return undefined;
+  }
+
+  /** After each change of `startedAt` or `stoppedAt` in a run that stays: the process is idle at another time. */
+  #moved(runs: Iterable<Run>): void {
+    for (const run of runs) this.#setDeadline(run);
+    this.#owner.moved();
+  }
+
+  /** Again after each step of the run. A worker that reads slowly must not put it off. */
+  #setDeadline(run: Run): void {
+    if (!this.#child.isReady) return;
+    const { cancelled, settled, start, request } = run;
+    const time = cancelled || settled ? 0 : request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
+    run.deadline = Math.min(run.deadline, performance.now() + time + LATE_MS);
+  }
+
+  #tenant(name: string): number {
+    let number = this.#tenants.get(name);
+    if (number === undefined) {
+      if (this.#tenants.size >= TENANTS) this.#forgetTenant();
+      number = this.#tenantIds.take();
+      this.#tenants.set(name, number);
+    }
+    return number;
+  }
+
+  /**
+   * Who is forgotten gets a new number, and what was compiled under the old one is not used. Never one with a run
+   * here: the worker adds up by the number what the programs of a tenant hold.
+   */
+  #forgetTenant(): void {
+    const here = new Set<string>();
+    for (const run of this.#runs.values()) here.add(run.request.tenant);
+    for (const [name, number] of this.#tenants) {
+      if (here.has(name)) continue;
+      this.#tenants.delete(name);
+      this.#tenantIds.free(number);
+      return;
+    }
+  }
+
+  #text(source: string, place: number): Text {
+    const recent = this.#recent[place];
+    const key = recent?.source === source ? recent.key : keyOf(source);
+    let text = this.#texts.get(key);
+    if (text === undefined) {
+      const id = this.#owner.ids.take();
+      const frames = this.#child.session.loadText(id, source);
+      let size = TEXT_OVERHEAD;
+      for (const frame of frames) for (const piece of frame) size += piece.length;
+      const message = this.#child.outbox.send(frames, []);
+      const own = copyOf(source);
+      text = { key: typeof key === "string" ? own : key, id, source: own, size, message, unsent: 0 };
+      this.#textBytes += size;
+    } else {
+      // The map is in the order of use, the longest unused first.
+      this.#texts.delete(key);
+    }
+    this.#texts.set(text.key, text);
+    return text;
+  }
+
+  /** Its `start` needs them no more. */
+  #releaseTexts(run: Run): void {
+    for (const text of run.texts) text.unsent--;
+    run.texts = [];
+    this.#dropTexts();
+  }
+
+  #dropTexts(): void {
+    if (this.#textBytes <= TEXT_BYTES) return;
+    for (const text of this.#texts.values()) {
+      // A run on its way still names it. Runs that have begun keep what they need.
+      if (text.unsent > 0) continue;
+      this.#texts.delete(text.key);
+      this.#recent = [];
+      this.#textBytes -= text.size;
+      this.#forgetObject(text.id, text.message);
+      this.#owner.ids.free(text.id);
+      if (this.#textBytes <= TEXT_BYTES) return;
+    }
+  }
+
+  /** The message that brings it here, whether it has gone out or not. */
+  #bring(held: Held): Outgoing {
+    let message = this.#held.get(held);
+    if (message === undefined) {
+      message = this.#child.outbox.send(held.bring(this.#child.session), []);
+      this.#held.set(held, message);
+      held.holders.add(this);
+    }
+    return message;
+  }
+
+  /** `message` brought it. If the worker never got that, it hears nothing of the end either. */
+  #forgetObject(id: number, message: Outgoing): void {
+    const release = this.#child.session.release(id);
+    if (!this.#child.outbox.withdraw(message)) this.#child.outbox.send(release, [message]);
+  }
+
+  ready(): void {
+    const now = performance.now();
+    this.since = now;
+    for (const run of this.#runs.values()) run.startedAt = now;
+    this.#moved(this.#runs.values());
+  }
+
+  message(message: WorkMessage): void {
+    if (message.type === "leaving" || message.type === "worn-out") {
+      this.#isWornOut = message.type === "worn-out";
+      this.#leaves(this.#isWornOut ? Infinity : performance.now());
+      if (this.idle) this.end();
+      return;
+    }
+    const run = this.#runs.get(message.run)!;
+    // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
+    if (run.start?.sent !== true) throw new ProtocolError("unknown-run");
+    if (message.type === "call") {
+      run.called(message);
+      // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.
+      if (run.openCalls > run.request.limits.hostCalls) throw new ProtocolError("too-many-calls");
+      // Later, because it runs code of the service, which may call `run` or `close`.
+      if (run.unstarted.push(message) === 1) queueMicrotask(() => this.#startCalls(run));
+      return;
+    }
+    if (run.unstarted.length === 0) return this.#ended(run, message);
+    // The end came in one piece with calls, and these go first. What their functions ask of the pool waits for the end.
+    this.#owner.step(() => {
+      this.#startCalls(run);
+      this.#ended(run, message);
+    });
+  }
+
+  /**
+   * Calls the host functions for what has come and was not started yet, in its order. Also if the process is ending: the
+   * end of the run may have come from it all the same.
+   */
+  #startCalls(run: Run): void {
+    for (const call of run.unstarted) {
+      if (!run.settled) answerLater(run.link, call.call, call.fn, run.invoke(call));
+    }
+    run.unstarted.length = 0;
+  }
+
+  #ended(run: Run, message: Extract<WorkMessage, { readonly type: "ended" }>): void {
+    if (message.outcome.type !== "not-begun") run.end(message);
+    else if (run.cancelled) run.endUnstarted();
+    else {
+      this.#free(run);
+      return;
+    }
+    if (run.unsent === 0) return this.#free(run);
+    this.#moved([run]);
+  }
+
+  answer(run: Run, call: number, fn: number, answer: Answer): void {
+    this.#answering = run;
+    const frames = this.#encode(run, call, fn, answer);
+    this.#answering = undefined;
+    run.answered(call);
+    if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
+    const named = this.#named;
+    this.#named = undefined;
+    if (named === undefined) this.#sendAnswer(run, frames, [run.lastAnswer]);
+    else this.#bringAnswer(run, frames, named);
+  }
+
+  /** Apart from `answer`, which would make room for this closure at each call, also without shared bytes. */
+  #bringAnswer(run: Run, frames: Frame[], named: Set<Shared>): void {
+    this.#owner.step(() => {
+      const held = (run.sharedBytes ??= new Set());
+      for (const shared of named) held.add(shared);
+      this.#sendAnswer(run, frames, [run.lastAnswer, ...Array.from(named, (shared) => this.#bring(shared))]);
+    });
+  }
+
+  #sendAnswer(run: Run, frames: Frame[], after: (Outgoing | undefined)[]): void {
+    run.unsent++;
+    run.lastAnswer = this.#child.outbox.send(frames, after, () => {
+      run.unsent--;
+      if (run.settled && run.unsent === 0) this.#free(run);
+    });
+  }
+
+  /** For the answer to `#answering`. */
+  sharedBytesId(value: object): number | undefined {
+    const shared = sharedOf(value);
+    if (shared === undefined) return undefined;
+    shared.check(this.#owner);
+    const named = (this.#named ??= new Set());
+    // At once: reading the rest of the answer may run code of the service that releases it.
+    if (!named.has(shared) && !this.#answering!.sharedBytes?.has(shared)) shared.use();
+    named.add(shared);
+    return shared.id;
+  }
+
+  /** The answer goes nowhere. What the run had before stays. */
+  #dropNamed(run: Run): void {
+    const named = this.#named;
+    if (named === undefined) return;
+    this.#named = undefined;
+    for (const shared of named) if (!run.sharedBytes?.has(shared)) shared.unuse();
+  }
+
+  #encode(run: Run, call: number, fn: number, answer: Answer): ReturnType<Session["answer"]> {
+    try {
+      return this.#child.session.answer(run.id, call, answer);
+    } catch (error) {
+      this.#dropNamed(run);
+      run.answerCannotCross(fn, error);
+      return this.#child.session.answer(run.id, call, { type: "failed" });
+    }
+  }
+
+  /** Gives up the run's place. One that is not settled goes back to the queue. */
+  #free(run: Run): void {
+    this.#runs.delete(run.id);
+    this.#heapMiB -= heapOf(run);
+    if (this.idle) {
+      this.idleSince = performance.now();
+      this.isNew = false;
+    }
+    if (!run.settled) this.#owner.handBack(run);
+    this.#owner.freed(this, run);
+    if (this.idle && this.isLeaving) this.end();
+  }
+
+  ending(): void {
+    this.#isWornOut = false;
+    this.#leaves(performance.now());
+  }
+
+  /** Takes no more runs, and those it has may go on for some seconds after `since`. */
+  #leaves(since: number): void {
+    this.#leavingSince = Math.min(this.#leavingSince, since);
+    // One that was leaving already could go on with its runs. If it is ending, its place can go to the next run from now
+    // on. If it had no run, that was so before, and the pool looks once for nothing.
+    if (this.isLeaving) return this.#owner.moved();
+    this.#isLeaving = true;
+    this.#owner.leaving(this);
+  }
+
+  gone(reason: string): void {
+    for (const run of this.#runs.values()) {
+      if (!run.settled) {
+        if (this.#child.began) run.lose(this.#given === 1, reason);
+        else if (run.cancelled) run.endUnstarted();
+        else run.reject(this.#child.refusal(reason));
+      }
+      this.#free(run);
+    }
+    for (const { id } of this.#texts.values()) this.#owner.ids.free(id);
+    for (const held of this.#held.keys()) held.holders.delete(this);
+    this.#owner.gone(this);
+  }
+}
+
+/**
+ * V8 hashes a longer string by its length alone: a tenant with many modules of one length would make each search
+ * compare them all, on the event loop of the service. UTF-16, because UTF-8 makes different lone surrogates one.
+ */
+function keyOf(source: string): TextKey {
+  if (source.length <= MAX_KEY_UNITS) return source;
+  return BigInt(`0x${hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
+}
+
+/** Apart from the rest, so that the functions made here hold nothing but these. */
+function answerLater(link: Link, call: number, fn: number, value: Promise<unknown>): void {
+  void value.then(
+    (value) => link.run?.process!.answer(link.run, call, fn, { type: "value", value }),
+    (error) => link.run?.process!.answer(link.run, call, fn, link.run.failed(fn, error)),
+  );
+}

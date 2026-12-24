@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{Ended, Outcome, program, small};
-use isotape_core::{Limits, Outlet, Program, Snapshot};
+use isotape_core::{Limits, Lost, Outlet, Program};
 use isotape_protocol::Violation;
 
 #[derive(Debug, PartialEq)]
@@ -22,7 +22,7 @@ impl Outlet for Line {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         eprintln!("a program was lost");
         std::process::abort();
     }
@@ -71,7 +71,7 @@ fn pairs(round: usize) -> String {
 }
 
 /// Nobody is charged for what a program leaves in V8 when it is gone. So it adds up, and the process is
-/// replaced before that is much. Nobody is lost.
+/// replaced before that is much, also if no program comes any more. Nobody is lost.
 #[test]
 fn what_programs_leave_behind_wears_the_process_out() {
     let limits = || Limits {
@@ -86,16 +86,12 @@ fn what_programs_leave_behind_wears_the_process_out() {
         assert!(rounds < 5, "the process goes on");
         let said = run(program(&pairs(rounds)).limits(limits()));
         rounds += 1;
-        if said == [Said::WornOut, done()] {
+        if said == [done(), Said::WornOut] {
             break;
         }
         assert_eq!(said, [done()]);
-        // This runs a program too, but has nobody to tell.
-        Snapshot::build("1").unwrap();
     }
     assert!(rounds > 1, "one program alone does not do it");
-    assert_eq!(
-        run(program("export default 1")),
-        [Said::Ended(Outcome::NotBegun)]
-    );
+    // One may have been on its way, or have waited for the heap of the last one. It begins, and nothing is said twice.
+    assert_eq!(run(program("export default 1")), [done()]);
 }

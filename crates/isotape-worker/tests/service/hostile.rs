@@ -1,6 +1,6 @@
 //! One hostile program and what is beside it or comes after it.
 
-use super::{Ended, Job, Outcome, Service, string};
+use super::{End, Ended, Job, Message, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 pub const NEXT: &str = "
@@ -22,26 +22,56 @@ pub fn hostile(wall_ms: u32, source: &str) -> Ended {
 pub fn hostile_job(job: &Job) -> Ended {
     let mut service = Service::new();
     let first = service.run(job);
-    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
-    service.close().assert_quiet();
+    let next = service.run(&Job::script(NEXT));
+    let end = service.close();
+    let value = match &next.outcome {
+        Outcome::Ok(value) => show(value),
+        _ => String::new(),
+    };
+    assert_eq!(
+        value,
+        NEXT_RESULT,
+        "after {:?} with {}, which ended as {:?}: {next:?} {end:?}",
+        job.code,
+        show(&job.input),
+        first.outcome
+    );
+    end.assert_quiet();
     first
 }
 
+/// Why the process ends, from the list in docs/protocol.md.
+pub const OUT_OF_MEMORY: &[&str] = &["out-of-memory: "];
+pub const ARRAY_TOO_LONG: &[&str] = &["array-too-long: "];
+pub const STACK_FULL: &[&str] = &["stack-full: "];
+pub const DID_NOT_STOP: &[&str] = &["did-not-stop: "];
+/// For a program that is told to stop at its heap limit and goes on filling the heap, in a function of
+/// V8's own. It depends on the machine what is over first: the memory, or its time to stop.
+pub const FULL_OR_LATE: &[&str] = &["out-of-memory: ", "did-not-stop: "];
+
+#[track_caller]
+pub fn assert_lost(end: &End, code: i32, whys: &[&str]) {
+    let said = whys.iter().find(|why| end.said.contains(**why));
+    end.assert_said(code, said.unwrap_or(&whys[0]));
+}
+
 /// The limit holds, but V8 cannot stop `source`: the process has to go. The run beside it still
-/// finishes, and the next one is handed back.
-pub fn lost(wall_ms: u32, source: &str) -> Ended {
-    lost_job(&Job {
+/// finishes, and the next one is handed back. The process says one of `whys`.
+pub fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
+    let job = Job {
         wall_ms,
         ..Job::script(source)
-    })
+    };
+    lost_job(&job, whys)
 }
 
-pub fn lost_job(job: &Job) -> Ended {
-    lost_beside(&[128], job)
+/// The same for `job`.
+pub fn lost_job(job: &Job, whys: &[&str]) -> Ended {
+    lost_beside(&[128], job, whys)
 }
 
-/// Beside it is a run for each of `heaps`, with a heap of that many MiB.
-pub fn lost_beside(heaps: &[u32], job: &Job) -> Ended {
+/// The same beside a run for each of `heaps`, with a heap of that many MiB.
+pub fn lost_beside(heaps: &[u32], job: &Job, whys: &[&str]) -> Ended {
     let mut service = Service::new();
     let mut beside = Vec::new();
     for &heap_mib in heaps {
@@ -53,18 +83,19 @@ pub fn lost_beside(heaps: &[u32], job: &Job) -> Ended {
         beside.push((run, service.call_of(run)));
     }
     let first = service.start(job);
-    service.leaving_with(first);
     let first = service.end_of(first);
-    let next = service.run(&Job::script(NEXT));
-    assert_eq!(next.outcome, Outcome::NotBegun);
+    // On a busy machine the end may come before the worker knows that the program is lost. A run waits
+    // until it does, and is handed back only after the word that the process leaves.
+    let next = service.start(&Job::script(NEXT));
+    let leaving = service.next();
+    assert!(matches!(leaving, Message::Leaving), "{leaving:?}");
+    assert_eq!(service.end_of(next).outcome, Outcome::NotBegun);
     for (run, call) in beside {
         service.answer(&call, &string("waited"));
         service
             .end_of(run)
             .assert_value(r#"["waited","undefined"]"#);
     }
-    service
-        .close()
-        .assert_said(0, "a program did not stop when told, or V8 could not go on");
+    assert_lost(&service.close(), 0, whys);
     first
 }

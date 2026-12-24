@@ -4,6 +4,7 @@ mod service;
 
 use std::process::Command;
 
+use isotape_protocol::Kind;
 use service::{Job, LONG, Message, Model, Outcome, START, Service, command, string};
 
 fn number(number: u32) -> Model {
@@ -145,6 +146,124 @@ fn calls_over_the_limit_wait_and_keep_their_order_and_their_arguments() {
     let all: Vec<String> = (0..50).map(|i| i.to_string()).collect();
     let ended = service.end_of(run);
     ended.assert_value(&format!("{:?}", all.join(",")));
+}
+
+/// Small calls go out together and large ones alone. Together the small ones are more than one frame.
+#[test]
+fn calls_made_together_keep_their_order_whatever_their_size() {
+    const SIZES: [usize; 7] = [0, 3000, 4090, 4096, 5000, 100_000, 1];
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        host_calls: 200,
+        ..Job::new(&format!(
+            "export default async (_, {{ ask }}) => {{
+               const sizes = {SIZES:?};
+               const calls = [];
+               for (let i = 0; i < 100; i++) calls.push(ask('x'.repeat(sizes[i % sizes.length])));
+               for (let i = 0; i < 100; i++) calls.push(ask('y'.repeat(3000)));
+               return (await Promise.all(calls)).every((answer, i) => answer === i);
+             }}"
+        ))
+    });
+    let calls: Vec<_> = (0..200).map(|_| service.call_of(run)).collect();
+    for (i, call) in calls.iter().enumerate() {
+        assert_eq!(call.call, i as u32 + 1);
+        let argument = match i {
+            0..100 => "x".repeat(SIZES[i % SIZES.len()]),
+            _ => "y".repeat(3000),
+        };
+        assert!(call.value == string(&argument), "the argument of {i}");
+    }
+    service.at_once(|service| {
+        for (i, call) in calls.iter().enumerate() {
+            service.answer(call, &number(i as u32));
+        }
+    });
+    service.end_of(run).assert_value("true");
+    service.close().assert_quiet();
+}
+
+/// A program may compute for long after its calls. Nothing it called may wait for that, nor what
+/// another program called. The worker makes no difference here between programs of one tenant and of two.
+#[test]
+fn calls_go_out_while_programs_go_on() {
+    for goes_on in ["while (true) {}", "while (true) await 0"] {
+        let mut service = Service::new();
+        let start = |service: &mut Service, first: &str| {
+            service.start(&Job {
+                host: &["ask"],
+                ..Job::new(&format!(
+                    "export default async (_, {{ ask }}) => {{
+                       {first}
+                       ask(3); ask(4); ask(5);
+                       {goes_on}
+                     }}"
+                ))
+            })
+        };
+        let hears = |service: &mut Service, run, values: &[u32]| {
+            values.iter().for_each(|&value| {
+                assert_eq!(service.call_of(run).value, number(value));
+            });
+        };
+        let waits = start(&mut service, "await Promise.all([ask(1), ask(2)]);");
+        let calls = [(); 2].map(|()| service.call_of(waits));
+        // Whoever sends the calls of this one has looked at the first one before.
+        let other = start(&mut service, "");
+        hears(&mut service, other, &[3, 4, 5]);
+        for call in &calls {
+            service.answer(call, &number(0));
+        }
+        // So that must work more than once for a run, and beside one that never waits.
+        hears(&mut service, waits, &[3, 4, 5]);
+        for run in [other, waits] {
+            service.cancel(run);
+            assert_eq!(service.end_of(run).outcome, Outcome::Cancelled);
+        }
+        assert_next_works(service);
+    }
+}
+
+/// Answers for several runs come in one write, some for a run that is stopped just before.
+#[test]
+fn answers_that_come_together_reach_their_runs() {
+    let mut service = Service::new();
+    let job = Job {
+        host: &["ask"],
+        ..Job::new("export default (_, { ask }) => Promise.all([ask(), ask(), ask()])")
+    };
+    let runs = [(); 3].map(|()| service.start(&job));
+    let looping = service.start(&Job {
+        host: &["ask"],
+        ..Job::new("export default (_, { ask }) => { ask('x'.repeat(5000)); ask('x'.repeat(5000)); while (true) {} }")
+    });
+    let lost = [(); 2].map(|()| service.call_of(looping));
+    let calls = runs.map(|run| [(); 3].map(|()| service.call_of(run)));
+    for calls in &calls {
+        assert_eq!([0, 1, 2].map(|i| calls[i].call), [1, 2, 3]);
+    }
+    service.at_once(|service| {
+        service.cancel(looping);
+        for call in &lost {
+            service.answer(call, &number(0));
+        }
+        for i in 0..3 {
+            for (run, calls) in calls.iter().enumerate() {
+                service.answer(&calls[i], &number((run * 10 + i) as u32));
+            }
+        }
+    });
+    for (run, id) in runs.into_iter().enumerate() {
+        let [a, b, c] = [0, 1, 2].map(|i| run * 10 + i);
+        let ended = service.end_of(id);
+        ended.assert_value(&format!("[{a},{b},{c}]"));
+    }
+    assert!(matches!(
+        service.end_of(looping).outcome,
+        Outcome::Cancelled
+    ));
+    assert_next_works(service);
 }
 
 /// The arguments in flight share `valueBytes`, so that no more waits in the service.
@@ -352,7 +471,7 @@ fn timers_and_answers_do_not_hold_up_each_other() {
             "export default (_, { ask }) => new Promise((done) => {
                let turns = 0, answers = 0;
                const look = () => { if (turns > 20 && answers > 20) done('both') };
-               isotape.startTimer(() => { turns++; look() }, 0, true);
+               setInterval(() => { turns++; look() }, 0);
                const again = () => ask().then(() => { answers++; look(); again() });
                again(); again();
              })",
@@ -391,7 +510,7 @@ fn answers_that_come_early_wait_for_the_program() {
         ..Job::new(
             "export default (_, { ask }) => {
                const calls = [ask(1), ask(2), ask(3)];
-               return calls[0].then(() => new Promise((done) => isotape.startTimer(done, 1)))
+               return calls[0].then(() => new Promise((done) => setTimeout(done, 1)))
                  .then(() => Promise.all(calls)).then((all) => all.join());
              }",
         )
@@ -412,7 +531,12 @@ fn cancel_stops_a_program_wherever_it_is() {
         "ask(); while (true) {}",
         "ask(); while (true) try { while (true) {} } catch {}",
         "ask(); while (true) await 0",
-        "ask(); return new Promise(() => isotape.startTimer(() => {}, 1e8))",
+        "ask(); return new Promise(() => setTimeout(() => {}, 1e8))",
+        // The cancel comes while a timer is called, or between two of them.
+        "setInterval(() => {}, 0); ask(); return new Promise(() => {})",
+        "for (let i = 0; i < 9999; i++) setInterval(() => {}, 0); ask(); return new Promise(() => {})",
+        "setTimeout(() => { ask(); while (true) try { while (true) {} } catch {} }, 0); return new Promise(() => {})",
+        "setTimeout(() => { ask(); while (true) console.log() }, 0); return new Promise(() => {})",
     ] {
         let mut service = Service::new();
         let run = service.start(&Job {
@@ -573,8 +697,7 @@ fn a_wrong_message_ends_the_process_with_the_name_of_the_error() {
             service.send(6, 5, &[0]);
         }),
         ("run-in-use", |service| {
-            let text =
-                service.text("export default new Promise((d) => isotape.startTimer(d, 1e8))");
+            let text = service.text("export default new Promise((d) => setTimeout(d, 1e8))");
             let body = service.start_body(text, &Job::default());
             service.send(START, 7, &body);
             service.send(START, 7, &body);
@@ -619,7 +742,7 @@ fn a_wrong_message_ends_the_process_with_the_name_of_the_error() {
             for _ in 0..2 {
                 service.start(&Job {
                     heap_mib: 2048,
-                    ..Job::new("export default new Promise((d) => isotape.startTimer(d, 1e8))")
+                    ..Job::new("export default new Promise((d) => setTimeout(d, 1e8))")
                 });
             }
         }),
@@ -641,17 +764,6 @@ fn a_service_of_another_release_is_refused() {
         let mut service = Service::silent(command());
         service.send(kind, 0, body);
         service.end().assert_said(1, name);
-    }
-}
-
-/// Each is a loud error until it works.
-#[test]
-fn what_does_not_work_yet_says_so() {
-    for (kind, name) in [(5, "prepare"), (7, "bytes"), (8, "environment")] {
-        let mut service = Service::new();
-        service.send(kind, 1, &[0; 10]);
-        let why = format!("not-supported: this version cannot take the message `{name}`");
-        service.end().assert_said(1, &why);
     }
 }
 
@@ -682,19 +794,21 @@ fn a_pipe_that_ends_in_the_middle_of_a_message_is_an_error() {
 /// `malloc` ends the process without a word when it is asked for 2 GiB at once.
 #[test]
 fn a_message_too_large_for_malloc_is_refused_by_name() {
-    let mut service = Service::new();
     let total: u32 = (2032 << 20) + 1;
-    // The first of many frames: kind, length, id, total.
-    let mut frame = [2, 0, 1, 0, 1, 0, 0, 0].to_vec();
-    frame.extend(total.to_le_bytes());
-    frame.push(0);
-    service.write(&frame);
-    service.close().assert_said(1, "too-large");
+    for kind in [Kind::Text, Kind::Bytes] {
+        let mut service = Service::new();
+        // The first of many frames: kind, length, id, total.
+        let mut frame = [kind as u8, 0, 1, 0, 1, 0, 0, 0].to_vec();
+        frame.extend(total.to_le_bytes());
+        frame.push(0);
+        service.write(&frame);
+        service.close().assert_said(1, "too-large");
+    }
 }
 
 /// The system refuses the filter: here another filter does, in a container it may be its rules.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn without_the_lock_nothing_runs() {
     use std::os::unix::process::CommandExt;
 
@@ -712,12 +826,52 @@ fn without_the_lock_nothing_runs() {
     }
 }
 
+/// macOS takes no second sandbox: here the first one allows everything, in an app it has rules.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn without_the_lock_nothing_runs() {
+    let workers: &[&str] = &[
+        env!("CARGO_BIN_EXE_isotape-worker"),
+        // It goes on only where isotape has no sandbox at all.
+        #[cfg(feature = "unlocked-for-tests")]
+        env!("CARGO_BIN_EXE_isotape-worker-unlocked"),
+    ];
+    for worker in workers {
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.args(["-p", "(version 1)(allow default)", worker, "serve"]);
+        assert_refuses(command);
+    }
+}
+
 /// The worker as it is shipped, where isotape has no sandbox yet. The other tests here run in
 /// `isotape-worker-unlocked`.
 #[test]
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 fn without_the_lock_nothing_runs() {
     assert_refuses(service::command_for(env!("CARGO_BIN_EXE_isotape-worker")));
+}
+
+/// The zone of the machine is none of a program's business, and the lock hides its file.
+#[test]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+fn programs_see_utc() {
+    let mut command = service::command();
+    command.env("TZ", "America/New_York");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let zone = "export default [new Date(0).getTimezoneOffset(), new Date(0).getHours(),
+         Intl.DateTimeFormat().resolvedOptions().timeZone].join(' ')";
+    // The second one asks a process that has looked for the zone already.
+    for _ in 0..2 {
+        service.run(&Job::new(zone)).assert_value("\"0 0 UTC\"");
+    }
+    service.close().assert_quiet();
 }
 
 fn assert_refuses(command: Command) {
@@ -729,10 +883,109 @@ fn assert_refuses(command: Command) {
         panic!("it went on without the lock");
     };
     assert!(why.starts_with("the sandbox for the worker process is not available"));
-    service.end().assert_said(1, &why);
+    let mut end = service.end();
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // The library of macOS that sets the sandbox up has a line of its own.
+        let theirs = "sandbox initialization failed: Operation not permitted\n";
+        end.said = end.said.strip_prefix(theirs).unwrap().into();
+    }
+    end.assert_said(1, &why);
 }
 
+/// V8 asks for the number of processors when two of its threads first want the same mutex, and the C library
+/// looks for it in files, which the lock forbids. That is likely when V8's threads wake up after a while with
+/// nothing to do, but not certain: on glibc 2.28 about half of the workers here asked.
+#[test]
+fn a_worker_that_looks_for_the_number_of_processors_goes_on() {
+    std::thread::scope(|threads| {
+        for _ in 0..16 {
+            threads.spawn(|| {
+                let mut service = Service::new();
+                let waits = Job {
+                    wall_ms: 1000,
+                    ..Job::new("setTimeout(() => {}, 1e6); await new Promise(() => {})")
+                };
+                service.run(&waits).assert_limit("wall");
+                service
+                    .run(&Job::new(
+                        "const kept = [];
+                         for (let i = 0; i < 1000; i++) kept.push({ text: 'x'.repeat(100) });
+                         export default new Uint8Array(1 << 20).length",
+                    ))
+                    .assert_value("1048576");
+                service.close().assert_quiet();
+            });
+        }
+    });
+}
+
+/// The lock reports a forbidden call by SIGSYS. Whoever starts the service may have blocked it.
+#[test]
 #[cfg(target_os = "linux")]
+fn a_blocked_signal_does_not_hide_a_forbidden_call() {
+    use std::os::unix::process::CommandExt;
+
+    fn block() -> std::io::Result<()> {
+        // SAFETY: both calls get a set that lives as long as they run, and the first one fills it.
+        unsafe {
+            let mut signals = std::mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGSYS);
+            libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+        }
+        Ok(())
+    }
+    let mut command = command();
+    // SAFETY: between fork and exec this makes a system call and touches only its own stack.
+    unsafe { command.pre_exec(block) };
+    let mut service = Service::with(command);
+    service.run(&Job::new("export default 1")).assert_value("1");
+    let mut threads = 0;
+    for thread in std::fs::read_dir(format!("/proc/{}/task", service.id())).unwrap() {
+        assert_unblocks_sigsys(&thread.unwrap().path().join("status"));
+        threads += 1;
+    }
+    assert!(
+        threads > 2,
+        "V8's threads and that of the run are among them"
+    );
+    service.close().assert_quiet();
+}
+
+/// V8 does not wait for its threads to be ready, so one may still be starting. It blocks the signal for a
+/// moment then, three times: the C library starts a thread with all signals blocked, V8's allocator
+/// blocks them all while it holds its lock, and the kernel blocks SIGSYS while our handler answers a call.
+/// So this waits for the thread itself. If it sleeps with SIGSYS alone blocked, it will stay so.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn assert_unblocks_sigsys(status: &std::path::Path) {
+    const SIGSYS_BIT: u64 = 1 << (libc::SIGSYS - 1);
+    let mut asleep_since = None;
+    loop {
+        let status = std::fs::read_to_string(status).unwrap();
+        let value = |key| {
+            let mut lines = status.lines();
+            lines
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap()
+                .trim()
+        };
+        let blocked = u64::from_str_radix(value("SigBlk:"), 16).unwrap();
+        if blocked & SIGSYS_BIT == 0 {
+            return;
+        }
+        // The kernel writes these lines one after another, and the thread may wake up between them. If this
+        // number is the same in two texts, it has slept from one to the other.
+        let sleeps = value("voluntary_ctxt_switches:").to_owned();
+        let is_asleep = value("State:").starts_with('S') && blocked == SIGSYS_BIT;
+        let asleep = is_asleep.then_some(sleeps);
+        assert!(asleep.is_none() || asleep != asleep_since, "{status}");
+        asleep_since = asleep;
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn refuse_seccomp() -> std::io::Result<()> {
     const fn step(code: u32, jump: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter {
@@ -770,4 +1023,40 @@ fn refuse_seccomp() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Such a process is there before its tenant. Whenever that comes, its runs find what they always find.
+#[test]
+fn a_process_started_ahead_takes_runs_at_once() {
+    for round in 0..5 {
+        let mut command = service::command();
+        command.arg("--ahead");
+        // The runs are in the pipe before the worker is up, or come while it warms up.
+        let mut service = Service::with(command);
+        if round % 2 == 1 {
+            assert!(matches!(service.next(), Message::Hello));
+        }
+        // All that the runs of one process may claim, so nothing is left for the warming up.
+        let job = Job {
+            heap_mib: 1744,
+            ..Job::new("export default typeof globalThis.kept + (globalThis.kept = 1)")
+        };
+        let runs = [service.start(&job), service.start(&job)];
+        if round % 2 == 0 {
+            assert!(matches!(service.next(), Message::Hello));
+        }
+        for run in runs {
+            service.end_of(run).assert_value("\"undefined1\"");
+        }
+        service.close().assert_quiet();
+    }
+}
+
+#[test]
+fn an_option_nobody_knows_starts_nothing() {
+    for options in [&["--later"][..], &["--ahead", "--shared-process"]] {
+        let output = service::command().args(options).output().unwrap();
+        assert!(!output.status.success(), "{options:?}");
+        assert!(output.stdout.is_empty(), "{options:?}");
+    }
 }

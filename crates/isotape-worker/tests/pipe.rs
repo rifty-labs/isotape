@@ -5,14 +5,14 @@ mod service;
 
 use isotape_protocol::frames;
 use service::run_end::model::{Random, cases, encode_into};
-use service::{ANSWER, CANCEL, Job, RELEASE, START, Service, TEXT, put_string, put_varint};
+use service::{ANSWER, BYTES, CANCEL, Job, RELEASE, START, Service, TEXT, put_string, put_varint};
 
 const PROGRAMS: [&str; 5] = [
     "export default 1",
     "export default async (input, { ask }) => [input, await ask(input)]",
     "export default async (_, { ask }) => { await ask(1).catch(() => 0); return ask([2]) }",
     "import { x } from 'm'; export default (await import('m')).x + x",
-    "export default new Promise((done) => isotape.startTimer(done, 1))",
+    "export default new Promise((done) => setTimeout(done, 1))",
 ];
 
 #[test]
@@ -67,7 +67,6 @@ fn damaged_bytes_end_the_process_with_a_word_or_not_at_all() {
             end.assert_said(1, "");
             let named = [
                 "The other side broke the protocol (",
-                "not-supported: ",
                 "a run could not start: ",
             ];
             let is_named = named.iter().any(|name| end.said.contains(name));
@@ -89,7 +88,7 @@ fn session(service: &mut Service, random: &mut Random) -> Vec<(u16, u32, Vec<u8>
     let mut messages = Vec::new();
     for turn in 0..=random.below(10) as u32 {
         let mut body = Vec::new();
-        match random.below(8) {
+        match random.below(10) {
             0..3 => {
                 let job = Job {
                     host: &["ask"],
@@ -121,6 +120,19 @@ fn session(service: &mut Service, random: &mut Random) -> Vec<(u16, u32, Vec<u8>
                 messages.push((ANSWER, 1 + random.below(2) as u32, body));
             }
             6 => messages.push((CANCEL, 1 + random.below(12) as u32, body)),
+            7..9 => {
+                // Some never came, and some are there no more when the run reads its input.
+                let id = 2000 + turn;
+                messages.push((BYTES, id, vec![7; random.pick(&[0, 9, 70_000])]));
+                let ids = [id, if random.below(8) == 0 { 999 } else { id }];
+                let job = Job {
+                    shared_bytes: &ids,
+                    heap_mib: 16,
+                    ..Job::default()
+                };
+                messages.push((START, 100 + turn, service.start_body(text, &job)));
+                messages.push((RELEASE, id, Vec::new()));
+            }
             _ => {
                 put_string(&mut body, "export default 2");
                 messages.push((TEXT, 1000 + turn, body));

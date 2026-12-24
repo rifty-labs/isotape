@@ -7,34 +7,44 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::Side;
-use crate::scenarios::Scenario;
+use crate::scenarios::{Program, Scenario};
 use crate::sys::SharedBytes;
 
 pub struct Bare {
     limits: isotape_core::Limits,
-    operations: Vec<String>,
+    has_clock: bool,
     snapshot: Option<&'static [u8]>,
 }
 
-/// For the operations, which V8 calls without a pointer to `Bare`.
+/// For [`now`], which V8 calls without a pointer to `Bare`.
 static STARTED: OnceLock<Instant> = OnceLock::new();
-static SHARED: OnceLock<SharedBytes> = OnceLock::new();
+static SHARED: OnceLock<Vec<SharedBytes>> = OnceLock::new();
 
 impl Side for Bare {
     const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
 
-    type Program = String;
+    type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
         Self::with_flags(scenario, Self::FLAGS)
     }
 
-    fn program(&self, _: &Scenario, source: &str) -> String {
-        assert!(source.is_ascii(), "the baseline knows one kind of string");
-        source.into()
+    fn program(&self, _: &Scenario, program: &Program) -> Program {
+        assert!(
+            program.source.is_ascii(),
+            "the baseline knows one kind of string"
+        );
+        program.clone()
     }
 
-    fn run(&mut self, source: &String) -> Option<String> {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+        (self.run_to_its_end(program).0, None)
+    }
+}
+
+impl Bare {
+    /// The result, and the moment it was there. The isolate went after that.
+    fn run_to_its_end(&self, program: &Program) -> (Option<String>, Instant) {
         let mut params = v8::CreateParams::default()
             .set_max_young_generation_size_in_bytes(self.limits.young_heap_bytes())
             .set_max_old_generation_size_in_bytes(self.limits.old_heap_bytes());
@@ -45,13 +55,13 @@ impl Side for Bare {
         v8::scope!(let scope, &mut isolate);
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
-        if !self.operations.is_empty() {
-            install(scope, &self.operations);
+        if self.has_clock {
+            install_clock(scope);
         }
 
         // ASCII needs no decoding, neither here nor in isotape.
         let text = v8::NewStringType::Normal;
-        let source = v8::String::new_from_one_byte(scope, source.as_bytes(), text)
+        let source = v8::String::new_from_one_byte(scope, program.source.as_bytes(), text)
             .expect("the source fits a string");
         let name = v8::String::new(scope, "main.js").expect("a short string");
         let origin = v8::ScriptOrigin::new(
@@ -80,14 +90,44 @@ impl Side for Bare {
         );
         let exports = module.get_module_namespace().cast::<v8::Object>();
         let key = v8::String::new(scope, "default").expect("a short string");
-        let result = exports
+        let mut result = exports
             .get(scope, key.into())
             .expect("reading an export runs no code");
+        if let Some(shared) = SHARED.get() {
+            let arrays = map_all(scope, &shared[..program.shared as usize]);
+            let function = result.cast::<v8::Function>();
+            let this = v8::undefined(scope).into();
+            result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
+        }
         if result.is_undefined() {
-            return None;
+            return (None, Instant::now());
         }
         assert!(result.is_string(), "a program gives JSON or nothing");
-        Some(result.to_rust_string_lossy(scope))
+        let result = result.to_rust_string_lossy(scope);
+        (Some(result), Instant::now())
+    }
+}
+
+/// The baseline for isotape as a service sees it. The service has its result before the isolate is taken
+/// down, so here the time ends there, too.
+pub struct UntilResult(Bare);
+
+impl Side for UntilResult {
+    const FLAGS: &'static [&'static str] = Bare::FLAGS;
+
+    type Program = Program;
+
+    fn start(scenario: &Scenario) -> Self {
+        Self(Bare::start(scenario))
+    }
+
+    fn program(&self, scenario: &Scenario, program: &Program) -> Program {
+        self.0.program(scenario, program)
+    }
+
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+        let (result, ended) = self.0.run_to_its_end(program);
+        (result, Some(ended))
     }
 }
 
@@ -100,18 +140,18 @@ impl Side for DefaultFlags {
     /// Without this flag V8 then corrupts memory, see [`isotape_core::V8_FLAGS`].
     const FLAGS: &'static [&'static str] = &["--no-extensible-ro-snapshot"];
 
-    type Program = String;
+    type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
         Self(Bare::with_flags(scenario, Self::FLAGS))
     }
 
-    fn program(&self, scenario: &Scenario, source: &str) -> String {
-        self.0.program(scenario, source)
+    fn program(&self, scenario: &Scenario, program: &Program) -> Program {
+        self.0.program(scenario, program)
     }
 
-    fn run(&mut self, source: &String) -> Option<String> {
-        self.0.run(source)
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
+        self.0.run(program)
     }
 }
 
@@ -119,19 +159,19 @@ impl Bare {
     fn with_flags(scenario: &Scenario, flags: &[&str]) -> Self {
         isotape_core::set_up_v8(flags);
         STARTED.get_or_init(Instant::now);
-        if let Some(shared) = &scenario.shared_bytes {
-            SHARED.get_or_init(|| SharedBytes::new(&vec![1; shared.len]));
+        if scenario.shared_bytes.is_some() {
+            SHARED.get_or_init(|| scenario.each_shared(SharedBytes::new));
         }
         assert!(
-            scenario.snapshot.is_none() || scenario.operations.is_empty(),
-            "the baseline cannot put operations into a snapshot yet"
+            scenario.snapshot.is_none() || !scenario.has_clock,
+            "the baseline cannot put functions into a snapshot yet"
         );
         Self {
             limits: isotape_core::Limits {
                 heap_bytes: scenario.heap_bytes,
                 ..Default::default()
             },
-            operations: scenario.operations.clone(),
+            has_clock: scenario.has_clock,
             snapshot: scenario.snapshot.as_deref().map(build_snapshot),
         }
     }
@@ -155,21 +195,14 @@ fn build_snapshot(source: &str) -> &'static [u8] {
     Vec::leak(blob.to_vec())
 }
 
-fn install(scope: &mut v8::PinScope<'_, '_>, operations: &[String]) {
-    let object = v8::Object::new(scope);
-    for name in operations {
-        let function = match name.as_str() {
-            "now" => v8::Function::new(scope, now),
-            "sharedBytes" => v8::Function::new(scope, shared_bytes),
-            _ => panic!("the baseline has no operation {name}"),
-        }
-        .expect("V8 makes a function");
-        let key = v8::String::new(scope, name).expect("a short string");
-        object.set(scope, key.into(), function.into());
-    }
-    let key = v8::String::new(scope, "isotape").expect("a short string");
+fn install_clock(scope: &mut v8::PinScope<'_, '_>) {
+    let performance = v8::Object::new(scope);
+    let now = v8::Function::new(scope, now).expect("V8 makes a function");
+    let key = v8::String::new(scope, "now").expect("a short string");
+    performance.set(scope, key.into(), now.into());
+    let key = v8::String::new(scope, "performance").expect("a short string");
     let global = scope.get_current_context().global(scope);
-    global.set(scope, key.into(), object.into());
+    global.set(scope, key.into(), performance.into());
 }
 
 fn now(
@@ -181,20 +214,28 @@ fn now(
     result.set_double(started.elapsed().as_secs_f64() * 1000.0);
 }
 
-/// All names stand for the same bytes, so the name is not looked at. Finding bytes by name is
-/// a service of isotape and counts as its overhead.
-fn shared_bytes(
-    scope: &mut v8::PinScope<'_, '_>,
-    _: v8::FunctionCallbackArguments,
-    mut result: v8::ReturnValue,
-) {
+fn map_all<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    shared: &[SharedBytes],
+) -> v8::Local<'s, v8::Array> {
+    let arrays = v8::Array::new(scope, 0);
+    for (index, bytes) in shared.iter().enumerate() {
+        let array = map(scope, bytes);
+        arrays.set_index(scope, index as u32, array.into());
+    }
+    arrays
+}
+
+fn map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    shared: &SharedBytes,
+) -> v8::Local<'s, v8::Uint8Array> {
     unsafe extern "C" fn unmap(start: *mut c_void, len: usize, _: *mut c_void) {
         // SAFETY: V8 calls this once, when no buffer uses the mapping any more, with the
         // address and length it was given below.
         unsafe { libc::munmap(start, len) };
     }
 
-    let shared = SHARED.get().expect("set at the start");
     let (start, len) = (shared.map(), shared.len());
     // SAFETY: the mapping is `len` bytes, readable, writable and used by nothing else. The
     // bytes behind it live as long as the process.
@@ -202,8 +243,7 @@ fn shared_bytes(
         v8::ArrayBuffer::new_backing_store_from_ptr(start, len, unmap, std::ptr::null_mut())
     };
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.make_shared());
-    let array = v8::Uint8Array::new(scope, buffer, 0, len).expect("the array covers the buffer");
-    result.set(array.into());
+    v8::Uint8Array::new(scope, buffer, 0, len).expect("the array covers the buffer")
 }
 
 #[cfg(test)]
@@ -216,9 +256,12 @@ mod tests {
     static SIDE: LazyLock<Mutex<Bare>> =
         LazyLock::new(|| Mutex::new(Bare::start(&crate::scenarios::all()[0])));
 
-    fn run(source: &str) -> Option<String> {
+    fn run(source: &str) {
         let mut side = SIDE.lock().unwrap_or_else(PoisonError::into_inner);
-        side.run(&source.into())
+        side.run(&Program {
+            source: source.into(),
+            ..crate::scenarios::all()[0].program.clone()
+        });
     }
 
     #[test]

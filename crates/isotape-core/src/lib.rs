@@ -11,7 +11,7 @@
 //! ```
 //! use std::sync::mpsc;
 //!
-//! use isotape_core::{Outlet, Program};
+//! use isotape_core::{Lost, Outlet, Program};
 //! use isotape_protocol::Violation;
 //!
 //! struct End(mpsc::Sender<Vec<u8>>);
@@ -20,8 +20,11 @@
 //!     fn call(&self, _: u32, _: &mut Vec<u8>) {
 //!         unreachable!("the program has no host functions");
 //!     }
-//!     fn leaving(&self) {
-//!         eprintln!("a program does not stop: this process has to end soon");
+//!     fn leaving(&self, why: Lost) {
+//!         eprintln!("this process has to end soon: {}", why.reason());
+//!     }
+//!     fn worn_out(&self) {
+//!         eprintln!("the next programs need a new process");
 //!     }
 //!     fn ended(&self, body: Vec<u8>) {
 //!         self.0.send(body).expect("somebody waits");
@@ -40,6 +43,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`prepare`] runs a [`Setup`], trusted code, once and stores the state it leaves, in a process of its
+//! own. Programs start from it as a [`Snapshot`], each with a copy of its own.
+//!
 //! # What a program is
 //!
 //! An ES module. It may import the modules it was given, by their exact names, with `import` or
@@ -49,45 +55,69 @@
 //!
 //! # What a program finds
 //!
-//! The JavaScript language with `WebAssembly`, and an object `isotape`
-//! with functions to build a friendlier environment from. There is no `console` and no
-//! `setTimeout` yet. The functions never convert an argument. One of the wrong type throws a
-//! `TypeError`; only `repeat` counts as `false` then, and `id` as unknown.
+//! The JavaScript language with `WebAssembly`, and what "What a program finds" in `docs/api.md`
+//! lists: `console`, timers, `queueMicrotask`, `performance`, `crypto.getRandomValues`, `TextEncoder`,
+//! `TextDecoder`, and `isotape` with `write`, `onUnhandledRejection` and `onMissingImport`. The time
+//! zone and the locale are those of the process.
 //!
 //! WebAssembly is compiled on the program's thread. A program can make 256 modules and 16,384 instances and
-//! define about 26,000 types or 1,008 tags, and gets a `RangeError` for one more. Attempts that fail count too. `WebAssembly.promising` and `Suspending`
-//! throw: we cannot suspend it yet. V8 keeps types until the process ends, see [`Outlet::worn_out`].
+//! define about 26,000 types or 1,008 tags, and gets a `RangeError` for one more. Attempts that fail count too.
+//! `WebAssembly.promising` and `Suspending` throw: we cannot suspend it yet. V8 keeps types until the process
+//! ends, see [`Outlet::worn_out`].
 //!
-//! | Function | What it does |
-//! |---|---|
-//! | `write(stream, data)` | Appends a string (as UTF-8) or a `Uint8Array` to stdout, `stream` 1, or stderr, 2. Beyond [`Limits::output_bytes`] it is dropped |
-//! | `now()` | Milliseconds since the program started; never goes back |
-//! | `timeOrigin()` | When the program started, in milliseconds since 1970 |
-//! | `fillRandom(bytes)` | Fills a `Uint8Array` with random bytes fit for secrets |
-//! | `startTimer(callback, ms, repeat)` | Calls `callback` once after `ms` milliseconds, 0 to 2147483647, or again and again if `repeat` is `true`. Returns an id |
-//! | `clearTimer(id)` | Stops a timer. Does nothing for an unknown id |
-//! | `sharedBytes(name)` | The [`SharedBytes`] of that name as a `Uint8Array`, the same one every time, or `undefined` |
+//! ```
+//! # use std::sync::mpsc;
+//! # use isotape_core::{Lost, Outlet, Program};
+//! # struct End(mpsc::Sender<Vec<u8>>);
+//! # impl Outlet for End {
+//! #     fn call(&self, _: u32, _: &mut Vec<u8>) {}
+//! #     fn leaving(&self, _: Lost) {}
+//! #     fn worn_out(&self) {}
+//! #     fn ended(&self, body: Vec<u8>) { self.0.send(body).unwrap() }
+//! #     fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
+//! # }
+//! # let (end, ended) = mpsc::channel();
+//! let program = Program::new(
+//!     "isotape.onUnhandledRejection((reason) => console.warn('nobody caught', reason));
+//!      Promise.reject([1, { two: 2 }]);
+//!      setTimeout(() => isotape.write('stdout', 'no end of line'), 5);
+//!      export default new Promise((done) => setTimeout(done, 10))",
+//! );
+//! isotape_core::start(program, End(end))?; // `End` as in the example above
+//! let body = String::from_utf8_lossy(&ended.recv()?).into_owned();
+//! assert!(body.contains("no end of line"));
+//! assert!(body.contains("nobody caught [ 1, { two: 2 } ]\n"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod allocator;
+mod clock;
 mod codec;
 mod control;
+mod counts;
+mod encoding;
 mod engine;
 mod error;
 mod guest_error;
 mod heap;
 mod host;
+mod inspect;
 mod isolate;
+mod late_names;
 mod limits;
+mod lost;
 // Without a way to count, most of it has no use: see `malloc/none.rs`.
 #[cfg_attr(not(feature = "ptrcomp"), allow(dead_code))]
 mod malloc;
 mod modules;
 mod ops;
 mod outcome;
+mod output;
 mod pages;
 mod platform;
 mod program;
 mod run;
+mod setup;
 mod shared_bytes;
 mod snapshot;
 mod sys;
@@ -98,17 +128,21 @@ mod wasm;
 mod wasm_size;
 mod watchdog;
 
-pub use control::STOP_GRACE;
+pub use control::{LOST_AFTER, STOP_GRACE};
 #[doc(hidden)]
-pub use engine::set_up as set_up_v8;
+pub use counts::{Counts, counts};
+#[doc(hidden)]
+pub use engine::{Identity, set_up as set_up_v8, v8_identity};
 pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version};
 pub use error::Error;
 #[doc(hidden)]
-pub use heap::heap_range;
+pub use heap::{heap_range, heap_sums};
 pub use limits::{HEAP_CUSHION, Limits};
+pub use lost::Lost;
 pub use outcome::GuestError;
 pub use program::{Answer, Input, Program};
-pub use run::{Outlet, Run, start};
-pub use shared_bytes::SharedBytes;
+pub use run::{Outlet, Run, start, warm_up};
+pub use setup::{Setup, prepare};
+pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
 pub use text::Text;

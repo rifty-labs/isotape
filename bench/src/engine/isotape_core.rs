@@ -1,17 +1,20 @@
 //! isotape's core, called from Rust as a consumer would.
 
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
-use isotape_core::{Limits, Outlet, Program, SharedBytes, Snapshot};
+use isotape_core::{
+    Input, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
+};
 use isotape_protocol::Violation;
 
 use super::Side;
-use crate::scenarios::Scenario;
+use crate::scenarios::{self, Scenario};
 
 pub struct IsotapeCore {
     snapshot: Option<Snapshot>,
-    shared: Vec<(String, SharedBytes)>,
+    /// None if the scenario has no shared bytes.
+    shared: Vec<SharedBytes>,
 }
 
 /// Gone when nothing of the run is left, its isolate included.
@@ -21,9 +24,13 @@ impl Outlet for End {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no scenario has host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, why: Lost) {
         // A panic would end only the thread that reports, and `run` would wait for ever.
-        eprintln!("a program did not stop, or V8 could not go on with it");
+        eprintln!("{}", why.reason());
+        std::process::abort();
+    }
+    fn worn_out(&self) {
+        eprintln!("the programs leave too much behind to go on in this process");
         std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
@@ -43,23 +50,16 @@ impl Side for IsotapeCore {
         // One of the builds has nothing to count with. The report says so.
         #[cfg(not(feature = "ptrcomp"))]
         isotape_core::allow_uncounted_malloc();
-        let snapshot = scenario
-            .snapshot
-            .as_ref()
-            .map(|source| Snapshot::build(source).expect("the snapshot can be built"));
-        let shared = scenario.shared_bytes.as_ref().map(|shared| {
-            let bytes = SharedBytes::new(&vec![1; shared.len]).expect("the bytes can be shared");
-            let names = 0..shared.names;
-            names.map(|n| (format!("b{n}"), bytes.clone())).collect()
-        });
-        Self {
-            snapshot,
-            shared: shared.unwrap_or_default(),
-        }
+        let snapshot = scenario.snapshot.as_ref().map(|source| prepare(source));
+        let shared =
+            scenario.each_shared(|bytes| SharedBytes::new(bytes).expect("the bytes can be shared"));
+        Self { snapshot, shared }
     }
 
-    fn program(&self, scenario: &Scenario, source: &str) -> Program {
-        let mut program = Program::new(source).limits(Limits {
+    /// Shared bytes come as its input.
+    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
+        let shared = program.shared;
+        let mut program = Program::new(program.source.as_str()).limits(Limits {
             heap_bytes: scenario.heap_bytes,
             // The limits are on, and far enough away for a debug build on a busy machine.
             wall_time: Duration::from_secs(60),
@@ -69,20 +69,49 @@ impl Side for IsotapeCore {
         if let Some(snapshot) = &self.snapshot {
             program = program.snapshot(snapshot);
         }
-        for (name, bytes) in &self.shared {
-            program = program.shared_bytes(name.as_str(), bytes);
+        if !self.shared.is_empty() {
+            let mut by_id = SharedBytesById::default();
+            for (id, bytes) in (0..shared).zip(&self.shared) {
+                by_id.insert(id, bytes.clone());
+            }
+            program = program.input(array_of_shared(shared).shared_bytes(&by_id));
         }
         program
     }
 
-    fn run(&mut self, program: &Program) -> Option<String> {
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Instant>) {
         let (end, ended) = mpsc::channel();
         drop(isotape_core::start(program.clone(), End(end)).expect("the program can start"));
         let body = ended.recv().expect("every run has an end");
         // The end comes before the isolate goes, and that counts too.
         ended.recv().expect_err("a run has one end");
-        json(&body)
+        (json(&body), None)
     }
+}
+
+/// Takes the state from the message `ended` and hands it back in, as the service does.
+fn prepare(source: &str) -> Snapshot {
+    let (end, ended) = mpsc::channel();
+    drop(isotape_core::prepare(Setup::new(source), End(end)).expect("the setup can start"));
+    let body = ended.recv().expect("every setup has an end");
+    let [6, rest @ ..] = &body[..] else {
+        panic!("the setup failed: {}", body.escape_ascii());
+    };
+    let (length, rest) = varint(rest);
+    // SAFETY: `prepare` has just stored it, in this process.
+    let snapshot = unsafe { Snapshot::from_state(Arc::new(rest[..length].to_vec())) };
+    snapshot.expect("the state is of this build")
+}
+
+/// An array of the shared bytes 0, 1 and so on. See docs/protocol.md.
+fn array_of_shared(count: u32) -> Input {
+    const ARRAY: u8 = 10;
+    const SHARED: u8 = 12;
+    let below_128 = |number: u32| u8::try_from(number).ok().filter(|&byte| byte < 128);
+    let one_byte = |number| below_128(number).expect("no scenario has more");
+    let mut value = vec![ARRAY, one_byte(count)];
+    value.extend((0..count).flat_map(|id| [SHARED, one_byte(id)]));
+    Input::in_message(&Arc::new(value), 0)
 }
 
 /// The value in a message `ended`: a string, or `undefined`. See docs/protocol.md.
@@ -93,13 +122,17 @@ fn json(body: &[u8]) -> Option<String> {
     match value {
         [0, ..] => None,
         [7, rest @ ..] => {
-            let digits = 1 + rest.iter().take_while(|&&byte| byte >= 0x80).count();
-            let head = (rest[..digits].iter().rev())
-                .fold(0, |head, byte| head << 7 | usize::from(byte & 0x7f));
+            let (head, text) = varint(rest);
             assert!(head % 2 == 0, "the results are plain text");
-            let text = &rest[digits..][..head / 2];
-            Some(String::from_utf8(text.to_vec()).expect("the results are ASCII"))
+            Some(String::from_utf8(text[..head / 2].to_vec()).expect("the results are ASCII"))
         }
         _ => panic!("not a string: {}", body.escape_ascii()),
     }
+}
+
+fn varint(bytes: &[u8]) -> (usize, &[u8]) {
+    let digits = 1 + bytes.iter().take_while(|&&byte| byte >= 0x80).count();
+    let number = (bytes[..digits].iter().rev())
+        .fold(0, |number, byte| number << 7 | usize::from(byte & 0x7f));
+    (number, &bytes[digits..])
 }

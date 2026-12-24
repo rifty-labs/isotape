@@ -8,7 +8,7 @@ pub mod model;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use isotape_core::{Error, Input, Limits, Outlet, Program, Run};
+use isotape_core::{Error, Input, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
 use model::Model;
 
@@ -19,6 +19,13 @@ pub enum Outcome {
     Limit(&'static str),
     Cancelled,
     InputTooLarge,
+    LimitsTooSmall {
+        heap_mib: u32,
+        buffers_mib: u32,
+    },
+    /// The state a setup left.
+    Environment(Vec<u8>),
+    CannotBeKept(String),
     NotBegun,
 }
 
@@ -60,8 +67,17 @@ impl Ended {
             2 => Outcome::Limit(["memory", "cpu", "wall", "value"][reader.u8() as usize]),
             3 => Outcome::Cancelled,
             4 => Outcome::InputTooLarge,
+            5 => Outcome::LimitsTooSmall {
+                heap_mib: reader.varint(),
+                buffers_mib: reader.varint(),
+            },
+            6 => {
+                let length = reader.varint() as usize;
+                Outcome::Environment(reader.take(length).to_vec())
+            }
+            7 => Outcome::CannotBeKept(reader.text()),
             8 => Outcome::NotBegun,
-            other => panic!("no outcome of a run is {other}"),
+            other => panic!("no outcome is {other}"),
         };
         let mut output = || {
             let length = reader.varint() as usize;
@@ -237,9 +253,13 @@ impl Outlet for Quiet {
     fn call(&self, _: u32, _: &mut Vec<u8>) {
         unreachable!("no host functions");
     }
-    fn leaving(&self) {
+    fn leaving(&self, _: Lost) {
         // Not on the thread of the test, which waits: a panic here would not end that.
         eprintln!("a program did not stop; such tests need a process of their own");
+        std::process::abort();
+    }
+    fn worn_out(&self) {
+        eprintln!("programs left too much behind; such tests need a process of their own");
         std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
@@ -262,7 +282,12 @@ pub fn start(program: Program) -> Result<Running, Error> {
 impl Running {
     /// The end of the run. Its isolate may still be there.
     pub fn end(&self) -> Ended {
-        Ended::read(&self.0.recv().unwrap())
+        Ended::read(&self.body())
+    }
+
+    /// The same as the message it comes in.
+    pub fn body(&self) -> Vec<u8> {
+        self.0.recv().unwrap()
     }
 
     pub fn cancel(&self) {
@@ -282,6 +307,28 @@ pub fn try_run(program: Program) -> Result<Ended, Error> {
     let ended = running.end();
     running.gone();
     Ok(ended)
+}
+
+/// Runs a setup in this process, as only a test may.
+pub fn prepare(setup: Setup) -> Ended {
+    let (ended, end) = mpsc::channel();
+    isotape_core::prepare(setup, Quiet(ended)).unwrap();
+    Ended::read(&end.recv().unwrap())
+}
+
+/// The state that `code` leaves, with [`small`] limits.
+#[track_caller]
+pub fn state(code: &str) -> Snapshot {
+    state_of(Setup::new(code).limits(small()))
+}
+
+#[track_caller]
+pub fn state_of(setup: Setup) -> Snapshot {
+    match prepare(setup).outcome {
+        // SAFETY: this process has just stored it.
+        Outcome::Environment(state) => unsafe { Snapshot::from_state(Arc::new(state)) }.unwrap(),
+        other => panic!("no state: {other:?}"),
+    }
 }
 
 /// The default limits, but with room for as many programs at once as there are tests.

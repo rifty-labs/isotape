@@ -1,0 +1,158 @@
+/** The public types, word for word as in docs/api.md; test/api.test.ts compares them. */
+import type { PreparedEnvironment } from "./environment.ts";
+
+export interface IsotapeOptions {
+  /** Which programs may share a worker process. Default 'process-per-tenant'. */
+  readonly placement?: 'process-per-tenant' | 'shared-process';
+  /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
+  readonly maxRuns?: number;
+  /** Programs of one tenant running at once. Others wait. At least 1. Default 8. */
+  readonly maxRunsPerTenant?: number;
+  /** Worker processes for programs, busy and idle together; and as many more for setups. At least 1. Default 64. */
+  readonly maxProcesses?: number;
+  /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
+  readonly idleProcessMs?: number;
+  /** A directory to keep prepared environments in between service starts. Default: not kept. */
+  readonly cacheDirectory?: string;
+}
+
+export interface RunOptions {
+  /** Whose program this is. Required. */
+  readonly tenant: string;
+  /** The program: the source text of an ES module. */
+  readonly code: string;
+  /** Other modules the program may import: the exact name it imports, and the source text. */
+  readonly modules?: Readonly<Record<string, string>>;
+  /** Given to the program as its first argument. */
+  readonly input?: unknown;
+  /** Your functions the program may call, by name: its second argument. */
+  readonly host?: Readonly<Record<string, HostFunction>>;
+  readonly limits?: Limits;
+  /** Made by `prepare`. Default: plain JavaScript. */
+  readonly environment?: PreparedEnvironment;
+  /** Abort it to cancel the run. */
+  readonly signal?: AbortSignal;
+}
+
+export type RunResult =
+  | OkResult
+  | ErrorResult
+  | LimitResult
+  | CancelledResult
+  | LostResult;
+
+export interface ResultBase {
+  readonly output: Output;
+  /** Failures of your own host functions in this run, the first 16. */
+  readonly hostErrors: readonly HostError[];
+}
+
+/** The program finished. */
+export interface OkResult extends ResultBase {
+  readonly status: 'ok';
+  readonly value: unknown;
+  readonly usage: Usage;
+}
+
+/** The program failed by itself: it threw, did not compile, or gave a result that cannot cross. */
+export interface ErrorResult extends ResultBase {
+  readonly status: 'error';
+  readonly error: ProgramError;
+  readonly usage: Usage;
+}
+
+/** The program reached a limit and was stopped, or the programs of its process held too much memory together. */
+export interface LimitResult extends ResultBase {
+  readonly status: 'limit';
+  readonly limit: 'memory' | 'cpu' | 'wall' | 'value';
+  /** Names of your host functions that had not answered when your service was told of the limit. */
+  readonly waitingFor: readonly string[];
+  readonly usage: Usage;
+}
+
+/** You cancelled it: its `signal` was aborted, or `close({ cancelRuns: true })`. */
+export interface CancelledResult extends ResultBase {
+  readonly status: 'cancelled';
+  readonly usage: Usage;
+}
+
+/** Its worker process ended under it. What it had done by then is unknown. */
+export interface LostResult extends ResultBase {
+  readonly status: 'lost';
+  /** This was the only run in that process since the process started. */
+  readonly alone: boolean;
+  /** What is known about the end of the process, for your log. Holds no text of a program. */
+  readonly reason: string;
+}
+
+export interface Output {
+  readonly stdout: string;
+  readonly stderr: string;
+  /** The program wrote more than `outputBytes`; the rest was dropped. */
+  readonly truncated: boolean;
+}
+
+/** Plain text taken from what the program threw. */
+export interface ProgramError {
+  readonly name: string;
+  readonly message: string;
+  /** With positions in the program. Never a path or a frame of your service. */
+  readonly stack: string;
+  readonly code?: string | number;
+}
+
+export interface HostError {
+  /** The name of the function that failed. */
+  readonly name: string;
+  /** What it threw, as it was. */
+  readonly error: unknown;
+}
+
+export interface Usage {
+  /** From the call of `run` to the start of the program: queue and process start. */
+  readonly waitedMs: number;
+  /** From the start of the program to its end. Compiling its code is part of it. */
+  readonly wallMs: number;
+  /** Processor time of the program's thread. */
+  readonly cpuMs: number;
+}
+
+export interface Limits {
+  /** JavaScript objects, strings and compiled JavaScript. Default 128. */
+  readonly heapMiB?: number;
+  /** Bytes in `ArrayBuffer`s, resizable ones too, and WebAssembly memories, which live outside the heap. Default 128. */
+  readonly buffersMiB?: number;
+  /** Processor time. Default 1 000. */
+  readonly cpuMs?: number;
+  /** Time from the start of the program, whatever it waits for included. Default 10 000. */
+  readonly wallMs?: number;
+  /** Output kept, `stdout` and `stderr` together. Default 1 048 576. */
+  readonly outputBytes?: number;
+  /** The largest value that may leave the isolate at once, by the memory it takes in your service. Default 8 388 608. */
+  readonly valueBytes?: number;
+  /** Host calls in flight at once. Default 64. */
+  readonly hostCalls?: number;
+}
+
+export type HostFunction = (value: unknown, context: HostContext) => unknown;
+
+export interface HostContext {
+  /** Aborted when the run ends, however it ends. Pass it on to what you wait for. */
+  readonly signal: AbortSignal;
+  /** The `tenant` of the run that calls. It comes from you, not from the program. */
+  readonly tenant: string;
+}
+
+export interface PrepareOptions {
+  /** The source text of an ES module. Your own code only: every program of every tenant starts from what it leaves. */
+  readonly trustedCode: string;
+  /** Other modules `trustedCode` may import. Trusted in the same way. */
+  readonly modules?: Readonly<Record<string, string>>;
+  /** Limits of the setup itself. The same defaults as `run`. */
+  readonly limits?: Pick<Limits, 'heapMiB' | 'buffersMiB' | 'cpuMs' | 'wallMs'>;
+}
+
+export interface CloseOptions {
+  /** Cancel runs in flight and waiting, instead of letting them finish. Default false. */
+  readonly cancelRuns?: boolean;
+}

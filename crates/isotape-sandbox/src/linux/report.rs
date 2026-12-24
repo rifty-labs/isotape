@@ -11,15 +11,18 @@ use std::ffi::{CStr, c_char, c_int, c_long, c_void};
 use std::io;
 
 use super::{arch, names};
+use crate::line::Line;
 
 /// Files the C library, V8 and ICU look for and do well without. An answer other than "not
 /// allowed" would only end the process for nothing. Anything else is reported, because a
 /// library may go on with something worse: without `/dev/urandom` V8 takes its random numbers
 /// from the clock and says nothing.
-const DISPENSABLE: [&[u8]; 7] = [
-    // How many processors there are, and how fast.
+const DISPENSABLE: [&[u8]; 8] = [
+    // How many processors there are, and how fast. V8 asks when two of its threads first want the same
+    // mutex (`absl::Mutex`), and that is often after the lock. The C library before 2.34 tries all three.
     b"/sys/devices/system/cpu/",
     b"/proc/stat",
+    b"/proc/cpuinfo",
     // Where the stack of the main thread ends.
     b"/proc/self/maps",
     // Whether `free` should give memory back at once.
@@ -160,65 +163,5 @@ fn die() -> ! {
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
         libc::raise(libc::SIGSYS);
         libc::_exit(128 + libc::SIGSYS)
-    }
-}
-
-/// A line of text that needs no allocator.
-struct Line {
-    bytes: [u8; 512],
-    len: usize,
-}
-
-impl Default for Line {
-    fn default() -> Self {
-        let mut line = Self {
-            bytes: [0; 512],
-            len: 0,
-        };
-        line.text(b"isotape: the worker process ends: ");
-        line
-    }
-}
-
-impl Line {
-    /// Drops what does not fit. One byte is left for the end of the line.
-    fn text(&mut self, text: &[u8]) {
-        for byte in text {
-            if self.len < self.bytes.len() - 1 {
-                self.bytes[self.len] = if byte.is_ascii_control() { b'?' } else { *byte };
-                self.len += 1;
-            }
-        }
-    }
-
-    fn number(&mut self, mut number: u64, base: u64) {
-        let mut digits = [0; 20];
-        let mut start = digits.len();
-        loop {
-            start -= 1;
-            digits[start] = b"0123456789abcdef"[(number % base) as usize];
-            number /= base;
-            if number == 0 {
-                break;
-            }
-        }
-        self.text(&digits[start..]);
-    }
-
-    fn end(mut self) {
-        self.bytes[self.len] = b'\n';
-        let mut stderr = libc::pollfd {
-            fd: libc::STDERR_FILENO,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // Nobody may be reading. A pipe that can be written to has room for a line this short,
-        // so the write does not wait.
-        // SAFETY: both calls get pointers to live memory and its length.
-        unsafe {
-            if libc::poll(&mut stderr, 1, 0) == 1 {
-                libc::write(stderr.fd, self.bytes.as_ptr().cast(), self.len + 1);
-            }
-        }
     }
 }

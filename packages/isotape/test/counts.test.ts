@@ -1,0 +1,492 @@
+/** What a run costs, as docs/api.md counts it: messages, and what a process is sent once. Real worker, real pipe. */
+import assert from "node:assert/strict";
+import { hash } from "node:crypto";
+import { Socket } from "node:net";
+import { test, type TestContext } from "node:test";
+import { FrameReader } from "../src/protocol/frame.ts";
+import { Session } from "../src/protocol/index.ts";
+import { Kind } from "../src/protocol/messages.ts";
+import { Reader } from "../src/protocol/wire.ts";
+import { ObjectIds } from "../src/process.ts";
+import { collect, left } from "./garbage.ts";
+import { open } from "./open.ts";
+import { until, workers } from "./processes.ts";
+
+const time = { timeout: 30_000 };
+const names = new Map<number, string>(Object.entries(Kind).map(([name, kind]) => [kind, name]));
+
+/** Notes every message both ways, and each write to a pipe. For one process at a time. */
+function watch(t: TestContext) {
+  const seen = { sent: [] as string[], received: [] as string[], writes: 0, tenants: [] as number[] };
+  const [toWorker, toService] = [new FrameReader(), new FrameReader()];
+  // The test runner reads this process's `stdout`, which is a pipe too.
+  const note = (chunks: { chunk: Buffer }[]) => {
+    seen.writes++;
+    for (const { chunk } of chunks) {
+      toWorker.receive(chunk, () => Infinity, (kind, _, body) => {
+        seen.sent.push(names.get(kind)!);
+        if (kind === Kind.start) seen.tenants.push(new Reader(body).varint());
+      });
+    }
+  };
+  const prototype = Socket.prototype as Required<Socket>;
+  const { _write, _writev } = prototype;
+  t.mock.method(prototype, "_write", function (this: Socket, chunk: Buffer, ...rest: [never, never]) {
+    if (this !== process.stdout) note([{ chunk }]);
+    return _write.call(this, chunk, ...rest);
+  });
+  t.mock.method(prototype, "_writev", function (this: Socket, chunks: { chunk: Buffer }[], ...rest: [never]) {
+    if (this !== process.stdout) note(chunks);
+    return _writev.call(this, chunks as never, ...rest);
+  });
+  const { receive } = Session.prototype;
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+    toService.receive(chunk, () => Infinity, (kind) => void seen.received.push(names.get(kind)!));
+    return receive.call(this, chunk, ...rest);
+  });
+  return () => {
+    const { sent, received, writes, tenants } = seen;
+    Object.assign(seen, { sent: [], received: [], writes: 0, tenants: [] });
+    return { sent, received, writes, tenants };
+  };
+}
+
+/** The process that stands ready for the next tenant says hello and is told so. That is all it costs until it is used. */
+async function spareGreets(take: ReturnType<typeof watch>): Promise<void> {
+  const all = { sent: [] as string[], received: [] as string[], writes: 0 };
+  await until(() => {
+    const { sent, received, writes } = take();
+    all.sent.push(...sent);
+    all.received.push(...received);
+    all.writes += writes;
+    return all.received.length > 0;
+  });
+  assert.deepEqual(all, { sent: ["hello"], received: ["hello"], writes: 1 });
+}
+
+test("a run is one message there and one back, in one write", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const take = watch(t);
+  await run("a", { input: 1 });
+  // The first in a process brings the text, and waits for nothing.
+  assert.deepEqual(take(), {
+    sent: ["hello", "text", "start"],
+    received: ["hello", "ended"],
+    writes: 1,
+    tenants: [1],
+  });
+  await run("a", { input: { list: [1, 2], text: "x".repeat(1000) } });
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+});
+
+test("a call nobody awaits is one message, and the end of the run waits for none", time, async (t) => {
+  const { run } = open(t);
+  const take = watch(t);
+  const code = "export default (_, host) => { host.log(1); host.log(2); host.log(3); }";
+  await run("a", { code, host: { log: () => new Promise(() => {}) } });
+  assert.deepEqual(take(), {
+    sent: ["hello", "text", "start"],
+    received: ["hello", "call", "call", "call", "ended"],
+    writes: 1,
+    tenants: [1],
+  });
+});
+
+test("a state goes to each process once, and a run from it costs no message more", time, async (t) => {
+  const { isotape, run } = open(t);
+  const take = watch(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  assert.deepEqual(take(), { sent: ["hello", "prepare"], received: ["hello", "ended"], writes: 1, tenants: [] });
+  const options = { environment, code: "export default x" };
+  await run("a", options);
+  // It waits for nothing. The state is in pieces, and `watch` sees messages when they are whole.
+  assert.deepEqual(take().sent, ["hello", "text", "environment", "start"]);
+  await spareGreets(take);
+  await run("a", options);
+  assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+  await Promise.all([run("b", options), run("b", options)]);
+  assert.deepEqual(take().sent.sort(), ["environment", "start", "start", "text"]);
+  await spareGreets(take);
+  // Released once in each.
+  environment.release();
+  await run("a");
+  await run("b");
+  assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "text", "text"]);
+});
+
+test("shared bytes go to each process once, and a run that has them costs no message more", time, async (t) => {
+  for (const placement of ["process-per-tenant", "shared-process"] as const) {
+    const { isotape, run } = open(t, { placement });
+    const take = watch(t);
+    const bytes = await isotape.shareBytes(new Uint8Array(1 << 20));
+    assert.deepEqual(take(), { sent: [], received: [], writes: 0, tenants: [] });
+    const options = { input: { bytes, again: [bytes] }, code: "export default ({ bytes }) => bytes.length" };
+    await run("a", options);
+    // They go before `start`, which waits for nothing else.
+    assert.deepEqual(take().sent, ["hello", "text", "bytes", "start"]);
+    const isShared = placement === "shared-process";
+    if (!isShared) await spareGreets(take);
+    await run("a", options);
+    assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [1] });
+    await Promise.all([run("b", options), run("b", options)]);
+    assert.deepEqual(take().sent.sort(), isShared ? ["start", "start"] : ["bytes", "start", "start", "text"]);
+    if (!isShared) await spareGreets(take);
+    // An answer brings those that the process does not have, once.
+    const more = await isotape.shareBytes(new Uint8Array(1 << 20));
+    const get = { code: "export default (_, host) => Promise.all([host.get(), host.get()])", host: { get: () => [bytes, more, more] } };
+    await run("a", { ...get, limits: { valueBytes: 16 << 20 } });
+    assert.deepEqual(take().sent, ["text", "start", "bytes", "answer", "answer"]);
+    // One that cannot cross brings nothing.
+    const unsent = await isotape.shareBytes(new Uint8Array(1 << 20));
+    const code = "export default (_, host) => host.get().catch(() => 1)";
+    assert.equal((await run("a", { code, host: { get: () => [unsent, () => {}] } })).status, "ok");
+    assert.deepEqual(take().sent, ["text", "start", "answer"]);
+    // Released once in each.
+    bytes.release();
+    more.release();
+    await run("a");
+    await run("b");
+    const releases = isShared ? ["release", "release"] : ["release", "release", "release"];
+    assert.deepEqual(take().sent.sort(), [...releases, "start", "start", ...(isShared ? ["text"] : ["text", "text"])]);
+    t.mock.restoreAll();
+  }
+});
+
+test("large bytes have one place in the service on their way in, and three on their way out", time, async (t) => {
+  const { isotape, run } = open(t);
+  const large = 1 << 20;
+  /**
+   * What `work` takes for arrays, in times `large`. A copy needs a place, so the usual ways to make one all show. One
+   * made piece by piece, or in memory that is no array's, does not.
+   */
+  const places = async (work: () => Promise<unknown>) => {
+    // Now, so that none comes while `work` goes on and gives places back. V8 frees them on another thread after a
+    // collection, and waits for that before the next one.
+    collect();
+    collect();
+    const before = process.memoryUsage().arrayBuffers;
+    await work();
+    // Beside the bytes there is what the pipe is read into, 64 KiB at a time.
+    return Math.round((process.memoryUsage().arrayBuffers - before) / large);
+  };
+  const value = async (input: unknown) => {
+    const code = `export default (x) => (x.length === undefined ? new Uint8Array(${large}) : x.length)`;
+    const result = await run("a", { code, input });
+    return result.status === "ok" ? result.value : result;
+  };
+  await value([]);
+  const input = new Uint8Array(large);
+  // The message.
+  assert.equal(await places(async () => assert.equal(await value(input), large)), 1);
+  // The pieces that the pipe gives, the message they make, and an array of the caller's own.
+  assert.equal(await places(async () => assert.equal(((await value({})) as Uint8Array).length, large)), 3);
+  assert.equal(await places(() => isotape.shareBytes(input)), 1);
+});
+
+test("a host call is one message each way, and calls overlap", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
+  const options = { code, host: { echo: (i: unknown) => i } };
+  await run("a", options);
+  const take = watch(t);
+  await run("a", options);
+  const { sent, received } = take();
+  assert.deepEqual(sent, ["start", "answer", "answer", "answer"]);
+  assert.deepEqual(received, ["call", "call", "call", "ended"]);
+});
+
+test("each text goes to a process once, also when several runs share it", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  const take = watch(t);
+  const code = "import a from 'a'; import b from 'b'; export default a + b";
+  const modules = { a: "export default 1", b: "export default 2" };
+  const results = await Promise.all(["x", "y", "x"].map((tenant) => run(tenant, { code, modules })));
+  assert.ok(results.every((result) => result.status === "ok" && result.value === 3));
+  const { sent, tenants } = take();
+  assert.deepEqual(sent, ["hello", "text", "text", "text", "start", "start", "start"]);
+  // What is compiled for one tenant is not used for another.
+  assert.deepEqual(tenants, [1, 2, 1]);
+});
+
+test("a tenant with a run in the process keeps its number, however many others come and go", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  const take = watch(t);
+  const { end, result } = await held("a");
+  // None of them is sent, but each is given a number.
+  const others = Array.from({ length: 10_001 }, (_, i) => {
+    const controller = new AbortController();
+    const other = run(`other ${i}`, { signal: controller.signal });
+    controller.abort();
+    return other;
+  });
+  for (const other of await Promise.all(others)) assert.equal(other.status, "cancelled");
+  // The worker adds up what the programs of one tenant hold by this number.
+  await run("a");
+  // The oldest of the others was forgotten in its place.
+  await run("other 0");
+  end();
+  await result;
+  assert.deepEqual(take().tenants, [1, 1, 10_003]);
+  // Nothing runs, so it can go too.
+  await run("one more");
+  await run("a");
+  assert.deepEqual(take().tenants, [10_004, 10_005]);
+});
+
+test("a number in use is not given again when the numbers start anew", () => {
+  const ids = new ObjectIds(3);
+  assert.deepEqual([ids.take(), ids.take(), ids.take()], [1, 2, 3]);
+  ids.free(2);
+  assert.equal(ids.take(), 2);
+});
+
+test("a process keeps 8 MiB of texts; the one not used for longest leaves first and comes back", time, async (t) => {
+  const { run } = open(t);
+  const code = (i: number) => `export default ${i}; //${"x".repeat(1 << 20)}`;
+  const value = async (i: number) => {
+    const result = await run("a", { code: code(i) });
+    return result.status === "ok" && result.value;
+  };
+  for (let i = 0; i < 7; i++) assert.equal(await value(i), i);
+  assert.equal(await value(0), 0);
+  const take = watch(t);
+  assert.equal(await value(7), 7);
+  assert.deepEqual(take().sent.sort(), ["release", "start", "text"]);
+  // 0 was used since; 1 is what left.
+  assert.equal(await value(0), 0);
+  assert.deepEqual(take().sent, ["start"]);
+  assert.equal(await value(1), 1);
+  assert.deepEqual(take().sent.sort(), ["release", "start", "text"]);
+});
+
+test("a run cancelled before it was sent is never sent, and its text stays no longer than others", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const cancelled = async (code: string) => {
+    const controller = new AbortController();
+    const result = run("a", { code, signal: controller.signal });
+    controller.abort();
+    assert.equal((await result).status, "cancelled");
+  };
+  await run("a");
+  const take = watch(t);
+  await cancelled("export default 1");
+  await run("a");
+  assert.deepEqual(take().sent, ["text", "start"]);
+  // The store has no room for this one and no run names it, so it is not sent either.
+  await cancelled(`export default 2; //${"x".repeat(9 << 20)}`);
+  await run("a");
+  assert.deepEqual(take().sent, ["release", "release", "text", "start"]);
+  // As large, so whatever still waited would come before the end of it.
+  await run("a", { input: new Uint8Array(12 << 20) });
+  assert.deepEqual(take().sent, ["start"]);
+
+  // The same while the process has yet to start, beside a run that goes on.
+  await run("b");
+  take();
+  const controller = new AbortController();
+  const both = [run("a", { input: new Uint8Array(1 << 20), signal: controller.signal }), run("a", { input: 1 })];
+  controller.abort();
+  assert.deepEqual((await Promise.all(both)).map(({ status }) => status), ["cancelled", "ok"]);
+  assert.deepEqual(take().sent, ["hello", "text", "start"]);
+});
+
+test("a text that has to go is released after all of it was sent, not before", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const take = watch(t);
+  const controller = new AbortController();
+  const first = run("a", { code: `export default 1; //${"x".repeat(7 << 20)}`, signal: controller.signal });
+  controller.abort();
+  assert.equal((await first).status, "cancelled");
+  // Its text is in the store and goes out. This one overtakes it, and leaves no room for it.
+  const second = await run("a", { code: `export default 2; //${"y".repeat(2 << 20)}` });
+  assert.ok(second.status === "ok" && second.value === 2);
+  // Larger, so the rest of the text and its release come before the end of it.
+  await run("a", { input: new Uint8Array(12 << 20) });
+  assert.equal((await run("a")).status, "ok");
+  // No `hello`: a process that is told to release what it does not have yet ends. The other text is that of `run("a")`.
+  assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "start", "text", "text", "text"]);
+});
+
+test("a run that cannot be sent leaves no text beyond the size of the store", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  await run("a");
+  const take = watch(t);
+  t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  }, { times: 1 });
+  await assert.rejects(run("a", { code: `export default 1; //${"x".repeat(9 << 20)}` }), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  await run("a");
+  // The one before it had to leave first. The large one was never sent.
+  assert.deepEqual(take().sent, ["release", "text", "start"]);
+});
+
+test("a text larger than the store does not stay in it", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const code = `export default 1; //${"x".repeat(8 << 20)}`;
+  await run("a");
+  const take = watch(t);
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await run("a", { code })).status, "ok");
+    assert.deepEqual(take().sent, i === 0 ? ["text", "start", "release", "release"] : ["text", "start", "release"]);
+  }
+});
+
+test("no source text is searched for by a name that V8 hashes by its length alone", time, async (t) => {
+  const { run } = open(t);
+  const long = (i: number) => `export default ${i}; //${"x".repeat(20_000)}`;
+  const code = "import a from 'a'; import b from 'b'; export default [a, b]";
+  let longest = 0;
+  for (const name of ["get", "set", "delete"] as const) {
+    const method = Map.prototype[name] as (...args: unknown[]) => unknown;
+    t.mock.method(Map.prototype, name, function (this: Map<unknown, unknown>, ...args: unknown[]) {
+      if (typeof args[0] === "string") longest = Math.max(longest, args[0].length);
+      return method.apply(this, args);
+    } as never);
+  }
+  for (const [a, b] of [[1, 2], [1, 2], [2, 1]] as const) {
+    const result = await run("a", { code, modules: { a: long(a), b: long(b) } });
+    assert.deepEqual(result.status === "ok" && result.value, [a, b]);
+  }
+  assert.ok(longest > 0 && longest <= 16_383, `${longest}`);
+});
+
+test("a program is never taken for another, whatever its text", time, async (t) => {
+  const { run } = open(t, { placement: "shared-process" });
+  const long = (i: number) => `export default ${i}; //${"x".repeat(20_000)}`;
+  /** Every way to write a digest that a store could have as its name. */
+  const digests = (text: string) =>
+    ["utf16le", "utf8", "latin1"].flatMap((encoding) => {
+      const hex = hash("sha256", Buffer.from(text, encoding as BufferEncoding), "hex");
+      return [hex, `0x${hex}`, String(BigInt(`0x${hex}`)), Buffer.from(hex, "hex").toString("base64")];
+    });
+  const status = async (code: string) => (await run("a", { code })).status;
+  assert.equal(await status(long(1)), "ok");
+  for (const code of digests(long(1))) assert.notEqual(await status(`${code}`), "ok");
+  for (const code of digests(long(2))) assert.notEqual(await status(code), "ok");
+  const result = await run("b", { code: long(2) });
+  assert.equal(result.status === "ok" && result.value, 2);
+});
+
+test("a text does not leave before the `start` that names it", time, async (t) => {
+  const { run } = open(t);
+  const code = (i: number) => `export default ${i}; //${"x".repeat(5 << 20)}`;
+  const [first, second] = await Promise.all([run("a", { code: code(1), input: new Uint8Array(50 << 20) }), run("a", { code: code(2) })]);
+  assert.deepEqual([first.status, second.status], ["ok", "ok"]);
+});
+
+test("a program cut out of a larger text does not keep that", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  const once = async (i: number) => {
+    const document = `export default "one of ten programs" + ${i};\n${String.fromCharCode(97 + i).repeat(8 << 20)}`;
+    assert.equal((await run("a", { code: document.slice(0, document.indexOf("\n")) })).status, "ok");
+  };
+  for (let i = 0; i < 10; i++) await once(i);
+  await left([]);
+  // All ten would be 80 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 40, `${grown} MiB`);
+});
+
+test("the name of a tenant cut out of a larger text does not keep that", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  const once = async (i: number) => {
+    const document = `one of ten tenants, number ${i}\n${String.fromCharCode(97 + i).repeat(8 << 20)}`;
+    assert.equal((await run(document.slice(0, document.indexOf("\n")))).status, "ok");
+  };
+  for (let i = 0; i < 10; i++) await once(i);
+  await left([]);
+  // All ten would be 80 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 40, `${grown} MiB`);
+});
+
+test("nor while the tenant always has a run, or a function holds its context", time, async (t) => {
+  const { run } = open(t);
+  await run("a");
+  await left([]);
+  const before = process.memoryUsage().heapUsed;
+  const contexts: unknown[] = [];
+  const ends: (() => void)[] = [];
+  const code = "export default (_, host) => host.wait()";
+  const once = async (i: number) => {
+    const document = `one of six tenants, number ${i}\n${String.fromCharCode(97 + i).repeat(8 << 20)}`;
+    const began = Promise.withResolvers<void>();
+    const wait = (_: unknown, context: unknown) => {
+      contexts.push(context);
+      began.resolve();
+      return new Promise<void>((resolve) => ends.push(resolve));
+    };
+    void run(document.slice(0, document.indexOf("\n")), { code, host: { wait }, limits: { wallMs: 20_000 } });
+    await began.promise;
+    // This one has a name of its own, and keeps the tenant at work.
+    void run(`one of six tenants, number ${i}`, { code, host: { wait }, limits: { wallMs: 20_000 } });
+    ends[0]!();
+  };
+  for (let i = 0; i < 6; i++) await once(i);
+  await left([]);
+  // All six would be 48 MiB.
+  const grown = (process.memoryUsage().heapUsed - before) / 2 ** 20;
+  assert.ok(grown < 24, `${grown} MiB`);
+  assert.ok(contexts.length >= 6);
+  for (const end of ends) end();
+});
+
+test("a host function that goes on after the end keeps nothing of its run", time, async (t) => {
+  const { run } = open(t);
+  const forever = Promise.withResolvers<void>();
+  const contexts: unknown[] = [];
+  const once = async () => {
+    const kept: WeakRef<object>[] = [];
+    const host = {
+      slow: (argument: unknown, context: unknown) => {
+        kept.push(new WeakRef(argument as object));
+        contexts.push(context);
+        return forever.promise;
+      },
+      quick: () => 1,
+    };
+    const code = "export default async (x, host) => { host.slow(x); await host.quick(); return x; }";
+    const result = await run("a", { code, input: { large: true }, host });
+    assert.equal(result.status, "ok");
+    return [...kept, new WeakRef(result), new WeakRef(host)];
+  };
+  const kept = await once();
+  assert.equal(await left(kept), 0);
+  assert.equal((contexts[0] as { signal: AbortSignal }).signal.aborted, true);
+  forever.resolve();
+});
+
+test("a text that stays keeps nothing of the runs that used it", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1 });
+  const first = async () => {
+    const host = { unused: () => 1 };
+    assert.equal((await run("a", { host })).status, "ok");
+    return new WeakRef(host.unused);
+  };
+  const kept = await first();
+  assert.equal(await left([kept]), 0);
+  assert.equal(workers().length, 1);
+});
+
+test("a signal that lives on, and cannot be let go of, keeps nothing of the runs that had it", time, async (t) => {
+  const { run } = open(t);
+  const { signal } = new AbortController();
+  signal.removeEventListener = () => {
+    throw new Error("no removal");
+  };
+  const first = async () => {
+    const host = { unused: () => 1 };
+    assert.equal((await run("a", { host, signal })).status, "ok");
+    return new WeakRef(host.unused);
+  };
+  const kept = await first();
+  assert.equal(await left([kept]), 0);
+  assert.equal(signal.aborted, false);
+});

@@ -3,6 +3,9 @@
  * memory than its size says. Nowhere else is a name judged.
  */
 
+/** V8 hashes a longer string by its length alone; docs/protocol.md, "Long keys". */
+export const MAX_KEY_UNITS = 16_383;
+
 /**
  * What a name takes, by the charges of docs/protocol.md, or undefined if it does not cross. The writer and
  * the reader both ask here.
@@ -11,7 +14,7 @@
  * length, also those of earlier messages: no charge on one message bounds that.
  */
 export function nameCharge(units: number, wide: boolean): number | undefined {
-  return units <= 16_383 ? 128 + (wide ? units * 2 : units) : undefined;
+  return units <= MAX_KEY_UNITS ? 128 + (wide ? units * 2 : units) : undefined;
 }
 
 export const HIGHEST_INDEX = 2 ** 32 - 2;

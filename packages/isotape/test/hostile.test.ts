@@ -1,0 +1,711 @@
+/** What the service bears from a worker process that a program owns. */
+import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { RunOptions, RunResult } from "isotape";
+import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
+import { Pool } from "../src/pool.ts";
+import { ObjectIds, type Owner, WorkerProcess } from "../src/process.ts";
+import { Run } from "../src/run.ts";
+import { heapOf } from "../src/schedule.ts";
+import { Setup } from "../src/setup.ts";
+import { watchSteps } from "./holds.ts";
+import { until } from "./processes.ts";
+
+const time = { timeout: 30_000 };
+const folder = mkdtempSync(join(tmpdir(), "isotape-"));
+after(() => rmSync(folder, { recursive: true }));
+
+function attacker(name: string): string {
+  const file = join(folder, name.replace(" ", "-"));
+  // The process starts with an empty environment, so nothing can look for `node`.
+  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}' ${process.pid}\n`);
+  chmodSync(file, 0o755);
+  return file;
+}
+
+/** Whether the heap that all programs of a process share has room for it. */
+const fits = (worker: WorkerProcess, run: Run) => worker.heapMiB + heapOf(run) <= 3584;
+const request = (over: Partial<RunOptions> = {}) => readRunOptions({ tenant: "a", code: "", ...over });
+
+function open(t: TestContext, name: string) {
+  const pool = new Pool(readPoolOptions({}), attacker(name));
+  // Before `watchSteps`, which looks until its own hook, so that it sees the close too.
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  return (over?: Partial<RunOptions>) => pool.run(request(over));
+}
+
+test("a run that ends before its `start` was written", time, async (t) => {
+  const run = open(t, "early");
+  // Larger than a pipe holds, so that it cannot all be under way.
+  const result = await run({ input: new Uint8Array(10 << 20) });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /^isotape ended the worker process\. .*\(unknown-run\)/);
+});
+
+test("an end of a run that was taken back before it was sent", time, async (t) => {
+  const run = open(t, "early");
+  const controller = new AbortController();
+  const first = run({ signal: controller.signal });
+  const second = run();
+  controller.abort();
+  assert.equal((await first).status, "cancelled");
+  const result = await second;
+  assert.ok(result.status === "lost" && result.alone);
+  assert.match(result.reason, /\(unknown-run\)/);
+});
+
+test("calls whose answers nobody reads do not pile up", time, async (t) => {
+  const run = open(t, "calls");
+  let calls = 0;
+  const host = { ask: () => (calls++, new Uint8Array(1 << 20)) };
+  const result = await run({ host, limits: { hostCalls: 4 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
+  assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("endless text on the error output", time, async (t) => {
+  const result = await open(t, "noise")();
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /^isotape ended the worker process\. It wrote too much to its error output\. /);
+});
+
+test("the last line is cut, and holds nothing a terminal or a log acts on", time, async (t) => {
+  const result = await open(t, "text")();
+  assert.ok(result.status === "lost" && result.alone);
+  assert.match(result.reason, /^The worker process ended with exit code 3\. Its last line: [\x20-\x7e]+$/);
+  assert.ok(result.reason.length < 400);
+});
+
+test("bytes that are not the protocol", time, async (t) => {
+  const run = open(t, "garbage");
+  const [first, second] = await Promise.all([run(), run()]);
+  for (const result of [first, second]) {
+    assert.ok(result.status === "lost" && !result.alone);
+    assert.match(result.reason, /The worker process broke the protocol/);
+  }
+});
+
+test("no sandbox, no run", time, async (t) => {
+  await assert.rejects(open(t, "no sandbox")(), {
+    code: "ISOTAPE_SANDBOX_UNAVAILABLE",
+    // All of it: what to do comes last, and it is not the same on every system.
+    message:
+      "isotape runs no program without its sandbox. The worker process said: " +
+      `seccomp? is missing${", allow it".repeat(50)}.`,
+  });
+});
+
+test("a run that every process hands back is given up after the third", time, async (t) => {
+  const run = open(t, "leaves");
+  await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message: /^No worker process took the run: 3,/ });
+});
+
+test("a process may take runs after one that ended at a limit, and leave for that one then", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 4, maxRunsPerTenant: 4 }), attacker("leaves after an end"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const status = async () => (await pool.run(request())).status;
+  assert.equal(await status(), "limit");
+  assert.ok([...pool.state.processes].every(({ isLeaving }) => !isLeaving));
+  // The first two of each process end there. The others go to the next one, before those that came after them.
+  const rest = Array.from({ length: 6 }, status);
+  const closed = pool.close(false);
+  assert.deepEqual(await Promise.all(rest), ["ok", "limit", "ok", "limit", "ok", "limit"]);
+  await closed;
+  assert.deepEqual(seen.wrong, []);
+});
+
+/** A process of its own, whose clock the test sets. */
+function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
+  const begun = performance.now();
+  const gone = Promise.withResolvers<void>();
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
+  const worker = new WorkerProcess(attacker(name), false, "a", owner);
+  worker.launch();
+  t.after(() => worker.end());
+  const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
+  // Not every test waits for it.
+  run.result.catch(() => {});
+  run.process = worker;
+  worker.start(run);
+  /** Two looks, over half a second apart, at a time so long from `since`. */
+  const look = (ms: number, since: number) => {
+    worker.check(since + ms);
+    worker.check(since + ms + 600);
+  };
+  /** Not late, however slow this machine is: nothing began before the test did. */
+  const early = (ms: number) => {
+    look(ms, begun);
+    assert.equal(worker.isLeaving, false);
+  };
+  const late = (ms: number) => look(ms, performance.now());
+  return { worker, run, early, late, gone: gone.promise };
+}
+
+test("a process that is never ready is ended after 30 seconds", time, async (t) => {
+  const { run, early, late, gone } = lone(t, "silent");
+  early(29_000);
+  late(30_100);
+  await assert.rejects(run.result, {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: "A worker process could not start. isotape ended the worker process. It was not ready in time.",
+  });
+  await gone;
+});
+
+test("a process that does not end its run is ended 10 seconds after the wall limit, or the cancel", time, async (t) => {
+  for (const [cancel, ms] of [[false, 15_000], [true, 10_000]] as const) {
+    const { worker, run, early, gone } = lone(t, "endless");
+    await until(() => run.deadline !== Infinity);
+    if (cancel) {
+      worker.cancel(run);
+      await sleep(10);
+    }
+    early(ms - 1_500);
+    // One look is not enough: this service may have been too busy to read the end.
+    worker.check(performance.now() + ms + 100);
+    assert.equal(worker.isLeaving, false);
+    worker.check(performance.now() + ms + 700);
+    const result = await run.result;
+    assert.ok(result.status === "lost");
+    assert.equal(result.reason, "isotape ended the worker process. A program in it did not stop.");
+    await gone;
+  }
+});
+
+/** The process of a setup is trusted, but V8 in it may fail in any way. */
+test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
+  const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });
+  const start = (name: string) => {
+    const gone = Promise.withResolvers<void>();
+    const setup = new Setup(attacker(name), request, () => gone.resolve());
+    setup.start();
+    t.after(() => setup.cancel());
+    return { setup, gone: gone.promise };
+  };
+  const cases: [string, number, string, RegExp][] = [
+    ["silent", 30_100, "ISOTAPE_WORKER_START_FAILED", /It was not ready in time\.$/],
+    ["endless", 165_100, "ISOTAPE_SETUP_FAILED", /isotape ended the worker process\. The setup did not stop\. What the setup printed is lost\.$/],
+  ];
+  for (const [name, ms, code, message] of cases) {
+    const { setup, gone } = start(name);
+    if (name === "endless") await until(() => setup.deadline !== Infinity);
+    const rejects = assert.rejects(setup.result, { code, message });
+    const kills = t.mock.method(ChildProcess.prototype, "kill");
+    for (const early of [ms - 1_500, ms - 1_000]) setup.check(performance.now() + early);
+    assert.equal(kills.mock.callCount(), 0);
+    for (const late of [ms, ms + 500]) setup.check(performance.now() + late);
+    assert.equal(kills.mock.callCount(), 1);
+    kills.mock.restore();
+    await rejects;
+    await gone;
+  }
+  const unlocked = start("no sandbox");
+  await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
+  const early = start("early");
+  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. / });
+  await Promise.all([unlocked.gone, early.gone]);
+});
+
+test("a pool looks after its setups: one whose process is never ready rejects", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ idleProcessMs: 10 }), attacker("silent"));
+  t.after(() => pool.close(true));
+  // Each look at the clock is a second later.
+  let now = performance.now();
+  t.mock.method(performance, "now", () => (now += 1000));
+  await assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /It was not ready in time\.$/,
+  });
+});
+
+test("a worker's program that is not there rejects", time, async () => {
+  const pool = new Pool(readPoolOptions({}), join(folder, "nothing"));
+  await assert.rejects(pool.prepare(readPrepareOptions({ trustedCode: "" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /ENOENT/,
+  });
+  await pool.close(false);
+});
+
+test("a process that takes its time to read a run cannot put off the end of it", time, async (t) => {
+  const input = new Uint8Array(10 << 20);
+  for (const [cancel, ms] of [[false, 45_000], [true, 10_000]] as const) {
+    const begun = performance.now();
+    const { worker, run, late, gone } = lone(t, "deaf", { input });
+    await until(() => run.deadline !== Infinity);
+    if (cancel) worker.cancel(run);
+    assert.equal(run.start!.sent, false);
+    assert.ok(run.deadline >= begun + ms && run.deadline <= performance.now() + ms);
+    late(ms + 100);
+    assert.equal((await run.result).status, "lost");
+    await gone;
+  }
+});
+
+test("a run cancelled behind a text that nobody reads keeps its place, and the process has 10 seconds", time, async (t) => {
+  const { worker, run, early, late, gone } = lone(t, "deaf", { limits: { wallMs: 100_000 } });
+  await until(() => run.deadline !== Infinity);
+  // Larger than a pipe holds.
+  const second = new Run(request({ code: "x".repeat(10 << 20), limits: { wallMs: 100_000, heapMiB: 2048 } }), 1);
+  worker.start(second);
+  await new Promise((resolve) => setImmediate(resolve));
+  worker.cancel(second);
+  assert.equal(second.start!.sent, false);
+  // Otherwise runs without number could come and go, and each leave its text in the memory of the service.
+  assert.equal(fits(worker, second), false);
+  early(9_000);
+  late(10_100);
+  assert.equal((await second.result).status, "lost");
+  await gone;
+});
+
+test("a run that has ended does not keep its place by answers nobody reads", time, async (t) => {
+  const host = { ask: () => new Uint8Array(10 << 20) };
+  const { worker, run, early, late, gone } = lone(t, "holds", { host, limits: { wallMs: 100_000 } });
+  assert.equal((await run.result).status, "ok");
+  assert.equal(worker.idle, false);
+  early(8_000);
+  late(10_100);
+  assert.equal(worker.isLeaving, true);
+  await gone;
+});
+
+test("a process that reads nothing for 30 seconds is ended", time, async (t) => {
+  const { run, early, late, gone } = lone(t, "deaf", { input: new Uint8Array(10 << 20), limits: { wallMs: 100_000 } });
+  await until(() => run.deadline !== Infinity);
+  early(28_000);
+  late(30_100);
+  const result = await run.result;
+  assert.ok(result.status === "lost");
+  assert.equal(result.reason, "isotape ended the worker process. It stopped reading.");
+  await gone;
+});
+
+test("a process that says it is leaving has 10 seconds", time, async (t) => {
+  const { worker, run, late, gone } = lone(t, "stays", { limits: { wallMs: 100_000 } });
+  await until(() => worker.isLeaving);
+  late(10_100);
+  const result = await run.result;
+  assert.ok(result.status === "lost");
+  assert.equal(result.reason, "isotape ended the worker process. It had lost a program, and its other runs did not end in time.");
+  await gone;
+});
+
+test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
+  const { worker, run, gone } = lone(t, "worn out after an end");
+  assert.equal((await run.result).status, "ok");
+  assert.equal(worker.isEnding, false);
+  await gone;
+});
+
+test("the runs of a process that is worn out have all their time", time, async (t) => {
+  const { worker, run, late, gone } = lone(t, "worn out", { limits: { wallMs: 100_000 } });
+  while (!worker.isLeaving) await sleep(5);
+  assert.equal(worker.busyUntil, run.startedAt + 100_000);
+  late(90_000);
+  assert.equal(worker.isEnding, false);
+  // No program of it is late. One is now: then it has 10 seconds like any other.
+  const other = lone(t, "worn out", { limits: { wallMs: 100_000 } });
+  while (!other.worker.isLeaving) await sleep(5);
+  other.worker.cancel(other.run);
+  while (other.worker.leavingSince === Infinity) await sleep(5);
+  other.late(10_100);
+  await other.gone;
+  late(110_100);
+  const result = await run.result;
+  assert.ok(result.status === "lost");
+  assert.equal(result.reason, "isotape ended the worker process. A program in it did not stop.");
+  await gone;
+});
+
+test("the place of a process that was leaving goes to the next run as soon as it is ended", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("stays"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const first = pool.run(request());
+  const [old] = pool.state.processes;
+  await until(() => old!.isLeaving);
+  const second = pool.run(request({ tenant: "b" }));
+  assert.equal(pool.state.processes.size, 1);
+  const late = performance.now() + 10_100;
+  old!.check(late);
+  old!.check(late + 1000);
+  // It is not gone yet: the pool hears of that later.
+  const next = old!.successor;
+  assert.ok(next !== undefined && next.domain === "b");
+  assert.equal((await first).status, "lost");
+  await until(() => next.isLeaving);
+  next.end();
+  assert.equal((await second).status, "lost");
+});
+
+for (const placement of ["shared-process", "process-per-tenant"] as const) {
+  for (const maxProcesses of [undefined, 8, 1]) {
+    const held = Math.min(maxProcesses ?? 8, 8);
+    const which = `${placement}, ${maxProcesses ?? "the default"} processes`;
+    test(`a tenant with a long run in each process it has worn out does not hold the places of others: ${which}`, time, async (t) => {
+      const options = maxProcesses === undefined ? { placement } : { placement, maxProcesses };
+      const pool = new Pool(readPoolOptions(options), attacker("worn out"));
+      const all = () => [...pool.state.processes];
+      t.after(async () => {
+        const closed = pool.close(true);
+        for (const process of all()) process.end();
+        await closed;
+        assert.deepEqual(seen.wrong, []);
+      });
+      const seen = watchSteps(t);
+      const long = { limits: { heapMiB: 8, wallMs: 2 ** 31 - 1 } };
+      const runs: Promise<RunResult>[] = [];
+      for (let i = 0; i < held; i++) {
+        runs.push(pool.run(request(long)));
+        await until(() => all().length === i + 1 && all().every(({ isWornOut }) => isWornOut));
+      }
+      // One more of its own changes nothing.
+      const own = new AbortController();
+      const more = pool.run(request({ ...long, signal: own.signal }));
+      const old = all();
+      assert.equal(old.length, held);
+      assert.ok(old.every(({ leavingSince }) => leavingSince === Infinity));
+      own.abort();
+      await more;
+      void pool.run(request({ ...long, tenant: "b" }));
+      if (maxProcesses === undefined) {
+        // The defaults: more processes than runs at once, so there is always a place.
+        assert.equal(all().length, held + 1);
+        assert.ok(old.every(({ leavingSince }) => leavingSince === Infinity));
+        return;
+      }
+      assert.equal(all().length, held);
+      // In a shared process one place is for all.
+      const going = old.filter(({ leavingSince }) => leavingSince < Infinity);
+      const [first] = going;
+      assert.ok(first !== undefined && going.length === (placement === "shared-process" ? 1 : held));
+      const look = (ms: number) => old.forEach((process) => (process.check(first.leavingSince + ms), process.check(first.leavingSince + ms + 600)));
+      look(9_000);
+      assert.ok(going.every(({ isEnding }) => !isEnding));
+      look(10_100);
+      const result = await runs[old.indexOf(first)]!;
+      assert.ok(result.status === "lost");
+      assert.equal(
+        result.reason,
+        "isotape ended the worker process. Programs had left too much in it, and a run of another tenant waited for its place.",
+      );
+      await until(() => all().some(({ runs }) => [...runs].some(({ request }) => request.tenant === "b")));
+      assert.deepEqual(old.filter((process) => pool.state.processes.has(process) && !process.isEnding), old.filter((process) => !going.includes(process)));
+    });
+  }
+}
+
+test("a process that has to make room has its 10 seconds, also when the run that waited for its place is gone", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("worn out"));
+  t.after(async () => {
+    const closed = pool.close(true);
+    process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  void pool.run(request({ limits: { wallMs: 100_000 } }));
+  const process = [...pool.state.processes][0]!;
+  await until(() => process.isWornOut);
+  const controller = new AbortController();
+  const other = pool.run(request({ tenant: "b", signal: controller.signal }));
+  const { leavingSince } = process;
+  assert.ok(leavingSince < Infinity);
+  controller.abort();
+  assert.equal((await other).status, "cancelled");
+  // Else one who comes and goes could put off its end for ever.
+  void pool.run(request({ tenant: "b" }));
+  assert.equal(process.leavingSince, leavingSince);
+});
+
+test("a process that has to make room gets no other 10 seconds when a program in it does not stop", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 }), attacker("worn out"));
+  t.after(async () => {
+    const closed = pool.close(true);
+    process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  void pool.run(request({ limits: { wallMs: 100_000 }, signal: controller.signal }));
+  const process = [...pool.state.processes][0]!;
+  await until(() => process.isWornOut);
+  void pool.run(request({ tenant: "b" }));
+  const { leavingSince } = process;
+  assert.ok(leavingSince < Infinity);
+  // The worker answers with `leaving`.
+  controller.abort();
+  await until(() => !process.isWornOut);
+  assert.equal(process.leavingSince, leavingSince);
+});
+
+for (const count of [1, 2]) {
+  test(`of ${count} that are leaving, one place is kept for the tenant's next run, and others go to the next in line`, time, async (t) => {
+    const pool = new Pool(readPoolOptions({ maxProcesses: count, maxRunsPerTenant: count }), attacker("stays"));
+    t.after(async () => {
+      await pool.close(true);
+      assert.deepEqual(seen.wrong, []);
+    });
+    const seen = watchSteps(t);
+    const starts = t.mock.method(WorkerProcess.prototype, "start");
+    const tenants = () => starts.mock.calls.map(({ arguments: [{ request }] }) => request.tenant).join("");
+    for (let i = 0; i < count; i++) {
+      void pool.run(request());
+      await until(() => [...pool.state.processes].every(({ isLeaving }) => isLeaving));
+    }
+    const old = [...pool.state.processes];
+    assert.equal(old.length, count);
+    void pool.run(request());
+    void pool.run(request({ tenant: "b" }));
+    const own = "a".repeat(count);
+    assert.equal(tenants(), own);
+    // They are not gone yet, so `a` is still at its maximum.
+    for (const process of old) process.end();
+    assert.equal(tenants(), own + "b".repeat(count - 1));
+    await until(() => !old.some((process) => pool.state.processes.has(process)));
+    if (count === 1) {
+      assert.equal(tenants(), "aa");
+      [...pool.state.processes].forEach((process) => process.end());
+    }
+    await until(() => tenants().length === count + 2);
+    assert.equal(tenants(), count === 1 ? "aab" : "aaba");
+  });
+}
+
+test("a run that is cancelled and then handed back is over", time, async (t) => {
+  const run = open(t, "too late");
+  const controller = new AbortController();
+  const result = run({ signal: controller.signal });
+  // It has to be sent, or the worker never hears of it.
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  assert.equal((await result).status, "cancelled");
+});
+
+/** Each phase a process can be in, and when it says it is idle: at the wall limit of its run, or when it was cancelled. */
+const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess; run: Run; until: "limit" | "stop" }>> = {
+  "it waits for the old one to go": async (t) => ({ ...waiting(t), until: "limit" }),
+  "it waits for the old one to go, and another run is cancelled": async (t) => {
+    const { worker, run } = waiting(t);
+    const other = new Run(request({ limits: { wallMs: 100_000 } }), 1);
+    worker.start(other);
+    worker.cancel(other);
+    assert.equal((await other.result).status, "cancelled");
+    return { worker, run, until: "limit" };
+  },
+  "it is starting": async (t) => ({ ...lone(t, "silent"), until: "limit" }),
+  "it is starting, and the run is cancelled": async (t) => {
+    const { worker, run } = lone(t, "silent");
+    await until(() => run.start!.sent);
+    worker.cancel(run);
+    return { worker, run, until: "stop" };
+  },
+  "it is being sent the input": async (t) => {
+    const { worker, run } = lone(t, "deaf", { input: new Uint8Array(10 << 20) });
+    await until(() => run.deadline !== Infinity);
+    assert.equal(run.start!.sent, false);
+    return { worker, run, until: "limit" };
+  },
+  "it is being sent the input, and the run is cancelled": async (t) => {
+    const { worker, run } = lone(t, "deaf", { input: new Uint8Array(10 << 20) });
+    await until(() => run.deadline !== Infinity);
+    worker.cancel(run);
+    return { worker, run, until: "stop" };
+  },
+  "the run is at work": async (t) => {
+    const { worker, run } = lone(t, "endless");
+    await until(() => run.deadline !== Infinity);
+    return { worker, run, until: "limit" };
+  },
+  "the run was at work, and is cancelled": async (t) => {
+    const { worker, run } = lone(t, "endless");
+    await until(() => run.deadline !== Infinity);
+    worker.cancel(run);
+    return { worker, run, until: "stop" };
+  },
+  "the run has ended, and an answer to it is still on its way": async (t) => {
+    const { worker, run } = lone(t, "holds", { host: { ask: () => new Uint8Array(10 << 20) } });
+    await run.result;
+    return { worker, run, until: "stop" };
+  },
+};
+
+/** A process that takes the place of one that does not go. */
+function waiting(t: TestContext) {
+  const { worker: old } = lone(t, "endless");
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
+  const worker = new WorkerProcess(attacker("endless"), false, "a", owner);
+  old.successor = worker;
+  t.after(() => worker.end());
+  const run = new Run(request({ limits: { wallMs: 5_000 } }), 0);
+  run.result.catch(() => {});
+  worker.start(run);
+  return { worker, run, owner };
+}
+
+for (const [phase, enter] of Object.entries(phases)) {
+  test(`when a process is idle at the latest: ${phase}`, time, async (t) => {
+    const before = performance.now();
+    const { worker, run, until } = await enter(t);
+    const now = performance.now();
+    assert.equal(worker.idle, false);
+    if (until === "limit") {
+      assert.equal(worker.busyUntil, run.startedAt + 5_000);
+      assert.ok(run.startedAt >= before && run.startedAt <= now);
+    } else assert.ok(worker.busyUntil >= before && worker.busyUntil <= now, `${worker.busyUntil - now} ms from now`);
+  });
+}
+
+test("a run cancelled before any of it was sent leaves its process at once", time, async (t) => {
+  for (const { worker, run } of [waiting(t), lone(t, "endless")]) {
+    const large = () => new Run(request({ limits: { heapMiB: 2048 } }), 1);
+    assert.equal(fits(worker, large()), true);
+    const second = large();
+    worker.start(second);
+    assert.equal(fits(worker, large()), false);
+    worker.cancel(second);
+    assert.equal(fits(worker, large()), true);
+    worker.cancel(run);
+    assert.deepEqual([worker.idle, worker.busyUntil], [true, 0]);
+    assert.equal((await run.result).status, "cancelled");
+  }
+});
+
+test("a run cancelled while its process hands out the news of its end leaves once", time, async (t) => {
+  const { worker, run, owner } = waiting(t);
+  const second = new Run(request(), 1);
+  const left: Run[] = [];
+  owner.freed = (_, run) => {
+    left.push(run);
+    if (run !== second) worker.cancel(second);
+  };
+  worker.start(second);
+  worker.end();
+  await assert.rejects(run.result, { code: "ISOTAPE_WORKER_START_FAILED" });
+  assert.equal((await second.result).status, "cancelled");
+  assert.deepEqual(left.map(({ order }) => order), [0, 1]);
+  let started = 0;
+  const count = () => void started++;
+  subscribe("child_process", count);
+  t.after(() => unsubscribe("child_process", count));
+  worker.launch();
+  assert.equal(started, 0);
+});
+
+test("a process that is never ready takes no more runs than may run at once, and then the next tenant's turn comes", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 3 }), attacker("silent"));
+  t.after(() => pool.close(true));
+  const starts = t.mock.method(WorkerProcess.prototype, "start");
+  const run = (tenant: string, over: Partial<RunOptions> = {}) => {
+    const result = pool.run(request({ tenant, ...over }));
+    result.catch(() => {});
+    return result;
+  };
+  const first = run("a");
+  const next = run("b");
+  // These go beside the first one, though `b` is ahead: the process has not begun.
+  const controller = new AbortController();
+  const beside = [run("a", { signal: controller.signal }), run("a")];
+  const later = run("a");
+  const tenants = () => starts.mock.calls.map(({ arguments: [{ request }] }) => request.tenant).join("");
+  assert.equal(tenants(), "aaa");
+  // A place that is free again changes nothing.
+  controller.abort();
+  assert.equal((await beside[0]!).status, "cancelled");
+  await until(() => !pool.state.isUpdatingSoon);
+  assert.equal(tenants(), "aaa");
+  const late = async () => {
+    const [process] = pool.state.processes;
+    for (const ms of [30_100, 30_700]) process!.check(performance.now() + ms);
+    await until(() => !pool.state.processes.has(process!));
+  };
+  const refused = { code: "ISOTAPE_WORKER_START_FAILED" };
+  const rejects = [assert.rejects(first, refused), assert.rejects(beside[1]!, refused)];
+  await late();
+  await Promise.all(rejects);
+  assert.equal(tenants(), "aaab");
+  const last = assert.rejects(next, refused);
+  await late();
+  await last;
+  assert.equal(tenants(), "aaaba");
+  const end = assert.rejects(later, refused);
+  await late();
+  await end;
+});
+
+test("a process with an ended run and an answer on its way is the one to be idle first", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 2 }), attacker("holds"));
+  t.after(() => pool.close(true));
+  const starts = t.mock.method(WorkerProcess.prototype, "start");
+  const run = (tenant: string, wallMs: number, ask: () => unknown) => {
+    const result = pool.run(readRunOptions({ tenant, code: "", host: { ask }, limits: { wallMs } }));
+    result.catch(() => {});
+    return result;
+  };
+  const never = () => new Promise(() => {});
+  void run("a", 50_000, never);
+  const answer = Promise.withResolvers<Uint8Array>();
+  const b = run("b", 100_000, () => answer.promise);
+  await until(() => [...pool.state.processes].every(({ isReady }) => isReady));
+  // It waits for the process of `a`, which gets no new run meanwhile.
+  void run("c", 1_000, never);
+  void run("a", 1_000, never);
+  const tenants = () => starts.mock.calls.map(({ arguments: [{ request }] }) => request.tenant);
+  await sleep(50);
+  assert.deepEqual(tenants(), ["a", "b"]);
+  answer.resolve(new Uint8Array(10 << 20));
+  assert.equal((await b).status, "ok");
+  assert.deepEqual(tenants(), ["a", "b", "a"]);
+});
+
+test("a run whose signal cannot be listened to is rejected, and does not run later", time, async (t) => {
+  const pool = new Pool(readPoolOptions({}), attacker("holds"));
+  const { signal } = new AbortController();
+  signal.addEventListener = () => {
+    throw new Error("no listener");
+  };
+  const starts = t.mock.method(WorkerProcess.prototype, "start");
+  assert.throws(() => pool.run(request({ signal })), { message: "no listener" });
+  await pool.close(false);
+  assert.equal(starts.mock.callCount(), 0);
+});
+
+test("a second cancel changes nothing about when a process is idle", time, async (t) => {
+  const { worker, run } = lone(t, "endless");
+  await until(() => run.deadline !== Infinity);
+  worker.cancel(run);
+  const before = worker.busyUntil;
+  await sleep(5);
+  worker.cancel(run);
+  assert.equal(worker.busyUntil, before);
+});
+
+test("when a process is idle at the latest: with several runs, when the last one is, and soon if it is leaving", time, async (t) => {
+  const { worker, run } = lone(t, "stays", { limits: { wallMs: 50_000 } });
+  const other = new Run(request({ limits: { wallMs: 100_000 } }), 1);
+  worker.start(other);
+  assert.equal(worker.busyUntil, other.startedAt + 100_000);
+  worker.cancel(other);
+  assert.equal(worker.busyUntil, run.startedAt + 50_000);
+  const before = performance.now();
+  await until(() => worker.isLeaving);
+  assert.ok(worker.busyUntil >= before + 10_000 && worker.busyUntil <= performance.now() + 10_000);
+});

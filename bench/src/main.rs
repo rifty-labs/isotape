@@ -15,7 +15,7 @@ use std::process::{ExitCode, Stdio};
 use driver::{Engine, Plan, SIDES};
 use machine::{Load, Others, ask, ask_all, command, hand_on};
 use report::{Build, FORMAT, Limits, Measured, Report, Side};
-use scenarios::Scenario;
+use scenarios::{Measure, Scenario};
 
 const USAGE: &str = "\
 Measures what isotape costs over bare V8. See bench/README.md.
@@ -196,8 +196,9 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             eprintln!("measuring {} with {}", scenario.id, v8.name);
             let mut sides: Vec<Side> = SIDES
                 .iter()
-                .map(|(name, _)| Side {
-                    name: (*name).into(),
+                .map(|side| Side {
+                    name: side.name.into(),
+                    base: side.base,
                     launches: Vec::new(),
                 })
                 .collect();
@@ -283,6 +284,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         commit: commit.clone(),
         platform: platform.clone(),
         rustc: ask("rustc", &["--version"])?,
+        node: driver::node()?,
         machine: sys::facts()?,
         plan,
         limits: Limits::now(),
@@ -401,14 +403,16 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
     if !cleaned.is_ok_and(|status| status.success()) {
         return Err("cargo cannot remove the V8 it built before".into());
     }
+    let mut features = v8.features.to_vec();
+    // The worker does not start this V8 by itself: it cannot count what it takes from malloc.
+    if !v8.features.contains(&"ptrcomp") {
+        features.push("isotape-worker/uncounted-for-bench");
+    }
     let output = cargo()
         .args(["build", "--locked", "--release", "--no-default-features"])
-        .args([
-            "-p",
-            env!("CARGO_PKG_NAME"),
-            "--features",
-            &v8.features.join(","),
-        ])
+        // The worker is the part of isotape that a service starts. Both have a feature of each name.
+        .args(["-p", env!("CARGO_PKG_NAME"), "-p", "isotape-worker"])
+        .args(["--features", &features.join(",")])
         // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
         .arg("--message-format=json-render-diagnostics")
         .output()
@@ -421,7 +425,8 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
         let message: serde_json::Value = serde_json::from_str(line).ok()?;
         Some(PathBuf::from(message["executable"].as_str()?))
     });
-    programs.next_back().ok_or("cargo built no program".into())
+    let program = programs.find(|program| program.ends_with(env!("CARGO_PKG_NAME")));
+    program.ok_or("cargo built no program".into())
 }
 
 /// Where cargo looks for settings. The repository has none, and git may ignore those in it.
@@ -455,9 +460,12 @@ fn check() -> Result<(), String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut identities = Vec::new();
     for scenario in scenarios::all() {
-        for (_, side) in SIDES {
-            let mut engine = Engine::start(&program, side, &scenario)?;
-            engine.samples(1)?;
+        for side in SIDES {
+            let mut engine = Engine::start(&program, side.engine, &scenario)?;
+            match scenario.measure {
+                Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
+                _ => engine.samples(1).map(drop)?,
+            }
             let identity = engine.identity()?;
             engine.finish()?;
             driver::verify(&identity, cfg!(feature = "ptrcomp"))?;
@@ -559,8 +567,8 @@ mod tests {
     }
 
     /// Goes red when the version changes and an entry does not. Whether the hash in it is right
-    /// shows when something is built with it: in CI those with pointer compression, in a run of
-    /// the harness the others, too.
+    /// shows when something is built with it: in CI all but the one without pointer compression for
+    /// macOS, and in a run of the harness that one, too.
     #[test]
     fn a_new_v8_needs_every_entry_to_change() {
         let lock = include_str!("../../Cargo.lock");
@@ -578,10 +586,18 @@ mod tests {
 
         let ci = include_str!("../../.github/workflows/ci.yml");
         let macos = include_str!("../../.github/workflows/macos.yml");
-        for (file, platform) in [(ci, "linux-x86_64"), (macos, "macos-aarch64")] {
-            let hash = BUILDS[0].archive(platform).unwrap().sha256;
+        for (file, v8, platform) in [
+            (ci, &BUILDS[0], "linux-x86_64"),
+            (ci, &BUILDS[1], "linux-x86_64"),
+            (macos, &BUILDS[0], "macos-aarch64"),
+        ] {
+            let hash = v8.archive(platform).unwrap().sha256;
             let line = format!("RUSTY_V8_ARCHIVE_SHA256: {hash}\n");
-            assert!(file.contains(&line), "CI and BUILDS differ for {platform}");
+            assert!(
+                file.contains(&line),
+                "CI and BUILDS differ: {} for {platform}",
+                v8.name
+            );
         }
     }
 

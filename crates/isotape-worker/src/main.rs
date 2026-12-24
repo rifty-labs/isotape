@@ -1,31 +1,59 @@
 //! The process programs run in. The service starts it and speaks the protocol of
 //! `docs/protocol.md` with it over two pipes.
 
+mod calls;
 mod end;
 mod outbox;
 mod serve;
 
 use std::process::ExitCode;
 
+use serve::For;
+
 const USAGE: &str = "\
 Runs JavaScript for the npm package `isotape`, which starts this program by itself.
 
-usage: isotape-worker serve
+usage: isotape-worker serve [--ahead | --shared-process]
        isotape-worker --version
+       isotape-worker --v8
 
 `serve` reads the protocol of docs/protocol.md from descriptor 0 and writes it to
-descriptor 1. When it has to end, one line on descriptor 2 says why.";
+descriptor 1. When it has to end, one line on descriptor 2 says why. With --ahead it is
+started before anybody needs it, and does at once what else the first program would wait for.
+With --shared-process it runs programs of several tenants, and their clocks go in steps of 0.1 ms.
+`--v8` says as JSON which V8 it is linked with, and how it starts it. The bench asks that.";
+
+fn v8() -> String {
+    isotape_core::start_v8(|why| {
+        eprintln!("isotape: {why}");
+        std::process::abort()
+    });
+    let v8 = isotape_core::v8_identity();
+    // Neither flags nor a version have anything in them that JSON writes in another way.
+    format!(
+        r#"{{"version":{:?},"flags":{:?},"cache_tag":{},"heap_ceiling_bytes":{}}}"#,
+        v8.version,
+        isotape_core::V8_FLAGS,
+        v8.cache_tag,
+        v8.heap_ceiling_bytes
+    )
+}
 
 fn main() -> ExitCode {
+    #[cfg(feature = "uncounted-for-bench")]
+    isotape_core::allow_uncounted_malloc();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["serve"] => serve::serve(isotape_sandbox::lock_down),
+        ["serve", ref options @ ..] if let Some(whom) = For::read(options) => {
+            serve::serve(isotape_sandbox::lock_down, whom)
+        }
         ["--version"] => println!(
             "isotape-worker {} (V8 {})",
             env!("CARGO_PKG_VERSION"),
             isotape_core::v8_version()
         ),
+        ["--v8"] => println!("{}", v8()),
         ["--help"] => println!("{USAGE}"),
         _ => {
             eprintln!("{USAGE}");

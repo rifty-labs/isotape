@@ -5,20 +5,25 @@
 //! connection, start a program, or read or signal another process. What it can do is compute,
 //! ask for memory, start threads, and use the descriptors it was left with.
 //!
-//! It needs no root, no capability and no user namespace, and works inside a container with
-//! Docker's default settings. Linux on x64 only, for now; elsewhere it fails with
-//! [`Unavailable::Platform`].
+//! Linux on x64 and macOS on Apple silicon, for now; elsewhere it fails with
+//! [`Unavailable::Platform`]. It needs no root. On Linux it needs no capability and no user namespace
+//! either, and works inside a container with Docker's default settings. macOS is the weaker one of
+//! the two, see [below](#macos).
 //!
-//! ```standalone_crate,ignore-darwin
+//! ```standalone_crate,ignore-x86_64-apple,ignore-aarch64-unknown-linux
 //! use std::io::{Write, stderr, stdin, stdout};
 //! use std::os::fd::AsFd;
 //!
-//! // Start everything that needs files first. Then, on the main thread:
+//! // Before anything starts a thread or opens a file:
 //! let (input, output, errors) = (stdin(), stdout(), stderr());
-//! // SAFETY: this program uses no other descriptors, and no environment from here on.
-//! let locked = unsafe {
-//!     isotape_sandbox::lock_down(&[input.as_fd(), output.as_fd(), errors.as_fd()])
+//! // SAFETY: this program uses no other descriptor that it was started with, and nothing has looked
+//! // at the environment.
+//! let closed = unsafe {
+//!     isotape_sandbox::close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()])
 //! };
+//! // Start everything that needs files. Then, on the main thread:
+//! // SAFETY: this program uses no environment from here on.
+//! let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_down(closed) });
 //! if let Err(unavailable) = locked {
 //!     // Never go on without the lock: say why, and end.
 //!     eprintln!("{unavailable}");
@@ -33,20 +38,25 @@
 //!
 //! In this order:
 //!
-//! 1. Make sure that no signal mask blocks SIGSYS. A program inherits the mask of whoever
+//! 1. Call [`close_inherited`], first of all, while the main thread is the only one. V8's threads
+//!    open files when they start, and may close them only after the lock.
+//! 2. Make sure that no signal mask blocks SIGSYS. A program inherits the mask of whoever
 //!    starts it, and a thread that of the thread that made it. Under a blocked SIGSYS a call
 //!    that would be reported, or answered with an error, ends the process without a word.
-//!    [`lock_down`] can unblock it for its own thread only.
-//! 2. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
+//!    [`lock_down`] can unblock it for its own thread only. On macOS [`close_inherited`] does this,
+//!    and for faults, too: a thread whose fault is blocked repeats it there for ever.
+//! 3. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
 //!    it. By default V8 opens `/dev/urandom` for every new isolate. The sandbox forbids that,
-//!    and V8 on its own would take the clock instead and say nothing.
-//! 3. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
+//!    and V8 on its own would take the clock instead and say nothing. On macOS it asks the C library,
+//!    which works under the lock, and needs no other source.
+//! 4. Start V8: platform and `v8::V8::initialize`. Its threads may run already; the lock
 //!    covers them. Isolates and more threads can be made later.
-//! 4. Read what has to come from disk, such as a stored snapshot.
-//! 5. Call [`lock_down`], on the main thread.
-//! 6. Only now tell the service that the worker is ready. The service sends no guest code
-//!    before that. So no guest byte is there before the lock, and the service was alive when
-//!    the lock tied the worker to it.
+//! 5. Read what has to come from disk, such as a stored snapshot. Close what you open: the lock
+//!    does not, but for sockets on macOS, and an owned process could go on using it.
+//! 6. Call [`lock_down`], on the main thread.
+//! 7. Only now greet the service, and read from it only after that. Guest code it has sent already waits
+//!    in the pipe, so no guest byte is in the process before the lock. If the greeting cannot be written,
+//!    end: the service is gone, and on Linux perhaps since before the lock tied the worker to it.
 //!
 //! Until the lock, do not let anything into the process that works without system calls of its
 //! own or beside the common table of descriptors. The lock cannot see it, and an owned process
@@ -66,10 +76,12 @@
 //!
 //! # What the lock consists of
 //!
+//! This and the next three parts are about Linux; [macOS](#macos) has its own.
+//!
 //! - **A filter on system calls** (seccomp) over all threads, present and future. It is a list
 //!   of what is allowed, made by running V8 under it, with arguments checked where one call
 //!   can do harmless and harmful things. `src/linux/filter.rs` has the list and the reasons.
-//! - **Descriptors**: all are closed but those in `keep`. A descriptor that is kept is a gift:
+//! - **Descriptors**: all that the process was started with are closed but those in `keep`. A descriptor that is kept is a gift:
 //!   whatever reading and writing do with it, an owned process can do. Keep pipes or sockets
 //!   made for this worker, and not the service's own log file or terminal.
 //! - **The environment** is overwritten in memory, where it may hold the service's secrets.
@@ -116,29 +128,130 @@
 //! to 2.36 asks for by a call that could also look at any file.
 //!
 //! The C library blocks all signals while it starts a program or a thread. A forbidden call in
-//! there ends the process without the line.
+//! there ends the process without the line. So does one of the exceptions, but for `clone3`.
 //!
 //! # What it costs
 //!
-//! One lock is 14 system calls when the process starts: 2 to know the thread, 2 settings, 3 to
-//! find the environment, 2 to report forbidden calls, 2 for the filter, 3 to learn how many
-//! places for descriptors there are. Then one for each gap between the kept descriptors, so one
-//! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it
-//! is one for each place in the table, which is as large as that of the service. After that the
-//! kernel runs the filter before each system call. Calling JavaScript makes none.
+//! [`close_inherited`] reads one file to learn how many threads and how many places for descriptors
+//! there are, and closes with one system call for each gap between the kept descriptors, so with one
+//! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it is one
+//! for each place in the table, which is as large as that of the service.
+//!
+//! The lock is 11 system calls: 2 to know the thread, 2 settings, 3 to find the environment, 2 to
+//! report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
+//! system call. Calling JavaScript makes none.
+//!
+//! # macOS
+//!
+//! macOS has no filter that a process writes for itself, but a sandbox with rules by name,
+//! `sandbox_init`. Browsers stand on it. Apple calls it deprecated, does not document its language and does
+//! not support rules of others, so a new version of macOS may break it. That is why [`lock_down`] tries the
+//! lock out before it returns: a file and a socket have to be refused; a new thread has to be able to
+//! sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has
+//! to wait for its word with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
+//!
+//! The lock consists of
+//!
+//! - **the rules**, `src/macos/profile.sb`. They allow what V8 and the worker were seen to need, by the
+//!   number of the system call and the name of the kernel's routine, and refuse the rest;
+//! - **rights to send messages** to services of the system. A process has some from its start, and the
+//!   rules do not take them. [`close_inherited`] gives them back, and [`lock_down`] fails if one is there;
+//! - **descriptors and the environment**, as on Linux. One variable stays: `TZ=UTC`;
+//! - **no core dump**. The system's crash reporter still writes its report, with registers and stacks.
+//!
+//! What an owned process can do there and not on Linux:
+//!
+//! - **It can outlive the service.** Nothing on macOS ties a process to its parent.
+//! - It can load libraries of the system, whose code every process has in memory anyway.
+//! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
+//!   processes are in each. The kernel does not ask the rules about this.
+//!
+//! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
+//!
+//! A forbidden call ends the process by SIGSYS and one line, as on Linux. The line has no path, and it
+//! can be wrong about the call: macOS tells the main thread, whichever thread it was. The log of the
+//! system has it right, and the line has the command that asks it. Some acts only get an error, because
+//! the call itself is needed or macOS does not ask about it by its number: a signal to another process,
+//! a question about another process. For a process that does not exist `kill` answers just that.
+//! `sendto` gets an error, too: the C library complains to the system's log by it. So does `socket`: the lock
+//! is tried out by it.
+//!
+//! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
+//! by a call that is forbidden.
+//!
+//! It costs once per process. [`close_inherited`]: one question for the number of threads, one for the
+//! open descriptors and one call to close each that is not kept, and two lists of the rights, with a few
+//! calls for each. The lock: compiling the rules, a list of the open descriptors, one connection to the
+//! system's log, a list of the rights again, one thread. After that the kernel looks at its rules before
+//! each system call.
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[path = "linux/mod.rs"]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod line;
+
+#[cfg_attr(
+    all(target_os = "linux", target_arch = "x86_64"),
+    path = "linux/mod.rs"
+)]
+#[cfg_attr(
+    all(target_os = "macos", target_arch = "aarch64"),
+    path = "macos/mod.rs"
+)]
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    path = "none.rs"
+)]
 mod system;
 
 use std::fmt;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
-/// Locks this process, with all its threads, until it ends. Of its open descriptors only those
-/// in `keep` stay open. The [crate's documentation](crate) says when to call it.
+/// The descriptors that this process inherited are closed. Only [`close_inherited`] makes one, and
+/// [`lock_down`] takes it.
+#[derive(Debug)]
+pub struct Closed {
+    kept: Vec<RawFd>,
+}
+
+/// Closes every descriptor but those in `keep`. This comes first, while the process has one thread:
+/// a number that is closed under another thread may mean a new file by the time that thread closes
+/// it, and then somebody reads what is for somebody else.
 ///
 /// Keep stderr (2), or nobody will learn which call was forbidden.
+///
+/// On macOS it also gives back the rights to talk to services of the system, which every process is
+/// started with. Libraries that want such a service later (notifications, users, network names) get an
+/// error or, once the lock is on, may end the process by a forbidden call. A crash reporter that the
+/// service has set for itself and its programs hears nothing of this process any more. And it fixes the time
+/// zone to UTC, and makes sure that SIGSYS and the signals of faults are neither blocked nor ignored.
+///
+/// Where isotape has no sandbox this does nothing, and [`lock_down`] says so.
+///
+/// # Errors
+///
+/// [`Unavailable`], as for [`lock_down`].
+///
+/// # Safety
+///
+/// From the call on, nothing in this process uses a descriptor that was open and is not in `keep`,
+/// not even to close it. Nothing uses a pointer into the environment that is older than the call.
+pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavailable> {
+    // SAFETY: the contract is the same.
+    unsafe { system::close_inherited(keep)? };
+    Ok(Closed {
+        kept: keep.iter().map(AsRawFd::as_raw_fd).collect(),
+    })
+}
+
+/// Locks this process, with all its threads, until it ends. What was opened since
+/// [`close_inherited`] stays open, but for sockets on macOS. The [crate's documentation](crate) says
+/// when to call it.
 ///
 /// # Errors
 ///
@@ -147,27 +260,19 @@ use std::os::fd::BorrowedFd;
 ///
 /// # Safety
 ///
-/// From the call on, nothing in this process uses
+/// From the call on, nothing in this process uses the environment as it was, or a pointer into it
+/// (`getenv`). Reading variables stays possible and finds none, on macOS only `TZ=UTC`.
 ///
-/// - a descriptor that is not in `keep`, not even to close it: its number may soon mean
-///   another one. V8's threads may be reading a file at that moment; they go on without it;
-/// - the environment as it was, or a pointer into it (`getenv`). Reading variables stays
-///   possible and finds none.
-///
-/// Nothing reads or changes the environment on another thread during the call.
+/// Nothing reads or changes the environment on another thread during the call. On macOS nothing uses a socket
+/// that was opened since [`close_inherited`], not even to close it: the call closes them. The descriptors that
+/// were kept are still open: another socket with the number of one would stay open.
 ///
 /// The process has no io_uring, no shared mapping of a file that was opened for writing, and no
 /// thread with its own table of descriptors. The lock would not cover them; see "When to call
 /// it" in the [crate's documentation](crate).
-pub unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
     // SAFETY: the contract is the same.
-    return unsafe { system::lock_down(keep) };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    {
-        let _ = keep;
-        Err(Unavailable::Platform)
-    }
+    unsafe { system::lock_down(&closed.kept) }
 }
 
 /// Why the process could not be locked down. The text says what the system lacks and what to
@@ -177,6 +282,8 @@ pub unsafe fn lock_down(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
 pub enum Unavailable {
     /// There is no sandbox for this operating system and processor yet.
     Platform,
+    /// [`close_inherited`] was called when the process had more threads than one.
+    NotAlone,
     /// [`lock_down`] was called on a thread other than the first one.
     NotMainThread,
     /// `/proc/self` cannot be read, so descriptors and environment cannot be found.
@@ -190,6 +297,14 @@ pub enum Unavailable {
     Filter(io::Error),
     /// This thread has a filter of its own, so the process cannot get one for all threads.
     Thread(u32),
+    /// This version of macOS is older than those isotape is tested on.
+    TooOld(String),
+    /// macOS refused the profile, with this text.
+    Profile(String),
+    /// The process has the right to send messages to this many ports of other processes.
+    Reaches(usize),
+    /// The lock is on, but does not do what it should.
+    Check(&'static str),
 }
 
 impl fmt::Display for Unavailable {
@@ -197,7 +312,12 @@ impl fmt::Display for Unavailable {
         f.write_str("the sandbox for the worker process is not available: ")?;
         match self {
             Self::Platform => f.write_str(
-                "isotape has none for this system yet, only for Linux on x64. Run it there",
+                "isotape has none for this system yet, only for Linux on x64 and macOS on Apple \
+                 silicon. Run it there",
+            ),
+            Self::NotAlone => f.write_str(
+                "the descriptors the worker inherited have to be closed before it starts a \
+                 thread. This is a mistake in isotape, please report it",
             ),
             Self::NotMainThread => f.write_str(
                 "it has to be set up on the main thread of the worker. This is a mistake in \
@@ -207,6 +327,13 @@ impl fmt::Display for Unavailable {
                 f,
                 "/proc/self could not be read ({error}). Mount /proc where this service runs"
             ),
+            Self::Setting { what, error } if cfg!(target_os = "macos") => {
+                write!(
+                    f,
+                    "macOS refused {what} ({error}). This version of macOS may be too new for isotape: \
+                     please report it, with the version"
+                )
+            }
             Self::Setting { what, error } => write!(
                 f,
                 "the system refused {what} ({error}). If this service runs in a container or \
@@ -223,6 +350,27 @@ impl fmt::Display for Unavailable {
                 "thread {id} of the worker has a filter on system calls of its own. This is a \
                  mistake in isotape, please report it"
             ),
+            Self::TooOld(version) => write!(
+                f,
+                "this is macOS {version}, and isotape needs macOS 15.8 or later. Update macOS"
+            ),
+            Self::Profile(why) => write!(
+                f,
+                "macOS refused the rules isotape gives it ({why}). It does so if this service is in a \
+                 sandbox already, such as that of an app from the App Store or of `sandbox-exec`: start \
+                 it outside. If it is in none, this version of macOS may be too new for isotape: please \
+                 report it, with the version"
+            ),
+            Self::Reaches(ports) => write!(
+                f,
+                "the worker still has {ports} ways to send messages to other processes. This is a \
+                 mistake in isotape, please report it"
+            ),
+            Self::Check(what) => write!(
+                f,
+                "macOS took the rules isotape gives it, but they do not work as they should: {what}. \
+                 This version of macOS may be too new for isotape: please report it, with the version"
+            ),
         }
     }
 }
@@ -231,7 +379,14 @@ impl std::error::Error for Unavailable {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Proc(error) | Self::Setting { error, .. } | Self::Filter(error) => Some(error),
-            Self::Platform | Self::NotMainThread | Self::Thread(_) => None,
+            Self::Platform
+            | Self::NotAlone
+            | Self::NotMainThread
+            | Self::Thread(_)
+            | Self::TooOld(_)
+            | Self::Profile(_)
+            | Self::Reaches(_)
+            | Self::Check(_) => None,
         }
     }
 }

@@ -9,6 +9,10 @@ publish.workspace = true
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 libc = "0.2"
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libc = "0.2"
+mach2 = "0.6"
+
 # Only the tests run V8, and it has to be the V8 the core uses: `v8` gets its features from there.
 [dev-dependencies]
 isotape-core = { workspace = true, features = ["ptrcomp"] }

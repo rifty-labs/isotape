@@ -1,0 +1,114 @@
+//! What a run costs in the steps that are dear, as exact numbers. A change that raises one says why.
+//!
+//! One test: the counts are of the whole process.
+
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+use common::{Ended, model::Model, program, state, string};
+use isotape_core::{Counts, Program, counts};
+
+/// Counts the pieces of memory with room for [`LARGE`] bytes.
+struct Counting;
+
+const LARGE: usize = 1 << 20;
+static LARGE_PIECES: AtomicU32 = AtomicU32::new(0);
+
+fn note(size: usize) {
+    if size >= LARGE {
+        LARGE_PIECES.fetch_add(1, Relaxed);
+    }
+}
+
+// SAFETY: every call goes to `System` unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note(layout.size());
+        // SAFETY: the caller keeps the contract of `alloc`, which is the same here.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note(layout.size());
+        // SAFETY: as above.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: `at` came from `System`, by the methods here.
+        unsafe { System.dealloc(at, layout) }
+    }
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        note(size);
+        // SAFETY: `at` came from `System`, by the methods here.
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// What one run of `program` costs, and the large pieces of memory it took from Rust's allocator.
+#[track_caller]
+fn cost(program: Program, result: &str) -> (Counts, u32) {
+    let (before, pieces) = (counts(), LARGE_PIECES.load(Relaxed));
+    let running = common::start(program).unwrap();
+    let body = running.body();
+    running.gone();
+    let (after, pieces) = (counts(), LARGE_PIECES.load(Relaxed) - pieces);
+    // Only now: this takes memory of its own.
+    Ended::read(&body).assert_value(result);
+    let cost = Counts {
+        isolates: after.isolates - before.isolates,
+        isolates_from_a_state: after.isolates_from_a_state - before.isolates_from_a_state,
+        contexts: after.contexts - before.contexts,
+        contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
+        compiles: after.compiles - before.compiles,
+    };
+    (cost, pieces)
+}
+
+#[test]
+fn a_run_costs_what_is_written_here() {
+    let plain = Counts {
+        isolates: 1,
+        contexts: 1,
+        // The script that prepares `WebAssembly`, and the program.
+        compiles: 2,
+        ..Counts::default()
+    };
+    let small = || program("export default (x) => x").input(common::input(&Model::Number(1.0)));
+    assert_eq!(cost(small(), "1"), (plain, 0));
+    // Nothing is kept from the run before.
+    assert_eq!(cost(small(), "1"), (plain, 0));
+
+    let with_module = program("import { one } from 'one'; export default one");
+    let with_module = with_module.module("one", "export const one = 1");
+    let one_more = Counts {
+        compiles: 3,
+        ..plain
+    };
+    assert_eq!(cost(with_module, "1"), (one_more, 0));
+
+    let state = state("globalThis.one = 1");
+    let from_a_state = Counts {
+        isolates: 1,
+        isolates_from_a_state: 1,
+        contexts: 1,
+        contexts_from_a_state: 1,
+        // The state has the script's work in it.
+        compiles: 1,
+    };
+    let run = || program("export default one").snapshot(&state);
+    assert_eq!(cost(run(), "1"), (from_a_state, 0));
+
+    // The value goes straight from the message into V8.
+    let large = string(&"x".repeat(LARGE + 1));
+    let takes = |code: &str| program(code).input(common::input(&large));
+    let (_, pieces) = cost(takes("export default (x) => x.length"), "1048577");
+    assert_eq!(pieces, 0, "reading an input");
+    // And into the message that the service gets, which is the one large piece.
+    let text = "export default 'x'.repeat(2 ** 20 + 1)";
+    let (_, pieces) = cost(program(text), &format!("{:?}", "x".repeat(LARGE + 1)));
+    assert_eq!(pieces, 1, "writing a result");
+}

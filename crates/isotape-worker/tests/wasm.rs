@@ -3,7 +3,10 @@
 
 mod service;
 
-use service::hostile::{NEXT, NEXT_RESULT, hostile, hostile_job, lost_job};
+use service::hostile::{
+    DID_NOT_STOP, NEXT, NEXT_RESULT, OUT_OF_MEMORY, STACK_FULL, assert_lost, hostile, hostile_job,
+    lost_job,
+};
 use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
 
 /// Takes nothing of `buffersMiB`. `attempt` gives an error as a text instead of throwing it.
@@ -486,7 +489,7 @@ fn a_loop_of_long_instructions_costs_the_process() {
         // One page more. V8 collects garbage each time before it gives up.
         ("grow", "0x41, 1, 0x40, 0, 0x1a"),
     ] {
-        let ended = lost_job(&Job {
+        let job = Job {
             wall_ms: 1000,
             ..job(&format!(
                 "const code = [0, 3, 0x40, {body}, 0x0c, 0, 0x0b, 0x0b];
@@ -494,7 +497,8 @@ fn a_loop_of_long_instructions_costs_the_process() {
                    section(5, [1, 0, 0x80, 4]), section(7, [1, 1, 102, 0, 0]),
                    section(10, [1], leb(code.length), code)))).exports.f()"
             ))
-        });
+        };
+        let ended = lost_job(&job, DID_NOT_STOP);
         assert_eq!(ended.outcome, Outcome::Limit("wall"), "{name}");
     }
 }
@@ -519,7 +523,7 @@ fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
         let mut ended = None;
         while ended.is_none() {
             match service.next() {
-                Message::Leaving => worn_out = true,
+                Message::WornOut => worn_out = true,
                 Message::Ended(id, end) if id == run => ended = Some(end),
                 other => panic!("{other:?}"),
             }
@@ -546,7 +550,7 @@ fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
 #[test]
 fn checking_functions_counts_however_many_there_are() {
     for _ in 0..3 {
-        lost_job(&Job {
+        let job = Job {
             heap_mib: 512,
             buffers_mib: 512,
             ..job("const nested = (n) => {
@@ -555,8 +559,8 @@ fn checking_functions_counts_however_many_there_are() {
                    };
                    WebAssembly.validate(wasm(T0, section(3, leb(9), times(9, [0])),
                      section(10, [9], ...Array(8).fill(nested(1e5)), nested(2.4e6))))")
-        })
-        .assert_limit("memory");
+        };
+        lost_job(&job, OUT_OF_MEMORY).assert_limit("memory");
     }
 }
 
@@ -648,7 +652,7 @@ fn an_object_of_web_assembly_is_no_value() {
 /// remember each of 1000 variables at each of 4000 loops inside each other.
 #[test]
 fn optimizing_counts() {
-    lost_job(&job(
+    let job = job(
         "const loops = 4000, add = (i) => [0x20, ...leb(i), 0x20, 0, 0x6a, 0x21, ...leb(i)];
          const variables = Array.from({ length: 1000 }, (_, i) => add(i + 1)).flat();
          const body = cat([1], leb(1000), [0x7f], times(loops, [3, 0x40]), variables,
@@ -658,8 +662,8 @@ fn optimizing_counts() {
          const { f } = new WebAssembly.Instance(module).exports;
          for (let i = 0; i < 10000; i++) f(0);
          'not optimized'",
-    ))
-    .assert_limit("memory");
+    );
+    lost_job(&job, OUT_OF_MEMORY).assert_limit("memory");
 }
 
 /// Bounds are checked in the code itself, not with a signal: a signal for a full stack is ours.
@@ -690,13 +694,11 @@ fn an_access_out_of_bounds_is_an_error_and_a_full_stack_still_ends_only_its_prog
         modules: &[("names", &renames)],
         ..Job::new("import { x0 } from 'names'")
     });
-    service.leaving_with(full);
     service.end_of(full).assert_limit("memory");
+    service.leaving();
     service.answer(&call, &Model::Undefined);
     service.end_of(beside).assert_value(expected);
-    service
-        .close()
-        .assert_said(0, "a program did not stop when told, or V8 could not go on");
+    assert_lost(&service.close(), 0, STACK_FULL);
 }
 
 #[test]

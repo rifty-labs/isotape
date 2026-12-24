@@ -5,11 +5,11 @@
 mod common;
 
 use std::process::Command;
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use common::{Ended, Outcome, show, string};
-use isotape_core::{Answer, Limits, Outlet, Program, Run, Snapshot};
+use isotape_core::{Answer, Error, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
 use isotape_protocol::Violation;
 
 const MIB: usize = 1 << 20;
@@ -18,6 +18,8 @@ const MIB: usize = 1 << 20;
 fn alone(name: &str, scene: fn()) {
     const CHILD: &str = "ISOTAPE_SCENE";
     if std::env::var(CHILD).is_ok_and(|it| it == name) {
+        // How long V8 keeps pages of programs that have ended. Its clock must not decide what a scene finds.
+        v8::V8::set_flags_from_string("--memory-pool-timeout=3600");
         return scene();
     }
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -48,7 +50,7 @@ macro_rules! scenes {
 
 enum Said {
     Call(u32),
-    Leaving,
+    Leaving(Lost),
     Ended(Ended),
 }
 
@@ -58,8 +60,11 @@ impl Outlet for Line {
     fn call(&self, call: u32, _: &mut Vec<u8>) {
         let _ = self.0.send(Said::Call(call));
     }
-    fn leaving(&self) {
-        let _ = self.0.send(Said::Leaving);
+    fn leaving(&self, why: Lost) {
+        let _ = self.0.send(Said::Leaving(why));
+    }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
         let _ = self.0.send(Said::Ended(Ended::read(&body)));
@@ -86,11 +91,11 @@ fn program(heap_bytes: usize, body: &str) -> Program {
     })
 }
 
-/// How a program ended, and whether its thread was lost with it.
+/// How a program ended, and why its thread was lost with it, if it was.
 #[derive(Debug, PartialEq)]
 struct End {
     outcome: String,
-    was_lost: bool,
+    lost: Option<Lost>,
 }
 
 impl Actor {
@@ -106,10 +111,10 @@ impl Actor {
 
     /// Waits until the program waits for the test, or ends.
     fn waits(&self) -> Result<u32, End> {
-        let mut was_lost = false;
+        let mut lost = None;
         loop {
             match self.says.recv().unwrap() {
-                Said::Leaving => was_lost = true,
+                Said::Leaving(why) => lost = Some(why),
                 Said::Call(call) => return Ok(call),
                 Said::Ended(ended) => {
                     let outcome = match &ended.outcome {
@@ -117,7 +122,7 @@ impl Actor {
                         Outcome::Limit(limit) => (*limit).to_owned(),
                         other => format!("{other:?}"),
                     };
-                    return Err(End { outcome, was_lost });
+                    return Err(End { outcome, lost });
                 }
             }
         }
@@ -132,6 +137,32 @@ impl Actor {
         self.waits().expect_err("it waits for the test")
     }
 
+    /// The same, however often it calls before. A thread that does not come back is known to be lost only a while
+    /// after the end is said, so this waits for one or the other.
+    fn end_for_good(self) -> End {
+        let mut end = std::iter::repeat_with(|| self.waits())
+            .find_map(Result::err)
+            .unwrap();
+        drop(self.run);
+        while end.lost.is_none()
+            && let Ok(said) = self.says.recv()
+        {
+            if let Said::Leaving(why) = said {
+                end.lost = Some(why);
+            }
+        }
+        end
+    }
+
+    /// What it waits for the test with, if it does already.
+    fn has_called(&self) -> Option<u32> {
+        match self.says.try_recv() {
+            Ok(Said::Call(call)) => Some(call),
+            Ok(_) => panic!("it ended"),
+            Err(_) => None,
+        }
+    }
+
     fn has_said_something(&self) -> bool {
         self.says.try_recv().is_ok()
     }
@@ -143,10 +174,38 @@ impl Actor {
     }
 }
 
+fn bytes_of(code: &str) -> Vec<u8> {
+    let long = Duration::from_secs(120);
+    let setup = Setup::new(code).limits(Limits {
+        heap_bytes: 1200 * MIB,
+        wall_time: long,
+        cpu_time: long,
+        ..Limits::default()
+    });
+    match common::prepare(setup).outcome {
+        Outcome::Environment(state) => state,
+        other => panic!("no state: {other:?}"),
+    }
+}
+
+fn state_of(code: &str) -> Snapshot {
+    // SAFETY: this process has just stored it.
+    unsafe { Snapshot::from_state(Arc::new(bytes_of(code))) }.unwrap()
+}
+
+/// `state` with other numbers for what it holds.
+fn with_held(state: &[u8], bytes: usize, addresses: usize) -> Result<Snapshot, Error> {
+    let mut state = state.to_vec();
+    state[32..40].copy_from_slice(&(bytes as u64).to_le_bytes());
+    state[40..48].copy_from_slice(&(addresses as u64).to_le_bytes());
+    // SAFETY: this process has stored it, and V8's part is as it was.
+    unsafe { Snapshot::from_state(Arc::new(state)) }
+}
+
 fn ended(outcome: &str) -> End {
     End {
         outcome: outcome.to_owned(),
-        was_lost: false,
+        lost: None,
     }
 }
 
@@ -177,6 +236,47 @@ fn fill_with_pages_of_ended_programs() {
     assert!(isotape_core::heap_range().1 > 2000 * MIB);
 }
 
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (self.0 >> 33) % end
+    }
+}
+
+/// The same for programs. They have `s`.
+const RANDOM: &str = "const r = n => (s = (Math.imul(s, 1103515245) + 12345) >>> 1) % n;";
+
+/// Objects of every shape: long and short, just past half a step of the range, tables that grow, garbage.
+const WILD: &str = "let all = [];
+    const text = '[' + '[1,2,3],'.repeat(20_000) + '0]';
+    const shapes = [
+        () => new Array(1 << (10 + r(12))).fill(1.5),
+        () => Array.from({ length: 1 << r(9) }, () => new Array(16_800 + r(12_000)).fill(1.5)),
+        () => { const it = 'x'.repeat(1 << (12 + r(13))) + r(100); it.indexOf('y'); return it },
+        () => { const it = new Map(); for (let i = 1 << (8 + r(11)); i > 0; i--) it.set(i, i); return it },
+        () => { const it = new WeakMap(); for (const some of all) it.set(new Object(some), it); return it },
+        () => { const it = []; for (let i = 1 << (8 + r(14)); i > 0; i--) it.push(i + 0.5); it.length >>= r(4); return it },
+        () => new WebAssembly.Table({ initial: 1 << (8 + r(13)), element: r(2) ? 'externref' : 'anyfunc' }),
+        () => 'ab'.repeat(1 << (8 + r(10))).match(/ab/g),
+        () => Array.from({ length: 1 << r(8) }, () => JSON.parse(text)),
+        () => Array.from({ length: 1 << r(18) }, (_, i) => ({ i, some: [i, i + 0.5] })),
+        () => { all = all.filter(() => r(3)); return 0 },
+        () => { for (let i = 0; i < 50; i++) new Array(1 << (10 + r(9))).fill(1.5); return 0 },
+        () => { for (const it of all) if (it instanceof WebAssembly.Table && r(3) === 0) it.grow(1 << r(16)); return 0 },
+    ];
+    for (;;) {
+        await host.go();
+        for (let i = 1 + r(6); i > 0; i--) {
+            try { all.push(shapes[r(shapes.length)]()) } catch {}
+        }
+        if (r(12) === 0) all = [];
+    }";
+
 scenes! {
     /// V8 keeps the pages of programs that have ended for up to 16 s. They are nobody's.
     fn pages_of_ended_programs_are_no_neighbours_loss() {
@@ -188,6 +288,40 @@ scenes! {
         for (program, call) in next.iter().zip(calls) {
             program.go(call);
             assert_eq!(program.end(), ended("110"));
+        }
+    }
+
+    /// V8 gives pages that one program has left to any that needs some, and asks nobody. So a program could take them
+    /// on top of its share, and the one they were meant for would miss them. Whoever begins finds its share free.
+    fn pages_v8_hands_on_are_no_neighbours_loss() {
+        // 700 MiB in 1325 MiB of addresses, and the share has 1400.
+        let wasteful = "const all = [];
+            for (let i = 0; i < 5300; i++) all.push(new Array(16_800).fill(1.5));
+            await host.go();
+            for (let i = 0; i < 300_000; i++) all.push(new Array(1000).fill(1.5));
+            return all.length";
+        let wasteful = [(); 2].map(|()| Actor::start(1352 * MIB, wasteful));
+        let calls = wasteful.each_ref().map(|program| program.waits().unwrap());
+        // With the next one no address is left beyond the shares.
+        let fill = "const all = [];
+            for (let i = 0; i < 88_000; i++) all.push(new Array(1000).fill(1.5));
+            return all.length";
+        let before = Actor::start(736 * MIB, fill);
+        assert_eq!(before.end(), ended("88000"));
+        before.gone();
+        let next = Actor::start(736 * MIB, &format!("await host.go(); {fill}"));
+        let go = next.waits().unwrap();
+        let open = isotape_core::heap_range().1;
+        assert!(open + 736 * MIB <= 3968 * MIB, "{open} open");
+        for (program, call) in wasteful.iter().zip(calls) {
+            program.go(call);
+        }
+        next.go(go);
+        assert_eq!(next.end(), ended("88000"));
+        // The first may have what the other one gives back.
+        for program in wasteful {
+            let end = program.end();
+            assert!(end == ended("memory") || end == ended("305300"), "{end:?}");
         }
     }
 
@@ -233,12 +367,106 @@ scenes! {
         assert_eq!(program.end(), ended("900000"));
     }
 
+    /// The others need the rest of the range, and most of what this program wastes is garbage. A small collection
+    /// does not see that, so it is no reason to stop anybody.
+    fn wasted_addresses_that_are_garbage_do_not_end_a_program() {
+        let others = [2048, 892].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        // At most 250 MiB in 500 MiB of addresses are in use. The share has 548.
+        let run = Actor::start(500 * MIB, "let all = []; let count = 0;
+            for (let i = 0; i < 20_000; i++) {
+                if (all.length === 2000) all = [];
+                all.push(new Array(16_800).fill(1.5));
+                count += all.at(-1).length;
+            }
+            return count");
+        assert_eq!(run.end(), ended("336000000"));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
+    /// Each result has 130 KiB in 256 KiB of addresses, and the one call that makes them all does not look whether the
+    /// program is stopped.
+    fn addresses_wasted_in_one_call_are_the_loss_of_that_program() {
+        let neighbour = "await host.go();
+            const all = [];
+            for (let i = 0; i < 25; i++) {
+                const some = new Array(1024);
+                for (let j = 0; j < 1024; j++) some[j] = { a: new Array(400).fill(1.5) };
+                all.push(some);
+            }
+            return all.length";
+        let hostile = "const text = 'a'.repeat(133_000); text.indexOf('b');
+            const all = new Array(3_000_000).fill('b').fill(text, 0, 1000);
+            await host.go();
+            return all.map(Function.prototype.call, String.prototype.toUpperCase).length";
+        let start = |code, count| {
+            let runs: Vec<_> = (0..count).map(|_| Actor::start(128 * MIB, code)).collect();
+            let calls: Vec<_> = runs.iter().map(|run| run.waits().unwrap()).collect();
+            runs.into_iter().zip(calls).collect::<Vec<_>>()
+        };
+        let neighbours = start(neighbour, 3);
+        let hostile = start(hostile, 17);
+        for (run, call) in &hostile {
+            run.go(*call);
+        }
+        // The neighbours need the room when it is gone.
+        for (run, _) in &hostile {
+            assert_eq!(run.end().outcome, "memory");
+        }
+        assert!(isotape_core::heap_range().1 <= 3584 * MIB);
+        for (run, call) in &neighbours {
+            run.go(*call);
+        }
+        for (run, _) in &neighbours {
+            assert_eq!(run.end(), ended("25"));
+        }
+    }
+
+    /// The table of an old `WeakMap` that grows to 131 KiB goes straight among the old objects. V8 collects no garbage
+    /// for that, so nobody counts afterwards what it wastes.
+    fn addresses_wasted_among_old_objects_are_counted() {
+        let others = [2048, 892].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        // 440 MiB in 875 MiB of addresses, and the share has 548.
+        let run = Actor::start(500 * MIB, "const all = [];
+            const keys = Array.from({ length: 5462 }, (_, i) => ({ i }));
+            for (let i = 0; i < 3500; i++) {
+                const map = new WeakMap();
+                for (let k = 0; k < 5461; k++) map.set(keys[k], k);
+                all.push(map);
+            }
+            for (const map of all) map.set(keys[5461], 0);
+            await host.go()");
+        assert_eq!(run.end(), ended("memory"));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
+    /// Shares take the whole range, and each program may use all its limit has room for.
+    fn all_programs_may_be_full_at_once() {
+        let others = [2048, 1264].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        let run = Actor::start(128 * MIB, "const all = [];
+            for (let i = 0; i < 1_300_000; i++) all.push({ i, text: [i, i + 0.5] });
+            return all.length");
+        assert_eq!(run.end(), ended("1300000"));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
     /// 91 MiB in 182 MiB of addresses. The program waits until the range has room for what its state wastes, on
     /// top of its share. It can be cancelled meanwhile.
     fn what_a_state_wastes_is_there_before_the_program_begins() {
         let state = "globalThis.all = [];
             for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));";
-        let state = Snapshot::build(state).unwrap();
+        let state = state_of(state);
         let start = || Actor::of(program(120 * MIB, "return all.length").snapshot(&state));
         assert_eq!(start().end(), ended("700"));
         // With these two no address is left beyond the shares.
@@ -262,27 +490,89 @@ scenes! {
         assert_eq!(waits.end(), ended("700"));
     }
 
-    /// 600 MiB in 1200 MiB of addresses, twice, beside a program with 1800 MiB. The limits fit, and the addresses
+    /// 500 MiB in 1000 MiB of addresses, twice, beside a program with 1800 MiB. The limits fit, and the addresses
     /// do not.
     fn states_that_waste_addresses_load_one_after_another() {
         let state = "globalThis.all = [];
-            for (let i = 0; i < 4680; i++) all.push(new Array(16_800).fill(1.5));";
-        let state = Snapshot::build(state).unwrap();
+            for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));";
+        let state = state_of(state);
         let neighbour = Actor::start(1900 * MIB, &format!("{IN_PIECES} {} await host.go(); return all.length",
             "for (let i = 0; i < 115; i++) all.push(new Array(1 << 20).fill(1.5));"));
         let call = neighbour.waits().unwrap();
-        let runs = [(); 2].map(|()| Actor::of(program(680 * MIB, "return all.length").snapshot(&state)));
+        let runs = [(); 2].map(|()| Actor::of(program(620 * MIB, "return all.length").snapshot(&state)));
         for run in &runs {
-            assert_eq!(run.end(), ended("4680"));
+            assert_eq!(run.end(), ended("3890"));
         }
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("225"));
     }
 
+    /// 500 MiB in 1000 MiB of addresses is about the most a state can waste. It fits beside the largest heap there is.
+    fn the_most_wasteful_state_starts_with_the_largest_heap() {
+        let state = "globalThis.all = [];
+            for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));";
+        let state = state_of(state);
+        let run = Actor::of(program(Limits::MAX_HEAP_BYTES, "return all.length").snapshot(&state));
+        assert_eq!(run.end(), ended("3890"));
+    }
+
+    /// The numbers that come with a state are not true: 182 MiB of addresses, and it says none, or fewer than
+    /// bytes. That is the loss of whoever starts from it.
+    fn a_state_that_says_too_little_takes_nothing_from_others() {
+        let state = bytes_of("globalThis.all = [];
+            for (let i = 0; i < 700; i++) all.push(new Array(16_800).fill(1.5));");
+        // With these two and one of the runs below no address is left.
+        let others = [2048, 1272].map(|heap| {
+            Actor::start(heap * MIB, "await host.go(); return new Array(12 << 20).fill(1.5).length")
+        });
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        for (bytes, addresses) in [(0, 0), (100 * MIB, 0), (usize::MAX, 1), (usize::MAX, usize::MAX)] {
+            let state = with_held(&state, bytes, addresses).unwrap();
+            let run = "for (;;) globalThis.last = Array.from({ length: 1000 }, (_, i) => ({ i }))";
+            let run = Actor::of(program(120 * MIB, run).snapshot(&state));
+            assert_eq!(run.end(), ended("memory"));
+            run.gone();
+        }
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("12582912"));
+        }
+        // No run would ever have that much.
+        assert!(matches!(with_held(&state, 0, 3000 * MIB), Err(Error::ForeignState)));
+    }
+
+    /// Both states have 1000 MiB of addresses and say none. When the second is there the range is short, and what
+    /// each has must be found out although neither collects garbage. There is room for one of them.
+    fn programs_are_counted_when_the_range_is_short() {
+        let state = bytes_of("globalThis.all = [];
+            for (let i = 0; i < 3890; i++) all.push(new Array(16_800).fill(1.5));");
+        let state = with_held(&state, 0, 0).unwrap();
+        let neighbour = Actor::start(2000 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 230; i++) all.push(new Array(1 << 20).fill(1.5));
+            return all.length");
+        let call = neighbour.waits().unwrap();
+        let runs = [(); 2].map(|()| {
+            Actor::of(program(620 * MIB, "for (;;);").snapshot(&state))
+        });
+        while !runs.iter().any(Actor::has_said_something) {
+            std::thread::yield_now();
+        }
+        // All of it is known now, and fits.
+        while isotape_core::heap_sums().1 > 384 * MIB {
+            std::thread::yield_now();
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("230"));
+        for run in &runs {
+            run.run.cancel();
+        }
+    }
+
     /// V8 finds no place for a long text of the state while it makes the isolate, and stumbles over that before
     /// anybody can tell it what to do then. That costs the run and not the process.
     fn a_state_that_finds_no_place_costs_one_run() {
-        let state = Snapshot::build("globalThis.text = 'ab'.repeat(100 << 20); text.indexOf('c')").unwrap();
+        let state = state_of("globalThis.text = 'ab'.repeat(240 << 20); text.indexOf('c')");
+        // At first 3240 MiB, then 405 of the 856 left. So 480 in one piece are nowhere.
         let holes = "const pins = []; let all = [];
             const fill = (count, size) => {
                 for (let i = 0; i < count; i++) {
@@ -291,22 +581,23 @@ scenes! {
                 }
             };
             fill(720, 1 << 17); await host.go();
-            all = []; fill(68, 1 << 19); await host.go();
+            all = []; fill(30, 1 << 19); await host.go();
             return pins.length";
         let neighbour = Actor::start(16 * MIB, "await host.go(); return 'still here'");
         let call = neighbour.waits().unwrap();
-        let programs: Vec<_> = (0..3).map(|_| Actor::start(950 * MIB, holes)).collect();
+        let programs: Vec<_> = (0..3).map(|_| Actor::start(920 * MIB, holes)).collect();
         let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
         for (program, call) in programs.iter().zip(calls) {
             program.go(call);
         }
         let calls: Vec<_> = programs.iter().map(|program| program.waits().unwrap()).collect();
-        let run = Actor::of(program(300 * MIB, "return text.length").snapshot(&state)).end();
+        let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state)).end();
         // Nothing of the program ran.
-        assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), was_lost: true });
+        let lost = Some(Lost::OutOfMemory);
+        assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), lost });
         for (program, call) in programs.iter().zip(calls) {
             program.go(call);
-            assert_eq!(program.end(), ended("788"));
+            assert_eq!(program.end(), ended("750"));
         }
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("\"still here\""));
@@ -340,9 +631,8 @@ scenes! {
             // Calls beyond the 64 in flight wait on the heap.
             (128, "for (;;) host.go(1)"),
         ] {
-            let program = Actor::start(heap * MIB, code);
-            let end = std::iter::repeat_with(|| program.waits()).find_map(Result::err);
-            assert_eq!(end, Some(ended("memory")), "{code}");
+            let end = Actor::start(heap * MIB, code).end_for_good();
+            assert_eq!(end, ended("memory"), "{code}");
             assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
         }
     }
@@ -367,9 +657,9 @@ scenes! {
         let neighbour = Actor::start(64 * MIB, "await host.go(); return 'still here'");
         let call = neighbour.waits().unwrap();
         let code = "JSON.parse('[' + '[],'.repeat(25_000_000) + '[]]')";
-        let program = Actor::start(128 * MIB, code);
-        let end = program.end();
-        assert_eq!((&*end.outcome, end.was_lost), ("memory", true));
+        let end = Actor::start(128 * MIB, code).end_for_good();
+        // It depends on the machine what is over first: its pages, or its time to stop.
+        assert_eq!((&*end.outcome, end.lost.is_some()), ("memory", true));
         assert!(isotape_core::heap_range().1 < 500 * MIB);
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("\"still here\""));
@@ -397,31 +687,35 @@ scenes! {
         assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
-    /// Nothing can be refused to an isolate that is being made.
+    /// Nothing can be refused to an isolate that is being made. One program uses all it may, and another has left
+    /// more pages than the next ones leave room for.
     fn isolates_begin_while_the_range_is_full() {
         // 240 MiB in pieces of 8 MiB, which V8 cannot take from the pages it keeps.
         let state = "globalThis.all = [];
             for (let i = 0; i < 30; i++) all.push(new Array(1 << 20).fill(1.5));";
-        let state = Snapshot::build(state).unwrap();
-        fill_with_pages_of_ended_programs();
+        let state = state_of(state);
+        let before = [(); 2].map(|()| Actor::start(700 * MIB, "const all = [];
+            for (let i = 0; i < 80_000; i++) all.push(new Array(1000).fill(1.5));
+            await host.go(); return all.length"));
+        let calls = before.each_ref().map(|program| program.waits().unwrap());
         let filler = Actor::start(
-            1500 * MIB,
+            2000 * MIB,
             "const all = [];
-            for (;;) { await host.go(); all.push(new Array(1 << 20).fill(1.5)) }",
+            for (let i = 0; i < 240; i++) all.push(new Array(1 << 20).fill(1.5));
+            for (;;) await host.go()",
         );
-        let mut call = filler.waits().unwrap();
-        // The last 128 MiB are not for programs.
-        while isotape_core::heap_range().1 < 3960 * MIB {
-            filler.go(call);
-            call = filler.waits().unwrap();
+        let call = filler.waits().unwrap();
+        for (program, call) in before.into_iter().zip(calls) {
+            program.go(call);
+            assert_eq!(program.end(), ended("80000"));
+            program.gone();
         }
-        let open = isotape_core::heap_range().1;
-        assert!(open <= 3968 * MIB, "{open}");
+        // 1920 MiB of the filler, and 620 that each of the others has left.
+        assert!(isotape_core::heap_range().1 >= 3160 * MIB);
         let plain: Vec<_> = (0..8).map(|_| Actor::start(16 * MIB, "return 1")).collect();
         for program in plain {
             assert_eq!(program.end(), ended("1"));
         }
-        assert!(isotape_core::heap_range().1 >= 3900 * MIB, "it was not full any more");
         let large: Vec<_> = (0..2)
             .map(|_| {
                 let program = program(600 * MIB, "return all.length + all[29][7]").snapshot(&state);
@@ -467,6 +761,83 @@ scenes! {
         assert_eq!(small.end(), ended("1000000"));
     }
 
+    /// Programs make and drop objects of every shape, one program at a time, and after each step the sums are right.
+    /// Shares take the whole range. Nothing the others do may cost the two that keep to small objects.
+    ///
+    /// `ISOTAPE_SEED` takes another way through it.
+    fn random_programs_keep_to_their_shares() {
+        let seed = std::env::var("ISOTAPE_SEED").map_or(1, |it| it.parse().unwrap());
+        let mut random = Random(seed);
+        // Its state wastes 91 MiB.
+        let state = "globalThis.kept = [];
+            for (let i = 0; i < 700; i++) kept.push(new Array(16_800).fill(1.5));";
+        let state = state_of(state);
+        let modest = |heap: usize, seed| {
+            // Half of the limit.
+            let most = heap / 2 * 1024;
+            Actor::start(heap * MIB, &format!("{RANDOM} let s = {seed}, size = 0;
+                const all = [];
+                for (;;) {{
+                    await host.go();
+                    all.length = r(all.length + 1);
+                    size = all.reduce((sum, it) => sum + it.length / 128, 0);
+                    while (size < {most}) {{
+                        const some = new Array(128 * (1 + r(60))).fill(1.5);
+                        size += some.length / 128;
+                        all.push(some);
+                    }}
+                }}"))
+        };
+        let wild = |heap: usize, seed| {
+            let program = program(heap * MIB, &format!("{RANDOM} let s = {seed}; {WILD}"));
+            Actor::of(if heap == FROM_STATE { program.snapshot(&state) } else { program })
+        };
+        const MODEST: [usize; 2] = [500, 612];
+        const FROM_STATE: usize = 125;
+        const HEAPS: [usize; 4] = [900, 700, 360, FROM_STATE];
+        let mut programs: Vec<_> = MODEST.map(|heap| modest(heap, random.below(1000))).into();
+        programs.extend(HEAPS.map(|heap| wild(heap, random.below(1000))));
+        // `None`: it begins, or waits for its share. The others may have more than theirs.
+        let mut calls: Vec<_> = programs.iter().map(|program| program.waits().ok()).collect();
+        let mut checked = 0;
+        'steps: for step in 0..200 {
+            let at = random.below(programs.len() as u64) as usize;
+            if let Some(call) = calls[at] {
+                programs[at].go(call);
+                calls[at] = match programs[at].waits() {
+                    Ok(call) => Some(call),
+                    Err(end) => {
+                        assert!(at >= MODEST.len(), "step {step}: {end:?}");
+                        assert_eq!(end.outcome, "memory", "step {step}");
+                        if end.lost.is_some() {
+                            // <https://github.com/rifty-labs/isotape/issues/6>. Now nothing begins any more.
+                            break 'steps;
+                        }
+                        let next = wild(HEAPS[at - MODEST.len()], random.below(1000));
+                        std::mem::replace(&mut programs[at], next).gone();
+                        None
+                    }
+                };
+            }
+            for (program, call) in programs.iter().zip(&mut calls) {
+                *call = call.or_else(|| program.has_called());
+            }
+            if calls.contains(&None) {
+                continue;
+            }
+            checked += 1;
+            let (shares, nobodys) = isotape_core::heap_sums();
+            assert!(shares + nobodys <= 3968 * MIB, "step {step}: {shares} and {nobodys}");
+            assert!(isotape_core::heap_range().1 <= shares + nobodys, "step {step}");
+            check_the_count(0);
+        }
+        assert!(checked > 0);
+        for (program, call) in programs.iter().zip(calls).take(MODEST.len()) {
+            program.go(call.unwrap());
+            program.waits().unwrap();
+        }
+    }
+
     /// What we count is what the system has open.
     fn the_count_is_right() {
         // V8 makes the piece of an array longer in place if it can.
@@ -490,24 +861,27 @@ scenes! {
 /// `least`: that much has to be open.
 #[cfg(target_os = "linux")]
 fn check_the_count(least: usize) {
-    let (start, counted) = isotape_core::heap_range();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    let mut steps = std::collections::HashSet::new();
-    for line in maps.lines() {
-        let (addresses, rest) = line.split_once(' ').unwrap();
-        let (from, to) = addresses.split_once('-').unwrap();
-        let address = |hex| usize::from_str_radix(hex, 16).unwrap();
-        let (from, to) = (address(from), address(to));
-        if rest.starts_with("r") && from >= start && from < start + (1 << 32) {
-            steps.extend((from >> 18)..(to.div_ceil(1 << 18)));
+    let look = || {
+        let (start, counted) = isotape_core::heap_range();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let mut steps = std::collections::HashSet::new();
+        for line in maps.lines() {
+            let (addresses, rest) = line.split_once(' ').unwrap();
+            let (from, to) = addresses.split_once('-').unwrap();
+            let address = |hex| usize::from_str_radix(hex, 16).unwrap();
+            let (from, to) = (address(from), address(to));
+            if rest.starts_with("r") && from >= start && from < start + (1 << 32) {
+                // A piece starts with a step. V8 can leave the end of one readable that it has given back.
+                steps.extend(from.div_ceil(1 << 18)..to.div_ceil(1 << 18));
+            }
         }
-    }
-    let open = steps.len() << 18;
-    assert!(open >= least, "{open} open");
-    assert!(
-        counted.abs_diff(open) <= MIB,
-        "{open} open, {counted} counted"
-    );
+        (steps.len() << 18, counted)
+    };
+    let is_right = |(open, counted): (usize, usize)| open >= least && counted.abs_diff(open) <= MIB;
+    // V8 closes pieces on other threads too, and they are counted a moment before.
+    let seen = std::iter::repeat_with(look).take(100);
+    let mut wrong = seen.take_while(|seen| !is_right(*seen)).collect::<Vec<_>>();
+    assert!(wrong.len() < 100, "open, counted: {:?}", wrong.pop());
 }
 
 #[cfg(not(target_os = "linux"))]

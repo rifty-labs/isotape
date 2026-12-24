@@ -1,0 +1,406 @@
+//! Calls of host functions on their way to the service: those made together go out together.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD, Session};
+
+use crate::serve::{Open, Worker};
+
+/// The calls of one run on their way. The first that a program makes goes out at once. Those it makes
+/// before it waits again are held, and go out in one write when it does. If it goes on computing
+/// instead, [`Late`] sends them. The end of the run takes along what is held.
+pub struct Calls {
+    pub worker: &'static Worker,
+    run: u32,
+    /// Taken before the lock of `worker`.
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// The program has made a call since it last waited.
+    has_begun: bool,
+    /// [`Late`] will look here.
+    is_watched: bool,
+    /// The end was sent. A thread that did not stop in time may still call, and by then the id may be
+    /// another run's.
+    has_ended: bool,
+    calls: Vec<u32>,
+    /// Their messages, each a frame.
+    frames: Vec<u8>,
+}
+
+/// A longer message is not copied to go out with others.
+const MOST_HELD: usize = 4096;
+
+impl Held {
+    fn has_room(&self, body: &[u8]) -> bool {
+        self.frames.len() + HEADER_BYTES + body.len() <= MAX_PAYLOAD
+    }
+
+    fn push(&mut self, kind: Kind, id: u32, body: &[u8]) {
+        for frame in kind.frames(id, body) {
+            self.frames.extend_from_slice(&frame.header);
+            self.frames.extend_from_slice(frame.payload);
+        }
+    }
+}
+
+impl Calls {
+    pub fn new(worker: &'static Worker, run: u32) -> Self {
+        Self {
+            worker,
+            run,
+            held: Mutex::default(),
+        }
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before the held calls go out. Forgets them if the session does not know the run.
+    fn tell(&self, held: &mut Held, session: &mut Session) {
+        for call in held.calls.drain(..) {
+            if !session.called(self.run, call) {
+                held.frames.clear();
+            }
+        }
+    }
+
+    fn send_held(&self, held: &mut Held, open: &mut Open) {
+        self.tell(held, &mut open.session);
+        if !held.frames.is_empty() {
+            self.worker.outbox.send_frames(self.run, &mut held.frames);
+            held.frames.clear();
+        }
+    }
+
+    /// [`Late`] looks. If the program has waited meanwhile, nothing is left to send, and what it calls
+    /// now stays together.
+    fn late(&self) {
+        let mut held = self.held();
+        held.is_watched = false;
+        if !held.calls.is_empty() {
+            self.let_go_of(&mut held);
+        }
+    }
+
+    /// The program waits. Sends what is held; the next call begins anew.
+    pub fn let_go(&self) {
+        self.let_go_of(&mut self.held());
+    }
+
+    fn let_go_of(&self, held: &mut Held) {
+        held.has_begun = false;
+        if !held.calls.is_empty() {
+            self.send_held(held, &mut self.worker.lock());
+        }
+    }
+
+    /// The program calls a host function.
+    pub fn call(self: &Arc<Self>, call: u32, body: &mut Vec<u8>) {
+        let mut held = self.held();
+        if held.has_ended {
+            return;
+        }
+        if held.has_begun && body.len() <= MOST_HELD {
+            if !held.has_room(body) {
+                self.send_held(&mut held, &mut self.worker.lock());
+            }
+            held.push(Kind::Call, self.run, body);
+            held.calls.push(call);
+            if !std::mem::replace(&mut held.is_watched, true) {
+                drop(held);
+                self.worker.late.watch(self.clone());
+            }
+            return;
+        }
+        held.has_begun = true;
+        let mut open = self.worker.lock();
+        self.send_held(&mut held, &mut open);
+        if open.session.called(self.run, call) {
+            self.worker.outbox.send(Kind::Call, self.run, body);
+        }
+    }
+
+    /// Sends the end of the run, and before it what is held. Nothing is held after that.
+    pub fn ended(&self, mut body: Vec<u8>) {
+        let mut held = self.held();
+        held.has_ended = true;
+        let mut open = self.worker.lock();
+        let run = open.runs.remove(&self.run);
+        let goes_along = !held.calls.is_empty() && body.len() <= MOST_HELD && held.has_room(&body);
+        if goes_along {
+            self.tell(&mut held, &mut open.session);
+        } else {
+            self.send_held(&mut held, &mut open);
+        }
+        if open.session.ended(self.run) {
+            if goes_along {
+                held.push(Kind::Ended, self.run, &body);
+                self.worker.outbox.send_frames(self.run, &mut held.frames);
+            } else {
+                self.worker.outbox.send(Kind::Ended, self.run, &mut body);
+            }
+        }
+        drop(open);
+        drop(run);
+    }
+}
+
+/// How long a program may go on without waiting before [`Late`] looks for calls it holds.
+const HOLD_AT_MOST: Duration = Duration::from_millis(1);
+
+/// Sends held calls of programs that do not wait. Runs whose calls are held are here until it looks.
+#[derive(Default)]
+pub struct Late {
+    watched: Mutex<Watched>,
+    news: Condvar,
+}
+
+#[derive(Default)]
+struct Watched {
+    calls: Vec<Arc<Calls>>,
+    /// Else the thread will look at `calls` by itself, and waking it would cost a system call.
+    sleeps: bool,
+}
+
+impl Late {
+    fn lock(&self) -> MutexGuard<'_, Watched> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn watch(&self, calls: Arc<Calls>) {
+        let mut watched = self.lock();
+        watched.calls.push(calls);
+        if std::mem::take(&mut watched.sleeps) {
+            drop(watched);
+            self.news.notify_one();
+        }
+    }
+
+    /// Looks for ever. For one thread.
+    pub fn look(&self) -> ! {
+        let mut watched = self.lock();
+        loop {
+            if watched.calls.is_empty() {
+                watched.sleeps = true;
+                watched = self
+                    .news
+                    .wait(watched)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            // Those that come from here on have the next turn, so none waits for more than two.
+            let these = std::mem::take(&mut watched.calls);
+            drop(watched);
+            thread::sleep(HOLD_AT_MOST);
+            for calls in these {
+                calls.late();
+            }
+            watched = self.lock();
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+
+    use isotape_core::{Lost, Outlet};
+    use isotape_protocol::{FrameReader, write_hello};
+
+    use super::*;
+    use crate::outbox::Outbox;
+    use crate::serve::Line;
+
+    const RUN: u32 = 7;
+    const OTHER: u32 = 8;
+
+    /// A worker in which [`RUN`] and [`OTHER`] have begun, without its threads, and the other end of its pipe. That
+    /// keeps every write apart.
+    fn worker() -> (&'static Worker, File) {
+        let mut ends = [0; 2];
+        let flags = libc::O_DIRECT | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: `ends` has room for the two descriptors.
+        assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), flags) }, 0);
+        // SAFETY: the system has just made them, and nobody else has them.
+        let [reader, writer] = ends.map(|end| unsafe { File::from_raw_fd(end) });
+        let worker = Worker::new(thread::current(), Outbox::new(writer));
+        receive(&worker, Kind::Hello, 0, &write_hello());
+        begin(&worker, RUN);
+        begin(&worker, OTHER);
+        (Box::leak(Box::new(worker)), reader)
+    }
+
+    fn begin(worker: &Worker, run: u32) {
+        receive(worker, Kind::Prepare, run, &[16, 16, 100, 100, 0, 0]);
+    }
+
+    fn receive(worker: &Worker, kind: Kind, id: u32, body: &[u8]) {
+        let frame = kind.frames(id, body).next().unwrap();
+        let mut wire = Vec::new();
+        frame.write_to(&mut wire).unwrap();
+        let header = FrameReader::new(&wire[..]).next_frame().unwrap().unwrap();
+        let mut open = worker.lock();
+        open.session.check(&header).unwrap();
+        open.session.receive(&header, body).unwrap();
+    }
+
+    /// What was written since the last time: for each write the kinds and first bytes of its messages.
+    fn writes(pipe: &mut File) -> Vec<Vec<(u16, u8)>> {
+        let mut room = [0; 4096];
+        let mut writes = Vec::new();
+        while let Ok(length) = pipe.read(&mut room) {
+            let mut reader = FrameReader::new(&room[..length]);
+            let mut messages = Vec::new();
+            while let Some(header) = reader.next_frame().unwrap() {
+                assert_eq!(header.id, RUN);
+                let body = reader.body(header, u32::MAX).unwrap().unwrap();
+                messages.push((header.kind, body[0]));
+            }
+            writes.push(messages);
+        }
+        writes
+    }
+
+    /// Exact, since nothing looks for late calls here.
+    #[test]
+    fn calls_made_together_are_two_writes() {
+        const CALL: u16 = Kind::Call as u16;
+        const ENDED: u16 = Kind::Ended as u16;
+        let (worker, mut pipe) = worker();
+        let line = Line(Arc::new(Calls::new(worker, RUN)));
+        let call = |number: u8| line.call(number.into(), &mut vec![number]);
+
+        call(1);
+        assert_eq!(writes(&mut pipe), [[(CALL, 1)]], "a single call at once");
+        line.waits();
+        assert!(writes(&mut pipe).is_empty(), "waiting alone writes nothing");
+        let watched = || worker.late.lock().calls.len();
+        assert_eq!(watched(), 0, "a single call wakes no other thread");
+
+        (2..=100).for_each(call);
+        assert_eq!(writes(&mut pipe), [[(CALL, 2)]]);
+        assert_eq!(watched(), 1, "once for all of them");
+        line.waits();
+        let rest: Vec<_> = (3..=100).map(|number| (CALL, number)).collect();
+        assert_eq!(writes(&mut pipe), [rest]);
+
+        (101..=103).for_each(call);
+        line.ended(vec![9]);
+        let end = vec![(CALL, 102), (CALL, 103), (ENDED, 9)];
+        assert_eq!(writes(&mut pipe), [vec![(CALL, 101)], end]);
+
+        // A thread that was given up may still get here.
+        (104..=106).for_each(call);
+        line.waits();
+        assert!(writes(&mut pipe).is_empty(), "nothing comes after the end");
+    }
+
+    /// The look that calls before a wait asked for can come in the middle of those after it.
+    #[test]
+    fn a_look_that_finds_nothing_splits_nothing() {
+        let (worker, mut pipe) = worker();
+        let line = Line(Arc::new(Calls::new(worker, RUN)));
+        let call = |number: u8| line.call(number.into(), &mut vec![number]);
+        (1..=2).for_each(call);
+        line.waits();
+        call(3);
+        assert_eq!(writes(&mut pipe).len(), 3, "each of them at once");
+        line.0.late();
+        (4..=5).for_each(call);
+        line.0.late();
+        let together = vec![(Kind::Call as u16, 4), (Kind::Call as u16, 5)];
+        assert_eq!(writes(&mut pipe), [together]);
+    }
+
+    /// The thread of a run that was given up may still call, and what went along with the end is not
+    /// sent again then.
+    #[test]
+    fn a_call_after_the_end_sends_nothing() {
+        for (waits, length) in [(false, MOST_HELD + 1), (true, 1)] {
+            let (worker, mut pipe) = worker();
+            let line = Line(Arc::new(Calls::new(worker, RUN)));
+            line.call(1, &mut vec![1]);
+            line.call(2, &mut vec![2]);
+            line.ended(vec![9]);
+            assert_eq!(
+                writes(&mut pipe).len(),
+                2,
+                "call 1, then call 2 and the end"
+            );
+            if waits {
+                line.waits();
+            }
+            line.call(3, &mut vec![3; length]);
+            assert_eq!(writes(&mut pipe), [[]; 0], "{length} bytes, waits: {waits}");
+        }
+    }
+
+    /// A program that does not stop, or not in time, has an end while its thread goes on and may still
+    /// call. By then the service may have given the id to another run. The worker may say before that
+    /// end or after it that it is leaving.
+    #[test]
+    fn a_lost_thread_sends_nothing_after_the_end_and_costs_others_no_call() {
+        const CALL: u16 = Kind::Call as u16;
+        const ENDED: u16 = Kind::Ended as u16;
+        const LEAVING: u16 = Kind::Leaving as u16;
+        for leaves_first in [true, false] {
+            let (worker, mut pipe) = worker();
+            let [lost, other] = [RUN, OTHER].map(|run| Line(Arc::new(Calls::new(worker, run))));
+            let call = |line: &Line, number: u8| line.call(number.into(), &mut vec![number]);
+            for line in [&lost, &other] {
+                (1..=3).for_each(|number| call(line, number));
+            }
+            if leaves_first {
+                lost.leaving(Lost::DidNotStop);
+            }
+            lost.ended(vec![9]);
+            if !leaves_first {
+                lost.leaving(Lost::DidNotStop);
+            }
+            begin(worker, RUN);
+            (4..=6).for_each(|number| call(&lost, number));
+            lost.0.late();
+            call(&lost, 7);
+            lost.waits();
+            call(&other, 4);
+            other.0.late();
+            other.ended(vec![9]);
+            // Messages with one id keep their order, so a call after the end would come before this.
+            Line(Arc::new(Calls::new(worker, RUN))).ended(vec![10]);
+            // The message that it is leaving is never written by who sends it.
+            thread::spawn(|| worker.outbox.write_out());
+
+            let mut room = [0; 4096];
+            let mut seen = Vec::new();
+            while !(seen.contains(&(ENDED, RUN, 10)) && seen.contains(&(ENDED, OTHER, 9))) {
+                let Ok(length) = pipe.read(&mut room) else {
+                    thread::yield_now();
+                    continue;
+                };
+                let mut reader = FrameReader::new(&room[..length]);
+                while let Some(header) = reader.next_frame().unwrap() {
+                    let body = reader.body(header, u32::MAX).unwrap().unwrap();
+                    seen.push((header.kind, header.id, body.first().copied().unwrap_or(0)));
+                }
+            }
+            let of = |run| {
+                let of_run = seen.iter().filter(|(_, id, _)| *id == run);
+                of_run.map(|&(kind, _, first)| (kind, first)).collect()
+            };
+            let lost: Vec<_> = of(RUN);
+            let calls = [(CALL, 1), (CALL, 2), (CALL, 3)];
+            assert_eq!(lost, [&calls[..], &[(ENDED, 9), (ENDED, 10)]].concat());
+            let other: Vec<_> = of(OTHER);
+            assert_eq!(other, [&calls[..], &[(CALL, 4), (ENDED, 9)]].concat());
+            assert_eq!(of(0), [(LEAVING, 0)]);
+        }
+    }
+}

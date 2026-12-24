@@ -2,13 +2,11 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
-use crate::heap;
-use crate::isolate;
-use crate::malloc;
-use crate::platform;
+use crate::lost::Lost;
 use crate::sys;
+use crate::{counts, heap, isolate, malloc, platform};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -37,6 +35,16 @@ pub const V8_FLAGS: &[&str] = &[
     // V8's own functions, it may lose its thread there, as `Outlet::leaving` says.
     // https://github.com/rifty-labs/isotape/issues/24
     "--no-detect-ineffective-gcs-near-heap-limit",
+    // By default V8 begins a full collection on other threads while the program runs. What dies
+    // after they have looked at it still counts, and right after such a collection V8 compares
+    // with the limit: how fast those threads were decided whether a program that fits was ended.
+    // Without it the program waits while V8 looks at the whole heap, still on several threads.
+    // https://github.com/rifty-labs/isotape/issues/45
+    // Cost: memory. V8 no longer begins a full collection because what survives the young ones, or
+    // the `ArrayBuffer`s, have grown. What died among them often stays until a limit is near, so a
+    // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
+    // Some programs also take more processor time: `bench/README.md` has a hint of how much.
+    "--no-incremental-marking",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
     // tables grows for ever by default; with this it is emptied at 9 locales, like the others.
     "--intl-date-time-pattern-generator-cache-eviction",
@@ -126,7 +134,10 @@ pub fn start(die: fn(&str) -> !) {
         }
         configure(V8_FLAGS, platform::new());
         if !heap::is_known() {
-            die("this build of V8 keeps its heaps where isotape cannot count them");
+            die(
+                "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
+                 version of the crate `v8` that it asks for",
+            );
         }
         v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
@@ -135,11 +146,7 @@ pub fn start(die: fn(&str) -> !) {
             ));
         }
         // SAFETY: V8's threads have only just started and print nothing.
-        unsafe {
-            sys::take_c_output(printed, || {
-                isolate::lose_this_thread("V8 was asked for an array that is too long")
-            })
-        };
+        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
     });
 }
 
@@ -168,10 +175,30 @@ fn set_late_flag() {
 
 /// The process cannot go on.
 pub(crate) fn die(why: &str) -> ! {
-    match DIE.get() {
-        Some(die) => die(why),
-        None => abort(why),
-    }
+    // A program without room must not be lost here: others would wait for the locks, and nobody would hear why.
+    malloc::uncounted(|| {
+        let doing = DOING.lock().unwrap_or_else(PoisonError::into_inner);
+        let why = match *doing {
+            Some(doing) => format!("{doing}: {why}"),
+            None => why.into(),
+        };
+        match DIE.get() {
+            Some(die) => die(&why),
+            None => abort(&why),
+        }
+    })
+}
+
+/// For the whole process, since V8 has threads of its own that may be the ones to fail.
+static DOING: Mutex<Option<&str>> = Mutex::new(None);
+
+/// If the process ends in `body`, the reason begins with `what`.
+pub(crate) fn while_doing<R>(what: &'static str, body: impl FnOnce() -> R) -> R {
+    let set = |doing| *DOING.lock().unwrap_or_else(PoisonError::into_inner) = doing;
+    set(Some(what));
+    let result = body();
+    set(None);
+    result
 }
 
 /// For [`start`] in a process that does not care how it ends.
@@ -183,7 +210,7 @@ pub(crate) fn abort(why: &str) -> ! {
 /// V8 found itself broken: one of its own checks failed. Its memory may be corrupt, so nothing of it
 /// may run any more.
 fn broken(_: &str, _: i32, message: &str) {
-    die(&format!("V8 failed a check of its own: {message}"));
+    malloc::uncounted(|| die(&format!("V8 failed a check of its own: {message}")));
 }
 
 /// V8 ends the process when a program asks for an array longer than V8 can make, such as
@@ -194,7 +221,7 @@ fn broken(_: &str, _: i32, message: &str) {
 /// <https://github.com/rifty-labs/isotape/issues/11>
 ///
 /// A program must not be able to say any of this. V8 prints words of a program only for an exception
-/// that leaves a job of V8's own and that nobody listens to, and in isolates of runs somebody does.
+/// that leaves a job and that nobody listens to, and [`left_a_job`](crate::ops::left_a_job) does.
 ///
 /// Only these texts, one after the other, have that meaning. After any other, V8 may be in any state,
 /// and the process ends at once. So it does too if a new V8 says it differently; a test of
@@ -211,7 +238,9 @@ fn printed(text: &[u8]) -> sys::Printer {
     match meaning(text, after_header) {
         Meaning::None => sys::Printer::GoesOn,
         Meaning::TooLong => sys::Printer::IsLost,
-        Meaning::Fatal => die(&format!("V8 says: {}", String::from_utf8_lossy(text))),
+        Meaning::Fatal => {
+            malloc::uncounted(|| die(&format!("V8 says: {}", String::from_utf8_lossy(text))))
+        }
     }
 }
 
@@ -226,9 +255,7 @@ enum Meaning {
 }
 
 fn meaning(text: &[u8], after_header: bool) -> Meaning {
-    // V8 begins with it, after some of these. The trusted code of a snapshot can get a text of its
-    // own printed. V8 puts a name before that, but a long text comes in pieces, and a piece that
-    // happened to begin with this word would end the process.
+    // V8 begins with it, after some of these.
     let words = text.iter().position(|byte| !b"\n# ".contains(byte));
     let says_fatal = words.is_some_and(|at| text[at..].starts_with(b"Fatal"));
     if after_header && text.starts_with(TOO_LONG) {
@@ -247,6 +274,29 @@ fn meaning(text: &[u8], after_header: bool) -> Meaning {
 /// ```
 pub fn v8_version() -> &'static str {
     v8::V8::get_version()
+}
+
+/// Which V8 this program is linked with, asked of V8 itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub version: &'static str,
+    /// Changes with the version, with pointer compression and with most flags.
+    pub cache_tag: u32,
+    /// What V8 grants when asked for a heap of 16 GiB: about 4 GiB with pointer compression.
+    pub heap_ceiling_bytes: usize,
+}
+
+/// V8 must have been started.
+#[doc(hidden)]
+pub fn v8_identity() -> Identity {
+    const ASKED: usize = 16 << 30;
+    let params = v8::CreateParams::default().heap_limits(0, ASKED);
+    let mut isolate = counts::isolate(params);
+    Identity {
+        version: v8_version(),
+        cache_tag: v8::script_compiler::cached_data_version_tag(),
+        heap_ceiling_bytes: isolate.get_heap_statistics().heap_size_limit(),
+    }
 }
 
 #[cfg(test)]

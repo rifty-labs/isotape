@@ -7,12 +7,14 @@
 //! at [`Walking`] and do nothing.
 
 use std::cell::Cell;
+use std::io;
 
 use isotape_protocol::{DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str};
 
 use crate::control::Control;
 use crate::heap;
 use crate::malloc;
+use crate::shared_bytes::{self, SharedBytesById};
 
 /// Longer names of classes are cut in the text of a refusal.
 const LONGEST_NAME: usize = 100;
@@ -44,6 +46,21 @@ pub(crate) fn walk<R>(
     control: &Control,
     read: impl FnOnce(&mut Values<'_, '_, '_>) -> R,
 ) -> R {
+    without_code(scope, |scope| {
+        read(&mut Values {
+            scope,
+            control,
+            prototypes: [None; 4],
+            arrays_inherit: None,
+        })
+    })
+}
+
+/// No code of the program runs in `body`, whatever it asks of V8.
+pub(crate) fn without_code<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    body: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
+) -> R {
     let set = |scope: &v8::PinScope<'_, '_>, now| {
         let walking = scope.get_slot::<Walking>().expect("set with the isolate");
         walking.now.set(now);
@@ -59,12 +76,7 @@ pub(crate) fn walk<R>(
         v8::disallow_javascript_execution_scope!(
             let scope, caught, v8::OnFailure::ThrowOnFailure
         );
-        read(&mut Values {
-            scope,
-            control,
-            prototypes: [None; 4],
-            arrays_inherit: None,
-        })
+        body(scope)
     };
     set(scope, false);
     result
@@ -428,6 +440,8 @@ pub(crate) enum NoRoom {
     Buffers,
     /// The service named shared bytes it has not sent.
     UnknownBytes,
+    /// The system does not map shared bytes.
+    Unmappable(io::Error),
 }
 
 /// The list of its elements takes 256 MiB, which count for the run. So a run that is not over its mark
@@ -442,6 +456,7 @@ const LONGEST_ARRAY: u32 = 32 * 1024 * 1024;
 pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) scope: &'a mut v8::PinScope<'s, 'i>,
     pub(crate) control: &'a Control,
+    pub(crate) shared_bytes: &'a SharedBytesById,
 }
 
 impl Maker<'_, '_, '_> {
@@ -530,8 +545,16 @@ impl<'s> Sink for Maker<'_, 's, '_> {
 
     fn string(&mut self, value: Str<'_>) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
-        let (Str::OneByte(bytes) | Str::TwoByte(bytes)) = value;
-        if !heap::fits(bytes.len()) {
+        let fits = match value {
+            Str::OneByte(bytes) => heap::fits(bytes.len()),
+            // V8 keeps one byte for each unit if that is enough for all of them.
+            Str::TwoByte(bytes) => {
+                heap::fits(bytes.len())
+                    || heap::fits(bytes.len() / 2)
+                        && bytes.as_chunks::<2>().0.iter().all(|unit| unit[1] == 0)
+            }
+        };
+        if !fits {
             return Err(NoRoom::Heap);
         }
         let value = string(self.scope, value, v8::NewStringType::Normal);
@@ -556,8 +579,11 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         Ok(array.ok_or(NoRoom::Buffers)?.into())
     }
 
-    fn shared_bytes(&mut self, _: u32) -> Result<Self::Value, NoRoom> {
-        Err(NoRoom::UnknownBytes)
+    fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, NoRoom> {
+        self.go_on()?;
+        let bytes = self.shared_bytes.get(id).ok_or(NoRoom::UnknownBytes)?;
+        let view = shared_bytes::view(self.scope, bytes).map_err(NoRoom::Unmappable)?;
+        Ok(view.ok_or(NoRoom::Heap)?.into())
     }
 
     fn array(
@@ -573,6 +599,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
             let mut inner = Maker {
                 scope,
                 control: self.control,
+                shared_bytes: self.shared_bytes,
             };
             let mut array = Vec::with_capacity(elements.left() as usize);
             while let Some(value) = elements.next(&mut inner)? {
@@ -595,6 +622,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         let mut inner = Maker {
             scope,
             control: self.control,
+            shared_bytes: self.shared_bytes,
         };
         while let Some((key, value)) = members.next(&mut inner)? {
             inner.set(object, key, value).map_err(DecodeError::Sink)?;

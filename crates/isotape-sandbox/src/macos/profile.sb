@@ -1,0 +1,113 @@
+; What a locked worker may do on macOS. Everything that is not allowed here is refused. For a call that
+; is not in one of the three lists below the process also gets SIGSYS (`report.rs`), except for `socket` and `sendto`.
+;
+; The other rules only refuse. Services of the system ask the kernel, too, what a process may do, and
+; with a signal in these rules the question alone ends the process. notifyd does it: `tzset` has asked it
+; to watch the file of the time zone, so it looks whether the process may read that.
+;
+; The language is Apple's and not documented. The names after `syscall-number`, `machtrap-number` and
+; `kernel-mig-routine` are those of the kernel's sources. A name the system does not know makes
+; `sandbox_init` fail, so a name here must exist in every supported version, or be asked for.
+;
+; Found by running V8 and the worker's tests under a profile that allows nothing, on macOS 15, 26
+; and 27, and adding what they cannot do without.
+;
+; When an honest worker ends for a call that is not here:
+; 1. Find it in the log of macOS: the line on stderr has the command, and can itself name the wrong call. In CI
+;    the step "What the sandbox refused" shows the log. It has the number, as in `deny(1) syscall-unix 39`, and
+;    behind `target` the name, unless many processes were refused something at that moment. The number behind
+;    `syscall-mig` is in no list: run what ended alone, until the log has the name. Not meant are `syscall-unix 5`
+;    from the start, by which `check.rs` tries the lock, `97` and `133`, which end nothing, and what has another
+;    word than `syscall-unix`, `syscall-mach` or `syscall-mig`.
+; 2. Look what an owned process could do with it. Add it with a reason, or refuse it without the signal as
+;    `sendto` is, if the library does well with an error.
+; 3. A name that older versions do not know goes into `(when (defined? 'name) ...)`.
+; 4. Add a test that makes the call to `tests/promises/macos.rs`. The tests there that try each number turn red if
+;    one is open that is in none of their lists.
+
+(version 1)
+(deny default)
+
+; "deny default" leaves these open, some of them with holes: a process could read the arguments and
+; the environment of every other process of the user (`sysctl*`, `process-info*`).
+(deny process-info* sysctl* mach* ipc* system* nvram* iokit-get-properties file-map-executable
+  file-ioctl socket-ioctl socket-option* darwin-notification-post distributed-notification-post
+  user-preference* load-unsigned-code)
+
+; Some calls are not looked up in the list below, because there is a rule for what they do. That rule is
+; asked too late or not at all, so an owned process could learn whether a file exists, and the signature
+; of any process. Once the rule refuses by its full name, the call is looked up like the others.
+; "default" and most names with a star are not enough for that.
+(deny file-link file-clone file-test-existence fs-quota* process-info-codesignature)
+
+; A thread gives itself a name.
+(allow process-info-setcontrol (target self))
+; V8 asks how many processors there are, and how fast the clock that counts for it is.
+(allow sysctl-read (sysctl-name "hw.ncpu" "hw.cpufrequency_compat"))
+
+(deny syscall-unix (with send-signal SIGSYS))
+(allow syscall-unix (syscall-number
+  ; The pipes to the service.
+  SYS_read SYS_read_nocancel SYS_readv SYS_write SYS_write_nocancel SYS_writev SYS_close SYS_poll
+  ; Memory, with and without machine code in it.
+  SYS_mmap SYS_munmap SYS_mprotect SYS_madvise
+  ; Threads, and how they wait for each other.
+  SYS_bsdthread_create SYS_bsdthread_terminate SYS_bsdthread_ctl SYS_thread_selfid
+  SYS___disable_threadsignal SYS___semwait_signal SYS___semwait_signal_nocancel
+  SYS_psynch_mutexwait SYS_psynch_mutexdrop SYS_psynch_cvbroad SYS_psynch_cvsignal SYS_psynch_cvwait
+  SYS_psynch_cvclrprepost SYS_psynch_rw_rdlock SYS_psynch_rw_wrlock SYS_psynch_rw_unlock
+  SYS_ulock_wait SYS_ulock_wait2 SYS_ulock_wake
+  ; Signals of its own threads: a full stack is one. `__pthread_kill` knows no other process.
+  SYS_sigaction SYS_sigreturn SYS_sigaltstack SYS___pthread_sigmask SYS___pthread_kill
+  ; `abort` asks for this one.
+  SYS_sigprocmask
+  ; Random numbers, the time, processor time used.
+  SYS_getentropy SYS_gettimeofday SYS_getrusage SYS_thread_selfusage
+  ; Who am I, and what is allowed above.
+  SYS_getpid SYS_issetugid SYS_sysctl SYS_sysctlbyname SYS_proc_info
+  SYS_exit))
+; Only an error for these two. The C library complains to the system's log by `sendto`, for example about
+; memory: the signal would end an honest worker for the complaint. `check.rs` tries the lock out by `socket`.
+(deny syscall-unix (syscall-number SYS_socket SYS_sendto))
+
+; Calls into the Mach part of the kernel, all about this process.
+(deny syscall-mach (with send-signal SIGSYS))
+(allow syscall-mach (machtrap-number
+  MSC__kernelrpc_mach_vm_allocate_trap MSC__kernelrpc_mach_vm_deallocate_trap
+  MSC__kernelrpc_mach_vm_protect_trap MSC__kernelrpc_mach_vm_map_trap
+  MSC__kernelrpc_mach_port_allocate_trap MSC__kernelrpc_mach_port_deallocate_trap
+  MSC__kernelrpc_mach_port_mod_refs_trap MSC__kernelrpc_mach_port_construct_trap
+  MSC__kernelrpc_mach_port_destruct_trap
+  MSC_mach_reply_port MSC_thread_get_special_reply_port
+  MSC_thread_self_trap MSC_task_self_trap MSC_host_self_trap
+  MSC_semaphore_signal_trap MSC_semaphore_wait_trap MSC_semaphore_timedwait_trap
+  ; Carries the routines below. It could carry a message to anyone this process has a right to send
+  ; to, so there must be none: `ports.rs`.
+  MSC_mach_msg2_trap
+  ; `malloc`, for the memory it lends the kernel: see the routines below.
+  MSC_mach_vm_reclaim_update_kernel_accounting_trap
+  MSC_swtch_pri MSC_syscall_thread_switch))
+
+; Routines of the kernel that are called by message.
+(deny syscall-mig (with send-signal SIGSYS))
+(allow syscall-mig (kernel-mig-routine
+  semaphore_create semaphore_destroy
+  ; A program that does not stop is suspended; its processor time is counted.
+  thread_info thread_suspend thread_resume
+  ; The stored state of a program, mapped for each run.
+  mach_vm_region mach_vm_remap_external
+  ; `realloc` moves large blocks so.
+  mach_vm_copy
+  ; `malloc` lends freed memory to the kernel, since macOS 26. If it cannot, it ends the process.
+  mach_vm_deferred_reclamation_buffer_allocate mach_vm_deferred_reclamation_buffer_flush
+  mach_vm_deferred_reclamation_buffer_resize
+  host_info task_info_from_user
+  ; Without this `sleep` never ends: it asks again and again.
+  clock_get_time
+  ; macOS 15 brings a fault of the process to the process by this. Without it the instruction runs
+  ; again, for ever.
+  mach_exception_raise
+  ; `ports.rs` looks whether a right to another process is left.
+  mach_port_names mach_port_kobject_from_user))
+; macOS 27 has a routine of its own for `realloc`. Older versions do not know the name.
+(when (defined? 'mach_vm_reallocate) (allow syscall-mig (kernel-mig-routine mach_vm_reallocate)))

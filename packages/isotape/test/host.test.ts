@@ -1,0 +1,371 @@
+/** Host functions and results, with the real worker. */
+import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { test, type TestContext } from "node:test";
+import { inspect } from "node:util";
+import { ErrorForGuest, type HostContext, type RunResult } from "isotape";
+import { priceOrder } from "../examples/customer-functions.ts";
+import { FrameReader } from "../src/protocol/frame.ts";
+import { Pool } from "../src/pool.ts";
+import { Session } from "../src/protocol/index.ts";
+import { Kind } from "../src/protocol/messages.ts";
+import { watchSteps } from "./holds.ts";
+import { open } from "./open.ts";
+
+const time = { timeout: 30_000 };
+
+function value(result: RunResult): unknown {
+  assert.equal(result.status, "ok", inspect(result));
+  return (result as { value: unknown }).value;
+}
+
+test("the first program of the README", time, async (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  await import("../examples/first-program.ts");
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [["Hello, Ada!"]]);
+});
+
+test("the customers' functions of the README", time, async () => {
+  assert.deepEqual(await priceOrder("customer-1", { item: "tea", quantity: 3 }), { http: 200, body: 12 });
+  // `quantity` missing: the program gives NaN.
+  assert.deepEqual(await priceOrder("customer-1", { item: "tea" } as never), { http: 422, body: "expected a number" });
+  assert.deepEqual(await priceOrder("customer-1", { item: "gold", quantity: 1 }), { http: 422, body: "no such item" });
+});
+
+test("a host function gets one value and a context, and its answer goes back", time, async (t) => {
+  const { run } = open(t);
+  const seen: unknown[] = [];
+  let context: HostContext | undefined;
+  const result = await run("a", {
+    code: "export default async (x, host) => [await host.ask({ n: x }), Object.keys(host), Object.isFrozen(host)]",
+    input: 5,
+    host: {
+      ask(...args: unknown[]) {
+        seen.push(args[0]);
+        context = args[1] as HostContext;
+        assert.equal(args.length, 2);
+        return { big: 7n };
+      },
+    },
+  });
+  assert.deepEqual(value(result), [{ big: 7n }, ["ask"], true]);
+  assert.deepEqual(seen, [{ n: 5 }]);
+  assert.equal(context!.tenant, "a");
+  assert.equal(context!.signal.aborted, true);
+});
+
+test("calls start in order, run side by side, and are answered in any order", time, async (t) => {
+  const { run } = open(t);
+  const started: unknown[] = [];
+  const waiting: (() => void)[] = [];
+  const result = await run("a", {
+    code: "export default (_, host) => Promise.all([0, 1, 2, 3].map((i) => host.wait(i)))",
+    host: {
+      wait: (i) =>
+        new Promise((resolve) => {
+          started.push(i);
+          waiting.push(() => resolve(i));
+          if (waiting.length === 4) for (const answer of waiting.reverse()) answer();
+        }),
+    },
+  });
+  assert.deepEqual(value(result), [0, 1, 2, 3]);
+  assert.deepEqual(started, [0, 1, 2, 3]);
+});
+
+test("one call at a time, many times: an answered call never counts against `hostCalls`", time, async (t) => {
+  const { run } = open(t);
+  let now = 0;
+  let most = 0;
+  const host = {
+    async next(n: unknown) {
+      most = Math.max(most, ++now);
+      if ((n as number) % 100 === 0) await null;
+      now--;
+      return (n as number) + 1;
+    },
+  };
+  const limits = { hostCalls: 1, cpuMs: 20_000, wallMs: 20_000 };
+  const oneByOne = "export default async (count, host) => { let n = 0; while (n < count) n = await host.next(n); return n; }";
+  assert.equal(value(await run("a", { code: oneByOne, input: 5_000, host, limits })), 5_000);
+  // Those over the limit wait in the isolate.
+  const together =
+    "export default async (count, host) => (await Promise.all(Array.from({ length: count }, (_, i) => host.next(i)))).length";
+  assert.equal(value(await run("a", { code: together, input: 5_000, host, limits })), 5_000);
+  assert.equal(most, 1);
+});
+
+test("what a failed function threw stays in the service", time, async (t) => {
+  const { run } = open(t);
+  const secret = new Error("password=1234");
+  const result = await run("a", {
+    code: `export default async (_, host) => {
+      const errors = [];
+      for (const name of ["guest", "coded", "throws", "rejects", "returns"]) {
+        await host[name]().catch((e) => errors.push([e.name, e.message, e.code]));
+      }
+      return errors;
+    }`,
+    host: {
+      guest: () => {
+        throw new ErrorForGuest("no such item");
+      },
+      coded: async () => {
+        throw new ErrorForGuest("€", { code: 7 });
+      },
+      throws: () => {
+        throw secret;
+      },
+      rejects: () => Promise.reject("text"),
+      returns: () => ({ a: [new Map()] }),
+    },
+  });
+  const failed = (name: string) => ["Error", `The host function "${name}" failed`, "HOST_FUNCTION_FAILED"];
+  assert.deepEqual(value(result), [
+    ["Error", "no such item", undefined],
+    ["Error", "€", 7],
+    failed("throws"),
+    failed("rejects"),
+    failed("returns"),
+  ]);
+  const { hostErrors } = result;
+  assert.deepEqual(hostErrors.map(({ name }) => name), ["throws", "rejects", "returns"]);
+  assert.equal(hostErrors[0]!.error, secret);
+  assert.equal(hostErrors[1]!.error, "text");
+  assert.equal(
+    (hostErrors[2]!.error as Error).message,
+    'What the host function "returns" returned cannot be sent to the program. ' +
+      "`a[0]` is a Map. Only plain values cross; convert it first.",
+  );
+});
+
+test("an error that throws when it is read is a failure like any other", time, async (t) => {
+  const { run } = open(t);
+  const odd = Object.defineProperty(new ErrorForGuest("no"), "message", {
+    get() {
+      throw new Error("no message");
+    },
+  });
+  const result = await run("a", {
+    code: "export default (_, host) => host.fail().catch((error) => error.code)",
+    host: { fail: () => Promise.reject(odd) },
+  });
+  assert.equal(value(result), "HOST_FUNCTION_FAILED");
+  assert.equal(result.hostErrors[0]!.error, odd);
+});
+
+test("`hostErrors` has the first 16", time, async (t) => {
+  const { run } = open(t);
+  const result = await run("a", {
+    code: "export default async (_, host) => { for (let i = 0; i < 20; i++) await host.fail(i).catch(() => {}); }",
+    host: {
+      fail: (i) => {
+        throw i;
+      },
+    },
+  });
+  assert.deepEqual(result.hostErrors.map(({ error }) => error), Array.from({ length: 16 }, (_, i) => i));
+});
+
+test("a function that never answers is named when the limit is reached, and learns of the end", time, async (t) => {
+  const { run } = open(t);
+  let signal: AbortSignal | undefined;
+  const result = await run("a", {
+    code: "export default async (_, host) => { await host.quick(); host.slow(); host.slow(); await host.slower(); }",
+    limits: { wallMs: 1_000 },
+    host: {
+      quick: () => 1,
+      slow: (_, context) => new Promise(() => (signal = context.signal)),
+      slower: () => new Promise(() => {}),
+    },
+  });
+  assert.ok(result.status === "limit" && result.limit === "wall", JSON.stringify(result));
+  assert.deepEqual(result.waitingFor, ["slow", "slower"]);
+  assert.equal(signal!.aborted, true);
+});
+
+test("what a function does after the end of the run goes nowhere", time, async (t) => {
+  const { run } = open(t);
+  const late = Promise.withResolvers<void>();
+  const result = await run("a", {
+    code: "export default async (_, host) => { host.fails(); host.answers(); host.odd(); await host.now(); return 1; }",
+    host: {
+      now: () => 1,
+      fails: () => late.promise.then(() => Promise.reject(new Error("late"))),
+      answers: () => late.promise.then(() => "late"),
+      odd: () => late.promise.then(() => new Map()),
+    },
+  });
+  assert.equal(value(result), 1);
+  late.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(result.hostErrors, []);
+  assert.equal(value(await run("a", { input: 2 })), 2);
+});
+
+/**
+ * As a busy service does, it reads what a run has sent only when the end of the run is there: all in one piece. `before`
+ * happens while that waits to be read.
+ */
+function readLate(t: TestContext, before = () => {}): void {
+  const { receive } = Session.prototype;
+  const kept = new WeakMap<Session, { reader: FrameReader; chunks: Buffer[] }>();
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+    const { reader, chunks } = kept.get(this) ?? { reader: new FrameReader(), chunks: [] };
+    kept.set(this, { reader, chunks });
+    chunks.push(chunk);
+    let hasEnded = false;
+    reader.receive(chunk, () => Infinity, (kind) => void (hasEnded ||= kind === Kind.ended));
+    if (!hasEnded) return;
+    before();
+    receive.call(this, Buffer.concat(chunks.splice(0)), ...rest);
+  });
+}
+
+const LOGS = "export default (count, host) => { for (let i = 1; i <= count; i++) host.log(i); return 'done'; }";
+
+test("calls nobody awaits start in order before the run settles, also if they come with its end", time, async (t) => {
+  const { run } = open(t);
+  const seen = watchSteps(t);
+  for (const late of [false, true]) {
+    if (late) readLate(t);
+    for (const [code, status] of [[LOGS, "ok"], [LOGS.replace("return 'done'", "throw 1"), "error"]] as const) {
+      const started: unknown[] = [];
+      const signals: AbortSignal[] = [];
+      const log = (i: unknown, { signal }: HostContext) => {
+        assert.equal(signal.aborted, false);
+        started.push(i);
+        signals.push(signal);
+        return new Promise(() => {});
+      };
+      const result = await run("a", { code, input: 5, host: { log } });
+      assert.equal(result.status, status);
+      assert.deepEqual(started, [1, 2, 3, 4, 5]);
+      assert.ok(signals.every(({ aborted }) => aborted));
+    }
+  }
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("calls nobody awaits start also if their process was ended before the service read of them", time, async (t) => {
+  const { update } = Pool.prototype;
+  let pool: Pool | undefined;
+  t.mock.method(Pool.prototype, "update", function (this: Pool) {
+    pool = this;
+    update.call(this);
+  });
+  const { run } = open(t, { placement: "shared-process" });
+  // As for a program of another tenant that did not stop.
+  readLate(t, () => {
+    for (const process of pool!.state.processes) process.end("A program in it did not stop.");
+  });
+  const started: unknown[] = [];
+  const result = await run("a", { code: LOGS, input: 3, host: { log: (i) => void started.push(i) } });
+  assert.equal(value(result), "done");
+  assert.deepEqual(started, [1, 2, 3]);
+});
+
+test("of the calls nobody awaits, those over `hostCalls` or `valueBytes` end with the program", time, async (t) => {
+  const { run } = open(t);
+  readLate(t);
+  const started: unknown[] = [];
+  const host = { log: (i: unknown) => void started.push(typeof i === "string" ? i.length : i) };
+  assert.equal(value(await run("a", { code: LOGS, input: 5, host, limits: { hostCalls: 2 } })), "done");
+  assert.deepEqual(started.splice(0), [1, 2]);
+  const code = LOGS.replace("host.log(i)", "host.log('x'.repeat(600))");
+  assert.equal(value(await run("a", { code, input: 5, host, limits: { valueBytes: 1024 } })), "done");
+  assert.deepEqual(started, [600]);
+});
+
+test("a function that comes with the end may throw, cancel its run, start one or close: the end stands", time, async (t) => {
+  const seen = watchSteps(t);
+  readLate(t);
+  for (const does of ["throw", "cancel", "run", "close", "close and cancel"]) {
+    const { isotape, run } = open(t);
+    const controller = new AbortController();
+    const started: unknown[] = [];
+    let other: Promise<RunResult> | undefined;
+    let closed: Promise<void> | undefined;
+    const log = (i: unknown) => {
+      started.push(i);
+      if (i !== 2) return;
+      if (does === "throw") throw new Error("at the end");
+      if (does === "cancel") controller.abort();
+      if (does === "run") other = run("a", { input: 7 });
+      if (does.startsWith("close")) closed = isotape.close({ cancelRuns: does !== "close" });
+    };
+    const result = await run("a", { code: LOGS, input: 3, host: { log }, signal: controller.signal });
+    assert.equal(value(result), "done", does);
+    assert.deepEqual([started, result.hostErrors], [[1, 2, 3], []], does);
+    if (other !== undefined) assert.equal(value(await other), 7);
+    await closed;
+  }
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("a function runs in the `AsyncLocalStorage` of the `run` that is calling it", time, async (t) => {
+  const { run } = open(t);
+  const storage = new AsyncLocalStorage<string>();
+  const options = { code: "export default (_, host) => host.who()", host: { who: async () => storage.getStore() } };
+  const who = (name: string) => storage.run(name, () => run("a", options));
+  assert.deepEqual((await Promise.all([who("first"), who("second"), run("a", options)])).map(value), [
+    "first",
+    "second",
+    undefined,
+  ]);
+});
+
+test("a function may use the same Isotape, also to close it", time, async (t) => {
+  const { isotape, run } = open(t);
+  let closing: Promise<void> | undefined;
+  const result = await run("a", {
+    code: "export default async (_, host) => [await host.inner(), await host.close()]",
+    host: {
+      inner: async () => value(await run("a", { input: "inner" })),
+      close: () => {
+        closing = isotape.close();
+        return "closing";
+      },
+    },
+  });
+  assert.deepEqual(value(result), ["inner", "closing"]);
+  await closing;
+});
+
+test("an array getter that closes the Isotape while an answer is read", time, async (t) => {
+  const { isotape, run } = open(t);
+  let closing: Promise<void> | undefined;
+  const result = await run("a", {
+    code: "export default (_, host) => host.list()",
+    host: {
+      list: () =>
+        Object.defineProperty([0], 0, { get: () => ((closing ??= isotape.close({ cancelRuns: true })), 1) }),
+    },
+  });
+  assert.ok(result.status === "cancelled" || result.status === "ok", result.status);
+  await closing;
+});
+
+test("output, and the errors a program throws", time, async (t) => {
+  const { run } = open(t);
+  const result = await run("a", { code: "\n  throw Object.assign(new RangeError('no'), { code: 'E' })" });
+  assert.ok(result.status === "error");
+  const { name, message, code, stack } = result.error;
+  assert.deepEqual({ name, message, code }, { name: "RangeError", message: "no", code: "E" });
+  assert.match(stack, /main\.js:2/);
+  assert.deepEqual(result.output, { stdout: "", stderr: "", truncated: false });
+  const syntax = await run("a", { code: "export default (" });
+  assert.ok(syntax.status === "error" && syntax.error.name === "SyntaxError", JSON.stringify(syntax));
+});
+
+test("a result over `valueBytes`, and an input that does not fit", time, async (t) => {
+  const { run } = open(t);
+  const large = await run("a", { code: "export default 'x'.repeat(2000)", limits: { valueBytes: 1024 } });
+  assert.ok(large.status === "limit" && large.limit === "value");
+  const input = new Uint8Array(2 << 20);
+  await assert.rejects(run("a", { input, limits: { buffersMiB: 1 } }), {
+    code: "ISOTAPE_INPUT_TOO_LARGE",
+    message:
+      "The input does not fit into the program's memory: `limits.heapMiB` is 128, `limits.buffersMiB` is 1. Raise the one it needs. If that does not help, it reached a bound that is fixed: split large arrays and objects, and join small `Uint8Array`s.",
+  });
+});

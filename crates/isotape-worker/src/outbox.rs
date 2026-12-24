@@ -31,8 +31,8 @@ struct Lane {
 }
 
 struct Message {
-    /// Of its current frame.
-    header: [u8; HEADER_BYTES],
+    /// Of its current frame. Empty if the body is frames already.
+    header: Header,
     body: Vec<u8>,
     /// Bytes of the body in the frames that went out.
     before: usize,
@@ -40,12 +40,36 @@ struct Message {
     sent: usize,
 }
 
+enum Header {
+    Of([u8; HEADER_BYTES]),
+    InBody,
+}
+
+impl Header {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Of(header) => header,
+            Self::InBody => &[],
+        }
+    }
+}
+
 impl Message {
     fn new(kind: Kind, id: u32, body: Vec<u8>) -> Self {
         let first = kind.frames(id, &body).next();
         Self {
-            header: first.expect("every message has a frame").header,
+            header: Header::Of(first.expect("every message has a frame").header),
             body,
+            before: 0,
+            sent: 0,
+        }
+    }
+
+    fn of_frames(frames: Vec<u8>) -> Self {
+        debug_assert!(frames.len() <= MAX_PAYLOAD, "they go out in one turn");
+        Self {
+            header: Header::InBody,
+            body: frames,
             before: 0,
             sent: 0,
         }
@@ -60,11 +84,14 @@ impl Message {
         let rest = &self.body[self.before..];
         let payload = &rest[..rest.len().min(MAX_PAYLOAD)];
         // All headers of a message are the same but for this.
-        self.header[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-        while self.sent < HEADER_BYTES + payload.len() {
+        if let Header::Of(header) = &mut self.header {
+            header[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        }
+        let header = self.header.bytes();
+        while self.sent < header.len() + payload.len() {
             let pieces = [
-                IoSlice::new(&self.header[self.sent.min(HEADER_BYTES)..]),
-                IoSlice::new(&payload[self.sent.saturating_sub(HEADER_BYTES)..]),
+                IoSlice::new(&header[self.sent.min(header.len())..]),
+                IoSlice::new(&payload[self.sent.saturating_sub(header.len())..]),
             ];
             match pipe.write_vectored(&pieces) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -97,12 +124,23 @@ impl Outbox {
     /// Sends a message after all others with this id. Takes `body` if it cannot go out at once;
     /// otherwise its memory stays with the caller.
     pub fn send(&self, kind: Kind, id: u32, body: &mut Vec<u8>) {
-        let mut message = Message::new(kind, id, std::mem::take(body));
+        let message = Message::new(kind, id, std::mem::take(body));
+        self.send_message(id, message, body);
+    }
+
+    /// Sends whole messages, each in one frame, in one write if the pipe has room. They are all about
+    /// `id`, and together at most [`MAX_PAYLOAD`] long. Otherwise like [`Self::send`].
+    pub fn send_frames(&self, id: u32, frames: &mut Vec<u8>) {
+        let message = Message::of_frames(std::mem::take(frames));
+        self.send_message(id, message, frames);
+    }
+
+    fn send_message(&self, id: u32, mut message: Message, memory: &mut Vec<u8>) {
         let mut lanes = self.lock();
         if lanes.is_empty() {
             self.write(&mut message);
             if message.is_out() {
-                *body = message.body;
+                *memory = message.body;
                 return;
             }
             self.filled.notify_one();
@@ -116,15 +154,18 @@ impl Outbox {
         }
     }
 
-    /// Sends a message without a body before everything that has not begun to go out.
+    /// Sends a message without a body before everything that has not begun to go out, but after those that were sent
+    /// this way before.
     pub fn send_first(&self, kind: Kind, id: u32) {
         let mut lanes = self.lock();
-        let begun = lanes.front().is_some_and(|lane| lane.messages[0].sent > 0);
+        let begun = usize::from(lanes.front().is_some_and(|lane| lane.messages[0].sent > 0));
+        let before = lanes.iter().skip(begun).take_while(|lane| lane.id == id);
+        let place = begun + before.count();
         let lane = Lane {
             id,
             messages: [Message::new(kind, id, Vec::new())].into(),
         };
-        lanes.insert(usize::from(begun), lane);
+        lanes.insert(place, lane);
         self.filled.notify_one();
     }
 
@@ -196,12 +237,20 @@ mod tests {
         outbox.send(Kind::Call, 2, &mut large(2));
         outbox.send(Kind::Ended, 1, &mut vec![3]);
         outbox.send(Kind::Ended, 3, &mut vec![4]);
+        // Two messages in one piece, after the large one of their run.
+        let mut together = Vec::new();
+        for byte in [5, 6] {
+            for frame in Kind::Call.frames(2, &[byte]) {
+                frame.write_to(&mut together).unwrap();
+            }
+        }
+        outbox.send_frames(2, &mut together);
         outbox.send_first(Kind::Leaving, 0);
         std::thread::spawn(|| outbox.write_out());
 
         let mut reader = FrameReader::new(theirs.take(1 << 40));
         let mut seen = Vec::new();
-        while seen.len() < 5 {
+        while seen.len() < 7 {
             let header = reader.next_frame().unwrap().unwrap();
             if let Some(body) = reader.body(header, u32::MAX).unwrap() {
                 let first = body.first().copied().unwrap_or(0);
@@ -213,7 +262,33 @@ mod tests {
         assert_eq!(seen[..2], [(0, 0, 0), (3, 4, 1)]);
         let place = |message| seen.iter().position(|&other| other == message);
         assert!(place((1, 1, whole)).unwrap() < place((1, 3, 1)).unwrap());
-        assert!(place((2, 2, whole)).is_some());
+        assert!(place((2, 2, whole)).unwrap() < place((2, 5, 1)).unwrap());
+        assert!(place((2, 5, 1)).unwrap() < place((2, 6, 1)).unwrap());
+    }
+
+    /// A program wears the process out, and before that has gone out another one does not stop.
+    #[test]
+    fn what_goes_first_keeps_its_order_too() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let outbox = Outbox::new(File::from(std::os::fd::OwnedFd::from(ours)));
+        let outbox: &'static Outbox = Box::leak(Box::new(outbox));
+        outbox.send(Kind::Call, 1, &mut vec![1; 3 << 20]);
+        outbox.send(Kind::Call, 2, &mut vec![2]);
+        outbox.send_first(Kind::WornOut, 0);
+        outbox.send_first(Kind::Leaving, 0);
+        outbox.send(Kind::Ended, 3, &mut vec![3]);
+        std::thread::spawn(|| outbox.write_out());
+
+        let mut reader = FrameReader::new(theirs.take(1 << 40));
+        let mut kinds = Vec::new();
+        while kinds.len() < 5 {
+            let header = reader.next_frame().unwrap().unwrap();
+            if reader.body(header, u32::MAX).unwrap().is_some() {
+                kinds.push(header.kind);
+            }
+        }
+        assert_eq!(kinds[..2], [Kind::WornOut as u16, Kind::Leaving as u16]);
     }
 
     #[test]

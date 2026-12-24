@@ -1,0 +1,451 @@
+import { addAbortListener } from "node:events";
+import { inNoContext } from "./child.ts";
+import { makeEnvironment, type PreparedEnvironment, State } from "./environment.ts";
+import { IsotapeError } from "./errors.ts";
+import type { Held, HeldOwner } from "./held.ts";
+import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
+import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
+import type { Prepare } from "./protocol/index.ts";
+import { type Link, Run } from "./run.ts";
+import { domainOf, nextStep, type Step, toMakeRoom, Turns } from "./schedule.ts";
+import { Setup } from "./setup.ts";
+import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
+import { Spare } from "./spare.ts";
+import type { RunResult } from "./types.ts";
+
+/** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
+const LOOK_MS = 1000;
+const LOOK_LEAST_MS = 10;
+/** After so many processes that ended before they began it, a run is given up. */
+const MOST_HANDED = 3;
+/** After a spare process that broke before a tenant came, there is none for so long: the next one may break too. */
+const SPARE_BROKE_MS = 10_000;
+/** So long the first runs of a tenant that has just got its process hold back the next spare one. */
+const FIRST_RUNS_MS = 1000;
+
+/** Hands the runs to processes. Which one next, and when, `nextStep` decides. */
+export class Pool implements Owner, HeldOwner {
+  readonly ids = new ObjectIds();
+  readonly #options: PoolOptions;
+  readonly #binary: string;
+  readonly #turns = new Turns<Run, WorkerProcess>();
+  /** Until they are gone, so while others take their places there are more than `maxProcesses`. */
+  readonly #processes = new Set<WorkerProcess>();
+  /** In the order of `prepare`. The first `maxProcesses` have a process of their own, beside those; the others wait. */
+  readonly #setups = new Set<Setup>();
+  /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
+  #spare: Spare | undefined;
+  /** When the last one broke that nobody had yet. */
+  #spareBrokeAt = -Infinity;
+  #spareSoon: NodeJS.Immediate | undefined;
+  /** When a run was last given to a process. */
+  #lastStart = -Infinity;
+  /** Accepted and not settled. */
+  readonly #runs = new Set<Run>();
+  #accepted = 0;
+  #updating = false;
+  #changed = false;
+  /** What is wanted, in the order it came. */
+  readonly #asked: (() => void)[] = [];
+  #updateSoon: NodeJS.Immediate | undefined;
+  #timer: NodeJS.Timeout | undefined;
+  #closing: PromiseWithResolvers<void> | undefined;
+
+  constructor(options: PoolOptions, binary: string) {
+    this.#options = options;
+    this.#binary = binary;
+  }
+
+  run(request: RunRequest): Promise<RunResult> {
+    const run = new Run(request, this.#accepted++);
+    const { signal } = request;
+    if (signal !== undefined) run.listener = this.#listen(signal, run.link);
+    const aborted = signal?.aborted;
+    // All before this can throw, or call hooks of the service. One that closes the pool must find the run in
+    // `#runs`, or have the run refused; the same goes for one that releases what the run needs. From here on the run is
+    // accepted, and the caller gets its promise.
+    const { environment, sharedBytes } = request;
+    try {
+      this.#mustBeOpen();
+      environment?.check(this);
+      if (sharedBytes !== undefined) for (const shared of sharedBytes) shared.check(this);
+    } catch (error) {
+      run.unlisten();
+      throw error;
+    }
+    environment?.use();
+    if (sharedBytes !== undefined) for (const shared of sharedBytes) shared.use();
+    this.#runs.add(run);
+    this.#ask(() => this.#turns.wait(run));
+    if (aborted) this.#ask(() => this.#cancel(run));
+    this.update();
+    return run.result;
+  }
+
+  async prepare(request: Prepare): Promise<PreparedEnvironment> {
+    this.#mustBeOpen();
+    const setup = new Setup(this.#binary, request, () => {
+      this.#setups.delete(setup);
+      this.update();
+    });
+    // Again: a hook of the service may have closed the pool meanwhile.
+    this.#mustBeOpen();
+    this.#setups.add(setup);
+    this.update();
+    const { bytes, output } = await setup.result;
+    return makeEnvironment(new State(bytes, this), output);
+  }
+
+  /** Starts nothing: a process gets them with the first run that needs them. */
+  shareBytes(copy: () => Uint8Array): SharedBytes {
+    // First: nobody wants a large copy that is of no use.
+    this.#mustBeOpen();
+    return makeSharedBytes(new Shared(copy(), this));
+  }
+
+  /** The service has released it. Runs accepted with it keep it. */
+  released(held: Held): void {
+    this.#ask(() => held.letGo());
+    this.update();
+  }
+
+  #mustBeOpen(): void {
+    if (this.#closing === undefined) return;
+    throw new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed. Make a new one.");
+  }
+
+  close(cancelRuns: boolean): Promise<void> {
+    const closing = Promise.withResolvers<void>();
+    this.#closing ??= closing;
+    if (cancelRuns) {
+      this.#ask(() => {
+        for (const run of [...this.#runs]) this.#cancel(run);
+        for (const setup of this.#setups) setup.cancel();
+      });
+    }
+    this.update();
+    return this.#closing.promise;
+  }
+
+  /** Apart from `run`: the signal may live on and keep the listener, which must hold nothing of a settled run. */
+  #listen(signal: AbortSignal, link: Link): Disposable {
+    return addAbortListener(signal, () => {
+      const { run } = link;
+      // Settled, or not accepted yet: `aborted` in `run` tells.
+      if (run === undefined || !this.#runs.has(run)) return;
+      this.#ask(() => this.#cancel(run));
+      // Many may be cancelled at once, and one look is enough for all.
+      this.#updateSoon ??= setImmediate(() => this.update());
+    });
+  }
+
+  #cancel(run: Run): void {
+    if (!run.settled) this.#drop(run);
+  }
+
+  /** Nothing of it runs from now on. If it was rejected, that stands. */
+  #drop(run: Run): void {
+    if (run.process !== undefined) return run.process.cancel(run);
+    this.#turns.withdraw(run);
+    this.#forget(run);
+    run.endUnstarted();
+  }
+
+  freed(process: WorkerProcess, run: Run): void {
+    // It may let go of a state, and tell the worker.
+    this.step(() => this.#leavePlace(process, run));
+    this.#rest(process);
+  }
+
+  step(change: () => void): void {
+    const wasUpdating = this.#updating;
+    this.#updating = true;
+    try {
+      change();
+    } finally {
+      this.#updating = wasUpdating;
+    }
+    this.update();
+  }
+
+  handBack(run: Run): void {
+    if (run.handed < MOST_HANDED) return;
+    run.reject(
+      new IsotapeError(
+        "ISOTAPE_WORKER_START_FAILED",
+        `No worker process took the run: ${run.handed}, one after another, were about to end when it came. ` +
+          "Nothing of the program ran. Programs of the same process that do not stop at their limit, or that leave much behind in it, cause this.",
+      ),
+    );
+  }
+
+  leaving(process: WorkerProcess): void {
+    const { open } = this.#turns;
+    if (open.get(process.domain) === process) open.delete(process.domain);
+    this.update();
+  }
+
+  gone(process: WorkerProcess): void {
+    this.#processes.delete(process);
+    const { predecessor, successor } = process;
+    if (successor !== undefined) {
+      successor.predecessor = undefined;
+      this.#ask(() => successor.launch());
+    } else if (predecessor !== undefined) {
+      // It ended before it began, so nothing waits for its end. The next one may have the place.
+      predecessor.successor = undefined;
+    }
+    this.update();
+  }
+
+  moved(): void {
+    this.update();
+  }
+
+  #leavePlace(process: WorkerProcess, run: Run): void {
+    run.process = undefined;
+    this.#turns.left(run);
+    if (run.settled) this.#forget(run);
+    else this.#turns.wait(run);
+    this.#endIfNeverUsed(process);
+  }
+
+  /**
+   * One that waits for its launch exists only for the runs it has. Its place goes to the next in line, which need not
+   * be of the same tenant.
+   */
+  #endIfNeverUsed(process: WorkerProcess): void {
+    if (process.idle && !process.isLaunched) process.end();
+  }
+
+  #forget(run: Run): void {
+    this.#runs.delete(run);
+    run.request.environment?.unuse();
+    if (run.sharedBytes !== undefined) for (const shared of run.sharedBytes) shared.unuse();
+  }
+
+  /**
+   * Does it now, or after the step the pool is in the middle of. Node calls listeners of the service from many
+   * places, such as `spawn` and each new timer or promise, and these may call any method of `Isotape`, release
+   * an environment or shared bytes, or cancel a run.
+   */
+  #ask(change: () => void): void {
+    this.#asked.push(change);
+    if (this.#updating) this.#changed = true;
+    else this.#workOff();
+  }
+
+  #workOff(): void {
+    this.#updating = true;
+    try {
+      while (this.#asked.length > 0) this.#asked.shift()!();
+    } finally {
+      this.#updating = false;
+    }
+  }
+
+  /**
+   * Starts what can start, and makes room for what cannot. After every change. Not private, so that the tests can
+   * look at `state` each time.
+   */
+  update(): void {
+    if (this.#updateSoon !== undefined) clearImmediate(this.#updateSoon);
+    this.#updateSoon = undefined;
+    // Ending a process comes back here.
+    this.#changed = true;
+    if (this.#updating) return;
+    this.#updating = true;
+    try {
+      while (this.#changed) {
+        this.#changed = false;
+        while (this.#asked.length > 0) this.#asked.shift()!();
+        // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
+        if (this.#startSetup() || this.#advance() || this.#makeRoom()) this.#changed = true;
+        if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
+      }
+    } finally {
+      // Whatever fails goes to the caller, and must not be the last thing the pool does.
+      this.#updating = false;
+    }
+    if (this.#closing !== undefined) this.#spare?.retire();
+    if (this.#runs.size + this.#processes.size + this.#setups.size === 0 && this.#spare === undefined) {
+      this.#closing?.resolve();
+    }
+    // Not now: what a run has just given should reach the service first.
+    if (this.#spareSoon === undefined && this.#wantsSpare()) {
+      this.#spareSoon = setImmediate(() => this.#makeSpare()).unref();
+    }
+  }
+
+  /**
+   * Whether it is time to start a spare process. That stops the event loop for as long as the system takes, so it
+   * waits until the first runs in each tenant's process are over or have gone on for a while: whoever has just been
+   * given the spare one does not pay for the next. Runs that wait do not put it off, or one tenant that always has some
+   * would keep it from all.
+   */
+  #wantsSpare(): boolean {
+    const { maxProcesses, idleProcessMs, shared } = this.#options;
+    // All tenants of a shared process have it already. And with 0 nothing is to be idle.
+    if (shared || this.#closing !== undefined || this.#spare !== undefined) return false;
+    if (this.#processes.size === 0 || this.#processes.size >= maxProcesses) return false;
+    const now = performance.now();
+    if (now - this.#spareBrokeAt < SPARE_BROKE_MS || now - this.#lastStart >= idleProcessMs) return false;
+    for (const { isReady, isNew, since } of this.#processes) {
+      if (!isReady || (isNew && now - since < FIRST_RUNS_MS)) return false;
+    }
+    return true;
+  }
+
+  #makeSpare(): void {
+    this.#spareSoon = undefined;
+    // `spawn` calls hooks of the service.
+    if (this.#wantsSpare()) {
+      this.step(() => {
+        const spare = new Spare(this.#binary, (broke) => {
+          this.#spare = undefined;
+          if (broke) this.#spareBrokeAt = performance.now();
+          this.update();
+        });
+        this.#spare = spare;
+        spare.launch();
+      });
+    }
+  }
+
+  /** Whether there was one to start. */
+  #startSetup(): boolean {
+    let room = this.#options.maxProcesses;
+    for (const setup of this.#setups) {
+      if (room-- === 0) return false;
+      if (setup.isStarted) continue;
+      try {
+        this.#keepLooking();
+        setup.start();
+      } catch (error) {
+        setup.fail(error);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  #next(): Step<Run, WorkerProcess> | undefined {
+    const step = nextStep(this.#options, this.#turns, this.#processes);
+    if (step === undefined || this.#spare === undefined || this.#spare.isFree) return step;
+    // One that ends has its place until it is gone, in a moment, and those behind in line wait with the first for that.
+    // It is there only if `nextStep` finds a place free.
+    const needsPlace = !this.#turns.open.has(domainOf(step.tenant.name, this.#options));
+    return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses ? undefined : step;
+  }
+
+  /** For the tests: test/holds.ts has what must be true of it after every step. */
+  get state() {
+    return {
+      options: this.#options,
+      turns: this.#turns,
+      processes: this.#processes,
+      spare: this.#spare,
+      setups: this.#setups,
+      runs: this.#runs,
+      isUpdating: this.#updating,
+      asked: this.#asked.length,
+      isUpdatingSoon: this.#updateSoon !== undefined,
+      isClosing: this.#closing !== undefined,
+      isLooking: this.#timer !== undefined,
+      next: () => this.#next(),
+    };
+  }
+
+  /** Whether there was something to do. */
+  #advance(): boolean {
+    const step = this.#next();
+    if (step === undefined) return false;
+    const run = step.tenant.next!;
+    try {
+      this.#start(run, step.instead);
+    } catch (error) {
+      if (run.settled) throw error;
+      // It goes to the caller it is about, who may try again: so nothing of the run may happen later.
+      run.reject(error);
+      this.#drop(run);
+    }
+    return true;
+  }
+
+  /** Whether there was one that has to. Then it is idle at another time, and another run may start. */
+  #makeRoom(): boolean {
+    const needed = toMakeRoom(this.#options, this.#turns, this.#processes);
+    for (const process of needed) process.makeRoom();
+    return needed.length > 0;
+  }
+
+  #start(run: Run, instead: WorkerProcess | undefined): void {
+    this.#keepLooking();
+    this.#lastStart = performance.now();
+    const domain = domainOf(run.request.tenant, this.#options);
+    let process = this.#turns.open.get(domain);
+    const isNew = process === undefined;
+    if (process === undefined) {
+      const spare = this.#spare?.isFree ? this.#spare : undefined;
+      process = new WorkerProcess(this.#binary, this.#options.shared, domain, this, spare);
+      if (spare !== undefined) this.#spare = undefined;
+      this.#turns.open.set(domain, process);
+      this.#processes.add(process);
+      if (instead !== undefined) {
+        instead.successor = process;
+        process.predecessor = instead;
+      }
+    }
+    try {
+      process.start(run);
+      run.process = process;
+      this.#turns.started(run);
+    } catch (error) {
+      // Such as a message that is too large. The process has been sent nothing of the run but texts,
+      // its state and shared bytes, which stay for the next one. It costs the tenant no turn.
+      run.reject(cannotCross("The run cannot be sent to a worker process.", error));
+      this.#drop(run);
+      this.#endIfNeverUsed(process);
+      this.#rest(process);
+    }
+    if (!isNew || process.isEnding) return;
+    if (process.isLaunched) return;
+    if (instead === undefined) process.launch();
+    else instead.end();
+  }
+
+  /** What becomes of a process that has nothing to do. */
+  #rest(process: WorkerProcess): void {
+    if (!process.idle || process.isLeaving) return;
+    const idleMs = this.#closing === undefined ? this.#options.idleProcessMs : 0;
+    if (!this.#endIfUnused(process, idleMs)) process.sleep();
+  }
+
+  /** Not one whose tenant has a run waiting, such as for a place in `maxRuns`. */
+  #endIfUnused(process: WorkerProcess, idleMs: number): boolean {
+    if (!process.idle || process.isLeaving || performance.now() - process.idleSince < idleMs) return false;
+    const { line, tenants } = this.#turns;
+    if (this.#options.shared ? line.size > 0 : tenants.get(process.domain)?.next !== undefined) return false;
+    process.end();
+    return true;
+  }
+
+  #keepLooking(): void {
+    const often = Math.max(LOOK_LEAST_MS, Math.min(LOOK_MS, this.#options.idleProcessMs));
+    this.#timer ??= inNoContext(() => setInterval(this.#look, often).unref());
+  }
+
+  readonly #look = (): void => {
+    const now = performance.now();
+    for (const process of this.#processes) {
+      if (!this.#endIfUnused(process, this.#options.idleProcessMs)) process.check(now);
+    }
+    for (const setup of this.#setups) setup.check(now);
+    if (now - this.#lastStart >= this.#options.idleProcessMs) this.#spare?.retire();
+    this.#spare?.check(now);
+    this.#makeSpare();
+    if (this.#processes.size + this.#setups.size > 0 || this.#spare !== undefined) return;
+    clearInterval(this.#timer);
+    this.#timer = undefined;
+  };
+}
