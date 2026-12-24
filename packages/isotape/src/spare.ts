@@ -57,7 +57,7 @@ export class Spare implements ChildOwner {
 
   ready(): void {}
 
-  /** That can only be `leaving`: the session refuses all that is about a run. */
+  /** That can only be `leaving` or `worn-out`: the session refuses all that is about a run. */
   message(): void {
     this.#child.end();
   }

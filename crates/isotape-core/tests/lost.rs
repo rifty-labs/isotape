@@ -32,6 +32,9 @@ impl Outlet for Line {
     fn leaving(&self, why: Lost) {
         self.said.send(Said::Leaving(self.program, why)).unwrap();
     }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
+    }
     fn ended(&self, body: Vec<u8>) {
         let ended = Ended::read(&body);
         self.said.send(Said::Ended(self.program, ended)).unwrap();

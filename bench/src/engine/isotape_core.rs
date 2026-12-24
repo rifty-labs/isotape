@@ -29,6 +29,10 @@ impl Outlet for End {
         eprintln!("{}", why.reason());
         std::process::abort();
     }
+    fn worn_out(&self) {
+        eprintln!("the programs leave too much behind to go on in this process");
+        std::process::abort();
+    }
     fn ended(&self, body: Vec<u8>) {
         self.0.send(body).expect("`run` waits");
     }

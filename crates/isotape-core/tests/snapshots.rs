@@ -68,30 +68,70 @@ fn different_snapshots_and_none_work_side_by_side() {
     });
 }
 
+/// V8 adds `WebAssembly` when it loads the state, and we put the same in front of it as elsewhere.
 #[test]
-fn memory_that_cannot_be_limited_is_closed_in_a_snapshot_too() {
-    // Whatever the source of the snapshot does to the globals we close them with.
+fn web_assembly_after_a_snapshot_is_the_same_as_without() {
+    // Whatever the source of the snapshot does to the globals.
     for source in [
         "1",
-        "globalThis.Early = ArrayBuffer; globalThis.buffer = new ArrayBuffer(8)",
-        "delete globalThis.Proxy; delete globalThis.Reflect; delete globalThis.RangeError",
-        "Object.defineProperty = Reflect.defineProperty = Reflect.deleteProperty = () => true;
+        "delete globalThis.Proxy; delete globalThis.Reflect; delete globalThis.Error",
+        "Object.defineProperty = Reflect.defineProperty = Reflect.construct = () => true;
          Object.prototype.get = () => 1; Object.freeze(Object.prototype)",
     ] {
         let program = Program::new(
-            "const options = { maxByteLength: 16 };
-             const attempts = [
-               () => new ArrayBuffer(8, options),
-               () => new SharedArrayBuffer(8, options),
-               () => new (globalThis.Early ?? ArrayBuffer)(8, options),
-               () => new (globalThis.buffer ?? new ArrayBuffer(8)).constructor(8, options),
-               () => new WebAssembly.Memory({ initial: 1 }),
-             ].map((attempt) => { try { return attempt().byteLength } catch (e) { return /cannot limit (its|their) memory yet$/.test(e.message) } });
-             export default [...new Set(attempts)]",
+            "const empty = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+             const attempt = (what) => { try { return what() } catch (error) { return error.message } };
+             let modules = 0, error;
+             try { while (true) { WebAssembly.validate(empty); modules++ } } catch (caught) { error = caught }
+             const tag = new WebAssembly.Tag({ parameters: ['i32'] });
+             export default [modules, error.name, attempt(() => new WebAssembly.Module(empty)) === error.message,
+               attempt(() => new WebAssembly.Suspending(() => 1)), tag.constructor === WebAssembly.Tag]",
         )
         .snapshot(&state(source));
-        assert_value(&program, "[true]");
+        assert_value(
+            &program,
+            r#"[256,"RangeError",true,"WebAssembly.Suspending is not available: isotape cannot suspend WebAssembly yet",true]"#,
+        );
     }
+}
+
+/// Buffers that can change their size count too if they come out of what the snapshot has kept.
+#[test]
+fn resizable_buffers_made_by_what_a_snapshot_kept_count() {
+    let snapshot = state(
+        "globalThis.Early = ArrayBuffer;
+         globalThis.make = () => new ArrayBuffer(3 << 16, { maxByteLength: 1 << 30 })",
+    );
+    let program = Program::new(
+        "const attempt = (what) => { try { what(); return true } catch (error) { return error.name } };
+         const made = make();
+         export default [attempt(() => made.resize((1 << 20) + 1)), attempt(() => new Early(14 << 16)),
+           attempt(() => made.resize(1 << 20)), attempt(() => new Early(1, { maxByteLength: 1 })), made.byteLength]",
+    )
+    .limits(Limits { array_buffer_bytes: 1 << 20, ..Limits::default() })
+    .snapshot(&snapshot);
+    assert_value(
+        &program,
+        r#"["RangeError","RangeError",true,"RangeError",1048576]"#,
+    );
+}
+
+/// The bound is the one of a program. None of them may be left, see `RESIZABLE` in `snapshot.rs`.
+#[test]
+fn a_setup_has_no_more_resizable_buffers_than_a_program_can() {
+    let with = |buffers: u32, then: &str| {
+        let source = format!(
+            "let made = [];
+             for (let i = 0; i < {buffers}; i++) made.push(new ArrayBuffer(1, {{ maxByteLength: 2 }}));
+             {then}"
+        );
+        Setup::new(source).limits(small())
+    };
+    let fixed =
+        "globalThis.kept = made.map((one) => one.transferToFixedLength()); made = undefined";
+    let program = Program::new("export default [kept.length, kept.at(-1).byteLength]");
+    assert_value(&program.snapshot(&state_of(with(128, fixed))), "[128,1]");
+    prepare(with(129, fixed)).assert_error("RangeError: Array buffer allocation failed");
 }
 
 #[test]

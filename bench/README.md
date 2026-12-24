@@ -103,7 +103,7 @@ isolate down again. V8 is already started, and so is isotape's thread.
 What the baseline does:
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
-- V8 is set up by the same code of `isotape-core` as for isotape: flags, platform, locale, and where V8 takes
+- V8 is set up by the same code of `isotape-core` as for isotape: flags, threads, locale, and where V8 takes
   random numbers from. The heap sizes come from there, too. So the two cannot drift apart. Two of the flags
   make a program wait while V8 compiles its hot functions, for safety. Both sides pay for that, so **the
   overhead does not show it**.
@@ -111,14 +111,15 @@ What the baseline does:
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
   lists the flags of both.
-- Known gap: the line does not show what four more flags cost, because no scenario does what they change.
+- Known gap: the line does not show what the other flags cost, because no scenario does what makes them matter.
   `--no-incremental-marking` matters to a program that runs long enough, or has enough `ArrayBuffer`s, for V8 to
-  collect garbage in its whole heap, `--no-track-array-buffer-views` to one that transfers an `ArrayBuffer` and then goes
-  on with views of others, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
+  collect garbage in its whole heap, `--no-track-array-buffer-views` to one that transfers an `ArrayBuffer`, or grows a
+  WebAssembly memory, and then goes on with views of others, `--no-detect-ineffective-gcs-near-heap-limit` to one close to its heap limit, and
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales. For the first there is a hint from shared GitHub runners with 2 processors, not a
   figure of this harness (#54): wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It
-  also makes some programs take more memory (#56).
+  also makes some programs take more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
+  comes after V8 has started and is in no list, make a program wait while V8 checks and compiles its modules.
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. What
   isotape does beyond that is overhead. For every program: it puts its globals in place, reads the input, makes
   the object with the host functions, checks the export, and writes a message with the result, the output and
@@ -126,8 +127,9 @@ What the baseline does:
   and answers, a look at rejected promises, errors with a place.
 - From Node it is the same baseline. Node, the pipes, the messages, the second process and the sandbox are all
   overhead of isotape. The worker is built together with the harness, and says itself which V8 it runs.
-- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, no closed-off
-  `WebAssembly` or resizable buffers. isotape has all of them, and they are part of its overhead.
+- It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, nothing that counts
+  or bounds what `WebAssembly` and resizable buffers take. isotape has all of them, and they are part of its
+  overhead.
 - Its native operations are ordinary V8 callbacks, as in isotape. V8 also has "fast API calls", which cost
   less. The baseline does not use them, so `native-call` does not show what isotape could gain from them.
 - It runs programs on the thread that asks for them; isotape hands them to a thread of its own. Known gap: on a

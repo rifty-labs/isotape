@@ -34,6 +34,7 @@ pub enum Kind {
     Call = 18,
     Ended = 19,
     Leaving = 20,
+    WornOut = 21,
 }
 
 impl Kind {
@@ -207,7 +208,7 @@ pub(crate) fn read<'a>(kind: Kind, body: &'a [u8]) -> Result<ToWorker<'a>, Viola
         Kind::Bytes => return Ok(ToWorker::Bytes),
         Kind::Environment => return Ok(ToWorker::Environment),
         Kind::Release => ToWorker::Release,
-        Kind::Unavailable | Kind::Call | Kind::Ended | Kind::Leaving => {
+        Kind::Unavailable | Kind::Call | Kind::Ended | Kind::Leaving | Kind::WornOut => {
             return Err(Violation::UnknownKind);
         }
     };
@@ -328,9 +329,9 @@ pub enum Outcome<'a> {
     Environment(&'a [u8]),
     /// The setup left something that cannot be stored. The text says what.
     CannotBeKept(&'a str),
-    /// Nothing of the run or the preparation has begun, and nothing will: it came after this
-    /// process had said that it is [leaving](crate::Session::leave). The service gives it to another
-    /// process.
+    /// Nothing of the run or the preparation has begun, and nothing will: this process
+    /// has said that it is [leaving](crate::Session::leave), or V8 has no room for the types of one more program
+    /// here, see [`wear_out`](crate::Session::wear_out). The service gives it to another process.
     NotBegun,
 }
 

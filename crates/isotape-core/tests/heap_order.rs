@@ -30,6 +30,9 @@ impl Outlet for Line {
     fn leaving(&self, _: Lost) {
         unreachable!("every program stops");
     }
+    fn worn_out(&self) {
+        panic!("nothing was left behind");
+    }
     fn ended(&self, body: Vec<u8>) {
         // A test that has failed does not hear it.
         _ = self.ended.send(Ended::read(&body));
