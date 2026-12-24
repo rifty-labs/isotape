@@ -45,6 +45,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     maxRuns,
     maxRunsPerTenant: random.pick([1, 2, 8]),
     idleProcessMs: random.pick([0, 20, 10_000]),
+    keepReady: random.pick(["nothing", "auto", "auto"] as const),
   });
   const handles: SharedBytes[] = [];
   const bytes = () => random.pick(handles.slice(-3));
@@ -159,7 +160,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     }
     if (random.below(5) === 0) await sleep(random.below(8));
     seen.look();
-    if (random.below(8) === 0 && workers().length > Math.max(maxProcesses, maxRuns + 1) + (hasStates ? maxProcesses : 0)) seen.wrong.push("more processes live than may");
+    if (random.below(8) === 0 && workers().length > Math.max(maxProcesses, maxRuns + 1) + 1 + (hasStates ? maxProcesses : 0)) seen.wrong.push("more processes live than may");
   }
   await isotape.close({ cancelRuns: random.below(2) === 0 });
   stop();

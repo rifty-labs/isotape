@@ -6,6 +6,7 @@ import type { TestContext } from "node:test";
 import { bytesTaken, type Place } from "../src/bytes-file.ts";
 import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
+import type { PoolOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
@@ -35,12 +36,14 @@ export function broken(pool: Pool): string[] {
   const { spare } = state;
   const spares = spare === undefined ? 0 : 1;
   const taking = processes.filter(({ isLeaving }) => !isLeaving).length;
-  must(taking + spares <= maxProcesses, `${taking + spares} processes take runs, of ${maxProcesses}`);
+  must(taking <= maxProcesses, `${taking} processes take runs, of ${maxProcesses}`);
   // docs/api.md, "Processes": also with all that take no more runs.
-  const most = Math.max(maxProcesses, maxRuns + 1);
+  const most = mostWithSpare(state.options, Math.max(maxProcesses, maxRuns + 1));
   must(first.length + spares <= most, `${first.length + spares} places are taken, of ${most}`);
   const live = processes.filter(({ isLaunched }) => isLaunched).length;
   must(live + spares <= most, "more processes live than may");
+  // Until one that was started ahead is up, or gone, there is no other.
+  must(spares + processes.filter(({ isSpareStart }) => isSpareStart).length <= 1, "two processes are started ahead");
   if (spare !== undefined) {
     const { child, wasGiven } = spare.state;
     must(!wasGiven, "a process that was given to a tenant is the spare one");
@@ -49,7 +52,7 @@ export function broken(pool: Pool): string[] {
     must(child.session.state.runs.length === 0, "the spare process has a run");
     // The greeting may still wait for the pipe.
     must(child.outbox.waiting.length <= 1, "the spare process is sent something");
-    must(!state.options.shared && state.options.idleProcessMs > 0, "there is a spare process where there may be none");
+    must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepsReady, "there is a spare process where there may be none");
     must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
   }
   for (const process of processes) {
@@ -311,9 +314,14 @@ export function broken(pool: Pool): string[] {
   must(state.asked === 0, "something that was asked for is not done");
   must(state.next() === undefined, "a run could start, and nothing starts it");
   const isAsked = [...turns.tenants.values()].some(({ next, running }) => next !== undefined && running < maxRunsPerTenant);
-  must(taking + spares > 0 || placed.size >= maxRuns || !isAsked, "all processes take no more runs, and one waits for them");
+  must(taking > 0 || placed.size >= maxRuns || !isAsked, "all processes take no more runs, and one waits for them");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
+}
+
+/** So many processes, and one more where one may stand ready: that one, or the one that ends because it was given away. */
+export function mostWithSpare({ shared, keepsReady, idleProcessMs }: PoolOptions, processes: number): number {
+  return processes + (keepsReady && !shared && idleProcessMs > 0 ? 1 : 0);
 }
 
 /** docs/protocol.md, "Heap". */
@@ -360,7 +368,7 @@ export function watchSteps(t: TestContext): Seen {
   const wereBusy = new WeakSet<WorkerProcess>();
   /** Those that took runs of anybody. */
   const wereOpen = new WeakSet<WorkerProcess>();
-  /** Those with more processes than `maxProcesses`. */
+  /** Those with more processes than `maxProcesses`, and one with a spare one. */
   const haveMore = new WeakSet<Pool>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
@@ -446,7 +454,7 @@ export function watchSteps(t: TestContext): Seen {
       }
     }
     const live = [...processes].filter(({ isLaunched }) => isLaunched);
-    if (live.length + (spare === undefined ? 0 : 1) <= options.maxProcesses) haveMore.delete(pool);
+    if (live.length + (spare === undefined ? 0 : 1) <= mostWithSpare(options, options.maxProcesses)) haveMore.delete(pool);
     else if (!haveMore.has(pool)) {
       // It may take a moment longer than these: of two that end at once, a new one takes the place of either.
       if (!live.some((process) => wereBusy.has(process))) tell("more than `maxProcesses`, and not because of those that take no more");

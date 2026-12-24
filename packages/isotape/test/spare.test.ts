@@ -22,7 +22,7 @@ import type { Run } from "../src/run.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { isKnown, starters, until, workers } from "./processes.ts";
-import { watchStarts } from "./starts.ts";
+import { living, watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -255,42 +255,123 @@ test("a tenant that loses its process again and again takes it each time, and th
   assert.ok(others.every(({ status }) => status === "ok"));
 });
 
-test("it has one of the places, and a tenant that needs one gets it", time, async (t) => {
-  const { run, started, spare, hasSpare } = open(t, { maxProcesses: 2 });
-  await run("a");
-  const ready = await spare();
-  assert.equal(workers().length, 2);
-  await run("b");
-  await quiet();
-  assert.ok(!hasSpare(), "there is no place for another");
-  assert.deepEqual(new Set(workers()), new Set([started[0]!.pid, ready.pid]));
-  // From here on it is as without it: an idle one makes room.
-  await run("c");
-  assert.equal(workers().length, 2);
-  assert.ok(!hasSpare());
+test("it stands beside the places, and one process more than these is all there ever is", time, async (t) => {
+  for (const maxProcesses of [1, 2]) {
+    const { pool, run, started, spare } = open(t, { maxProcesses });
+    let most = 0;
+    watchStarts(t, () => void (most = Math.max(most, living(started))));
+    await run("a");
+    for (const tenant of ["b", "c", "d", "a", "b"]) {
+      await spare();
+      const count = started.length;
+      assert.equal((await run(tenant)).status, "ok");
+      assert.equal(started.length, count, "its process was there");
+    }
+    await spare();
+    assert.equal(pool.state.processes.size, maxProcesses);
+    assert.equal(living(started), maxProcesses + 1);
+    // Several at once: one gets it, and each of the others waits for a place.
+    assert.ok((await Promise.all(["e", "f", "g", "h"].map((tenant) => run(tenant)))).every(({ status }) => status === "ok"));
+    assert.equal(most, maxProcesses + 1);
+    await pool.close(false);
+  }
 });
 
-test("with room for one process there is none", time, async (t) => {
-  const { run, started, hasSpare } = open(t, { maxProcesses: 1 });
-  await run("a");
-  await quiet();
-  assert.ok(!hasSpare() && started.length === 1);
+test("where all places are taken, the next tenant's run does not wait for the end of the process it drives out", time, async (t) => {
+  for (const maxProcesses of [1, 2]) {
+    const { pool, run, started, spare, hasSpare } = open(t, { maxProcesses });
+    const tenants = ["a", "b"].slice(0, maxProcesses);
+    for (const tenant of tenants) {
+      await run(tenant);
+      await spare();
+    }
+    await until(() => pool.state.spare!.isReady);
+    // The one unused for longest is that of `a`.
+    const old = started[0]!;
+    old.staysOn = true;
+    const count = started.length;
+    assert.equal((await run("c")).status, "ok");
+    assert.deepEqual([old.kills, old.hasEnded, started.length], [1, false, count]);
+    // While it is there, it is the one that may be there beside the places.
+    await quiet();
+    assert.ok(!hasSpare());
+    assert.equal(living(started), maxProcesses + 1);
+    await old.kill();
+    await spare();
+    assert.equal(started.length, count + 1);
+    await pool.close(false);
+  }
 });
 
-test("one that ends has its place until it is gone", time, async (t) => {
+
+test("one that hangs in its start keeps nobody waiting where all places are taken, also if the system does not end it", time, async (t) => {
+  for (const maxProcesses of [1, 2]) {
+    await t.test(`${maxProcesses}`, async (t) => {
+      const { pass } = clock(t);
+      const { pool, run, started, spare, hasSpare } = open(t, { maxProcesses }, ahead("silent"));
+      await run("a");
+      const hangs = await spare();
+      hangs.staysOn = true;
+      const result = run("b");
+      assert.equal(started.length, 2, "it is in that one");
+      pass(6000);
+      pass(1000);
+      assert.equal(hangs.kills, 1);
+      assert.equal((await result).status, "ok");
+      assert.equal(started.length, 3);
+      // The others go on as if it were not there.
+      for (const tenant of ["c", "a", "b"]) assert.equal((await run(tenant)).status, "ok");
+      await until(() => [...pool.state.processes].filter(({ isEnding }) => isEnding).length === 1);
+      assert.ok(!hangs.hasEnded && living(started) === maxProcesses + 1);
+      // Only the next spare one waits for its end.
+      pass(11_000);
+      await quiet();
+      assert.ok(!hasSpare());
+      await hangs.kill();
+      await cleared(pool);
+      pass(10_000);
+      await spare();
+    });
+  }
+});
+
+
+test("one that was up and had a tenant holds its place until it is gone, like any other", time, async (t) => {
+  const { pass } = clock(t);
+  const { run, started, spare } = open(t, { maxProcesses: 2, idleProcessMs: 300 });
+  // The processes of `b` and `c` stood ready before, and a third one does now.
+  for (const tenant of "abc") {
+    await run(tenant);
+    await spare();
+  }
+  await until(() => living(started) === 3);
+  const old = started.slice(1);
+  for (const start of old) start.staysOn = true;
+  pass(300);
+  assert.deepEqual(old.map(({ kills }) => kills), [1, 1, 1]);
+  const results = [run("d"), run("e")];
+  await quiet();
+  assert.equal(started.length, 4, "or there would be five at a time");
+  for (const start of old) await start.kill();
+  assert.ok((await Promise.all(results)).every(({ status }) => status === "ok"));
+});
+
+test("nobody waits for the end of one that ends", time, async (t) => {
   const { pool, run, started, spare } = open(t, { maxProcesses: 2 });
   await run("a");
   const ready = await spare();
+  ready.staysOn = true;
   pool.state.spare!.retire();
   assert.ok(pool.state.spare !== undefined && !pool.state.spare.isFree);
-  const [a, b] = [run("a"), run("b")];
-  assert.equal(started.length, 2, "b waits for the end of it");
-  assert.ok([...pool.state.processes].some(({ domain, idle }) => domain === "a" && !idle), "a does not");
-  assert.equal((await a).status, "ok");
-  assert.equal((await b).status, "ok");
-  assert.equal(ready.exit?.signal, "SIGKILL");
-  assert.equal(workers().length, 2);
+  assert.equal((await run("b")).status, "ok");
+  assert.equal(started.length, 3);
+  // A further tenant takes the place of `a`, and still nothing of this one.
+  assert.equal((await run("c")).status, "ok");
+  assert.ok(!ready.hasEnded);
+  await until(() => living(started) === 3);
+  await ready.kill();
 });
+
 
 /** Of `a`: one run at work and one for which its process has no heap. An idle process of `b`, and the spare one. */
 async function crowded(t: TestContext, { maxProcesses = 3, binary = workerBinary() } = {}) {
@@ -311,7 +392,7 @@ async function crowded(t: TestContext, { maxProcesses = 3, binary = workerBinary
   return { ...all, beside, next, waiting, handBackTwice };
 }
 
-test("a run that gets a process of its own waits for the end of the spare one too, and else takes it", time, async (t) => {
+test("a run that gets a process of its own takes the spare one, and does not wait for the end of one that ends", time, async (t) => {
   for (const retires of [true, false]) {
     const { pool, beside, next, waiting, handBackTwice, started } = await crowded(t);
     const before = started.length;
@@ -319,8 +400,8 @@ test("a run that gets a process of its own waits for the end of the spare one to
     // It does not wait in one that is not up: the next test.
     else await until(() => pool.state.spare!.isReady);
     handBackTwice();
-    assert.equal(waiting.process === undefined, retires);
-    assert.equal(started.length, before);
+    assert.ok(waiting.process !== undefined);
+    assert.equal(started.length, before + (retires ? 1 : 0));
     assert.equal((await next).status, "ok");
     beside.end();
     assert.equal((await beside.result).status, "ok");
@@ -328,30 +409,29 @@ test("a run that gets a process of its own waits for the end of the spare one to
   }
 });
 
+
 test("a run that gets a process of its own does not wait in a spare one that may hang", time, async (t) => {
-  for (const maxProcesses of [3, 4]) {
-    await t.test(maxProcesses === 3 ? "that has the last place, and gives it up" : "while there is another place", async (t) => {
-      const { pool, beside, next, waiting, handBackTwice, started, spare } = await crowded(t, { maxProcesses, binary: ahead("silent") });
+  // Those of `a` and `b` have all the places, or there is another one.
+  for (const maxProcesses of [2, 3]) {
+    await t.test(`with places for ${maxProcesses}`, async (t) => {
+      const { pool, beside, next, waiting, handBackTwice, spare } = await crowded(t, { maxProcesses, binary: ahead("silent") });
       const hangs = await spare();
       // Time stands still from here on.
       clock(t);
       const hanging = pool.state.spare;
       handBackTwice();
-      assert.equal(waiting.process === undefined, maxProcesses === 3);
-      assert.equal(hangs.kills, maxProcesses === 3 ? 1 : 0);
+      assert.ok(waiting.process !== undefined);
+      assert.equal(hangs.kills, 0);
       assert.equal((await next).status, "ok");
       assert.deepEqual([waiting.handed, waiting.neverUp], [3, 0], "it never was in that one");
-      if (maxProcesses === 3) {
-        // Nothing broke, so the next one does not wait for the ten seconds after that, which would never pass.
-        await until(() => pool.state.spare !== undefined && pool.state.spare !== hanging);
-        assert.equal(started.length, 5);
-      } else assert.equal(pool.state.spare, hanging);
+      assert.equal(pool.state.spare, hanging);
       beside.end();
       assert.equal((await beside.result).status, "ok");
       await pool.close(true);
     });
   }
 });
+
 
 test("a process for one run ends with it, also if the run cannot be sent", time, async (t) => {
   const { pool, beside, next, handBackTwice } = await crowded(t);
@@ -488,8 +568,8 @@ test("a tenant may come before it is up, and waits for the rest of its start onl
 });
 
 test("one that hangs in its start costs a tenant some seconds, and no run", time, async (t) => {
-  // With places for two, the next process has to wait for the end of that one.
-  for (const maxProcesses of [2, 8]) {
+  // With one place, the tenant drives another one out of it.
+  for (const maxProcesses of [1, 2, 8]) {
     await t.test(`the tenant was there before, with places for ${maxProcesses}`, async (t) => {
       const { pass } = clock(t);
       const { pool, run, started, spare } = open(t, { maxProcesses }, ahead("silent"));
@@ -550,7 +630,7 @@ test("one that the system does not end keeps no run waiting, of its tenant or of
   const starts = startsKept(old);
   assert.equal(starts.length, 2);
   assert.ok(starts.every(({ frames, onSent }) => frames.length === 0 && onSent === undefined), "it keeps no run and no input");
-  // It still has its place, and nobody knows whether the next one would hang as well.
+  // There is one beside the places at most, and nobody knows whether the next one would hang as well.
   pass(11_000);
   await quiet();
   assert.ok(!hasSpare() && pool.state.processes.size === 4);
@@ -861,7 +941,7 @@ test("one that hangs in its start does not cost a worn-out process beside it its
   pass(6000);
   pass(1000);
   assert.equal(hangs.kills, 1);
-  // It comes from the place of that one, so nobody else has to make room.
+  // It has the place that this one had, so nobody else has to make room.
   assert.equal((await result).status, "ok");
   assert.equal(started.length, 3);
   assert.ok(worn!.state.leavingSince === Infinity && started[0]!.kills === 0);
@@ -919,14 +999,14 @@ test("one that says it is up when its end is decided costs no run", time, async 
   await spare();
 });
 
-test("with a shared process, or if nothing may be idle, there is none", time, async (t) => {
-  for (const options of [{ placement: "shared-process" }, { idleProcessMs: 0 }] as const) {
+test("with a shared process, or if nothing may be idle, or if the service wants none, there is none", time, async (t) => {
+  for (const options of [{ placement: "shared-process" }, { idleProcessMs: 0 }, { keepReady: "nothing" }] as const) {
     const { run, hasSpare, started } = open(t, options);
     await run("a");
     await run("a");
     await quiet();
     assert.ok(!hasSpare());
-    assert.equal(started.length, "placement" in options ? 1 : 2);
+    assert.equal(started.length, "idleProcessMs" in options ? 2 : 1);
   }
 });
 

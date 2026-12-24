@@ -56,6 +56,8 @@ class Process implements Place {
   /** Whether it was started for one run alone. */
   readonly isForOne: boolean;
   goneAt = Infinity;
+  /** Whether it was the spare one and never was up. */
+  isBeside = false;
   /** Whether it had runs when it took no more. */
   wasBusy: boolean;
   /** The same, but nobody is told before. */
@@ -173,7 +175,7 @@ class Round {
    * `maxProcesses` counts.
    */
   places() {
-    const all = this.processes.filter(({ successor }) => successor === undefined);
+    const all = this.processes.filter(({ successor, isBeside }) => successor === undefined && !isBeside);
     const taking = all.filter(({ isLeaving }) => !isLeaving).length;
     return { all: all.length, taking, ending: all.filter(({ isEnding, isForOne }) => isEnding && !isForOne).length };
   }
@@ -1331,6 +1333,19 @@ test("nobody waits until the process of a run alone is gone", () => {
     const next = comes("d");
     assert.ok(next !== undefined);
     assert.deepEqual([own.successor === undefined, shared.successor === next], [true, true]);
+  }
+});
+
+test("nobody waits for the end of a process that was the spare one and never was up", () => {
+  for (const isBeside of [true, false]) {
+    const rules = { maxRuns: 1, maxRunsPerTenant: 1, maxProcesses: 2, shared: false };
+    const { all: [, old], comes, round } = scene(rules, [{ runs: ["a"] }, { runs: ["b"] }]);
+    for (const process of [...round.processes]) round.leavePlace(process.runs[0]!, process);
+    round.end(old!);
+    old!.isBeside = isBeside;
+    const next = comes("c");
+    assert.ok(next !== undefined);
+    assert.equal(old!.successor, isBeside ? undefined : next);
   }
 });
 

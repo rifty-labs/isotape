@@ -100,7 +100,7 @@ test("a worker costs the service one order, and only the first one a process tha
 });
 
 test("a run in a process that is there changes only of its output whether it keeps the service", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const seen: string[] = [];
   const { channel } = spawned.at(-1)!;
@@ -119,7 +119,7 @@ test("a run in a process that is there changes only of its output whether it kee
 });
 
 test("a run is one message there and one back, in one write", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const take = watch(t);
   await run("a", { input: 1 });
   // The first in a process brings the text, and waits for nothing.
@@ -159,7 +159,7 @@ test("a call nobody awaits is one message, and the end of the run waits for none
 });
 
 test("answers of 2 MiB together cost one message, which says that the program has them, and less than that costs none", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const take = watch(t);
   const code = "export default async (times, host) => { for (let i = 0; i < times; i++) await host.get(); }";
   const calls = async (times: number, size: number) => {
@@ -268,7 +268,7 @@ test("large bytes have at most one place in the service on their way in, and two
 });
 
 test("a host call is one message each way, and calls overlap", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
   const options = { code, host: { echo: (i: unknown) => i } };
   await run("a", options);
@@ -456,7 +456,7 @@ test("a process keeps 8 MiB of texts of a tenant; the one not used for longest l
 });
 
 test("the name of a tenant takes nothing from its 8 MiB", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const program = (letters: number) => `export default 1; //${"x".repeat(letters)}`;
   const sizeOf = (code: string) => new Session(() => undefined).loadText(1, code).flat().reduce((size, piece) => size + piece.length, 0);
   const most = 8 << 20;
@@ -471,7 +471,7 @@ test("the name of a tenant takes nothing from its 8 MiB", time, async (t) => {
 });
 
 test("a run cancelled before it was sent is never sent, and its text stays no longer than others", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const cancelled = async (code: string) => {
     const controller = new AbortController();
     const result = run("a", { code, signal: controller.signal });
@@ -502,7 +502,7 @@ test("a run cancelled before it was sent is never sent, and its text stays no lo
 });
 
 test("a text that has to go is released after all of it was sent, not before", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const take = watch(t);
   const controller = new AbortController();
@@ -520,7 +520,7 @@ test("a text that has to go is released after all of it was sent, not before", t
 });
 
 test("a run that cannot be sent leaves no text, and none has to leave for it", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const take = watch(t);
   t.mock.method(Session.prototype, "start", () => {
@@ -532,7 +532,7 @@ test("a run that cannot be sent leaves no text, and none has to leave for it", t
 });
 
 test("a text larger than the store does not stay in it", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const code = `export default 1; //${"x".repeat(8 << 20)}`;
   await run("a");
   const take = watch(t);
@@ -690,7 +690,7 @@ test("a host function that goes on after the end keeps nothing of its run", time
 });
 
 test("a text that stays keeps nothing of the runs that used it", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const first = async () => {
     const host = { unused: () => 1 };
     assert.equal((await run("a", { host })).status, "ok");
@@ -718,7 +718,7 @@ test("a signal that lives on, and cannot be let go of, keeps nothing of the runs
 });
 
 test("the longest array is copied once in the service, there and back, and not in one go", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const LENGTH = 3 * 2 ** 20 + 1;
   const limits = { buffersMiB: 32 };
   const input = new Uint8Array(LENGTH).fill(7);

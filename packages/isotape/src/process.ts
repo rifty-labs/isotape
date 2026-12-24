@@ -251,6 +251,14 @@ export class WorkerProcess implements ChildOwner, Place {
     return this.#wasSpare && !this.#child.isReady;
   }
 
+  /**
+   * Whether it is such a one and was told to end. The system may take long over that, or never do it, so nobody waits for its
+   * place: it is there beside the others until it is gone, as it was before a tenant had it, and there is no spare one meanwhile.
+   */
+  get isBeside(): boolean {
+    return this.isSpareStart && this.isEnding;
+  }
+
   get busyUntil(): number {
     return busyUntil(this);
   }

@@ -63,6 +63,8 @@ export interface Place {
   readonly isForOne: boolean;
   /** Whether it is about to be gone. */
   readonly isEnding: boolean;
+  /** Whether nobody counts it meanwhile: it was the spare one, and never was up. */
+  readonly isBeside: boolean;
   /** The one that is started when this one is gone. */
   readonly successor: object | undefined;
 }
@@ -111,9 +113,10 @@ export interface Step<R, P> {
 }
 
 /**
- * How many processes there may be with those that take no more runs. Each of these has a run, or is ended at once. So when
- * a run may start, fewer than `maxRuns` are busy, and at this bound one is idle or about to be gone: nobody ever waits
- * for the runs in a process that is leaving, however long they go on and however often a tenant brings that about.
+ * How many processes there may be with those that take no more runs, beside the spare one. Each of these has a run, or is
+ * ended at once. So when a run may start, fewer than `maxRuns` are busy, and at this bound one is idle or about to be gone:
+ * nobody ever waits for the runs in a process that is leaving, however long they go on and however often a tenant brings
+ * that about.
  */
 export function mostProcesses({ maxRuns, maxProcesses }: Rules): number {
   return Math.max(maxProcesses, maxRuns + 1);
@@ -550,8 +553,8 @@ function roomOf<R extends Work, P extends Place>(
   let all = 0;
   let endings = 0;
   for (const process of processes) {
-    // Another one has its place already.
-    if (process.successor !== undefined) continue;
+    // Another one has its place already, or it has none.
+    if (process.successor !== undefined || process.isBeside) continue;
     all++;
     if (process.isEnding) {
       // One that `maxProcesses` counts first: only that one makes room there.
