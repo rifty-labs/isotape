@@ -892,6 +892,33 @@ fn assert_refuses(command: Command) {
     end.assert_said(1, &why);
 }
 
+/// V8 asks for the number of processors when two of its threads first want the same mutex, and the C library
+/// looks for it in files, which the lock forbids. That is likely when V8's threads wake up after a while with
+/// nothing to do, but not certain: on glibc 2.28 about half of the workers here asked.
+#[test]
+fn a_worker_that_looks_for_the_number_of_processors_goes_on() {
+    std::thread::scope(|threads| {
+        for _ in 0..16 {
+            threads.spawn(|| {
+                let mut service = Service::new();
+                let waits = Job {
+                    wall_ms: 1000,
+                    ..Job::new("setTimeout(() => {}, 1e6); await new Promise(() => {})")
+                };
+                service.run(&waits).assert_limit("wall");
+                service
+                    .run(&Job::new(
+                        "const kept = [];
+                         for (let i = 0; i < 1000; i++) kept.push({ text: 'x'.repeat(100) });
+                         export default new Uint8Array(1 << 20).length",
+                    ))
+                    .assert_value("1048576");
+                service.close().assert_quiet();
+            });
+        }
+    });
+}
+
 /// The lock reports a forbidden call by SIGSYS. Whoever starts the service may have blocked it.
 #[test]
 #[cfg(target_os = "linux")]

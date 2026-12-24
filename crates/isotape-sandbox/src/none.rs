@@ -1,6 +1,6 @@
 //! Where isotape has no sandbox.
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, RawFd};
 
 use crate::Unavailable;
 
@@ -10,6 +10,6 @@ pub(crate) unsafe fn close_inherited(_: &[BorrowedFd<'_>]) -> Result<(), Unavail
 }
 
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<(), Unavailable> {
     Err(Unavailable::Platform)
 }
