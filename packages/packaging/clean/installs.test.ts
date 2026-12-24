@@ -29,11 +29,11 @@ for (const manager of managers) {
   test(`${manager.name}: installs, runs the first example, holds hostile programs`, async () => {
     const project = newProject(manager, registry.url);
     await project.does(...manager.add);
-    project.write("first-program.js", firstExample());
-    project.write("hostile.js", HOSTILE);
+    project.write("first-program.mjs", firstExample());
+    project.write("hostile.mjs", HOSTILE);
     const node = manager.node ?? ["node"];
-    assert.equal(await project.does(...node, "first-program.js"), "Hello, Ada!\n");
-    assert.equal(await project.does(...node, "hostile.js"), "hostile programs: held\n");
+    assert.equal(await project.does(...node, "first-program.mjs"), "Hello, Ada!\n");
+    assert.equal(await project.does(...node, "hostile.mjs"), "hostile programs: held\n");
     const workers = globSync("**/isotape-worker", { cwd: project.folder }).concat(
       // Folders whose names begin with a dot have to be named.
       globSync("{node_modules/.pnpm,.yarn}/**/isotape-worker", { cwd: project.folder }),

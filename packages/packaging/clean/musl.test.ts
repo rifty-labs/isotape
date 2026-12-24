@@ -14,8 +14,8 @@ for (const manager of MANAGERS) {
   test(`${manager.name} on Alpine with gcompat: the error names glibc and what to take instead`, async () => {
     const project = newProject(manager, registry.url);
     await project.does(...manager.add);
-    project.write("try.js", TRY);
-    const said = await project.does(...(manager.node ?? ["node"]), "try.js");
+    project.write("try.mjs", TRY);
+    const said = await project.does(...(manager.node ?? ["node"]), "try.mjs");
     assert.match(said, /^ISOTAPE_UNSUPPORTED_PLATFORM: The isotape worker needs glibc, and this Node is built for musl.*node:24-slim/);
   });
 }

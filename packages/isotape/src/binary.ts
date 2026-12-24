@@ -73,6 +73,8 @@ export function installed(worker: WorkerPackage, from: string): string {
   try {
     found = createRequire(from).resolve(`${name}/package.json`);
   } catch (cause) {
+    // It may be there. Node names what it may not read, and the option that allows it.
+    if ((cause as NodeJS.ErrnoException).code === "ERR_ACCESS_DENIED") throw cause;
     throw broken(`${wanted}, and it is not installed. ${INSTALL}`, cause);
   }
   const other = manifest(found).version;
@@ -125,9 +127,10 @@ function isMissing(file: string): boolean {
 
 /** One way for all causes and package managers: most of them do not look again at what they have installed once. */
 const INSTALL =
-  "To mend it, delete node_modules (with Yarn Plug'n'Play: .yarn/unplugged) and install again on this system, with optional " +
-  "packages: npm install --include=optional, pnpm install or yarn install. If this error stays, a setting leaves the package " +
-  "out, such as omit, optional, ignore-optional or supportedArchitectures, or the lockfile does: delete that too.";
+  "To mend it, delete every node_modules of the project (with Yarn Plug'n'Play: .yarn/unplugged) and install again on this " +
+  "system, with optional packages: npm install --include=optional, pnpm install or yarn install. If this error stays, a setting " +
+  "leaves the package out, such as omit, optional, ignore-optional, os, cpu, libc or supportedArchitectures, or the lockfile " +
+  "does: delete that too.";
 
 function manifest(file: string): { readonly version: string } {
   return JSON.parse(readFileSync(file, "utf8"));

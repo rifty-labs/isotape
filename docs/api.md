@@ -1036,7 +1036,7 @@ export type IsotapeErrorCode =
 | `ISOTAPE_WORKER_START_FAILED` | a worker process could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |
 | `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
-| `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message has the command that mends it |
+| `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
 
 Errors a program sees when a host call fails:

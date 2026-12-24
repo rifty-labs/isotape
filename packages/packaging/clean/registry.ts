@@ -68,7 +68,7 @@ export function readFromTarball(tarball: string, file: string): string {
 /** The first example of the README that is in the package. */
 export function firstExample(): string {
   const [tarball] = globSync("isotape-[0-9]*.tgz", { cwd: PACKED });
-  const example = /## A first program\s+```ts\n(.*?)```/s.exec(readFromTarball(join(PACKED, tarball!), "package/README.md"))?.[1];
+  const example = /## A first program\n[^#]*?```ts\n(.*?)```/s.exec(readFromTarball(join(PACKED, tarball!), "package/README.md"))?.[1];
   if (example === undefined) throw new Error("the README has no first example");
   return example;
 }

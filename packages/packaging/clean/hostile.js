@@ -5,12 +5,14 @@ import { Isotape } from 'isotape';
 
 const ALL = 16; // The heaps of 20 fit into one process.
 const isotape = new Isotape({ maxRunsPerTenant: ALL });
+// So that a slow machine reaches the limit that is meant, and not one of time before it.
+const patient = { cpuMs: 60_000, wallMs: 60_000 };
 const run = (code, more) => isotape.run({ tenant: 'attacker', code, ...more });
 
 const loop = await run('export default () => { for (;;); }', { limits: { cpuMs: 200 } });
 assert.equal(loop.limit, 'cpu', JSON.stringify(loop));
 
-const memory = await run('export default () => { const all = []; for (;;) all.push(new Array(1000).fill(all.length)); }');
+const memory = await run('export default () => { const all = []; for (;;) all.push(new Array(1000).fill(all.length)); }', { limits: patient });
 assert.equal(memory.limit, 'memory', JSON.stringify(memory));
 
 // Many at once: none goes on before all are there, and then all make garbage. Threads that get in each other's way ask the
@@ -24,7 +26,7 @@ const busy = `export default async (i, host) => {
 const met = Promise.withResolvers();
 let here = 0;
 const host = { meet: () => (++here === ALL && met.resolve(), met.promise) };
-const many = await Promise.all(Array.from({ length: ALL }, (_, i) => run(busy, { input: i, host, limits: { cpuMs: 10_000 } })));
+const many = await Promise.all(Array.from({ length: ALL }, (_, i) => run(busy, { input: i, host, limits: patient })));
 assert.deepEqual(many.map((result) => result.value), [...many.keys()], JSON.stringify(many.find(({ status }) => status !== 'ok')));
 
 const way = "export default () => [].constructor.constructor('return [typeof process, typeof require]')()";

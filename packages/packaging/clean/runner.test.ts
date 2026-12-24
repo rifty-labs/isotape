@@ -19,14 +19,14 @@ test(`npm on ${system}: ${expected}`, async () => {
   const project = newProject(MANAGERS[0]!, registry.url);
   await project.does(...MANAGERS[0]!.add);
   if (expected === "runs") {
-    project.write("first-program.js", firstExample());
-    project.write("hostile.js", readFileSync(new URL("hostile.js", import.meta.url), "utf8"));
-    assert.equal(await project.does("node", "first-program.js"), "Hello, Ada!\n");
-    assert.equal(await project.does("node", "hostile.js"), "hostile programs: held\n");
+    project.write("first-program.mjs", firstExample());
+    project.write("hostile.mjs", readFileSync(new URL("hostile.js", import.meta.url), "utf8"));
+    assert.equal(await project.does("node", "first-program.mjs"), "Hello, Ada!\n");
+    assert.equal(await project.does("node", "hostile.mjs"), "hostile programs: held\n");
   } else {
     assert.equal(expected, "refuses");
-    project.write("try.js", TRY);
-    const said = await project.does("node", "try.js");
+    project.write("try.mjs", TRY);
+    const said = await project.does("node", "try.mjs");
     const why =
       system === "darwin-x64"
         ? "This Node is the build for Intel, and this Mac has Apple silicon. Install Node for arm64"

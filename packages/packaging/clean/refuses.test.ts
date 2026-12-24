@@ -19,15 +19,15 @@ function manager(name: string): Manager {
 /** The first use fails with this error, and does not after what the error says to do. */
 async function refusesAndIsMended({ name, node = ["node"] }: Manager, project: Project, why: RegExp): Promise<void> {
   const install = { npm: "npm install --include=optional", pnpm: "pnpm install" }[name] ?? "yarn install";
-  project.write("try.js", TRY);
-  const said = await project.does(...node, "try.js");
+  project.write("try.mjs", TRY);
+  const said = await project.does(...node, "try.mjs");
   assert.match(said, /^ISOTAPE_BROKEN_INSTALL: isotape \S+ needs the package @isotape\/linux-x64-gnu /);
   assert.match(said, why);
-  assert.ok(said.includes("delete node_modules (with Yarn Plug'n'Play: .yarn/unplugged) and install again"), said);
+  assert.ok(said.includes("delete every node_modules of the project (with Yarn Plug'n'Play: .yarn/unplugged) and install again"), said);
   assert.ok(said.includes(install), said);
   for (const made of ["node_modules", ".yarn/unplugged"]) rmSync(join(project.folder, made), { recursive: true, force: true });
   await project.does(...install.split(" "));
-  assert.equal(await project.does(...node, "try.js", "run"), "no error\n");
+  assert.equal(await project.does(...node, "try.mjs", "run"), "no error\n");
 }
 
 const NOT_INSTALLED = /, and it is not installed\./;
@@ -52,8 +52,8 @@ test("yarn 4, set to install for a Mac only: the error names the setting", async
   const settings = yarn.files!(registry.url)[".yarnrc.yml"]!;
   project.write(".yarnrc.yml", `${settings}\nsupportedArchitectures: { os: [darwin], cpu: [arm64] }\n`);
   await project.does(...yarn.add);
-  project.write("try.js", TRY);
-  assert.match(await project.does("node", "try.js"), /a setting leaves the package out, such as .*supportedArchitectures/);
+  project.write("try.mjs", TRY);
+  assert.match(await project.does("node", "try.mjs"), /a setting leaves the package out, such as .*supportedArchitectures/);
   project.write(".yarnrc.yml", settings);
   await refusesAndIsMended(yarn, project, NOT_INSTALLED);
 });

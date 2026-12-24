@@ -33,6 +33,8 @@ you bundle your service, leave `isotape` out of the bundle.
 
 ## A first program
 
+Save this as `first-program.mjs` and run `node first-program.mjs`:
+
 ```ts
 import { Isotape } from 'isotape';
 

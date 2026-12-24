@@ -53,14 +53,14 @@ export interface Project {
   write(file: string, text: string): void;
 }
 
-/** An empty project of its own, with a home of its own, so that no cache of another one helps. */
+/** An empty project as `npm init -y` makes it, with a home of its own, so that no cache of another one helps. */
 export function newProject(manager: Manager, registry: string): Project {
   const root = mkdtempSync(join(tmpdir(), "project-"));
   const folder = join(root, "app");
   const home = join(root, "home");
   for (const made of [folder, home]) mkdirSync(made);
   const write = (file: string, text: string): void => writeFileSync(join(folder, file), text);
-  write("package.json", `${JSON.stringify({ name: "app", version: "1.0.0", private: true, type: "module" })}\n`);
+  write("package.json", `${JSON.stringify({ name: "app", version: "1.0.0", private: true, type: "commonjs" })}\n`);
   for (const [file, text] of Object.entries(manager.files?.(registry) ?? {})) write(file, text);
   const env = {
     ...process.env,
