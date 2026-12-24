@@ -80,6 +80,9 @@ another machine is another run. Figures for macOS are figures for macOS: they sa
 other way round. The second line of a table names the platform. For a before and after, run both commits on
 the same machine, one right after the other, and compare their overheads.
 
+Figures from before `function-again` was added do not compare with later ones. Until then every run was one of the same
+text; now it has a new one, which from Node is also sent each time.
+
 ## The scenarios
 
 Both sides run the same source text, and every result is checked. The text is a module,
