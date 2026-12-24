@@ -192,6 +192,27 @@ fn a_leaked_program_keeps_what_it_wrote() {
     assert_eq!(report.stdout, b"before");
 }
 
+/// In a loop around a call V8 looks for the stop only after many turns. The next call throws instead. Now and
+/// then V8 is there first, so this looks until the program has come to its `catch` once.
+#[test]
+fn a_call_after_the_stop_ends_the_loop_around_it() {
+    let job = Job {
+        heap_mib: 32,
+        host: &["ask"],
+        ..Job::new(
+            "export default (_, { ask }) => {
+                 try { while (true) ask(1) } catch { isotape.write(1, 'thrown') }
+             }",
+        )
+    };
+    let was_thrown = (0..20).any(|_| {
+        let report = hostile_job(&job);
+        report.assert_limit("memory");
+        report.stdout == b"thrown"
+    });
+    assert!(was_thrown);
+}
+
 /// Flattening the string needs 256 MiB of heap in the middle of the write.
 const WRITE_TOO_LONG: &str = "isotape.write(1, 'before');
     const long = 'ab'.repeat(2 ** 27), a = [];
