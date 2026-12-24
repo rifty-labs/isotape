@@ -21,8 +21,9 @@ const _: () = assert!(
     "another V8: compare `shapes.rs` with its `DictionaryTemplate`, see docs/v8-bump.md, then change this number"
 );
 
-/// Objects with more properties are made the usual way. V8 has templates for fewer than 128.
+/// Objects with more properties are made the usual way.
 const MOST_NAMES: usize = 100;
+const _: () = assert!(MOST_NAMES < 128, "V8 keeps larger objects in another form");
 
 /// For fewer properties there is little to save.
 const LEAST_NAMES: usize = 2;
