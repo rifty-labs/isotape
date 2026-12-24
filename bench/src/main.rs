@@ -15,7 +15,7 @@ use std::process::{ExitCode, Stdio};
 use driver::{Engine, Plan, SIDES};
 use machine::{Load, Others, ask, ask_all, command, hand_on};
 use report::{Build, FORMAT, Limits, Measured, Report, Side};
-use scenarios::Scenario;
+use scenarios::{Measure, Scenario};
 
 const USAGE: &str = "\
 Measures what isotape costs over bare V8. See bench/README.md.
@@ -196,8 +196,9 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             eprintln!("measuring {} with {}", scenario.id, v8.name);
             let mut sides: Vec<Side> = SIDES
                 .iter()
-                .map(|(name, _)| Side {
-                    name: (*name).into(),
+                .map(|side| Side {
+                    name: side.name.into(),
+                    base: side.base,
                     launches: Vec::new(),
                 })
                 .collect();
@@ -282,6 +283,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         commit: commit.clone(),
         platform: platform.clone(),
         rustc: ask("rustc", &["--version"])?,
+        node: driver::node()?,
         machine: sys::facts()?,
         plan,
         limits: Limits::now(),
@@ -402,12 +404,9 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
     }
     let output = cargo()
         .args(["build", "--locked", "--release", "--no-default-features"])
-        .args([
-            "-p",
-            env!("CARGO_PKG_NAME"),
-            "--features",
-            &v8.features.join(","),
-        ])
+        // The worker is the part of isotape that a service starts. Both have a feature of each name.
+        .args(["-p", env!("CARGO_PKG_NAME"), "-p", "isotape-worker"])
+        .args(["--features", &v8.features.join(",")])
         // Cargo says where the program is, so a stale one from elsewhere cannot be taken.
         .arg("--message-format=json-render-diagnostics")
         .output()
@@ -420,7 +419,8 @@ fn build(v8: &V8, archive: &Archive) -> Result<PathBuf, String> {
         let message: serde_json::Value = serde_json::from_str(line).ok()?;
         Some(PathBuf::from(message["executable"].as_str()?))
     });
-    programs.next_back().ok_or("cargo built no program".into())
+    let program = programs.find(|program| program.ends_with(env!("CARGO_PKG_NAME")));
+    program.ok_or("cargo built no program".into())
 }
 
 /// Where cargo looks for settings. The repository has none, and git may ignore those in it.
@@ -454,9 +454,12 @@ fn check() -> Result<(), String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut identities = Vec::new();
     for scenario in scenarios::all() {
-        for (_, side) in SIDES {
-            let mut engine = Engine::start(&program, side, &scenario)?;
-            engine.samples(1)?;
+        for side in SIDES {
+            let mut engine = Engine::start(&program, side.engine, &scenario)?;
+            match scenario.measure {
+                Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
+                _ => engine.samples(1).map(drop)?,
+            }
             let identity = engine.identity()?;
             engine.finish()?;
             driver::verify(&identity, cfg!(feature = "ptrcomp"))?;

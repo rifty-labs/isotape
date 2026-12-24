@@ -12,3 +12,15 @@
 mod system;
 
 pub use system::*;
+
+/// The time on a clock that all processes of a machine share. An `Instant` cannot leave its process.
+pub fn now() -> std::time::Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer is to a local.
+    let code = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    assert_eq!(code, 0, "{}", std::io::Error::last_os_error());
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
