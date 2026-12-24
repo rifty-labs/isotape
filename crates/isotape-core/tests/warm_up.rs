@@ -3,11 +3,12 @@
 mod common;
 
 use common::program;
-use isotape_core::{Counts, counts, warm_up};
+use isotape_core::{Counts, counts, has_its_threads, warm_up};
 
 #[test]
 fn it_makes_one_isolate_and_runs_nothing_in_it() {
     warm_up().unwrap();
+    assert!(has_its_threads(), "the first run would wait for them");
     // It returns before that is done, and the context is the last of it.
     while counts().contexts == 0 {
         std::thread::yield_now();

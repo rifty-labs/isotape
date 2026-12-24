@@ -63,8 +63,11 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
     let cost = Counts {
         isolates: after.isolates - before.isolates,
         isolates_from_a_state: after.isolates_from_a_state - before.isolates_from_a_state,
+        isolates_ahead: after.isolates_ahead - before.isolates_ahead,
         contexts: after.contexts - before.contexts,
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
+        contexts_ahead: after.contexts_ahead - before.contexts_ahead,
+        spares_dropped: after.spares_dropped - before.spares_dropped,
         compiles: after.compiles - before.compiles,
         forms_used: after.forms_used - before.forms_used,
         forms_refused: after.forms_refused - before.forms_refused,
@@ -260,8 +263,8 @@ fn a_run_costs_what_is_written_here() {
     assert_eq!(pieces, 1, "writing bytes");
 }
 
-/// Whoever chooses the names, making an object takes no more than the usual way does. All in one test: the counts are those
-/// of the process.
+/// Which objects are made at once, whoever chooses the names. The small calls around that are not counted. All in one test:
+/// the counts are those of the process.
 fn objects_with_names_that_come_often_are_made_in_one_call() {
     let object = |names: &[&str]| {
         let entries = names.iter().map(|name| (*name, Model::Null));
