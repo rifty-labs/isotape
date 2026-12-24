@@ -26,7 +26,7 @@ Contents: [words](#words) · [Isotape](#isotape) · [run](#run) · [the program]
 
 `MiB` is 1,048,576 bytes. Every `Ms` option is milliseconds.
 
-Your service needs Node 24.14.1 or newer. In some older versions a program can choose keys and strings that
+Your service needs Node 24 from 24.14.1 on, or 25.8.2 or newer. In some older versions a program can choose keys and strings that
 make your service slow.
 
 ## Isotape
@@ -63,7 +63,7 @@ export interface IsotapeOptions {
 - The numbers are whole numbers, up to 2³¹−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS on
-  Apple silicon.
+  Apple silicon. It throws `ISOTAPE_BROKEN_INSTALL` where there is one and the package with it was not installed.
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
   the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
   the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for
@@ -81,7 +81,8 @@ export interface IsotapeOptions {
   up on a waiting run, pass a `signal`. Waiting never counts against the program's limits.
 - **Memory to plan for.** Programs hold at most `maxRuns × (heapMiB + buffersMiB)`, with the defaults 32 ×
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
-  worker process itself, idle ones included; the output a run has collected, up to `outputBytes`, and the
+  worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
+  and those of the runs at work; the output a run has collected, up to `outputBytes`, and the
   values it is sending, up to twice `valueBytes`; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
@@ -95,7 +96,8 @@ export interface IsotapeOptions {
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
-  work, up to 8 MiB of source texts for each process, and the answers of
+  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and for a moment as
+  much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run. An answer counts as a call in flight until the pipe has taken it, so
   a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
@@ -816,10 +818,11 @@ const second = await run(); // second.value is 0: the first run wrote to its own
 
 ## Calling the same function many times
 
-Call `run` with the same `code` and `modules` each time. isotape recognizes each text: a worker process
+Call `run` with the same `code` and `modules` each time. isotape recognizes each text of a tenant: a worker process
 gets it once and keeps the compiled form for that tenant. There is no separate "compile" step and
-nothing to free: the store has a fixed size, 8 MiB of source texts in each process, and texts not used for the longest time leave it first. One
-that comes back is sent and compiled again.
+nothing to free: the store has a fixed size, 8 MiB of source texts for each tenant in each process, and texts not used
+for the longest time leave it first. One that comes back is sent and compiled again. A text counts more than its
+size: by 4 KiB, or by twice the length of the tenant's name if that is more. For `'shared-process'` see also [there](#placement).
 
 | You write | New in each run | Kept between runs | What the next run could see |
 |---|---|---|---|
@@ -855,6 +858,20 @@ next `input`.
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
+- Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
+  could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
+- All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
+  not used for the longest time leave, whoever they belong to, and a run whose text has left sends it again. A tenant
+  with ever new texts takes at most 8 MiB of that room from the others, and then pushes out its own. Texts leave
+  whole, so the last one that makes room may be larger than what was missing.
+- Texts do not count there while a run that names them is on its way to the process. They come on top, at most those of
+  `maxRuns` runs, and push out no other tenant's; in the 8 MiB of their own tenant they do count. isotape does not limit
+  how large `code` and `modules` are, so check that before you call `run`.
+- What a tenant can still notice: that its own texts have left, and from that about how much the others have brought,
+  but not what. To somebody who knows how large a program is, the size can be a hint.
+- A [prepared environment](#prepared-environment) and [shared bytes](#shared-bytes) go to a process once for all tenants.
+  Whoever gets the same handle as another may notice that it was used there before. If that must not be, give each
+  tenant a handle of its own.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for
   its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old
   one have 10 seconds to finish; those that do not are `'lost'`. Those that have not begun go back to the queue, and wait
@@ -1040,6 +1057,7 @@ export type IsotapeErrorCode =
   | 'ISOTAPE_WORKER_START_FAILED'
   | 'ISOTAPE_SANDBOX_UNAVAILABLE'
   | 'ISOTAPE_UNSUPPORTED_PLATFORM'
+  | 'ISOTAPE_BROKEN_INSTALL'
   | 'ISOTAPE_CACHE_DIRECTORY_UNSAFE';
 ```
 
@@ -1052,8 +1070,9 @@ export type IsotapeErrorCode =
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
 | `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or three in a row were about to end before they began this run | the message has the reason, often the system's memory or process limits |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in | the message has the reason and, if something helps, what: such as a setting of the container or a newer macOS |
-| `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system | the message lists the supported ones |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
+| `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
+| `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |
 | `ISOTAPE_CACHE_DIRECTORY_UNSAFE` | someone other than this user could write to `cacheDirectory`, or owns it | give the service a directory of its own |
 
 Errors a program sees when a host call fails:
@@ -1077,7 +1096,7 @@ also compiles one short script of isotape's.
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects |
-| the first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
+| a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
 | each host call | one there, one back, without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |

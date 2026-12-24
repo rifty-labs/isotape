@@ -14,7 +14,7 @@ mod isotape_core;
 
 use std::hint::black_box;
 use std::io::{self, BufRead, Write};
-use std::time::Instant;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,8 +36,8 @@ trait Side: Sized {
     fn program(&self, scenario: &Scenario, program: &Program) -> Self::Program;
 
     /// The measured part. The isolate is gone when it returns the result as JSON, `None` for
-    /// `undefined`. If the time of the side ends sooner, it gives that moment, too.
-    fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Instant>);
+    /// `undefined`. If the time of the side ends sooner, it gives that moment of [`sys::now`], too.
+    fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Duration>);
 }
 
 /// Which V8 a process runs, asked of V8 itself.
@@ -82,7 +82,7 @@ fn serve_as<S: Side>() -> Result<(), String> {
             serde_json::to_string(&identity(S::FLAGS))
         } else if line == "ended" {
             let ended = sampler.ended.ok_or("nothing has run yet")?;
-            serde_json::to_string(&(sys::now() - ended.elapsed()))
+            serde_json::to_string(&ended)
         } else {
             let count = line.parse().map_err(|_| format!("no command: {line}"))?;
             let samples: Vec<f64> = (0..count).map(|_| sampler.sample(&mut side)).collect();
@@ -99,8 +99,8 @@ struct Sampler<S: Side> {
     without: Option<(u32, (S::Program, Value))>,
     /// Which of the two programs of a sample goes first, in turns.
     without_first: bool,
-    /// When the time of the last run ended.
-    ended: Option<Instant>,
+    /// When the time of the last run ended, by [`sys::now`].
+    ended: Option<Duration>,
 }
 
 impl<S: Side> Sampler<S> {
@@ -141,11 +141,11 @@ impl<S: Side> Sampler<S> {
 fn time<S: Side>(
     side: &mut S,
     (program, expected): &(S::Program, Value),
-    last: &mut Option<Instant>,
+    last: &mut Option<Duration>,
 ) -> f64 {
-    let started = Instant::now();
+    let started = sys::now();
     let (result, ended) = black_box(side.run(black_box(program)));
-    let ended = ended.unwrap_or_else(Instant::now);
+    let ended = ended.unwrap_or_else(sys::now);
     *last = Some(ended);
     let elapsed = ended - started;
 
