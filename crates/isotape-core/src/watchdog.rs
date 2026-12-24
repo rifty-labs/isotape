@@ -39,6 +39,10 @@ pub(crate) fn start() -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_started() -> bool {
+    THREAD.get().is_some()
+}
+
 /// Watches `run`, whose guest code is about to start, until its thread is back, see
 /// [`forget`], or lost.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
@@ -52,6 +56,13 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
 
 pub(crate) fn forget(run: &Arc<Running>) {
     lock().runs.retain(|other| !Arc::ptr_eq(other, run));
+}
+
+/// How many programs wait for an answer or a timer.
+pub(crate) fn how_many_wait() -> usize {
+    let watched = lock();
+    let waiting = watched.runs.iter().filter(|run| run.control.is_waiting());
+    waiting.count()
 }
 
 /// Looks at all runs at `at` or before.
