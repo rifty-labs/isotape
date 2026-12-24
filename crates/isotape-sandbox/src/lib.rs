@@ -173,7 +173,8 @@
 //! has it right: `log show --last 5m --predicate 'eventMessage CONTAINS "deny("'`. Some acts only get an
 //! error, because the call itself is needed or macOS does not ask about it by its number: a signal to
 //! another process, a question about another process. For a process that does not exist `kill` answers
-//! just that, as on Linux. `sendto` gets an error, too: the C library complains to the system's log by it.
+//! just that, as on Linux. `socket` and `sendto` get an error, too: the C library complains to the system's
+//! log by them.
 //!
 //! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
 //! by a call that is forbidden.

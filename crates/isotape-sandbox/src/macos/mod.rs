@@ -121,7 +121,7 @@ pub(crate) unsafe fn lock_down() -> Result<(), Unavailable> {
     report::install().map_err(failed("a handler for SIGSYS"))?;
     let before = sockets()?;
     install_profile()?;
-    // While it reads the profile, the system's library writes to its log. It cannot reach that one any
+    // While it reads the profile, the system's library may write to its log. It cannot reach that one any
     // more, so it connects to the older one and leaves the connection open. V8 makes no sockets, and
     // now nobody can open anything, so no thread gets the number after this.
     for new in sockets()?.iter().filter(|fd| !before.contains(fd)) {

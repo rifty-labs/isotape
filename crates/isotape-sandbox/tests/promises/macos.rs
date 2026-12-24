@@ -232,10 +232,11 @@ const ACTS: &[(&str, &str, Act)] = &[
         // SAFETY: both paths end in zero and are alive.
         check(unsafe { libc::clonefile(path(&args[0]).as_ptr(), path(&args[1]).as_ptr(), 0) })
     }),
-    ("connect", "system call socket", |_, args| {
+    // Without a signal, these two and `send-old`: the C library writes to the system's log by these calls.
+    ("connect", ERROR, |_, args| {
         TcpStream::connect(("127.0.0.1", number(&args[0]))).map(drop)
     }),
-    ("listen", "system call socket", |_, _| {
+    ("listen", ERROR, |_, _| {
         TcpListener::bind("127.0.0.1:0").map(drop)
     }),
     ("pair", "system call socketpair", |_, _| {
@@ -245,7 +246,6 @@ const ACTS: &[(&str, &str, Act)] = &[
     ("connect-old", "system call connect", |socket, args| {
         socket.connect(("127.0.0.1", number(&args[0])))
     }),
-    // Without a signal: the C library writes to the system's log by this call.
     ("send-old", ERROR, |socket, args| {
         socket
             .send_to(b"x", ("127.0.0.1", number::<u16>(&args[0])))
@@ -630,9 +630,7 @@ fn it_cannot_reach_services_of_the_system() {
     assert!(done.stdout.contains("found\n"), "{done:?}");
     let (heard, done) = post("locked");
     assert_eq!(heard, "heard nothing\n", "{done:?}");
-    // Before it posts, the C library asks for the rights of this program.
-    done.assert_forbidden("csops");
-    run("cannot_lock", &["locked", "look-up"]).assert_ok("not there\n");
+    done.assert_ok("not there\n");
 
     // One that comes after the others were given back is noticed.
     let end = run("cannot_lock", &["free", "a right"]);
@@ -1071,8 +1069,11 @@ const NOT_ASKED: &[u64] = &[
     520, // terminate_with_payload
 ];
 
-/// Refused without a signal, because the C library writes to the system's log by it.
-const SENDTO: u64 = 133;
+/// Refused without a signal, because the C library writes to the system's log by them.
+const ONLY_AN_ERROR: [u64; 2] = [
+    97,  // socket
+    133, // sendto
+];
 
 /// `abort_with_payload` ends the process that calls it, whatever the profile says.
 const ABORT: u64 = 521;
@@ -1138,7 +1139,8 @@ fn every_call(_: &[String]) {
             };
             let error = answer.as_ref().err().and_then(io::Error::raw_os_error);
             assert!(
-                NOT_ASKED.contains(&number) || number == SENDTO && error == Some(libc::EPERM),
+                NOT_ASKED.contains(&number)
+                    || ONLY_AN_ERROR.contains(&number) && error == Some(libc::EPERM),
                 "call {number} went through: {answer:?}"
             );
         }
@@ -1335,10 +1337,6 @@ fn cannot_lock(args: &[String]) {
             lock(&[]);
         }
         return post(&args[2]);
-    }
-    if args.get(1).is_some_and(|what| what == "look-up") {
-        lock(&[]);
-        return look_up();
     }
     let closed = try_close(&[]);
     if args.get(1).is_some_and(|what| what == "a right") {

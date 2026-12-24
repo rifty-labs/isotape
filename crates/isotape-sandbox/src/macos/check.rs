@@ -22,10 +22,11 @@ pub(super) fn run() -> Result<(), Unavailable> {
     }) {
         return Err(Unavailable::Check("a file could be opened"));
     }
-    // SAFETY: takes no pointers.
-    if !is_refused(|| unsafe {
-        libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-    }) {
+    // This one gets an error and no signal, see the profile.
+    // SAFETY: takes no pointers. If there is a socket, the process ends.
+    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    let error = std::io::Error::last_os_error();
+    if socket != -1 || error.raw_os_error() != Some(libc::EPERM) {
         return Err(Unavailable::Check("a socket could be made"));
     }
     let works = std::thread::Builder::new()
