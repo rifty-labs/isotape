@@ -476,8 +476,8 @@ scenes! {
         assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
-    /// Neither V8 nor the count of pages would see it: 1000 of these expressions have about 170 MiB of machine code, and
-    /// 20 MiB on the heap.
+    /// These expressions have 140 MiB of machine code and 20 MiB on the heap. They are used again and again, or V8
+    /// would drop the code of those that are not when it collects all garbage.
     fn machine_code_counts_when_v8_has_no_limit() {
         let end = after_the_limit("const word = n => {
                 let word = '';
@@ -488,12 +488,13 @@ scenes! {
                 return word;
             };
             const expressions = [];
-            for (let i = 0; i < 1000; i++) {
+            for (let i = 0; i < 800; i++) {
                 const words = Array.from({ length: 2000 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
                 const expression = new RegExp(words.join('|'));
                 expression.test('zzzz qqqq xxxx');
                 expression.test('zzzz qqqq xxxy');
                 expressions.push(expression);
+                if (i % 20 === 0) for (const it of expressions) it.test('zzzz qqqq xxxx');
             }
             return 1");
         assert_eq!(end, ended("memory"));

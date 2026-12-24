@@ -546,7 +546,8 @@ impl Share {
         }
         self.refused.set(0);
         self.refusal.last_try();
-        let is_full = self.known() + PIECE >= limit;
+        let known = self.known_bytes.get() + self.known_code.get() + self.since.get();
+        let is_full = known + PIECE >= limit;
         if !is_full {
             self.is_past_limit.set(true);
         }
@@ -567,14 +568,10 @@ impl Share {
         is_granted
     }
 
-    /// What counts against the limit of the program, as far as we know.
-    fn known(&self) -> usize {
-        self.known_bytes.get() + self.known_code.get() + self.since.get()
-    }
-
     fn may_hold(&self, len: usize) -> bool {
+        let more = self.since.get() + len;
         // V8 keeps its own limit for pages, until it has come to that once. For a large object it never does.
-        if self.known() + len > self.heap_bytes + HEAP_CUSHION {
+        if self.known_bytes.get() + more > self.heap_bytes + HEAP_CUSHION {
             if self.account.is_over() {
                 if len <= PIECE {
                     self.pages_after_stop.set(self.pages_after_stop.get() + len);
@@ -695,7 +692,10 @@ impl Share {
         }
         let held = self.measure(isolate);
         let bytes = held.bytes + self.known_code.get();
-        let is_past = is_full && self.is_past_limit.get() && bytes > self.heap_bytes;
+        // Machine code is not asked for, and V8 opens many pages while it collects. So this is where both are seen
+        // once V8 has no limit for them. Some of it may be garbage until all of that is collected.
+        let most = self.heap_bytes + if is_full { 0 } else { HEAP_CUSHION };
+        let is_past = self.is_past_limit.get() && bytes > most;
         // V8 asks for that once more now, and a program that is stopped first keeps its thread.
         let next = if self.refusal.is_last() {
             self.refused.get()
