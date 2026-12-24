@@ -19,7 +19,7 @@ use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
-use crate::program::{Answer, Program};
+use crate::program::{Answer, Answered, Program};
 use crate::snapshot::Snapshot;
 use crate::timers::{Callback, Timers};
 use crate::{Error, counts, engine, guest_error, heap, host, pages, threads, wasm, watchdog};
@@ -67,6 +67,13 @@ pub trait Outlet: Send + Sync + 'static {
     /// held back has to go out now: the program may wait for its answer.
     fn waits(&self) {}
 
+    /// The program was given an answer that [took](Answered::bytes) `bytes` until now. An answer waits here for as
+    /// long as the program computes, and no [limit](crate::Limits) counts it. So whoever answers should
+    /// not send much more before this is said.
+    fn taken(&self, bytes: u32) {
+        let _ = bytes;
+    }
+
     /// The program does not stop, or V8 cannot go on with it. Its thread and its memory are lost
     /// until the process ends, so **the process has to end soon**. Until then the other runs go
     /// on, and those that start end as "not begun". Comes before the `ended` of such a program or
@@ -107,8 +114,8 @@ pub trait Outlet: Send + Sync + 'static {
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
     /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
-    /// and [`call`](Self::call) and [`waits`](Self::waits) from its thread: ignore these two. Its share
-    /// of the heap may be given to the next run.
+    /// and [`call`](Self::call), [`waits`](Self::waits) and [`taken`](Self::taken) from its thread: ignore
+    /// these three. Its share of the heap may be given to the next run.
     fn ended(&self, body: Vec<u8>);
 
     /// The program had not stopped when its end was said, and has now: its thread is back, and holds nothing more. Never
@@ -125,9 +132,14 @@ pub trait Outlet: Send + Sync + 'static {
 pub struct Run(pub(crate) Arc<Running>);
 
 impl Run {
-    /// Answers the host call `call`, once. Goes nowhere if the run is over.
+    /// Answers the host call `call`, once. Goes nowhere if the run is over. Its memory is counted by nobody.
     pub fn answer(&self, call: u32, answer: Answer) {
-        self.answer_all([(call, answer)]);
+        let bytes = 0;
+        self.answer_all([Answered {
+            call,
+            answer,
+            bytes,
+        }]);
     }
 
     /// Answers several host calls, and wakes the program once for all of them.
@@ -135,7 +147,7 @@ impl Run {
     /// Reads `answers` under a lock of the run. So its iterator must not wait for anything, and must not
     /// use this [`Run`], or neither ever goes on. The one thread that watches the limits of all programs in
     /// the process may need that lock too.
-    pub fn answer_all(&self, answers: impl IntoIterator<Item = (u32, Answer)>) {
+    pub fn answer_all(&self, answers: impl IntoIterator<Item = Answered>) {
         self.0.control.answer(answers);
     }
 

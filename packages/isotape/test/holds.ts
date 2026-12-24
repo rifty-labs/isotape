@@ -8,7 +8,7 @@ import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { CALL_ROOM, ENDED_ROOM, Kind } from "../src/protocol/messages.ts";
+import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
@@ -104,6 +104,11 @@ export function broken(pool: Pool): string[] {
   for (const run of state.runs) {
     must(placed.has(run) !== waiting.has(run), "a run is nowhere, or waits and has a process");
     must(!run.settled || placed.has(run), "a run waits and is settled");
+    if (placed.has(run)) continue;
+    // Also one that a process handed back, or that was moved from a spare one: nothing it had there goes along.
+    must(run.start === undefined && run.texts.length === 0 && run.lastAnswer === undefined, "a run that waits keeps messages of a process");
+    must(run.openCalls + run.unstarted.length === 0, "a run that waits has host calls");
+    must(run.untaken + run.takeable === 0, "a run that waits has been sent answers");
   }
   must(state.runs.size === placed.size + waiting.size, "a run is kept that the pool does not know");
 
@@ -147,6 +152,10 @@ export function broken(pool: Pool): string[] {
       // One that is settled and stays has an answer that the worker has not taken.
       must(!run.settled || run.unsent > 0, "a settled run keeps its place for nothing");
       must(neededBy(run).every((one) => held.has(one)), "a run is in a process that does not have what it needs");
+      const answers = run.heldAnswers.length;
+      must(answers === 0 || !(run.settled || run.cancelled), "answers are kept for a run that takes none any more");
+      must(answers === 0 || run.untaken >= ANSWER_WINDOW, "an answer waits, and the worker may have it");
+      must(run.takeable <= run.untaken, "a program may take more than it was sent");
       if (!isReady) continue;
       const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
       must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
@@ -162,17 +171,22 @@ export function broken(pool: Pool): string[] {
         continue;
       }
       const { hostCalls, valueBytes } = run.request.limits;
-      must(calls + run.unsent <= hostCalls, "more calls are open than `hostCalls`");
+      must(calls + run.unsent + run.heldAnswers.length <= hostCalls, "more calls are open than `hostCalls`");
       must(callsSize <= valueBytes, "the arguments of open calls are larger than `valueBytes`");
     }
     for (const { kind, id, bytes } of session.partial) {
-      if (kind !== Kind.call && kind !== Kind.ended) {
+      if (kind !== Kind.call && kind !== Kind.ended && kind !== Kind.taken) {
         // `hello`, `unavailable` and `leaving` are about no run.
         must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
         continue;
       }
       must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
-      must(session.partial.every((other) => other.id !== id || other.kind === kind), "a call and the end of a run arrive in pieces at once");
+      const isAlone = session.partial.every((other) => other.id !== id || other.kind === kind);
+      must(kind !== Kind.ended || isAlone, "the end of a run arrives in pieces, and so does something else about it");
+      if (kind === Kind.taken) {
+        must(bytes <= TAKEN_ROOM, "a `taken` has too much room");
+        continue;
+      }
       const limits = runs.get(id)?.request.limits;
       if (limits === undefined) continue;
       const most = limits.valueBytes + (kind === Kind.call ? CALL_ROOM : limits.outputBytes + ENDED_ROOM);

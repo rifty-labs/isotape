@@ -16,6 +16,10 @@ const MAX_ERROR_TEXT: usize = 8192;
 /// [`Start::output_bytes`].
 pub const PREPARE_OUTPUT_BYTES: u32 = 1 << 20;
 
+/// How many bytes of answers a program has taken when the worker says so, at least. The service sends a run more
+/// while twice as much is on its way or waits in the worker, so what was not said yet never holds up an answer.
+pub const TAKEN_STEP: u32 = 2 << 20;
+
 /// What a message is. The numbers are the wire's; docs/protocol.md has the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -35,7 +39,8 @@ pub enum Kind {
     Ended = 19,
     Leaving = 20,
     WornOut = 21,
-    Back = 22,
+    Taken = 22,
+    Back = 23,
 }
 
 impl Kind {
@@ -214,6 +219,7 @@ pub(crate) fn read<'a>(kind: Kind, body: &'a [u8]) -> Result<ToWorker<'a>, Viola
         | Kind::Ended
         | Kind::Leaving
         | Kind::WornOut
+        | Kind::Taken
         | Kind::Back => {
             return Err(Violation::UnknownKind);
         }
@@ -289,6 +295,14 @@ pub fn write_call<S: Source>(
     put_varint(body, call);
     put_varint(body, function);
     write_value(body, source, value, most)
+}
+
+/// The program was given answers whose messages have `bytes` bytes together, since this was said last. At least
+/// [`TAKEN_STEP`]. Kind [`Kind::Taken`], the id is the run's. Replaces what is in `body`.
+pub fn write_taken(body: &mut Vec<u8>, bytes: u32) {
+    debug_assert!(bytes >= TAKEN_STEP);
+    body.clear();
+    put_varint(body, bytes);
 }
 
 /// Why a run was stopped.

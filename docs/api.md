@@ -89,7 +89,8 @@ export interface IsotapeOptions {
   256 MiB = 8 GiB. A hostile one can make its process take more: see [limits](#limits). On top come each
   worker process itself, idle ones included; the source texts it [keeps](#calling-the-same-function-many-times),
   with their compiled forms up to five times the space the texts count for, and those of the runs at work; for each tenant one
-  run that has ended, whose heap and buffers stay until its compiled forms are made; the output a run has collected, up to
+  run that has ended, whose heap and buffers stay until its compiled forms are made; answers of host functions that a
+  program has not taken yet, because it computes, up to 4 MiB and one answer for each run; the output a run has collected, up to
   `outputBytes`, and the values it is sending, up to twice `valueBytes`; the rest of a message whose large
   `Uint8Array` the program keeps, up to a sixteenth of that; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
@@ -124,8 +125,10 @@ export interface IsotapeOptions {
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
   work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and for a moment as
   much again, of texts that had to leave while the process was still reading them; and the answers of
-  at most `hostCalls` calls for each run. An answer counts as a call in flight until the pipe has taken it, so
-  a program that does not read cannot make them pile up. What your functions keep comes on top, and so does an argument they attach to an error they throw, because
+  at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
+  only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. An answer is
+  copied as soon as your function has returned it, or its promise is fulfilled, so it takes this memory beside what you keep yourself.
+  [The bound for one run, and an example](#host-functions). What your functions keep comes on top, and so does an argument they attach to an error they throw, because
   `hostErrors` holds the error.
 - **Processes.** A tenant's process stays for its next run until it has been idle for `idleProcessMs`.
   When the next run needs a new process and `maxProcesses` exist, an idle one is ended: the longest idle of those
@@ -703,6 +706,23 @@ const result = await isotape.run({
 - **At most `hostCalls` in flight.** Further calls wait in the program's own memory and are sent as
   earlier ones finish. The number of calls in a whole run is not limited: count them in your function
   if they cost you something.
+- **If your functions return large values, choose `hostCalls` by their size.** A program can make that many calls and
+  then compute until its time is over, and the answers wait in your service meanwhile. With the default of 64 calls and
+  files of 16 MiB that is up to 1 GiB for one run, and 32 GiB for the default `maxRuns` of 32. With `hostCalls: 4` it is 64 MiB
+  and 2 GiB. When the run ends, in whatever way, those that wait are gone at once, and those already sent, at most 4 MiB and
+  one answer, when its process has read them.
+- **The most that answers to one run, also a hostile one, take in your service** is `hostCalls` answers of the largest size your functions return, one more whose end the
+  pipe has not written yet, and about an eighth of all that on top. Those on their way to the process, at most 4 MiB and two answers, can take
+  up to twice their size, and each small one can keep a buffer of 64 KiB that it shared with other messages, so up to `hostCalls` of these. While an answer is copied, it needs up to three times its size, one answer at a time, and what is
+  left over from that stays until the garbage collector of Node frees it. A text in which one character
+  is outside Latin-1 takes two bytes for each of its characters. How large an answer is, only
+  your functions decide: isotape refuses none that a message can carry. `limits.hostCalls` lowers the bound for
+  a run, `maxRunsPerTenant` for all runs of a tenant, `maxRuns` for the service. A known gap: a program that broke V8 and
+  stops its process from reading can make small answers keep about 270 MiB for each process, and none of these options lowers
+  that ([#198](https://github.com/rifty-labs/isotape/issues/198)). `maxProcesses` bounds how many processes there are.
+- **Answers of 4 MiB and more go to the program one at a time,** also those of calls it made together: the next is sent
+  when the program has taken the one before. If that is too slow, return smaller answers, or, for bytes that many runs read,
+  a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
@@ -710,7 +730,8 @@ const result = await isotape.run({
   not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
   `hostErrors` either. A program gets at most `hostCalls`
   functions started this way, one after the other on your event loop, as at any time before.
-- Calls start in the order the program made them. They may finish in any order.
+- Calls start in the order the program made them. They may finish in any order, and the program gets the answers in the order
+  in which your functions finished.
 - **Small calls made together are sent together.** The first is sent at once, the others when the program next
   waits or ends. If it goes on computing instead, they are sent about a millisecond later. An argument of more than
   about 4 000 bytes is sent alone.
@@ -1019,6 +1040,10 @@ next `input`.
 - In `'shared-process'` one thread sends the [calls](#host-functions) of all programs that go on computing. It looks
   at them once a millisecond and waits for no program, so a tenant cannot keep back the calls of another. What it finds
   for a run is at most 64 KiB, and at most `hostCalls` calls.
+- [Answers of host functions](#host-functions) that a program does not take lie in its process up to 4 MiB and one answer
+  for each run, and the rest in your service, at most those of `hostCalls` calls for each run. A tenant can bring
+  this about with every run it has, so it has at most `maxRunsPerTenant` times that. No limit counts them, `'process-memory'` neither. Each run has its own 4 MiB: one
+  that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). Runs whose `heapMiB` no longer fits wait. In `'shared-process'` that is fewer
   than 32 runs at once with the default 128.
@@ -1367,7 +1392,7 @@ short script of isotape's.
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service |
-| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them | its argument and its answer, as above |
+| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#host-functions). For each 2 MiB of answers at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |

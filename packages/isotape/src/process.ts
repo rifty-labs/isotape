@@ -4,7 +4,7 @@ import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { type Answer, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
+import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, type Place } from "./schedule.ts";
@@ -320,6 +320,7 @@ export class WorkerProcess implements ChildOwner, Place {
   cancel(run: Run): void {
     if (run.cancelled) return;
     run.cancelled = true;
+    run.heldAnswers = [];
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
     // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
@@ -508,6 +509,7 @@ export class WorkerProcess implements ChildOwner, Place {
       if (run.unstarted.push(message) === 1) queueMicrotask(() => this.#startCalls(run));
       return;
     }
+    if (message.type === "taken") return this.#tookAnswers(run, message.bytes);
     if (run.unstarted.length === 0) return this.#ended(run, message);
     // The end came in one piece with calls, and these go first. What their functions ask of the pool waits for the end.
     this.#owner.step(() => {
@@ -556,8 +558,19 @@ export class WorkerProcess implements ChildOwner, Place {
     if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
     const named = this.#named;
     this.#named = undefined;
-    if (named === undefined) this.#sendAnswer(run, frames, [run.lastAnswer]);
+    if (named === undefined) this.#sendAnswer(run, frames, []);
     else this.#bringAnswer(run, frames, named);
+  }
+
+  /** The program was given answers of so many bytes, so the next ones may go. */
+  #tookAnswers(run: Run, bytes: number): void {
+    if (bytes > run.takeable) throw new ProtocolError("out-of-order");
+    run.takeable -= bytes;
+    run.untaken -= bytes;
+    while (run.heldAnswers.length > 0 && run.untaken < ANSWER_WINDOW) {
+      const { frames, after } = run.heldAnswers.shift()!;
+      this.#handOver(run, frames, after);
+    }
   }
 
   /** Apart from `answer`, which would make room for this closure at each call, also without shared bytes. */
@@ -565,14 +578,27 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#owner.step(() => {
       const held = (run.sharedBytes ??= new Set());
       for (const shared of named) held.add(shared);
-      this.#sendAnswer(run, frames, [run.lastAnswer, ...Array.from(named, (shared) => this.#bring(shared))]);
+      this.#sendAnswer(run, frames, Array.from(named, (shared) => this.#bring(shared)));
     });
   }
 
-  #sendAnswer(run: Run, frames: Frame[], after: (Outgoing | undefined)[]): void {
+  /**
+   * Now, or once the program has taken enough of what was sent before. In the worker no limit would count it, and in a
+   * shared process all tenants would pay for it.
+   */
+  #sendAnswer(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
+    if (run.untaken < ANSWER_WINDOW) return this.#handOver(run, frames, after);
+    // The worker gives a cancelled program no more answers.
+    if (!run.cancelled) run.heldAnswers.push({ frames: apart(frames), after });
+  }
+
+  #handOver(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
+    const bytes = bodyLength(frames);
+    run.untaken += bytes;
     run.unsent++;
-    run.lastAnswer = this.#child.outbox.send(frames, after, () => {
+    run.lastAnswer = this.#child.outbox.send(frames, [run.lastAnswer, ...after], () => {
       run.unsent--;
+      run.takeable += bytes;
       if (run.settled && run.unsent === 0) this.#free(run);
     });
   }
@@ -666,6 +692,23 @@ export class WorkerProcess implements ChildOwner, Place {
 function keyOf(source: string): TextKey {
   if (source.length <= MAX_KEY_UNITS) return source;
   return BigInt(`0x${crypto.hash("sha256", Buffer.from(source, "utf16le"), "hex")}`);
+}
+
+/**
+ * A message can be a small part of the buffer it was written into: many share one, and one that grew has up to twice the
+ * room it needs. It would keep all of that for as long as it waits, so then it gets a buffer of its own length.
+ */
+function apart(frames: Frame[]): Frame[] {
+  if (frames[0]![0]!.buffer.byteLength <= bodyLength(frames) * 1.125) return frames;
+  const pieces = frames.flat();
+  const own = Buffer.allocUnsafeSlow(pieces.reduce((sum, { length }) => sum + length, 0));
+  let end = 0;
+  return frames.map((frame) =>
+    frame.map((piece) => {
+      own.set(piece, end);
+      return own.subarray(end, (end += piece.length));
+    }),
+  );
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */
