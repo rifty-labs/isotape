@@ -394,7 +394,8 @@ export class WorkerProcess implements ChildOwner, Place {
    * Again after each step of a run. A worker that reads slowly must not put it off.
    *
    * The worker does not say when a run begins. It can wait there for those whose `start` it has read before, until the last
-   * of them is gone: docs/protocol.md, "Heap".
+   * of them is gone: docs/protocol.md, "Heap". If the thread of one goes on, the next begins up to 4 seconds later still
+   * (`LOST_AFTER` less `STOP_GRACE` in the worker). `LATE_MS` has room for that and for the second a stop takes.
    */
   #setDeadlines(): void {
     if (!this.#child.isReady || this.#child.isEnding) return;
