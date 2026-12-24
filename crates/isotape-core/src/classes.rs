@@ -30,7 +30,11 @@ use std::sync::Once;
 
 use crate::engine;
 
-/// This many objects of a class are read the usual way first. To read the names for all others costs as much as three or
+/// This many objects of a message, lists among them, are read the usual way before we look at any class. With fewer there is
+/// nothing to gain, and even the little that a look costs showed in runs with a handful of objects.
+const NO_LOOK_FIRST: u32 = 16;
+
+/// This many objects of a class are read the usual way then. To read the names for all others costs as much as three or
 /// four objects save.
 const USUAL_FIRST: u32 = 4;
 
@@ -45,16 +49,25 @@ const MOST_NAMES: u32 = 100;
 const LONGEST_NAMES: usize = 1024;
 
 /// What was found out while one value is read. No code of the program runs meanwhile, so it stays true.
-#[derive(Default)]
 pub(crate) struct Classes<'s> {
+    /// How many objects are still to be read without a look at their class.
+    no_look: u32,
     places: Vec<Option<Seen<'s>>>,
     /// An object without elements.
     empty: Option<v8::Local<'s, v8::Object>>,
     /// Objects whose names were not read.
     pub(crate) known: u32,
-    /// Read all objects the usual way.
-    #[cfg(test)]
-    pub(crate) is_off: bool,
+}
+
+impl Default for Classes<'_> {
+    fn default() -> Self {
+        Self {
+            no_look: NO_LOOK_FIRST,
+            places: Vec::new(),
+            empty: None,
+            known: 0,
+        }
+    }
 }
 
 struct Seen<'s> {
@@ -136,8 +149,8 @@ impl<'s> Classes<'s> {
         scope: &v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Look<'s> {
-        #[cfg(test)]
-        if self.is_off {
+        if self.no_look > 0 {
+            self.no_look -= 1;
             return Look::Usual;
         }
         if !words::ARE_READ || self.places.is_empty() {
@@ -168,7 +181,7 @@ impl<'s> Classes<'s> {
 
     /// `object` is a plain one, and is being read the usual way.
     pub(crate) fn remember(&mut self, object: v8::Local<'s, v8::Object>) {
-        if !words::ARE_READ {
+        if !words::ARE_READ || self.no_look > 0 {
             return;
         }
         if self.places.is_empty() {
@@ -402,7 +415,7 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
 mod tests {
     use isotape_protocol::write_value;
 
-    use super::words;
+    use super::{NO_LOOK_FIRST, words};
     use crate::codec;
     use crate::counts;
     use crate::run::tests::{in_a_run, is_alone};
@@ -468,10 +481,10 @@ mod tests {
                         .expect("the program does not throw");
                     // Often it ends for this in the middle of an object.
                     let most = if round % 4 == 0 { round * 7 } else { u32::MAX };
-                    let mut read = |is_off: bool| {
+                    let mut read = |no_look: u32| {
                         let mut message = Vec::new();
                         let end = codec::walk(scope, control, |values| {
-                            values.classes.is_off = is_off;
+                            values.classes.no_look = no_look;
                             let value = values.own(value);
                             let end = write_value(&mut message, values, &value, most);
                             known += values.classes.known;
@@ -479,12 +492,18 @@ mod tests {
                         });
                         end.map(|_| message).map_err(|error| format!("{error:?}"))
                     };
-                    let (usual, by_class) = (read(true), read(false));
+                    // Never by the class, as early as can be, and as in a run.
+                    let [usual, by_class, as_in_a_run] =
+                        [u32::MAX, 0, NO_LOOK_FIRST].map(&mut read);
                     let ran = ran.call(scope, nothing, &[]).unwrap();
                     assert_eq!(ran.int32_value(scope), Some(0), "code of the program ran");
                     assert!(
                         usual == by_class,
                         "round {round}: {usual:?}, by class {by_class:?}"
+                    );
+                    assert!(
+                        usual == as_in_a_run,
+                        "round {round}: {usual:?}, in a run {as_in_a_run:?}"
                     );
                     match usual {
                         Ok(_) => written += 1,

@@ -265,7 +265,9 @@ fn a_run_costs_what_is_written_here() {
 
 /// However a program makes them. All in one test: the counts are those of the process.
 fn objects_that_were_made_alike_are_asked_for_their_names_once() {
-    // Four are read as if there were no others, and from the fifth we learn the names.
+    // Until the 16th object of a message nobody looks. The list is the first. From there on four of a kind are read as if
+    // there were no others, and from the fifth we learn the names.
+    const NO_LOOK: u32 = 14;
     const FIRST: u32 = 5;
     let known = |make: &str| {
         let code = format!(
@@ -284,11 +286,13 @@ fn objects_that_were_made_alike_are_asked_for_their_names_once() {
     };
     // What is known is dropped after each message.
     let two = |objects: u32| 2 * objects;
-    assert_eq!(known("{ id: i, name: 'x', open: true }"), two(1000 - FIRST));
-    // The names of the inner ones are others, and known as well. The first `id` and the first `a` are whole numbers. When
-    // V8 sees that others are not, it takes another class for all that come after.
+    assert_eq!(
+        known("{ id: i, name: 'x', open: true }"),
+        two(1000 - NO_LOOK - FIRST)
+    );
+    // The names of the inner ones are others, and known as well. Here four of the first 15 are lists.
     let inner = "{ id: i / 2, all: [{ a: 1 }, { a: 1.5 }], of: { id: i, name: '' } }";
-    assert_eq!(known(inner), two(4000 - 3 * FIRST - 2));
+    assert_eq!(known(inner), two(4000 - 11 - 3 * FIRST));
     // Names that are not Latin-1, more than a hundred, or more than 1 KiB of them.
     assert_eq!(known("{ я: 1 }"), 0);
     let many = |names: u32, tail: &str| {
@@ -296,7 +300,7 @@ fn objects_that_were_made_alike_are_asked_for_their_names_once() {
             "Object.fromEntries(Array.from({{ length: {names} }}, (_, i) => ['n' + i + '{tail}', 1]))"
         ))
     };
-    assert_eq!(many(100, ""), two(1000 - FIRST));
+    assert_eq!(many(100, ""), two(1000 - NO_LOOK - FIRST));
     assert_eq!(many(101, ""), 0);
     assert_eq!(many(10, &"x".repeat(101)), 0);
     // Names that are not in the hidden class: numbers, and those V8 keeps in a table.
