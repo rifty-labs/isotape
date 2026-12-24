@@ -1,5 +1,5 @@
 import type { Socket } from "node:net";
-import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
+import { NOTE_KEPT, NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
 import { type FromWorker, ProtocolError, Session } from "./protocol/index.ts";
@@ -52,7 +52,7 @@ export class Child implements Asker {
   /** What it says is no longer believed. */
   #deaf = false;
   /** What the system lacks for the sandbox, or whatever else keeps a worker from being ready. */
-  #unavailable: { readonly what: string; readonly message: string } | undefined;
+  #unavailable: { readonly by: string; readonly what: string; readonly message: string } | undefined;
   /** Why there is no process, or no longer, that is not its own doing. */
   #failure: string | undefined;
   readonly #note = new Note();
@@ -120,7 +120,7 @@ export class Child implements Asker {
   }
 
   failed(reason: string, unavailable: string | undefined): void {
-    if (unavailable !== undefined) this.#unavailable = { what: "sandbox", message: unavailable };
+    if (unavailable !== undefined) this.#unavailable = { by: "process that starts the workers", what: "sandbox", message: unavailable };
     // One that was told to end for a reason of its own keeps that.
     if (this.#why === undefined) this.#failure = reason;
     // If it runs, it is killed, and what it had said still counts.
@@ -218,7 +218,7 @@ export class Child implements Asker {
         this.#ready = true;
         return this.#owner.ready();
       case "unavailable":
-        this.#unavailable = message;
+        this.#unavailable = { ...message, by: "worker process" };
         return this.end();
       default:
         return this.#owner.message(message);
@@ -251,8 +251,8 @@ export class Child implements Asker {
     if (this.#unavailable?.what === "sandbox") {
       return new IsotapeError(
         "ISOTAPE_SANDBOX_UNAVAILABLE",
-        `The operating system refused the sandbox: ${printable(this.#unavailable.message)}. ` +
-          "Allow this for your service. isotape runs no program without the sandbox.",
+        // Whole: what to do comes last in it, and is not the same on every system.
+        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
       );
     }
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);

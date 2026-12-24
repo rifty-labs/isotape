@@ -1,0 +1,55 @@
+# The npm package on macOS. Apart from macos.yml because it also runs when only TypeScript changes, and one
+# system is enough for it.
+name: macOS, npm package
+
+on:
+  pull_request:
+    paths: &paths
+      - "packages/**"
+      - "crates/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/macos-node.yml"
+      - "!**/*.md"
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Runs of main each have their own group.
+concurrency:
+  group: macos-node-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # The prebuilt V8 for this platform; see ci.yml.
+  RUSTY_V8_ARCHIVE_SHA256: b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab
+
+jobs:
+  test:
+    # The oldest that isotape accepts.
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
+      - run: rustup toolchain install
+      # No cache: to fetch the one of macos.yml takes as long as this.
+      - run: cargo build --locked -p isotape-worker
+      - run: pnpm install --frozen-lockfile
+      # ci.yml checks the types.
+      - run: pnpm test

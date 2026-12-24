@@ -2,13 +2,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunResult } from "isotape";
 import { HAS_STARTER } from "../src/starter.ts";
 import { open } from "./open.ts";
-import { needsStarter, starters, until, workers } from "./processes.ts";
+import { isKnown, needsStarter, starters, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
@@ -134,7 +133,10 @@ test("`close({ cancelRuns: true })` during runs, calls and answers leaves no pro
   ];
   await answering.promise;
   await sleep(50);
+  const before = workers();
   await isotape.close({ cancelRuns: true });
+  // At once, and by a question that takes no time.
+  assert.ok(before.length >= 2 && !before.some(isKnown));
   const results = statuses(await Promise.all(runs));
   assert.deepEqual(results.slice(0, 2), ["cancelled", "cancelled"]);
   assert.deepEqual(workers(), []);
@@ -275,14 +277,7 @@ test("the worker processes end with the service, also one with a program in a lo
   const ids = line.toString().trim().split(",").map(Number);
   assert.equal(ids.length, HAS_STARTER ? 3 : 2);
   service.kill("SIGKILL");
-  const lives = (id: number) => {
-    try {
-      return process.kill(id, 0);
-    } catch {
-      return false;
-    }
-  };
-  await until(() => !ids.some(lives));
+  await until(() => !ids.some(isKnown));
 });
 
 const lost = "The process that starts the workers ended with signal SIGKILL.";
@@ -301,7 +296,7 @@ test("if the process that starts the workers dies, they all end with it, and the
     assert.deepEqual([result.alone, result.reason], [false, lost]);
   }
   // Nothing says so but the system: they were killed, and are not our children.
-  await until(() => !before.some((id) => existsSync(`/proc/${id}`)));
+  await until(() => !before.some(isKnown));
   assert.equal((await run("a")).status, "ok");
   assert.equal(starters().length, 1);
   assert.notEqual(starters()[0], starter);

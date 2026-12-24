@@ -13,7 +13,7 @@ import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/opti
 import { Pool } from "../src/pool.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
-import { until, workers } from "./processes.ts";
+import { isKnown, until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -351,7 +351,7 @@ test("a tenant may come before it is up", time, async (t) => {
   const { run, started, hasSpare } = open(t);
   await run("a");
   // Not `spare`, which sleeps: nothing of it was read yet.
-  while (!hasSpare()) await turn();
+  await until(hasSpare, turn);
   const [b, c] = await Promise.all([run("b"), run("b", { code: "export default 2" })]);
   assert.ok(b.status === "ok" && c.status === "ok" && c.value === 2);
   assert.ok(started.length >= 2);
@@ -458,12 +458,5 @@ test("it does not keep the service from ending, and ends with it", time, async (
   });
   const [[line], [code]] = (await Promise.all([once(service.stdout, "data"), once(service, "exit")])) as [[Buffer], [number]];
   assert.equal(code, 0);
-  const lives = (id: number) => {
-    try {
-      return process.kill(id, 0);
-    } catch {
-      return false;
-    }
-  };
-  await until(() => !line.toString().trim().split(",").map(Number).some(lives));
+  await until(() => !line.toString().trim().split(",").map(Number).some(isKnown));
 });

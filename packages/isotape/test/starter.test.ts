@@ -74,9 +74,7 @@ test("where the system refuses its lock, the error is that of the sandbox", { ..
   const says = script("refused", `printf '{"unavailable":"seccomp is missing"}\\n' >&3; exit 1`);
   await assert.rejects(open(t, says).run(), {
     code: "ISOTAPE_SANDBOX_UNAVAILABLE",
-    message:
-      "The operating system refused the sandbox: seccomp is missing. " +
-      "Allow this for your service. isotape runs no program without the sandbox.",
+    message: "isotape runs no program without its sandbox. The process that starts the workers said: seccomp is missing.",
   });
 });
 

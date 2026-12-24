@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { Isotape, type IsotapeOptions, type Limits, type PreparedEnvironment, type RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
@@ -14,7 +13,7 @@ import { Session } from "../src/protocol/index.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
-import { signalIfThere, until, workers } from "./processes.ts";
+import { groupOf, isKnown, signalIfThere, until, workers } from "./processes.ts";
 import { type Start, watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
@@ -45,8 +44,8 @@ test("each tenant has a process of its own, and keeps it", time, async (t) => {
 test("a process is in a group of its own, so Ctrl+C in a terminal does not reach it", time, async (t) => {
   await open(t).run("a");
   const [worker] = workers();
-  // `pid (name) state parent group …`
-  assert.equal(readFileSync(`/proc/${worker}/stat`, "utf8").split(") ")[1]!.split(" ")[2], String(worker));
+  assert.ok(worker !== undefined);
+  assert.equal(groupOf(worker), worker);
 });
 
 test("in `shared-process` all have one", time, async (t) => {
@@ -481,8 +480,13 @@ test("thousands of runs cancelled while they wait for the same place", time, asy
 
 test("a run cancelled before its new process starts leaves one place, not two", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1 });
-  const beside: number[] = [];
-  const started = spawns(t, () => beside.push(workers().length));
+  // By then the one before must be gone.
+  const beside: boolean[] = [];
+  let before: Start | undefined;
+  const started = spawns(t, () => {
+    if (before !== undefined) beside.push(isKnown(before.pid!));
+    before = started.last;
+  });
   await run("a");
   // The place of `a` goes to `b`, and after the cancel to `c`, though `b` has another run waiting.
   const controller = new AbortController();
@@ -492,7 +496,7 @@ test("a run cancelled before its new process starts leaves one place, not two", 
   assert.equal((await cancelled).status, "cancelled");
   assert.deepEqual((await Promise.all(others)).map(({ status }) => status), ["ok", "ok"]);
   assert.equal(started.count, 3);
-  assert.deepEqual(beside, [0, 0, 0]);
+  assert.deepEqual(beside, [false, false]);
 });
 
 test("the timer of the pool does not keep the `AsyncLocalStorage` of the caller that came first", time, async (t) => {
