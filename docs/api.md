@@ -398,7 +398,7 @@ Where to look first, without reading a message. The first line that fits counts:
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
 | `'limit'` with `limit: 'process-memory'` | the programs of its process together, in `'shared-process'` those of all tenants: see below | 503 |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one had been called and had not answered | 504, and log `waitingFor` |
-| any other `'limit'` | the program; with `'memory'` also whether an answer of yours was too large for it, and see below for two rare cases | 422 with `limit` |
+| any other `'limit'` | the program; with `'memory'` also whether an answer of yours was too large for it, and see below for rare cases | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -411,10 +411,13 @@ call open and wait for the time to run out. Do not bill anybody on them.
   another tenant's doing; in the default placement they were all this tenant's. A repeat may well succeed, if your
   functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
   `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.
-- `'limit'` with `'memory'` is the program's own doing, but for two rare cases, in which it can be that of any program in
-  the process, and a repeat may succeed. Others have imported millions of kinds of functions into WebAssembly, see
-  [Limits](#limits). Or they hold all of the 512 MiB that a process has for machine code, and a regular expression finds
-  no room for its own.
+- `'limit'` with `'memory'` is nearly always the program's own doing. In rare cases other programs of the process have a
+  part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
+  WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
+  a program that uses it and has hardly any left. Or they hold all of the 512 MiB that a process has for machine code, and
+  a regular expression finds no room for its own. Or they fill the [4 GiB](#placement) that all heaps of a process share: V8 lets
+  each program make one string of up to 1 GiB, whatever its `heapMiB`. A program that needs more heap then ends with
+  `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
@@ -483,6 +486,8 @@ Whole numbers:
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
+- A run says one limit, the first one that isotape saw. So a program that was chosen for the memory of
+  [all in its process](#limits) says `'process-memory'`, also if it passes a limit of its own before it has stopped.
 - **A program cannot use all of `heapMiB`.** An eighth of it, at most 16 MiB, is only for new objects. What a
   program holds at one time has to fit the rest, and V8 counts that in whole pages of 256 KiB, half empty
   ones too. With the default, about 108 MiB of small objects fit. Objects of about 30 to 128 KiB, such as long

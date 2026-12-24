@@ -181,7 +181,7 @@ fn set_late_flag() {
 /// The process cannot go on. `why` is written here, because that takes memory, and a stack for it.
 pub(crate) fn die(why: impl Display) -> ! {
     // V8 can fail anywhere on the stack. If there is too little left to say why, the thread is lost, and the process
-    // ends for that.
+    // ends for that: a little later, and with a full stack as the reason. That is better than to hang with locks held.
     malloc::reach_ahead();
     // A program without room must not be lost here: others would wait for the locks, and nobody would hear why.
     malloc::uncounted(|| {
