@@ -260,17 +260,13 @@ holds the experiment this grew from; it is not the product. MIT license.
 
 ## Build and test
 
-Needs linux-x64 with glibc or macOS-arm64, [rustup](https://rustup.rs), Node 24.14.1 or newer and
-pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. There is no
-sandbox for macOS yet, so `isotape-worker` refuses to run programs there. The tests then use a second
-program without a sandbox. They run hostile programs in it, so do that only on a Mac you can spare,
-such as one in CI:
-
-```sh
-cargo test --features isotape-worker/unlocked-for-tests   # macOS only
-```
-
-On Linux:
+Needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer and
+pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. The tests run
+hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
+Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside
+another one, such as that of a coding agent. On a Mac, one test needs core dumps, and writes one of several GB
+for a moment: run `sudo chmod 1777 /cores` first. The npm package does not run on macOS yet, so neither do
+`pnpm test` and the examples above.
 
 ```sh
 cargo test                    # the Rust crates, against real V8
@@ -290,5 +286,3 @@ CI also runs the two checks below. The second one also fails on an `unsafe` bloc
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
 ```
-
-On macOS `cargo clippy` needs `--features isotape-worker/unlocked-for-tests` too.

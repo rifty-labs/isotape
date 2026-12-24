@@ -925,6 +925,8 @@ fn arguments(_: &[String]) {
     // Bad addresses and descriptors make sure that what goes through does nothing.
     let none = u64::MAX;
     let refused = [
+        // Only `close_inherited` calls it, before the lock.
+        (libc::SYS_close_range, [none, none, 0, 0, 0, 0]),
         // An address, even if only in one half.
         (libc::SYS_sendto, [none, 0, 0, 0, 1, 0]),
         (libc::SYS_sendto, [none, 0, 0, 0, HIGH, 0]),
