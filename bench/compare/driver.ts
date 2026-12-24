@@ -125,6 +125,8 @@ async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: n
     snapshot: work.prepared ?? null,
     has_clock: false,
     shared_bytes: null,
+    // As with the candidates: a text seen before is compiled already.
+    is_known: !newTenant,
     heap_bytes: HEAP_MIB * 1024 * 1024,
     program: {
       source: `export default JSON.stringify((${work.program})(${JSON.stringify(work.input)}))`,

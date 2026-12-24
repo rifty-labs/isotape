@@ -84,6 +84,9 @@ another machine is another run. Figures for macOS are figures for macOS: they sa
 other way round. The second line of a table names the platform. For a before and after, run both commits on
 the same machine, one right after the other, and compare their overheads.
 
+Figures from before `function-again` was added do not compare with later ones. Until then every run was one of the same
+text; now it has a new one, which from Node is also sent each time.
+
 ## The scenarios
 
 Both sides run the same source text, and every result is checked. The text is a module,
@@ -96,7 +99,8 @@ isolate down again. V8 is already started, and so is isotape's thread.
 |---|---|---|
 | `empty` | An isolate and a context from nothing | |
 | `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
-| `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | A second call: nothing is compiled ahead or kept |
+| `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | What the first run in a process costs on top. Every run is one of a program that is new: from Node its text is sent each time |
+| `function-again` | The same function when the process has run it many times. Both sides start from what V8 compiled before (its code cache) | Making the code cache, once for a program: isotape does it when a run has ended |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted |
 | `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
@@ -129,6 +133,9 @@ What the baseline does:
   and answers, a look at rejected promises, errors with a place.
 - From Node it is the same baseline. Node, the pipes, the messages, the second process and the sandbox are all
   overhead of isotape. The worker is built together with the harness, and says itself which V8 it runs.
+- Except in `function-again`, every run compiles its program, on all sides. There the baseline makes a code cache in
+  its first run and starts all others from it, so the overhead is not hidden behind what V8 saves. What a known
+  program saves is the difference between the lines of `function` and `function-again`, in one result.
 - It has no other limits: no clock, no count of `ArrayBuffer` memory, no thread of its own, nothing that counts
   or bounds what `WebAssembly` and resizable buffers take. isotape has all of them, and they are part of its
   overhead.
