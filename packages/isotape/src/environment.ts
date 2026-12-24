@@ -9,7 +9,7 @@ const HEAD_BYTES = 48;
 /** The worker takes no state that says it wastes more: `MOST_WASTED` in crates/isotape-core/src/heap.rs. */
 const MOST_WASTED_MIB = 504 + 128;
 
-/** What a setup left, as V8 stored it. Its bytes go from the setup's process to workers, and nowhere else. */
+/** What a setup left, as V8 stored it. Its bytes go from the setup's process to workers and into `cacheDirectory`, and nowhere else. */
 export class State extends Held {
   /**
    * What each run that starts from it takes of the heap of its process beyond its limits: V8 gives out the heap in steps, and

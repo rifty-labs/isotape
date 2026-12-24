@@ -72,8 +72,6 @@ export interface Tenant<R> {
   readonly turn: number;
   /** Its runs that have a place in a process, and its programs that have ended and whose threads go on. */
   readonly running: number;
-  /** What the former take of the heap of their processes, as `heapOf` has it. */
-  readonly heapMiB: number;
   /** How many runs had started, of all tenants, when it last came to wait with none of its own at work. */
   readonly since: number;
   /** The first of its runs that wait. */
@@ -89,12 +87,15 @@ export interface Rules {
   readonly maxProcesses: number;
   /** Whether all tenants have the same processes. */
   readonly shared: boolean;
+  /** Another one than `MOST_WITHOUT_ROOM` is for tests. */
+  readonly mostWithoutRoom?: number;
 }
 
-/** A process that takes no new runs until the next one of this tenant has room there. */
+/** Whose turn it is to have a process kept: until its next run starts or is withdrawn, whatever becomes of the process. */
 export interface Kept<R, P> {
   readonly tenant: Tenant<R>;
-  readonly process: P;
+  /** It takes no new runs until that one has room there. None if it takes no more at all, and no other one is chosen yet. */
+  readonly process: P | undefined;
 }
 
 /** A tenant whose next run starts. */
@@ -123,7 +124,7 @@ export function heapOf({ request: { limits, environment } }: Work): number {
 }
 
 /**
- * What all runs of a tenant may take together, beyond a first one. If not every run can have a process of its own, one tenant
+ * What all runs of a tenant may take together in processes that take runs, beyond a first one. Those in others keep no room from anybody. If not every run can have a process of its own, one tenant
  * could hold all there are, and its neighbours would wait for its runs again and again. So it leaves them half.
  */
 function mostHeapOf({ maxRuns, maxProcesses }: Rules): number {
@@ -149,7 +150,6 @@ class Member<R extends Work> implements Tenant<R> {
   readonly waiting = new Line<R>();
   turn = 0;
   running = 0;
-  heapMiB = 0;
   since = 0;
   #number: number | undefined;
 
@@ -169,8 +169,8 @@ class Member<R extends Work> implements Tenant<R> {
 
 /**
  * Who waits, and whose turn it is. Tenants with a waiting run stand in one line. One joins at the back when its first
- * run begins to wait, and goes to the back again when one of its runs starts, whatever becomes of that. Nothing else
- * moves it: neither a run that is cancelled while it waits, nor one that cannot be sent.
+ * run begins to wait, and goes to the back again when one of its runs starts, whatever becomes of that. A run that is
+ * cancelled while it waits, or cannot be sent, moves it only if a process was kept for that run. Nothing else does.
  */
 export class Turns<R extends Work, P extends { readonly domain: string }> {
   /** Also those at their maximum. */
@@ -192,7 +192,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   starts = 0;
   /** See `isDue`. */
   kept: Kept<R, P> | undefined;
-  /** `starts` when a run last started for which a process had been kept. */
+  /** `starts` when a run for which a process had been kept last started or was withdrawn. */
   keptUntil = 0;
   #last = 0;
 
@@ -211,8 +211,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     if (at < 0) return;
     if (open!.length === 1) this.open.delete(domain);
     else open!.splice(at, 1);
-    // The run it was kept for gets another one. It has waited long enough.
-    if (this.kept?.process === process) this.kept = undefined;
+    if (this.kept?.process === process) this.kept = { tenant: this.kept.tenant, process: undefined };
   }
 
   /** It is new, or its process has handed it back. Its place among those of its tenant is that of its `order`. */
@@ -230,10 +229,12 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   /** It waits no more, and has not started. */
   withdraw(run: R): void {
     const tenant = this.tenants.get(run.request.tenant)!;
-    // The next one may need less.
-    if (this.kept?.tenant === tenant && tenant.next === run) this.kept = undefined;
+    // It had its turn, as if it had started. Or a tenant that cancels could have a process kept for each of its runs, and the
+    // next tenant would wait for ever.
+    const hadTurn = tenant.next === run && this.#hadTurn(tenant);
     tenant.waiting.delete(run);
     if (tenant.next === undefined) this.line.delete(tenant);
+    else if (hadTurn) this.#toTheBack(tenant);
     this.#forget(tenant);
   }
 
@@ -242,13 +243,9 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     const tenant = this.tenants.get(run.request.tenant)!;
     tenant.waiting.delete(run);
     tenant.running++;
-    tenant.heapMiB += heapOf(run);
     this.running++;
     this.starts++;
-    if (this.kept?.tenant === tenant) {
-      this.kept = undefined;
-      this.keptUntil = this.starts;
-    }
+    this.#hadTurn(tenant);
     if (tenant.next === undefined) this.line.delete(tenant);
     else this.#toTheBack(tenant);
   }
@@ -260,7 +257,6 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   left(run: R, stays = false): void {
     const { tenant } = run.request;
     this.running--;
-    this.tenants.get(tenant)!.heapMiB -= heapOf(run);
     if (!stays) this.back(tenant);
   }
 
@@ -270,6 +266,14 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
     tenant.running--;
     if (tenant.running === 0) tenant.since = this.starts;
     this.#forget(tenant);
+  }
+
+  /** Whether a process was kept for it. From now on none is. */
+  #hadTurn(tenant: Member<R>): boolean {
+    if (this.kept?.tenant !== tenant) return false;
+    this.kept = undefined;
+    this.keptUntil = this.starts;
+    return true;
   }
 
   #toTheBack(tenant: Member<R>): void {
@@ -317,10 +321,12 @@ function needsOwn(run: Work): boolean {
  * Whether a process is to be kept for the next run of this tenant, which has room in none. Runs that have go past it, or
  * one tenant could hold back all others with a large one. For the same reason it does not wait for ever: if none of its
  * tenant is at work, and since then `maxRuns` others have started, one process takes no new runs until it has room there.
- * That goes for one tenant at a time, and `maxRuns` others start before it is the turn of the next.
+ * That goes for one tenant at a time, and `maxRuns` others start before it is the turn of the next. If the process takes no
+ * more runs before that, the tenant gets another one kept.
  */
-function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R, P>, { running, since }: Tenant<R>): boolean {
-  return kept === undefined && running === 0 && starts - Math.max(since, keptUntil) >= maxRuns;
+function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R, P>, tenant: Tenant<R>): boolean {
+  if (kept !== undefined) return kept.tenant === tenant && kept.process === undefined;
+  return tenant.running === 0 && starts - Math.max(tenant.since, keptUntil) >= maxRuns;
 }
 
 /**
@@ -338,7 +344,7 @@ function isDue<R, P>({ maxRuns }: Rules, { starts, kept, keptUntil }: Waiting<R,
  * Or a process is to be kept from now on, and then all is to be decided again.
  *
  * However many tenants wait, it looks only at those that have a run at work or a process, at one more for each
- * process, at one beyond, and at `MOST_WITHOUT_ROOM`.
+ * process, at one beyond, and at `MOST_WITHOUT_ROOM`. While a process is kept, also at all ahead of the one it is kept for.
  */
 export function nextStep<R extends Work, P extends Place>(
   rules: Rules,
@@ -351,6 +357,8 @@ export function nextStep<R extends Work, P extends Place>(
   // In processes of all: no run that takes as much as this has room in any, and so many were found to have none.
   let tooMuch = Infinity;
   let withoutRoom = 0;
+  const { mostWithoutRoom = MOST_WITHOUT_ROOM } = rules;
+  const mostHeapMiB = mostHeapOf(rules);
   for (const tenant of waiting.line) {
     if (tenant.running >= rules.maxRunsPerTenant) continue;
     const next = tenant.next!;
@@ -358,7 +366,11 @@ export function nextStep<R extends Work, P extends Place>(
     const isAmongAll = rules.shared && !isAlone;
     if (isAmongAll) {
       const heapMiB = heapOf(next);
-      if (tenant.heapMiB > 0 && tenant.heapMiB + heapMiB > mostHeapOf(rules)) continue;
+      // Nothing to add up with the default options, or if none of its runs is at work.
+      if (mostHeapMiB < Infinity && tenant.running > 0) {
+        const has = heapIn(waiting, tenant);
+        if (has > 0 && has + heapMiB > mostHeapMiB) continue;
+      }
       const process = heapMiB < tooMuch || waiting.kept?.tenant === tenant ? withRoom(waiting, tenant, heapMiB) : undefined;
       if (process !== undefined) return { tenant, process, isAlone, instead: undefined };
       tooMuch = Math.min(tooMuch, heapMiB);
@@ -379,7 +391,9 @@ export function nextStep<R extends Work, P extends Place>(
         return { ...step, isAlone: true, instead: room.mayGrow ? undefined : room.ending };
       }
       if (isDue(rules, waiting, tenant)) return { keep: { tenant, process: firstWithRoom(waiting, heapOf(next)) } };
-      if (++withoutRoom === MOST_WITHOUT_ROOM) break;
+      // Not before the one that a process is kept for: nobody else gets that, so all could wait for ever. Nobody comes to be
+      // ahead of it, so there are few more: those that had a run at work when it was their turn to be looked at.
+      if (++withoutRoom >= mostWithoutRoom && !(waiting.kept !== undefined && waiting.kept.tenant.turn > tenant.turn)) break;
       continue;
     }
     let other = room.others.next().value;
@@ -391,6 +405,13 @@ export function nextStep<R extends Work, P extends Place>(
     promised.add(other.process);
   }
   return besideFirst(rules, waiting, promised);
+}
+
+/** What the runs of this tenant take in the processes of all that take runs. */
+function heapIn<R, P extends Place>({ open }: Waiting<R, P>, { name }: Tenant<R>): number {
+  let heapMiB = 0;
+  for (const { runs } of open.get(ALL) ?? []) for (const run of runs) if (run.request.tenant === name) heapMiB += heapOf(run);
+  return heapMiB;
 }
 
 /** The oldest process of all that has room for the next run of this tenant. Mostly the first. */

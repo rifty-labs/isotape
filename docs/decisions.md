@@ -104,7 +104,8 @@ keeps itself (#57), and has to stay below this one.
 Manager, on a proposal with a model of the line (#177). All heaps of a process share 4 GiB, so with one process for all, two runs of
 one tenant could keep every run of its neighbours waiting, again and again and within its limits. Now a run without room
 gets a further process, up to `maxProcesses`, and with the default options nobody waits for heap. Cost: more memory than one
-process, though the programs hold no more than in the default placement; and a hostile tenant can wear out each process it
+process. All programs together stay within the bound of the default placement, and one tenant can hold more at a time than there,
+where its runs share one process; and a hostile tenant can wear out each process it
 has had runs in, not only one. Whoever wants one process sets `maxProcesses: 1`. For all who set it below `maxRuns`, one tenant's runs
 take at most half of the heap, also when it is alone, and a large run gets a process kept for it once `maxRuns` others have gone past.
 Holding everybody back for a large run, as before, was one tenant's way to stop all others; never holding anybody back would

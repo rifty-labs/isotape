@@ -1,0 +1,147 @@
+//! Sees to it that V8 gives back the pages it keeps of ended programs.
+//!
+//! V8 keeps them for the next program. A task on a thread of V8's own closes them 8 to 16 seconds later, and goes on for
+//! as long as it finds some. But when it finds none it ends, and V8 starts the next one only when another page comes and 12
+//! seconds have passed since the last start. What programs leave in that time waits for a page that may never come:
+//! <https://github.com/rifty-labs/isotape/issues/174>
+//!
+//! So a thread of ours leaves V8 a page now and then, with an isolate that is made and dropped. If V8's task is at work
+//! that changes nothing, else it starts it. Whatever other programs do meanwhile, it cannot keep V8 from that. The task closes
+//! the pages without the lock of V8's store, so no program waits for that.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+use crate::{counts, heap, threads};
+
+/// Less than this may stay: small programs leave much less, and do not wake the thread.
+const MAY_STAY: usize = 16 * 1024 * 1024;
+
+/// Longer than the 12 seconds in which V8 starts no task. For tests it can be another time.
+static LOOK_EVERY_MS: AtomicU64 = AtomicU64::new(15_000);
+
+/// How often programs have left pages, or may have.
+static LEFT: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the thread looks after them. Else it sleeps until it is woken.
+static IS_AWAKE: AtomicBool = AtomicBool::new(false);
+
+static THREAD: OnceLock<Thread> = OnceLock::new();
+
+/// Starts the thread, if there is none yet. It is not the watchdog: a lost thread can keep a lock of V8, and whoever makes
+/// an isolate may wait for it for ever.
+pub(crate) fn start() -> io::Result<()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    if THREAD.get().is_some() {
+        return Ok(());
+    }
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    if THREAD.get().is_none() {
+        let started = thread::Builder::new()
+            .name("isotape-pages".into())
+            .stack_size(threads::STACK_BYTES)
+            .spawn(watch)?;
+        THREAD.get_or_init(|| started.thread().clone());
+    }
+    Ok(())
+}
+
+/// A program has ended or has collected garbage. That can be anywhere on its stack, so this only wakes the thread: it
+/// neither allocates nor takes a lock.
+pub(crate) fn pages_were_left() {
+    LEFT.fetch_add(1, Ordering::SeqCst);
+    if may_be_much()
+        && !IS_AWAKE.swap(true, Ordering::SeqCst)
+        && let Some(thread) = THREAD.get()
+    {
+        thread.unpark();
+    }
+}
+
+/// All that is open, so also what programs have. How much of it V8 keeps we do not know: a new program is charged for
+/// more than it has opened, and one that got kept pages is not charged for them before it collects garbage.
+fn may_be_much() -> bool {
+    heap::heap_range().1 > MAY_STAY
+}
+
+fn watch() {
+    loop {
+        while !IS_AWAKE.load(Ordering::SeqCst) {
+            thread::park();
+        }
+        look_until_it_is_done();
+    }
+}
+
+fn look_until_it_is_done() {
+    let mut seen = LEFT.load(Ordering::SeqCst);
+    loop {
+        let pause = Duration::from_millis(LOOK_EVERY_MS.load(Ordering::Relaxed));
+        thread::sleep(pause);
+        let left = LEFT.load(Ordering::SeqCst);
+        let has_looked = look_after_kept_pages();
+        if is_done(has_looked, left != seen, may_be_much()) {
+            IS_AWAKE.store(false, Ordering::SeqCst);
+            // Whoever left something just before that has not woken us.
+            let is_more = LEFT.load(Ordering::SeqCst) != left && may_be_much();
+            if !is_more || IS_AWAKE.swap(true, Ordering::SeqCst) {
+                return;
+            }
+        }
+        seen = left;
+    }
+}
+
+/// If nothing was left between two looks, what was left before is gone, or V8's task is at it. But a look that found no
+/// room has asked V8 for nothing.
+fn is_done(has_looked: bool, has_more: bool, may_be_much: bool) -> bool {
+    !may_be_much || has_looked && !has_more
+}
+
+/// What the thread does each time. False if there was no room for it. For tests.
+#[doc(hidden)]
+pub fn look_after_kept_pages() -> bool {
+    if !may_be_much() {
+        return true;
+    }
+    // V8 ends the process if an isolate finds no room. Without it the pages stay for now: a run that needs the room
+    // makes V8 close them itself.
+    let Some(room) = heap::Room::ahead(0) else {
+        return false;
+    };
+    drop(counts::isolate(v8::CreateParams::default()));
+    drop(room);
+    true
+}
+
+/// How long the thread waits before each look. For tests.
+#[doc(hidden)]
+pub fn look_after_kept_pages_every(time: Duration) {
+    let time = time.as_millis().try_into().unwrap_or(u64::MAX);
+    LOOK_EVERY_MS.store(time, Ordering::Relaxed);
+}
+
+/// Whether the thread looks. For tests.
+#[doc(hidden)]
+pub fn is_looking_after_kept_pages() -> bool {
+    IS_AWAKE.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_that_found_no_room_is_tried_again() {
+        assert!(!is_done(false, false, true));
+        assert!(
+            !is_done(true, true, true),
+            "nor is it done while programs leave more"
+        );
+        assert!(is_done(true, false, true));
+        assert!(is_done(false, true, false), "little is open");
+    }
+}

@@ -204,9 +204,10 @@ but `cancel` comes after it. The service starts a process for each `prepare` and
 of isotape and of this format, for V8, how it was built and its flags, and for the native functions a state can refer to; and four
 numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, and the addresses
 that takes. V8 believes every byte of its part. So the service
-sends only what came as outcome 6 from a process it had started for that `prepare`, and nothing in its API takes such
-bytes or gives them out. The 48 bytes find a mistake, such as a worker that was replaced while the service ran. They
-are no protection.
+sends only what came as outcome 6 from a process it had started for that `prepare`, now or, with `cacheDirectory`,
+before it was started again: from a file that only its user can write, in a directory that only its user can change,
+checked as a whole in memory. Nothing in its API takes such bytes or gives them out. The 48 bytes find a mistake, such
+as a worker that was replaced while the service ran. They are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
 

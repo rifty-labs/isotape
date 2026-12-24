@@ -179,6 +179,8 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
   in the `input` of a run.
 - Put no secrets in it; every program can read what it leaves.
 - A turn starts from the prepared state without running the setup again, so a fresh start costs little.
+- When your service starts again it runs the setup again, unless you give `new Isotape` a
+  [`cacheDirectory`](docs/api.md#keep-it-for-the-next-start).
 
 ## Bring a runtime of your own
 

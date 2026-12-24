@@ -24,7 +24,7 @@ use crate::output::SharedOutput;
 use crate::program::{Answer, Answered, Program};
 use crate::snapshot::Snapshot;
 use crate::timers::{Callback, Timers};
-use crate::{Error, counts, engine, guest_error, host, pages, threads, wasm, watchdog};
+use crate::{Error, counts, engine, guest_error, host, kept_pages, pages, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -254,7 +254,9 @@ impl Running {
     ) -> Result<Arc<Self>, Error> {
         limits.check()?;
         engine::start(engine::abort);
-        watchdog::start().map_err(|error| Error::System("a thread", error))?;
+        watchdog::start()
+            .and_then(|()| kept_pages::start())
+            .map_err(|error| Error::System("a thread", error))?;
         Ok(Arc::new(Self {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
