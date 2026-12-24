@@ -471,8 +471,9 @@ impl Table {
             let filter = self.filter(scattered);
             let count = filter.load(Ordering::Relaxed);
             if count != MANY {
-                // It is 1 at least. A panic would keep the lock.
-                filter.store(count.saturating_sub(1), Ordering::Relaxed);
+                // It is 1 at least. If it were 0 after all, it becomes `MANY`: that costs time, and denies no block.
+                // A panic would keep the lock.
+                filter.store(count.wrapping_sub(1), Ordering::Relaxed);
             }
             Some(owner)
         })
@@ -1016,7 +1017,8 @@ mod tests {
     }
 
     /// If this fails after an update of V8, blocks are asked for in a way that gives them another size than
-    /// `malloc` does, and `known` in `partition_alloc.rs` is wrong for it.
+    /// `malloc` does, and `known` in `partition_alloc.rs` is wrong for it. It can end the process; `--nocapture`
+    /// shows why.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn the_size_of_a_small_block_follows_from_what_was_asked_for() {
