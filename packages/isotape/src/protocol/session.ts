@@ -1,6 +1,7 @@
 import type { Buffer } from "node:buffer";
-import { ProtocolError, ValueError } from "./errors.ts";
+import { ProtocolError } from "./errors.ts";
 import { cutBody, cutMessage, type Frame, FrameReader } from "./frame.ts";
+import { composeLoose, type Loose } from "./loose.ts";
 import {
   type Answer,
   type Call,
@@ -16,6 +17,7 @@ import {
   readLeaving,
   readTaken,
   readUnavailable,
+  readWornOut,
   type Start,
   TAKEN_ROOM,
   type Unavailable,
@@ -25,7 +27,7 @@ import {
   writeStart,
 } from "./messages.ts";
 import { type SharedBytesId, writeValue } from "./value.ts";
-import { compose, HEADER_BYTES, MAX_BODY, MAX_U32, TOO_LARGE } from "./wire.ts";
+import { compose, type Long, MAX_U32 } from "./wire.ts";
 
 /** Setup code has no output limit of its own; this is the default of a run. */
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
@@ -37,8 +39,11 @@ export type FromWorker =
   | ({ readonly type: "unavailable" } & Unavailable)
   /** The worker takes nothing more. End it when nothing is left in it; it ends itself after 10 seconds. */
   | { readonly type: "leaving" }
-  /** The same without a deadline: programs that are gone have left too much in it. `leaving` may still follow. */
-  | { readonly type: "worn-out" }
+  /**
+   * The same without a deadline: programs that are gone have left too much in it, and those of `tenant` the most. That is any
+   * number if the worker lies. `leaving` may still follow.
+   */
+  | { readonly type: "worn-out"; readonly tenant: number }
   | ({ readonly type: "call"; readonly run: number } & Call)
   /** The program was given answers whose messages have so many bytes together, since this was said last. */
   | { readonly type: "taken"; readonly run: number; readonly bytes: number }
@@ -73,14 +78,15 @@ const ofStopped: ReadonlySet<Outcome["type"]> = new Set(["limit", "cancelled", "
 const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun"]);
 
 /**
- * Copies the input of a run, before it is known which process will get it. Throws `ValueError` if
- * it cannot cross.
+ * Writes the input of a run, before it is known which process will get it. Its long bytes are still to be copied, see
+ * `Loose`. Throws `ValueError` if it cannot cross.
  */
-export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8Array {
-  const body = compose((writer) => writeValue(writer, input, sharedBytesId)).subarray(HEADER_BYTES);
-  if (body.length > MAX_BODY) throw new ValueError("", TOO_LARGE);
-  return body;
+export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Loose {
+  return composeLoose((writer) => writeValue(writer, input, sharedBytesId));
 }
+
+/** Puts long bytes into the worker's file, and says where. Undefined if they have to go in the message. */
+export type Put = (long: readonly Long[]) => readonly number[] | undefined;
 
 /**
  * The service's end of the pipe to one worker process: gives the frames to write, and reads what
@@ -173,15 +179,17 @@ export class Session {
 
   /**
    * The answer to a host call. Undefined when the run has ended: it goes nowhere. Throws
-   * `ValueError` if the value cannot cross; the call still waits for an answer then.
+   * `ValueError` if the value cannot cross; the call still waits for an answer then. `put` is asked if there are long
+   * bytes in it.
    */
-  answer(run: number, call: number, answer: Answer): Frame[] | undefined {
+  answer(run: number, call: number, answer: Answer, put?: Put): Frame[] | undefined {
     const work = this.#work.get(run);
     if (work === undefined) return undefined;
     const size = work.calls.get(call);
     if (size === undefined) throw new Error(`Host call ${call} of run ${run} is not waiting for an answer`);
-    const message = compose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
-    const frames = cutMessage(Kind.answer, run, message);
+    const loose = composeLoose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
+    const places = loose.long.length === 0 ? undefined : put?.(loose.long);
+    const frames = cutMessage(Kind.answer, run, places === undefined ? loose.whole() : loose.named(places));
     work.calls.delete(call);
     work.callsSize -= size;
     return frames;
@@ -291,11 +299,12 @@ export class Session {
         this.#stage = "of runs";
         this.#leaving = true;
         return { type: "leaving" };
-      case Kind.wornOut:
-        readLeaving(body);
+      case Kind.wornOut: {
+        const tenant = readWornOut(body);
         this.#stage = "of runs";
         this.#wornOut = true;
-        return { type: "worn-out" };
+        return { type: "worn-out", tenant };
+      }
       case Kind.back:
         this.#staying.delete(id);
         return { type: "back", run: id };
@@ -308,9 +317,10 @@ export class Session {
         return { type: "taken", run: id, bytes: readTaken(body) };
       default: {
         this.#stage = "of runs";
-        const { outcome, stdout, stderr, truncated, stays, wallMs, cpuMs, callsNotSent } = this.#acceptEnded(id, body);
+        const ended = this.#acceptEnded(id, body);
+        const { outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent } = ended;
         // By name: for fields that are spread into an object V8 allocates again after every three.
-        return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, wallMs, cpuMs, callsNotSent };
+        return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent };
       }
     }
   }

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { badOption, ErrorForGuest, IsotapeError } from "./errors.ts";
 import { cannotCross, type RunRequest } from "./options.ts";
+import type { Place } from "./bytes-file.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
 import type { Answer, Call, Ended, Frame } from "./protocol/index.ts";
@@ -86,6 +87,10 @@ export class Run {
   texts: readonly Text[] = [];
   /** Those the input names, and those its host functions have returned. Its process may name them until it leaves. */
   sharedBytes: Set<Shared> | undefined;
+  /** Of the file of its process. Those of its input come first. */
+  places: Place[] = [];
+  /** What its host functions have returned takes so much of them. */
+  answersInFile = 0;
   /** Messages after `start` that the pipe has not been given whole. */
   unsent = 0;
   lastAnswer: Outgoing | undefined;
@@ -175,13 +180,13 @@ export class Run {
 
   /** The worker's last word about it. */
   end(ended: Ended): void {
-    const { outcome } = ended;
+    const { outcome, wallMs, cpuMs } = ended;
     const { limits } = this.request;
     // Each result names them again: for fields that are spread into an object V8 allocates again after every three.
     const hostErrors = this.#hostErrors;
     const { callsNotSent } = ended;
     const output = outputOf(ended);
-    const usage = { waitedMs: this.startedAt - this.#called, wallMs: ended.wallMs, cpuMs: ended.cpuMs };
+    const usage = { waitedMs: this.startedAt - this.#called + ended.waitedMs, wallMs, cpuMs };
     switch (outcome.type) {
       case "ok":
         return this.#settle({ status: "ok", value: outcome.value, hostErrors, callsNotSent, output, usage });

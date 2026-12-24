@@ -10,6 +10,7 @@ import {
   readLeaving,
   readTaken,
   readUnavailable,
+  readWornOut,
   writeAnswer,
   writeHello,
   writePrepare,
@@ -33,8 +34,9 @@ function read(kind: number, bytes: Buffer): unknown {
   switch (kind) {
     case Kind.hello:
       return readHello(bytes);
-    case Kind.leaving:
     case Kind.wornOut:
+      return { tenant: readWornOut(bytes) };
+    case Kind.leaving:
     case Kind.back:
       return readLeaving(bytes);
     case Kind.taken:
@@ -54,7 +56,7 @@ function write(message: (typeof vectors.toWorker)[number]["message"]): Buffer {
     case "hello":
       return body(writeHello);
     case "start":
-      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes)]);
+      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes).whole().subarray(HEADER_BYTES)]);
     case "answer": {
       const answer: Answer = {
         type: message.answer,
@@ -85,7 +87,7 @@ for (const { name, kind, body: bytes, message } of vectors.toService) {
   test(`message to the service: ${name}`, () => {
     const { type, ...expected } = message;
     if (type === "hello") return readHello(hex(bytes));
-    if (type === "leaving" || type === "worn-out" || type === "back") return readLeaving(hex(bytes));
+    if (type === "leaving" || type === "back") return readLeaving(hex(bytes));
     if (type === "call") expected.value = build(expected.value);
     if (type === "ended") {
       expected.stdout = hex(expected.stdout);
@@ -111,7 +113,7 @@ test("no text of an error is longer than 8192 units", () => {
     body((writer) => {
       writer.u8(1);
       for (const text of ["", "x".repeat(units), ""]) writer.string(text);
-      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 16));
+      writer.raw(Buffer.alloc(1 + 1 + 1 + 1 + 24));
     });
   assert.equal(readEnded(ended(8192), Infinity).outcome.type, "error");
   assert.throws(() => readEnded(ended(8193), Infinity), { reason: "too-large" });

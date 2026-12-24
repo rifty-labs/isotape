@@ -68,14 +68,14 @@ export interface RunLimits extends SetupLimits {
 
 /** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 export interface Start {
-  /** Any number that is the same for two runs of one tenant that go on at a time, and different for two tenants. */
+  /** The same for all runs of one tenant, and different for two tenants with runs at a time. */
   readonly tenant: number;
   /** The id of the program's text. */
   readonly code: number;
   /** Modules it may import: exact name, and the id of the text. */
   readonly modules: readonly (readonly [name: string, text: number])[];
   readonly environment?: number | undefined;
-  /** Of `encodeInput`. */
+  /** The body of what `encodeInput` gave. */
   readonly input: Uint8Array;
   /** Names of the host functions. A call refers to one by its place here. */
   readonly host: readonly string[];
@@ -129,6 +129,8 @@ export interface Ended {
   readonly truncated: boolean;
   /** The program did not stop, and its thread goes on. */
   readonly stays: boolean;
+  /** In the process, until its code began to run or was given up. */
+  readonly waitedMs: number;
   readonly wallMs: number;
   readonly cpuMs: number;
   /** Host calls that still waited for room when the program ended. Nobody can say it if the thread goes on. */
@@ -227,9 +229,16 @@ export function readUnavailable(body: Buffer): Unavailable {
   return { what: what === 0 ? "sandbox" : "other", message };
 }
 
-/** `leaving` or `worn-out`. */
 export function readLeaving(body: Buffer): void {
   new Reader(body).end();
+}
+
+/** The number of the tenant whose programs have left the most. */
+export function readWornOut(body: Buffer): number {
+  const reader = new Reader(body);
+  const tenant = reader.varint();
+  reader.end();
+  return tenant;
 }
 
 /** How many bytes of answers the program has taken since the last time. */
@@ -259,6 +268,7 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
   const flags = reader.u8();
   // The sum of 1, 2 and 4, and 2 and 4 exclude each other.
   if (flags > 5) throw new ProtocolError("bad-field");
+  const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
   const stays = (flags & 2) !== 0;
@@ -268,7 +278,8 @@ export function readEnded(body: Buffer, valueBytes: number): Ended {
     if (callsNotSent === 0) throw new ProtocolError("bad-field");
   }
   reader.end();
-  return { outcome, stdout, stderr, truncated: (flags & 1) !== 0, stays, wallMs, cpuMs, callsNotSent };
+  const truncated = (flags & 1) !== 0;
+  return { outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

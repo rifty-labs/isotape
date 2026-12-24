@@ -18,7 +18,7 @@ pub use frame::{Frame, FrameReader, HEADER_BYTES, Header, MAX_PAYLOAD, frames};
 pub use message::{
     Answer, Code, Ended, ErrorText, Kind, Limit, Outcome, PREPARE_OUTPUT_BYTES, PROTOCOL_VERSION,
     Prepare, SetupLimits, Start, TAKEN_STEP, ToWorker, Unavailable, Usage, write_call, write_hello,
-    write_taken, write_unavailable,
+    write_taken, write_unavailable, write_worn_out,
 };
 pub use session::Session;
 pub use value::{

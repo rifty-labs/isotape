@@ -341,6 +341,12 @@ impl Semaphore {
 /// as in the closed part of a stack, SIGSEGV if nothing is.
 pub(super) const FAULTS: [c_int; 2] = [libc::SIGBUS, libc::SIGSEGV];
 
+/// Whether the address of a fault is the one the thread used. On Apple silicon it always is. The code says
+/// nothing: every SIGSEGV has the same one there, `SEGV_ACCERR`.
+pub(super) fn is_address_real(_: c_int) -> bool {
+    true
+}
+
 /// The low end of this thread's stack, and its size.
 pub(super) fn own_stack() -> io::Result<(*mut c_void, usize)> {
     // SAFETY: both only ask, about a thread that exists.

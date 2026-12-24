@@ -3,7 +3,7 @@
  * puts into every message what came in with the run that message is about. So the service can tell when it takes one
  * for another run's. Then, at random, it breaks the protocol, stops or dies. It runs no program.
  */
-import { closeSync, writeSync } from "node:fs";
+import { closeSync, readSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
@@ -39,6 +39,8 @@ const over: Run[] = [];
 const staying: number[] = [];
 const texts = new Map<number, string>();
 let tenant: string | undefined;
+/** What the service calls it. */
+let number = 0;
 let nextCall = 1;
 let leaving = false;
 let wornOut = false;
@@ -150,6 +152,7 @@ function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = fal
     writer.bytes(Buffer.from(`${run.token} err`));
     const callsNotSent = !stays && run.hasCalled ? random.pick([0, 3, 0xffff_ffff]) : 0;
     writer.u8(random.below(2) + (stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0));
+    writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     if (callsNotSent > 0) writer.varint(callsNotSent);
@@ -278,7 +281,9 @@ function leave(): void {
 }
 
 function wearOut(): void {
-  if (!leaving && !wornOut) send(Kind.wornOut, 0);
+  // It may name anybody.
+  const tenant = random.pick([number, random.below(2 ** 32)]);
+  if (!leaving && !wornOut) send(Kind.wornOut, 0, (writer) => writer.varint(tenant));
   wornOut = true;
 }
 
@@ -296,9 +301,18 @@ function act(run: Run): void {
 }
 
 const reader = new FrameReader();
+
+/** Long bytes, as a worker finds them. */
+function inFile(at: number, length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  if (readSync(3, bytes, 0, length, at) !== length) wrong("a place lies behind the end of the file");
+  return bytes;
+}
+
 input.on("data", (chunk: Buffer) =>
   reader.receive(chunk, () => Infinity, (kind, id, body) => {
     const message = new Reader(body);
+    message.file = inFile;
     switch (kind) {
       case Kind.text:
         texts.set(id, message.string(0));
@@ -327,8 +341,9 @@ input.on("data", (chunk: Buffer) =>
 );
 
 function onStart(id: number, message: Reader): void {
-  // Tenant, environment, four limits, `outputBytes`.
-  for (let i = 0; i < 7; i++) message.varint();
+  const calledSo = message.varint();
+  // Environment, four limits, `outputBytes`.
+  for (let i = 0; i < 6; i++) message.varint();
   const [valueBytes, hostCalls, code] = [message.varint(), message.varint(), message.varint()];
   for (let left = message.varint(); left > 0; left--) (message.string(0), message.varint());
   const functions = message.varint();
@@ -338,7 +353,8 @@ function onStart(id: number, message: Reader): void {
   if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
   const of = token.split(",")[0]!;
-  tenant ??= of;
+  if (tenant === undefined) [tenant, number] = [of, calledSo];
+  if (number !== calledSo) wrong(`${tenant} has two numbers`);
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
   const run = {

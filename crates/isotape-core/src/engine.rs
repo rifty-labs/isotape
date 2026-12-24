@@ -7,7 +7,7 @@ use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use crate::lost::Lost;
 use crate::sys;
-use crate::{counts, isolate, malloc, platform};
+use crate::{counts, heap, isolate, malloc, platform};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -56,6 +56,11 @@ pub const V8_FLAGS: &[&str] = &[
     // Cost: once a program, or the setup it starts from, has transferred a buffer, V8 checks in all its code whether
     // views still have theirs. The same once a WebAssembly memory with a `buffer` has grown.
     "--no-track-array-buffer-views",
+    // V8 keeps the places of large new objects that are garbage, up to 32 MiB, and gives them to the next program that
+    // needs one, without asking us. We know whose a large object is only from the moment it is opened, see `heap.rs`:
+    // the program that had dropped it still paid for it, and could be ended for what a neighbour keeps.
+    // Cost: V8 opens and closes a piece for each such object. The store of pages for small objects stays.
+    "--no-large-page-pool",
     // The same for WebAssembly: V8 compiles hot functions on the program's thread. On threads of V8's
     // own nobody would count the memory, which can be gigabytes, nor the time.
     // https://github.com/rifty-labs/isotape/issues/15
@@ -127,9 +132,6 @@ fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
 /// in any state, and other threads still run programs. The first `start` decides; a run without one
 /// writes the line to stderr and aborts.
 ///
-/// One case is no fault of V8: a program starts while others fill the 4 GiB all heaps share. It takes four
-/// that hold a string of 1 GiB each (<https://github.com/rifty-labs/isotape/issues/3>).
-///
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
 /// nowhere. Rust's `eprintln` is not affected.
 pub fn start(die: fn(&str) -> !) {
@@ -144,6 +146,12 @@ pub fn start(die: fn(&str) -> !) {
             );
         }
         configure(V8_FLAGS, platform::new());
+        if !heap::is_known() {
+            die(
+                "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
+                 version of the crate `v8` that it asks for",
+            );
+        }
         v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(

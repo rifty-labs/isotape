@@ -3,6 +3,8 @@
  * the bytes the pipe is given: the worker reads all of them, whatever its programs do.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { ErrorForGuest, type RunOptions } from "isotape";
@@ -19,6 +21,12 @@ import { left } from "./garbage.ts";
 import { open as openPublic } from "./open.ts";
 
 const MIB = 2 ** 20;
+
+/** Here all bytes go by the pipe, as on macOS: there is no file in memory for them. bytes-file.test.ts has answers with one. */
+const { statfsSync } = fs;
+fs.statfsSync = ((path: string) => ({ ...statfsSync(path), type: 0 })) as typeof statfsSync;
+syncBuiltinESMExports();
+
 const time = { timeout: 60_000 };
 const placements = ["process-per-tenant", "shared-process"] as const;
 function open(t: TestContext, placement: (typeof placements)[number]) {
@@ -37,12 +45,13 @@ function open(t: TestContext, placement: (typeof placements)[number]) {
 /** Bytes of answers that the pipes of workers were given, by run. The numbers of runs begin with 1 in each process. */
 function count(t: TestContext): Map<number, number> {
   const given = new Map<number, number>();
-  const readers = new WeakMap<Socket, FrameReader>();
+  /** None for the pipe to the starter, which gets orders of 12 bytes. The first a worker gets is longer. */
+  const readers = new WeakMap<Socket, FrameReader | undefined>();
   const note = (socket: Socket, chunk: Buffer) => {
-    // The starter gets its orders by a pipe too, and the test runner reads another one.
-    if (socket === process.stdout || chunk.length === 8) return;
-    if (!readers.has(socket)) readers.set(socket, new FrameReader());
-    readers.get(socket)!.receive(chunk, () => Infinity, (kind, id, body) => {
+    // The test runner reads another one.
+    if (socket === process.stdout) return;
+    if (!readers.has(socket)) readers.set(socket, chunk.length === 12 ? undefined : new FrameReader());
+    readers.get(socket)?.receive(chunk, () => Infinity, (kind, id, body) => {
       if (kind === Kind.answer) given.set(id, (given.get(id) ?? 0) + body.length);
     });
   };

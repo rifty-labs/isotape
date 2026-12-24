@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions, type SharedBytes } from "isotape";
 import { Session } from "../src/protocol/index.ts";
 import { watchSteps } from "./holds.ts";
@@ -11,7 +12,10 @@ import { cases, limit, Random } from "./protocol/random.ts";
 
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 const large = new Uint8Array(3 << 20);
+/** Says whether all its bytes are those of one run, and which. */
+const MARK = "export default (x) => x instanceof Uint8Array ? [x.length, x.every((byte) => byte === x[0]) && x[0]] : 0";
 const programs = [
+  MARK, MARK,
   "export default (x) => 1",
   // It ends while an answer is on its way.
   "export default (_, host) => { host.large(); host.large(); host.large(); return host.now(); }",
@@ -87,19 +91,27 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     const isDeaf = deaf > 0 && random.below(4) === 0;
     if (isDeaf) deaf--;
     const code = (isDeaf ? DEAF : random.pick(programs)) + own;
+    const mark = 1 + (results.length % 250);
+    const marked = random.below(3) === 0 ? new Uint8Array(65_536 + random.below(200_000)).fill(mark) : undefined;
     const options: RunOptions = {
       tenant: `tenant ${random.below(tenants)}`,
       code,
-      input: random.below(8) === 0 ? large : random.below(2) === 0 ? [bytes(), bytes()] : 0,
+      input: marked ?? (random.below(8) === 0 ? large : random.below(2) === 0 ? [bytes(), bytes()] : 0),
       host,
       limits: { heapMiB: random.pick([64, 64, 1024, 2048]), wallMs: isDeaf || code.includes("never") ? random.pick([20, 60]) : random.pick([20, 5000]) },
       signal,
       environment: random.below(3) > 0 ? random.pick(environments.slice(-3)) : undefined,
     };
-    results.push(isotape.run(options).catch((error) => {
+    const length = marked?.length;
+    results.push(isotape.run(options).then((result) => {
+      if (length === undefined || !code.startsWith(MARK) || result.status !== "ok") return;
+      if (!isDeepStrictEqual(result.value, [length, mark])) seen.wrong.push(`a run got ${result.value} and not ${length} times ${mark}`);
+    }).catch((error) => {
       const isOurs = error instanceof IsotapeError || error.message === "no timer" || error.message === "no listener";
       if (!isOurs) seen.wrong.push(`a run is rejected with ${error}`);
     }));
+    // What the caller does with it now is no business of the run.
+    marked?.fill(0);
     if (random.below(3) === 0) setTimeout(() => controller.abort(), random.below(40));
   };
   const cancel = () => random.pick(controllers.slice(-8))?.abort();

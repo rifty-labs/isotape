@@ -16,6 +16,7 @@ import { cases } from "./random.ts";
 import { hex, vectors } from "./vectors.ts";
 
 const noSharedBytes = () => undefined;
+const inputOf = (value: unknown) => encodeInput(value, noSharedBytes).whole().subarray(HEADER_BYTES);
 const limits: RunLimits = {
   heapMiB: 8,
   buffersMiB: 0,
@@ -51,7 +52,7 @@ const failedSetup = hex("01 00 00 00 00");
 const stored = hex("06 01 aa");
 const notBegun = hex("08");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
-const wornOut = wire(cutBody(Kind.wornOut, 0, new Uint8Array(0)));
+const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
 
 function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false, callsNotSent = 0): Buffer {
   const bytes = body((writer) => {
@@ -59,8 +60,7 @@ function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays =
     writer.bytes(Buffer.alloc(stdout));
     writer.bytes(Buffer.alloc(stderr));
     writer.u8((stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0));
-    writer.f64(1);
-    writer.f64(1);
+    for (let i = 0; i < 3; i++) writer.f64(1);
     if (callsNotSent > 0) writer.varint(callsNotSent);
   });
   return wire(cutBody(Kind.ended, run, bytes));
@@ -78,7 +78,7 @@ function open(): { session: Session; start: (over?: Partial<Start>, limit?: Part
       code: 1,
       modules: [],
       host: ["f", "g"],
-      input: encodeInput(undefined, noSharedBytes),
+      input: inputOf(undefined),
       ...over,
       limits: { ...limits, ...limit },
     }).run;
@@ -167,7 +167,7 @@ test("`leaving` is about no run, is empty, and comes after the greeting", () => 
 test("a worker that is worn out takes nothing more, and may still have to leave", () => {
   const { session, start } = open();
   const [first, second, third] = [start(), start(), start()];
-  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out" }]);
+  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out", tenant: 7 }]);
   assert.throws(() => start(), /is leaving/);
   assert.equal(receive(session, ended(first, notBegun), ended(second, ok)).length, 2);
   assert.deepEqual(receive(session, leaving), [{ type: "leaving" }]);
@@ -178,8 +178,8 @@ test("a worker that is worn out takes nothing more, and may still have to leave"
     receive(session, first);
     refuses(session, "out-of-order", wornOut);
   }
-  refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, new Uint8Array(0))));
-  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, new Uint8Array(1))));
+  refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, hex("07"))));
+  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, hex("07 00"))));
 });
 
 const back = (run: number) => wire(cutBody(Kind.back, run, new Uint8Array(0)));
@@ -489,7 +489,7 @@ test("what is too large to send changes nothing", (t) => {
   const copyNothing = t.mock.method(Buffer.prototype, "set", () => {});
   assert.throws(() => session.answer(run, 1, { type: "value", value: large.subarray(1) }), tooLarge);
   // Six bytes say what follows and how much, and two of padding bring it to a multiple of 8. They count too.
-  assert.equal(encodeInput(large.subarray(9), noSharedBytes).length, 2032 * 2 ** 20);
+  assert.equal(inputOf(large.subarray(9)).length, 2032 * 2 ** 20);
   assert.throws(() => encodeInput(large.subarray(8), noSharedBytes), tooLarge);
   copyNothing.mock.restore();
   assert.ok(session.answer(run, 1, { type: "failed" }));
@@ -504,9 +504,9 @@ test("a message begun while another is written spoils neither", () => {
   let during: () => void;
   Object.defineProperty(value, 0, { get: () => (during(), 42) });
   let inner: Uint8Array | undefined;
-  during = () => (inner = encodeInput("inner", noSharedBytes));
+  during = () => (inner = inputOf("inner"));
   const plain = (what: unknown) => hex(body((writer) => writeValue(writer, what, noSharedBytes)).toString("hex"));
-  assert.deepEqual(Buffer.from(encodeInput(value, noSharedBytes)), plain([42]));
+  assert.deepEqual(Buffer.from(inputOf(value)), plain([42]));
   assert.deepEqual(Buffer.from(inner!), plain("inner"));
 
   let cancel: Frame[] | undefined;
@@ -519,7 +519,7 @@ test("a message begun while another is written spoils neither", () => {
 test("small messages share a buffer, also after one was refused", () => {
   const buffers = new Set<ArrayBufferLike>();
   for (let i = 0; i < 1000; i++) {
-    buffers.add(encodeInput(i, noSharedBytes).buffer);
+    buffers.add(inputOf(i).buffer);
     assert.throws(() => encodeInput(new Map(), noSharedBytes), { name: "ValueError" });
   }
   // 1000 times 16 bytes: in one slab, or over the end of one.
@@ -567,7 +567,7 @@ test("large bytes and inputs are cut without a copy", () => {
   assert.ok(shared.length === 3 && shared.every((frame) => frame.at(-1)!.buffer === bytes.buffer));
 
   for (const size of [1, MAX_PAYLOAD, 2 * MAX_PAYLOAD]) {
-    const input = encodeInput(bytes.subarray(0, size), noSharedBytes);
+    const input = inputOf(bytes.subarray(0, size));
     const { frames } = session.start({ tenant: 1, code: 1, modules: [], host: [], input, limits });
     // What goes before the input is a frame of its own, unless both fit into one.
     assert.equal(frames.length, size === 1 ? 1 : 1 + Math.ceil(input.length / MAX_PAYLOAD));

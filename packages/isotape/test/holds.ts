@@ -3,6 +3,7 @@
  * break without any run showing it at once: more processes than allowed, a place given out twice, a run that is lost.
  */
 import type { TestContext } from "node:test";
+import { bytesTaken } from "../src/bytes-file.ts";
 import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
@@ -15,6 +16,8 @@ const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_BYTES = 64 * 1024 * 1024;
+const FILE_BYTES = 256 * 1024 * 1024;
+const ANSWERS_IN_FILE = 64 * 1024 * 1024;
 const LATE_MS = 10_000;
 const SEND_MS = 30_000;
 
@@ -64,6 +67,11 @@ export function broken(pool: Pool): string[] {
     const isOpen = turns.open.get(process.domain) === process;
     must(isLeaving !== isOpen, "a process takes runs and is not found for them, or the reverse");
   }
+
+  // docs/api.md, "Placement": who has worn out a process of all has no part in the next one until that is gone.
+  const marked = state.options.shared ? processes.flatMap(({ wornBy }) => wornBy ?? []) : [];
+  must([...turns.marked].sort().join() === [...new Set(marked)].sort().join(), "others are marked than those that have worn out a process");
+  for (const process of processes) must(process.wornBy === undefined || process.isLeaving, "a process is worn out and takes runs");
 
   // Runs. Each is in one place, and all counts agree with that.
   const placed = new Map<Run, WorkerProcess>();
@@ -131,6 +139,33 @@ export function broken(pool: Pool): string[] {
     }
   }
 
+  // The files. A place is of one run, in the file of the process that has the run, and no process has the file of another.
+  const files = new Set<number>();
+  let inFiles = 0;
+  for (const { runs, file } of [...processes.map(({ state }) => state), ...(spare === undefined ? [] : [{ runs: new Map<number, Run>(), file: spare.state.child.file }])]) {
+    const owned = [...runs.values()].flatMap(({ places }) => places);
+    if (file === undefined) {
+      must(owned.length === 0, "a run has places in a file that is not there");
+      continue;
+    }
+    must(!files.has(file.descriptor), "two processes have one file");
+    files.add(file.descriptor);
+    const { places, length, isClosed } = file.state;
+    must(!isClosed, "a process has a file that is closed");
+    must(places.length === owned.length && owned.every((place) => places.includes(place)), "the places of a file are not those of the runs");
+    must(places.every(({ at }, i) => at % 4096 === 0 && at >= (i === 0 ? 0 : places[i - 1]!.at + places[i - 1]!.length)), "two places share bytes");
+    must(places.every((place) => place.at + place.length <= length), "a place is behind the end of its file");
+    inFiles += length;
+  }
+  // Also those of other pools and setups.
+  must(inFiles <= bytesTaken() && bytesTaken() <= FILE_BYTES, "the files take more than is counted, or than they may");
+  for (const run of state.runs) {
+    const { places, answersInFile, process } = run;
+    must(process !== undefined || places.length === 0, "a run without a process has places in a file");
+    const answers = places.reduce((sum, { length }) => sum + length, 0) - (run.request.input.long.some(({ bytes }) => bytes === undefined) ? run.request.input.long.reduce((sum, { length }) => sum + length, 0) : 0);
+    must(answers === answersInFile && answers <= ANSWERS_IN_FILE, "the answers for a run have more of the file than is counted, or than they may");
+  }
+
   // What each process holds.
   const now = performance.now();
   for (const process of processes) {
@@ -148,6 +183,7 @@ export function broken(pool: Pool): string[] {
     for (const one of held.keys()) must(one.holders.has(process), "a process has a state or shared bytes nobody knows of");
     if (wasEnded) continue;
     // From here on for those that go on.
+    let begins = now;
     for (const run of own) {
       // One that is settled and stays has an answer that the worker has not taken.
       must(!run.settled || run.unsent > 0, "a settled run keeps its place for nothing");
@@ -158,7 +194,10 @@ export function broken(pool: Pool): string[] {
       must(run.takeable <= run.untaken, "a program may take more than it was sent");
       if (!isReady) continue;
       const left = run.settled || run.cancelled ? 0 : run.request.limits.wallMs + (run.start?.sent === true ? 0 : SEND_MS);
-      must(run.deadline <= now + left + LATE_MS, "nothing ends the process in time if a run does not end");
+      // In the worker it can wait for those whose `start` was there before its own.
+      const since = run.settled || run.cancelled ? now : begins;
+      must(run.deadline <= since + left + LATE_MS, "nothing ends the process in time if a run does not end");
+      if (run.start?.sent === true) begins = Math.max(begins, run.deadline);
     }
     const owed = own.filter(({ settled }) => !settled).map(({ id }) => id);
     must(session.runs.length === owed.length, "the session has other runs");
@@ -202,7 +241,9 @@ export function broken(pool: Pool): string[] {
     let bytes = 0;
     let kept = 0;
     const ids = new Set<number>();
+    must(process.state.numbers.size === tenants.size, "a process has other numbers than tenants");
     for (const [name, tenant] of tenants) {
+      must(process.state.numbers.get(tenant.number) === name, "a tenant is called what another one is");
       must(tenant.name === name, "a tenant is known by another name");
       const running = own.filter(({ request }) => request.tenant === name).length;
       must(tenant.runs === running, "a tenant has other runs than are counted");
@@ -299,10 +340,12 @@ export function watchSteps(t: TestContext): Seen {
   const leavingSince = new WeakMap<WorkerProcess, number>();
   /** Those that had runs when they took no more. */
   const wereBusy = new WeakSet<WorkerProcess>();
+  /** Those that took runs of anybody. */
+  const wereOpen = new WeakSet<WorkerProcess>();
   /** Those with more processes than `maxProcesses`. */
   const haveMore = new WeakSet<Pool>();
   /** Of each run, in the process it is in. */
-  const deadlines = new WeakMap<Run, { readonly handed: number; readonly deadline: number }>();
+  const deadlines = new WeakMap<Run, { readonly handed: number; readonly mayGrow: boolean; readonly deadline: number }>();
   const seen: Seen = {
     wrong: [],
     steps: 0,
@@ -353,6 +396,8 @@ export function watchSteps(t: TestContext): Seen {
       if (since < Infinity && now !== since) tell("the 10 seconds of a process have begun, and their end moves");
       leavingSince.set(process, now);
       if (process.isLeaving && !process.idle) wereBusy.add(process);
+      if (!process.isLeaving) wereOpen.add(process);
+      if (process.wornBy !== undefined && !wereOpen.has(process)) tell("a tenant is marked for a process it had alone");
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {
@@ -361,9 +406,14 @@ export function watchSteps(t: TestContext): Seen {
       const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true);
       stuck.set(process, { fullSince, runs: unsent });
       for (const run of runs.values()) {
+        const { handed, deadline, cancelled } = run;
+        const isSent = run.start?.sent === true;
         const last = deadlines.get(run);
-        if (last?.handed === run.handed && run.deadline > last.deadline) tell("the end of a run is put off");
-        deadlines.set(run, { handed: run.handed, deadline: run.deadline });
+        // Once, when its `start` is out: only then it is known for which others it may have to wait. One that was
+        // cancelled waits for nobody.
+        const hasGrown = last?.handed === handed && deadline > last.deadline;
+        if (hasGrown && !(isSent && last.mayGrow)) tell("the end of a run is put off");
+        deadlines.set(run, { handed, mayGrow: !isSent && !cancelled, deadline });
       }
     }
     const live = [...processes].filter(({ isLaunched }) => isLaunched);

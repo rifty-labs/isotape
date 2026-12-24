@@ -6,7 +6,7 @@ import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
-import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
+import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 
 const input = new Socket({ fd: 0, readable: true, writable: false });
 const output = new Socket({ fd: 1, readable: false, writable: true });
@@ -18,11 +18,12 @@ function send(kind: number, id: number, write: (writer: Writer) => void = () => 
   for (const frame of cutBody(kind, id, writer.finish().subarray(HEADER_BYTES))) output.write(Buffer.concat(frame));
 }
 
-/** An outcome without content, then no output and no times. */
-const ended = (run: number, outcome: Uint8Array, stays = false) =>
+/** An outcome without content, then no output and no times but how long it waited. */
+const ended = (run: number, outcome: Uint8Array, { stays = false, waitedMs = 0 } = {}) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
     writer.raw(Uint8Array.of(0, 0, stays ? 2 : 0));
+    writer.f64(waitedMs);
     writer.raw(new Uint8Array(16));
   });
 const call = (run: number, id: number) =>
@@ -32,15 +33,18 @@ const call = (run: number, id: number) =>
   });
 const ok = new Uint8Array(2);
 
-const onStart = (does: (run: number) => void) => on(Kind.start, does);
+/** The number of its tenant is the first thing in a `start`. */
+const onStart = (does: (run: number, tenant: number) => void) =>
+  on(Kind.start, (run, body) => does(run, new Reader(body).varint()));
+const wearOut = (tenant: number) => send(Kind.wornOut, 0, (writer) => writer.varint(tenant));
 
-function on(what: number, does: (run: number) => void): void {
+function on(what: number, does: (id: number, body: Buffer) => void): void {
   const reader = new FrameReader();
   input.on("data", (chunk: Buffer) =>
     reader.receive(
       chunk,
       () => Infinity,
-      (kind, id) => void (kind === what && does(id)),
+      (kind, id, body) => void (kind === what && does(id, body)),
     ),
   );
 }
@@ -83,9 +87,14 @@ const attacks: Record<string, () => void> = {
   /** The same, but its program reaches a limit and goes on for a moment. */
   "holds and comes back": () =>
     hold((run) => {
-      ended(run, Uint8Array.of(2, 1), true);
+      ended(run, Uint8Array.of(2, 1), { stays: true });
       send(Kind.back, run);
     }),
+  /** Ends its run, and says that it had to wait for a day before that. */
+  "waited": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, ok, { waitedMs: 86_400_000 }));
+  },
   /** Ends a setup because its process holds too much. */
   "full": () => {
     send(Kind.hello, 0, writeHello);
@@ -151,13 +160,13 @@ const attacks: Record<string, () => void> = {
   /** Its first program reaches a limit and goes on, and nothing ever comes of that. It leaves when the second is cancelled. */
   "goes on": () => {
     send(Kind.hello, 0, writeHello);
-    onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), true));
+    onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), { stays: true }));
     on(Kind.cancel, () => send(Kind.leaving, 0));
   },
   /** The same first program, but it is back when the second run is cancelled. */
   "comes back": () => {
     send(Kind.hello, 0, writeHello);
-    onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), true));
+    onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), { stays: true }));
     on(Kind.cancel, (run) => {
       if (run === 2) send(Kind.back, 1);
       // Apart, so that what the first message changes shows.
@@ -169,7 +178,7 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     onStart((run) => {
       if (run > 1) return ended(run, ok);
-      ended(run, Uint8Array.of(2, 1), true);
+      ended(run, Uint8Array.of(2, 1), { stays: true });
       setTimeout(() => send(Kind.back, run), 500);
     });
   },
@@ -177,9 +186,9 @@ const attacks: Record<string, () => void> = {
   "worn out": () => {
     send(Kind.hello, 0, writeHello);
     let told = false;
-    onStart(() => {
+    onStart((_, tenant) => {
       // Twice would break the protocol.
-      if (!told) send(Kind.wornOut, 0);
+      if (!told) wearOut(tenant);
       told = true;
     });
     on(Kind.cancel, () => send(Kind.leaving, 0));
@@ -187,9 +196,9 @@ const attacks: Record<string, () => void> = {
   /** Is worn out once its run is gone. */
   "worn out after an end": () => {
     send(Kind.hello, 0, writeHello);
-    onStart((run) => {
+    onStart((run, tenant) => {
       ended(run, ok);
-      send(Kind.wornOut, 0);
+      wearOut(tenant);
     });
   },
   /** Hands back a run when it is cancelled. */

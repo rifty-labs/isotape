@@ -2,14 +2,16 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
+use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
+use crate::heap::{self, Held, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::kept_text::{Base, KeptText};
 use crate::limits::Limits;
@@ -22,7 +24,7 @@ use crate::output::SharedOutput;
 use crate::program::{Answer, Answered, Program};
 use crate::snapshot::Snapshot;
 use crate::timers::{Callback, Timers};
-use crate::{Error, counts, engine, guest_error, heap, host, pages, threads, wasm, watchdog};
+use crate::{Error, counts, engine, guest_error, host, pages, threads, wasm, watchdog};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -110,7 +112,10 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
-    fn worn_out(&self);
+    ///
+    /// `by`: the [`tenant`](Program::tenant) whose programs have left the most of that kind, all together. Not always
+    /// that of the last program: a tenant can see to it that somebody else brings the last bit.
+    fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
     /// not stop within [`STOP_GRACE`](crate::STOP_GRACE). Then [`leaving`](Self::leaving) may follow,
@@ -165,8 +170,15 @@ impl Run {
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
 /// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
-/// But whoever an ended run belongs to, the new one waits while its compiled forms are made. That has no limit of
-/// time, but little to do, see [`KeptText`](crate::KeptText).
+/// But whoever an ended run belongs to, the new one waits for a compiled form that is being made from it. That has no
+/// limit of time, but little to do, see [`KeptText`](crate::KeptText).
+///
+/// It also waits while programs hold more than their limits because they waste addresses, see
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes), and until there is room for what the state of its snapshot
+/// wastes. That can take until those programs end. No run that comes later takes its room.
+///
+/// It does not wait for limits: if those of the programs that run leave too little for its own, that is
+/// [`Error::NoHeapLeft`] at once.
 ///
 /// An error means that nothing has started and `outlet` will not be called.
 pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
@@ -176,11 +188,26 @@ pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
 
 fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run, Error> {
     let account = Account::of(program.tenant);
-    let running = Running::accept(&program.limits, account, false, outlet, grace)?;
+    let running = Running::accept(
+        &program.limits,
+        held_by(&program),
+        account,
+        false,
+        outlet,
+        grace,
+    )?;
     let run = Run(running.clone());
     threads::run(Box::new(move || on_thread(running, program)))
         .map_err(|error| Error::System("a thread", error))?;
     Ok(run)
+}
+
+fn held_by(program: &Program) -> Held {
+    program
+        .snapshot
+        .as_ref()
+        .map(Snapshot::held)
+        .unwrap_or_default()
 }
 
 /// Does now what is done once in a process, so that the first run need not: starts V8 and a thread for
@@ -215,8 +242,10 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// `held`: what its state has.
     pub(crate) fn accept(
         limits: &Limits,
+        held: Held,
         memory: Account,
         is_setup: bool,
         outlet: impl Outlet,
@@ -228,7 +257,7 @@ impl Running {
         Ok(Arc::new(Self {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
-            claim: heap::Claim::new(limits.heap_bytes)?,
+            claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Box::new(outlet),
             is_setup,
         }))
@@ -236,8 +265,9 @@ impl Running {
 
     /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
     /// need begin that was cancelled: that is reported then.
-    pub(crate) fn share(&self) -> Option<heap::Share> {
-        let share = self.claim.take(|| self.control.is_stopped());
+    pub(crate) fn share(&self) -> Option<Rc<Share>> {
+        let is_cancelled = || self.control.is_stopped();
+        let share = self.claim.take(&self.control.memory, is_cancelled);
         if share.is_none() {
             self.end_unstarted(Outcome::NotBegun);
         }
@@ -287,6 +317,10 @@ impl Running {
         }
     }
 
+    pub(crate) fn tenant(&self) -> u32 {
+        self.control.memory.tenant()
+    }
+
     /// Its thread cannot go on.
     pub(crate) fn lose(&self, why: Lost) {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
@@ -303,8 +337,8 @@ impl Running {
 
     /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
     /// for no more.
-    pub(crate) fn wear_out(&self) {
-        heap::leave(|| self.outlet.worn_out());
+    pub(crate) fn wear_out(&self, by: u32) {
+        heap::leave(|| self.outlet.worn_out(by));
     }
 
     /// The end of a program whose thread is not back.
@@ -335,15 +369,13 @@ impl Running {
 
     fn write_end(&self, ended: Ended<'_>, finish: &Finish) {
         let output = self.output.take();
-        let nothing = Usage {
-            wall_ms: 0.0,
-            cpu_ms: 0.0,
-        };
         let (stdout, stderr) = (&output.stdout, &output.stderr);
-        let usage = finish.usage.unwrap_or(nothing);
-        ended
-            .calls_not_sent(finish.calls_not_sent)
-            .finish(stdout, stderr, output.truncated, usage);
+        ended.calls_not_sent(finish.calls_not_sent).finish(
+            stdout,
+            stderr,
+            output.truncated,
+            finish.usage,
+        );
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
@@ -360,10 +392,10 @@ impl Running {
         if let Some(thrown) = &finish.thrown {
             return Outcome::Error(thrown.as_text());
         }
-        match (finish.stopped, finish.usage) {
+        match (finish.stopped, finish.has_begun) {
             (Some(Stop::Cancelled), _) => Outcome::Cancelled,
             // Only the input was there to fill the memory. A setup has none.
-            (_, None) if !self.is_setup => Outcome::InputTooLarge,
+            (_, false) if !self.is_setup => Outcome::InputTooLarge,
             (Some(Stop::Limit(limit)), _) => Outcome::Limit(limit.on_the_wire()),
             (None, _) => unreachable!("code that ran to its end has a result"),
         }
@@ -388,8 +420,9 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
         return;
     };
     isolate::guarded(&running, || {
-        let mut isolate = RunIsolate::new(&program, running.clone());
-        let ended = in_isolate(&mut isolate.isolate, &mut program, &running);
+        let room = Room::make(&share);
+        let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, room);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -398,8 +431,16 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other.
-    if malloc::too_much_left() || pages::too_much_code_left() {
-        running.outlet.worn_out();
+    let by = if malloc::too_much_left() {
+        Some(malloc::who_left_the_most())
+    } else if pages::too_much_code_left() {
+        Some(pages::who_left_the_most_code())
+    } else {
+        None
+    };
+    if let Some(by) = by {
+        // If nobody is found, it has been given back meanwhile.
+        running.outlet.worn_out(by.unwrap_or(running.tenant()));
     }
     drop(share);
 }
@@ -410,6 +451,8 @@ fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
     running: &Arc<Running>,
+    share: &Share,
+    room: Room,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
@@ -420,6 +463,8 @@ fn in_isolate(
         }),
         None => counts::context(scope),
     };
+    drop(room);
+    share.run(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
     match program.snapshot {
@@ -790,12 +835,15 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 #[cfg(test)]
 pub(crate) mod tests {
     use std::hint::black_box;
-    use std::sync::{Mutex, mpsc};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileExt;
+    use std::sync::{Barrier, Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
     use crate::allocator::Budget;
     use crate::codec::Maker;
+    use crate::file::BytesFile;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
     use crate::{Limits, sys};
@@ -811,8 +859,9 @@ pub(crate) mod tests {
             // has gone on.
             _ = self.0.send("leaving");
         }
-        fn worn_out(&self) {
-            self.0.send("worn out").unwrap();
+        fn worn_out(&self, by: u32) {
+            let said = if by == 7 { "worn out by 7" } else { "worn out" };
+            self.0.send(said).unwrap();
         }
         fn ended(&self, _: Vec<u8>) {
             self.0.send("ended").unwrap();
@@ -837,7 +886,7 @@ pub(crate) mod tests {
         let running = Arc::new(Running {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
             output: SharedOutput::new(0),
-            claim: heap::Claim::new(limits.heap_bytes).unwrap(),
+            claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
             is_setup: false,
         });
@@ -884,7 +933,7 @@ pub(crate) mod tests {
             static OURS: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
         }
         fn say_so(_: &str) -> ! {
-            OURS.with_borrow(|running| running.as_ref().unwrap().outlet.worn_out());
+            OURS.with_borrow(|running| running.as_ref().unwrap().outlet.worn_out(0));
             loop {
                 std::thread::park();
             }
@@ -926,12 +975,13 @@ pub(crate) mod tests {
             return;
         }
         let hears = on_a_thread(|running| {
+            let share = running.share().unwrap();
             let isolate =
                 malloc::holding(&running.control.memory, (512 << 20) - (128 << 10), || {
-                    RunIsolate::new(&Program::new(""), running.clone())
+                    RunIsolate::new(&Program::new(""), running.clone(), share)
                 });
             drop(isolate);
-            running.outlet.worn_out();
+            running.outlet.worn_out(0);
         });
         assert_eq!(hears.recv(), Ok("worn out"));
     }
@@ -947,7 +997,8 @@ pub(crate) mod tests {
         on_a_thread(move |running| {
             let before = malloc::held_by_all();
             let held = || malloc::held_by_all().saturating_sub(before) >> 20;
-            let isolate = RunIsolate::for_setup(&Limits::default(), running.clone());
+            let share = running.share().unwrap();
+            let isolate = RunIsolate::for_setup(&Limits::default(), running.clone(), share);
             take(10 << 20);
             let with_it = held();
             isolate.abandon();
@@ -985,10 +1036,20 @@ pub(crate) mod tests {
     fn with_6_mib_left<R: Send + 'static>(
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
+        in_a_run(|| take(250 << 20), body)
+    }
+
+    /// In the context of a run that has no program yet. `before` comes when it has its isolate.
+    fn in_a_run<R: Send + 'static>(
+        before: impl FnOnce() + Send + 'static,
+        body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
+    ) -> R {
         let (sender, receiver) = mpsc::channel();
         on_a_thread(move |running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
-            take(250 << 20);
+            let program = Program::new("");
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&program, running.clone(), share);
+            before();
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
@@ -1040,7 +1101,7 @@ pub(crate) mod tests {
         impl Outlet for End {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
             fn leaving(&self, _: Lost) {}
-            fn worn_out(&self) {}
+            fn worn_out(&self, _: u32) {}
             fn ended(&self, body: Vec<u8>) {
                 self.0.send(body).unwrap();
             }
@@ -1054,6 +1115,7 @@ pub(crate) mod tests {
             let limits = Limits::default();
             Running::accept(
                 &limits,
+                Held::default(),
                 Account::default(),
                 is_setup,
                 End(says_end),
@@ -1085,6 +1147,7 @@ pub(crate) mod tests {
                     control,
                     shared_bytes,
                     in_place: None,
+                    file: None,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
@@ -1096,14 +1159,84 @@ pub(crate) mod tests {
         }));
     }
 
+    /// A run is stopped while its long bytes are copied, and at once the bytes of another are written to its place, as the
+    /// service may do when the end is said and the thread is late. Sooner and later in the copy.
+    #[test]
+    fn a_late_thread_makes_nothing_of_the_bytes_of_another_run() {
+        const LEN: usize = 8 << 20;
+        const ROUNDS: u32 = 24;
+        engine::start(engine::abort);
+        let path = std::env::temp_dir().join(format!("isotape-late-{}", std::process::id()));
+        std::fs::write(&path, vec![1; LEN]).unwrap();
+        let writer = std::fs::File::options().write(true).open(&path).unwrap();
+        let file = BytesFile::map(std::fs::File::open(&path).unwrap().as_fd()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        // How long it took, and the array, or none if it was dropped. `stop` is called on another thread when the copy is
+        // about to begin.
+        let read = |stop: Box<dyn FnOnce(&Control) + Send>| {
+            let file = file.clone();
+            in_a_run(
+                || {},
+                move |scope, control| {
+                    let message = [&[13, 0, 0, 0, 0][..], &(LEN as u32).to_le_bytes(), &[0; 7]];
+                    let message = message.concat();
+                    let begins = Barrier::new(2);
+                    std::thread::scope(|threads| {
+                        threads.spawn(|| {
+                            begins.wait();
+                            stop(control);
+                        });
+                        let mut maker = Maker {
+                            scope,
+                            control,
+                            shared_bytes: &SharedBytesById::default(),
+                            in_place: None,
+                            file: Some(&file),
+                        };
+                        begins.wait();
+                        let value = isotape_protocol::EncodedValue::at(&message, 0);
+                        let began = Instant::now();
+                        let array = value.read(&mut maker);
+                        let took = began.elapsed();
+                        let bytes = array.ok().map(|array| {
+                            let array = v8::Local::<v8::Uint8Array>::try_from(array).unwrap();
+                            let mut bytes = vec![0; LEN];
+                            assert_eq!(array.copy_contents(&mut bytes), LEN);
+                            bytes
+                        });
+                        (took, bytes)
+                    })
+                },
+            )
+        };
+        let (whole, bytes) = read(Box::new(|_| {}));
+        assert!(bytes.is_some_and(|bytes| bytes.iter().all(|&byte| byte == 1)));
+        for round in 0..ROUNDS {
+            writer.write_all_at(&vec![1; LEN], 0).unwrap();
+            let writer = writer.try_clone().unwrap();
+            let (_, bytes) = read(Box::new(move |control| {
+                let waited = Instant::now();
+                while waited.elapsed() < whole * round / ROUNDS {
+                    std::hint::spin_loop();
+                }
+                control.stop(Stop::Cancelled);
+                writer.write_all_at(&vec![2; LEN], 0).unwrap();
+            }));
+            // It was in time, or gets nothing. Which one is up to the machine.
+            let is_own = bytes.is_none_or(|bytes| bytes.iter().all(|&byte| byte == 1));
+            assert!(is_own, "round {round}: bytes of another run");
+        }
+    }
+
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
-    /// one has left: maybe no other comes.
+    /// one has left: maybe no other comes. The one who left the most is named, and not who brought the last bit.
     #[test]
     fn code_that_stays_wears_the_process_out() {
         if !is_alone("run::tests::code_that_stays_wears_the_process_out") {
             return;
         }
         let filled = on_a_thread(|_| {
+            let _account = malloc::Owner::enter(Arc::new(malloc::Account::of(7)));
             let _pages = pages::Owner::enter(Budget::new(0));
             pages::reserved_for_code(0x50 << 36, pages::MOST_CODE_LEFT);
         });
@@ -1117,7 +1250,7 @@ pub(crate) mod tests {
         // As much as may be left, and this one leaves nothing.
         assert_eq!(all_said("export default 1"), ["ended"]);
         let leaves_some = pages::tests::calls(1500);
-        assert_eq!(all_said(&leaves_some), ["ended", "worn out"]);
+        assert_eq!(all_said(&leaves_some), ["ended", "worn out by 7"]);
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
@@ -1214,6 +1347,44 @@ pub(crate) mod tests {
         false
     }
 
+    /// Where V8 reads near address 0 the thread is lost, and where it follows a pointer to nowhere the process ends.
+    /// The system reports both with the address 0 on x86.
+    #[test]
+    fn a_wild_pointer_is_no_null_pointer() {
+        const WILD: &str = "ISOTAPE_TEST_WILD";
+        let name = "run::tests::a_wild_pointer_is_no_null_pointer";
+        let Some(address) = std::env::var_os(WILD) else {
+            for (address, is_lost) in [("16", true), ("4702111234474983744", false)] {
+                let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(WILD, address)
+                    .output()
+                    .unwrap();
+                // A test that fails ends with a code.
+                let is_killed =
+                    std::os::unix::process::ExitStatusExt::signal(&ended.status).is_some();
+                assert_eq!(
+                    (ended.status.success(), is_killed),
+                    (is_lost, !is_lost),
+                    "{address}: {ended:?}"
+                );
+            }
+            return;
+        };
+        engine::start(engine::abort);
+        let address = address.to_str().unwrap().parse().unwrap();
+        let hears = on_a_thread(move |_| {
+            sys::lost_at_zero(|| {
+                let nothing: *const u64 = std::ptr::without_provenance(address);
+                // SAFETY: nothing is there, so by the rules of Rust this must not be. A volatile read is one load of the
+                // processor, and what the system does about that is the point. Nothing goes on after it on this thread.
+                std::hint::black_box(unsafe { nothing.read_volatile() });
+            });
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+        assert_eq!(hears.recv(), Ok("ended"));
+    }
+
     /// Runs `body` where a program would run. What is said of the run can be heard.
     pub(crate) fn on_a_thread(
         body: impl FnOnce(&Arc<Running>) + Send + 'static,
@@ -1290,14 +1461,14 @@ pub(crate) mod tests {
             assert_eq!(why, Lost::DidNotStop);
             self.said.send(Said::Leaving(self.name)).unwrap();
         }
-        fn worn_out(&self) {
+        fn worn_out(&self, _: u32) {
             panic!("nothing was left behind");
         }
         fn ended(&self, body: Vec<u8>) {
             let wall_ms = *body[body.len() - 16..].first_chunk().unwrap();
             _ = self.wall_ms.send(f64::from_le_bytes(wall_ms));
-            // Before the two times.
-            let said = match body[body.len() - 17] >> 1 {
+            // Before the three times.
+            let said = match body[body.len() - 25] >> 1 {
                 0 => Said::Ended,
                 _ => Said::Stays,
             };
@@ -1393,7 +1564,7 @@ pub(crate) mod tests {
             fn leaving(&self, _: Lost) {
                 self.0.send(Said::Leaving("takes")).unwrap();
             }
-            fn worn_out(&self) {}
+            fn worn_out(&self, _: u32) {}
             fn ended(&self, body: Vec<u8>) {
                 take(600 << 20);
                 self.0.send(Said::Ended("takes", body[0])).unwrap();
@@ -1665,7 +1836,8 @@ pub(crate) mod tests {
 
         let (hand_over, ours) = mpsc::channel();
         let hears = on_a_thread(move |running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
             let handle = isolate.isolate.thread_safe_handle();
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
@@ -1731,7 +1903,8 @@ pub(crate) mod tests {
             return;
         }
         let hears = on_a_thread(|running| {
-            let mut isolate = RunIsolate::new(&Program::new(""), running.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
             v8::scope!(let scope, &mut isolate.isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
@@ -1761,7 +1934,8 @@ pub(crate) mod tests {
         engine::start(engine::abort);
         let (running, _hears) = running();
         let program = Program::new("");
-        let mut isolate = RunIsolate::new(&program, running.clone());
+        let share = running.share().unwrap();
+        let mut isolate = RunIsolate::new(&program, running.clone(), share);
         let isolate = &mut isolate.isolate;
         {
             v8::scope!(let scope, isolate);

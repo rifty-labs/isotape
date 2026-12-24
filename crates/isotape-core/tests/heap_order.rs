@@ -6,6 +6,7 @@ mod common;
 
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use common::{Ended, Outcome};
 use isotape_core::{Limits, Lost, Outlet, Program, Run};
@@ -30,7 +31,7 @@ impl Outlet for Line {
     fn leaving(&self, _: Lost) {
         unreachable!("every program stops");
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("nothing was left behind");
     }
     fn ended(&self, body: Vec<u8>) {
@@ -80,6 +81,26 @@ fn a_run_does_not_take_the_heap_that_an_earlier_one_waits_for() {
     go_on.send(()).unwrap();
     large.recv().unwrap().assert_value("\"done\"");
     small.recv().unwrap().assert_value("\"done\"");
+}
+
+/// Else nobody could tell why it took so long: its own time does not begin before.
+#[test]
+fn a_run_says_how_long_it_waited_for_heap() {
+    let _alone = alone();
+    let go_on = ended_with_its_heap();
+    let (_, waits) = begin(2048, None);
+    let (cancelled, never_begins) = begin(1000, None);
+    let accepted = Instant::now();
+    for _ in 0..200_000 {
+        thread::yield_now();
+    }
+    let at_least = accepted.elapsed().as_secs_f64() * 1000.0;
+    cancelled.cancel();
+    go_on.send(()).unwrap();
+    for run in [waits, never_begins] {
+        let ended = run.recv().unwrap();
+        assert!(ended.waited_ms >= at_least, "{ended:?}, not {at_least}");
+    }
 }
 
 /// And the run behind it takes its place.

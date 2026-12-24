@@ -25,6 +25,7 @@ mod tag {
     pub const ARRAY: u8 = 10;
     pub const OBJECT: u8 = 11;
     pub const SHARED_BYTES: u8 = 12;
+    pub const BYTES_IN_FILE: u8 = 13;
 }
 
 /// What a value takes in the service's memory, roughly and never much less: the unit of
@@ -451,8 +452,8 @@ impl<S: Source> Encoder<'_, S> {
 }
 
 /// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing and left no call
-/// unsent: two lengths, a flag and two times.
-const ENDED_TAIL: usize = 1 + 1 + 1 + 16;
+/// unsent: two lengths, a flag and three times.
+const ENDED_TAIL: usize = 1 + 1 + 1 + 24;
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> Vec<u16> {
@@ -506,6 +507,9 @@ pub trait Sink {
     fn bytes(&mut self, value: &[u8]) -> Result<Self::Value, Self::Error>;
     /// The `Uint8Array` over the shared bytes with this id. An id nobody sent is an error.
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, Self::Error>;
+    /// A new `Uint8Array` with a copy of the `length` bytes at `at` of the file. `at` is a multiple of 8, and there are at
+    /// least [`ALIGNED_FROM`]. Whether the file is so long the reader does not know: a place outside is an error.
+    fn bytes_in_file(&mut self, at: u32, length: u32) -> Result<Self::Value, Self::Error>;
 
     /// An array of `elements`: all of them, or the error that came instead of one. After a value for
     /// some of them the rest would be read as something else, so [`EncodedValue::read`] panics.
@@ -695,6 +699,10 @@ fn read<S: Sink>(
         }
         tag::BYTES => sink.bytes(reader.bytes()?),
         tag::SHARED_BYTES => sink.shared_bytes(reader.varint()?),
+        tag::BYTES_IN_FILE => {
+            let (at, length) = reader.bytes_in_file()?;
+            sink.bytes_in_file(at, length)
+        }
         tag::ARRAY => {
             if depth == MAX_DEPTH {
                 return Err(Violation::TooDeep.into());

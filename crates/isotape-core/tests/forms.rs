@@ -101,7 +101,7 @@ impl Outlet for MadeAtTheEnd {
     fn leaving(&self, _: Lost) {
         panic!("the program stops");
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("the program leaves next to nothing");
     }
     fn ended(&self, _: Vec<u8>) {
@@ -315,7 +315,7 @@ impl<F: FnOnce() + Send + 'static> Outlet for Then<F> {
     fn leaving(&self, _: Lost) {
         panic!("the program stops");
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         panic!("the program leaves next to nothing");
     }
     fn ended(&self, body: Vec<u8>) {
@@ -328,11 +328,11 @@ impl<F: FnOnce() + Send + 'static> Outlet for Then<F> {
     }
 }
 
-/// All that one tenant can cost another by forms: a run that finds no room on the heap waits until those of one run
-/// are made. `docs/api.md` says so under Placement.
+/// All that one tenant can cost another by forms is one that is being made already. `docs/api.md` says so under
+/// Placement.
 #[test]
 #[cfg(feature = "ptrcomp")]
-fn a_neighbour_without_room_waits_for_the_forms_of_one_run() {
+fn no_form_is_made_while_a_neighbour_waits_for_the_heap() {
     let _alone = alone();
     let of = |tenant, heap_mib: usize, code: &KeptText| {
         let limits = Limits {
@@ -359,16 +359,18 @@ fn a_neighbour_without_room_waits_for_the_forms_of_one_run() {
     };
     let outlet = Then(sender, Mutex::new(Some(then)));
     let run = isotape_core::start(first(), outlet).unwrap();
-    // There is no room for it before the isolate of the other is gone, and with it the work on the forms.
+    // There is no room for it before the isolate of the other is gone.
     let neighbour = neighbour.recv().unwrap();
     neighbour.end().assert_value("2");
-    assert_eq!(counts().forms_made, before + 2);
+    assert_eq!(counts().forms_made, before);
     neighbour.gone();
     assert!(end.recv().is_ok());
     drop(run);
-    // They are there now. Nobody waits for them again.
-    common::try_run(first()).unwrap();
-    assert_eq!(counts().forms_made, before + 2);
+    // Nobody waits now, so the next run makes them. And the one after it none.
+    for _ in 0..2 {
+        common::try_run(first()).unwrap();
+        assert_eq!(counts().forms_made, before + 2);
+    }
 }
 
 /// Modules can share what makes their forms large, so the bound of the heap does not hold for all of them together.

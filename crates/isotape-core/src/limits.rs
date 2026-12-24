@@ -38,8 +38,15 @@ pub struct Limits {
     /// [`array_buffer_bytes`](Self::array_buffer_bytes) is nearly reached, so a program that holds
     /// little may still take all of both.
     ///
-    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and lets a single
-    /// string or array that is larger than the whole limit through once, up to 1 GiB.
+    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program. One large string or array needs
+    /// its whole size at once, and what grows, such as a `Map`, the old size and the new one together. A
+    /// program that passes the limit and the cushion with one is stopped too. The object itself is still made, up
+    /// to 1 GiB, if no other program needs the room. Otherwise the program is lost: see
+    /// [`Outlet::leaving`](crate::Outlet::leaving).
+    ///
+    /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
+    /// 128 KiB has steps to itself. So a program can take up to twice its limit of them. It is stopped for that if
+    /// the other programs need the rest, and until it ends, new ones may wait.
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules

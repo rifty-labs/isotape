@@ -48,6 +48,7 @@ pub struct Ended {
     pub stays: bool,
     /// `None` if its thread is not back: nobody can count them then.
     pub calls_not_sent: Option<u32>,
+    pub waited_ms: f64,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -99,6 +100,7 @@ impl Ended {
             stderr,
             truncated: flags & 1 != 0,
             stays,
+            waited_ms: reader.f64(),
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
             calls_not_sent: match flags & 4 {
@@ -259,6 +261,19 @@ pub fn string(text: &str) -> Model {
     Model::String(model::units(text))
 }
 
+/// An array of long bytes that are in the file, each as where it begins and how long it is.
+pub fn put_places(body: &mut Vec<u8>, places: &[(u32, u32)]) {
+    body.extend([10, places.len() as u8]);
+    for &(at, len) in places {
+        body.push(13);
+        body.extend(at.to_le_bytes());
+        body.extend(len.to_le_bytes());
+        while body.len() % 8 != len as usize % 8 {
+            body.push(0);
+        }
+    }
+}
+
 pub fn input(value: &Model) -> Input {
     let message = model::encode(value, u32::MAX).unwrap();
     Input::in_message(&Arc::new(message), 0)
@@ -299,7 +314,7 @@ impl Outlet for Service {
         eprintln!("a program did not stop");
         std::process::abort();
     }
-    fn worn_out(&self) {}
+    fn worn_out(&self, _: u32) {}
     fn ended(&self, body: Vec<u8>) {
         self.0.send(Said::Ended(Ended::read(&body))).unwrap();
     }
@@ -349,7 +364,7 @@ impl Outlet for Quiet {
         eprintln!("a program did not stop; such tests need a process of their own");
         std::process::abort();
     }
-    fn worn_out(&self) {
+    fn worn_out(&self, _: u32) {
         eprintln!("programs left too much behind; such tests need a process of their own");
         std::process::abort();
     }
