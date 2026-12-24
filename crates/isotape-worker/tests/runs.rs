@@ -106,6 +106,7 @@ fn an_argument_that_cannot_cross_rejects_the_call_and_nothing_is_sent() {
     ended.assert_value(&format!(
         r#"[{refused},{refused},{refused},{refused},{refused},{refused},"RangeError VALUE_TOO_LARGE"]"#
     ));
+    assert_eq!(ended.calls_not_sent, Some(0), "refused, and not waiting");
 }
 
 #[test]
@@ -146,6 +147,7 @@ fn calls_over_the_limit_wait_and_keep_their_order_and_their_arguments() {
     let all: Vec<String> = (0..50).map(|i| i.to_string()).collect();
     let ended = service.end_of(run);
     ended.assert_value(&format!("{:?}", all.join(",")));
+    assert_eq!(ended.calls_not_sent, Some(0), "all that waited were sent");
 }
 
 /// Small calls go out together and large ones alone. Together the small ones are more than one frame.
@@ -405,6 +407,7 @@ fn no_more_calls_go_out_than_the_limits_allow() {
         };
         assert_eq!(id, run);
         ended.assert_value("undefined");
+        assert_eq!(ended.calls_not_sent, Some(4 - sent));
     }
 }
 
@@ -431,6 +434,7 @@ fn a_stopped_program_calls_nothing_more() {
         panic!("a call after the stop");
     };
     ended.assert_limit("cpu");
+    assert_eq!(ended.calls_not_sent, Some(2));
     assert_next_works(service);
 }
 
