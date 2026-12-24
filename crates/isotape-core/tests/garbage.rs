@@ -191,5 +191,5 @@ fn a_tenant_that_keeps_the_process_full_does_not_make_a_neighbour_collect_again(
         assert!(collected() > before);
         honest.go(call);
     }
-    honest.assert_ends_with("[true, false, 400]");
+    honest.assert_ends_with("[true,false,400]");
 }
