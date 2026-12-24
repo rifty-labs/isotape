@@ -698,7 +698,7 @@ scenes! {
     /// anybody can tell it what to do then. That costs the run and not the process.
     fn a_state_that_finds_no_place_costs_one_run() {
         let state = state_of("globalThis.text = 'ab'.repeat(240 << 20); text.indexOf('c')");
-        // At first 3240 MiB, then 405 of the 856 left. So 480 in one piece are nowhere.
+        // At first 3240 MiB, then 540 of the 856 left. So 480 in one piece are nowhere.
         let holes = "const pins = []; let all = [];
             const fill = (count, size) => {
                 for (let i = 0; i < count; i++) {
@@ -707,7 +707,7 @@ scenes! {
                 }
             };
             fill(720, 1 << 17); await host.go();
-            all = []; fill(30, 1 << 19); await host.go();
+            all = []; fill(40, 1 << 19); await host.go();
             return pins.length";
         let neighbour = Actor::start(16 * MIB, "await host.go(); return 'still here'");
         let call = neighbour.waits().unwrap();
@@ -723,7 +723,7 @@ scenes! {
         assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), lost });
         for (program, call) in programs.iter().zip(calls) {
             program.go(call);
-            assert_eq!(program.end(), ended("750"));
+            assert_eq!(program.end(), ended("760"));
         }
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("\"still here\""));
