@@ -987,14 +987,20 @@ scenes! {
     /// Each of those that wait is charged for more than it has opened, so the sum of what is nobody's is too small.
     fn programs_that_wait_do_not_hide_the_pages_of_another() {
         isotape_core::look_after_kept_pages_every(Duration::MAX);
-        let waiting: Vec<_> = (0..7).map(|_| Actor::of(program(16 * MIB, "await host.go()").tenant(2))).collect();
-        for program in &waiting {
-            program.waits().unwrap();
-        }
+        // One after another: one that begins while the next is waiting for its share is counted, and then charged for what
+        // it has. So many that they are charged for more than all has open here, whatever `large` leaves.
+        let _waiting: Vec<_> = (0..12)
+            .map(|_| {
+                let program = Actor::of(program(16 * MIB, "await host.go()").tenant(2));
+                program.waits().unwrap();
+                program
+            })
+            .collect();
         let large = Actor::start(128 * MIB, "const all = []; for (let i = 0; i < 6000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
         assert_eq!(large.end(), ended("6000"));
         large.gone();
-        assert!(isotape_core::heap_sums().1 < 16 * MIB && isotape_core::heap_range().1 > 48 * MIB);
+        assert_eq!(isotape_core::heap_sums().1, 0, "bytes that are seen to be nobody's");
+        assert!(isotape_core::heap_range().1 > 48 * MIB, "{} MiB open", isotape_core::heap_range().1 / MIB);
         assert!(isotape_core::is_looking_after_kept_pages());
     }
 
