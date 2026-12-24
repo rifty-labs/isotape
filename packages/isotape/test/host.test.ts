@@ -1,10 +1,14 @@
 /** Host functions and results, with the real worker. */
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { inspect } from "node:util";
 import { ErrorForGuest, type HostContext, type RunResult } from "isotape";
 import { priceOrder } from "../examples/customer-functions.ts";
+import { FrameReader } from "../src/protocol/frame.ts";
+import { Session } from "../src/protocol/index.ts";
+import { Kind } from "../src/protocol/messages.ts";
+import { watchSteps } from "./holds.ts";
 import { open } from "./open.ts";
 
 const time = { timeout: 30_000 };
@@ -196,6 +200,83 @@ test("what a function does after the end of the run goes nowhere", time, async (
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(result.hostErrors, []);
   assert.equal(value(await run("a", { input: 2 })), 2);
+});
+
+/** As a busy service does, it reads what a run has sent only when the end of the run is there: all in one piece. */
+function readLate(t: TestContext): void {
+  const { receive } = Session.prototype;
+  const kept = new WeakMap<Session, { reader: FrameReader; chunks: Buffer[] }>();
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+    const { reader, chunks } = kept.get(this) ?? { reader: new FrameReader(), chunks: [] };
+    kept.set(this, { reader, chunks });
+    chunks.push(chunk);
+    let hasEnded = false;
+    reader.receive(chunk, () => Infinity, (kind) => void (hasEnded ||= kind === Kind.ended));
+    if (hasEnded) receive.call(this, Buffer.concat(chunks.splice(0)), ...rest);
+  });
+}
+
+const LOGS = "export default (count, host) => { for (let i = 1; i <= count; i++) host.log(i); return 'done'; }";
+
+test("calls nobody awaits start in order before the run settles, also if they come with its end", time, async (t) => {
+  const { run } = open(t);
+  const seen = watchSteps(t);
+  for (const late of [false, true]) {
+    if (late) readLate(t);
+    for (const [code, status] of [[LOGS, "ok"], [LOGS.replace("return 'done'", "throw 1"), "error"]] as const) {
+      const started: unknown[] = [];
+      const signals: AbortSignal[] = [];
+      const log = (i: unknown, { signal }: HostContext) => {
+        assert.equal(signal.aborted, false);
+        started.push(i);
+        signals.push(signal);
+        return new Promise(() => {});
+      };
+      const result = await run("a", { code, input: 5, host: { log } });
+      assert.equal(result.status, status);
+      assert.deepEqual(started, [1, 2, 3, 4, 5]);
+      assert.ok(signals.every(({ aborted }) => aborted));
+    }
+  }
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("of the calls nobody awaits, those over `hostCalls` or `valueBytes` end with the program", time, async (t) => {
+  const { run } = open(t);
+  readLate(t);
+  const started: unknown[] = [];
+  const host = { log: (i: unknown) => void started.push(typeof i === "string" ? i.length : i) };
+  assert.equal(value(await run("a", { code: LOGS, input: 5, host, limits: { hostCalls: 2 } })), "done");
+  assert.deepEqual(started.splice(0), [1, 2]);
+  const code = LOGS.replace("host.log(i)", "host.log('x'.repeat(600))");
+  assert.equal(value(await run("a", { code, input: 5, host, limits: { valueBytes: 1024 } })), "done");
+  assert.deepEqual(started, [600]);
+});
+
+test("a function that comes with the end may throw, cancel its run, start one or close: the end stands", time, async (t) => {
+  const seen = watchSteps(t);
+  readLate(t);
+  for (const does of ["throw", "cancel", "run", "close", "close and cancel"]) {
+    const { isotape, run } = open(t);
+    const controller = new AbortController();
+    const started: unknown[] = [];
+    let other: Promise<RunResult> | undefined;
+    let closed: Promise<void> | undefined;
+    const log = (i: unknown) => {
+      started.push(i);
+      if (i !== 2) return;
+      if (does === "throw") throw new Error("at the end");
+      if (does === "cancel") controller.abort();
+      if (does === "run") other = run("a", { input: 7 });
+      if (does.startsWith("close")) closed = isotape.close({ cancelRuns: does !== "close" });
+    };
+    const result = await run("a", { code: LOGS, input: 3, host: { log }, signal: controller.signal });
+    assert.equal(value(result), "done", does);
+    assert.deepEqual([started, result.hostErrors], [[1, 2, 3], []], does);
+    if (other !== undefined) assert.equal(value(await other), 7);
+    await closed;
+  }
+  assert.deepEqual(seen.wrong, []);
 });
 
 test("a function runs in the `AsyncLocalStorage` of the `run` that is calling it", time, async (t) => {

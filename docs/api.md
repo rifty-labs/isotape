@@ -199,10 +199,14 @@ await isotape.close();
   paths, no lookup rules and no request to your service while the program runs. A name that is not
   there fails: `import` ends the run with status `'error'`, `import()` rejects.
 - **Every run evaluates the module again.** Nothing at its top level survives from an earlier run.
-- **The run ends when the result is there.** Timers and promises still pending are dropped. A host
-  call nobody awaited may have started in your service or not, and its answer is dropped. Of several made right
-  before the end, usually only the first starts. So a program awaits every call that matters, also one that only
-  writes a log.
+- **The run ends when the result is there.** Timers and promises still pending are dropped, but not the
+  [host calls](#host-functions) nobody awaited: your service starts them in their order before the promise of `run`
+  settles. It does not wait for them, and what they return or throw goes nowhere.
+  - Only calls that were in flight. At most `hostCalls` are at once, with arguments of at most `valueBytes`
+    together. Those that still waited for room end with the program, and nothing says so. A program that makes more
+    calls and needs all of them awaits them.
+  - Only if the program came to its own end, with a result or an error. If a limit, a cancel or a crash ended it, each
+    of these calls may have started or not.
 - **A promise nothing can settle** ends the run at once with status `'error'` and says so: no timer,
   host call or work of V8's own (compiling WebAssembly, `Atomics.waitAsync` with a timeout) is pending.
   It does not wait for the wall limit.
@@ -543,6 +547,9 @@ const result = await isotape.run({
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
   learns.
+- **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
+  not if a function throws at once, cancels the run or closes the `Isotape`. A program gets at most `hostCalls`
+  functions started this way, one after the other on your event loop, as at any time before.
 - Calls start in the order the program made them. They may finish in any order.
 - **Small calls made together are sent together.** The first is sent at once, the others when the program next
   waits or ends. If it goes on computing instead, they are sent about a millisecond later. An argument of more than
