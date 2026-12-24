@@ -1,8 +1,8 @@
 import type { Socket } from "node:net";
-import { NOTE_KEPT, NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
+import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
-import { type FromWorker, ProtocolError, Session } from "./protocol/index.ts";
+import { type FromWorker, MAX_ERROR_TEXT, ProtocolError, Session } from "./protocol/index.ts";
 import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
 
 /** How long a worker may take to be ready. */
@@ -271,8 +271,8 @@ export class Child implements Asker {
     if (this.#unavailable?.what === "sandbox") {
       return new IsotapeError(
         "ISOTAPE_SANDBOX_UNAVAILABLE",
-        // Whole: what to do comes last in it, and is not the same on every system.
-        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, NOTE_KEPT)}.`,
+        // As long as a worker makes it: what to do comes last in it, and is not the same on every system.
+        `isotape runs no program without its sandbox. The ${this.#unavailable.by} said: ${printable(this.#unavailable.message, MAX_ERROR_TEXT)}.`,
       );
     }
     const why = this.#unavailable === undefined ? reason : printable(this.#unavailable.message);

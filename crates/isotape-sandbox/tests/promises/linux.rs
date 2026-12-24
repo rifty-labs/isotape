@@ -1580,6 +1580,8 @@ fn started(_: &[String]) {
     let key = 0x7fff_fff1_u64;
     // The arguments would end in another error, if the call went through, or change nothing. So those are not here by
     // which root changes the machine itself, such as its clock: with some of them no argument is sure to be harmless.
+    // Without the filter, `mount`, `move_mount`, `fsopen`, `fsmount`, `fspick`, `setgroups` and a few more would give
+    // the same error to anybody but root. So only a run as root shows that it is the filter that refuses them.
     let refused = [
         (libc::SYS_socket, [1, 1, 0, 0, 0, 0]),
         (libc::SYS_socket, [2, 1, 0, 0, 0, 0]),
@@ -1593,6 +1595,8 @@ fn started(_: &[String]) {
         (libc::SYS_accept, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_accept4, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_io_uring_setup, [1, 0, 0, 0, 0, 0]),
+        (libc::SYS_io_uring_enter, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_io_uring_register, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_creat, [0; 6]),
         (libc::SYS_truncate, [0; 6]),
         (libc::SYS_rename, [0; 6]),
@@ -1680,6 +1684,7 @@ fn started(_: &[String]) {
         (libc::SYS_add_key, [0; 6]),
         (libc::SYS_request_key, [0; 6]),
         (libc::SYS_keyctl, [none, 0, 0, 0, 0, 0]),
+        (libc::SYS_userfaultfd, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_bpf, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_quotactl, [none, 0, 0, 0, 0, 0]),
         (libc::SYS_quotactl_fd, [none, 0, 0, 0, 0, 0]),

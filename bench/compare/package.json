@@ -1,0 +1,18 @@
+{
+  "name": "isotape-compare",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "isolated-vm": "7.0.3",
+    "quickjs-wasi": "3.10.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2"
+  }
+}

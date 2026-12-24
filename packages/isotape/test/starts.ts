@@ -1,11 +1,14 @@
+import type { Socket } from "node:net";
 import type { TestContext } from "node:test";
 import { type Asked, type Asker, Starter } from "../src/starter.ts";
-import { signalIfThere, until, workers } from "./processes.ts";
+import { isKnown, signalIfThere, until, workers } from "./processes.ts";
 
 /** A worker the service has asked for. */
 export class Start {
   /** Undefined until the starter has said it. */
   asked: Asked | undefined;
+  /** What the service writes to. */
+  stdin: Socket | undefined;
   /** How often the service gave the order to kill it. */
   kills = 0;
   /** How many of its three pipes have come. */
@@ -37,6 +40,7 @@ Starter.prototype.start = function (whom, asker) {
   const heard: Asker = {
     piped: (name, pipe) => {
       seen.pipes++;
+      if (name === "stdin") seen.stdin = pipe;
       asker.piped(name, pipe);
     },
     ended: (code, signal, why, isUnasked) => {
@@ -78,6 +82,14 @@ export function watchStarts(t: TestContext, then: (start: Start) => void = () =>
     }),
   );
   return all;
+}
+
+/**
+ * How many of them are asked for or still known to the system. Ask at each start, in `then` of `watchStarts`: one that has
+ * to end first may be gone a moment later. `workers` would take longer than that on macOS.
+ */
+export function living(starts: readonly Start[]): number {
+  return starts.filter(({ pid, hasEnded }) => (pid === undefined ? !hasEnded : isKnown(pid))).length;
 }
 
 /**

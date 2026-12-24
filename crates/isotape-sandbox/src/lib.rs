@@ -280,10 +280,13 @@ pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
 /// code, so this is a second wall behind careful reading of its orders. An error is now the answer to
 ///
 /// - the calls that make or connect a socket, but for pairs connected to each other, and of those none for datagrams;
+/// - those for an io_uring: through its memory the system would take orders for what is refused here;
 /// - opening a file for writing, and the calls that make, change, move or remove one by its name;
 /// - the calls that trace another process, read or write its memory, take its descriptors or change its limits, and
 ///   those that send it a signal, but for SIGKILL and SIGABRT;
-/// - the calls for shared memory, semaphores and message queues with a key or a name;
+/// - the calls for shared memory, semaphores and message queues with a key, and for message queues with a name. Shared
+///   memory with a name is a file, which it can open for reading if it is there;
+/// - the calls for the keys that the kernel keeps for a user, and `userfaultfd`;
 /// - the calls for mounting, other namespaces and other users;
 /// - those by which root loads code into the kernel or starts another one, restarts the machine, or changes its clock, its
 ///   name, its log, swap, accounting, quotas and access to devices by port.
