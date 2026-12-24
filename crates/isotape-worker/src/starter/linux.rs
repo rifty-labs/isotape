@@ -46,9 +46,11 @@ fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
         return Err(io::Error::other("its memory is in a group of cgroups v1"));
     }
     match groups(own, root).last() {
+        // Nobody has mounted groups on this machine, so nobody has a limit. The kernel shows none before that.
+        None => Ok(()),
         // Every group has this file, also one without a limit.
         Some(group) if group.join("cgroup.controllers").exists() => Ok(()),
-        _ => Err(io::Error::other(format!(
+        Some(_) => Err(io::Error::other(format!(
             "its group of cgroups v2 is not in {}",
             root.display()
         ))),
@@ -360,10 +362,10 @@ mod tests {
                 Err("its memory is in a group of cgroups v1".into())
             );
         }
-        for own in ["0::/elsewhere\n", "1:cpu:/x\n"] {
-            assert!(why(own).unwrap_err().contains("is not in"), "{own}");
+        assert!(why("0::/elsewhere\n").unwrap_err().contains("is not in"));
+        for own in ["", "1:cpu:/memory\n", "1:cpu:/memory\n0::/\n"] {
+            assert_eq!(why(own), Ok(()), "{own}");
         }
-        assert_eq!(why("1:cpu:/memory\n0::/\n"), Ok(()));
         fs::remove_dir_all(root).unwrap();
     }
 
