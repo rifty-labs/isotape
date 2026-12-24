@@ -12,6 +12,12 @@ cd "$(dirname "$0")"
 # The oldest Node that packages/isotape/package.json allows, on Debian 12.
 DEBIAN=node:24.14.1-bookworm-slim@sha256:b506e7321f176aae77317f99d67a24b272c1f09f1d10f1761f2773447d8da26c
 ALPINE=node:24.14.1-alpine@sha256:8510330d3eb72c804231a834b1a8ebb55cb3796c3e4431297a24d246b8add4d5
+# Nodes that are too old. The first has the fewest functions: the package must not need more only to load.
+OLD_NODES=(
+  node:16.20.2-bookworm-slim@sha256:89061680359f5d9103d24f0066e2c96a8018c24d5c4fe8eb8d59d16dd4ab64ba
+  node:20.20.2-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
+  node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
+)
 # The oldest glibc, 2.28, and a new one.
 OLD=almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
 NEW=fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
@@ -31,6 +37,21 @@ try() {
   # On two processors: with many, the C library is through with its questions before the sandbox closes.
   docker run --rm --init --network none --cpuset-cpus 0,1 ${LIMITS:-} -v "$packages:/packages:ro" -v "$PWD:/clean:ro" "$@" "$image" \
     node --test --test-reporter=spec "/clean/$test.test.ts"
+}
+
+# The program of each older Node, by its version, in a folder for the container.
+old_node() {
+  local image version container
+  nodes=$(mktemp -d)
+  trap 'rm -rf "$nodes"' EXIT # A row runs in a shell of its own.
+  chmod a+rx "$nodes"
+  for image in "${OLD_NODES[@]}"; do
+    version=${image#node:}
+    container=$(docker create "$image")
+    docker cp --quiet "$container:/usr/local/bin/node" "$nodes/${version%%-*}"
+    docker rm "$container" > /dev/null
+  done
+  try "$DEBIAN" "$DEBIAN" old-node -v "$nodes:/old-nodes:ro"
 }
 
 # The same on Linux 4.18, in a virtual machine. Needs /dev/kvm.
@@ -58,13 +79,14 @@ row() {
     old-glibc) try "$OLD" "$DEBIAN" installs -e ONLY=npm ;;
     new-glibc) try "$NEW" "$DEBIAN" installs -e ONLY=npm ;;
     old-kernel) old_kernel ;;
+    old-node) old_node ;;
     hardened) try "$DEBIAN" "$DEBIAN" sandbox --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:exec ;;
     no-seccomp) try "$DEBIAN" "$DEBIAN" sandbox -e SECCOMP=refused --security-opt "seccomp=$PWD/no-seccomp.json" ;;
     *) echo "There is no row $1." >&2; return 64 ;;
   esac
 }
 
-[ $# -gt 0 ] || set -- installs refuses musl old-glibc new-glibc old-kernel hardened no-seccomp
+[ $# -gt 0 ] || set -- installs refuses musl old-glibc new-glibc old-kernel old-node hardened no-seccomp
 # All at once: they wait for the disk more than for a processor.
 declare -A running
 for name in "$@"; do
