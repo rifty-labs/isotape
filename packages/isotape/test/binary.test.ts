@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { installed, workerBinary } from "../src/binary.ts";
 
-const root = mkdtempSync(join(tmpdir(), "isotape-binary-"));
+// The real path: on macOS the folder for such files is reached by a link.
+const root = realpathSync(mkdtempSync(join(tmpdir(), "isotape-binary-")));
 after(() => rmSync(root, { recursive: true }));
 
 const worker = { name: "@isotape/some-system", system: "some-system" };
