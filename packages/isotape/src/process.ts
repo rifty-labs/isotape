@@ -21,6 +21,11 @@ const TEXT_OVERHEAD = 4096;
 export const SEND_MS = 30_000;
 /** The worker itself ends a run that ignores its limit, after one second. This is for a worker that does not. */
 export const LATE_MS = 10_000;
+/**
+ * From the end of a program whose thread goes on to that of its process, whatever that says. A worker takes 4 seconds at
+ * most to say that it is leaving, and has `LATE_MS` then.
+ */
+const STAYS_MS = 15_000;
 
 /**
  * What a process knows of a tenant, for as long as it has a text or a run there. So the store and the places bound how
@@ -294,9 +299,9 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#awake = true;
   }
 
-  /** The service may end while this process waits for work. */
+  /** The service may end while this process waits for work. Not before all threads are back: a run may wait for that. */
   sleep(): void {
-    if (!this.#awake || this.isLeaving) return;
+    if (!this.#awake || this.isLeaving || this.#staying.size > 0) return;
     this.#child.keepsService(false);
     this.#awake = false;
   }
@@ -347,10 +352,9 @@ export class WorkerProcess implements ChildOwner, Place {
     }
     // Also for a run that has ended and whose answers it does not take: that one still has its place.
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
-    // If it is leaving, it may go on for longer than this, and has an end above.
-    if (this.#leavingSince === Infinity) {
-      for (const { since } of this.#staying.values()) if (now - since > LATE_MS) return "A program in it did not stop.";
-    }
+    // If it is leaving, those beside such a program have their 10 seconds from then.
+    const most = this.#leavingSince === Infinity ? LATE_MS : STAYS_MS;
+    for (const { since } of this.#staying.values()) if (now - since > most) return "A program in it did not stop.";
     return undefined;
   }
 
@@ -530,6 +534,7 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#staying.delete(id);
     // Else the run still has its place, and gives up all with that.
     if (!this.#runs.has(id)) this.#owner.back(tenant);
+    if (this.idle) this.sleep();
   }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {

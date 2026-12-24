@@ -152,10 +152,24 @@ const attacks: Record<string, () => void> = {
       setTimeout(ended, 20, run, Uint8Array.of(3));
     });
   },
-  /** Is worn out, and goes on with its run. A cancelled one makes it leave. */
+  /** Its first program reaches a limit and is back a little later. The others end well. */
+  "is late": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run > 1) return ended(run, ok);
+      ended(run, Uint8Array.of(2, 1), true);
+      setTimeout(() => send(Kind.back, run), 500);
+    });
+  },
+  /** Is worn out, and goes on with its runs. A cancelled one makes it leave. */
   "worn out": () => {
     send(Kind.hello, 0, writeHello);
-    onStart(() => send(Kind.wornOut, 0));
+    let told = false;
+    onStart(() => {
+      // Twice would break the protocol.
+      if (!told) send(Kind.wornOut, 0);
+      told = true;
+    });
     on(Kind.cancel, () => send(Kind.leaving, 0));
   },
   /** Is worn out once its run is gone. */

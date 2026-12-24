@@ -192,7 +192,8 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     await sleep(50);
     if (wrong.length > 0) return;
     if (!isDeepStrictEqual(before, [open, counts.calls, pool.state.processes.size])) continue;
-    const isDone = ({ idle, isReady, state }: WorkerProcess) => idle && isReady && !state.wasEnded;
+    // One with a program that did not stop has an end too: until then that program has a place of its tenant.
+    const isDone = ({ idle, isReady, state }: WorkerProcess) => idle && isReady && !state.wasEnded && state.staying.size === 0;
     if (open > 0 && [...pool.state.processes].every(isDone)) throw new Error(`${open} runs do not end, and no process has them`);
     const later = performance.now() + 60_000;
     for (const process of [...pool.state.processes]) {

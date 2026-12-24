@@ -110,7 +110,7 @@ export interface IsotapeOptions {
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
   |---|---|---|---|
-  | nobody | 1 | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+  | nobody | 1, and those that are [worn out](#placement) until their runs have ended | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
   | one tenant | up to 9 | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
@@ -134,11 +134,12 @@ export interface IsotapeOptions {
   wait too; only one that has just been started still takes runs until it is ready.
   **`maxProcesses` counts the processes that take runs.** One that takes no more, because of a
   [program that does not stop](#limits) or because it is [worn out](#placement), goes on with the runs it has, and
-  the next run gets a new process at once: nobody waits for the old one, whoever's it is. A run that
+  the next run gets a new process at once: nobody waits for the old one, whoever's it is. If it has no run left, its place
+  is free as soon as the system has ended it. A run that
   [was handed back twice](#placement) gets a process that takes no other run, and that does not count either. All
-  processes together are at most the larger of `maxProcesses` and `maxRuns + 1`. If that many exist, and only then, a
-  tenant with such old processes can take the places of idle processes of others, whose next run then pays for a start.
-  With the default options that takes 64 processes.
+  processes together are at most the larger of `maxProcesses` and `maxRuns + 1`. If that many exist, a run that needs a
+  new one takes the place of an idle one too, however few of them still take runs. So a tenant with many old processes
+  can take the places of idle processes of others, whose next run then pays for a start.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
@@ -530,7 +531,8 @@ Whole numbers:
   you. It takes none from other tenants. The place is free as soon as the thread is back, or else when the process has
   ended: at once if no other run is in it, or else with the last of them, after 14 seconds at most. With
   `maxRunsPerTenant: 1` the next run of this tenant waits for that. In `'shared-process'` the others in the process can be
-  those of other tenants, and it waits for 10 seconds at most, however long theirs may go on.
+  those of other tenants, and it waits for 10 seconds at most, however long theirs may go on. Only a program that has
+  broken out of V8 and owns the process can make that 15, there also for a tenant that has done nothing.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
   taken that down. All this is never in `wallMs`, and in `waitedMs` only if the run went back to the queue. With
@@ -925,6 +927,10 @@ next `input`.
 - **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
+  How long a run waits for a process: with `maxProcesses` above `maxRuns`, as by default, not at all, but for the start.
+  Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of
+  it in line. Each time that takes at most the `wallMs` of the runs in it, and about 12 seconds more if the process does not end them, or 42
+  if it does not even read them. A tenant can bring that about at each of its turns, so where strangers share few processes, keep `wallMs` short.
 - `'shared-process'` suits programs you would also run side by side in one process of your own: your
   own team's rules, or one customer per service instance.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
@@ -970,7 +976,8 @@ next `input`.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.
 - The starter starts one worker after another. So the first process of a tenant may wait until those of others have
-  started that were asked for earlier: at most `maxProcesses` for their runs, and as many for setups. That is the time
+  started that were asked for earlier: at most the larger of `maxProcesses` and `maxRuns + 1` for their runs, of these no more
+  than `maxRunsPerTenant` for one tenant, and `maxProcesses` for setups. That is the time
   the system needs to start so many programs. What runs in them, and how long, is no part of it. The order to end a
   process waits in the same line. If one of these orders is not answered within 30 seconds, isotape ends the starter, and with
   it the workers of all tenants, with the same exception on macOS.
