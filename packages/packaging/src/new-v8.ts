@@ -4,6 +4,7 @@
 //   node src/new-v8.ts standstill  # The V8 in the newest crate and since when it is there, if that is long ago.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { REPOSITORY } from "./version.ts";
 
 interface Release {
@@ -58,7 +59,8 @@ export function versionInLock(lock = readFileSync(join(REPOSITORY, "Cargo.lock")
 }
 
 async function ask(path: string): Promise<Response> {
-  // crates.io wants a name of who asks.
+  await setTimeout(1000); // crates.io allows one request a second.
+  // And it wants a name of who asks.
   const answer = await fetch(`https://crates.io/api/v1/crates/v8${path}`, { headers: { "user-agent": "v8-crate-watch" } });
   if (!answer.ok) throw new Error(`crates.io answered ${answer.status} for v8${path}`);
   return answer;

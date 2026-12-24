@@ -53,14 +53,16 @@ can use a V8 that we have built. There are three places to take the fix from:
 Then:
 
 1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit, and in our `Cargo.toml` a
-   `[patch.crates-io]` that points to it. The notices, the list of what is in the worker and its number of V8 are read from
-   the sources of the crate, so another archive alone would make them wrong.
+   `[patch.crates-io]` that points to it. The notices and the list of what is in the worker, with the number of V8 in it, are
+   made from the sources of the crate, so another archive alone would make them wrong.
 2. `V8_FROM_SOURCE=1` builds V8 there, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
    it needs is under "Build V8 from Source" in the README of rusty_v8.
 3. The archive and the file `src_binding_….rs` of each build go to a place that CI can read. `RUSTY_V8_ARCHIVE` names the
-   folder with both, in each workflow and in `packages/packaging/linux/build.sh`, which hands on only the variables it
-   names. **Without it the build takes the old V8 from GitHub.** The new hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an
-   error.
+   folder with both, in each workflow. Three places hand on only the variables they name, and have to learn this one:
+   `packages/packaging/linux/build.sh`, the job `old-c-library` in `ci.yml`, and `build` in `bench/src/main.rs`. The first
+   two run in a container, which has to see the folder too. CI and `bench/` also build with a V8 without pointer
+   compression, which is an archive of its own. **Without the variable the build takes the old V8 from GitHub.** The new
+   hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
 4. All steps above, from the notices on. `take-notices.ts` takes them from rusty_v8 itself and has to learn about the fork.
 
 What it costs:
