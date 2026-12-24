@@ -751,7 +751,7 @@ const result = await isotape.run({
   `ErrorForGuest` is not, since it is an answer and not a fault. For a value that cannot cross, it holds an
   `ISOTAPE_VALUE_CANNOT_CROSS` that names the place.
 - **At most `hostCalls` in flight.** Further calls wait in the program's own memory and are sent as
-  earlier ones finish. Those that still wait when the program ends [are never sent](#calls-that-were-never-sent). The
+  the program takes the answers to earlier ones. Those that still wait when the program ends [are never sent](#calls-that-were-never-sent). The
   number of calls in a whole run is not limited: count them in your function if they cost you something.
 - **If your functions return large values, choose `hostCalls` by their size.** A program can make that many calls and
   then compute until its time is over, and the answers wait in your service meanwhile. With the default of 64 calls and
