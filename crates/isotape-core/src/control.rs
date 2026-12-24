@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use isotape_protocol::Usage;
 
+use crate::heap::Hold;
 use crate::outcome::{GuestError, Limit};
 use crate::program::Answer;
 use crate::sys::ThreadClock;
@@ -111,7 +112,7 @@ struct Worked {
     collected: AtomicU64,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 enum Phase {
     #[default]
     Running,
@@ -119,8 +120,9 @@ enum Phase {
         why: Stop,
         told: Told,
     },
-    /// Its end was said, but its thread is not back.
-    Overdue(Told),
+    /// Its end was said, but its thread is not back. Whoever ends this phase has the hold: the thread if
+    /// it comes back, or the watchdog, which must keep it until the process says that it is leaving.
+    Overdue(Told, Hold),
     Finished,
 }
 
@@ -171,8 +173,8 @@ pub(crate) enum Look {
 pub(crate) enum GivenUp {
     /// The thread is back, or was given up before.
     Finished,
-    /// The end was said before.
-    Overdue,
+    /// The end was said before. Nothing may begin before the process says that it is leaving.
+    Overdue(Hold),
     Now(Finish),
 }
 
@@ -319,7 +321,7 @@ impl Control {
                     None => Look::Stuck,
                 };
             }
-            Phase::Overdue(told) => {
+            Phase::Overdue(told, _) => {
                 return match self.lost_by(now, told, started.clock) {
                     Some(at) => Look::Later(at),
                     None => Look::Stuck,
@@ -352,12 +354,14 @@ impl Control {
     /// Ends the run, on its own thread. From here on nothing can stop it. `None` if it was given up:
     /// its end has been reported then.
     pub(crate) fn finish(&self) -> Option<Finish> {
+        // Dropped after the lock. The thread is back, and others may begin.
+        let _hold;
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match (state.phase, usage) {
+        let stopped = match (std::mem::replace(&mut state.phase, Phase::Finished), usage) {
             (Phase::Finished, _) => return None,
-            (Phase::Overdue(_), _) => {
-                state.phase = Phase::Finished;
+            (Phase::Overdue(_, hold), _) => {
+                _hold = hold;
                 return None;
             }
             (Phase::Stopped { why, .. }, _) => Some(why),
@@ -373,15 +377,16 @@ impl Control {
         Some(state.finish(stopped, usage))
     }
 
-    /// The end of a run that was stopped and whose thread is still busy. `None` if it is back.
-    pub(crate) fn overdue(&self) -> Option<Finish> {
+    /// The end of a run that was stopped and whose thread is still busy. `None` if it is back. Keeps
+    /// `hold` until the thread is.
+    pub(crate) fn overdue(&self, hold: Hold) -> Option<Finish> {
         let mut state = self.lock();
         let Phase::Stopped { why, told } = state.phase else {
             return None;
         };
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
         let finish = state.finish(Some(why), usage);
-        state.phase = Phase::Overdue(told);
+        state.phase = Phase::Overdue(told, hold);
         Some(finish)
     }
 
@@ -389,12 +394,9 @@ impl Control {
     pub(crate) fn give_up(&self) -> GivenUp {
         let mut state = self.lock();
         let usage = state.started.map(|started| (started.wall(), started.cpu()));
-        let stopped = match state.phase {
+        let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
             Phase::Finished => return GivenUp::Finished,
-            Phase::Overdue(_) => {
-                state.phase = Phase::Finished;
-                return GivenUp::Overdue;
-            }
+            Phase::Overdue(_, hold) => return GivenUp::Overdue(hold),
             Phase::Stopped { why, .. } => why,
             Phase::Running => Stop::Limit(Limit::Memory),
         };
@@ -549,13 +551,13 @@ mod tests {
             panic!("the end is not due");
         };
         assert!(at >= before + LOST_AFTER && at <= after + LOST_AFTER);
-        let finish = control.overdue().unwrap();
+        let finish = control.overdue(Hold::new()).unwrap();
         assert_eq!(finish.stopped, Some(Stop::Cancelled));
         // Said once, but still looked at.
-        assert!(control.overdue().is_none());
+        assert!(control.overdue(Hold::new()).is_none());
         assert!(matches!(control.look(after + STOP_GRACE), Look::Later(_)));
         assert!(matches!(control.look(after + LOST_AFTER), Look::Stuck));
-        assert!(matches!(control.give_up(), GivenUp::Overdue));
+        assert!(matches!(control.give_up(), GivenUp::Overdue(_)));
         assert!(matches!(control.look(after + LOST_AFTER), Look::Finished));
         assert!(control.finish().is_none());
     }
@@ -564,7 +566,7 @@ mod tests {
     fn a_thread_that_comes_back_after_its_end_was_said_is_not_lost() {
         let control = started(Grace::USUAL);
         control.stop(Stop::Cancelled);
-        assert!(control.overdue().is_some());
+        assert!(control.overdue(Hold::new()).is_some());
         assert!(control.finish().is_none());
         let late = Instant::now() + LOST_AFTER;
         assert!(matches!(control.look(late), Look::Finished));

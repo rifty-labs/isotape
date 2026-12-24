@@ -179,22 +179,26 @@ impl Claim {
 
     /// The end of the run is about to be said.
     pub(crate) fn release(&self) {
-        let share = self
+        let claimed = self
             .claimed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        lock().claimed -= share.unwrap_or(0);
+        let Some(claimed) = claimed else {
+            return;
+        };
+        let mut heap = lock();
+        heap.claimed -= claimed;
+        // Still there if the run never got as far as to wait for its share.
+        if heap.unqueue(self.place) {
+            CHANGED.notify_all();
+        }
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         self.release();
-        // Still there if the run got no thread.
-        if lock().unqueue(self.place) {
-            CHANGED.notify_all();
-        }
     }
 }
 
@@ -241,9 +245,13 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_never_got_a_thread_keeps_no_place() {
+    fn a_run_that_never_began_keeps_no_place() {
         let large = || Claim::new(2 << 30).unwrap();
+        // It got no thread.
         drop(large());
+        // Its limits were too small, and somebody still has its `Run`.
+        let refused = large();
+        refused.release();
         assert!(large().take(|| false).is_some());
     }
 }

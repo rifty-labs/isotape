@@ -1,7 +1,7 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Usage, Violation};
@@ -131,8 +131,6 @@ pub(crate) struct Running {
     pub(crate) control: Control,
     pub(crate) output: SharedOutput,
     pub(crate) claim: heap::Claim,
-    /// From when its end is said until its thread is back.
-    hold: Mutex<Option<heap::Hold>>,
     pub(crate) outlet: Box<dyn Outlet>,
 }
 
@@ -149,7 +147,6 @@ impl Running {
             control: Control::new(limits.wall_time, limits.cpu_time).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes)?,
-            hold: Mutex::default(),
             outlet: Box::new(outlet),
         }))
     }
@@ -179,26 +176,16 @@ impl Running {
 
     /// Says the end for a program that was told to stop, though its thread may come back.
     pub(crate) fn say_overdue(&self) {
-        // First: whoever hears of the end may start the next run at once.
-        self.set_hold(Some(heap::Hold::new()));
-        match self.control.overdue() {
-            Some(finish) => self.end(&finish),
-            None => self.set_hold(None),
+        // The hold first: whoever hears of the end may start the next run at once.
+        if let Some(finish) = self.control.overdue(heap::Hold::new()) {
+            self.end(&finish);
         }
-    }
-
-    fn set_hold(&self, hold: Option<heap::Hold>) {
-        *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = hold;
     }
 
     /// The program has come to its end, on its own thread. `None` if that has been said.
     pub(crate) fn finish(self: &Arc<Self>) -> Option<Finish> {
         let finish = self.control.finish();
         watchdog::forget(self);
-        if finish.is_none() {
-            // The thread is back, and others may begin.
-            self.set_hold(None);
-        }
         finish
     }
 
@@ -206,7 +193,7 @@ impl Running {
     pub(crate) fn give_up(&self) {
         match self.control.give_up() {
             GivenUp::Finished => {}
-            GivenUp::Overdue => self.leave(),
+            GivenUp::Overdue(_hold) => self.leave(),
             GivenUp::Now(finish) => {
                 self.leave();
                 self.end(&finish);
@@ -638,7 +625,7 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 #[cfg(test)]
 mod tests {
     use std::hint::black_box;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
@@ -698,7 +685,6 @@ mod tests {
             control: Control::new(limits.wall_time, limits.cpu_time),
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes).unwrap(),
-            hold: Mutex::default(),
             outlet: Box::new(Line(said)),
         });
         (running, hears)
@@ -942,6 +928,26 @@ mod tests {
         process.says_nothing();
     }
 
+    /// The thread can come back between the decision that it is lost and the word that the process leaves.
+    #[test]
+    fn a_thread_that_comes_back_too_late_lets_no_run_begin() {
+        if !is_alone("a_thread_that_comes_back_too_late_lets_no_run_begin") {
+            return;
+        }
+        let process = Process::new();
+        let (late, hears) = running();
+        late.control.stop(Stop::Cancelled);
+        late.say_overdue();
+        assert_eq!(hears.recv(), Ok("ended"));
+        process.start_small("next");
+        let given_up = late.control.give_up();
+        assert!(late.finish().is_none());
+        process.says_nothing();
+        late.leave();
+        drop(given_up);
+        process.says(Said::Ended("next", NOT_BEGUN));
+    }
+
     /// V8 collects garbage a few times more after the stop, and nothing can interrupt it. With 1 GiB
     /// that takes seconds. Here the end is said at once, and there is no bound but that for work, so that
     /// neither a small heap nor a slow machine changes what happens.
@@ -1002,7 +1008,8 @@ mod tests {
 
         // And when it is over.
         const WORK: Duration = Duration::from_millis(20);
-        let (began, worked) = (clock.now(), running.control.worked(clock));
+        // In this order: the time between the two readings must not be missing in what is compared.
+        let (worked, began) = (running.control.worked(clock), clock.now());
         while clock.now() - began < WORK {
             std::hint::spin_loop();
         }

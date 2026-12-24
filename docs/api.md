@@ -431,12 +431,13 @@ Whole numbers:
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
   operations, such as filling an enormous array, do not react. After one second the run reports its limit
-  all the same. Until its thread is back, the program may go on, but only inside its isolate, and no other run
-  begins in its process. If the thread is not back 5 seconds after the stop, or is known to be stuck before that,
+  all the same. Until its thread is back, the program may go on, but only inside its isolate, and a run that comes to
+  its process after that waits. If the thread is not back 5 seconds after the stop, or is known to be stuck before that,
   the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds to finish;
   those that do not are `'lost'`. So a stopped program can keep a processor and its heap for 15 seconds at most.
-- **A run that waits for such a thread** begins when it is back, or in another process: 4 seconds later at most. This
-  wait is not in `wallMs`, and not in `waitedMs` either.
+- **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
+  another process, where it may have to wait for a place. The 4 seconds are never in `wallMs`. They are in `waitedMs`
+  only if the run went back to the queue.
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input` or of the prepared state.

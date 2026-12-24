@@ -12,7 +12,7 @@ mod service;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use service::{Ended, Job, LONG, Message, Outcome, Service, string};
+use service::{Ended, Job, LONG, Message, Outcome, Service, show, string};
 
 /// Fails if anything of the program before it is still there.
 const NEXT: &str = "
@@ -38,14 +38,18 @@ fn hostile_job(job: &Job) -> Ended {
     let first = service.run(job);
     let next = service.run(&Job::script(NEXT));
     let end = service.close();
-    assert!(
-        matches!(next.outcome, Outcome::Ok(_)),
-        "after {:?} with {:?}, which ended as {:?}: {next:?} {end:?}",
+    let value = match &next.outcome {
+        Outcome::Ok(value) => show(value),
+        _ => String::new(),
+    };
+    assert_eq!(
+        value,
+        NEXT_RESULT,
+        "after {:?} with {}, which ended as {:?}: {next:?} {end:?}",
         job.code,
-        job.input,
+        show(&job.input),
         first.outcome
     );
-    next.assert_value(NEXT_RESULT);
     end.assert_quiet();
     first
 }
