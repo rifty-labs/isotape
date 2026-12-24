@@ -331,10 +331,11 @@ export interface ErrorResult extends ResultBase {
   readonly usage: Usage;
 }
 
-/** The program reached a limit and was stopped, or the programs of its process held too much memory together. */
+/** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  readonly limit: 'memory' | 'cpu' | 'wall' | 'value';
+  /** `'process-memory'`: the programs of its process held too much together, and this one was chosen to stop. By itself that says nothing against it. */
+  readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Names of your host functions that had not answered when your service was told of the limit. */
   readonly waitingFor: readonly string[];
   readonly usage: Usage;
@@ -388,17 +389,16 @@ export interface Usage {
 }
 ```
 
-Where to look first, without reading a message:
+Where to look first, without reading a message. The first line that fits counts:
 
 | `status` | Look at | Suggested answer to the customer |
 |---|---|---|
 | `'ok'` | nothing | the value, once you have checked it |
 | `'error'`, `hostErrors` empty | the program | 422 with `error.message` |
 | `'error'`, `hostErrors` not empty | your functions: one failed in this run | 500, and log `hostErrors` |
-| `'limit'` with `limit: 'memory'` in `'shared-process'` | the program, an answer of yours that was too large for it, or another tenant's program: see below | 503; 422 if a repeat ends in the same way |
-| `'limit'`, `waitingFor` empty | the program | 422 with `limit` |
+| `'limit'` with `limit: 'process-memory'` | the programs of its process together, in `'shared-process'` those of all tenants: see below | 503 |
 | `'limit'` with `limit: 'wall'`, `waitingFor` not empty | your functions: one had been called and had not answered | 504, and log `waitingFor` |
-| `'limit'` with another `limit` | the program; with `'memory'` also whether an answer of yours was too large for it | 422 with `limit` |
+| any other `'limit'` | the program; with `'memory'` also whether an answer of yours was too large for it, and see below for rare cases | 422 with `limit` |
 | `'cancelled'` | nothing: you asked | none |
 | `'lost'` | see below | 503 |
 | `run` rejected | your call, or the machine | 500 |
@@ -406,10 +406,18 @@ Where to look first, without reading a message:
 These are hints, not proof. A program can call your function with an argument it fails on, or leave a slow
 call open and wait for the time to run out. Do not bill anybody on them.
 
-- `'limit'` with `'memory'` in `'shared-process'` can be another tenant's doing: the programs of a process share
-  a [bound](#limits), and the one that was stopped for it may have done nothing wrong. The result does not tell.
-  A repeat may well succeed, if your functions can bear a second call. Where that is not good enough, use
-  the default placement.
+- `'limit'` with `'process-memory'` blames nobody: the programs of a process share a [bound](#limits), they had passed
+  it together, and this one was chosen to stop, for no limit of its own. In `'shared-process'` that can be
+  another tenant's doing; in the default placement they were all this tenant's. A repeat may well succeed, if your
+  functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
+  `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.
+- `'limit'` with `'memory'` is nearly always the program's own doing. In rare cases other programs of the process have a
+  part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
+  WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
+  a program that uses it and has hardly any left. Or they hold all of the 512 MiB that a process has for machine code, and
+  a regular expression finds no room for its own. Or they fill the [4 GiB](#placement) that all heaps of a process share: V8 lets
+  each program make one string of up to 1 GiB, whatever its `heapMiB`. A program that needs more heap then ends with
+  `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
@@ -478,6 +486,8 @@ Whole numbers:
 | `hostCalls` | 1 to 1024 | further calls wait inside the isolate, the run goes on |
 
 - A program cannot catch a limit that ends the run.
+- A run says one limit, the first one that isotape saw. So a program that was chosen for the memory of
+  [all in its process](#limits) says `'process-memory'`, also if it passes a limit of its own before it has stopped.
 - **A program cannot use all of `heapMiB`.** An eighth of it, at most 16 MiB, is only for new objects. What a
   program holds at one time has to fit the rest, and V8 counts that in whole pages of 256 KiB, half empty
   ones too. With the default, about 108 MiB of small objects fit. Objects of about 30 to 128 KiB, such as long
@@ -526,7 +536,7 @@ Whole numbers:
   million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one `JSON.stringify`,
   passes the bound, because V8 holds a list twice while it grows. Do it in parts.
 - **The programs in one process share a bound too**, 2 GiB of working memory. What a program still holds after
-  it was told to stop is left out. Past the bound, programs end with `'memory'` until the others fit: those of
+  it was told to stop is left out. Past the bound, programs end with `'process-memory'` until the others fit: those of
   the tenant who holds the most at that moment, the largest first, whoever took the last of it. In the default
   placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
@@ -900,7 +910,7 @@ next `input`.
 | Between tenants stands | the operating system's process boundary, and the isolate | the isolate only |
 | A security hole in V8 | exposes only that tenant's own runs, but none of isotape's limits on memory and processor time holds for their process any more | can expose every tenant's data in the process, call your functions and forge results in their name |
 | A program that crashes the process | takes that tenant's runs with it | takes every tenant's runs with it |
-| [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'memory'` because of another tenant's |
+| [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and a [spare one](#isotape) | one process, and old ones that take no more runs until theirs have ended |
 

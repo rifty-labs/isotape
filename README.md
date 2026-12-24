@@ -113,9 +113,11 @@ export async function priceOrder(customerId: string, order: { item: string; quan
     case 'error': // It threw, or did not compile. If a function of ours failed too, look there first.
       if (result.hostErrors.length > 0) return { http: 500, body: 'something failed on our side' };
       return { http: 422, body: result.error.message };
-    case 'limit': // 'memory', 'cpu', 'wall' or 'value'
+    case 'limit': // 'memory', 'cpu', 'wall', 'value' or 'process-memory'
       if (result.limit === 'wall' && result.waitingFor.length > 0)
         return { http: 504, body: 'timed out waiting for us' };
+      // No fault of this program alone: those in its process held too much together.
+      if (result.limit === 'process-memory') return { http: 503, body: 'busy' };
       return { http: 422, body: `your function reached its ${result.limit} limit` };
     case 'cancelled': // Our signal: the 5 seconds went by.
       return { http: 503, body: 'busy' };
