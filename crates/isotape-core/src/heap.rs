@@ -470,6 +470,11 @@ impl Share {
         self.known_bytes.get() + self.known_code.get()
     }
 
+    /// The most V8 can hold there now: with what it has opened since.
+    pub(crate) fn at_most(&self) -> usize {
+        self.known() + self.since.get()
+    }
+
     /// Everything the program starts from is on the heap.
     pub(crate) fn run(&self, isolate: &v8::Isolate) {
         self.has_begun.set(true);
@@ -543,8 +548,7 @@ impl Share {
             // There is no range, and nothing is counted.
             return true;
         }
-        let known = self.known_bytes.get() + self.known_code.get() + self.since.get();
-        let is_full = known + PIECE >= limit;
+        let is_full = self.at_most() + PIECE >= limit;
         if !is_full {
             self.is_past_limit.set(true);
         }

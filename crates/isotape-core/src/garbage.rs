@@ -8,13 +8,13 @@
 //! |---|---|
 //! | A program grows | At the end of each of its collections, small ones too, and before it waits, it says what it holds: [`Garbage::collected`], [`Garbage::tell`]. When that is [`STEP`] more, it wakes the watchdog. |
 //! | The programs of a tenant hold more than [`MARK`] | The watchdog asks one of them, the one that can have the most garbage: [`ask`]. |
-//! | It collects | Between two of its steps or while it waits, never while V8 asks us for memory or calls us. Then the watchdog looks again. |
+//! | It collects | Between two of its steps or while it waits, never inside V8's calls to our allocator or to what it calls around a collection. Then the watchdog looks again. |
 //! | It sits in one long call of V8's own code | It does not hear us. After [`PATIENCE`] the next one of the tenant is asked. |
 //!
 //! **Who can have garbage:** whoever holds more than was left after its last full collection, or later if it was less
 //! then. The difference is the most that can be garbage; the program may need all of it. It is asked if that is at least
 //! [`WORTH`], and at least as much as was left. So before a program is asked again it has taken that much itself, and
-//! what this costs it stays in proportion to what it takes.
+//! what this costs it stays in proportion to what it takes. One with more than [`LARGEST`] on its heap is not asked.
 //!
 //! **Each tenant by itself:** with one [`MARK`] for the process, a tenant that holds much and only waits would make every
 //! neighbour collect for as long as that works.
@@ -34,6 +34,11 @@ const MARK: usize = 64 * MIB;
 
 /// A full collection looks at everything that is left, so it has to be worth it.
 const WORTH: usize = 16 * MIB;
+
+/// The largest heap whose program is asked. A program that is told to stop hears it only after the collections, and among
+/// strangers it is lost, with the process, if that takes [`STOP_GRACE`](crate::control::STOP_GRACE). On the slowest of GitHub's
+/// runners a heap of 126 MiB that is one long chain took up to 334 ms, one of 252 MiB 685, and with 476 some were lost.
+const LARGEST: usize = 128 * MIB;
 
 /// How much a program grows before the watchdog looks again.
 const STEP: usize = 8 * MIB;
@@ -87,6 +92,11 @@ impl Garbage {
         self.tell();
     }
 
+    /// `heap` bytes can be on the heap now, though V8 has collected nothing.
+    pub(crate) fn grown(&self, heap: usize) {
+        self.heap.store(heap, Ordering::Relaxed);
+    }
+
     /// Wakes the watchdog if the program holds much more than when it last did. Also for before it waits: it may hold
     /// buffers for which V8 has collected nothing yet. On its thread.
     pub(crate) fn tell(&self) {
@@ -105,12 +115,13 @@ impl Garbage {
         self.heap.load(Ordering::Relaxed) + self.in_buffers()
     }
 
-    /// The most of it that can be garbage. 0 if that is not worth a full collection.
+    /// The most of it that can be garbage. 0 if that is not worth a full collection, or the heap is too large for one.
     pub(crate) fn worth(&self) -> usize {
         let holds = self.holds();
         let left = self.left.fetch_min(holds, Ordering::Relaxed).min(holds);
         let garbage = holds - left;
-        if garbage >= WORTH.max(left) {
+        let is_too_large = self.heap.load(Ordering::Relaxed) > LARGEST;
+        if garbage >= WORTH.max(left) && !is_too_large {
             garbage
         } else {
             0
@@ -186,12 +197,23 @@ mod tests {
         garbage.collected(3 * MIB + WORTH, false);
         assert_eq!(garbage.worth(), WORTH);
         // It needed all of it.
-        garbage.collected(100 * MIB, true);
+        garbage.collected(60 * MIB, true);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(199 * MIB, false);
+        garbage.collected(119 * MIB, false);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(200 * MIB, false);
-        assert_eq!(garbage.worth(), 100 * MIB);
+        garbage.collected(120 * MIB, false);
+        assert_eq!(garbage.worth(), 60 * MIB);
+    }
+
+    /// Buffers take V8 no time, however large they are.
+    #[test]
+    fn a_program_with_a_large_heap_is_not_asked() {
+        let (garbage, buffers) = begun(MIB);
+        assert!(buffers.charge(1000 * MIB));
+        garbage.collected(LARGEST, false);
+        assert_eq!(garbage.worth(), 1127 * MIB);
+        garbage.collected(LARGEST + 1, false);
+        assert_eq!(garbage.worth(), 0);
     }
 
     /// A program in one long call of V8's own code hears nothing before its end.

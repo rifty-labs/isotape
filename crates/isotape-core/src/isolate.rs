@@ -283,6 +283,8 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
     if control.asked_at().is_none() {
         return;
     }
+    // Large arrays can come without any collection, and too much of them is a reason not to.
+    control.garbage.grown(watched.share.at_most());
     // Else V8 has done so of its own accord meanwhile.
     if control.garbage.worth() > 0 {
         // Not `MemoryPressureLevel::Critical`, though that often collects only once: it also closes the pages that V8 keeps

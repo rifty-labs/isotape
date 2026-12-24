@@ -173,6 +173,32 @@ fn dropped_buffers_count_too() {
     assert!(collected() > before);
 }
 
+/// V8 could take so long with its heap that the program would not hear in time that it has to stop. The array is more than
+/// isotape allows for that, in one step, so no collection before has seen a smaller part of it.
+#[test]
+fn a_program_with_a_large_heap_is_passed_over() {
+    let _alone = alone();
+    let before = collected();
+    let drops = "let all = Array.from({ length: 100 }, () => new ArrayBuffer(1e6));
+        all = null;
+        await host.go();";
+    let large = "const array = new Array(16 << 20).fill(0.5);";
+    let first = Actor::start(1, &format!("{large} {drops} return array.length"));
+    let call = first.waits();
+    // The watchdog looks at both before it asks this one.
+    let second = Actor::start(2, &format!("{drops} return 1"));
+    let other = second.waits();
+    while collected() == before {
+        assert!(!first.has_ended() && !second.has_ended());
+        std::thread::yield_now();
+    }
+    first.go(call);
+    first.assert_ends_with("16777216");
+    second.go(other);
+    second.assert_ends_with("1");
+    assert_eq!(collected(), before + 1);
+}
+
 /// Its neighbour holds more than that all the time, and has nothing to collect.
 #[test]
 fn a_tenant_that_holds_much_does_not_make_a_neighbour_collect() {

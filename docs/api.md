@@ -697,7 +697,8 @@ Whole numbers:
   doubled, and one that no longer grows is not asked again. isotape looks each time
   a program has grown by 8 MiB. It is reached between two steps, also in a loop without `await`, and
   while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a
-  second the tenant's next program is asked. What other tenants hold does not matter, also in `'shared-process'`: many tenants
+  second the tenant's next program is asked. A program with more than 128 MiB on its heap is not asked, since V8 could take so long that it
+  would not hear in time that it has to stop; what it has dropped stays until its heap is nearly full. What other tenants hold does not matter, also in `'shared-process'`: many tenants
   there with less than 64 MiB each are not asked, however much that is together, and only their own limits bound it.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
