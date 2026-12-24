@@ -3,7 +3,7 @@
 This API is being built. All methods work from this repository; there is no package to install.
 Not there yet: `cacheDirectory`; the service refuses it with `ISOTAPE_BAD_OPTION`. In programs, `WebAssembly`,
 resizable `ArrayBuffer`s and `Atomics.waitAsync` do not work yet; an error says so. Also not there yet: isotape does
-not watch how much memory a worker process keeps or how far it grows, and starts none ahead of time; and it keeps the
+not watch how much memory a worker process keeps or how far it grows; and it keeps the
 source texts of programs, but not their compiled form, so each run compiles its own. For a first look, read the
 [README](../README.md).
 
@@ -105,8 +105,23 @@ export interface IsotapeOptions {
   process of another tenant makes room for it.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
-  to another tenant. isotape may start one ahead of time that has run nothing yet. V8 does not give back
+  to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
+- **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
+  wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
+  it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
+  process and the others wait for a start.
+  There is none before your first run. isotape starts one when the first runs in the process of each tenant have ended or
+  have gone on for one to two seconds. If the spare process itself breaks, the next one comes ten seconds later at the
+  earliest.
+  Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
+  being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
+  there were no spare process. It costs them that time, never a place.
+  It counts toward `maxProcesses`: while as many tenants have a process, there is no spare one. When it ends in the last
+  place, a run that needs that place waits a moment until it is gone, and so do the runs behind that one in line.
+  It costs the memory of one idle worker process, and a start: if your service has pauses longer than `idleProcessMs`, each
+  time two processes start where one may do. It does not keep your service from ending, and ends with `close()`, or when no
+  run has begun for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
 - **`cacheDirectory`** saves the work of `prepare` across service starts. Whoever can write to that
   directory controls your worker processes, because V8 does not verify what is stored there. isotape
   refuses, with `ISOTAPE_CACHE_DIRECTORY_UNSAFE`, a directory that is not owned by the current user
@@ -782,7 +797,7 @@ export interface CloseOptions {
 }
 ```
 
-- **Start.** Processes start when needed. An idle worker process does not keep your service alive.
+- **Start.** Processes start when needed, and one [ahead of time](#isotape). An idle worker process does not keep your service alive.
 - **Shut down.** `close()` refuses new work with `ISOTAPE_CLOSED`, lets accepted runs finish (each has
   its wall limit), then ends the processes. With `cancelRuns: true` accepted runs resolve
   `'cancelled'`. A second `close` waits for the first; it may still add `cancelRuns`.

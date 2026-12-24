@@ -8,6 +8,7 @@ import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, LATE_MS, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
+import type { Spare } from "./spare.ts";
 
 /** Source texts a process keeps: this much in all, each counted with so much on top. */
 const TEXT_BYTES = 8 * 1024 * 1024;
@@ -81,6 +82,11 @@ export class WorkerProcess implements ChildOwner, Place {
   successor: WorkerProcess | undefined;
   predecessor: WorkerProcess | undefined;
 
+  /** Whether its first runs, those that came before it was idle for the first time, still go on. */
+  isNew = true;
+  /** When its tenant had it and it was up. */
+  since = performance.now();
+
   readonly #owner: Owner;
   readonly #child: Child;
   /** Runs that have a place here: also ended ones whose answers are still being written. */
@@ -105,11 +111,11 @@ export class WorkerProcess implements ChildOwner, Place {
   #leavingSince = Infinity;
   #awake = true;
 
-  /** It takes runs at once, and the system starts it with `launch`. */
-  constructor(binary: string, shared: boolean, domain: string, owner: Owner) {
+  /** It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. */
+  constructor(binary: string, shared: boolean, domain: string, owner: Owner, spare?: Spare) {
     this.domain = domain;
     this.#owner = owner;
-    this.#child = new Child(binary, shared, this);
+    this.#child = spare?.giveTo(this) ?? new Child(binary, shared ? "all" : "one", this);
   }
 
   launch(): void {
@@ -119,6 +125,7 @@ export class WorkerProcess implements ChildOwner, Place {
   /** For the tests: test/holds.ts has what must be true of it after every step. */
   get state() {
     return {
+      child: this.#child,
       runs: this.#runs,
       texts: this.#texts,
       textBytes: this.#textBytes,
@@ -374,6 +381,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   ready(): void {
     const now = performance.now();
+    this.since = now;
     for (const run of this.#runs.values()) run.startedAt = now;
     this.#moved(this.#runs.values());
   }
@@ -488,7 +496,10 @@ export class WorkerProcess implements ChildOwner, Place {
   #free(run: Run): void {
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
-    if (this.idle) this.idleSince = performance.now();
+    if (this.idle) {
+      this.idleSince = performance.now();
+      this.isNew = false;
+    }
     if (!run.settled) this.#owner.handBack(run);
     this.#owner.freed(this, run);
     if (this.idle && this.isLeaving) this.end();

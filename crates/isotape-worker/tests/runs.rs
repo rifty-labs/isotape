@@ -935,3 +935,39 @@ fn refuse_seccomp() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Such a process is there before its tenant. Whenever that comes, its runs find what they always find.
+#[test]
+fn a_process_started_ahead_takes_runs_at_once() {
+    for round in 0..5 {
+        let mut command = service::command();
+        command.arg("--ahead");
+        // The runs are in the pipe before the worker is up, or come while it warms up.
+        let mut service = Service::with(command);
+        if round % 2 == 1 {
+            assert!(matches!(service.next(), Message::Hello));
+        }
+        // All that the runs of one process may claim, so nothing is left for the warming up.
+        let job = Job {
+            heap_mib: 1744,
+            ..Job::new("export default typeof globalThis.kept + (globalThis.kept = 1)")
+        };
+        let runs = [service.start(&job), service.start(&job)];
+        if round % 2 == 0 {
+            assert!(matches!(service.next(), Message::Hello));
+        }
+        for run in runs {
+            service.end_of(run).assert_value("\"undefined1\"");
+        }
+        service.close().assert_quiet();
+    }
+}
+
+#[test]
+fn an_option_nobody_knows_starts_nothing() {
+    for options in [&["--later"][..], &["--ahead", "--shared-process"]] {
+        let output = service::command().args(options).output().unwrap();
+        assert!(!output.status.success(), "{options:?}");
+        assert!(output.stdout.is_empty(), "{options:?}");
+    }
+}
