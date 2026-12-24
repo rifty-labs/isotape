@@ -31,8 +31,8 @@ as `.md`. **It runs hostile programs, some of them without any protection.** The
 run it on a machine that must not stop.
 
 ```sh
-node bench/compare/compare.ts cost         # only what each costs: the first part of a result
-node bench/compare/compare.ts protection   # only what each protects from: the second part
+node bench/compare/compare.ts cost         # only what each costs: the first part of a result, in a file with -cost
+node bench/compare/compare.ts protection   # only what each protects from: the second part, in one with -protection
 node bench/compare/compare.ts check        # everything once, right results or an error, no figures
 node bench/compare/compare.ts check deno   # the same for candidates/deno.ts alone
 node bench/compare/compare.ts own          # only isotape and bare V8, no hostile programs; in the CI of every PR
@@ -43,7 +43,7 @@ node bench/compare/compare.ts show FILE    # print a result again, without notes
 machine is quiet. The newest ones come from a shared GitHub runner:
 [`results/`](results/20261224T062432Z-linux-x64-7f06d2d.md). Do not quote them. They are a picture of one commit,
 7f06d2d; other commits of isotape give others. `.github/workflows/compare.yml` takes new ones by hand, each
-part on a machine of its own, because a job on GitHub ends after six hours.
+part on a machine of its own, because both together can take longer than a job on GitHub may.
 
 **These hints were taken too early, and are to be taken again.** Every time and rate in them was taken after only 2 to
 220 programs. The harness did not look whether the engines had come to their usual speed by then; now every service runs

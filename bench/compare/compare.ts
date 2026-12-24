@@ -79,7 +79,7 @@ function cleanCommit(): string {
   return git("rev-parse", "HEAD");
 }
 
-/** The two parts of a result. Together they take longer than a job on GitHub may. */
+/** The two parts of a result. Together they can take longer than a job on GitHub may. */
 type Part = "cost" | "protection";
 
 async function measure(part?: Part): Promise<void> {

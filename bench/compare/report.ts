@@ -97,9 +97,15 @@ Each hostile program ran ${attacks[0]?.alone.length} times with each. Where the 
 
 ${damages.join("\n\n")}
 `;
+  const other =
+    attacks.length === 0
+      ? "**Only what each costs.** What each protects from was not taken in this run.\n\n"
+      : speed.length === 0
+        ? "**Only what each protects from.** What each costs was not taken in this run.\n\n"
+        : "";
   return `# isotape and others, ${report.at.slice(0, 10)}
 
-**Every figure here is a ${HINT}, not a measurement to quote**: it was not taken on a quiet machine. The README of
+${other}**Every figure here is a ${HINT}, not a measurement to quote**: it was not taken on a quiet machine. The README of
 \`bench/compare\` says how each one is used, and what each line means.
 
 Commit ${report.commit}, ${report.node}, ${report.machine}.
