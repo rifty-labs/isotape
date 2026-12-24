@@ -225,7 +225,7 @@ fn evaluate(
 
     let nothing = Left::State;
     let Some(started) = control.attach(handle) else {
-        return Some((control.finish()?, nothing));
+        return Some((control.finish().ok()?, nothing));
     };
     watchdog::add(running, started);
     // It shares its process with nobody, so its clocks need not be coarse.
@@ -304,7 +304,7 @@ mod tests {
                 malloc::without_room(&running.control.memory, || cannot_be_stored(&mut isolate));
             isolate.abandon();
             if matches!(left, Some(Left::CannotBeKept(_))) {
-                running.outlet.worn_out();
+                running.outlet.worn_out(0);
             }
         });
         assert_eq!(hears.recv(), Ok("worn out"));

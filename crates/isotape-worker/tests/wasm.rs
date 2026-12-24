@@ -490,7 +490,8 @@ fn a_loop_of_long_instructions_costs_the_process() {
         ("grow", "0x41, 1, 0x40, 0, 0x1a"),
     ] {
         let job = Job {
-            wall_ms: 1000,
+            // Not wall time: on a busy machine that could be over before the loop begins.
+            cpu_ms: 1000,
             ..job(&format!(
                 "const code = [0, 3, 0x40, {body}, 0x0c, 0, 0x0b, 0x0b];
                  new WebAssembly.Instance(new WebAssembly.Module(wasm(section(1, [1, 0x60, 0, 0]), section(3, [1, 0]),
@@ -499,7 +500,7 @@ fn a_loop_of_long_instructions_costs_the_process() {
             ))
         };
         let ended = lost_job(&job, DID_NOT_STOP);
-        assert_eq!(ended.outcome, Outcome::Limit("wall"), "{name}");
+        assert_eq!(ended.outcome, Outcome::Limit("cpu"), "{name}");
     }
 }
 
@@ -516,25 +517,33 @@ fn a_process_whose_types_are_used_up_is_replaced_and_nobody_is_lost() {
     }
     let beside = service.start(&waits(&types(1), "WebAssembly.validate(module())"));
     let call = service.call_of(beside);
-    let mut worn_out = false;
+    let mut worn_out = None;
     for seed in 2..20 {
         let source = format!("{} WebAssembly.validate(module())", types(seed));
-        let run = service.start(&job(&source));
+        // Five are those of tenant 5, more than are left for tenant 9. The one that runs beside them is of tenant 1.
+        let tenant = if seed < 7 { 5 } else { 9 };
+        let run = service.start(&Job {
+            tenant,
+            ..job(&source)
+        });
         let mut ended = None;
         while ended.is_none() {
             match service.next() {
-                Message::WornOut => worn_out = true,
+                Message::WornOut(by) => {
+                    assert_eq!(tenant, 9, "the last bit was to be another one's");
+                    worn_out = Some(by);
+                }
                 Message::Ended(id, end) if id == run => ended = Some(end),
                 other => panic!("{other:?}"),
             }
         }
         // Also for the program that was the last straw.
         ended.unwrap().assert_value("true");
-        if worn_out {
+        if worn_out.is_some() {
             break;
         }
     }
-    assert!(worn_out);
+    assert_eq!(worn_out, Some(5));
     let next = service.run(&Job::script(NEXT));
     assert_eq!(next.outcome, Outcome::NotBegun);
     service.answer(&call, &Model::Undefined);
