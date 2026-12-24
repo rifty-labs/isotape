@@ -865,6 +865,36 @@ pub(crate) mod tests {
         false
     }
 
+    /// Where V8 reads near address 0 the thread is lost, and where it follows a pointer to nowhere the process ends.
+    /// The system reports both with the address 0 on x86.
+    #[test]
+    fn a_wild_pointer_is_no_null_pointer() {
+        const WILD: &str = "ISOTAPE_TEST_WILD";
+        let name = "run::tests::a_wild_pointer_is_no_null_pointer";
+        let Some(address) = std::env::var_os(WILD) else {
+            for (address, is_lost) in [("16", true), ("4702111234474983744", false)] {
+                let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(WILD, address)
+                    .output()
+                    .unwrap();
+                assert_eq!(ended.status.success(), is_lost, "{address}: {ended:?}");
+            }
+            return;
+        };
+        engine::start(engine::abort);
+        let address = address.to_str().unwrap().parse().unwrap();
+        let hears = on_a_thread(move |_| {
+            sys::lost_at_zero(|| {
+                let nothing: *const u64 = std::ptr::without_provenance(address);
+                // SAFETY: nothing is there. The point is what the system does about that.
+                std::hint::black_box(unsafe { nothing.read_volatile() });
+            });
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+        assert_eq!(hears.recv(), Ok("ended"));
+    }
+
     /// Runs `body` where a program would run. What is said of the run can be heard.
     fn on_a_thread(
         body: impl FnOnce(&Arc<Running>) + Send + 'static,

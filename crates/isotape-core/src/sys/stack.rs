@@ -67,10 +67,12 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
         return;
     };
     // SAFETY: the kernel passes a valid `info`, and each of `FAULTS` has an address in it.
-    let address = unsafe { (*info).si_addr() } as usize;
+    let (address, code) = unsafe { ((*info).si_addr() as usize, (*info).si_code) };
     let closed = CLOSED.get();
     let is_full = closed != 0 && (closed..closed + CLOSED_BYTES).contains(&address);
-    if !is_full && !(IS_LOST_AT_ZERO.get() && address < NEAR_ZERO) {
+    // For an address that cannot exist, x86 gives 0 and another reason. That is no null pointer.
+    let is_at_zero = address < NEAR_ZERO && code == SEGV_MAPERR;
+    if !is_full && !(IS_LOST_AT_ZERO.get() && is_at_zero) {
         // Not ours. The same instruction runs again, and whoever was there before hears of it.
         for (fault, before) in FAULTS.iter().zip(&overflow.before) {
             if *fault == signal {
@@ -90,6 +92,9 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut 
         unsafe { libc::nanosleep(&long, std::ptr::null_mut()) };
     }
 }
+
+/// Nothing is mapped there. The crate `libc` does not have it; Linux and macOS have the same number.
+const SEGV_MAPERR: libc::c_int = 1;
 
 /// No system lets a process use these addresses unless it asks for them, and nobody here does.
 const NEAR_ZERO: usize = 4096;

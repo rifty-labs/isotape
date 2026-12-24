@@ -14,7 +14,7 @@ use crate::allocator::{self, Budget};
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::engine;
-use crate::heap::{self, Share};
+use crate::heap::{self, After, Share};
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::malloc;
 use crate::modules::{self, Modules};
@@ -31,6 +31,14 @@ struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
     share: Rc<Share>,
+}
+
+impl Watched {
+    /// The heap is full.
+    fn stop(&self) {
+        self.running.control.stop(Stop::Limit(Limit::Memory));
+        self.share.stopped();
+    }
 }
 
 /// Fields drop in this order: the isolate goes first, while everything it points into is
@@ -83,7 +91,6 @@ impl RunIsolate {
         // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
         // there yet, at address 0 plus an offset. No handler of ours can be set before that.
         let mut isolate = malloc::uncounted(|| sys::lost_at_zero(|| make(params)));
-        heap.watch(&mut isolate);
         // Only now: what V8 reserves for an isolate is no buffer of the program.
         let pages = pages::Owner::enter(array_buffers.clone());
         isolate.set_oom_error_handler(out_of_memory);
@@ -97,6 +104,10 @@ impl RunIsolate {
         let data = Rc::as_ptr(&watched).cast_mut().cast();
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         isolate.add_gc_prologue_callback(collecting, data, v8::GCType::kGCTypeAll);
+        if cfg!(feature = "ptrcomp") {
+            let [small, minor, full] = COLLECTIONS;
+            isolate.add_gc_epilogue_callback(collected, data, small | minor | full);
+        }
         configure(&mut isolate);
         if snapshot.is_none() {
             // A state brings it along: V8 keeps it on the heap.
@@ -170,23 +181,65 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         // of the range calls `out_of_memory`.
         return current;
     }
-    watched.running.control.stop(Stop::Limit(Limit::Memory));
-    watched.share.stopped();
+    if watched.share.is_full(current) {
+        watched.stop();
+    }
     // Always the same number: the first call makes room to stop the program in, later calls
     // give nothing more, so a program cannot grow through repeated calls.
     initial + HEAP_CUSHION
 }
 
+const COLLECTIONS: [v8::GCType; 3] = [
+    v8::GCType::kGCTypeScavenge,
+    v8::GCType::kGCTypeMinorMarkSweep,
+    v8::GCType::kGCTypeMarkSweepCompact,
+];
+
 /// V8 calls this before it collects garbage.
 unsafe extern "C" fn collecting(
     _: v8::UnsafeRawIsolatePtr,
-    _: v8::GCType,
+    kind: v8::GCType,
     _: v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
     // SAFETY: as in `near_heap_limit`.
     let watched = unsafe { &*data.cast::<Watched>() };
     watched.array_buffers.collecting();
+    // The other kinds are only parts of one: between them the program goes on.
+    if COLLECTIONS.contains(&kind) {
+        watched.share.collecting();
+    }
+}
+
+/// V8 calls this after it has collected garbage.
+unsafe extern "C" fn collected(
+    isolate: v8::UnsafeRawIsolatePtr,
+    kind: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as in `near_heap_limit`.
+    let watched = unsafe { &*data.cast::<Watched>() };
+    // SAFETY: V8 passes the isolate that calls, and lets it be asked for its figures here.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    let is_full = kind == v8::GCType::kGCTypeMarkSweepCompact;
+    match watched.share.collected(&mut isolate, is_full) {
+        After::Enough => {}
+        After::Stop => watched.stop(),
+        After::CollectAll => {
+            // No collection can begin inside another one. A call of V8's own code goes on meanwhile, and V8 collects
+            // the garbage itself when it is refused more.
+            let handle = isolate.thread_safe_handle();
+            handle.request_interrupt(collect_all, ptr::null_mut());
+        }
+    }
+}
+
+/// V8 calls this between two steps of the program.
+unsafe extern "C" fn collect_all(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
+    // SAFETY: V8 passes the isolate that calls, on its own thread, and lets it collect garbage here.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    isolate.low_memory_notification();
 }
 
 thread_local! {
