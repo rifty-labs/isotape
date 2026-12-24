@@ -109,3 +109,12 @@ has had runs in, not only one. Whoever wants one process sets `maxProcesses: 1`.
 take at most half of the heap, also when it is alone, and a large run gets a process kept for it once `maxRuns` others have gone past.
 Holding everybody back for a large run, as before, was one tenant's way to stop all others; never holding anybody back would
 let small runs keep a large one waiting for ever.
+
+## 2026-12-24 The worker says "no room" and never lets a run wait for a program that goes on
+
+Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and the
+service cannot know. Runs used to wait in the worker for such a neighbour, one after the other, each for as long as those before
+it. Only the service knows of other processes, so the worker now hands the run back, and it goes on in another one. Refusing the
+neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. Cost: the start of
+up to two processes for a run that meets such neighbours, and one more outcome in the protocol. For pages that V8 frees
+late a run still waits a quarter of a second, a guess: `waits_in_vain` in the worker's counts says how often that was not enough.

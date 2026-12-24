@@ -46,7 +46,7 @@ pub struct Limits {
     ///
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
     /// 128 KiB has steps to itself. So a program can take up to twice its limit of them. It is stopped for that if
-    /// the other programs need the rest, and until it ends, new ones may wait.
+    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start).
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules

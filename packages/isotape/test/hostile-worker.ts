@@ -235,6 +235,7 @@ const attacks: ((run: Run) => void)[] = [
   (run) => end(run, nothing(5, 100, 100)),
   (run) => end(run, nothing(6, 1, 1)),
   (run) => end(run, nothing(8)),
+  (run) => end(run, nothing(9)),
   (run) => end(run, nothing(99)),
   () => send(Kind.unavailable, 0, (writer) => (writer.u8(random.below(2)), writer.string("\x1b[2J no"))),
   () => send(Kind.hello, 0, writeHello),
@@ -252,7 +253,7 @@ const attacks: ((run: Run) => void)[] = [
   // A thread comes back twice, or was never late, or goes on after an end that no program has that was stopped.
   () => staying.length > 0 && (staying.push(staying[0]!), comeBack(), comeBack()),
   (run) => send(Kind.back, random.pick([0, run.id, run.id + 1000])),
-  (run) => end(run, nothing(random.pick([5, 8]), 1, 1), "", true),
+  (run) => end(run, nothing(random.pick([5, 8, 9]), 1, 1), "", true),
   // It stops reading for good, or for a moment.
   () => input.pause(),
   () => (input.pause(), (deaf = true)),
@@ -346,6 +347,8 @@ function onStart(id: number, message: Reader): void {
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
   const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false, taken: 0 };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
+  // Its other programs have what this one needs. Mostly right: the service may have others in mind.
+  if (runs.size > 0 && random.below(10) === 0) return end(run, nothing(9));
   runs.set(id, run);
   if (greeted) act(run);
 }

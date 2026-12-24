@@ -141,10 +141,7 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #child: Child;
   /** Whether it was the spare one, which was started for nobody. */
   readonly #wasSpare: boolean;
-  /**
-   * Runs that have a place here: also ended ones whose answers are still being written. Those whose `start` the pipe was
-   * given whole are in the order of that, and the worker gives out the heap in the same.
-   */
+  /** Runs that have a place here: also ended ones whose answers are still being written. */
   readonly #runs = new Map<number, Run>();
   /** Programs that have ended and whose threads go on, by the ids of their runs. */
   readonly #staying = new Map<number, Staying>();
@@ -160,10 +157,13 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Their names, by their numbers here. */
   readonly #numbers = new Map<number, string>();
   #heapMiB = 0;
+  #isFull = false;
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
   #taken = 0;
+  /** The last of these that came while others were here. */
+  #lastBeside = 0;
   #isLeaving: boolean;
   /** Since when it has only seconds left for the runs it has. Those of a worn-out process have all their time. */
   #leavingSince = Infinity;
@@ -214,6 +214,10 @@ export class WorkerProcess implements ChildOwner, Place {
 
   get heapMiB(): number {
     return this.#heapMiB;
+  }
+
+  get isFull(): boolean {
+    return this.#isFull;
   }
 
   get taken(): number {
@@ -296,7 +300,8 @@ export class WorkerProcess implements ChildOwner, Place {
     run.handed++;
     run.deadline = Infinity;
     this.#given++;
-    this.#taken++;
+    run.nth = ++this.#taken;
+    if (this.#runs.size > 0) this.#lastBeside = run.nth;
     this.#runs.set(id, run);
     tenant.runs++;
     this.#heapMiB += heapOf(run);
@@ -310,10 +315,6 @@ export class WorkerProcess implements ChildOwner, Place {
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
       this.#releaseTexts(run);
-      this.#runs.delete(id);
-      this.#runs.set(id, run);
-      // Others may have overtaken it, and its time did not count them.
-      if (this.#runs.size > 1 && !run.cancelled) run.deadline = Infinity;
       if (hasAll) return this.#setDeadlines();
       // These can be large, and that they had to go first was a part of the wait.
       run.startedAt = performance.now();
@@ -344,7 +345,7 @@ export class WorkerProcess implements ChildOwner, Place {
       this.#child.session.forget(run.id);
       this.#releaseTexts(run);
       run.endUnstarted();
-      this.#free(run);
+      this.#free(run, this.#isFull);
       return;
     }
     const frames = this.#child.session.cancel(run.id);
@@ -393,22 +394,17 @@ export class WorkerProcess implements ChildOwner, Place {
   /**
    * Again after each step of a run. A worker that reads slowly must not put it off.
    *
-   * The worker does not say when a run begins. It can wait there for those whose `start` it has read before, until the last
-   * of them is gone: docs/protocol.md, "Heap". If the thread of one goes on, the next begins up to 4 seconds later still
-   * (`LOST_AFTER` less `STOP_GRACE` in the worker). `LATE_MS` has room for that and for the second a stop takes.
+   * The worker does not say when a run begins. It never waits there for a program that goes on, but for what ended ones
+   * leave: docs/protocol.md, "Heap". If the thread of one is still busy, that can take up to 4 seconds (`LOST_AFTER` less
+   * `STOP_GRACE` in the worker). `LATE_MS` has room for that and for the second a stop takes.
    */
   #setDeadlines(): void {
     if (!this.#child.isReady || this.#child.isEnding) return;
     const now = performance.now();
-    // The latest that those before it are gone.
-    let begins = now;
     for (const run of this.#runs.values()) {
       const { cancelled, settled, start, request } = run;
-      const isStopped = cancelled || settled;
-      const time = request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
-      run.deadline = Math.min(run.deadline, (isStopped ? now : begins + time) + LATE_MS);
-      // One that is still on its way comes after all that are there.
-      if (start?.sent === true) begins = Math.max(begins, run.deadline);
+      const time = cancelled || settled ? 0 : request.limits.wallMs + (start?.sent === true ? 0 : SEND_MS);
+      run.deadline = Math.min(run.deadline, now + time + LATE_MS);
     }
   }
 
@@ -567,15 +563,21 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   #ended(run: Run, message: Extract<WorkMessage, { readonly type: "ended" }>): void {
-    if (message.outcome.type !== "not-begun") run.end(message);
-    else if (run.cancelled) run.endUnstarted();
-    else {
-      this.#free(run);
-      return;
-    }
+    const { type } = message.outcome;
+    if (type === "no-room" || type === "not-begun") return this.#sentAway(run, type === "no-room");
+    run.end(message);
     if (message.stays) this.#staying.set(run.id, { tenant: run.request.tenant, since: performance.now() });
     if (run.unsent === 0) return this.#free(run);
     this.#moved();
+  }
+
+  /** Nothing of it has begun. */
+  #sentAway(run: Run, hadNoRoom: boolean): void {
+    // Only programs of others can have its room. From an empty process it would go on to the next one for nothing.
+    if (hadNoRoom && this.#lastBeside < run.nth) throw new ProtocolError("out-of-order");
+    run.foundNoRoom ||= hadNoRoom;
+    if (run.cancelled) run.endUnstarted();
+    this.#free(run, hadNoRoom || this.#isFull);
   }
 
   /** The thread of this run has ended after all, or will with the process. */
@@ -670,12 +672,14 @@ export class WorkerProcess implements ChildOwner, Place {
     }
   }
 
-  /** Gives up the run's place. One that is not settled goes back to the queue. */
-  #free(run: Run): void {
+  /**
+   * Gives up the run's place. One that is not settled goes back to the queue. `isFull`: whether those that are left may have
+   * no room for another one.
+   */
+  #free(run: Run, isFull = false): void {
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
-    // Those after it wait for one less.
-    this.#setDeadlines();
+    this.#isFull = isFull && !this.idle;
     const tenant = this.#tenants.get(run.request.tenant)!;
     tenant.runs--;
     this.#forgetUnused(tenant);

@@ -220,6 +220,52 @@ test("in `shared-process` no run waits for the heap that another tenant holds", 
   for (const { end } of large) end();
 });
 
+/** 846 MiB of arrays that take 1650 of addresses, which only the worker can see. It goes on until the test ends it. */
+async function wasteful(run: ReturnType<typeof open>["run"], tenant: string) {
+  const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const code = `export default async (_, host) => {
+    const all = [];
+    for (let i = 0; i < 6600; i++) all.push(new Array(16_800).fill(1.5));
+    await host.wait();
+    return all.length;
+  }`;
+  const host = { wait: () => (began.resolve(), end.promise) };
+  const result = run(tenant, { code, host, limits: { heapMiB: 1100, wallMs: 25_000, cpuMs: 25_000 } });
+  await Promise.race([began.promise, result.then((result) => assert.fail(JSON.stringify(result)))]);
+  return { end: end.resolve, result };
+}
+
+for (const maxProcesses of [64, 1]) {
+  test(`a run does not wait for a neighbour that wastes the heap, with up to ${maxProcesses} processes for all`, time, async (t) => {
+    const { run } = open(t, { placement: "shared-process", maxProcesses });
+    const neighbours = await Promise.all(["a", "b"].map((tenant) => wasteful(run, tenant)));
+    assert.equal(workers().length, 1);
+    const started = starts(t);
+    assert.equal((await run("c", { limits: { heapMiB: 500 } })).status, "ok");
+    // The one of the neighbours, and then a new one.
+    assert.deepEqual(started.tenants, ["c", "c"]);
+    assert.deepEqual([...started.processes].map(({ isForOne }) => isForOne), [false, maxProcesses === 1]);
+    assert.equal(await Promise.race([...neighbours.map(({ result }) => result), "goes on"]), "goes on");
+    for (const { end } of neighbours) end();
+    for (const { result } of neighbours) assert.equal((await result).status, "ok");
+  });
+}
+
+test("a run waits for one of its own tenant that wastes the heap, and has its room then", time, async (t) => {
+  const { run } = open(t);
+  const others = [await wasteful(run, "a"), await wasteful(run, "a")];
+  const started = starts(t);
+  const next = run("a", { limits: { heapMiB: 500 } });
+  await until(() => [...started.processes].some(({ isFull }) => isFull));
+  // Not even a small one: nobody knows how much room there is.
+  const small = run("a");
+  assert.equal(started.tenants.length, 1);
+  others[0]!.end();
+  assert.deepEqual([(await next).status, (await small).status, started.tenants.length, workers().length], ["ok", "ok", 3, 1]);
+  others[1]!.end();
+  assert.equal((await others[1]!.result).status, "ok");
+});
+
 test("with one process for all, a tenant leaves room in it, and a run without room holds back nobody", time, async (t) => {
   const { run, held } = open(t, { placement: "shared-process", maxProcesses: 1 });
   const started = starts(t);

@@ -393,7 +393,8 @@ test("a tenant has one number, also when all its texts have left and when it was
 test("very many tenants with tiny texts do not stay, nor do those with long names", { timeout: 120_000 }, async (t) => {
   // The least one counts: 4 KiB, or its name, two bytes a letter, if that is more.
   for (const [name, least] of [["", 4096], ["x".repeat(1 << 20), 2 << 20]] as const) {
-    const { run } = open(t, { placement: "shared-process" });
+    // One store: 32 runs at once have the heap of more than one process.
+    const { run } = open(t, { placement: "shared-process", maxProcesses: 1 });
     const most = (64 << 20) / least;
     const take = watch(t);
     await Promise.all(Array.from({ length: most + 100 }, (_, i) => run(`${i}${name}`, { code: "export default 1" })));

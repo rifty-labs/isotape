@@ -563,7 +563,7 @@ Whole numbers:
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
-  the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
+  the prepared state.
 - **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
   `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
   reports `'memory'`, and its process ends as above. The same goes for
@@ -1062,7 +1062,7 @@ next `input`.
   If there are as many processes as [there may ever be](#isotape) and a run may start, one of them is idle or about to be gone. The
   new one waits until the system has ended that, and takes its place.
 - **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
-  back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
+  back those it has not begun, and one whose programs hold too much heap [sends back](#placement) what has no room; they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
 - **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. It may
@@ -1075,8 +1075,7 @@ next `input`.
   its `wallMs`, or 40 if the process is slow to read what the run was given. A process that is stuck while something is sent to it has 30 seconds.
   A tenant can bring such a wait about at each of its turns, so where strangers share few processes, keep `wallMs` and what runs are given small.
 - **In `'shared-process'` a run waits for heap only if you set `maxProcesses` below `maxRuns`.** Otherwise there is a further process for each
-  run that has room in none, and only programs that take more of the heap than their limits can make it wait, see "In
-  `'shared-process'` a run can wait for another tenant's" below. With fewer it waits when there may be no more, and later runs that have room go ahead of it. Two
+  run that has room in none. With fewer it waits when there may be no more, and later runs that have room go ahead of it. Two
   rules see to it that nobody waits for ever or for one tenant alone:
   - *One tenant's runs take at most half of the heap of all processes together,* which is `maxProcesses` × 1792 MiB. One run is always
     allowed. Its next runs wait for its own. So what one tenant holds never keeps a run waiting whose `heapMiB` is at most
@@ -1086,7 +1085,7 @@ next `input`.
     |---|---|---|---|---|
     | Runs at a time | 8 | 5 | 3 | 1 |
 
-  - *A run that finds no room gets its turn.* While none of its tenant's is at work, `maxRuns` others may start before it.
+  - *A large run gets its turn.* While none of its tenant's is at work, `maxRuns` others may start before it.
     Then one process takes no new runs until this one has room there, and that is when enough runs in it are over, each ended in
     time as above. Meanwhile runs that have no room elsewhere wait too. That goes for one run at a time, and `maxRuns` others start before it is the
     turn of the next. So with several tenants whose runs are large, the last one waits for all before it.
@@ -1123,13 +1122,16 @@ next `input`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). 3.5 of them are for programs, as said above: 20 runs at once with the default `heapMiB` of 128. In the
   default placement runs of a tenant that no longer fit into its process wait.
-- **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
-  `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
-  `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
-  those that wait may begin one after another. Once a run waits, those that are there get no more, and no later run gets
-  its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
-  The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
-  one tenant must not delay another, use `'process-per-tenant'`.
+- **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
+  with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that. If a run finds
+  no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
+  quarter of a second first. That process gets no other run until one in it has ended. What becomes of the run:
+  - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
+    no place in `maxProcesses`. So what other tenants hold costs it no more than the start of two processes, one after the other.
+  - In the default placement all runs there are of its own tenant, and it waits until one of them has ended.
+
+  Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it came, see
+  [limits](#limits). `usage.waitedMs` has all of this, and the run's own time limits begin after it.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
   in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
   process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but

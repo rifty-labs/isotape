@@ -28,6 +28,9 @@ pub struct Counts {
     /// `Uint8Array`s of 64 KiB or more that were copied out of a message. One that is nearly all of its
     /// message is not: see [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
+    /// How often a run waited for memory that nobody needed any more, until its time for that was up, and was sent
+    /// away. V8 asks nobody then, it is only late.
+    pub waits_in_vain: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -40,6 +43,7 @@ static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
+static WAITS_IN_VAIN: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -54,11 +58,16 @@ pub fn counts() -> Counts {
         forms_made: FORMS_MADE.load(Relaxed),
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
+        waits_in_vain: WAITS_IN_VAIN.load(Relaxed),
     }
 }
 
 pub(crate) fn long_copy() {
     LONG_COPIES.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn waited_in_vain() {
+    WAITS_IN_VAIN.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn answers_are_handed() {

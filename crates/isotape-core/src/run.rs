@@ -11,7 +11,7 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
-use crate::heap::{self, Held, Room, Share};
+use crate::heap::{self, Held, Refused, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::kept_text::{Base, KeptText};
 use crate::limits::Limits;
@@ -166,18 +166,19 @@ impl Run {
 /// Starts `program` in a fresh isolate, on a thread that runs nothing else meanwhile, and returns.
 /// What comes of it goes to `outlet`, maybe before this returns.
 ///
-/// If the heap of the process is still taken by runs that have ended, the new one waits for it, and
+/// If the heap of the process is still taken by runs that had ended before, the new one waits for it, and
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
 /// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
 /// But whoever an ended run belongs to, the new one waits for a compiled form that is being made from it. That has no
 /// limit of time, but little to do, see [`KeptText`](crate::KeptText).
 ///
-/// It also waits while programs hold more than their limits because they waste addresses, see
-/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). That can take until those programs end. No run that comes later
-/// takes its room.
+/// It never waits for a program that goes on. Some hold more than their limits because they waste addresses, see
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). If they leave too little, the new one ends as "no room", with
+/// nothing of it begun. It is given a moment before that, a quarter of a second, if some of what is taken may be memory
+/// that V8 has yet to give back.
 ///
-/// It does not wait for limits: if those of the programs that run leave too little for its own, that is
+/// It does not wait for limits either: if those of the programs that run leave too little for its own, that is
 /// [`Error::NoHeapLeft`] at once. What the state of a snapshot wastes counts there like a part of the limit.
 ///
 /// An error means that nothing has started and `outlet` will not be called.
@@ -263,15 +264,16 @@ impl Running {
         }))
     }
 
-    /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
-    /// need begin that was cancelled: that is reported then.
+    /// Its share of the heap. If programs that go on have too much of it, or the process is about to end, nothing may
+    /// begin, and nothing need begin that was cancelled: that is reported then.
     pub(crate) fn share(&self) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
-        let share = self.claim.take(&self.control.memory, is_cancelled);
-        if share.is_none() {
-            self.end_unstarted(Outcome::NotBegun);
+        match self.claim.take(&self.control.memory, is_cancelled) {
+            Ok(share) => return Some(share),
+            Err(Refused::NotBegun) => self.end_unstarted(Outcome::NotBegun),
+            Err(Refused::NoRoom) => self.end_unstarted(Outcome::NoRoom),
         }
-        share
+        None
     }
 
     /// Nothing of it has run, for the reason `outcome`, unless it was stopped before.
