@@ -349,7 +349,8 @@ fn if_nobody_has_more_than_its_part_all_go() {
 }
 
 /// Caches that have been large, and now hold one entry in ten, whichever. Together that is far more between the blocks
-/// than the mark, but each has had it within its own limit.
+/// than the mark, but each has had it within its own limit. A hostile one that comes on top goes, and that proves
+/// that the watchdog has looked while all their gaps were there. It lets them go on, then and after it.
 #[test]
 fn honest_programs_may_leave_holes_within_their_limits() {
     let cache = "export default async (seed, host) => {
@@ -359,13 +360,9 @@ fn honest_programs_may_leave_holes_within_their_limits() {
           const size = Math.floor(100 * Math.exp(random() * 4));
           cache.push(new Uint8Array(size)); bytes += size;
         }
-        await host.meet();
         for (const one of cache) if (random() > 0.1) one.buffer.transfer(0);
         await host.meet();
-        // As long as it takes to look several times.
-        const until = Date.now() + 1000;
-        while (Date.now() < until);
-        return 'done';
+        return cache.length > 0 ? 'done' : 'nothing';
       }";
     let mut service = with_little_room();
     let runs: Vec<u32> = (1..=8)
@@ -376,11 +373,15 @@ fn honest_programs_may_leave_holes_within_their_limits() {
             })
         })
         .collect();
-    let (ended, worn_out) = Meeting::default().until_ended(&mut service, &runs, &runs);
-    for end in ended.values() {
-        end.assert_value("\"done\"");
+    let calls: Vec<Call> = runs.iter().map(|run| service.call_of(*run)).collect();
+    let hostile = service.start(&job(9, LEAVES_HOLES));
+    service.end_of(hostile).assert_limit("process-memory");
+    for call in &calls {
+        service.answer(call, &Model::Undefined);
     }
-    assert_eq!(worn_out, []);
+    for run in runs {
+        service.end_of(run).assert_value("\"done\"");
+    }
     goes_on(service);
 }
 

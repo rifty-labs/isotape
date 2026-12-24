@@ -48,7 +48,7 @@ use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -365,28 +365,40 @@ pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() ->
     result
 }
 
+/// Who left what, for [`stop_largest`]. To know it takes a look at the whole table, two million places, so it is
+/// apart: no start, end or cancel of a run may wait for that.
+#[derive(Default)]
+pub(crate) struct LeftBy(Option<(Instant, HashMap<u32, usize>)>);
+
+impl LeftBy {
+    /// Looks if all together have too much, and not again for a while.
+    pub(crate) fn look(&mut self) {
+        const EVERY: Duration = Duration::from_millis(50);
+        if self.0.as_ref().is_some_and(|(at, _)| at.elapsed() > EVERY) {
+            self.0 = None;
+        }
+        if self.0.is_none() && held_and_left() > PROCESS_STOP_AT {
+            let left = left_by_tenant();
+            self.0 = Some((Instant::now(), left));
+        }
+    }
+}
+
 /// If the running programs hold too much together, with what ended ones have left, marks some as
 /// [over](Account::is_over), until the others are within bounds. Returns whether it is worth to look again soon.
 ///
 /// It takes the tenant that has the most, all its programs together, and of those the largest. So a
 /// tenant who fills the process with many programs that each stay within bounds pays for that, and
 /// not a neighbour with one program that holds a little more than each of them.
-pub(crate) fn stop_largest(running: &[&Account]) -> bool {
-    /// To know who left what takes a look at the whole table.
-    const EVERY: Duration = Duration::from_millis(50);
-    static LEFT_BY: Mutex<Option<(Instant, HashMap<u32, usize>)>> = Mutex::new(None);
-
+pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
     if held_and_left() <= PROCESS_STOP_AT {
         return false;
     }
-    let mut left = LEFT_BY.lock().unwrap_or_else(PoisonError::into_inner);
-    if left.as_ref().is_none_or(|(at, _)| at.elapsed() > EVERY) {
-        *left = Some((Instant::now(), left_by_tenant()));
-    }
-    stop_until_the_rest_fits(
-        running,
-        left.as_ref().map_or(&HashMap::new(), |(_, left)| left),
-    );
+    let Some((_, left)) = &left.0 else {
+        // It has become too much since we looked who left what. Without that the wrong one could go.
+        return true;
+    };
+    stop_until_the_rest_fits(running, left);
     // What is left stays as long as the process. If it is that alone, nothing changes by looking.
     TOTAL.load(Ordering::Relaxed) > PROCESS_STOP_AT
         || running.iter().any(|account| account.is_over())
@@ -945,6 +957,12 @@ mod tests {
     use super::*;
     use crate::run::tests::is_alone;
 
+    fn looks_and_stops(running: &[&Account]) -> bool {
+        let mut left = LeftBy::default();
+        left.look();
+        stop_largest(running, &left)
+    }
+
     /// In a process of its own: with this much in `TOTAL`, a program of another test would have to stop, or be lost.
     #[test]
     fn whoever_holds_the_most_goes_until_all_fit() {
@@ -956,7 +974,7 @@ mod tests {
         for (account, mib) in accounts.iter().zip([200, 250, 256, 100, 240]) {
             account.add(mib * MIB);
         }
-        assert!(!stop_largest(&running));
+        assert!(!looks_and_stops(&running));
         assert!(!accounts.iter().any(Account::is_over));
 
         // 2.1 GiB in all, and no account past its own mark.
@@ -965,7 +983,10 @@ mod tests {
             account.add(100 * MIB);
         }
         let running: Vec<&Account> = accounts.iter().chain(&more).collect();
-        assert!(stop_largest(&running));
+        // Nobody goes before we know who left what. It is to be asked again soon.
+        assert!(stop_largest(&running, &LeftBy::default()));
+        assert!(!running.iter().any(|account| account.is_over()));
+        assert!(looks_and_stops(&running));
         let over = || -> Vec<bool> { accounts.iter().map(Account::is_over).collect() };
         assert_eq!(over(), [false, false, true, false, false]);
         assert!(!more.iter().any(Account::is_over));
@@ -984,7 +1005,7 @@ mod tests {
         assert_eq!(alone.limit(), Some(Limit::Memory));
         alone.take_off(1);
         // It is on its way out: nobody else has to go for what it still holds.
-        assert!(stop_largest(&running));
+        assert!(looks_and_stops(&running));
         assert_eq!(over(), [false, false, true, false, false]);
 
         // The one that is over has no room once there is far too much in all; the others do.
@@ -1012,7 +1033,7 @@ mod tests {
         assert_eq!(accounts[2].held(), 0);
         let less = total - TOTAL.load(Ordering::Relaxed);
         assert!(less.abs_diff(256 * MIB) < 50 * MIB, "{less}");
-        assert!(!stop_largest(&running));
+        assert!(!looks_and_stops(&running));
 
         // Machine code is not left on the account.
         let account = Arc::new(Account::default());

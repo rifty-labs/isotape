@@ -6,7 +6,7 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use crate::control::Look;
-use crate::malloc::{self, Account};
+use crate::malloc::{self, Account, LeftBy};
 use crate::process::{self, Looked, WornOut};
 use crate::run::Running;
 
@@ -80,8 +80,11 @@ pub(crate) fn wake() {
 }
 
 fn watch() {
+    let mut left = LeftBy::default();
     loop {
-        // Without the lock: it asks the system.
+        // Both without the lock, for which starts, ends and cancels wait: this looks at a large table, and the next one asks
+        // the system.
+        left.look();
         let has_runs = !lock().runs.is_empty();
         let looked = has_runs.then(|| process::look(Instant::now())).flatten();
         let Found {
@@ -89,7 +92,7 @@ fn watch() {
             overdue,
             worn_out,
             next,
-        } = look_at_all(&mut lock(), looked);
+        } = look_at_all(&mut lock(), looked, &left);
         // Reporting takes locks of others, who may be waiting for ours.
         // Before `give_up`, after which it could not be said any more. And before the programs stop: whoever hears of an
         // end may start the next run at once, and that has to go to another process.
@@ -131,13 +134,13 @@ struct Found {
 }
 
 /// Stops the runs that have to. `looked`: what was found about the memory of the whole process.
-fn look_at_all(watched: &mut Watched, looked: Option<Looked>) -> Found {
+fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> Found {
     /// While all programs together hold too much. Another one may pass the first in the meantime.
     const OFTEN: Duration = Duration::from_millis(5);
     let now = Instant::now();
     let accounts: Vec<&Arc<Account>> = watched.runs.iter().map(|run| &run.control.memory).collect();
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
-    let mut next = malloc::stop_largest(&counts).then_some(now + OFTEN);
+    let mut next = malloc::stop_largest(&counts, left).then_some(now + OFTEN);
     let (process, worn_out) =
         looked.map_or((None, None), |looked| process::act(looked, &accounts, now));
     let worn_out = watched.runs.first().cloned().zip(worn_out);
