@@ -673,6 +673,21 @@ time.sleep(10)
     fs::remove_file(level).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_socket_that_closes_while_it_speaks_is_said_as_one_that_closes_while_it_waits() {
+    let mut starter = Starter::new(YES);
+    let id = starter.process.id() as libc::pid_t;
+    // It finds the order and the closed socket together, and follows the order first.
+    // SAFETY: no pointers. The process is ours and not collected yet.
+    unsafe { libc::kill(id, libc::SIGSTOP) };
+    starter.order(START, 1);
+    starter.socket = None;
+    // SAFETY: as above.
+    unsafe { libc::kill(id, libc::SIGCONT) };
+    starter.assert_refuses("too many files open");
+}
+
 #[test]
 fn a_bound_for_memory_that_it_cannot_keep_ends_it() {
     #[cfg(target_os = "macos")]

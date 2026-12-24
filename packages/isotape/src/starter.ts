@@ -287,7 +287,8 @@ function outOfControl(bytes: number): string {
   const mib = Math.round(bytes / 2 ** 20);
   return (
     `It was out of control: macOS counts ${mib} MiB of memory for it, more than a worker process may have while the machine is short of it. ` +
-    "If no program has broken out, its runs had too much together: their limits, and shared bytes once for each run."
+    "If no program has broken out, its runs had too much together: their limits, and shared bytes once for each run. " +
+    "Lower `maxRuns` or the limits: docs/api.md, \"Placement\"."
   );
 }
 

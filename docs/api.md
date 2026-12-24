@@ -393,7 +393,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
 
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
-  system ended it. In
+  system or, [on macOS](#macos), isotape ended it for its memory. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
   `alone: true` says that it was this program or the operating system.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
@@ -811,10 +811,12 @@ next `input`.
 - **On a Mac that is short of memory** isotape [ends a process](#macos) that seems to have more than half of the machine's.
   Honest runs can reach that together: with the default limits 16 of them may take 4 GiB, half of a Mac with 8 GB. And macOS
   counts [shared bytes](#shared-bytes) again for each run that reads them: 32 runs with the same 512 MiB seem to
-  have more than 16 GiB. As long as the machine has enough, nothing happens. But if something else fills it, such a
-  process is ended, and in `'shared-process'` every tenant's runs in it resolve `'lost'`. If that must not happen, set
-  `maxRuns` and the limits such that all runs of a process stay below half. Add up for each run its `heapMiB`, its
-  `buffersMiB` and the `byteLength` of each handle it uses, and each handle once more for the process.
+  have more than 16 GiB. As long as the machine has enough, nothing happens. When it is full, of this process or of
+  something else, such a process is ended, and in `'shared-process'` every tenant's runs in it resolve `'lost'`. So if one
+  tenant's runs may take that much together, it can do this to all others again and again. If that must not happen, set
+  `maxRuns`, `maxRunsPerTenant` and the limits such that all runs of a process stay well below half. Add up for each run its
+  `heapMiB`, its `buffersMiB` and the `byteLength` of each handle it uses, and each handle once more for the process. Leave
+  room for the rest of what a process takes, see [memory to plan for](#isotape).
 - One small process, the [starter](#life-cycle), starts all workers of an `Isotape`, those of every tenant.
   Should it be killed, all of them end with it, [on macOS](#macos) with one exception. No program runs in it
   and no worker can reach it. Two `Isotape`s have one each.

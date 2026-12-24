@@ -109,6 +109,9 @@ pub fn start(lock_down: Lock, program: OsString, for_tests: &[&str]) -> ! {
     }
 }
 
+/// With too many files open Node cannot take a pipe. On Linux it says so and goes on, on macOS it closes the socket.
+const CLOSED: &str = "the service closed its socket. It may have too many files open (`ulimit -n`)";
+
 struct Starter {
     program: OsString,
     service: UnixStream,
@@ -316,13 +319,7 @@ impl Starter {
     fn hear(&mut self) -> Result<bool, String> {
         let mut buffer = [0; 1024];
         let read = match self.service.read(&mut buffer) {
-            // With too many files open Node cannot take a pipe. On Linux it says so and goes on, on macOS it closes this.
-            Ok(0) if cfg!(target_os = "macos") => {
-                return Err(
-                    "the service closed its socket. It may have too many files open (`ulimit -n`)"
-                        .into(),
-                );
-            }
+            Ok(0) if cfg!(target_os = "macos") => return Err(CLOSED.into()),
             Ok(0) => return Ok(false),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
@@ -353,8 +350,13 @@ impl Starter {
     }
 
     fn tell(&self, message: &str, descriptor: Option<BorrowedFd<'_>>) -> Result<(), String> {
-        send(&self.service, message, descriptor)
-            .map_err(|error| format!("the service cannot be told: {error}"))
+        send(&self.service, message, descriptor).map_err(|error| {
+            if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::BrokenPipe {
+                CLOSED.into()
+            } else {
+                format!("the service cannot be told: {error}")
+            }
+        })
     }
 
     fn kill_all(&mut self) {
