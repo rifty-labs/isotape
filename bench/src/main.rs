@@ -178,8 +178,10 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     if strict && !complaints.is_empty() {
         return Err(complaints.join("; "));
     }
-    if std::env::var_os(BUILT_ANEW).is_none() {
-        return go_on_built_anew(&platform);
+    match std::env::var(BUILT_ANEW) {
+        Err(_) => return go_on_built_anew(&platform, &commit),
+        Ok(built) if built != commit => return Err(SOURCES_CHANGED.into()),
+        Ok(_) => {}
     }
 
     let programs: Vec<Programs> = BUILDS
@@ -272,7 +274,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
     }
 
     if strict && (ask("git", &["rev-parse", "HEAD"])? != commit || changed_files()?.is_some()) {
-        return Err("the sources changed during the run. Nothing was written".into());
+        return Err(SOURCES_CHANGED.into());
     }
     if !strict {
         if thrown_away > 0 {
@@ -427,18 +429,20 @@ fn build(v8: &V8, archive: &Archive) -> Result<Programs, String> {
     Programs::build(cargo(), &options)
 }
 
-/// Tells a harness that [`go_on_built_anew`] has started it.
+const SOURCES_CHANGED: &str = "the sources changed during the run. Nothing was written";
+
+/// Tells a harness that [`go_on_built_anew`] has started it, and the commit it was built from.
 const BUILT_ANEW: &str = "ISOTAPE_BENCH_BUILT_ANEW";
 
 /// The scenarios and the arithmetic are in this very program, and `cargo run` may have taken an old one
 /// for new, see [`Programs`]. So it is built like the engines, and the new one takes the place of this
 /// process. Only an error comes back.
-fn go_on_built_anew(platform: &str) -> Result<(), String> {
+fn go_on_built_anew(platform: &str, commit: &str) -> Result<(), String> {
     let [v8, ..] = &BUILDS;
     let programs = build(v8, v8.archive(platform)?)?;
     let error = Command::new(programs.harness())
         .args(std::env::args_os().skip(1))
-        .env(BUILT_ANEW, "1")
+        .env(BUILT_ANEW, commit)
         .exec();
     Err(format!("cannot start the harness built just now: {error}"))
 }
