@@ -1504,10 +1504,13 @@ mod tests {
         let _inside = share.enter();
         share.run(&isolate);
         v8::scope!(let scope, &mut isolate);
-        let context = v8::Context::new(scope, v8::ContextOptions::default());
+        let context = counts::context(scope);
         let scope = &mut v8::ContextScope::new(scope, context);
         let source = v8::String::new(scope, "for (let i = 0; i < 1000; i++);").unwrap();
-        let script = v8::Script::compile(scope, source, None).unwrap();
+        let name = v8::String::empty(scope).into();
+        let origin =
+            v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+        let script = counts::script(scope, source, &origin).unwrap();
         // From here on V8 asks for nothing. A piece that it got would end the last try too.
         share.refusal.refused();
         assert!(share.is_last_try());
