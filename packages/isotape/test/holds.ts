@@ -324,7 +324,7 @@ interface Stuck {
 interface Seen {
   readonly wrong: string[];
   steps: number;
-  /** Looks at places of a program that goes on. */
+  /** Looks at places of a program that goes on, once its run has left the process. */
   kept: number;
   /** Looks now, between two steps: something may have changed, and the pool did not notice. */
   look(): void;
@@ -405,7 +405,7 @@ export function watchSteps(t: TestContext): Seen {
       for (const id of places.keys()) if (!runs.has(id) && !session.staying.includes(id)) places.delete(id);
       for (const id of session.staying) {
         const own = places.get(id) ?? [];
-        if (own.length > 0) seen.kept++;
+        if (own.length > 0 && !runs.has(id)) seen.kept++;
         if (own.some((place) => !file!.state.places.includes(place))) tell("a place is free that a thread may still read");
       }
     }

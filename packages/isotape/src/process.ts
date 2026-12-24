@@ -723,7 +723,7 @@ export class WorkerProcess implements ChildOwner, Place {
       run.request.input.long.forEach((long, i) => (long.bytes = file.read(run.places[i]!)));
     } catch (cause) {
       const message =
-        "The worker process that had the run ended before it began, and its input could not be read again for the next one. " +
+        "The worker process did not begin the run, and its input could not be read again for the next one. " +
         "Nothing of the program ran, so you can call `run` again. Often this means that the service has no memory left.";
       run.reject(new IsotapeError("ISOTAPE_WORKER_START_FAILED", message, { cause }));
     }
