@@ -1046,11 +1046,14 @@ mod tests {
         let isolate = &mut isolate.isolate;
         {
             v8::scope!(let scope, isolate);
-            let context = v8::Context::new(scope, Default::default());
+            let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
             let code = "globalThis.all = Array.from({ length: 1e5 }, () => [])";
             let code = v8::String::new(scope, code).unwrap();
-            let script = v8::Script::compile(scope, code, None).unwrap();
+            let name = v8::String::empty(scope).into();
+            let origin =
+                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+            let script = counts::script(scope, code, &origin).unwrap();
             script.run(scope).unwrap();
         }
         let clock = ThreadClock::of_this_thread();

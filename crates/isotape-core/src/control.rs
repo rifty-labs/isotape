@@ -547,7 +547,7 @@ mod tests {
     /// The control of a run on this thread.
     fn started(grace: Grace) -> Control {
         crate::engine::start(crate::engine::abort);
-        let isolate = v8::Isolate::new(Default::default());
+        let isolate = crate::counts::isolate(Default::default());
         let control = endless().with_grace(grace);
         control.attach(isolate.thread_safe_handle()).unwrap();
         control
