@@ -1,0 +1,502 @@
+//! The names of an object, known from another one that V8 keeps in the same way.
+//!
+//! V8 gives objects that were made alike one hidden class, which it calls a map. Two objects with the same class have the
+//! same prototype, the same names in the same order, enumerable or not in the same places, and getters in the same places.
+//! So all that is read once, and for the next object only the values.
+//!
+//! V8's API does not tell the class, so we read it from the object: [`words`].
+//!
+//! **What is known lives for one value.** It is found out and used in one [`walk`](crate::codec::walk), in which V8 runs no
+//! code of the program, and dropped after it. So nobody can change an object between the look at a class and its use.
+//!
+//! **What V8 itself may change on a class meanwhile,** in place and without making a new one, by its sources
+//! (`objects/map.h`, `map.cc`, `map-updater.cc`, `keys.cc`, `heap/mark-compact.cc`):
+//!
+//! - Where it lies: a collection moves it. So we keep an object that has it, never its address.
+//! - The list of enumerable names, once somebody has asked for it (`InitializeFastPropertyEnumCache`). A copy.
+//! - The rest of a list of properties it shares with classes that are gone (`TrimDescriptorArray`): those behind its own.
+//! - What kinds of values a field may hold, that it is no constant any more, that the class is out of date
+//!   (`UpdateFieldType`, `ReplaceDescriptors`, `set_is_deprecated`). For that somebody has to write to an object, and
+//!   nobody does. Even then names, order, attributes and whether it is a getter stay: `UpdateFieldType` checks that the
+//!   property is a value, and all else makes a new class.
+//! - Its size, while the first objects of a constructor are made. None are.
+//!
+//! Its names, their order, their attributes and its prototype are never changed in place. Another prototype, another name
+//! or a getter instead of a value is another class. Reading a value does not move an object to another class: only a write
+//! does (`JSObject::MigrateInstance`).
+
+use std::rc::Rc;
+use std::sync::Once;
+
+use crate::engine;
+
+/// This many objects of a class are read the usual way first. To read the names for all others costs as much as three or
+/// four objects save.
+const USUAL_FIRST: u32 = 4;
+
+/// Classes that are known at a time, in groups. Which group a class belongs to follows from its address. If its group is
+/// full, it takes the place of another.
+const PLACES: usize = 64;
+const GROUP: usize = 4;
+
+/// Objects with more names, or more bytes of them, are read the usual way: what is known of a class takes memory of the
+/// program.
+const MOST_NAMES: u32 = 100;
+const LONGEST_NAMES: usize = 1024;
+
+/// What was found out while one value is read. No code of the program runs meanwhile, so it stays true.
+#[derive(Default)]
+pub(crate) struct Classes<'s> {
+    places: Vec<Option<Seen<'s>>>,
+    /// An object without elements.
+    empty: Option<v8::Local<'s, v8::Object>>,
+    /// Objects whose names were not read.
+    pub(crate) known: u32,
+    /// Read all objects the usual way.
+    #[cfg(test)]
+    pub(crate) is_off: bool,
+}
+
+struct Seen<'s> {
+    /// The last one that was read the usual way. It has the class, wherever that is now.
+    object: v8::Local<'s, v8::Object>,
+    names: Is<'s>,
+}
+
+enum Is<'s> {
+    Read(u32),
+    Unfit,
+    Known(Rc<Names<'s>>),
+}
+
+/// The names of all objects of one class.
+#[derive(Default)]
+pub(crate) struct Names<'s> {
+    all: Vec<Name<'s>>,
+    /// As they stand in a message, one after another: the length, then Latin-1.
+    written: Vec<u8>,
+}
+
+struct Name<'s> {
+    key: v8::Local<'s, v8::Value>,
+    units: usize,
+    /// Where it ends in `written`.
+    end: usize,
+}
+
+impl<'s> Names<'s> {
+    /// Whether there may be one more, with so many units.
+    pub(crate) fn has_room(&self, units: usize) -> bool {
+        self.written.len() + units <= LONGEST_NAMES
+    }
+
+    /// The caller fills in the text.
+    pub(crate) fn add(&mut self, key: v8::Local<'s, v8::Value>, units: usize) -> &mut [u8] {
+        isotape_protocol::put_text_head(&mut self.written, units);
+        let start = self.written.len();
+        self.written.resize(start + units, 0);
+        self.all.push(Name {
+            key,
+            units,
+            end: start + units,
+        });
+        &mut self.written[start..]
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.all.len() as u32
+    }
+
+    /// Its units, and how it stands in a message.
+    pub(crate) fn written(&self, index: u32) -> (usize, &[u8]) {
+        let index = index as usize;
+        let start = index.checked_sub(1).map_or(0, |last| self.all[last].end);
+        let name = &self.all[index];
+        (name.units, &self.written[start..name.end])
+    }
+
+    pub(crate) fn key(&self, index: u32) -> v8::Local<'s, v8::Value> {
+        self.all[index as usize].key
+    }
+}
+
+/// What to do with an object.
+pub(crate) enum Look<'s> {
+    /// These are its names, and each has a value of its own.
+    Known(Rc<Names<'s>>),
+    /// Read it the usual way.
+    Usual,
+    /// So too, and [`Classes::learn`] its names.
+    Learn,
+}
+
+impl<'s> Classes<'s> {
+    pub(crate) fn look(
+        &mut self,
+        scope: &v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+    ) -> Look<'s> {
+        #[cfg(test)]
+        if self.is_off {
+            return Look::Usual;
+        }
+        if !words::ARE_READ || self.places.is_empty() {
+            return Look::Usual;
+        }
+        // Before anything is read: this may collect garbage.
+        let empty = *self.empty.get_or_insert_with(|| v8::Object::new(scope));
+        let (true, Some(seen)) = self.place(object) else {
+            return Look::Usual;
+        };
+        // It is a plain object as the other. Names that are numbers are not in the class.
+        let has_numbers = !words::have_the_same_elements(object, empty);
+        match &mut seen.names {
+            Is::Read(times) if *times < USUAL_FIRST => {
+                *times += 1;
+                Look::Usual
+            }
+            Is::Unfit => Look::Usual,
+            _ if has_numbers => Look::Usual,
+            Is::Read(_) => Look::Learn,
+            Is::Known(names) => {
+                let names = names.clone();
+                self.known += 1;
+                Look::Known(names)
+            }
+        }
+    }
+
+    /// `object` is a plain one, and is being read the usual way.
+    pub(crate) fn remember(&mut self, object: v8::Local<'s, v8::Object>) {
+        if !words::ARE_READ {
+            return;
+        }
+        if self.places.is_empty() {
+            self.places.resize_with(PLACES, || None);
+        }
+        if let (false, place) = self.place(object) {
+            let names = Is::Read(1);
+            *place = Some(Seen { object, names });
+        }
+    }
+
+    /// `names` are those of `object`, or `None` if they are not for others to have.
+    pub(crate) fn learn(
+        &mut self,
+        object: v8::Local<'s, v8::Object>,
+        names: Option<Names<'s>>,
+    ) -> Option<Rc<Names<'s>>> {
+        let names = names
+            .filter(|_| words::class_has_names(object))
+            .map(Rc::new);
+        // The collector may have moved the class since `look`: then it has another place.
+        let is = names.clone().map_or(Is::Unfit, Is::Known);
+        *self.place(object).1 = Some(Seen { object, names: is });
+        names
+    }
+
+    /// Whether the class of `object` has a place, and that, or the one it can take.
+    fn place(&mut self, object: v8::Local<'s, v8::Object>) -> (bool, &mut Option<Seen<'s>>) {
+        let group = words::mixed(object) % (PLACES / GROUP);
+        let group = &mut self.places[group * GROUP..][..GROUP];
+        let has = |seen: &Seen| words::have_one_class(object, seen.object);
+        let found = group
+            .iter()
+            .position(|place| place.as_ref().is_some_and(has));
+        let free = || group.iter().position(Option::is_none).unwrap_or(0);
+        let at = found.unwrap_or_else(free);
+        (found.is_some(), &mut group[at])
+    }
+
+    pub(crate) fn may_have(names: u32) -> bool {
+        names <= MOST_NAMES
+    }
+}
+
+/// What we read of V8's memory. Each address is used at once: every function begins with the handle, and nothing in here
+/// asks V8 for anything, so no collection comes in between.
+#[cfg(all(
+    feature = "ptrcomp",
+    any(target_os = "linux", target_os = "macos"),
+    target_endian = "little"
+))]
+mod words {
+    // Where the words are is in V8's sources. The first two are in `include/v8-internal.h` too, for whoever builds on V8.
+    const _: () = assert!(
+        v8::MAJOR_VERSION == 15 && v8::MINOR_VERSION == 8,
+        "another V8: compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md, then change this number"
+    );
+
+    /// `kHeapObjectMapOffset`: the class of whatever lies on V8's heap.
+    const CLASS: usize = 0;
+    /// `kMapInstanceTypeOffset`: in a class, 16 bits that say what its objects are.
+    const TYPE: usize = 8;
+    /// `kJSObjectType`: an object without content of its own kind, without interceptors and access checks.
+    const PLAIN: u16 = 0x421;
+    /// `JSObject::elements_`: the properties whose names are numbers.
+    const ELEMENTS: usize = 8;
+    /// `Map::bit_field3_`
+    const BITS: usize = 12;
+    /// `Map::Bits3::IsDictionaryMapBit`: V8 keeps objects with many names, or from which some were deleted, as tables.
+    /// Then the names are not in the class, and an object with others may have it too.
+    const IS_TABLE: u32 = 1 << 21;
+
+    pub(super) const ARE_READ: bool = true;
+
+    /// The address of its class, mixed. Another after a collection has moved that.
+    pub(super) fn mixed(object: v8::Local<'_, v8::Object>) -> usize {
+        // Classes lie side by side, a few words each.
+        (class(object).wrapping_mul(0x9e37_79b9) >> 16) as usize
+    }
+
+    pub(super) fn have_one_class(
+        one: v8::Local<'_, v8::Object>,
+        other: v8::Local<'_, v8::Object>,
+    ) -> bool {
+        class(one) == class(other)
+    }
+
+    /// Both are plain objects: `{}`, or of the class of one.
+    pub(super) fn have_the_same_elements(
+        one: v8::Local<'_, v8::Object>,
+        other: v8::Local<'_, v8::Object>,
+    ) -> bool {
+        // SAFETY: a plain object has three words before its own properties: the class, the properties that did not fit, the
+        // elements. The addresses come from the handles just now, and nothing here can move the objects.
+        let elements =
+            |object| unsafe { address(object).wrapping_add(ELEMENTS).cast::<u32>().read() };
+        elements(one) == elements(other)
+    }
+
+    /// Whether every object of its class has its names, and is plain.
+    pub(super) fn class_has_names(object: v8::Local<'_, v8::Object>) -> bool {
+        // SAFETY: the address comes from the handle just now, and nothing here can move the object or its class. All of a
+        // program's heap lies in the same 4 GiB, and a compressed pointer, which has its lowest bit set, is the lower half
+        // of the whole one. A class is longer than what we read of it. V8's other threads may mark it meanwhile; they
+        // write to none of these fields.
+        let (kind, bits) = unsafe {
+            let class = class(object) as usize;
+            let class = address(object).map_addr(|address| address & !0xffff_ffff | (class - 1));
+            let kind = class.wrapping_add(TYPE).cast::<u16>().read();
+            (kind, class.wrapping_add(BITS).cast::<u32>().read())
+        };
+        kind == PLAIN && bits & IS_TABLE == 0
+    }
+
+    fn class(object: v8::Local<'_, v8::Object>) -> u32 {
+        // SAFETY: whatever lies on V8's heap begins with its class. The address comes from the handle just now, and nothing
+        // here can move the object.
+        unsafe { address(object).wrapping_add(CLASS).cast::<u32>().read() }
+    }
+
+    /// Good until V8 is asked for anything.
+    fn address(object: v8::Local<'_, v8::Object>) -> *const u8 {
+        // SAFETY: a `v8::Local` points to a place that V8's collector keeps up to date, with the address of the object and
+        // its lowest bit set. It is alive as long as the scope it is borrowed from.
+        let tagged = unsafe { (&raw const *object).cast::<*const u8>().read() };
+        tagged.wrapping_sub(1)
+    }
+}
+
+/// Without pointer compression, or on another system, nothing is read, and every object is read the usual way.
+#[cfg(not(all(
+    feature = "ptrcomp",
+    any(target_os = "linux", target_os = "macos"),
+    target_endian = "little"
+)))]
+mod words {
+    type Object<'s> = v8::Local<'s, v8::Object>;
+
+    pub(super) const ARE_READ: bool = false;
+
+    pub(super) fn mixed(_: Object<'_>) -> usize {
+        0
+    }
+    pub(super) fn have_one_class(_: Object<'_>, _: Object<'_>) -> bool {
+        false
+    }
+    pub(super) fn have_the_same_elements(_: Object<'_>, _: Object<'_>) -> bool {
+        false
+    }
+    pub(super) fn class_has_names(_: Object<'_>) -> bool {
+        false
+    }
+}
+
+/// Ends the process if the words are not where we read them. Once for a process, before the first is used, with objects of
+/// our own.
+pub(crate) fn check(scope: &mut v8::PinScope<'_, '_>) {
+    static CHECK: Once = Once::new();
+    if words::ARE_READ && !CHECK.is_completed() {
+        v8::scope!(let scope, scope);
+        // Without room for the objects the run is being stopped, and nothing more is read.
+        if let Some(wrong) = what_is_wrong(scope) {
+            if let Some(wrong) = wrong {
+                engine::die(format!(
+                    "this build of V8 keeps its objects in another way than isotape reads them ({wrong}); build \
+                     isotape with the version of the crate `v8` that it asks for"
+                ));
+            }
+            CHECK.call_once(|| {});
+        }
+    }
+}
+
+/// `None` if V8 has no room for the objects.
+fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str>> {
+    use words::{class_has_names, have_one_class, have_the_same_elements};
+
+    let runs = v8::Function::new(
+        scope,
+        |_: &mut v8::PinScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue| {},
+    )?;
+    let scope = &*scope;
+    let value = v8::null(scope).into();
+    let key = |name: &str| v8::String::new(scope, name).map(v8::Local::<v8::Name>::from);
+    let with = |names: &[&str]| {
+        let object = v8::Object::new(scope);
+        for name in names {
+            object.create_data_property(scope, key(name)?, value)?;
+        }
+        Some(object)
+    };
+    let (none, also_none) = (v8::Object::new(scope), v8::Object::new(scope));
+    let (one, other) = (with(&["one"])?, with(&["other"])?);
+    let numbers = with(&["one", "0"])?;
+    let getter = with(&[])?;
+    let nothing = v8::undefined(scope).into();
+    let runs = v8::PropertyDescriptor::new_from_get_set(runs.into(), nothing);
+    getter.define_property(scope, key("one")?, &runs)?;
+    let table = v8::Object::with_prototype_and_properties(
+        scope,
+        none.get_prototype(scope)?,
+        &[key("one")?],
+        &[value],
+    );
+    let array = v8::Array::new(scope, 0).into();
+    // A program may have run in here before. V8 notes at the class of `{}` which others came from it, up to a bound, and
+    // behind that each object gets a class of its own. So nothing here counts on one class for two objects with names.
+    let expected = [
+        ("the class", have_one_class(none, also_none)),
+        ("the class with a name", !have_one_class(one, none)),
+        ("the class of other names", !have_one_class(one, other)),
+        ("the class with a getter", !have_one_class(one, getter)),
+        ("no elements", have_the_same_elements(one, none)),
+        ("the elements", !have_the_same_elements(one, numbers)),
+        (
+            "a class with names",
+            class_has_names(none) && class_has_names(one),
+        ),
+        ("a table", !class_has_names(table)),
+        ("the type", !class_has_names(array)),
+    ];
+    Some(
+        expected
+            .iter()
+            .find(|(_, is_so)| !is_so)
+            .map(|(what, _)| *what),
+    )
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+mod tests {
+    use isotape_protocol::write_value;
+
+    use super::words;
+    use crate::codec;
+    use crate::counts;
+    use crate::run::tests::{in_a_run, is_alone};
+
+    /// Makes one random value at each call: lists of objects that were made alike, with something odd here and there.
+    /// Between two calls it changes objects of the values before.
+    const PROGRAM: &str = include_str!("classes/random.js");
+
+    fn run<'s>(scope: &v8::PinScope<'s, '_>, program: &str) -> v8::Local<'s, v8::Value> {
+        let source = v8::String::new(scope, program).unwrap();
+        let name = v8::String::new(scope, "program.js").unwrap().into();
+        let origin =
+            v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+        let script = counts::script(scope, source, &origin).unwrap();
+        script.run(scope).unwrap()
+    }
+
+    /// V8 notes at the class of `{}` what became of objects that began with it, up to a bound. Behind that, objects made
+    /// alike have a class of their own each.
+    #[test]
+    fn no_program_can_make_the_check_fail() {
+        if !is_alone("classes::tests::no_program_can_make_the_check_fail") {
+            return;
+        }
+        let have_one_class = in_a_run(
+            || {},
+            |scope, control| {
+                let program =
+                    "const kept = Array.from({ length: 2000 }, (_, i) => ({ ['n' + i]: null }));
+                    const heirs = kept.map((it) => Object.setPrototypeOf({}, it));
+                    [0, 1].map(() => { const it = {}; it.one = null; return it; })";
+                let made = run(scope, program).cast::<v8::Array>();
+                let [one, same] = [0, 1].map(|at| made.get_index(scope, at).unwrap().cast());
+                codec::walk(scope, control, |_| {});
+                words::have_one_class(one, same)
+            },
+        );
+        assert!(!have_one_class, "the program has to reach the bound");
+    }
+
+    /// Random programs, ordinary and hostile. What crosses must not depend on what was read before it: the same bytes, or
+    /// the same refusal of the same place.
+    #[test]
+    fn an_object_is_read_the_same_whatever_was_read_before() {
+        if !is_alone("classes::tests::an_object_is_read_the_same_whatever_was_read_before") {
+            return;
+        }
+        let (known, written, refused) = in_a_run(
+            || {},
+            |scope, control| {
+                let made = run(scope, PROGRAM);
+                let made = made.try_cast::<v8::Array>().unwrap();
+                let [next, ran] = [0, 1].map(|at| {
+                    let function = made.get_index(scope, at).unwrap();
+                    function.try_cast::<v8::Function>().unwrap()
+                });
+                let nothing: v8::Local<v8::Value> = v8::undefined(scope).into();
+                let (mut known, mut written, mut refused) = (0, 0, 0);
+                for round in 0..4000 {
+                    v8::scope!(let scope, scope);
+                    let value = next
+                        .call(scope, nothing, &[])
+                        .expect("the program does not throw");
+                    // Often it ends for this in the middle of an object.
+                    let most = if round % 4 == 0 { round * 7 } else { u32::MAX };
+                    let mut read = |is_off: bool| {
+                        let mut message = Vec::new();
+                        let end = codec::walk(scope, control, |values| {
+                            values.classes.is_off = is_off;
+                            let value = values.own(value);
+                            let end = write_value(&mut message, values, &value, most);
+                            known += values.classes.known;
+                            end
+                        });
+                        end.map(|_| message).map_err(|error| format!("{error:?}"))
+                    };
+                    let (usual, by_class) = (read(true), read(false));
+                    let ran = ran.call(scope, nothing, &[]).unwrap();
+                    assert_eq!(ran.int32_value(scope), Some(0), "code of the program ran");
+                    assert!(
+                        usual == by_class,
+                        "round {round}: {usual:?}, by class {by_class:?}"
+                    );
+                    match usual {
+                        Ok(_) => written += 1,
+                        Err(_) => refused += 1,
+                    }
+                }
+                (known, written, refused)
+            },
+        );
+        assert!(
+            known > 20_000 && written > 1000 && refused > 1000,
+            "{known} {written} {refused}"
+        );
+    }
+}

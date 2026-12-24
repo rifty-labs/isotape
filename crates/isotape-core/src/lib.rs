@@ -93,6 +93,7 @@
 //! ```
 
 mod allocator;
+mod classes;
 mod clock;
 mod codec;
 mod control;

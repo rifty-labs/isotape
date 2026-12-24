@@ -36,6 +36,8 @@ pub struct Counts {
     /// [`BytesFile`](crate::BytesFile). One that is nearly all of its message is not: see
     /// [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
+    /// Objects of programs that were read without asking V8 for their names: others made like them had been read before.
+    pub known_names: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -51,6 +53,7 @@ static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
+static KNOWN_NAMES: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -68,6 +71,7 @@ pub fn counts() -> Counts {
         forms_made: FORMS_MADE.load(Relaxed),
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
+        known_names: KNOWN_NAMES.load(Relaxed),
     }
 }
 
@@ -77,6 +81,10 @@ pub(crate) fn long_copy() {
 
 pub(crate) fn spare_dropped() {
     SPARES_DROPPED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn known_names(objects: u32) {
+    KNOWN_NAMES.fetch_add(objects, Relaxed);
 }
 
 pub(crate) fn answers_are_handed() {

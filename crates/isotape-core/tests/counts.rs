@@ -74,12 +74,15 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         forms_made: after.forms_made - before.forms_made,
         answers_handed: after.answers_handed - before.answers_handed,
         long_copies: after.long_copies - before.long_copies,
+        known_names: after.known_names - before.known_names,
     };
     (cost, pieces)
 }
 
 #[test]
 fn a_run_costs_what_is_written_here() {
+    objects_that_were_made_alike_are_asked_for_their_names_once();
+
     let plain = Counts {
         isolates: 1,
         contexts: 1,
@@ -258,4 +261,51 @@ fn a_run_costs_what_is_written_here() {
     let code = "export default new Uint8Array(2 ** 20 + 1)";
     let (_, pieces) = cost(program(code), &bytes);
     assert_eq!(pieces, 1, "writing bytes");
+}
+
+/// However a program makes them. All in one test: the counts are those of the process.
+fn objects_that_were_made_alike_are_asked_for_their_names_once() {
+    // Four are read as if there were no others, and from the fifth we learn the names.
+    const FIRST: u32 = 5;
+    let known = |make: &str| {
+        let code = format!(
+            "const all = Array.from({{ length: 1000 }}, (_, i) => ({make})); export default async (_, {{ get }}) => {{ \
+             await get(all); await get(all); return 1; }}"
+        );
+        let before = counts().known_names;
+        let program = program(&code).host_function("get").limits(Limits {
+            value_bytes: 64 << 20,
+            ..common::small()
+        });
+        common::answered(program, &Model::Null, false)
+            .0
+            .assert_value("1");
+        counts().known_names - before
+    };
+    // What is known is dropped after each message.
+    let two = |objects: u32| 2 * objects;
+    assert_eq!(known("{ id: i, name: 'x', open: true }"), two(1000 - FIRST));
+    // The names of the inner ones are others, and known as well. The first `id` and the first `a` are whole numbers. When
+    // V8 sees that others are not, it takes another class for all that come after.
+    let inner = "{ id: i / 2, all: [{ a: 1 }, { a: 1.5 }], of: { id: i, name: '' } }";
+    assert_eq!(known(inner), two(4000 - 3 * FIRST - 2));
+    // Names that are not Latin-1, more than a hundred, or more than 1 KiB of them.
+    assert_eq!(known("{ я: 1 }"), 0);
+    let many = |names: u32, tail: &str| {
+        known(&format!(
+            "Object.fromEntries(Array.from({{ length: {names} }}, (_, i) => ['n' + i + '{tail}', 1]))"
+        ))
+    };
+    assert_eq!(many(100, ""), two(1000 - FIRST));
+    assert_eq!(many(101, ""), 0);
+    assert_eq!(many(10, &"x".repeat(101)), 0);
+    // Names that are not in the hidden class: numbers, and those V8 keeps in a table.
+    assert_eq!(known("{ a: 1, 0: 1 }"), 0);
+    assert_eq!(
+        known("(() => { const it = { a: 1, b: 2 }; delete it.a; return it; })()"),
+        0
+    );
+    // There is room for 64 kinds, but those that would lie too close together share it.
+    let kinds = known("{ ['a' + i % 40]: 1, b: 2 }");
+    assert!(kinds > two(600), "{kinds}");
 }

@@ -1117,7 +1117,7 @@ pub(crate) mod tests {
     }
 
     /// In the context of a run that has no program yet. `before` comes when it has its isolate.
-    fn in_a_run<R: Send + 'static>(
+    pub(crate) fn in_a_run<R: Send + 'static>(
         before: impl FnOnce() + Send + 'static,
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
