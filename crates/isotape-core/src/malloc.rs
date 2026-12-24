@@ -51,7 +51,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
-use crate::{isolate, watchdog};
+use crate::{engine, isolate, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -471,7 +471,8 @@ impl Table {
             let filter = self.filter(scattered);
             let count = filter.load(Ordering::Relaxed);
             if count != MANY {
-                filter.store(count - 1, Ordering::Relaxed);
+                // It is 1 at least. A panic would keep the lock.
+                filter.store(count.saturating_sub(1), Ordering::Relaxed);
             }
             Some(owner)
         })
@@ -629,7 +630,16 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
     if owner.is_null() || block.is_null() {
         return;
     }
-    let size = size().unwrap_or_else(|| source::size(block));
+    let size = match size() {
+        Some(size) => {
+            // Else `freed` could take it for one that was not counted, and the program would pay for ever.
+            if cfg!(debug_assertions) && size != source::size(block) {
+                engine::die("a block of `malloc` has another size than we learnt");
+            }
+            size
+        }
+        None => source::size(block),
+    };
     let weight = weight(scatter(block.addr()), size);
     if weight == 0 {
         return;
@@ -668,7 +678,7 @@ fn freed(block: *mut c_void) {
     if !TABLE.may_have(block.addr()) {
         return;
     }
-    // Before the lock, which is a write to memory that other threads use: a block that does not count makes none.
+    // Before the lock, which is a write to memory that other threads use: most blocks make none.
     let weight = weight(scatter(block.addr()), source::size(block));
     if weight == 0 {
         return;
@@ -915,14 +925,6 @@ mod tests {
         install();
         // SAFETY: zeros are a valid `Table`: free slots, open locks, nothing in the filter.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
-        // Of one shard, so that some places get more blocks than their count can tell.
-        let mut places: HashMap<usize, Vec<usize>> = HashMap::new();
-        let place = |address| home(scatter(address)) / (SLOTS / PLACES);
-        (1..)
-            .map(|i| i * 16)
-            .filter(|&address| shard(scatter(address)) == 3 && place(address) < 4)
-            .take(2000)
-            .for_each(|address| places.entry(place(address)).or_default().push(address));
         // Always the same series.
         let mut random = 1u64;
         let mut next = |below: usize| {
@@ -931,9 +933,9 @@ mod tests {
                 .wrapping_add(1);
             (random >> 33) as usize % below
         };
-        for (place, addresses) in places {
-            // Few of them at a time in two of the places, all of them in the others.
-            let addresses = &addresses[..if place < 2 { 200 } else { addresses.len() }];
+        // More of them in two of the places than their number can tell.
+        for (place, blocks) in [(0, 200), (1, 200), (2, 500), (3, 500)] {
+            let addresses: Vec<usize> = addresses(place).take(blocks).collect();
             let filter = &table.filter[3][place];
             let mut is_in = vec![false; addresses.len()];
             let mut was_full = false;
@@ -966,6 +968,53 @@ mod tests {
         }
     }
 
+    /// Each thread has its own blocks, and all are in one place of the filter.
+    #[test]
+    fn threads_that_change_one_place_of_the_filter_lose_no_block() {
+        install();
+        // SAFETY: as above.
+        let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        let addresses: Vec<usize> = addresses(5).take(4).collect();
+        let together = std::sync::Barrier::new(addresses.len());
+        let (table, together) = (&table, &together);
+        thread::scope(|scope| {
+            for address in addresses {
+                scope.spawn(move || {
+                    together.wait();
+                    for _ in 0..100_000 {
+                        let owner = ptr::null();
+                        assert!(table.enter(Entry { address, owner }));
+                        assert!(table.may_have(address), "{address} is denied");
+                        assert!(table.leave(address).is_some(), "{address} is lost");
+                    }
+                });
+            }
+        });
+        assert_eq!(table.filter[3][5].load(Ordering::Relaxed), 0);
+    }
+
+    /// Addresses of blocks in this place of the filter for shard 3, whatever `SECRET` is.
+    fn addresses(place: usize) -> impl Iterator<Item = usize> {
+        let secret = SECRET.load(Ordering::Relaxed);
+        // What `scatter` multiplies by, undone. Each step doubles the bits that are right, from 3.
+        let undo = (0..5).fold(secret, |undo, _| {
+            undo.wrapping_mul(2u64.wrapping_sub(secret.wrapping_mul(undo)))
+        });
+        let of_place = 3 << 40 | ((place * (SLOTS / PLACES)) as u64) << 20;
+        (0..1u64 << 16)
+            .map(move |other| (other << 48 | of_place).wrapping_mul(undo))
+            // An address loses 4 bits in `scatter`.
+            .filter(|scaled| scaled >> 60 == 0)
+            .map(|scaled| (scaled << 4) as usize)
+            .inspect(move |&address| {
+                let scattered = scatter(address);
+                assert_eq!(
+                    (shard(scattered), home(scattered) / (SLOTS / PLACES)),
+                    (3, place)
+                );
+            })
+    }
+
     /// If this fails after an update of V8, blocks are asked for in a way that gives them another size than
     /// `malloc` does, and `known` in `partition_alloc.rs` is wrong for it.
     #[test]
@@ -980,6 +1029,8 @@ mod tests {
             fn delete(block: *mut c_void);
         }
         assert!(install());
+        // For a program, so that `allocated` compares too: it knows from which list each function gets the size.
+        let _owner = Owner::enter(Arc::default());
         for asked in 0..GRAIN + 1000 {
             // SAFETY: plain use of the functions of C and C++, every block is freed once by the function
             // that belongs to the one it came from.
