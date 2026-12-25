@@ -168,6 +168,8 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** Whether its first runs, those that came before it was idle for the first time, still go on. */
   isNew = true;
+  /** See `givenNow`. */
+  isJustGiven = false;
   /** When its tenant had it and it was up. */
   since = performance.now();
   /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. Not set if the process names nobody. */
@@ -231,6 +233,12 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#child.launch();
   }
 
+  /** It was up when its tenant got it. What the service asks for in this turn of the event loop begins with the first run. */
+  givenNow(): void {
+    this.isJustGiven = true;
+    setImmediate(() => (this.isJustGiven = false));
+  }
+
   /** For the tests: test/holds.ts has what must be true of it after every step. */
   get state() {
     return {
@@ -289,6 +297,14 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   get isSpareStart(): boolean {
     return this.#wasSpare && !this.#child.isReady;
+  }
+
+  /**
+   * Whether it is such a one and was told to end. The system may take long over that, or never do it, so nobody waits for its
+   * place: it is there beside the others until it is gone, as it was before a tenant had it, and there is no spare one meanwhile.
+   */
+  get isBeside(): boolean {
+    return this.isSpareStart && this.isEnding;
   }
 
   get busyUntil(): number {

@@ -57,6 +57,8 @@ export interface Place {
   readonly idleSince: number;
   /** Whether the system has started it, and it has said that it can run programs. */
   readonly isReady: boolean;
+  /** Whether it was the spare one and up, and its tenant has got it only now. */
+  readonly isJustGiven: boolean;
   /**
    * Whether it takes no more runs: a program in it did not stop, programs have left too much in it, or it was started for
    * one run alone. Those it has go on.
@@ -66,6 +68,8 @@ export interface Place {
   readonly isForOne: boolean;
   /** Whether it is about to be gone. */
   readonly isEnding: boolean;
+  /** Whether nobody counts it meanwhile: it was the spare one, and never was up. */
+  readonly isBeside: boolean;
   /** The one that is started when this one is gone. */
   readonly successor: object | undefined;
 }
@@ -114,9 +118,10 @@ export interface Step<R, P> {
 }
 
 /**
- * How many processes there may be with those that take no more runs. Each of these has a run, or is ended at once. So when
- * a run may start, fewer than `maxRuns` are busy, and at this bound one is idle or about to be gone: nobody ever waits
- * for the runs in a process that is leaving, however long they go on and however often a tenant brings that about.
+ * How many processes there may be with those that take no more runs, beside the spare one. Each of these has a run, or is
+ * ended at once. So when a run may start, fewer than `maxRuns` are busy, and at this bound one is idle or about to be gone:
+ * nobody ever waits for the runs in a process that is leaving, however long they go on and however often a tenant brings
+ * that about.
  */
 export function mostProcesses({ maxRuns, maxProcesses }: Rules): number {
   return Math.max(maxProcesses, maxRuns + 1);
@@ -489,10 +494,10 @@ function firstWithRoom<P extends Place>({ open }: { readonly open: Waiting<unkno
 }
 
 /**
- * A promised process still takes runs of its tenant until it is ready for the first one, if nobody else can use the
- * place. They run side by side, so the one it is promised to waits for one of them at most. Otherwise a service with
- * more tenants than processes would start a process for each run. As many as may run at once, also if some of them are
- * cancelled: it may take long to be ready.
+ * A promised process still takes runs of its tenant until it is ready for the first one, or those that wait when the tenant
+ * gets one that is or come in that turn of the event loop, if nobody else can use the place. They run side by side, so the
+ * one it is promised to waits for one of them at most. Otherwise a service with more tenants than processes would start a
+ * process for each run. As many as may run at once, also if some of them are cancelled: it may take long to be ready.
  *
  * One that is to have a process of its own does not go there. It waits until there may be one more: see where `sentAway` is
  * looked at.
@@ -517,9 +522,9 @@ function hasRoom(process: Place, heapMiB: number): boolean {
   return process.heapMiB + heapMiB <= HEAP_MIB;
 }
 
-/** Whether it has runs that begin when it is ready. Nobody knows yet when they end. */
-function isStarting({ isReady, isLeaving, runs }: Place): boolean {
-  if (isReady || isLeaving) return false;
+/** Whether it has runs that begin when it is ready, or have begun only now. Nobody knows yet when they end. */
+function isStarting({ isReady, isJustGiven, isLeaving, runs }: Place): boolean {
+  if ((isReady && !isJustGiven) || isLeaving) return false;
   for (const { stoppedAt } of runs) if (stoppedAt === Infinity) return true;
   return false;
 }
@@ -551,8 +556,8 @@ interface Candidate<P> {
  * the idle ones that whose tenant is last in line or not there, then the longest idle.
  *
  * One that ends has its place until it is gone, unless it was for one run alone: that had none. So more than
- * `maxProcesses` come about only while some are leaving that still have runs, and are left when those have ended for no
- * longer than it takes the system to end a process.
+ * `maxProcesses` come about only while some are leaving that still have runs, or while one ends that was driven out by a
+ * tenant that got the spare one, and are left for no longer than it takes the system to end a process.
  */
 function roomOf<R extends Work, P extends Place>(
   rules: Rules,
@@ -564,8 +569,8 @@ function roomOf<R extends Work, P extends Place>(
   let all = 0;
   let endings = 0;
   for (const process of processes) {
-    // Another one has its place already.
-    if (process.successor !== undefined) continue;
+    // Another one has its place already, or it has none.
+    if (process.successor !== undefined || process.isBeside) continue;
     all++;
     if (process.isEnding) {
       // One that `maxProcesses` counts first: only that one makes room there.

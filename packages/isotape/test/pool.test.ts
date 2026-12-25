@@ -34,7 +34,7 @@ function spawns(t: TestContext, then = () => {}) {
 }
 
 test("each tenant has a process of its own, and keeps it", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 2 });
+  const { run } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   await run("a");
   const [first] = workers();
   await Promise.all([run("a"), run("a"), run("b")]);
@@ -159,7 +159,7 @@ test("a run that is refused or cancelled while it waits costs its tenant no turn
 });
 
 test("a new process takes the runs that wait for it side by side, also if another tenant is to have its place", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1, maxRunsPerTenant: 4 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing", maxRunsPerTenant: 4 });
   const started = spawns(t);
   const runs = Array.from({ length: 24 }, (_, i) => run(i % 2 === 0 ? "a" : "b"));
   for (const { status } of await Promise.all(runs)) assert.equal(status, "ok");
@@ -377,7 +377,7 @@ test("what a prepared state wastes of the heap counts here as it does in the wor
 });
 
 test("a new tenant gets the place of the longest idle process", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 2 });
+  const { run } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   await run("a");
   const [a] = workers();
   await run("b");
@@ -389,7 +389,7 @@ test("a new tenant gets the place of the longest idle process", time, async (t) 
 });
 
 test("a tenant that always has a next run does not keep its process from the others", time, async (t) => {
-  const { busy, run } = open(t, { maxProcesses: 1 });
+  const { busy, run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   let most = 0;
   const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
   let done = false;
@@ -407,7 +407,7 @@ test("a tenant that always has a next run does not keep its process from the oth
 });
 
 test("the first process that becomes idle makes room, also if another one was to", time, async (t) => {
-  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 2 });
+  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 2, keepReady: "nothing" });
   // By its limit `a` would end first.
   const a = await held("a", { wallMs: 20_000 });
   const b = await held("b", { wallMs: 25_000 });
@@ -420,7 +420,7 @@ test("the first process that becomes idle makes room, also if another one was to
 });
 
 test("a tenant that waits for room is not passed by a later run of the one that makes it", time, async (t) => {
-  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 2, maxRunsPerTenant: 1 });
+  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 2, keepReady: "nothing", maxRunsPerTenant: 1 });
   const a = await held("a", { wallMs: 20_000 });
   const b = await held("b", { wallMs: 25_000 });
   const ended: string[] = [];
@@ -435,7 +435,7 @@ test("a tenant that waits for room is not passed by a later run of the one that 
 });
 
 test("a process that need not make room any more takes runs again", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 1 });
+  const { run, held } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const a = await held("a");
   const controller = new AbortController();
   const b = run("b", { signal: controller.signal });
@@ -447,7 +447,7 @@ test("a process that need not make room any more takes runs again", time, async 
 });
 
 test("the process whose runs end first makes room, whatever it ran before", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   // All longer than this test may take: only the choice decides.
   const b = await held("b", { wallMs: 80_000 });
   const long = await held("a", { wallMs: 90_000 });
@@ -464,7 +464,7 @@ test("the process whose runs end first makes room, whatever it ran before", time
 });
 
 test("of two runs that could start at once, the later one waits if a tenant before it needs the room", time, async (t) => {
-  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 1 });
+  const { run, held } = open(t, { maxRuns: 2, maxProcesses: 1, keepReady: "nothing" });
   const large = { heapMiB: 2048 };
   const first = await held("a", large);
   const ended: string[] = [];
@@ -477,7 +477,7 @@ test("of two runs that could start at once, the later one waits if a tenant befo
 });
 
 test("no process is ended for a run that could not start yet, then the one no run waits for", time, async (t) => {
-  const { run, held } = open(t, { maxRuns: 1, maxProcesses: 2 });
+  const { run, held } = open(t, { maxRuns: 1, maxProcesses: 2, keepReady: "nothing" });
   await run("a");
   const [a] = workers();
   const b = await held("b");
@@ -490,7 +490,7 @@ test("no process is ended for a run that could not start yet, then the one no ru
 });
 
 test("runs that wait for one new process start together, before a later one of another tenant", time, async (t) => {
-  const { run } = open(t, { maxRuns: 2, maxProcesses: 2 });
+  const { run } = open(t, { maxRuns: 2, maxProcesses: 2, keepReady: "nothing" });
   await run("a");
   await run("b");
   const warm = workers();
@@ -509,7 +509,7 @@ test("runs that wait for one new process start together, before a later one of a
 });
 
 test("a process whose run was cancelled is the one to be idle first", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   const controller = new AbortController();
   const { signal } = controller;
   // By its limit it would be idle last.
@@ -527,7 +527,7 @@ test("a process whose run was cancelled is the one to be idle first", time, asyn
 });
 
 test("a tenant whose programs do not stop takes no second place from the others", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 3 });
+  const { run, held } = open(t, { maxProcesses: 3, keepReady: "nothing" });
   await run("b");
   await run("c");
   const warm = workers();
@@ -559,7 +559,7 @@ test("a process is not ended while a run of its tenant waits, also with `idlePro
 });
 
 test("a tenant at its own maximum with runs waiting does not hold back the others by its process", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2, maxRunsPerTenant: 2, idleProcessMs: 100 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing", maxRunsPerTenant: 2, idleProcessMs: 100 });
   // By its limits `a` is idle first, but its next runs came before that of `c`.
   const a = await held("a", { wallMs: 20_000 });
   const beside = await held("a", { wallMs: 20_000 });
@@ -599,7 +599,7 @@ test("in a shared process, one that is idle ends in time after tenants were at t
 
 test("a process whose run is cancelled while it starts is the one to be idle first", time, async (t) => {
   for (const warm of [false, true]) {
-    const { run, held } = open(t, { maxProcesses: 2 });
+    const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
     const b = await held("b", { wallMs: 20_000 });
     // With this one, the process of `a` takes the place of another.
     if (warm) await run("x");
@@ -620,7 +620,7 @@ test("a process whose run is cancelled while it starts is the one to be idle fir
 });
 
 test("a run cancelled before its new process starts ends at once, and starts none", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const started = spawns(t);
   await run("a");
   const [controller, other] = [new AbortController(), new AbortController()];
@@ -643,7 +643,7 @@ test("a run cancelled before its new process starts ends at once, and starts non
 });
 
 test("thousands of runs cancelled while they wait for the same place", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1, maxRuns: 1_000_000 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing", maxRuns: 1_000_000 });
   const started = spawns(t);
   const gone = t.mock.method(Pool.prototype, "gone");
   await run("a");
@@ -662,7 +662,7 @@ test("thousands of runs cancelled while they wait for the same place", time, asy
 });
 
 test("a run cancelled before its new process starts leaves one place, not two", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   // By then the one before must be gone.
   const beside: boolean[] = [];
   let before: Start | undefined;
@@ -696,7 +696,7 @@ test("the timer of the pool does not keep the `AsyncLocalStorage` of the caller 
 });
 
 test("after processes have taken the places of others, there are still as many as before", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   const starts = watchStarts(t);
   for (const tenant of ["a", "b", "c", "d", "e"]) await run(tenant);
   await endAll(starts);
@@ -706,7 +706,7 @@ test("after processes have taken the places of others, there are still as many a
 });
 
 test("a run that cannot be sent starts no process, and ends none", time, async (t) => {
-  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const { isotape, run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const started = spawns(t);
   // Such as one of 2 GiB, which no test machine should have to hold.
   const fail = () => t.mock.method(Session.prototype, "start", () => {
@@ -726,7 +726,7 @@ test("a run that cannot be sent starts no process, and ends none", time, async (
 });
 
 test("a run may be cancelled, started or closed by what listens to the start of a process", time, async (t) => {
-  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const { isotape, run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const controller = new AbortController();
   const inner: Promise<unknown>[] = [];
   const started = spawns(t, () => {
@@ -797,7 +797,7 @@ test("an error in the middle of the pool's work reaches the caller, and the pool
 });
 
 test("a process that begins later than another one makes room instead of it, as soon as it is ready", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   const starts = t.mock.method(WorkerProcess.prototype, "start");
   const a = await held("a", { wallMs: 20_000 });
   const process = starts.mock.calls[0]!.this as WorkerProcess;
@@ -817,7 +817,7 @@ test("a process that begins later than another one makes room instead of it, as 
 });
 
 test("a process that is to end and still has a run is not taken for room", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   await run("a");
   const beside = await held("b");
   // V8 cannot stop this, so its process gets no new runs. After some seconds it is ended with all it runs.
@@ -830,7 +830,7 @@ test("a process that is to end and still has a run is not taken for room", time,
 });
 
 test("a process that an earlier run waits for is not the one to make room", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   // By its limit it would be idle first, but its tenant's next run waits for the heap.
   const a = await held("a", { heapMiB: 2048, wallMs: 20_000 });
   const next = run("a", { limits: { heapMiB: 2048 } });
@@ -845,7 +845,7 @@ test("a process that an earlier run waits for is not the one to make room", time
 });
 
 test("a process stays for its tenant's next run if it is that tenant's turn, and then goes to the next", time, async (t) => {
-  const { run } = open(t, { maxRuns: 1, maxProcesses: 1 });
+  const { run } = open(t, { maxRuns: 1, maxProcesses: 1, keepReady: "nothing" });
   const seen: string[] = [];
   const note = (tenant: string) =>
     run(tenant, { code: "export default (_, host) => host.see()", host: { see: () => void seen.push(`${tenant} ${workers()}`) } });
@@ -1018,7 +1018,7 @@ test("texts of cancelled runs that others push out while they are being read are
 
 test("texts of runs that cannot be sent do not pile up, however many are refused in a row", time, async (t) => {
   const seen = watchSteps(t);
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const { start } = Session.prototype;
   let refused = 0;
@@ -1038,7 +1038,7 @@ test("texts of runs that cannot be sent do not pile up, however many are refused
 
 test("texts of runs that are cancelled in the middle of a write do not pile up", time, async (t) => {
   const seen = watchSteps(t);
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const results: Promise<{ status: string }>[] = [];
   let controller: AbortController | undefined;
@@ -1096,7 +1096,7 @@ test("a setup that cannot be sent starts no process", time, async (t) => {
 });
 
 test("what listens to the start of a process may prepare, release and close", time, async (t) => {
-  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const { isotape, run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const seen = watchSteps(t);
   const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1" });
   const inner: Promise<unknown>[] = [];
@@ -1149,7 +1149,7 @@ test("setups asked for by what listens to the pool's first timer leave no timer"
 });
 
 test("a pool that is closed while a setup starts starts no other", time, async (t) => {
-  const { isotape } = open(t, { maxProcesses: 2 });
+  const { isotape } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   const ended: Promise<void>[] = [];
   const prepare = () => void ended.push(assert.rejects(isotape.prepare({ trustedCode: "" }), { code: "ISOTAPE_CLOSED" }));
   let closed: Promise<void> | undefined;
