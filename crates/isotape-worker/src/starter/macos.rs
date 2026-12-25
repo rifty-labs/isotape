@@ -74,6 +74,8 @@ pub struct Held {
     /// Never None. See `linux.rs`: here a process whose first thread has ended shows what it has all the same.
     pub bytes: Option<u64>,
     pub threads: u64,
+    /// Never, for the same reason.
+    pub is_headless: bool,
 }
 
 pub fn held_by(process: u32) -> io::Result<Held> {
@@ -83,6 +85,7 @@ pub fn held_by(process: u32) -> io::Result<Held> {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => 0,
             threads => threads?,
         },
+        is_headless: false,
     })
 }
 
@@ -122,7 +125,7 @@ fn memory_of(process: u32) -> io::Result<u64> {
 }
 
 /// It makes no difference here: the service is told nothing about one that somebody else killed.
-pub fn is_ending(_: u32) -> bool {
+pub fn was_killed(_: u32) -> bool {
     false
 }
 

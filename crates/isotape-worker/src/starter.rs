@@ -346,9 +346,9 @@ impl Starter {
             if self.killed_here.contains(&number) {
                 continue;
             }
-            let system::Held { bytes, threads } = match system::held_by(worker.id()) {
+            let held = match system::held_by(worker.id()) {
                 Ok(held) => held,
-                // It is about to end.
+                // It has ended.
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
                 Err(error) => {
                     failed
@@ -356,21 +356,26 @@ impl Starter {
                     continue;
                 }
             };
-            if threads > self.most_threads {
+            if held.threads > self.most_threads {
                 kill(worker);
                 self.killed_here.insert(number);
-                self.out_of_control.insert(number, ("threads", threads));
+                self.out_of_control
+                    .insert(number, ("threads", held.threads));
                 continue;
             }
             // An honest one ends with its first thread, which reads the orders of the service to the end and leaves by `_exit`.
             // In one that a program has taken over the others may go on, and then nothing says here what memory they have.
-            let Some(bytes) = bytes else {
-                // Else the last ones are about to end too.
-                if !system::is_ending(worker.id()) {
+            if held.is_headless {
+                // Else the others are about to end too.
+                if !system::was_killed(worker.id()) {
+                    kill(worker);
                     self.killed_here.insert(number);
-                    self.out_of_control.insert(number, ("headless", threads));
+                    self.out_of_control
+                        .insert(number, ("headless", held.threads));
                 }
-                kill(worker);
+                continue;
+            }
+            let Some(bytes) = held.bytes else {
                 continue;
             };
             if most_memory.as_ref().map_or(true, |most| bytes <= *most) {
@@ -654,7 +659,7 @@ impl Starter {
     fn kill(&mut self, number: u32) {
         if let Some(worker) = self.workers.get_mut(&number) {
             // The service gives the order also when it sees a pipe close, which the end of a worker does.
-            if !system::is_ending(worker.id()) {
+            if !system::was_killed(worker.id()) {
                 self.killed_here.insert(number);
             }
             kill(worker);
