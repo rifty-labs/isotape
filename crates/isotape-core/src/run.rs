@@ -2850,8 +2850,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// V8 has a limit for old objects alone, and that is less than `heapMiB`. The room for new ones, also if it is empty, is no reason to
-    /// tell a program that its heap is full.
+    /// V8 has a limit for old objects and machine code, and that is less than `heapMiB`. The room for new objects, also if it is empty, is no
+    /// reason to tell a program that its heap is full. Nor is what the pages of large objects have beside them.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_program_with_a_large_heap_that_is_not_full_waits_for_room_for_machine_code_too() {
@@ -2860,29 +2860,50 @@ pub(crate) mod tests {
         ) {
             return;
         }
-        let leave = Arc::new(std::sync::Barrier::new(OTHERS + 2));
-        let others = fill_the_range_to_the_end(&leave);
-        let (says, waited) = mpsc::channel();
-        let hears = on_a_thread(move |running| {
-            in_an_isolate(running, |scope| {
-                evaluate(scope, MAKE);
-                // 104 of the 112 MiB that V8 lets old objects have.
-                evaluate(
-                    scope,
-                    "const held = Array.from({ length: 13312 }, () => new Array(1000).fill(1.5)); 0",
-                );
-                ONCE_IT_WAITS.set(Some(Box::new(move || {
-                    leave.wait();
-                })));
-                evaluate(scope, "make(450); make(450)");
-                says.send((running.control.is_stopped(), WAITS.get()))
-                    .unwrap();
-            });
-        });
-        assert_eq!(hears.recv().ok(), None);
-        assert_eq!(waited.try_recv(), Ok((false, 1)));
-        for other in others {
-            other.join().unwrap();
+        for (heap_mib, holds) in [
+            // 104 of 112 MiB.
+            (
+                128,
+                "const held = Array.from({ length: 13312 }, () => new Array(1000).fill(1.5)); 0",
+            ),
+            // 480 of 496 MiB. Their pages take nearly all of that.
+            (
+                512,
+                "const held = Array.from({ length: 3840 }, () => new Array(16400).fill(1.5)); 0",
+            ),
+        ] {
+            let leave = Arc::new(std::sync::Barrier::new(OTHERS + 2));
+            let others = fill_the_range_to_the_end(&leave);
+            let limits = Limits {
+                heap_bytes: heap_mib << 20,
+                ..Limits::default()
+            };
+            let (running, hears) = running_within(&limits, 0);
+            let mut program = Program::new("");
+            program.limits = limits;
+            let (says, waited) = mpsc::channel();
+            threads::run(Box::new(move || {
+                isolate::guarded(&running, || {
+                    in_an_isolate_of(&program, &running, |scope| {
+                        // The thread may have had another one before.
+                        WAITS.set(0);
+                        evaluate(scope, MAKE);
+                        evaluate(scope, holds);
+                        ONCE_IT_WAITS.set(Some(Box::new(move || {
+                            leave.wait();
+                        })));
+                        evaluate(scope, "make(450); make(450)");
+                        says.send((running.control.is_stopped(), WAITS.get()))
+                            .unwrap();
+                    });
+                });
+            }))
+            .unwrap();
+            assert_eq!(hears.recv().ok(), None, "{heap_mib} MiB");
+            assert_eq!(waited.try_recv(), Ok((false, 1)), "{heap_mib} MiB");
+            for other in others {
+                other.join().unwrap();
+            }
         }
     }
 

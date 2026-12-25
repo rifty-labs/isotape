@@ -623,6 +623,7 @@ impl Claim {
             slot,
             // What a state says need not be true.
             known_new: Cell::new(0),
+            known_rests: Cell::new(0),
             known_bytes: Cell::new(self.held.bytes.min(self.heap_bytes)),
             known_code: Cell::new(0),
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
@@ -712,6 +713,8 @@ pub(crate) struct Share {
     known_bytes: Cell<usize>,
     /// How much of that is the space for new objects.
     known_new: Cell<usize>,
+    /// And what the pages of large objects that are not new have beside them, those of machine code too.
+    known_rests: Cell<usize>,
     /// The machine code it held then. It is not in the range, and V8 counts it against the limit.
     known_code: Cell<usize>,
     known_addresses: Cell<usize>,
@@ -1009,10 +1012,11 @@ impl Share {
         is_last
     }
 
-    /// Whether the program has all but a step of `limit`, which V8 has for the old objects and machine code. What there is for new objects is
-    /// no part of that.
+    /// Whether the program has all but a step of `limit`, which V8 has for the old objects and machine code. It does not count what there is
+    /// for new objects, and of large objects only their bytes.
     fn has_filled(&self, limit: usize) -> bool {
-        self.counted() - self.known_new.get() + PIECE >= limit
+        let old = self.counted() - self.known_new.get() - self.known_rests.get();
+        old + PIECE >= limit
     }
 
     /// V8 cannot make an object and is about to collect garbage for it a last time. Whether that is because the
@@ -1063,7 +1067,7 @@ impl Share {
         if limit == 0 {
             return None;
         }
-        let has = self.known_bytes.get() + self.known_code.get() + self.since.get();
+        let has = self.counted();
         // V8 sets none that is less than what is on the heap and a quarter of that, garbage included. Then it has to be
         // told again after the next collection.
         if has + has / 4 <= limit {
@@ -1120,8 +1124,9 @@ impl Share {
     fn is_within_limit(&self, len: usize) -> bool {
         let more = self.since.get() + len;
         // V8 keeps its own limit for pages, but not for the request it has come to that for, and never for a large object.
-        if self.known_bytes.get() + more > self.heap_bytes + HEAP_CUSHION {
+        if self.known() + more > self.heap_bytes + HEAP_CUSHION {
             if self.account.is_over() {
+                // Without its machine code: it has that already, and would be refused everything for it.
                 if len <= PIECE {
                     self.pages_after_stop.set(self.pages_after_stop.get() + len);
                 }
@@ -1231,13 +1236,15 @@ impl Share {
         self.spaces(isolate).0
     }
 
-    /// What [`held`](Self::held) says, and the bytes of machine code: in pages for many functions, and in large ones.
-    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize, [usize; 2]) {
-        let (mut bytes, mut new, mut large, mut code) = (0, 0, 0, [0; 2]);
+    /// What [`held`](Self::held) says, `known_new`, `known_rests`, and the bytes of machine code: in pages for many functions, and in
+    /// large ones.
+    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, [usize; 2], [usize; 2]) {
+        let (mut bytes, mut new, mut rests, mut large, mut code) = (0, 0, 0, 0, [0; 2]);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
                 continue;
             };
+            let rest = space.space_size().saturating_sub(space.space_used_size());
             match space.space_name().to_bytes() {
                 // Not in this range.
                 b"code_space" => {
@@ -1246,6 +1253,7 @@ impl Share {
                 }
                 b"code_large_object_space" => {
                     code[1] += space.space_size();
+                    rests += rest;
                     continue;
                 }
                 // Shared by all.
@@ -1257,6 +1265,7 @@ impl Share {
                 }
                 b"large_object_space" | b"trusted_large_object_space" => {
                     large += space.space_size();
+                    rests += rest;
                 }
                 _ => {}
             }
@@ -1266,15 +1275,16 @@ impl Share {
             bytes,
             addresses: bytes - large + addresses_of(large, &MARKED[self.slot]),
         };
-        (held, new, code)
+        (held, [new, rests], code)
     }
 
     /// Finds out what the program has. Some of that can have been nobody's.
     fn measure(&self, isolate: &mut v8::Isolate) -> Held {
         counts::heap_counted();
-        let (held, new, code) = self.spaces(isolate);
+        let (held, [new, rests], code) = self.spaces(isolate);
         self.known_bytes.set(held.bytes);
         self.known_new.set(new);
+        self.known_rests.set(rests);
         let [small, large] = code;
         self.known_code.set(small + large);
         self.account.javascript.count(self.slot, small, large);
@@ -4095,6 +4105,29 @@ pub(crate) mod tests {
         assert!(!program.is_full(56 * MIB));
         assert!(program.may_open(200 * MIB));
         assert!(program.account.is_over());
+    }
+
+    /// Nobody asks us for that, but it counts. Its limit is 64 MiB.
+    #[test]
+    fn a_piece_is_past_the_limit_with_the_machine_code_there_is() {
+        if !is_alone("heap::tests::a_piece_is_past_the_limit_with_the_machine_code_there_is") {
+            return;
+        }
+        let program = program();
+        program.known_code.set(40 * MIB);
+        let most = 64 * MIB + HEAP_CUSHION - 40 * MIB;
+        assert!(!program.may_open(most + PIECE));
+        assert!(!program.is_full(56 * MIB));
+        assert!(program.may_open(most));
+        assert!(!program.account.is_over());
+        // V8 tries again a last time after this one too.
+        assert!(!program.may_open(PIECE));
+        assert!(!program.is_full(usize::MAX));
+        assert!(program.may_open(PIECE));
+        assert!(program.account.is_over());
+        // What it had before its stop costs it none of the pages that it needs to stop.
+        program.known_code.set(500 * MIB);
+        assert!(program.may_open(PIECE));
     }
 
     /// As if a count had found that the program has so much.
