@@ -596,6 +596,7 @@ impl Claim {
             more: Cell::new(0),
             slot,
             // What a state says need not be true.
+            known_new: Cell::new(0),
             known_bytes: Cell::new(self.held.bytes.min(self.heap_bytes)),
             known_code: Cell::new(0),
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
@@ -618,6 +619,7 @@ impl Claim {
             refusal: Refusal::default(),
             waits_for_code: Cell::new(None),
             has_just_collected: Cell::new(false),
+            may_have_exports: Cell::new(false),
             account: account.clone(),
         }))
     }
@@ -680,6 +682,8 @@ pub(crate) struct Share {
     slot: usize,
     /// What V8 held after the last collection of garbage, and the addresses that took at most.
     known_bytes: Cell<usize>,
+    /// How much of that is the space for new objects.
+    known_new: Cell<usize>,
     /// The machine code it held then. It is not in the range, and V8 counts it against the limit.
     known_code: Cell<usize>,
     known_addresses: Cell<usize>,
@@ -716,11 +720,13 @@ pub(crate) struct Share {
     /// See [`may_go_on_to_stop`](Self::may_go_on_to_stop). For all programs together less than a part of [`SPARE`].
     steps_to_stop: Cell<usize>,
     refusal: Refusal,
-    /// V8 has collected twice, and that can be for machine code: how long the program can still wait for room.
+    /// V8 has collected garbage twice or a last time, and that can be for machine code: how long the program can still wait for room.
     waits_for_code: Cell<Option<Duration>>,
     /// V8 has collected all garbage of its own accord, and the program has done no step since. See
     /// [`collected_once_more`](Self::collected_once_more).
     has_just_collected: Cell<bool>,
+    /// See [`has_a_module`](Self::has_a_module).
+    may_have_exports: Cell<bool>,
     account: Arc<Account>,
 }
 
@@ -886,11 +892,16 @@ impl Share {
         self.needs_no_room_for_code();
     }
 
-    /// V8 has the piece of machine code that it has collected garbage for, or did so for something else.
-    fn needs_no_room_for_code(&self) {
+    /// V8 has the piece of machine code that it has collected garbage for, or did so for something else, or the program has to stop first.
+    pub(crate) fn needs_no_room_for_code(&self) {
         self.has_just_collected.set(false);
         self.waits_for_code.set(None);
         code::has_taken(self.slot);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_new_objects(&self) -> bool {
+        self.known_new.get() > 0
     }
 
     /// Whether V8 has a higher limit for now. See [`lift`](Self::lift).
@@ -899,11 +910,22 @@ impl Share {
         self.lifted.get() != 0
     }
 
+    /// A function that a module of WebAssembly exports needs machine code to be called. The program makes its first module.
+    pub(crate) fn has_a_module(&self) {
+        self.may_have_exports.set(true);
+    }
+
+    pub(crate) fn may_have_exports(&self) -> bool {
+        self.may_have_exports.get()
+    }
+
     /// V8 has collected all garbage of its own accord. If it finds no room for a piece of machine code, it does so twice, one right after
-    /// the other, and tries again after each. For most it then collects a last time and says so, or does without. But what WebAssembly
-    /// needs to be called it must have, and it gives the program up at once. So after the second one the program waits for room, and with
-    /// what is left of its time after each that follows. (That V8 leaves none of the two out is a flag of ours in `engine.rs`:
+    /// the other, and tries again after each. For regular expressions it then [collects a last time](Self::may_need_room_for_code). For
+    /// faster code of JavaScript it does without. But what an export of WebAssembly needs to be called it must have, and it gives the
+    /// program up at once. So a program that may have any waits after the second one. V8 does not say which of these it is, so such a
+    /// program can wait for faster code too. (That V8 leaves none of the two out is a flag of ours in `engine.rs`:
     /// `--no-detect-ineffective-gcs-near-heap-limit`.)
+    ///
     /// For a request that we have refused V8 does the same, but we know of that, see
     /// [`collects_for_a_refused_request`](Self::collects_for_a_refused_request).
     ///
@@ -914,10 +936,18 @@ impl Share {
         let left = self.waits_for_code.get();
         says_that_it_is_over();
         self.has_just_collected.set(true);
-        // One that has filled its own heap is about to be told to stop. Then it has no time for that.
-        if is_second && self.counted() + PIECE < old_heap_of(self.heap_bytes) {
+        // One that has filled its own heap is about to be told to stop. Then it has no time for that. V8 goes by the old objects alone.
+        let old = self.counted() - self.known_new.get();
+        if is_second && old + PIECE < old_heap_of(self.heap_bytes) {
             self.waits_for_code
                 .set(Some(left.unwrap_or(code::LONGEST_WAIT)));
+        }
+    }
+
+    /// V8 announces its last collections of garbage, and that can be for machine code.
+    pub(crate) fn may_need_room_for_code(&self) {
+        if self.waits_for_code.get().is_none() {
+            self.waits_for_code.set(Some(code::LONGEST_WAIT));
         }
     }
 
@@ -1020,6 +1050,12 @@ impl Share {
             self.refusal.granted();
             self.since.set(self.since.get() + len);
             self.charge(self.known_addresses.get() + self.since.get());
+            if (self.has_just_collected.get() || self.waits_for_code.get().is_some())
+                && !self.is_collecting.get()
+            {
+                // So it was for this, and what V8 does with it can take long.
+                self.needs_no_room_for_code();
+            }
         } else {
             self.refusal.refused();
             self.refused.set(len);
@@ -1113,8 +1149,8 @@ impl Share {
     }
 
     /// What [`held`](Self::held) says, and the bytes of machine code: in pages for many functions, and in large ones.
-    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, [usize; 2]) {
-        let (mut bytes, mut large, mut code) = (0, 0, [0; 2]);
+    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize, [usize; 2]) {
+        let (mut bytes, mut new, mut large, mut code) = (0, 0, 0, [0; 2]);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
                 continue;
@@ -1131,9 +1167,12 @@ impl Share {
                 }
                 // Shared by all.
                 b"read_only_space" => continue,
-                b"new_large_object_space"
-                | b"large_object_space"
-                | b"trusted_large_object_space" => {
+                b"new_space" => new += space.space_size(),
+                b"new_large_object_space" => {
+                    new += space.space_size();
+                    large += space.space_size();
+                }
+                b"large_object_space" | b"trusted_large_object_space" => {
                     large += space.space_size();
                 }
                 _ => {}
@@ -1144,14 +1183,15 @@ impl Share {
             bytes,
             addresses: bytes - large + addresses_of(large, &MARKED[self.slot]),
         };
-        (held, code)
+        (held, new, code)
     }
 
     /// Finds out what the program has. Some of that can have been nobody's.
     fn measure(&self, isolate: &mut v8::Isolate) -> Held {
         counts::heap_counted();
-        let (held, code) = self.spaces(isolate);
+        let (held, new, code) = self.spaces(isolate);
         self.known_bytes.set(held.bytes);
+        self.known_new.set(new);
         let [small, large] = code;
         self.known_code.set(small + large);
         self.account.javascript.count(self.slot, small, large);
@@ -2094,7 +2134,7 @@ fn empty_the_store_beside_the_spare(whom: For) {
 /// Returns when the isolate that no run waits for is gone, if it has to go, and what V8 kept of it too: with a state that can be
 /// some hundred MiB, all in the way of a large object. `false` if it may never go, see [`Wait::InVain`].
 pub(crate) fn wait_until_the_spare_is_gone(whom: For) -> bool {
-    let wait = spare::wait_until_it_is_gone();
+    let wait = wait_until_it_is_gone();
     if wait == Wait::Over {
         empty_the_store_beside_the_spare(whom);
     }
@@ -2106,8 +2146,17 @@ pub(crate) fn wait_until_the_spare_is_gone(whom: For) -> bool {
 /// [`Wait::InVain`].
 fn empty_the_store_and_wait() {
     spare::let_go();
-    spare::wait_until_it_is_gone();
+    wait_until_it_is_gone();
     empty_the_store();
+}
+
+/// That can take much longer than others wait for room for machine code. So the program does not keep them from that meanwhile.
+fn wait_until_it_is_gone() -> Wait {
+    // SAFETY: as in `may_open`.
+    if let Some(share) = unsafe { INSIDE.get().as_ref() } {
+        code::has_taken(share.slot);
+    }
+    spare::wait_until_it_is_gone()
 }
 
 #[cfg(all(test, feature = "ptrcomp"))]
@@ -4347,6 +4396,17 @@ pub(crate) mod tests {
         assert_eq!(program.waits_for_code.get(), Some(code::LONGEST_WAIT));
         program.wait_for_room_for_code();
         assert!(has_its_turn());
+        // It was for an object after all.
+        assert!(program.may_open(PIECE));
+        assert!(!has_its_turn());
+        // Nor does it keep the others waiting while it waits for something else.
+        program.may_need_room_for_code();
+        program.wait_for_room_for_code();
+        assert!(has_its_turn());
+        empty_the_store_and_wait();
+        assert!(!has_its_turn());
+        program.wait_for_room_for_code();
+        assert!(has_its_turn());
         program.lowered();
         assert!(!has_its_turn());
     }
@@ -4403,7 +4463,8 @@ pub(crate) mod tests {
             (56 * MIB - PIECE, None),
             (56 * MIB - 2 * PIECE, Some(code::LONGEST_WAIT)),
         ] {
-            program.known_bytes.set(counted);
+            program.known_bytes.set(counted + 8 * MIB);
+            program.known_new.set(8 * MIB);
             program.known_code.set(0);
             program.since.set(0);
             program.collected_once_more(over);
@@ -4415,6 +4476,7 @@ pub(crate) mod tests {
         }
         // The second one is for a piece of the range that was refused.
         program.known_bytes.set(MIB);
+        program.known_new.set(0);
         program.collected_once_more(over);
         program.refusal.refused();
         program.collecting();

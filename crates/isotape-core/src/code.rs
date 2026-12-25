@@ -17,7 +17,7 @@
 //! | It sits in one long call of V8's own code | It does not hear us. After [`TO_COLLECT`] it counts as one that was not asked for that reason. |
 //! | Meanwhile a program finds no room, and has waited for long | [`HURRY`]: nobody is asked any more, and the first is stopped. |
 //! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends, and if its isolate takes long to go. What such programs have still counts for their tenant: [`OUT_OF_REACH`]. |
-//! | V8 finds no room for a piece | It collects all garbage twice, for most pieces then a last time, and gives the program up if it then finds none again. From the second time on the program waits after each for those that were told to stop, but not for long: see [`wait_for_room`]. |
+//! | V8 finds no room for a piece | It collects all garbage twice, for a regular expression then a last time, and gives the program up if it then finds none again. Before that the program waits for those that were told to stop, but not for long: see [`wait_for_room`]. |
 //!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
 //! own functions, which it copies there once. Of the range V8 itself leaves up to 16 MiB empty if there is a multiple of 4 GiB
@@ -109,7 +109,7 @@ const PATIENCE_WITHOUT_ROOM: Duration = Duration::from_millis(10);
 /// How long a program waits for room, for one piece. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
 pub(crate) const LONGEST_WAIT: Duration = STOP_GRACE.checked_div(2).unwrap();
 
-/// Up to here nobody waits for others. There is room for what all want at the same moment, and most that collect garbage twice need
+/// Up to here nobody waits for others. There is room for what all want at the same moment, and most that collect garbage a last time need
 /// none here at all.
 const ENOUGH_FOR_ALL: usize = RANGE_BYTES / 2;
 
@@ -242,8 +242,8 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
         return true;
     };
     MARKED[slot].fetch_add((bytes / PIECE) as u64, Ordering::Relaxed);
-    code.open.fetch_add(bytes, Ordering::Relaxed);
-    if code.is_lost.load(Ordering::Relaxed) {
+    code.open.fetch_add(bytes, Ordering::SeqCst);
+    if code.is_lost.load(Ordering::SeqCst) {
         code.stays();
     }
     add(bytes);
@@ -429,12 +429,12 @@ impl Code {
     fn set(&self, open: usize) {
         let before = self.open.load(Ordering::Relaxed);
         if open > before {
-            self.open.store(open, Ordering::Relaxed);
+            self.open.store(open, Ordering::SeqCst);
             add(open - before);
         } else if open < before {
             // In this order: see `look`.
             give_back(before - open);
-            self.open.store(open, Ordering::Release);
+            self.open.store(open, Ordering::SeqCst);
         }
     }
 
@@ -482,7 +482,7 @@ impl Code {
 
     /// Its thread is lost, and most likely never gives back what it has. It can even open more. Can be called more than once.
     pub(crate) fn lose(&self) {
-        self.is_lost.store(true, Ordering::Relaxed);
+        self.is_lost.store(true, Ordering::SeqCst);
         self.stays();
     }
 
@@ -498,8 +498,10 @@ impl Code {
         self.is_out_of_reach(|| 0);
     }
 
+    /// Whoever says that a program is lost does so on another thread. So what it has can change, or be gone, between the two. That is
+    /// seen here, or the thread of the program sees what is written here: hence the one order for all of these.
     fn is_out_of_reach(&self, goes_since: impl FnOnce() -> u64) {
-        let open = self.open.load(Ordering::Relaxed);
+        let mut open = self.open.load(Ordering::SeqCst);
         if open == 0 {
             // It may have no slot, not yet or not any more.
             return;
@@ -509,11 +511,23 @@ impl Code {
         place
             .tenant
             .store(self.tenant.load(Ordering::Relaxed), Ordering::Relaxed);
-        place
-            .counts
-            .store(open.saturating_sub(guaranteed), Ordering::Relaxed);
-        let what = goes_since() << STEPS | (open / PIECE) as u64;
-        place.what.store(what, Ordering::Release);
+        let since = goes_since() << STEPS;
+        loop {
+            place
+                .counts
+                .store(open.saturating_sub(guaranteed), Ordering::Relaxed);
+            let what = if open == 0 {
+                0
+            } else {
+                since | (open / PIECE) as u64
+            };
+            place.what.store(what, Ordering::SeqCst);
+            let now = self.open.load(Ordering::SeqCst);
+            if now == open {
+                return;
+            }
+            open = now;
+        }
     }
 
     /// Its isolate is gone, and its pages with it.
@@ -521,7 +535,7 @@ impl Code {
         // In this order: see `look`.
         self.set(0);
         if !OUT_OF_REACH[slot].is_empty() {
-            OUT_OF_REACH[slot].what.store(0, Ordering::Release);
+            OUT_OF_REACH[slot].what.store(0, Ordering::SeqCst);
         }
         has_taken(slot);
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
@@ -551,7 +565,7 @@ impl OutOfReach {
     }
 
     fn is_empty(&self) -> bool {
-        self.what.load(Ordering::Acquire) == 0
+        self.what.load(Ordering::SeqCst) == 0
     }
 
     /// If there is such a program here, it has `steps` now, and `counts` beyond its part.
@@ -1297,6 +1311,33 @@ pub(crate) mod tests {
         have_collected(&runs);
         look(&runs, Instant::now());
         assert_eq!(are_over(&runs), [false, false, true]);
+    }
+
+    /// Whoever gives a program up does so on another thread, and it can come to its end at that moment.
+    #[test]
+    fn a_tenant_does_not_pay_for_a_program_that_ends_while_it_is_given_up() {
+        if !is_alone(
+            "code::tests::a_tenant_does_not_pay_for_a_program_that_ends_while_it_is_given_up",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let run = with_code(1, 1, 0, 100);
+        let code = code_of(&run);
+        let slot = code.slot.load(Ordering::Relaxed);
+        code.is_out_of_reach(|| {
+            code.count(slot, 50 * MIB, 0);
+            0
+        });
+        let beyond = 50 * MIB - guaranteed(128 * MIB);
+        assert_eq!(OUT_OF_REACH[slot].counts.load(Ordering::Relaxed), beyond);
+        assert!(!OUT_OF_REACH[slot].is_empty());
+        OUT_OF_REACH[slot].what.store(0, Ordering::Relaxed);
+        code.is_out_of_reach(|| {
+            code.end(slot);
+            0
+        });
+        assert!(OUT_OF_REACH[slot].is_empty());
     }
 
     #[test]

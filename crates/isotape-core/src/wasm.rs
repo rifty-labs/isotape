@@ -21,6 +21,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use crate::isolate;
 use crate::outcome::GuestError;
 use crate::own_script::OwnScript;
 use crate::run::Running;
@@ -253,6 +254,7 @@ unsafe extern "C" fn gate(isolate: v8::UnsafeRawIsolatePtr, source: v8::Local<v8
                 Some((start, len)) => std::slice::from_raw_parts(start, len),
                 None => &[],
             };
+            isolate::watched(scope).share.has_a_module();
             admit(scope, bytes)
         })
     }

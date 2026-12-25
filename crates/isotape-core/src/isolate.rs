@@ -339,7 +339,10 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     heap::wait_until_the_spare_is_gone(heap::For::AProgram);
     if watched.share.is_full(current) {
         // It is not to wait for room as well: its time to stop runs, and the collections take some of it.
+        watched.share.needs_no_room_for_code();
         watched.stop();
+    } else {
+        watched.share.may_need_room_for_code();
     }
     let limit = watched.share.lift(current, initial);
     if limit > current {
@@ -420,7 +423,7 @@ unsafe extern "C" fn collected(
     let last_resort = v8::GCCallbackFlags::kGCCallbackFlagLastResort;
     let is_of_its_own_accord = is_full && flags == v8::GCCallbackFlags::kNoGCCallbackFlags;
     // While there is enough for all nobody would wait, so that costs no interrupt then.
-    if is_of_its_own_accord && !code::is_enough_for_all() {
+    if is_of_its_own_accord && watched.share.may_have_exports() && !code::is_enough_for_all() {
         let is_over = || watched.lower_limit(&mut isolate);
         watched.share.collected_once_more(is_over);
         watched.share.interrupt(lower_limit, data);
@@ -433,7 +436,7 @@ unsafe extern "C" fn collected(
     if is_full {
         control.collection_ends();
     }
-    // Only after a second one, and the last ones that follow it: else `lower_limit` has just said that nothing is needed.
+    // Only after the last ones, or a second one: else `lower_limit` has just said that nothing is needed.
     watched.share.wait_for_room_for_code();
 }
 
@@ -722,8 +725,16 @@ pub(crate) fn lose_this_thread(why: Lost) -> ! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// As V8 says it, when the old objects have come to a limit that is less than what the program has.
+    #[cfg(feature = "ptrcomp")]
+    pub(crate) fn comes_to_its_limit(isolate: &v8::Isolate) {
+        let data = ptr::from_ref(&*watched(isolate)).cast_mut().cast();
+        // SAFETY: that is what V8 passes, and this is the thread of the program.
+        unsafe { near_heap_limit(data, 0, 0) };
+    }
 
     #[derive(Default)]
     struct Collections {

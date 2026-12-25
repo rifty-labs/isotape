@@ -2407,6 +2407,7 @@ pub(crate) mod tests {
         let scope = &mut v8::ContextScope::new(scope, context);
         isolate::begin(scope);
         isolate::starts(scope);
+        wasm::guard(scope, running.clone());
         running.control.attach(scope.thread_safe_handle()).unwrap();
         body(scope);
     }
@@ -2509,6 +2510,7 @@ pub(crate) mod tests {
             scope.add_gc_epilogue_callback(collected, std::ptr::null_mut(), all);
             // V8 has machine code among the old objects from the beginning. So it seldom collects the new ones in between, which would
             // say the same.
+            evaluate(scope, A_MODULE);
             let share = isolate::watched(scope).share.clone();
             for i in 0..200 {
                 if ALL.get() < 5 {
@@ -2522,6 +2524,7 @@ pub(crate) mod tests {
                 }
             }
             assert!(ALL.get() >= 5);
+            assert!(share.has_new_objects());
             // One that was asked to collect does so in this way.
             scope.remove_gc_epilogue_callback(collected, std::ptr::null_mut());
             for _ in 0..2 {
@@ -2530,6 +2533,11 @@ pub(crate) mod tests {
             assert_eq!(WAITS.get(), 0);
         });
     }
+
+    /// Without that no program waits in V8's first collections.
+    #[cfg(feature = "ptrcomp")]
+    const A_MODULE: &str =
+        "new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); 0";
 
     /// One at its own limit is told to stop, and has little time for that. V8 collects its heap several times meanwhile.
     #[test]
@@ -2544,6 +2552,12 @@ pub(crate) mod tests {
             let fills = "const all = []; for (;;) all.push(new Array(1000).fill(1.5))";
             assert!(!comes_to_its_end(scope, fills));
             assert!(running.control.is_stopped());
+            assert_eq!(WAITS.get(), 0);
+            // Nor does it go on to wait if it waited before that.
+            let share = &isolate::watched(scope).share;
+            share.may_need_room_for_code();
+            isolate::tests::comes_to_its_limit(scope);
+            share.wait_for_room_for_code();
             assert_eq!(WAITS.get(), 0);
         });
     }
@@ -2627,6 +2641,13 @@ pub(crate) mod tests {
         let (says, waited) = mpsc::channel();
         let hears = on_a_thread(move |running| {
             in_an_isolate(running, |scope| {
+                // For faster code of JavaScript V8 collects twice too, but it does without. So a program without a module does not wait.
+                evaluate(
+                    scope,
+                    "const sum = n => { let all = 0; for (let i = 0; i < n; i++) all += i % 7; return all };
+                    for (let k = 0; k < 3000; k++) sum(500); 0",
+                );
+                assert_eq!(WAITS.get(), 0);
                 ONCE_IT_WAITS.set(Some(Box::new(move || {
                     leave.wait();
                 })));
