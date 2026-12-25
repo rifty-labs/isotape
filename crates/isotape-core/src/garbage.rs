@@ -62,14 +62,15 @@ const PATIENCE: Duration = Duration::from_secs(1);
 pub(crate) struct Garbage {
     /// It counts its `ArrayBuffer`s here.
     buffers: OnceLock<Arc<Budget>>,
-    /// On the heap after the last collection, a small one too.
+    /// On the heap after the last collection, a small one too, or when the program began, or when it was last about to collect
+    /// because it was asked.
     heap: AtomicUsize,
-    /// What was left after the last full collection, or the least that was seen since. V8 frees buffers on a thread of its
-    /// own after a collection.
+    /// What was left after the last full collection, or what it began with, or the least that was seen since. V8 frees buffers
+    /// on a thread of its own after a collection.
     left: AtomicUsize,
     /// How many nanoseconds its longest full collection took, see [`SLOW`].
     longest: AtomicU64,
-    /// What it held when it last had news for the watchdog, or less if it has held less since.
+    /// What it held when it last had news for the watchdog, or less if it has held less since. 0 before the first news.
     told: AtomicUsize,
 }
 
