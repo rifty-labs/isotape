@@ -19,10 +19,12 @@ function longIn(value: unknown): Uint8Array[] {
 }
 
 /**
- * Writes a value as a worker does: in front of it stands where its longest `Uint8Array` is. `lie` says something else.
+ * Writes a value as a worker does: in front of one that may hold a long `Uint8Array` stands where the longest is. `lie` says something else.
  * No two long arrays in it may have the same content.
  */
 export function writeWorkerValue(writer: Writer, value: unknown, lie: (longest: Longest) => Longest = (it) => it): void {
+  const mayHoldLong = value instanceof Uint8Array ? value.length >= ALIGNED_FROM : typeof value === "object" && value !== null && !(value instanceof Date);
+  if (!mayHoldLong) return writeValue(writer, value, () => undefined);
   const before = writer.length + 9;
   const long = longIn(value).sort((a, b) => b.length - a.length)[0];
   let longest = { at: 0, length: 0 };

@@ -50,7 +50,7 @@ nobody has written to costs next to nothing.
 
 | Kind | To the worker | Id | Body |
 |---|---|---|---|
-| 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 1 |
+| 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 2 |
 | 2 | `start` | run | varints tenant, environment (0: none); a byte, what the worker may make ahead for the next run like this one: `0` nothing, `1` auto, `2` everything, see [`keepReady`](api.md#isotape); varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
@@ -91,7 +91,8 @@ string, or `2` and a double. The outcomes:
 **Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
 and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
-do not fit say so (`wrong-version`) instead of misreading each other: all but a worker that cannot run programs, which names no version. The
+do not fit say so (`wrong-version`) instead of misreading each other: all but a worker that cannot run programs, which names no version.
+Every change of what messages look like or mean raises the number, once for both sides, and a test fails if `vectors.json` changes without that. The
 worker sends `hello` when it is locked and ready. If it knows that it cannot be, it sends `unavailable` instead, and nothing more.
 So `hello` is the last word about that: `unavailable` says that nothing has run and that the caller may try again, and after
 `hello` it could come from a program that owns the process.
@@ -601,7 +602,8 @@ puts those into an `ArrayBuffer` of their own while they arrive, and that is wha
 once, a piece at a time, and not a second time as a whole.
 
 - The worker says it in front of every array, every object and every such `Uint8Array`, with zeros if there are no long
-  bytes. In front of other values it says nothing. The service also takes a value with nothing in front.
+  bytes. In front of other values it says nothing. The service refuses a value where it is missing, and one where it should not be:
+  with `bad-field`, or with the name of whatever does not fit first.
 - Among several, the first of the longest. The others are copied out of the message, as short ones are.
 - **It is said by the hostile side.** Memory is made only for a place inside the `total` that was allowed, and the place of
   the bytes in the message is not made then: both together have at most 7 bytes more than the message. When the value is read, a `Uint8Array`
