@@ -1530,13 +1530,13 @@ system can change while isotape does not.
 The sandbox does two things with something forbidden. macOS **refuses** it: that is the lock, and without it a program that has broken
 out of V8 could open files. And macOS **ends the process** at once, by SIGKILL. That is the notice: without it nothing would
 be open, but an honest worker process could go on with an error it does not expect, and nobody would learn that isotape and this
-macOS do not fit. Only connecting to a network and writing to the system's log are refused without an end.
+macOS do not fit. A few things are refused without an end, such as opening a connection, a signal to another process and a word to the system's log.
 
 A newer version is not refused, but tried out:
 
 - **Once for each `Isotape`,** beside its first worker process: three short processes lock themselves in as a worker does, and each does one
   thing that is forbidden, a system call, a call to the Mach part of the kernel and a message to it. macOS has to refuse it and to end the process.
-  Only the first run of an `Isotape` waits for that: 12 ms on a virtual Mac of GitHub with 3 processors and macOS 26 (median of 60 starts). The files of isotape must not be replaced while your service
+  Only the first run of an `Isotape` waits for that. On a virtual Mac of GitHub with 3 processors and macOS 26 it began 12 ms later (medians of 60 starts with and 60 without). The files of isotape must not be replaced while your service
   runs: worker processes that start later would be of the new version, which nobody has tried out.
 - **At each start of a worker process,** in it: that sockets are refused and that threads work.
 
