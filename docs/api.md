@@ -699,9 +699,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
   a program that uses it and has hardly any left. Or they hold so much of the room for [machine code](#placement) that a
   regular expression, or a function that a WebAssembly module exports, finds none for its own. Or its large strings and arrays took more than its part of the heaps, and
-  the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
-  small pieces, and none is large enough for one array or string. The program that needs it then ends with
-  `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
+  the others needed [the rest](#limits). Or the program is within its own part, but the others have left it
+  [no place](#placement) in the 4 GiB that all heaps of a process share. Then the process ends too, and its other runs have 10 seconds to finish.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
@@ -907,7 +906,7 @@ Whole numbers:
   a few pieces more until the program sees that. If all its garbage is collected and that is not enough, it gets a tenth of that on top, once and at most 16 MiB, **but
   only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. In [the bound of the whole process](#limits) it is part of the 512 MiB for all else. If it is not free, or the program needs
   more, V8 may not be able to go on, and then the program can only be stopped together with its process, which ends as above.
-  That can also happen when many programs of a process are stopped at once, even if each got its tenth.
+  That can also happen when many programs of a process are stopped at once, even if each got its tenth, and a program beside them can [end with them](#placement).
   The more of the 4 GiB the other programs have, the likelier that is. An array or a `Map` that grows without end can need
   more at any time, because its next size is one piece, which can be larger than all the program may have.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
@@ -1895,13 +1894,17 @@ next `input`.
 
   Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it came, see
   [limits](#limits). `usage.waitedMs` has all of this, and the run's own time limits begin after it.
-- isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
-  in many small pieces. No run begins beside them unless one piece is large enough for it, see the point before. But that can change
-  while it goes on. If it then needs a larger piece than there is, it ends with `'memory'` within its own limits, and its
-  process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
-  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. If the last large piece goes just while a run
-  begins whose `environment` holds such an array or text, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
-  its process ends in the same way. Where another tenant must not be able to do that, use the default placement.
+- **In rare cases a program ends with `'memory'` within its own limits because of the others in its process.** isotape counts a part of the
+  4 GiB for each program, but does not set the place aside. The more of it is in use, the likelier this is. It happens in two ways:
+  - *What is free is in many small pieces*, and the program needs a larger one for a string or an array: 100 MiB sooner than 8, but
+    we have seen it with 8 too, with 2.5 of the 4 GiB in use. No run begins beside others unless one piece is large enough for it, see the point before, but that can
+    change while it goes on. If it changes just while a run begins whose `environment` holds such an array or text, that run rejects
+    `ISOTAPE_INPUT_TOO_LARGE` before its code begins.
+  - *Many programs are stopped at the same moment.* Each needs [a little more](#limits) until it has stopped, and together they can take the room of
+    a program beside them. That one ends at once then, and does not have the 10 seconds that a run has in a process that is given up.
+
+  Either way the process ends as after any program that cannot be stopped. Fewer programs at once make it rarer (`maxRunsPerTenant`), and so does `slice`
+  instead of making a large array shorter. In `'shared-process'` one tenant can do this to the others: use the default placement where that must not be.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
   made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
   half, or while one waits and no piece of 1 GiB is free, so others wait only if the rest has no room for them, or no piece that is large enough: many runs that begin meanwhile, or one with a very large
