@@ -221,15 +221,15 @@ test("what a function does after the end of the run goes nowhere", time, async (
 function readLate(t: TestContext, before = () => {}): void {
   const { receive } = Session.prototype;
   const kept = new WeakMap<Session, { reader: FrameReader; chunks: Buffer[] }>();
-  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, deliver: never) {
     const { reader, chunks } = kept.get(this) ?? { reader: new FrameReader(), chunks: [] };
     kept.set(this, { reader, chunks });
     chunks.push(chunk);
     let hasEnded = false;
     reader.receive(chunk, () => Infinity, (kind) => void (hasEnded ||= kind === Kind.ended));
-    if (!hasEnded) return;
+    if (!hasEnded) return undefined;
     before();
-    receive.call(this, Buffer.concat(chunks.splice(0)), ...rest);
+    return receive.call(this, Buffer.concat(chunks.splice(0)), deliver);
   });
 }
 

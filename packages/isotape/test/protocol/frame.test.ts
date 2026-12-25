@@ -192,3 +192,30 @@ test("damaged frames give messages or a ProtocolError", () => {
     }
   }
 });
+
+test("a chunk that is read in parts gives the same messages, and one of several pieces at a time", () => {
+  const { count, random } = cases(100);
+  for (let i = 0; i < count; i++) {
+    const frames = Array.from({ length: 1 + random.below(5) }, (_, id) => {
+      const size = random.pick([0, 300, MAX_PAYLOAD, MAX_PAYLOAD + 1, 2 * MAX_PAYLOAD + 7]);
+      return cutMessage(1, id, message(Buffer.alloc(size, `${i}${id}`)));
+    });
+    // The first frames of all, then the second ones and so on: so many end close to each other.
+    const wire = Buffer.concat([0, 1, 2].flatMap((n) => frames.flatMap((of) => of[n] ?? [])));
+    const arrived: Message[] = [];
+    const reader = new FrameReader();
+    for (const chunk of [wire, ...cutAnywhere(wire, random)]) {
+      let rest: Buffer | undefined = chunk;
+      while (rest !== undefined) {
+        let large = 0;
+        rest = reader.receive(rest, () => Infinity, (kind, id, body) => {
+          if (body.length > MAX_PAYLOAD) large++;
+          arrived.push([kind, id, body]);
+        }, () => true);
+        assert.ok(large <= 1);
+        assert.notEqual(rest?.length, 0);
+      }
+    }
+    assertSame(arrived, [...receive([wire]), ...receive([wire])]);
+  }
+});
