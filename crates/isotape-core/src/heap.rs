@@ -2241,7 +2241,7 @@ impl Drop for Emptying {
 
 /// One program after another has all its garbage collected [inside of a call](After::CollectAllNow). Many can come to that at once,
 /// and what V8 opens for [all of them](MOVES) together would leave the programs beside them too little. Only programs past their shares wait here,
-/// and each for one collection of the one before it. That is on its own time.
+/// for one collection of each that goes before. No order is promised. That is on its own time.
 ///
 /// Once a thread is [lost for good](leave_with_a_lost_thread) no stopped program gets a turn any more. The others still do: most of what they
 /// have may be garbage. All that wait hear of the loss at once, so without turns they would take the room of the programs beside them just then.
@@ -2251,7 +2251,8 @@ impl Drop for Emptying {
 pub(crate) struct InPlace(());
 
 impl InPlace {
-    fn begin(is_stopped: bool) -> Option<Self> {
+    /// `None` if there will be none for it.
+    pub(crate) fn begin(is_stopped: bool) -> Option<Self> {
         let mut heap = lock();
         let is_in_vain = |heap: &Heap| is_stopped && heap.has_lost_a_thread;
         while heap.is_collecting_in_place && !is_in_vain(&heap) {
@@ -2269,7 +2270,7 @@ impl InPlace {
 }
 
 /// V8 cannot go on with this thread. It opens nothing any more, so the next one may have its [turn](InPlace), once
-/// [others hear of it](leave_with_a_lost_thread): this takes no lock and next to no stack.
+/// [others hear of it](leave_with_a_lost_thread). Runs in a signal handler or inside `malloc`, so it takes no lock and allocates nothing.
 pub(crate) fn this_thread_is_lost() {
     if HAS_THE_TURN.take() {
         THE_TURN_IS_LOST.store(true, Ordering::Release);
@@ -5048,16 +5049,6 @@ pub(crate) mod tests {
         drop(turn);
         assert_eq!(program.join().unwrap(), Ok(()));
         gone();
-
-        // The one before it is lost, and opens nothing any more.
-        let lost = InPlace::begin(false).unwrap();
-        let before = sleeps();
-        let program = waits();
-        wait_for(&program, before);
-        this_thread_is_lost();
-        leave_with_a_lost_thread(|| ());
-        assert_eq!(program.join().unwrap(), Ok(()));
-        std::mem::forget(lost);
     }
 
     /// What a lost thread has does not come back, and all that wait hear of the loss at once.
@@ -5075,6 +5066,7 @@ pub(crate) mod tests {
             let waits = scope.spawn(|| InPlace::begin(false).is_some());
             let sleeps = |more_than| {
                 while WAIT_TO_COLLECT.load(Ordering::Relaxed) <= more_than {
+                    assert!(!waits.is_finished(), "it has not waited");
                     thread::yield_now();
                 }
             };
@@ -5090,6 +5082,13 @@ pub(crate) mod tests {
         assert_eq!(may_collect(), Err(After::Lose), "too little room");
         STEPS.store(((ROOM - MOVES) / PIECE) as u64, Ordering::Relaxed);
         assert_eq!(may_collect(), Ok(()));
+
+        // The turn of this thread was over before it is lost, and another one has it now.
+        let other = thread::spawn(|| std::mem::forget(InPlace::begin(false)));
+        other.join().unwrap();
+        this_thread_is_lost();
+        leave_with_a_lost_thread(|| ());
+        assert!(lock().is_collecting_in_place);
     }
 
     /// It never gets its turn, and its end is said all the same.

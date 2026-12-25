@@ -902,9 +902,8 @@ Whole numbers:
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
   number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
-  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest. Before that V8 collects all of its garbage. That is done
-  for one program of the process after another, so one that has more than its part can wait here for others that have too, each time for as long as V8 needs for
-  the heap of one of them. That counts for its `wallMs`, and it can be stopped meanwhile. A program within its part never waits for this.
+  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest. Before that V8 collects all of its garbage,
+  for one program of the process after another. In `'shared-process'` it can wait there for the programs of [other tenants](#placement).
   Its `heapMiB` and 48 MiB more of these addresses are its part: it is not stopped because others need them, but in [rare cases](#placement) it finds no place for them. When it is stopped, V8 often needs
   a few pieces more until the program sees that. If all its garbage is collected and that is not enough, it gets a tenth of that on top, once and at most 16 MiB, **but
   only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. In [the bound of the whole process](#limits) it is part of the 512 MiB for all else. If it is not free, or the program needs
@@ -1700,6 +1699,13 @@ next `input`.
   128 MiB is left beside the parts of all: isotape asks V8 what each of them has. That is about one question to each of them
   for every 256 KiB that such a program takes, for as long as it runs. It may also take less than its `heapMiB` in all and
   never be stopped. In a test written for this each of seven others was asked 332 times.
+- **In `'shared-process'` programs that have more than their part of the heaps wait for each other**, also for those of other tenants. If such a
+  program is inside one long step of V8's own code, such as a `map` over many texts, and the room gets short, V8 collects all of its garbage there. It does so for
+  one program after another, since that takes room too, and each time takes as long as V8 needs for the heap of that one. Nothing bounds this wait but
+  the limits of the program itself: the order is not fixed, and one that had its turn can come again. The wait counts for `wallMs`. A
+  program that is stopped meanwhile, by a limit or by its `signal`, still ends as told under [Limits](#limits). But if its turn does not come within the
+  second that it has to stop, its process is [given up](#limits) with it, and the other runs in it have 10 seconds to finish. A program within its part never waits for this: its part is its
+  `heapMiB` and 48 MiB more.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant

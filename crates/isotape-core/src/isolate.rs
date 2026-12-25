@@ -606,6 +606,7 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
 /// lost. Can come twice for one thread: [`lose_this_thread`] is no safer from the end of the stack than
 /// others.
 fn hand_over(why: Lost) {
+    heap::this_thread_is_lost();
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),
@@ -747,7 +748,6 @@ pub(crate) fn lose_this_thread(why: Lost) -> ! {
     if !is_a_runs.unwrap_or(false) && !IS_FOR_NO_RUN.get() {
         die_outside(why);
     }
-    heap::this_thread_is_lost();
     hand_over(why);
     loop {
         thread::park();

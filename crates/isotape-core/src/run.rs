@@ -1676,6 +1676,56 @@ pub(crate) mod tests {
         hears
     }
 
+    /// A thread that is lost while its garbage is collected opens nothing any more, so the next one has its turn.
+    #[cfg(feature = "ptrcomp")]
+    fn the_next_one_has_its_turn_after(is_lost: fn(&Arc<Running>)) {
+        let hears = on_a_thread(move |running| {
+            let _turn = heap::InPlace::begin(false).unwrap();
+            is_lost(running);
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+        let (says, has_its_turn) = mpsc::channel();
+        std::thread::spawn(move || says.send(heap::InPlace::begin(false).is_some()));
+        // Only so that a wait without end is seen.
+        let has_its_turn = has_its_turn.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(has_its_turn, Ok(true));
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_turn_ends_with_a_thread_that_v8_cannot_go_on_with() {
+        if is_alone("run::tests::a_turn_ends_with_a_thread_that_v8_cannot_go_on_with") {
+            the_next_one_has_its_turn_after(|_| isolate::lose_this_thread(Lost::OutOfMemory));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_turn_ends_with_a_thread_that_is_lost_in_malloc() {
+        if is_alone("run::tests::a_turn_ends_with_a_thread_that_is_lost_in_malloc") {
+            the_next_one_has_its_turn_after(|running| {
+                let mut isolate = counts::isolate(v8::CreateParams::default());
+                malloc::without_room(&running.control.memory, || {
+                    isolate.low_memory_notification();
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_turn_ends_with_a_thread_whose_stack_is_full() {
+        fn deeper(frames: usize) -> usize {
+            if frames == usize::MAX {
+                return 0;
+            }
+            black_box(deeper(black_box(frames + 1))) + 1
+        }
+        if is_alone("run::tests::a_turn_ends_with_a_thread_whose_stack_is_full") {
+            the_next_one_has_its_turn_after(|_| _ = deeper(0));
+        }
+    }
+
     /// Its memory comes back when the isolate is gone, and until then nobody else has to go for it.
     #[test]
     fn a_program_that_has_ended_is_on_its_way_out() {

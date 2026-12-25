@@ -308,63 +308,6 @@ fn long_call(mib: usize, texts: usize, then: &str) -> String {
     )
 }
 
-/// `count` programs have all addresses of their shares, and little on the heap: one object on each page, which takes half of it. Then each
-/// makes texts in one long call, and nobody stops it. So V8 opens many pages when it collects all garbage of one. The neighbour
-/// keeps to its share, and opens large objects until each of these programs is lost or done.
-fn beside_programs_that_take_from_others(count: usize, heap_mib: usize, neighbour_mib: usize) {
-    // These take 1.25 MiB of addresses each, and more than half of what the neighbour may have on the heap.
-    let large = neighbour_mib * 6 / 10;
-    let rest = (neighbour_mib + 28 - large * 5 / 4) * 4;
-    let neighbour = Actor::start(
-        neighbour_mib * MIB,
-        &format!(
-            "{CUT_SHORT} cutShort({rest});
-            const large = [];
-            const make = () => new Array(1 << 17).fill(1.5);
-            for (let i = 0; i < {large}; i++) large.push(make());
-            for (let i = 0; await host.go();) {{
-                for (const end = i + 20; i < end; i++) large[i % {large}] = make();
-            }}"
-        ),
-    );
-    let mut call = neighbour.waits().unwrap();
-    let code = format!(
-        "{CUT_SHORT}
-        for (let i = 0; i < 100; i++) all.push(new Array(16_383).fill(1.5));
-        cutShort({});
-        const text = 'a'.repeat(131_056); text.indexOf('b');
-        const texts = new Array(100).fill(text);
-        await host.go();
-        return texts.map(Function.prototype.call, String.prototype.toUpperCase).length",
-        (heap_mib + 13) * 4
-    );
-    let programs: Vec<_> = (0..count)
-        .map(|_| Actor::start(heap_mib * MIB, &code))
-        .collect();
-    let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
-    for (program, call) in programs.iter().zip(calls) {
-        program.go(call);
-    }
-    let mut programs: Vec<_> = programs
-        .into_iter()
-        .map(|it| (Some(it.run), it.says))
-        .collect();
-    while !programs.is_empty() {
-        neighbour.go(call);
-        call = neighbour.waits().unwrap();
-        programs.retain_mut(|(run, says)| {
-            loop {
-                match says.try_recv() {
-                    Ok(Said::Ended(_)) => *run = None,
-                    Ok(Said::Call(_)) => panic!("it waits for the test"),
-                    Ok(Said::Leaving(_)) | Err(mpsc::TryRecvError::Disconnected) => return false,
-                    Err(mpsc::TryRecvError::Empty) => return true,
-                }
-            }
-        });
-    }
-}
-
 /// 54 of the 56 MiB that a program with a `heapMiB` of 8 can have, and next to nothing on the heap: the end of an array
 /// that was cut short stays open.
 const FILLS_ITS_SHARE: &str = "await host.go(); const all = [];
@@ -1430,10 +1373,6 @@ scenes! {
         // A lost thread closes nothing.
         let open = isotape_core::heap_range().1;
         assert!(open < (64 + 48 + 24 + 8) * MIB, "{} MiB", open / MIB);
-    }
-
-    fn programs_that_are_not_stopped_leave_a_neighbour_its_room_while_their_garbage_is_collected() {
-        beside_programs_that_take_from_others(35, 48, 120);
     }
 
     fn large_programs_of_one_tenant_that_do_not_stop_leave_a_neighbour_its_room() {
