@@ -1835,7 +1835,10 @@ pub(crate) mod tests {
             let program = Program::new("export default 1").among_strangers();
             process.start("stranger", program, Grace::USUAL, || {});
             process.says(Said::Ended("stranger", OK));
+            let began = Instant::now();
+            // Only so that the test ends if it never asks.
             while malloc::ASKED_FOR_A_TURN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(began.elapsed() < Duration::from_secs(20));
                 std::thread::yield_now();
             }
             have_a_share = heap::how_many_run();
