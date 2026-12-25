@@ -1016,15 +1016,15 @@ impl Share {
     /// V8 gives up if it does not get this, and then the process has to end. But a program that counts for what it no longer has,
     /// see [`LENGTHS`], can pay with that: once, for the one object it is stopped at. Whether it does; then `len` is open.
     ///
+    /// Only when V8 asks for the last time. Before that it collects all garbage if it is refused, and much of what the program
+    /// counts for can be just that. Also for one that was stopped before: a payment must not take the place of that collection.
+    ///
     /// These steps are closed. Whoever has opened one of them since, this program or another, is charged for that beside them. So
     /// without them the count is still no less than what is open. And as many steps as go here come with the object: neither
     /// [`STEPS`] nor what the program is charged for changes, so nobody else has less, and nobody has to be asked.
     fn pays_with_ends(&self, len: usize) -> bool {
         let count = len / PIECE;
-        if !(self.refusal.is_last() || self.account.is_over())
-            || count > self.ends.get()
-            || self.has_paid.replace(true)
-        {
+        if !self.refusal.is_last() || count > self.ends.get() || self.has_paid.replace(true) {
             return false;
         }
         self.account.stop();
@@ -2727,24 +2727,25 @@ pub(crate) mod tests {
         assert_eq!(may_open(at(4), PIECE), Some(false));
         program.account.stop();
         for step in 4..8 {
-            program.has_paid.set(true);
             assert_eq!(may_open(at(step), PIECE), Some(true));
         }
-        program.has_paid.set(false);
         let sums = || {
             let charged = CHARGED.load(Ordering::Relaxed) + BEYOND.load(Ordering::Relaxed);
             (STEPS.load(Ordering::Relaxed), charged, lock().taken)
         };
         let before = (sums(), program.ends.get(), heap_range().1);
-        assert_eq!(
-            may_open(at(8), full * PIECE),
-            Some(false),
-            "more than it has"
-        );
-        assert_eq!(may_open(at(8), 8 * PIECE), Some(true));
+        let asks_last = |len: usize| {
+            program.refusal.last_try();
+            may_open(at(8), len * PIECE)
+        };
+        assert_eq!(asks_last(full), Some(false), "more than it has");
+        assert_eq!(may_open(at(8), 8 * PIECE), Some(false), "V8 collects first");
+        assert_eq!(program.ends.get(), before.1);
+        assert_eq!(asks_last(8), Some(true));
         assert_eq!(sums(), before.0);
         assert_eq!(program.ends.get(), before.1 - 8);
         assert_eq!(heap_range().1, before.2 + 8 * PIECE);
+        program.refusal.last_try();
         assert_eq!(may_open(at(16), PIECE), Some(false), "once");
         // All of it comes off again.
         assert!(close(at(8), 8 * PIECE));
