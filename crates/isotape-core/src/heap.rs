@@ -534,7 +534,6 @@ impl Claim {
             refused: Cell::new(0),
             set_aside: Cell::new(0),
             past: Cell::new(0),
-            past_alone: Cell::new(0),
             refusal: Refusal::default(),
             account: account.clone(),
         }))
@@ -627,8 +626,6 @@ pub(crate) struct Share {
     set_aside: Cell<usize>,
     /// What it was granted past its share to stop in, and still has. It is nobody's, a part of `beyond`.
     past: Cell<usize>,
-    /// How much of that in steps that were opened alone.
-    past_alone: Cell<usize>,
     refusal: Refusal,
     account: Arc<Account>,
 }
@@ -655,7 +652,6 @@ impl Share {
         // What was granted was garbage, or its share has grown by it.
         let past = self.past.get().min(addresses.saturating_sub(most));
         self.past.set(past);
-        self.past_alone.set(self.past_alone.get().min(past));
         for (all, own, now) in [
             (&CHARGED, &self.charged, addresses.min(most)),
             (&BEYOND, &self.beyond, addresses.saturating_sub(most)),
@@ -951,9 +947,6 @@ impl Share {
             self.set_aside.set(self.set_aside.get() - drawn);
             heap.to_stop -= drawn;
             self.past.set(past);
-            if len == PIECE {
-                self.past_alone.set(self.past_alone.get() + next);
-            }
             // Before anybody else looks: what is no longer set aside has to be nobody's by then.
             self.charge(has + len);
             // It is nobody's from now on, and a run that waits has as much room as before.
@@ -1108,16 +1101,17 @@ impl Share {
 
     /// The addresses it had at the last count, less what it was granted to stop in.
     ///
-    /// A page that it was granted may count for a large object too, see [`addresses_of`]. That is not its fault.
+    /// Each step of that may count once more, as a large object in a step that was opened alone: see [`addresses_of`]. That is
+    /// not its fault.
     fn has_without_grants(&self) -> usize {
+        // Read once: V8 closes large objects on a thread of its own.
         let marked = MARKED[self.slot].load(Ordering::Relaxed);
-        let alone = (self.past_alone.get() / PIECE) as u64;
-        let others = marked - alone.min(marked / SINGLE) * SINGLE;
-        let addresses = |marked| addresses_of(self.known_large.get(), &AtomicU64::new(marked));
-        let twice = addresses(marked) - addresses(others);
+        let long = (marked / LARGE % (1 << 20)) as usize * PIECE;
+        let alone = addresses_of(self.known_large.get(), &AtomicU64::new(marked)) - long;
+        let past = self.past.get();
         self.known_addresses
             .get()
-            .saturating_sub(self.past.get() + twice)
+            .saturating_sub(past + past.min(alone))
     }
 
     /// Whether the program has more than its share, and that leaves the others too little of theirs.
@@ -2487,6 +2481,50 @@ mod tests {
         };
         assert!(!count(share + 2 * PIECE));
         assert!(count(share + 3 * PIECE), "nobody has granted that");
+    }
+
+    /// We do not know how full the last step of a large object is. So what is in there looks like large objects in steps that
+    /// were opened alone, and those are pages for small objects here.
+    #[test]
+    fn a_program_with_small_objects_is_not_lost_for_large_ones_it_was_granted() {
+        if !is_alone(
+            "heap::tests::a_program_with_small_objects_is_not_lost_for_large_ones_it_was_granted",
+        ) {
+            return;
+        }
+        let program = share(20 * MIB, Held::default());
+        let marked = &MARKED[program.slot];
+        let share = program.addresses;
+        marked.store((share / PIECE) as u64 * SINGLE, Ordering::Relaxed);
+        program.known_addresses.set(share);
+        program.charge(share);
+        program.account.stop();
+        program.set_aside(0);
+        // There is room for that, and not for its share to grow.
+        let left = ROOM - lock().taken - program.to_stop();
+        let open = CHARGED.load(Ordering::Relaxed) + left;
+        STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+        assert!(!program.goes_on_taking());
+        // Two arrays, the last step of each nearly full.
+        let mut large = 0;
+        for _ in 0..2 {
+            assert!(program.may_open(3 * PIECE));
+            for bytes in [PIECE, PIECE, 0] {
+                marked.fetch_add(weight(mark(program.slot, bytes)), Ordering::Relaxed);
+            }
+            large += 3 * PIECE - PAGE;
+        }
+        assert_eq!(program.past.get(), 6 * PIECE);
+        program.known_large.set(large);
+        assert_eq!(addresses_of(large, marked), 9 * PIECE);
+        // What the next count finds.
+        let count = |has| {
+            program.known_addresses.set(has);
+            program.charge(has);
+            program.goes_on_taking()
+        };
+        assert!(!count(share + 9 * PIECE));
+        assert!(count(share + 10 * PIECE), "nobody has granted that");
     }
 
     /// What was set aside is nobody's once it is granted, and the run has room for that too.
