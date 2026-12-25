@@ -122,6 +122,26 @@ test("a call that crosses the cancel of its run on the way is no fault, and call
   assert.equal((await run()).status, "ok");
 });
 
+test("a function that cancels the run is the last one it calls, also of those that came with it", time, async (t) => {
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort()) };
+  const result = await open(t, "calls twice")({ host, signal: controller.signal });
+  assert.ok(result.status === "cancelled");
+  assert.deepEqual([calls, result.callsNotSent], [1, 1]);
+});
+
+test("calls after a cancel count beside answers that nobody reads", time, async (t) => {
+  const controller = new AbortController();
+  let calls = 0;
+  // Larger than a pipe holds. The second call cancels.
+  const host = { ask: () => (++calls === 2 ? controller.abort() : byPipe(10 << 20)) };
+  const result = await open(t, "holds and calls")({ host, signal: controller.signal, limits: { hostCalls: 2 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  assert.equal(calls, 2);
+});
+
 test("a cancelled program calls no function any more, and not without end", time, async (t) => {
   const run = open(t, "calls on after a cancel");
   const controller = new AbortController();

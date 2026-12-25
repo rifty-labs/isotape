@@ -149,6 +149,23 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(3));
     });
   },
+  /** Calls twice in one piece, and ends its run when it is cancelled. */
+  "calls twice": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      output.cork();
+      call(run, 1);
+      call(run, 2);
+      output.uncork();
+    });
+    on(Kind.cancel, (run) => ended(run, Uint8Array.of(3)));
+  },
+  /** Calls, and twice more once the answer begins to come, of which it reads no more. */
+  "holds and calls": () =>
+    hold((run) => {
+      call(run, 2);
+      setTimeout(call, 100, run, 3);
+    }),
   /** Calls, and when it is cancelled on and on. Never ends its run. */
   "calls on after a cancel": () => {
     send(Kind.hello, 0, writeHello);
