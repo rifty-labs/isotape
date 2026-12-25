@@ -1451,7 +1451,8 @@ next `input`.
   program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
   quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. And the same if there is
-  room in all, but no free piece is as large as the run's `heapMiB`, or as 1 GiB if that is less: V8 needs one for a large array or string.
+  room in all, but no free piece is as large as the run's `heapMiB`, or as 1 GiB if that is less, and 256 KiB more: V8 needs one for a large array or string.
+  So a run with a large `heapMiB` is sent back more often, and some hundred MiB of one other program can be enough for that with the default one.
   What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
     no place in `maxProcesses`. After the second time it gets one of its own in any case. So what other tenants hold costs it two such
@@ -1475,7 +1476,7 @@ next `input`.
   its process ends in the same way. Where another tenant must not be able to do that, use the default placement.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
   made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
-  half, so others wait only if the rest has no room for them: many runs that begin meanwhile, or one with a very large
+  half, so others wait only if the rest has no room for them, or no piece that is large enough: many runs that begin meanwhile, or one with a very large
   `heapMiB`. They wait for the one form that is being made. The bounds named there keep that work small, usually far below
   a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
   twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more

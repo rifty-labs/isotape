@@ -1367,7 +1367,7 @@ scenes! {
         while isotape_core::heap_range().1 > 2000 * MIB || largest_hole() > 440 * MIB {
             all_go_on();
         }
-        let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state)).end();
+        let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state).tenant(2)).end();
         assert_eq!(run, ended("NoRoom"));
         // This one has a place for all that it may need.
         assert_eq!(Actor::start(8 * MIB, "return 1").end(), ended("1"));
@@ -1835,11 +1835,12 @@ fn open_steps() -> BTreeSet<usize> {
 
 /// The largest piece that is free in one, in bytes.
 fn largest_hole() -> usize {
-    let mut free_from = 0;
+    // V8 keeps the first 16 MiB for itself, whether they are open or not.
+    let mut free_from = 16 * MIB / STEP;
     let mut largest = 0;
     for step in open_steps().into_iter().chain([(4 << 30) / STEP]) {
         largest = largest.max(step.saturating_sub(free_from));
-        free_from = step + 1;
+        free_from = free_from.max(step + 1);
     }
     largest * STEP
 }
