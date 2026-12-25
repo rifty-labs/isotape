@@ -52,6 +52,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use crate::choose::{self, Holds};
+use crate::code::Code;
 use crate::outcome::Limit;
 use crate::{counts, engine, isolate, watchdog};
 
@@ -174,8 +176,10 @@ pub(crate) struct Account {
     /// Bytes times 2, plus 1 once the account is closed. One number, so that a block is taken off
     /// `TOTAL` exactly once: when it is freed or when the account is closed.
     held: AtomicUsize,
-    /// The part of `held` that is machine code. Only the thread of the program uses it.
+    /// The part of `held` that is machine code of WebAssembly. Only the thread of the program uses it.
     code: AtomicUsize,
+    /// The machine code of its JavaScript, which is no part of `held`.
+    pub(crate) javascript: Code,
     /// Why its program has to stop, one of these. The first reason stays.
     over: AtomicU8,
 }
@@ -184,7 +188,7 @@ pub(crate) struct Account {
 const NOT_OVER: u8 = 0;
 /// It has passed `STOP_AT`, maybe only for a moment. Also if it was told to stop for a reason that is not ours.
 const OVER_ITS_OWN: u8 = 1;
-/// It was among those that held the most when all together had too much.
+/// It was among those that held the most when all together had too much, of this memory or of [machine code](crate::code).
 const OVER_TOGETHER: u8 = 2;
 
 // The numbers guard no other memory, so relaxed ordering is enough for all of them.
@@ -223,6 +227,11 @@ impl Account {
         if self.set_over(OVER_ITS_OWN) {
             watchdog::wake();
         }
+    }
+
+    /// Its program has to stop so that the others have room. For the watchdog, which then tells it.
+    pub(crate) fn stop_for_all(&self) {
+        self.set_over(OVER_TOGETHER);
     }
 
     /// Its program was told to stop. Nobody else has to go for what it still holds.
@@ -326,10 +335,7 @@ pub(crate) fn hold(account: &Account, bytes: usize) {
 
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
 /// others are within bounds. Returns whether they do.
-///
-/// It takes the tenant that holds the most, all its programs together, and of those the largest. So a
-/// tenant who fills the process with many programs that each stay within bounds pays for that, and
-/// not a neighbour with one program that holds a little more than each of them.
+/// Whom: see [`choose::largest`].
 pub(crate) fn stop_largest(running: &[&Account]) -> bool {
     let is_too_much = TOTAL.load(Ordering::Relaxed) > PROCESS_STOP_AT;
     if is_too_much {
@@ -339,29 +345,31 @@ pub(crate) fn stop_largest(running: &[&Account]) -> bool {
 }
 
 fn stop_until_the_rest_fits(running: &[&Account]) {
-    let mut rest: Vec<(usize, &Account)> = running
+    let running: Vec<&Account> = running
         .iter()
+        .copied()
         .filter(|account| !account.is_over())
-        .map(|account| (account.held(), *account))
         .collect();
-    let mut tenants: HashMap<u32, usize> = HashMap::new();
-    for (held, account) in &rest {
-        *tenants.entry(account.tenant).or_default() += held;
-    }
-    while tenants.values().sum::<usize>() > PROCESS_STOP_AT
-        && let Some(at) = (0..rest.len()).max_by_key(|&at| {
-            let (held, account) = rest[at];
-            (tenants[&account.tenant], held)
+    let holds: Vec<Holds> = running
+        .iter()
+        .map(|account| {
+            let held = account.held();
+            Holds {
+                tenant: account.tenant,
+                counts: held,
+                gains: held,
+                is_in_reach: true,
+            }
         })
-    {
-        let (held, largest) = rest.swap_remove(at);
+        .collect();
+    let all: usize = holds.iter().map(|holds| holds.gains).sum();
+    for at in choose::largest(&holds, all.saturating_sub(PROCESS_STOP_AT)) {
         // Its own thread may be between counting a block and saying so.
-        largest.set_over(if held > STOP_AT {
+        running[at].set_over(if holds[at].gains > STOP_AT {
             OVER_ITS_OWN
         } else {
             OVER_TOGETHER
         });
-        *tenants.entry(largest.tenant).or_default() -= held;
     }
 }
 

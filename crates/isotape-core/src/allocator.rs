@@ -61,10 +61,11 @@ impl Refusal {
     /// V8 collects garbage. What it announces next is about a refused request only if that is refused once
     /// more: V8 asks after each collection, and announces the last one right after a refusal. When the heap
     /// is full, a collection comes in between. So a request V8 has given up can not be taken for one it is at.
-    pub(crate) fn collecting(&self) {
-        let _ = self
-            .0
-            .compare_exchange(RETRYING, NONE, Ordering::Relaxed, Ordering::Relaxed);
+    /// Returns whether that is for a request that was refused.
+    pub(crate) fn collecting(&self) -> bool {
+        self.0
+            .compare_exchange(RETRYING, NONE, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// V8 announces its last collection of garbage, and that is for a request that was not refused here.
@@ -171,8 +172,8 @@ impl Budget {
     }
 
     /// See [`Refusal::collecting`].
-    pub(crate) fn collecting(&self) {
-        self.refusal.collecting();
+    pub(crate) fn collecting(&self) -> bool {
+        self.refusal.collecting()
     }
 
     pub(crate) fn release(&self, len: usize) {

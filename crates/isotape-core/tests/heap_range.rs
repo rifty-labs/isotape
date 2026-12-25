@@ -180,6 +180,12 @@ impl Actor {
             }
         }
     }
+
+    /// The same for one that waits for the test.
+    fn stop(self) {
+        self.run.cancel();
+        self.gone();
+    }
 }
 
 fn bytes_of(code: &str) -> Vec<u8> {
@@ -477,6 +483,135 @@ fn after_the_limit(body: &str) -> End {
     Actor::start(64 * MIB, &code).end()
 }
 
+/// What a program with the usual limits is guaranteed of the range for machine code: see docs/api.md, Placement.
+const GUARANTEED: usize = if cfg!(target_arch = "aarch64") {
+    11 * MIB
+} else {
+    22 * MIB
+};
+
+/// `make(i)` is an expression with nearly 200 KiB of machine code, `use(it)` keeps V8 from dropping that.
+const EXPRESSIONS: &str = "const word = n => {
+        let w = '';
+        for (let k = 0; k < 6; k++) { w += String.fromCharCode(97 + n % 26); n = (n * 31 + 17) >>> 0 }
+        return w;
+    };
+    const use = it => { if (it.test('zzzz qqqq xxxx')) throw new Error('found') };
+    const make = i => {
+        const words = Array.from({ length: 2000 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
+        const it = new RegExp(words.join('|'));
+        use(it); use(it);
+        return it;
+    };
+    let all = [];";
+
+/// Of `tenant`, with the usual limit for the heap.
+fn with_code(tenant: u32, body: &str) -> Actor {
+    with_code_and_heap(tenant, 128, body)
+}
+
+fn with_code_and_heap(tenant: u32, heap_mib: usize, body: &str) -> Actor {
+    Actor::of(program(heap_mib * MIB, &format!("{EXPRESSIONS} {body}")).tenant(tenant))
+}
+
+/// Takes `steps` of the range and goes on using them.
+fn hold(steps: usize) -> String {
+    format!(
+        "for (let i = 0; i < {steps}; i++) {{ all.push(make(i)); if (i % 20 === 0) all.forEach(use) }}"
+    )
+}
+
+/// Takes about 100 MiB of the range.
+fn fill() -> String {
+    format!("{}; return 'whole'", hold(400))
+}
+
+/// So many expressions are nearly all that a program with the usual limits is guaranteed. V8 has pages for small
+/// functions too.
+const WITHIN: usize = GUARANTEED / STEP - 6;
+
+/// V8 cannot stop a program that is here.
+const ENDLESS: &str = "[].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+
+/// Takes up to `most` of the range, a piece at a time, while nobody else takes any. Then it waits for the test.
+fn takes(actor: &Actor, most: usize) -> u32 {
+    let before = isotape_core::javascript_code();
+    loop {
+        let call = actor.waits().unwrap();
+        // One piece can take two steps.
+        if isotape_core::javascript_code() - before + MIB > most {
+            return call;
+        }
+        actor.go(call);
+    }
+}
+
+/// Runs eight programs of tenant 1 that fill the range together. Returns how many were stopped for that; the others
+/// have come to their own end.
+fn fill_the_range_for_code() -> usize {
+    let fillers = (0..8).map(|_| with_code(1, &fill())).collect();
+    end_filling(fillers)
+}
+
+/// The same for programs that have begun.
+fn end_filling(fillers: Vec<Actor>) -> usize {
+    let ends: Vec<_> = fillers.into_iter().map(Actor::end_for_good).collect();
+    for end in &ends {
+        assert!(
+            *end == ended("\"whole\"") || *end == ended("process-memory"),
+            "{ends:?}"
+        );
+    }
+    ends.iter()
+        .filter(|end| end.outcome == "process-memory")
+        .count()
+}
+
+/// A program that has more than each of the others, but has dropped it, does `then` while they fill the range. Returns it
+/// once it has collected that. The others wait for that: else the speed of the machine decides who comes first, and
+/// it can have to go before it is ready.
+#[track_caller]
+fn collects_dropped_code(then: &str) -> Actor {
+    let fill = fill().replace("return 'whole'", "all = []");
+    let dropped = with_code(
+        1,
+        &format!("{fill}; await host.go(); {then}; return 'whole'"),
+    );
+    let call = dropped.waits().unwrap();
+    let has = isotape_core::javascript_code();
+    assert!(has > 3 * GUARANTEED, "{has}");
+    dropped.go(call);
+
+    let steps =
+        "for (;;) { await host.go(); for (let i = 0; i < 4; i++) all.push(make(all.length)) }";
+    let mut fillers: Vec<_> = (0..8)
+        .map(|_| with_code(1, steps))
+        .map(|filler| (filler.waits().unwrap(), filler))
+        .collect();
+    let collected = isotape_core::counts().collected_when_asked;
+    let mark = isotape_core::javascript_code_reserved() / 8 * 7;
+    let mut most = 0;
+    let has_gone = |most: usize| most > isotape_core::javascript_code() + 2 * GUARANTEED;
+    for at in (0..fillers.len()).cycle() {
+        most = most.max(isotape_core::javascript_code());
+        if most > mark || has_gone(most) {
+            break;
+        }
+        let (call, filler) = &mut fillers[at];
+        filler.go(*call);
+        *call = filler.waits().unwrap();
+    }
+    // If nobody asks it, it is stopped or comes to the end of its time.
+    while !has_gone(most) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(isotape_core::counts().collected_when_asked > collected);
+    for (_, filler) in fillers {
+        filler.stop();
+    }
+    dropped
+}
+
 /// Expressions with 250 MiB of machine code and hardly anything on the heap. Few new objects are made, so V8 collects
 /// no garbage for them. V8 comes to its own limit before.
 const CODE: &str = "let table = {};
@@ -505,6 +640,223 @@ const CODE: &str = "let table = {};
     return expressions.length";
 
 scenes! {
+    /// If the range for machine code is full, V8 loses the next program that needs any, and the process with it.
+    fn programs_that_fill_the_range_for_code_cost_no_thread() {
+        let neighbour = with_code(2, "for (;;) { await host.go(); all.push(make(all.length)); all.forEach(use) }");
+        let call = takes(&neighbour, GUARANTEED);
+        let reserved = isotape_core::javascript_code_reserved();
+        assert_eq!(reserved, if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB);
+        let stopped = fill_the_range_for_code();
+        assert!((1..8).contains(&stopped), "{stopped}");
+        // The neighbour is as it was.
+        neighbour.go(call);
+        neighbour.waits().unwrap();
+        neighbour.stop();
+        assert_eq!(isotape_core::javascript_code(), 0);
+    }
+
+    /// V8 needs more than 20 MiB in one piece for each of these, and hears nothing while it compiles one. All begin with
+    /// the last below the mark, so they need more than there is before anybody can be told to stop. Without the wait of
+    /// `code.rs` a thread is lost in one round of three. The tests there hold the wait itself: this one takes long, so it is one round.
+    fn large_expressions_at_the_same_moment_cost_no_thread() {
+        let with_large = |count: usize| {
+            with_code(1, &format!("const large = i => {{
+                    const it = new RegExp('\\\\p{{L}}'.repeat(3550) + i, 'u');
+                    const text = '\\u{{44f}}'.repeat(3600) + i;
+                    for (let k = 0; k < 3; k++) it.test(text);
+                    all.push(it);
+                }};
+                for (let i = 0; i < {count}; i++) large(i);
+                await host.go();
+                large({count});
+                return 'whole'"))
+        };
+        let alone = with_large(1);
+        alone.waits().unwrap();
+        // How much one is differs between processors.
+        let one = isotape_core::javascript_code();
+        alone.stop();
+        let mark = isotape_core::javascript_code_reserved() / 8 * 7;
+        let fit = mark / one;
+        let programs: Vec<_> = (0..5).map(|at| with_large((fit + at) / 5)).collect();
+        let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
+        let open = isotape_core::javascript_code();
+        assert!(open <= mark && open > mark - 2 * one, "{open} of {mark}, {one} each");
+        for (program, call) in programs.iter().zip(calls) {
+            program.go(call);
+        }
+        end_filling(programs);
+    }
+
+    /// Also if it is of the same tenant, and had more before.
+    fn a_program_within_its_part_of_the_range_for_code_goes_on() {
+        let small = with_code(1, &format!("for (let i = 0; i < 150; i++) make(i);
+            await host.go();
+            {};
+            for (;;) {{ await host.go(); all.forEach(use) }}", hold(WITHIN)));
+        let call = small.waits().unwrap();
+        // V8 has not collected the 150.
+        assert!(isotape_core::javascript_code() > GUARANTEED);
+        small.go(call);
+        let call = small.waits().unwrap();
+        assert!(fill_the_range_for_code() > 0);
+        small.go(call);
+        small.waits().unwrap();
+        small.stop();
+    }
+
+    /// V8 does not collect the code that a program has dropped because the range is short. It does when asked.
+    fn whoever_has_dropped_its_code_is_asked_to_collect_it_and_goes_on() {
+        let dropped = collects_dropped_code("for (let sum = 0, i = 0;; i++) sum += i % 7");
+        dropped.run.cancel();
+        assert_eq!(dropped.end_for_good(), ended("Cancelled"));
+    }
+
+    /// The same for one that waits for the host meanwhile.
+    fn whoever_waits_is_asked_too() {
+        let dropped = collects_dropped_code("await host.go()");
+        let call = dropped.waits().unwrap();
+        dropped.go(call);
+        assert_eq!(dropped.end_for_good(), ended("\"whole\""));
+    }
+
+    /// The tenant that fills the range pays for it, and not a neighbour whose program has more than each of its own.
+    fn an_honest_program_beyond_its_part_goes_on_beside_a_tenant_that_fills_the_range() {
+        let honest = with_code(2, "for (;;) { await host.go(); all.push(make(all.length)); all.forEach(use) }");
+        let call = takes(&honest, 3 * GUARANTEED);
+        assert!(isotape_core::javascript_code() > 2 * GUARANTEED);
+        assert!(fill_the_range_for_code() > 0);
+        honest.go(call);
+        honest.waits().unwrap();
+        honest.stop();
+    }
+
+    /// V8 collects garbage a last time for it too, and does not say what for. If it waited for room as others do, its time to stop could
+    /// be over before it comes to that.
+    fn whoever_fills_its_heap_while_others_fill_the_range_for_code_keeps_its_thread() {
+        let mark = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB / 8 * 7;
+        // Each can be asked to collect, and does not hear it. The last one passes the mark.
+        let deaf = format!("{}; await host.go(); {ENDLESS}", hold(mark / 4 / STEP + 4));
+        let deaf: Vec<_> = (0..3).map(|_| with_code_and_heap(1, 256, &deaf)).collect();
+        for call in deaf.iter().map(|it| it.waits().unwrap()).collect::<Vec<_>>().iter().zip(&deaf) {
+            call.1.go(*call.0);
+        }
+        let rest = (mark + 6 * MIB - isotape_core::javascript_code()) / STEP;
+        let last = with_code_and_heap(1, 256, &format!("{}; await host.go()", hold(rest)));
+        last.waits().unwrap();
+        assert!(isotape_core::javascript_code() > mark);
+        let fills = program(16 * MIB, "const all = []; for (;;) all.push(new Array(1000).fill(1.5))");
+        let neighbour = Actor::of(fills.tenant(2).among_strangers());
+        assert_eq!(neighbour.end_for_good(), ended("memory"));
+        assert!(isotape_core::javascript_code() > mark);
+        for it in &deaf {
+            it.run.cancel();
+        }
+        for it in deaf {
+            assert_eq!(it.end_for_good().lost, Some(Lost::DidNotStop));
+        }
+    }
+
+    /// How long an isolate takes to go is up to its program. What it has of the range is not free before, and others open more meanwhile.
+    fn programs_that_go_slowly_cost_no_neighbour_its_thread() {
+        let reserved = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB;
+        // Within their part, and each with many buffers to give back.
+        let steps = reserved * 3 / 10 / 5 / STEP;
+        let slow = format!("{}; const buffers = [];
+            for (let i = 0; i < 1.6e6; i++) buffers.push(new ArrayBuffer(1));
+            await host.go(); all.forEach(use); return buffers.length", hold(steps));
+        let slow: Vec<_> = (0..5).map(|_| with_code_and_heap(1, 230, &slow)).collect();
+        let slow_calls: Vec<_> = slow.iter().map(|it| it.waits().unwrap()).collect();
+        let steps = (reserved * 43 / 50 - isotape_core::javascript_code()) / 6 / STEP;
+        // V8 keeps the code of an expression for the next one with the same words.
+        let body = format!("{}; await host.go();
+            for (let i = 0; i < 160; i++) all.push(make(1000 + i));
+            return 'whole'", hold(steps));
+        let others: Vec<_> = (0..6).map(|i| with_code_and_heap(2 + i, 200, &body)).collect();
+        let calls: Vec<_> = others.iter().map(|it| it.waits().unwrap()).collect();
+        for (program, call) in slow.iter().zip(slow_calls) {
+            program.go(call);
+        }
+        for program in &slow {
+            assert_eq!(program.waits().unwrap_err(), ended("1600000"));
+        }
+        for (program, call) in others.iter().zip(calls) {
+            program.go(call);
+        }
+        assert!(end_filling(others) > 0);
+        for program in slow {
+            program.gone();
+        }
+    }
+
+    /// V8 cannot stop this one. Its code stays until the process ends, so others have to go instead.
+    fn a_program_that_does_not_stop_is_not_taken_for_gone() {
+        // Nothing begins any more in a process that has lost a thread.
+        let fill = format!("await host.go(); {}", fill());
+        let later: Vec<_> = (0..5).map(|_| with_code(1, &fill)).collect();
+        let calls: Vec<_> = later.iter().map(|filler| filler.waits().unwrap()).collect();
+        let stuck = with_code(1, &format!("{}; await host.go(); {ENDLESS}", hold(400)));
+        let call = stuck.waits().unwrap();
+        stuck.go(call);
+        assert!(fill_the_range_for_code() > 0);
+        assert_eq!(stuck.end_for_good(), End { outcome: "process-memory".to_owned(), lost: Some(Lost::DidNotStop) });
+        // The same when nobody watches it any more.
+        for (filler, call) in later.iter().zip(calls) {
+            filler.go(call);
+        }
+        assert!(end_filling(later) > 0);
+    }
+
+    /// The gap: next to all that such a program keeps, the parts of the others do not fit. V8 cannot do without the code of
+    /// an expression, so whoever comes too late is lost, and the process with it.
+    fn without_room_for_code_a_program_is_lost() {
+        let body = format!("await host.go(); {}; return 'whole'", hold(WITHIN));
+        let small: Vec<_> = (0..8).map(|_| with_code(1, &body)).collect();
+        let calls: Vec<_> = small.iter().map(|it| it.waits().unwrap()).collect();
+        let reserved = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB;
+        let steps = (reserved * 27 / 32) / STEP;
+        let stuck = with_code_and_heap(1, 1024, &format!("{}; await host.go(); {ENDLESS}", hold(steps)));
+        let call = stuck.waits().unwrap();
+        stuck.go(call);
+        for (program, call) in small.iter().zip(calls) {
+            program.go(call);
+        }
+        let ends: Vec<_> = small.into_iter().map(Actor::end_for_good).collect();
+        let lost = End { outcome: "memory".to_owned(), lost: Some(Lost::OutOfMemory) };
+        assert!(ends.iter().all(|end| *end == ended("\"whole\"") || *end == lost), "{ends:?}");
+        assert!(ends.contains(&lost), "{ends:?}");
+        assert_eq!(stuck.end_for_good(), End { outcome: "process-memory".to_owned(), lost: Some(Lost::DidNotStop) });
+    }
+
+    /// Its own limit is far beyond the range.
+    fn one_program_with_the_largest_heap_cannot_fill_the_range_for_code() {
+        let program = with_code_and_heap(1, 2048, &format!("{}; return 'whole'", hold(2400)));
+        assert_eq!(program.end_for_good(), ended("process-memory"));
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// Two of them could.
+    fn few_programs_with_large_heaps_cannot_fill_the_range_for_code() {
+        let body = format!("{}; return 'whole'", hold(700));
+        let programs: Vec<_> = (0..4).map(|i| with_code_and_heap(i % 2, 512, &body)).collect();
+        let stopped = end_filling(programs);
+        assert!((1..4).contains(&stopped), "{stopped}");
+    }
+
+    /// The smallest ones there are, and so many of them that they have a good part of the range together.
+    fn many_small_programs_within_their_parts_go_on() {
+        let body = format!("{}; for (;;) {{ await host.go(); all.forEach(use) }}", hold(10));
+        let small: Vec<_> = (0..36).map(|i| with_code_and_heap(i % 3, 8, &body)).collect();
+        let calls: Vec<_> = small.iter().map(|it| it.waits().unwrap()).collect();
+        assert!(isotape_core::javascript_code() > 36 * 10 * STEP);
+        assert!(fill_the_range_for_code() > 0);
+        for (program, call) in small.into_iter().zip(calls) {
+            program.go(call);
+            program.waits().unwrap();
+            program.stop();
+        }
+    }
+
     /// V8 gives a program pages that it had kept, and does not ask us. While it sleeps nobody can ask it what it has.
     fn a_program_is_counted_before_it_sleeps() {
         isotape_core::look_after_kept_pages_every(Duration::MAX);
@@ -931,7 +1283,9 @@ scenes! {
         let count = if cfg!(target_arch = "aarch64") { 2 } else { 4 };
         let programs: Vec<_> = (0..count).map(|_| Actor::start(64 * MIB, CODE)).collect();
         for program in programs {
-            assert_eq!(program.end_for_good(), ended("memory"));
+            let end = program.end_for_good();
+            // Or the range is nearly full before: on arm64 it has half as much room.
+            assert!(end == ended("memory") || end == ended("process-memory"), "{end:?}");
         }
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
