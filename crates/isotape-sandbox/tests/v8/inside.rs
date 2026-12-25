@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -8,7 +9,7 @@ use crate::common::{End, close, lock_after, named, run, say};
 pub fn main() -> ExitCode {
     crate::common::main(
         named![
-            program, threads, time_limit, heap_limit, no_entropy, leftovers
+            program, threads, first_use, time_limit, heap_limit, no_entropy, leftovers
         ],
         named![
             garbage_collection,
@@ -17,6 +18,7 @@ pub fn main() -> ExitCode {
             dates_and_locales,
             regular_expressions_and_large_buffers,
             isolates_on_many_threads,
+            threads_that_first_use_something_together_wait_for_each_other,
             a_time_limit_stops_a_program,
             a_heap_limit_stops_a_program,
             out_of_memory_ends_the_process_in_the_way_of_v8,
@@ -187,6 +189,36 @@ fn threads(_: &[String]) {
 
 fn isolates_on_many_threads() {
     run("threads", &[]).assert_ok("all done\n");
+}
+
+// Of the C++ library that V8 is built with. V8 has hundreds of places where the first thread that comes makes something
+// for all, and the others wait. If it is made after the lock, they wait under it.
+unsafe extern "C" {
+    fn __cxa_guard_acquire(guard: *mut u64) -> i32;
+    fn __cxa_guard_release(guard: *mut u64);
+}
+
+fn first_use(_: &[String]) {
+    start_and_lock();
+    static GUARD: AtomicU64 = AtomicU64::new(0);
+    // The second byte says that somebody waits, or is about to.
+    const WAITS: u64 = 4 << 8;
+    // SAFETY: the guard lives for ever, and nothing but these functions writes to it.
+    assert_eq!(unsafe { __cxa_guard_acquire(GUARD.as_ptr()) }, 1);
+    let other = thread::spawn(|| {
+        // SAFETY: as above.
+        unsafe { __cxa_guard_acquire(GUARD.as_ptr()) }
+    });
+    while GUARD.load(Ordering::Relaxed) & WAITS == 0 {
+        thread::yield_now();
+    }
+    // SAFETY: as above, and this thread has acquired it.
+    unsafe { __cxa_guard_release(GUARD.as_ptr()) };
+    say(&format!("made already: {}", other.join().unwrap() == 0));
+}
+
+fn threads_that_first_use_something_together_wait_for_each_other() {
+    run("first_use", &[]).assert_ok("made already: true\n");
 }
 
 fn time_limit(_: &[String]) {
