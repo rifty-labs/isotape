@@ -170,7 +170,8 @@ Then the worker says `worn-out`, maybe when no program runs any more: give me no
 and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
 for no more. The service ends the process as soon as nothing is left in it. If a program is lost
-later, `leaving` still comes, and the 10 seconds begin then.
+later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
+comes instead, with the reason `unknown-owner`: there is nobody to name.
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. Where the process is for all

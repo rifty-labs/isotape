@@ -647,7 +647,9 @@ pub(crate) mod tests {
         fn worn_out(&self, by: u32) {
             self.0.send(format!("worn out by {by}")).unwrap();
         }
-        fn ended(&self, _: Vec<u8>) {}
+        fn ended(&self, body: Vec<u8>) {
+            self.0.send(format!("ended: {}", body[0])).unwrap();
+        }
         fn broken(&self, violation: Violation) -> ! {
             panic!("{violation}")
         }
@@ -664,10 +666,18 @@ pub(crate) mod tests {
         reserved_for_code(0x50 << 36, 2 * MOST_CODE_LEFT);
         drop(owner);
         let (says, said) = mpsc::channel();
-        let run = crate::start(Program::new("export default 1").tenant(7), Says(says)).unwrap();
+        let start = || {
+            let program = Program::new("export default 1").tenant(7);
+            crate::start(program, Says(says.clone())).unwrap()
+        };
+        let first = start();
+        assert_eq!(said.recv().unwrap(), "ended: 0");
         assert_eq!(said.recv().unwrap(), "leaving: unknown-owner");
-        drop(run);
-        assert!(said.recv().is_err(), "it says one thing");
+        // The process takes nothing more: "not begun".
+        let next = start();
+        assert_eq!(said.recv().unwrap(), "ended: 8");
+        drop((first, next, says));
+        assert!(said.recv().is_err(), "it says nothing else");
     }
 
     #[test]
