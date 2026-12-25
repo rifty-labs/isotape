@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// How often it looks how much memory each worker has.
-pub const LOOK_EVERY: Duration = Duration::from_millis(250);
+pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
 
 const LEVEL: &CStr = c"kern.memorystatus_vm_pressure_level";
 
@@ -19,6 +19,7 @@ pub fn most_memory() -> io::Result<u64> {
     let of = |what| move |error| io::Error::other(format!("{what}: {error}"));
     let bytes: u64 = number(c"hw.memsize").map_err(of("how much memory the machine has"))?;
     memory_of(std::process::id()).map_err(of("how much memory a process has"))?;
+    threads_of(std::process::id()).map_err(of("how many threads a process has"))?;
     is_short_of_memory(None).map_err(of("whether it is short of memory"))?;
     Ok(bytes / 2)
 }
@@ -68,6 +69,41 @@ fn number<T: Integer>(name: &CStr) -> io::Result<T> {
     Ok(value)
 }
 
+/// What a process has.
+pub struct Held {
+    /// Never None. See `linux.rs`: here a process whose first thread has ended shows what it has all the same.
+    pub bytes: Option<u64>,
+    pub threads: u64,
+    /// Never, for the same reason.
+    pub is_headless: bool,
+}
+
+pub fn held_by(process: u32) -> io::Result<Held> {
+    Ok(Held {
+        bytes: Some(memory_of(process)?),
+        threads: match threads_of(process) {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => 0,
+            threads => threads?,
+        },
+        is_headless: false,
+    })
+}
+
+/// ESRCH if it has ended, also if nobody has looked at that.
+fn threads_of(process: u32) -> io::Result<u64> {
+    const SIZE: c_int = size_of::<libc::proc_taskinfo>() as c_int;
+    // SAFETY: all zeros is a valid value, and the kernel writes at most `SIZE` bytes, which is its size.
+    unsafe {
+        let mut about: libc::proc_taskinfo = std::mem::zeroed();
+        let into = (&raw mut about).cast();
+        match libc::proc_pidinfo(process as c_int, libc::PROC_PIDTASKINFO, 0, into, SIZE) {
+            SIZE => u64::try_from(about.pti_threadnum).map_err(io::Error::other),
+            ..=0 => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other("what it has of threads has another size")),
+        }
+    }
+}
+
 /// The bytes a process has. One that has ended and was not looked at still has some.
 ///
 /// Of two numbers the larger one. The first is that of the Activity Monitor, with compressed pages. A process can take
@@ -75,7 +111,7 @@ fn number<T: Integer>(name: &CStr) -> io::Result<T> {
 /// those too, but no compressed ones: no test here shows that, it would have to fill the machine. Neither has pages that
 /// the process holds and cannot reach at the moment, such as those it made inaccessible.
 /// And both count a page once for each place it is mapped at, such as shared bytes once for each run that reads them.
-pub fn memory_of(process: u32) -> io::Result<u64> {
+fn memory_of(process: u32) -> io::Result<u64> {
     // SAFETY: all zeros is a valid value, and with this flavor the kernel writes at most its size.
     unsafe {
         let mut about: libc::rusage_info_v0 = std::mem::zeroed();
@@ -89,7 +125,7 @@ pub fn memory_of(process: u32) -> io::Result<u64> {
 }
 
 /// It makes no difference here: the service is told nothing about one that somebody else killed.
-pub fn is_ending(_: u32) -> bool {
+pub fn was_killed(_: u32) -> bool {
     false
 }
 
