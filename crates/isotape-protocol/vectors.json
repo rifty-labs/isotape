@@ -192,7 +192,7 @@
     {"name": "call without a value", "kind": 18, "body": "00 00", "error": "truncated"},
     {"name": "call with two values", "kind": 18, "body": "00 00 01 01", "error": "trailing-bytes"},
     {"name": "an end there is not", "kind": 19, "body": "0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
-    {"name": "a limit there is not", "kind": 19, "body": "02 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
+    {"name": "a limit there is not", "kind": 19, "body": "02 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "an error code of a kind there is not", "kind": 19, "body": "01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "a flag there is not", "kind": 19, "body": "03 00 00 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "time that is NaN", "kind": 19, "body": "03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f8 7f 00 00 00 00 00 00 00 00", "error": "bad-field"},
