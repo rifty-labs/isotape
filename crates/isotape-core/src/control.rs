@@ -336,6 +336,15 @@ impl Control {
         }
     }
 
+    /// Stops the program as V8 would by itself: nobody here knows.
+    #[cfg(test)]
+    pub(crate) fn terminate_unseen(&self) {
+        let state = self.lock();
+        if let (Phase::Running, Some(isolate)) = (&state.phase, &state.isolate) {
+            isolate.terminate_execution();
+        }
+    }
+
     /// Whether the program has begun, and has ended within its limits and without having been told to stop.
     pub(crate) fn has_ended_by_itself(&self) -> bool {
         let state = self.lock();

@@ -53,8 +53,8 @@ struct Buffer {
     charged: usize,
     /// From `Arc::into_raw`. Given back with the slot.
     owner: *const Budget,
-    /// Whose program had V8 reserve it. For machine code only.
-    tenant: u32,
+    /// Whose program had V8 reserve it, if one ran. For machine code only.
+    tenant: Option<u32>,
     /// In its bucket, or among the free slots.
     next: Link,
 }
@@ -96,7 +96,7 @@ impl Table {
                         len: 0,
                         charged: 0,
                         owner: ptr::null(),
-                        tenant: 0,
+                        tenant: None,
                         next: 0,
                     }
                 }; SLOTS],
@@ -285,7 +285,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
             len,
             charged: 0,
             owner,
-            tenant: 0,
+            tenant: None,
             next: 0,
         },
     );
@@ -340,8 +340,9 @@ pub(crate) fn too_much_code_left() -> bool {
     CODE_LEFT.load(Ordering::Relaxed) > MOST_CODE_LEFT && !SAID.swap(true, Ordering::Relaxed)
 }
 
-/// The tenant whose programs have left the most of it. `None` if nothing is left.
-pub(crate) fn who_left_the_most_code() -> Option<u32> {
+/// The tenant whose programs have left the most of it. `None` if nothing is left, and `Some(None)` if the most is from a time
+/// when no program ran.
+pub(crate) fn who_left_the_most_code() -> Option<Option<u32>> {
     // Others wait for the lock, and a program must not be lost with it.
     malloc::uncounted(|| {
         let entries = CODE.lock();
@@ -608,7 +609,7 @@ pub(crate) mod tests {
         assert!(!too_much_code_left());
 
         // The same without V8. What another thread gives back later comes off again.
-        assert_eq!(who_left_the_most_code(), Some(0));
+        assert_eq!(who_left_the_most_code(), Some(Some(0)));
         let account = malloc::Owner::enter(Arc::new(malloc::Account::of(7)));
         let budget = Budget::new(PAGE);
         let owner = Owner::enter(budget.clone());
@@ -617,10 +618,14 @@ pub(crate) mod tests {
         }
         freed(0x50 << 36);
         assert_eq!(budget.code.load(Ordering::Relaxed), 2 * MOST_CODE_LEFT);
-        assert_eq!(who_left_the_most_code(), Some(0), "the program goes on");
+        assert_eq!(
+            who_left_the_most_code(),
+            Some(Some(0)),
+            "the program goes on"
+        );
         drop(owner);
         drop(account);
-        assert_eq!(who_left_the_most_code(), Some(7));
+        assert_eq!(who_left_the_most_code(), Some(Some(7)));
         assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left + 2 * MOST_CODE_LEFT);
         freed((0x50 << 36) + MOST_CODE_LEFT);
         assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left + MOST_CODE_LEFT);
@@ -628,8 +633,58 @@ pub(crate) mod tests {
         assert!(!too_much_code_left(), "it says so once");
         freed((0x50 << 36) + 2 * MOST_CODE_LEFT);
         assert_eq!(CODE_LEFT.load(Ordering::Relaxed), left);
-        assert_eq!(who_left_the_most_code(), Some(0), "it has given all back");
+        assert_eq!(
+            who_left_the_most_code(),
+            Some(Some(0)),
+            "it has given all back"
+        );
         assert_eq!(Arc::strong_count(&budget), 1);
+    }
+
+    /// What is said when a process is to be replaced.
+    struct Says(mpsc::Sender<String>);
+
+    impl Outlet for Says {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            unreachable!("no host functions");
+        }
+        fn leaving(&self, why: Lost) {
+            self.0.send(format!("leaving: {}", why.name())).unwrap();
+        }
+        fn worn_out(&self, by: u32) {
+            self.0.send(format!("worn out by {by}")).unwrap();
+        }
+        fn ended(&self, body: Vec<u8>) {
+            self.0.send(format!("ended: {}", body[0])).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// The service ends a process that names a tenant it was never sent.
+    #[test]
+    fn a_process_with_too_much_code_of_nobody_names_nobody() {
+        if !is_alone("pages::tests::a_process_with_too_much_code_of_nobody_names_nobody") {
+            return;
+        }
+        // As if V8 reserved it for an isolate in which no program runs yet.
+        let owner = Owner::enter(Budget::new(PAGE));
+        reserved_for_code(0x50 << 36, 2 * MOST_CODE_LEFT);
+        drop(owner);
+        let (says, said) = mpsc::channel();
+        let start = || {
+            let program = Program::new("export default 1").tenant(7);
+            crate::start(program, Says(says.clone())).unwrap()
+        };
+        let first = start();
+        assert_eq!(said.recv().unwrap(), "ended: 0");
+        assert_eq!(said.recv().unwrap(), "leaving: unknown-owner");
+        // The process takes nothing more: "not begun".
+        let next = start();
+        assert_eq!(said.recv().unwrap(), "ended: 8");
+        drop((first, next, says));
+        assert!(said.recv().is_err(), "it says nothing else");
     }
 
     #[test]

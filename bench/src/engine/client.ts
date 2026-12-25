@@ -18,6 +18,7 @@ interface Scenario {
   readonly snapshot: string | null;
   readonly is_known: boolean;
   readonly shared_bytes: { readonly len: number } | null;
+  readonly calls_host: boolean;
   readonly heap_bytes: number;
   readonly program: Program;
 }
@@ -52,6 +53,7 @@ function options(program: Program): RunOptions {
     code: scenario.is_known ? program.source : `${program.source}\n// ${++runs}`,
     ...(environment && { environment }),
     ...(shared && { input: bytes.slice(0, program.shared) }),
+    ...(scenario.calls_host && { host: { nothing: () => {} } }),
     // The limits are on, and far enough away for a debug build on a busy machine.
     limits: { heapMiB: scenario.heap_bytes / 2 ** 20, wallMs: 60_000, cpuMs: 60_000 },
   };
