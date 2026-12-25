@@ -1319,6 +1319,29 @@ test("the spare process ends when the environment is released that is loaded the
   }
 });
 
+test("one that was released before the run from it began is loaded for nobody", time, async (t) => {
+  const { pool, run, held, spare } = open(t, { maxRuns: 1 });
+  const { environment } = await prepared(pool, "globalThis.x = 1");
+  const { pass } = clock(t);
+  const first = await held("a");
+  const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const host = { wait: () => (began.resolve(), end.promise) };
+  const result = run("b", { environment, code: "export default (_, host) => host.wait()", host });
+  environment.release();
+  first.end();
+  await began.promise;
+  // It has gone on for long enough, and still needs its environment.
+  pass(2000);
+  pool.update();
+  await spare();
+  await until(() => pool.state.spare!.isReady);
+  assert.equal(stateOf(environment)!.state.isHeld, true);
+  assert.equal(pool.state.spare!.state.has, undefined);
+  end.resolve();
+  assert.equal((await result).status, "ok");
+  assert.equal((await first.result).status, "ok");
+});
+
 test("without an environment for new tenants, or for a service that wants nothing, nothing is loaded", time, async (t) => {
   const told = loads(t);
   for (const [service, own] of [["auto", "auto"], ["auto", "nothing"], ["everything", "auto"], ["nothing", "everything"]] as const) {
