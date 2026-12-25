@@ -200,6 +200,7 @@ of them together. It may have no program there any more, and the last bit may be
 the memory of the whole process, and nobody can say whose doing that is. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
 A worker may only name a tenant that it was sent, in any `start` since it began, or 0. Any other number is `unknown-tenant`.
+It comes once, or twice: first with 0, and then with the tenant, if programs leave too much in V8 after that.
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants of a
 process have different ones, unless their names give the same number and one of them is no longer there. 0 stands for no

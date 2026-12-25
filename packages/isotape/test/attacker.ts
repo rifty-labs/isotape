@@ -308,6 +308,14 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     onStart(() => wearOut(0));
   },
+  /** The same, and then programs of its tenant have left too much in V8. */
+  "worn out by no tenant, and then by its own": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((_, tenant) => {
+      wearOut(0);
+      wearOut(tenant);
+    });
+  },
   /**
    * Holds too much as soon as it has runs of three tenants, as a real one says it: nobody is to come any more, and then all have
    * to go. Fewer go on.

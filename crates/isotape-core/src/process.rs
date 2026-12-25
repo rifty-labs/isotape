@@ -417,8 +417,10 @@ impl Bound {
                 Step::All
             } else {
                 self.steps += 1;
-                // Others wait for this one too.
+                // Others wait for this one too, and what it has is not on top any more.
                 self.since = Some(now);
+                self.least = Some(found);
+                self.was = Where::Near;
                 Step::One
             }
         } else if settles {
@@ -703,6 +705,27 @@ mod tests {
                 assert_eq!(step(2 + MEANWHILE), Step::Nothing);
             }
         }
+    }
+
+    /// Much came on top while somebody was on its way out, so one had to stop. Until that one is gone too the same is still there.
+    #[test]
+    fn what_came_on_top_costs_one_program_and_not_all_the_others() {
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        let mut step = |excess| {
+            let (step, next) = bound.step(at(excess), Stopped, false, now);
+            now = next;
+            step
+        };
+        assert_eq!(step(1), Step::Nothing);
+        assert_eq!(step(2 + MEANWHILE), Step::Nothing);
+        assert_eq!(step(2 + MEANWHILE), Step::One);
+        for _ in 0..20 {
+            assert_eq!(step(2 + MEANWHILE), Step::Nothing);
+        }
+        // As much once more.
+        assert_eq!(step(3 + 2 * MEANWHILE), Step::Nothing);
+        assert_eq!(step(3 + 2 * MEANWHILE), Step::One);
     }
 
     /// The bound falls when a run ends, and rises when one comes. Those that stay do not go for that. What really comes on top still

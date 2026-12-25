@@ -987,6 +987,16 @@ test("a process may be worn out and not know by whom", time, async (t) => {
   assert.equal(all().at(-1)!.isForOne, false);
 });
 
+test("who wears out a process is kept from the others also if that was near its bound before", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by no tenant, and then by its own");
+  void run("a");
+  const [process] = all();
+  await until(() => process!.wornBy !== undefined);
+  assert.deepEqual([...pool.state.turns.marked], [numberOf("a")]);
+  void run("a");
+  assert.equal(all().at(-1)!.isForOne, true);
+});
+
 test("a process that has had as many tenants as it may cannot name another one", time, async (t) => {
   const { run } = sharedBy(t, "worn out by nobody", { mostTenants: 2 });
   for (const result of await Promise.all([run("a"), run("b")])) {

@@ -105,7 +105,7 @@ impl Outlet for Line {
 
     fn worn_out(&self, by: u32) {
         let mut open = self.0.worker.lock();
-        if open.session.wear_out() {
+        if open.session.wear_out(by) {
             let body = write_worn_out(by);
             self.0.worker.outbox.send_first(Kind::WornOut, 0, body);
         }

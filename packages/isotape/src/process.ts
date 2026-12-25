@@ -625,7 +625,7 @@ export class WorkerProcess implements ChildOwner, Place {
       if (message.type === "worn-out") {
         const by = this.#numberOf(message.tenant);
         // One for a run alone had nobody else in it. Any other counts, also if it takes no more runs already.
-        if (!this.isForOne) this.wornBy = by;
+        if (!this.isForOne) this.wornBy ??= by;
         else if (by === undefined) this.#wasNearBound = true;
       }
       this.#leaves(message.type === "worn-out" ? Infinity : performance.now());

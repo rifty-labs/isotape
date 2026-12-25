@@ -1466,7 +1466,7 @@ next `input`.
   10.4 GiB, and when it is alone there to 1.8. What it costs the others is the start of a process, for one of them, and that
   each compiles its program anew there. It can do that again for each time it fills so much. Those inside go on.
 - **Past that bound tenants are separated.** All runs of the process end, and nobody can say whose doing it was. So each tenant that ever had a run in
-  it, also if that is over, gets processes of its own, one for each run, which takes no other and ends with it. Whoever filled it may have ended just before the others had to. Whoever did it harms only itself then.
+  it, also if that is over, or was sent one that had not begun, gets processes of its own, one for each run, which takes no other and ends with it. Whoever filled it may have ended just before the others had to. Whoever did it harms only itself then.
   - *For how long.* One minute, if one of its runs in that time has had its process to itself, came to an end, and that did not come near its bound. One that was cancelled does not count. Else 10
     minutes. A tenant that brings a process of its own near its bound or past it, or a process of all past it that nobody else was ever in, is known to have done it: 10 minutes from the last time. So is one that was there
     when the same happens to another process within ten minutes. That can
