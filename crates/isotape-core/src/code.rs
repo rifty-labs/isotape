@@ -138,9 +138,6 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// before the process ends. For a moment it is less than nothing if one comes back while it is counted here.
 static LOST: AtomicIsize = AtomicIsize::new(0);
 
-/// How often a lost thread has come back. [`LOST`] alone does not show it: another one can be lost at the same moment.
-static BACK: AtomicUsize = AtomicUsize::new(0);
-
 /// The isolate is gone, so the thread came back. It is not lost any more, whoever is about to say so.
 const GONE: usize = usize::MAX;
 
@@ -244,12 +241,12 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
 ///
 /// For the thread of the program, which holds no lock here that another one needs to stop. Returns whether it is its turn.
 pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
-    if is_enough_for_all() {
-        return true;
-    }
     let mine = slot as u8 + 1;
     // In this order: whoever had the turn before has opened its piece in between.
-    let is_my_turn = || {
+    let may_go_on = || {
+        if is_enough_for_all() {
+            return true;
+        }
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::takes_its_turn();
         TAKES
@@ -257,7 +254,7 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
             .map_or_else(|takes| takes == mine, |_| true)
             && open() <= MARK
     };
-    if is_my_turn() {
+    if may_go_on() {
         return true;
     }
     #[cfg(all(test, feature = "ptrcomp"))]
@@ -269,10 +266,11 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
         if left.get() <= LONGEST_WAIT / 2 && open() > MARK {
             HURRY.store(true, Ordering::Relaxed);
         }
-        if is_my_turn() {
-            return true;
-        }
-        if now >= until {
+        if !may_go_on() {
+            if now < until {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             let takes = TAKES.load(Ordering::Relaxed);
             if open() > MARK {
                 // The others wait for the room too, not for this one.
@@ -281,9 +279,10 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
             }
             // There is room, and whoever has the turn had as much time for that as this one. It may need none, or be lost.
             let _ = TAKES.compare_exchange(takes, mine, Ordering::Relaxed, Ordering::Relaxed);
-            return true;
         }
-        thread::sleep(Duration::from_millis(1));
+        // If another one waits for long too, it says so again at once.
+        HURRY.store(false, Ordering::Relaxed);
+        return true;
     }
 }
 
@@ -444,9 +443,8 @@ impl Code {
     pub(crate) fn end(&self, slot: usize) {
         let lost = self.lost.swap(GONE, Ordering::Relaxed);
         if lost != 0 && lost != GONE {
-            // In this order: see `look`.
+            // Before its room is there for others: see `look`.
             LOST.fetch_sub(lost as isize, Ordering::Relaxed);
-            BACK.fetch_add(1, Ordering::Release);
         }
         self.set(0);
         has_taken(slot);
@@ -552,7 +550,6 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
     };
     loop {
         // In this order: whoever is lost by then is not counted among the others too.
-        let back = BACK.load(Ordering::Acquire);
         let lost = LOST.load(Ordering::Acquire);
         // Those that stay, with what each has. Read once for all that follows.
         let codes: Vec<_> = (runs.iter().zip(&asked))
@@ -580,12 +577,15 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
             .unzip();
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::has_measured();
-        // These were read one after the other. If all of them still stay and nobody has less, they had all this at the same
-        // moment, and it is still too much. And if there was much room, who has been asked is asked again before anybody is stopped.
-        let has_less = |&(run, code, _, has): &(&Arc<Running>, &Code, _, usize)| {
-            !stays(run) || code.open.load(Ordering::Acquire) < has
+        // These were read one after the other. If nobody has come back, all of them still stay and each has what it had, they had
+        // that at the same moment. And if there was much room, who has been asked is asked again before anybody is stopped.
+        // Those that are lost first: whoever is lost instead of one that has come back does not stay.
+        let has_changed = |&(run, code, _, has): &(&Arc<Running>, &Code, _, usize)| {
+            !stays(run) || code.open.load(Ordering::Acquire) != has
         };
-        if codes.iter().any(has_less) || BACK.load(Ordering::Relaxed) != back || rooms() != had_room
+        if LOST.load(Ordering::Acquire) < lost
+            || codes.iter().any(has_changed)
+            || rooms() != had_room
         {
             return again;
         }
@@ -1191,6 +1191,46 @@ pub(crate) mod tests {
         assert_eq!(asks_at(&runs, later), Some(2));
     }
 
+    /// Its piece can be what makes the room short again.
+    #[test]
+    fn whoever_has_waited_for_long_and_goes_on_hurries_nobody() {
+        if !is_alone("code::tests::whoever_has_waited_for_long_and_goes_on_hurries_nobody") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        let gives_back = runs[0].clone();
+        ONCE_IT_WAITS.set(Some(Box::new(move || {
+            // When it has looked at its time once.
+            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || {
+                code_of(&gives_back).set(MARK - PIECE);
+            })));
+        })));
+        assert!(wait_for_room(5, &Cell::new(LONGEST_WAIT / 2)));
+        assert_eq!(WAITS.get(), 1);
+        code_of(&runs[0]).set(MARK + PIECE);
+        assert_eq!(asks(&runs), Some(0));
+        assert_eq!(are_over(&runs), [false]);
+    }
+
+    /// Whoever comes then does not wait either.
+    #[test]
+    fn nobody_waits_for_its_turn_any_more_once_there_is_enough_for_all() {
+        if !is_alone("code::tests::nobody_waits_for_its_turn_any_more_once_there_is_enough_for_all")
+        {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let other = with_code(3, 1, 0, MARK / MIB);
+        let left = Cell::new(LONGEST_WAIT);
+        assert!(wait_for_room(1, &left));
+        ONCE_IT_WAITS.set(Some(Box::new(move || {
+            code_of(&other).set(ENOUGH_FOR_ALL);
+        })));
+        assert!(wait_for_room(2, &Cell::new(Duration::ZERO)));
+        assert_eq!((takes(), WAITS.get()), (Some(1), 1));
+    }
+
     /// Nor is it waited for longer than for its collection.
     #[test]
     fn whoever_does_not_hear_is_passed_over_and_stopped_if_the_others_have_no_garbage() {
@@ -1391,6 +1431,29 @@ pub(crate) mod tests {
         })));
         look(&runs, Instant::now());
         assert!(ONCE_MEASURED.take().is_none());
+        assert_eq!(are_over(&runs), [false, false]);
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [false, true]);
+    }
+
+    /// Else one could go that had less than another one all the time.
+    #[test]
+    fn nobody_is_stopped_by_an_order_that_has_changed_by_then() {
+        if !is_alone("code::tests::nobody_is_stopped_by_an_order_that_has_changed_by_then") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half + 2),
+            with_code(2, 1, half + 2, half),
+        ];
+        have_collected(&runs);
+        let grows = runs[1].clone();
+        ONCE_MEASURED.set(Some(Box::new(move || {
+            code_of(&grows).set((half + 4) * MIB);
+        })));
+        look(&runs, Instant::now());
         assert_eq!(are_over(&runs), [false, false]);
         look(&runs, Instant::now());
         assert_eq!(are_over(&runs), [false, true]);
