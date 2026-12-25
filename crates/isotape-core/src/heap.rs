@@ -629,7 +629,7 @@ impl Claim {
             is_past_limit: Cell::new(false),
             pages_after_stop: Cell::new(0),
             had_after_stop: Cell::new(None),
-            is_stopped_now: Cell::new(false),
+            is_collected_now: Cell::new(false),
             looked_at: Cell::new(0),
             lifted: Cell::new(0),
             is_last_lift: Cell::new(false),
@@ -728,8 +728,8 @@ pub(crate) struct Share {
     /// The addresses it had when V8 first collected garbage after the stop, or later in
     /// [`collected_now`](Self::collected_now).
     had_after_stop: Cell<Option<usize>>,
-    /// [`collected_now`](Self::collected_now) has said that the program has to stop.
-    is_stopped_now: Cell<bool>,
+    /// All garbage was collected inside a call of the program, since it was stopped or to stop it. That is not done again.
+    is_collected_now: Cell<bool>,
     /// The addresses it had when it last had the others [looked at](Question::Look).
     looked_at: Cell<usize>,
     /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
@@ -761,8 +761,8 @@ pub(crate) enum After {
     Enough,
     /// The addresses run out. Some of what the program has may be garbage that a small collection does not see.
     CollectAll,
-    /// The same, and the program does not come to it: it is inside one long call. V8 has to do it before the call goes
-    /// on, see [`Share::collected_now`].
+    /// The same, and the program does not come to it: it is inside one long call. Or its thread would be lost. V8 has to do it
+    /// before the call goes on, see [`Share::collected_now`].
     CollectAllNow,
     /// The program has more than there is for it.
     Stop,
@@ -878,7 +878,13 @@ impl Share {
         let is_enough = self.count(isolate, is_full);
         self.is_collecting.set(false);
         if self.goes_on_taking() {
-            return After::Lose;
+            // Some of that may be garbage, and a small collection does not see that of old objects. So all of it is collected
+            // before the thread is given up. Once: a call can make garbage without end.
+            return if is_full || self.is_collected_now.replace(true) {
+                After::Lose
+            } else {
+                After::CollectAllNow
+            };
         }
         match (is_enough, is_full) {
             (true, _) => {
@@ -889,7 +895,7 @@ impl Share {
             (false, false) if self.is_asked.replace(true) => {
                 // V8 was asked to collect all, and does not come to that: the program is inside one long call. Once is
                 // enough if that stops it: after that it may take no more.
-                if !self.is_stopped_now.get() && self.takes_from_others() {
+                if !self.is_collected_now.get() && self.takes_from_others() {
                     After::CollectAllNow
                 } else {
                     After::Enough
@@ -907,7 +913,7 @@ impl Share {
             // one that was stopped before and had more then: it could take that much again. The space for new objects is
             // at its smallest here, and to grow back to its size counts as taking more.
             self.had_after_stop.set(Some(self.known_addresses.get()));
-            self.is_stopped_now.set(true);
+            self.is_collected_now.set(true);
         }
         after
     }
@@ -4435,6 +4441,59 @@ pub(crate) mod tests {
         );
         fill(scope);
         assert_eq!(program.collected(scope, false), After::Lose);
+    }
+
+    /// A small collection leaves old objects alone, also once nobody has them any more.
+    #[test]
+    fn a_stopped_program_is_not_lost_for_garbage() {
+        if !is_alone("heap::tests::a_stopped_program_is_not_lost_for_garbage") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let program = share(8 * MIB, Held::default());
+        program.has_begun.set(true);
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        program.account.stop();
+        program.collected(scope, false);
+        fill(scope);
+        run(scope, "all = [];");
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        scope.low_memory_notification();
+        let after = program.collected_now(scope);
+        assert!(!program.goes_on_taking());
+        assert_ne!(after, After::Lose);
+        // Once: a call that makes garbage without end would have all of it collected again and again.
+        fill(scope);
+        run(scope, "all = [];");
+        assert_eq!(program.collected(scope, false), After::Lose);
+    }
+
+    /// All its garbage has just been collected, so what it has is what it takes.
+    #[test]
+    fn a_stopped_program_that_goes_on_taking_is_lost_after_a_full_collection() {
+        if !is_alone(
+            "heap::tests::a_stopped_program_that_goes_on_taking_is_lost_after_a_full_collection",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let [asked, by_itself] = [(); 2].map(|()| share(8 * MIB, Held::default()));
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        for program in [&asked, &by_itself] {
+            program.has_begun.set(true);
+            program.account.stop();
+            program.collected(scope, false);
+        }
+        fill(scope);
+        assert_eq!(asked.collected(scope, false), After::CollectAllNow);
+        assert_eq!(asked.collected_now(scope), After::Lose);
+        assert_eq!(by_itself.collected(scope, true), After::Lose);
     }
 
     /// Objects of 250 KiB have a step each, and we may take the pages beside them for more of these.
