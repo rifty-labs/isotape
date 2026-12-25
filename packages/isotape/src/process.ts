@@ -620,7 +620,8 @@ export class WorkerProcess implements ChildOwner, Place {
     const frames = this.#encode(run, call, fn, answer);
     this.#answering = undefined;
     run.answered(call);
-    if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
+    // What the answer is made of can be code of the service, and that may have cancelled the run.
+    if (frames === undefined || run.cancelled || this.#child.isEnding) return this.#dropNamed(run);
     const named = this.#named;
     this.#named = undefined;
     if (named === undefined) this.#sendAnswer(run, frames, []);
@@ -653,8 +654,7 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   #sendAnswer(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
     if (run.untaken < ANSWER_WINDOW) return this.#handOver(run, frames, after);
-    // What the answer is made of can be code of the service, and that may have cancelled the run.
-    if (!run.cancelled) run.heldAnswers.push({ frames: apart(frames), after });
+    run.heldAnswers.push({ frames: apart(frames), after });
   }
 
   #handOver(run: Run, frames: Frame[], after: readonly Outgoing[]): void {

@@ -80,7 +80,7 @@ string, or `2` and a double. The outcomes:
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
 | 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
 | 3 | cancelled | | both, after `cancel` |
-| 4 | input too large | nothing of the program ran | run |
+| 4 | input too large | nothing of the program ran: there was no room for the input and what else has to be there first. So it can come with a small input or none | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
@@ -89,7 +89,7 @@ string, or `2` and a double. The outcomes:
 **Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
 and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
-do not fit always say so (`wrong-version`) instead of misreading each other. The
+do not fit say so (`wrong-version`) instead of misreading each other: all but a worker that cannot run programs, which names no version. The
 worker sends `hello` when it is locked and ready. If it knows that it cannot be, it sends `unavailable` instead, and nothing more.
 So `hello` is the last word about that: `unavailable` says that nothing has run and that the caller may try again, and after
 `hello` it could come from a program that owns the process.
@@ -242,7 +242,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; `leaving` or `back` has a body; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | `hello` or `unavailable` after either; one of the two, `leaving` or `worn-out` in the middle of a message that can not come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |
+| `out-of-order` | `hello` or `unavailable` after either; `hello`, `leaving` or `worn-out` in the middle of a message that cannot come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|

@@ -159,20 +159,28 @@ test("an answer to a cancelled program is not made: no room in the file, and no 
   t.after(() => pool.close(true));
   const seen = watchSteps(t);
   const shared = pool.shareBytes(() => new Uint8Array(1 << 20));
-  for (const isCancelled of [false, true]) {
+  for (const cancelled of ["never", "before", "while it is read"]) {
+    const isCancelled = cancelled !== "never";
     const controller = new AbortController();
     const asked = Promise.withResolvers<void>();
     const answer = Promise.withResolvers<unknown>();
     const host = { ask: () => (asked.resolve(), answer.promise) };
-    const result = pool.run(request({ tenant: String(isCancelled), host, signal: controller.signal }));
+    const result = pool.run(request({ tenant: cancelled, host, signal: controller.signal }));
     await asked.promise;
-    if (isCancelled) controller.abort();
-    answer.resolve([shared, new Uint8Array(100_000)]);
+    if (cancelled === "before") controller.abort();
+    const value = [shared, new Uint8Array(100_000), 0];
+    if (cancelled === "while it is read") Object.defineProperty(value, 2, { get: () => controller.abort() });
+    answer.resolve(value);
     await new Promise((resolve) => setImmediate(resolve));
-    const worker = [...pool.state.processes].find(({ domain }) => domain === String(isCancelled))!;
-    const { file, held } = worker.state;
-    assert.equal(held.size, isCancelled ? 0 : 1);
-    if (process.platform === "linux") assert.equal(file?.state.places.length ?? 0, isCancelled ? 0 : 1);
+    const worker = [...pool.state.processes].find(({ domain }) => domain === cancelled)!;
+    const { file, held, runs } = worker.state;
+    assert.equal(controller.signal.aborted, isCancelled);
+    assert.equal(held.size, isCancelled ? 0 : 1, cancelled);
+    assert.equal([...runs.values()][0]!.untaken > 0, !isCancelled, cancelled);
+    // It had its room before the last of it was read, or it is given back with the run.
+    if (process.platform === "linux" && cancelled !== "while it is read") {
+      assert.equal(file?.state.places.length ?? 0, isCancelled ? 0 : 1);
+    }
     worker.end();
     assert.equal((await result).status, "lost");
   }
