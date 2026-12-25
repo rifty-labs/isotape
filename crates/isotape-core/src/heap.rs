@@ -3475,6 +3475,9 @@ pub(crate) mod tests {
             program.wait_for_room_for_code();
             assert!(has_its_turn());
         }
+        // Such as code of WebAssembly.
+        assert!(!code_opened(start - 2 * PIECE, PIECE));
+        assert!(has_its_turn());
         assert!(code_opened(start + 2 * PIECE, PIECE));
         assert!(!has_its_turn());
         program.wait_for_room_for_code();

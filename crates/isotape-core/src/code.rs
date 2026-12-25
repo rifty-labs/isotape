@@ -127,6 +127,8 @@ const NOT_ASKED: u8 = 0;
 const ASKED: u8 = 1;
 /// It has done so.
 const HAS_COLLECTED: u8 = 2;
+/// It was asked, and its collection could take too long.
+const CANNOT_COLLECT: u8 = 3;
 
 /// What all programs have, in bytes of addresses, and above that a number: see [`ROOM`].
 static OPEN: AtomicUsize = AtomicUsize::new(0);
@@ -384,11 +386,15 @@ impl Code {
         self.asked.load(Ordering::Relaxed) == ASKED
     }
 
-    /// The program was asked, but a collection could take too long, as it knows only now. So it is as if it had not been.
+    /// The program was asked, but a collection could take too long, as it knows only now. It is not asked again before there was
+    /// room, also if its heap gets smaller: it could go on like that, and nobody else would be asked or stopped.
     pub(crate) fn cannot_collect(&self) {
-        let _ = self
-            .asked
-            .compare_exchange(ASKED, NOT_ASKED, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = self.asked.compare_exchange(
+            ASKED,
+            CANNOT_COLLECT,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     /// The program was asked, and has collected its garbage. Whoever sees that sees also what it has now: [`look`] would
@@ -763,6 +769,7 @@ pub(crate) mod tests {
         write(range, 0, [LARGE_PAGE, 1]);
         assert_eq!(MARKED[0].load(Ordering::Relaxed), 1);
         first.end(0);
+        assert_eq!(rooms(), 0, "the room was never short");
     }
 
     /// A program that is told to stop while it collects hears it only afterwards. With a large heap its thread could be lost
@@ -797,6 +804,27 @@ pub(crate) mod tests {
         assert_eq!(are_over(&runs), [true, false, false, false]);
     }
 
+    /// A small collection can make its heap smaller each time, so it could be asked for ever.
+    #[test]
+    fn whoever_could_not_collect_is_not_asked_again_and_the_others_are() {
+        if !is_alone("code::tests::whoever_could_not_collect_is_not_asked_again_and_the_others_are")
+        {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 20, 0, half + 2),
+            with_code(2, 20, half + 2, half),
+        ];
+        assert_eq!(asks(&runs), Some(0));
+        code_of(&runs[0]).cannot_collect();
+        assert_eq!(asks(&runs), Some(1));
+        code_of(&runs[1]).cannot_collect();
+        assert_eq!(asks(&runs), None);
+        assert_eq!(are_over(&runs), [true, false]);
+    }
+
     /// Until its thread is back it has its code, but it hears nothing any more.
     #[test]
     fn whoever_has_ended_by_an_exception_is_not_waited_for() {
@@ -812,6 +840,25 @@ pub(crate) mod tests {
         let thrown = GuestError::ours("Error", "left a job".into());
         runs[0].control.fail(thrown);
         assert_eq!(asks(&runs), Some(1));
+    }
+
+    /// Its isolate goes at once, and with it what it has.
+    #[test]
+    fn nobody_is_stopped_for_a_program_that_has_come_to_its_end() {
+        if !is_alone("code::tests::nobody_is_stopped_for_a_program_that_has_come_to_its_end") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half + 2),
+            with_code(2, 1, half + 2, half),
+        ];
+        code_of(&runs[1]).ask();
+        code_of(&runs[1]).has_collected();
+        assert!(runs[0].control.finish().is_ok());
+        assert_eq!(asks(&runs), None);
+        assert_eq!(are_over(&runs), [false, false]);
     }
 
     /// The others go on filling the range as long as one that was stopped counts as gone.

@@ -1513,7 +1513,8 @@ next `input`.
   its part is never ended for the others, with the gaps below. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
   programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost. One
   that does not hear that for a quarter of a second, since it is in one long call of V8, is passed over, and ended if the others have none. And
-  a tenant can bring that about again and again: each time the room gets short after 80 MiB of it were free, or 40 on arm64. Two kinds of programs end without that: one with more than 128 MiB on its heap, or
+  a tenant can bring that about again and again: each time the room gets short after 80 MiB of it were free, or 40 on arm64. Until so much was free nobody is asked twice. So a program that has collected
+  can be ended when the room gets short again, whatever garbage it has by then. Two more kinds of programs end without being asked: one with more than 128 MiB on its heap, or
   that once took more than 200 milliseconds to collect all of its garbage, since it would hear only afterwards if it had to stop
   meanwhile. There the others with more than their part are asked first. And any program, if the room fills faster than it can collect. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
   milliseconds, or 10 if there is hardly any room left, others with more than their part have to go in its place. The gaps: if what such a program keeps and the parts
