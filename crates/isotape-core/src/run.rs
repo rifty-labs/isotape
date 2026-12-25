@@ -980,6 +980,7 @@ pub(crate) mod tests {
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
             is_setup: false,
+            is_waiting: AtomicBool::default(),
         });
         (running, hears)
     }
