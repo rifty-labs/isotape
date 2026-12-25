@@ -109,7 +109,8 @@ export interface IsotapeOptions {
   Each comes with all of the above: the process itself, its own copy of the shared bytes, and its working memory. If its running
   programs hold more than 2 GiB of that together, isotape stops some, and what these still hold until they are gone [comes on top](#limits).
   **A program that [does not stop](#limits) counts toward `maxRunsPerTenant` until it is gone,** but not toward `maxRuns`,
-  or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant` programs in memory, and
+  or one tenant could keep all others waiting. The same goes for a run that has ended and after which a [compiled form](#calling-the-same-function-many-times) is
+  being made. So a tenant never has more than `maxRunsPerTenant` programs in memory, and
   all together can have more than `maxRuns`. With the other options at their defaults, and 256 MiB for a program:
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
@@ -1094,7 +1095,8 @@ none is made. A run that begins before the form is ready compiles too.
   programs a small part of what the run took, for a program made to be expensive more than ten times the run. Those 16 MiB
   bound it, because V8 writes only what is on the heap; and once the forms of a program and its modules have more than
   16 MiB together, the rest is left for a later run. It is done once for each text, again only after you released the
-  environment, and for one program of a tenant at a time in each process. A run that starts from forms can also have more
+  environment, and for one program of a tenant at a time in each process. The run that is over keeps its place in
+  `maxRunsPerTenant` until its forms are made: if the tenant has no other place, its next run waits for that. A run that starts from forms can also have more
   on its heap than one that compiles: what several modules share is there once for each of them.
 
 | You write | New in each run | Kept between runs | What the next run could see |
@@ -1322,7 +1324,8 @@ next `input`.
   half, so others wait only if the rest has no room for them: many runs that begin meanwhile, or one with a very large
   `heapMiB`. They wait for the one form that is being made. The bounds named there keep that work small, usually far below
   a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
-  twice, for one program at a time. And while more than half is taken, no tenant gets a new form; with the default
+  twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more
+  threads at work than that. And while more than half is taken, no tenant gets a new form; with the default
   `heapMiB` that is from 11 runs at once on. Forms that are there stay in use.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
   [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:

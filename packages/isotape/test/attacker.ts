@@ -19,10 +19,10 @@ function send(kind: number, id: number, write: (writer: Writer) => void = () => 
 }
 
 /** An outcome without content, then no output and no times but how long it waited. */
-const ended = (run: number, outcome: Uint8Array, { stays = false, waitedMs = 0 } = {}) =>
+const ended = (run: number, outcome: Uint8Array, { stays = false, makesForms = false, waitedMs = 0 } = {}) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
-    writer.raw(Uint8Array.of(0, 0, stays ? 2 : 0));
+    writer.raw(Uint8Array.of(0, 0, (stays ? 2 : 0) + (makesForms ? 8 : 0)));
     writer.f64(waitedMs);
     writer.raw(new Uint8Array(16));
   });
@@ -180,6 +180,14 @@ const attacks: Record<string, () => void> = {
       if (run > 1) return ended(run, ok);
       ended(run, Uint8Array.of(2, 1), { stays: true });
       setTimeout(() => send(Kind.back, run), 500);
+    });
+  },
+  /** Its first program comes to its result, and its thread makes forms until the second run is there. */
+  "makes forms": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 2) send(Kind.back, 1);
+      ended(run, ok, { makesForms: run === 1 });
     });
   },
   /** Is worn out, and goes on with its runs. A cancelled one makes it leave. */

@@ -476,6 +476,42 @@ test("a process in which a program goes on after its end has 10 seconds to say w
   assert.deepEqual(heard, [true, "a"]);
 });
 
+test("a run whose forms are being made keeps its place among those of its tenant, and nobody else's", time, async (t) => {
+  const options = readPoolOptions({ placement: "shared-process", maxProcesses: 1, maxRunsPerTenant: 1, maxRuns: 1 });
+  const pool = new Pool(options, starterOf("makes forms"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const { turns } = pool.state;
+  // Its result is there before the forms are.
+  assert.equal((await pool.run(request())).status, "ok");
+  const second = pool.run(request());
+  const waits = () => turns.tenants.get("a")!.next !== undefined;
+  assert.deepEqual([waits(), turns.running], [true, 0]);
+  assert.equal((await pool.run(request({ tenant: "b" }))).status, "ok");
+  // The worker has said that the thread is back.
+  assert.equal((await second).status, "ok");
+});
+
+test("a process that makes forms has a minute for it, and the service may end meanwhile", time, async (t) => {
+  const { worker, run, owner, early, late, gone } = lone(t, "makes forms");
+  const heard: unknown[] = [];
+  owner.freed = (_process, _run, stays) => heard.push(stays);
+  owner.back = (tenant) => heard.push(tenant);
+  const keeps = t.mock.method(worker.state.child, "keepsService");
+  assert.equal((await run.result).status, "ok");
+  worker.sleep();
+  assert.deepEqual(keeps.mock.calls.map(({ arguments: [does] }) => does), [false]);
+  early(59_000);
+  assert.deepEqual([heard, worker.isEnding], [[true], false]);
+  late(60_100);
+  assert.equal(worker.isEnding, true);
+  await gone;
+  assert.deepEqual(heard, [true, "a"]);
+});
+
 test("a program that is gone before its run gives up its place counts once", time, async (t) => {
   const host = { ask: () => byPipe(10 << 20) };
   const { worker, run, owner, late, gone } = lone(t, "holds and comes back", { host, limits: { wallMs: 100_000 } });

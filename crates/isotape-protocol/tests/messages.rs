@@ -219,6 +219,10 @@ fn write(message: &Json) -> Vec<u8> {
                 Some(true) => ended.staying(),
                 _ => ended,
             };
+            let ended = match message["makesForms"].as_bool() {
+                Some(true) => ended.making_forms(),
+                _ => ended,
+            };
             let ended = match message.get("callsNotSent") {
                 Some(calls) => ended.calls_not_sent(u32(calls)),
                 None => ended,
