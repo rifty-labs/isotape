@@ -2580,7 +2580,7 @@ pub(crate) mod tests {
     }
 
     /// V8 needs machine code for each function that a WebAssembly module exports with a signature of its own. If it finds no room for that it
-    /// collects garbage twice, says nothing of a last time, and gives the thread up. Here there is no step left at all, until this one
+    /// collects garbage twice, says nothing of a last time, and gives the thread up. Here there is hardly a step left, until this one
     /// waits.
     #[test]
     #[cfg(feature = "ptrcomp")]
@@ -2594,15 +2594,17 @@ pub(crate) mod tests {
                 const all = [number(items.length), items].flat(2);
                 return [id, number(all.length), all].flat();
             };
-            const each = make => Array.from({ length: 400 }, (_, i) => make(i));
-            const module = new WebAssembly.Module(new Uint8Array([
+            const each = make => Array.from({ length: 4000 }, (_, i) => make(i));
+            const kept = [];
+            // Each takes a vector (123), else V8 has one piece of code for all. And no two have a signature in common, or it has the code for
+            // that already.
+            const instantiate = k => kept.push(new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
                 0, 97, 115, 109, 1, 0, 0, 0,
-                section(1, each(i => [96, number(i + 1), 123, Array(i).fill(127), 0].flat())),
+                section(1, each(i => [96, 10, 123, ...Array.from({ length: 9 }, (_, at) => 124 + ((k * 4000 + i) >> 2 * at) % 4), 0])),
                 section(3, each(number)),
-                section(7, each(i => [3, [...String(1000 + i)].slice(1).map(it => it.charCodeAt()), 0, number(i)].flat())),
+                section(7, each(i => [5, [...String(10000 + i)].map(it => it.charCodeAt()), 0, number(i)].flat())),
                 section(10, each(() => [2, 0, 11])),
-            ].flat()));
-            const instance = new WebAssembly.Instance(module);";
+            ].flat())))); 0";
         let leave = Arc::new(std::sync::Barrier::new(OTHERS + 2));
         let mut others = fill_the_range(&leave);
         let (fills, has_filled) = mpsc::channel();
@@ -2628,6 +2630,12 @@ pub(crate) mod tests {
                     leave.wait();
                 })));
                 evaluate(scope, EXPORTS);
+                // The last of the others has collected its garbage before it waits, so there can be a step or two again.
+                for k in 0..64 {
+                    if WAITS.get() == 0 {
+                        evaluate(scope, &format!("instantiate({k}); 0"));
+                    }
+                }
                 says.send(WAITS.get()).unwrap();
             });
         });
