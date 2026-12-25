@@ -21,7 +21,10 @@ use crate::watchdog;
 
 /// The end of a run is said this long after its program was told to stop, whether it did or not.
 /// V8 stops JavaScript at once, but a few of its own functions, such as `indexOf` on an object that
-/// claims a length of 2^53, loop without ever looking.
+/// claims a length of 2^53, loop without ever looking. Nor does V8 look in each round of a loop that calls nothing but
+/// its own functions: only when the function around the loop has used up a budget, which goes by bytecode and not by time.
+/// In a large function, or once the loop is optimized, that can be never. `json` mends it for the two that ordinary
+/// programs call like that.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// A thread that still does not come back is lost at the latest this long after the stop, or after
